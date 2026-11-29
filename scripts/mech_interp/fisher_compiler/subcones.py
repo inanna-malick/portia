@@ -398,21 +398,39 @@ def _split_subcones_centered_outliers(
 
 
 def _polish_up_outliers(up, metric, positives, negatives):
-    """Null the worst residual per block at minimum Fisher cost, holding mean positive response fixed."""
-    errors = [(block @ up.float()).abs() for block in negatives]
-    hard_rows = [block[err.argmax()].double() for block, err in zip(negatives, errors) if err.max() > 0.025]
-    if not hard_rows:
-        return up
-    constraints = torch.stack([positives.mean(dim=0), *hard_rows])
-    dual = torch.linalg.solve(metric, constraints.T)
-    residual = constraints @ up
-    residual[0] = 0
-    candidate = up - dual @ (torch.linalg.pinv(constraints @ dual, hermitian=True) @ residual)
-    improved = all((block @ candidate.float()).abs().max() <= err.max() + 1e-6
-                   for block, err in zip(negatives, errors))
-    if improved and (positives @ candidate - 1).abs().max() <= (positives @ up - 1).abs().max() + 1e-6:
-        return candidate
-    return up
+    """Iteratively null up to 8 worst outlier rows per block at minimum Fisher cost, holding mean positive response fixed."""
+    cur = up
+    pos_mean = positives.mean(dim=0)
+    base_pos_err = (positives @ up - 1).abs().max()
+    active_rows = []
+    for _ in range(4):
+        errors = [(block @ cur.float()).abs() for block in negatives]
+        added = False
+        for block, err in zip(negatives, errors):
+            bad_idx = (err > 0.025).nonzero(as_tuple=False).reshape(-1)
+            if bad_idx.numel() == 0:
+                continue
+            top_local = err[bad_idx].topk(min(8, int(bad_idx.numel()))).indices
+            for r_i in bad_idx[top_local].tolist():
+                active_rows.append(block[r_i].double())
+                added = True
+        if not added or not active_rows:
+            break
+        constraints = _pkg.torch.stack([pos_mean, *active_rows[:32]])
+        dual = _pkg.torch.linalg.solve(metric, constraints.T)
+        residual = constraints @ up
+        residual[0] = 0
+        candidate = up - dual @ (_pkg.torch.linalg.pinv(constraints @ dual, hermitian=True) @ residual)
+        orig_errors = [(block @ up.float()).abs() for block in negatives]
+        improved = all(
+            (block @ candidate.float()).abs().max() <= o_err.max() + 1e-6
+            for block, o_err in zip(negatives, orig_errors)
+        )
+        if improved and (positives @ candidate - 1).abs().max() <= base_pos_err + 1e-6:
+            cur = candidate
+        else:
+            break
+    return cur
 
 
 def _solve_two_factor_span_diode(
@@ -579,12 +597,19 @@ def _solve_two_factor_span_diode(
         alphas = [float(v.clamp(0.03, 1.50).item()) for v in sol]
     pairs = [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]
     if interior_rows is not None and interior_rows.numel():
-        for gate, up in pairs:
+        for sub_idx, (gate, up) in enumerate(pairs):
+            offset = 0
             for chunk in interior_rows.split(8192):
                 rows = chunk.detach().cpu().float()
-                peak = (torch.nn.functional.silu(rows @ gate) * (rows @ up)).abs().max().item()
+                acts = (_pkg.F.silu(rows @ gate) * (rows @ up)).abs()
+                peak = float(acts.max().item())
                 if not peak < 0.02:
-                    raise ValueError(f"span diode interior activation {peak} violates the < 0.02 bound")
+                    worst_row = offset + int(acts.argmax().item())
+                    raise ValueError(
+                        f"span diode interior activation {peak:.6f} violates the < 0.02 bound "
+                        f"(subcone={sub_idx}, interior_row={worst_row})"
+                    )
+                offset += int(rows.shape[0])
     return pairs
 
 

@@ -472,7 +472,10 @@ class _SolveInduction:
                         continue
                 filtered_pos_res.append(lo_r + fork_off)
                 matched_r4_count += 1
-            if matched_r4_count > 0 or explicit_empty_pos2 or not cand_r4_runs:
+            explicit_empty_fit = {
+                i for i in explicit_empty_pos2 if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs
+            }
+            if matched_r4_count > 0 or explicit_empty_fit or not cand_r4_runs:
                 pos_res = filtered_pos_res
                 neg_r10_pos2.extend(inferred_empty_r4_pos2)
             else:
@@ -480,7 +483,7 @@ class _SolveInduction:
                     lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)
                 ]
                 nonempty_r10_starts.update(lo_r for lo_r, _ in r10_runs)
-                neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_pos2]
+                neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_fit]
             v_prom_res = self._tok_eff(int(res_diode["promote_token_id"]))
             supp_vs_res = [
                 self._tok_eff(int(t))

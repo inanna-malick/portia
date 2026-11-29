@@ -40,6 +40,18 @@ class CompilerSeams(unittest.TestCase):
                     self.assertLess(activation.abs().max().item(), limit)
                     self.assertGreater((positives @ gate).min().item(), 3.5)
                     self.assertGreater((torch.nn.functional.silu(positives @ gate) * (positives @ up)).min().item(), .9)
+        # Multi-outlier same-block regression (`3*e0 + 0.5*e2` and `3*e0 + 0.5*e3` simultaneously):
+        multi = torch.zeros(18000, 1024)
+        multi[:, 1] = 4.0
+        multi[-2, :4] = torch.tensor([3.0, 0.0, 0.5, 0.0])
+        multi[-1, :4] = torch.tensor([3.0, 0.0, 0.0, 0.5])
+        (gate_m, up_m), = _solve_two_factor_span_diode(
+            positives, [multi], [multi], [positives, multi], interior_rows=multi,
+            g_pos=6.0, g_neg_per_block=[-9.5], pos_weight=260.0, neg_weight=260.0,
+            within_weight=30.0, lam_gate=85.0, lam_up=140.0,
+        )
+        self.assertLess((torch.nn.functional.silu(multi @ gate_m) * (multi @ up_m)).abs().max().item(), 0.015)
+        self.assertGreater((positives @ gate_m).min().item(), 3.5)
 
     def test_diode_rejects_an_unsatisfied_interior_contract(self):
         positives, negatives = torch.eye(2).split(1)
