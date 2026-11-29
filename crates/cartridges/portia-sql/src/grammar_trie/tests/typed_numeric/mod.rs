@@ -130,6 +130,7 @@ fn fermentation_schema() -> Vec<TableSchema> {
 
 #[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
+    const ITEM_CEILING: usize = 35_000;
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let tokenizer = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
     let alias_token = tokenizer.tokenize_str(" AS");
@@ -175,7 +176,9 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                     "SELECT tab_1.tab_0 AS collision FROM tab_1;",
                 ] {
                     assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
-                    let verdict = verifier.verify_string_greedy(sql).unwrap();
+                    let verdict = verifier
+                        .verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                        .unwrap();
                     assert!(verdict.is_accepted(), "{tier:?}: {sql}: {verdict:?}");
                 }
                 continue;
@@ -197,7 +200,12 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 ("tab_0.invented", false),
             ] {
                 let sql = format!("SELECT {projection} FROM tab_0;");
-                let verdict = verifier.verify_string_greedy(&sql).unwrap();
+                let verdict = if accepted {
+                    verifier.verify_str_with_item_ceiling(&sql, ITEM_CEILING)
+                } else {
+                    verifier.verify_string_greedy(&sql)
+                }
+                .unwrap();
                 assert_eq!(
                     verdict.is_accepted(),
                     accepted,

@@ -26,12 +26,36 @@ fn assert_accepted(verdict: TraceVerdict, expected_steps: usize) {
             steps,
             max_step_micros,
             total_micros,
+            ..
         } => {
             assert_eq!(steps, expected_steps);
             assert!(max_step_micros <= total_micros);
         }
         other => panic!("expected acceptance, got {other:?}"),
     }
+}
+
+#[test]
+fn earley_item_ceiling_is_inclusive() {
+    let verifier = verifier(GrammarUnderTest::Lark(
+        "start: pair+\npair: (\"a\" | \"b\") (\"c\" | \"d\")".into(),
+    ));
+    let text = "acbd";
+    let TraceVerdict::Accepted { max_step_items, .. } =
+        verifier.verify_string_greedy(text).unwrap()
+    else {
+        panic!("expected accepted trace");
+    };
+    assert!(max_step_items > 0);
+    assert!(verifier
+        .verify_str_with_item_ceiling(text, max_step_items)
+        .unwrap()
+        .is_accepted());
+    assert!(
+        matches!(verifier.verify_str_with_item_ceiling(text, max_step_items - 1),
+        Err(GrammarHarnessError::StepItemCeilingExceeded { actual_items, max_allowed_items, .. })
+            if actual_items == max_step_items && max_allowed_items == max_step_items - 1)
+    );
 }
 
 fn object_schema() -> GrammarUnderTest {

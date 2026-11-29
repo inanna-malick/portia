@@ -35,6 +35,9 @@ sqlparser.workspace = true
 proptest.workspace = true
 recursion.workspace = true
 
+[build-dependencies]
+llguidance = { workspace = true }
+
 [dev-dependencies]
 half.workspace = true
 safetensors.workspace = true

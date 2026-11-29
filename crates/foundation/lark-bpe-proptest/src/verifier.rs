@@ -52,6 +52,8 @@ struct Stats {
     calls: usize,
     max: u64,
     total: u64,
+    max_step_items: usize,
+    max_lexer_cost: u64,
 }
 struct Trace {
     verdict: TraceVerdict,
@@ -143,26 +145,35 @@ impl GrammarVerifier {
         let mut stats = Stats::default();
         let mut ended = false;
         for (step_index, &token_id) in tokens.iter().enumerate() {
+            let rejected = || TraceVerdict::MaskRejectedAtStep {
+                step_index,
+                token_id,
+                token_bytes: if (token_id as usize) < trie.vocab_size() {
+                    trie.token(token_id).to_vec()
+                } else {
+                    Vec::new()
+                },
+            };
+            if ended {
+                return Ok(Trace {
+                    verdict: rejected(),
+                    stats,
+                });
+            }
             healthy(&matcher)?;
             let start = Instant::now();
             let mask = matcher.compute_mask_or_eos().map_err(invalid)?;
             let elapsed_micros = duration(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+            let step = matcher.last_step_stats().map_err(invalid)?;
+            stats.max_step_items = stats.max_step_items.max(step.all_items);
+            stats.max_lexer_cost = stats.max_lexer_cost.max(step.lexer_cost);
             stats.calls += 1;
             stats.max = stats.max.max(elapsed_micros);
             stats.total = stats.total.saturating_add(elapsed_micros);
             healthy(&matcher)?;
-            if ended || token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
-                let token_bytes = if (token_id as usize) < trie.vocab_size() {
-                    trie.token(token_id).to_vec()
-                } else {
-                    Vec::new()
-                };
+            if token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
                 return Ok(Trace {
-                    verdict: TraceVerdict::MaskRejectedAtStep {
-                        step_index,
-                        token_id,
-                        token_bytes,
-                    },
+                    verdict: rejected(),
                     stats,
                 });
             }
@@ -178,9 +189,11 @@ impl GrammarVerifier {
         healthy(&matcher)?;
         let verdict = if accepted {
             TraceVerdict::Accepted {
-                steps: tokens.len(),
+                steps: stats.calls,
                 max_step_micros: stats.max,
                 total_micros: stats.total,
+                max_step_items: stats.max_step_items,
+                max_lexer_cost: stats.max_lexer_cost,
             }
         } else {
             TraceVerdict::IncompleteAtEnd {
@@ -226,6 +239,22 @@ impl GrammarVerifier {
     /// Verify native greedy encoding, exact payload bytes, and production masks.
     pub fn verify_string_greedy(&self, text: &str) -> Result<TraceVerdict> {
         self.verify_token_sequence_canonical(&self.greedy_tokens(text)?)
+    }
+    /// Verify production masks with an inclusive per-step Earley item ceiling, even on rejection.
+    pub fn verify_str_with_item_ceiling(
+        &self,
+        text: &str,
+        max_allowed_items: usize,
+    ) -> Result<TraceVerdict> {
+        let trace = self.trace(&self.greedy_tokens(text)?, true, &mut |micros| micros)?;
+        if trace.stats.max_step_items > max_allowed_items {
+            return Err(GrammarHarnessError::StepItemCeilingExceeded {
+                input: text.to_owned(),
+                actual_items: trace.stats.max_step_items,
+                max_allowed_items,
+            });
+        }
+        Ok(trace.verdict)
     }
     /// Verify an exact payload partition with native token forcing disabled.
     pub fn verify_string_under_partition(
@@ -294,6 +323,22 @@ impl GrammarVerifier {
         mut timer: F,
     ) -> Result<SuiteAuditReceipt> {
         self.batch(suite, &mut |_| timer())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn post_eos_token_rejection_does_not_measure_another_mask() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
+    let eos = tokenizer.tok_env().eos_token();
+    let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Regex("a*".into())).unwrap();
+    for canonical in [true, false] {
+        let trace = verifier.trace(&[eos, eos], canonical, &mut |_| 7).unwrap();
+        assert!(matches!(
+            trace.verdict,
+            TraceVerdict::MaskRejectedAtStep { step_index: 1, .. }
+        ));
+        assert_eq!((trace.stats.calls, trace.stats.total), (1, 7));
     }
 }
 

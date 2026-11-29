@@ -75,15 +75,28 @@ pkgs.mkShell {
 
     if [ -f pyproject.toml ] && [ -f uv.lock ]; then
       LOCK_HASH="$(cksum uv.lock | awk '{print $1 "-" $2}')"
-      STAMP_FILE=".venv/.portia_uv_lock_stamp"
-      if [ ! -x ".venv/bin/python" ] || [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null)" != "$LOCK_HASH" ]; then
-        echo "[portia nix-shell] Syncing pinned Python environment (.venv) from uv.lock..."
-        uv sync --locked --python "${pkgs.python3}/bin/python3"
-        echo "$LOCK_HASH" > "$STAMP_FILE"
+      venv="$PWD/.venv"
+      valid_venv() {
+        [ -x "$1/bin/python" ] && [ -f "$1/.portia_uv_lock_stamp" ] &&
+          [ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]
+      }
+      if ! valid_venv "$venv"; then
+        while IFS= read -r -d "" field; do
+          if [[ "$field" == 'worktree '* ]] && valid_venv "''${field#worktree }/.venv"; then
+            venv="''${field#worktree }/.venv"
+            break
+          fi
+        done < <(git worktree list --porcelain -z 2>/dev/null)
+        if ! valid_venv "$venv"; then
+          echo "[portia nix-shell] Syncing pinned Python environment (.venv) from uv.lock..."
+          UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python "${pkgs.python3}/bin/python3" || exit 1
+          echo "$LOCK_HASH" > "$venv/.portia_uv_lock_stamp"
+        fi
       fi
-      export PORTIA_PYTHON="$PWD/.venv/bin/python"
-      export VIRTUAL_ENV="$PWD/.venv"
-      export PATH="$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$PWD/.venv/bin:$PATH"
+      export PORTIA_PYTHON="$venv/bin/python"
+      export VIRTUAL_ENV="$venv"
+      export PATH="$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$venv/bin:$PATH"
+      export PYTHONPATH="$PWD/scripts:''${PYTHONPATH:-}"
     fi
 
     echo "[portia nix-shell] Ready (PORTIA_PYTHON=''${PORTIA_PYTHON:-python3})."

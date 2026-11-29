@@ -51,6 +51,8 @@ pub enum TraceVerdict {
         steps: usize,
         max_step_micros: u64,
         total_micros: u64,
+        max_step_items: usize,
+        max_lexer_cost: u64,
     },
     /// A token at `step_index` was disallowed by the grammar's token bitmask (or matcher already stopped).
     MaskRejectedAtStep {
@@ -116,6 +118,13 @@ pub enum GrammarHarnessError {
         input: String,
         actual_micros: u64,
         budget_micros: u64,
+    },
+
+    #[error("step mask used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
+    StepItemCeilingExceeded {
+        input: String,
+        actual_items: usize,
+        max_allowed_items: usize,
     },
 }
 

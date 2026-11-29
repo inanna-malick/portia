@@ -59,11 +59,11 @@ fn emit_capped_projection(
         let next = k + 1;
         let _ = writeln!(
             out,
-            "{prefix}ms_{k}\t: \",\" {sc_col} {prefix}ms_{next} | \",\" {agg_col} {prefix}mm_{next} | {from_sc_nt}"
+            "{prefix}ms_{k}\t: \",\" ( {sc_col} {prefix}ms_{next} | {agg_col} {prefix}mm_{next} ) | {from_sc_nt}"
         );
         let _ = writeln!(
             out,
-            "{prefix}ma_{k}\t: \",\" {agg_col} {prefix}ma_{next} | \",\" {sc_col} {prefix}mm_{next} | {from_agg_nt}"
+            "{prefix}ma_{k}\t: \",\" ( {agg_col} {prefix}ma_{next} | {sc_col} {prefix}mm_{next} ) | {from_agg_nt}"
         );
         if k >= 2 {
             let _ = writeln!(
@@ -301,23 +301,29 @@ pub(super) fn emit_integrated_join_mealy_select(
     for k in 1..MAX_SELECT_PROJECTION_COLS {
         let next = k + 1;
         let mut ms_b = vec![
-            format!("\",\" jn_sc_res_col {p}ms_{next}"),
-            format!("\",\" jn_agg_res_col {p}mm_{next}"),
+            format!("jn_sc_res_col {p}ms_{next}"),
+            format!("jn_agg_res_col {p}mm_{next}"),
         ];
         let mut ma_b = vec![
-            format!("\",\" jn_agg_res_col {p}ma_{next}"),
-            format!("\",\" jn_sc_res_col {p}mm_{next}"),
+            format!("jn_agg_res_col {p}ma_{next}"),
+            format!("jn_sc_res_col {p}mm_{next}"),
         ];
         for up in head_using_prefixes {
-            ms_b.push(format!("\",\" {up}only_col {up}{tag}ms_{next}"));
-            ms_b.push(format!("\",\" {up}only_agg {up}{tag}mm_{next}"));
-            ma_b.push(format!("\",\" {up}only_agg {up}{tag}ma_{next}"));
-            ma_b.push(format!("\",\" {up}only_col {up}{tag}mm_{next}"));
+            ms_b.push(format!("{up}only_col {up}{tag}ms_{next}"));
+            ms_b.push(format!("{up}only_agg {up}{tag}mm_{next}"));
+            ma_b.push(format!("{up}only_agg {up}{tag}ma_{next}"));
+            ma_b.push(format!("{up}only_col {up}{tag}mm_{next}"));
         }
-        ms_b.push(f_sc_u.clone());
-        ma_b.push(f_agg_u.clone());
-        let _ = writeln!(out, "{p}ms_{k}\t: {}", ms_b.join(" | "));
-        let _ = writeln!(out, "{p}ma_{k}\t: {}", ma_b.join(" | "));
+        let _ = writeln!(
+            out,
+            "{p}ms_{k}\t: \",\" ( {} ) | {f_sc_u}",
+            ms_b.join(" | ")
+        );
+        let _ = writeln!(
+            out,
+            "{p}ma_{k}\t: \",\" ( {} ) | {f_agg_u}",
+            ma_b.join(" | ")
+        );
 
         if k >= 2 {
             let mut mm_b = vec![format!("\",\" jn_res_col {p}mm_{next}")];
