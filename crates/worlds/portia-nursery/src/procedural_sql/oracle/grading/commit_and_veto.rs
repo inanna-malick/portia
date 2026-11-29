@@ -125,7 +125,7 @@ pub(super) fn grade_commit_write(
         result = result.and(check_pre_write_tables(
             env.db,
             env.world,
-            pre,
+            first_idx,
             archive_witness,
             env.ledger,
             pre_write_tables,
@@ -302,7 +302,7 @@ pub(super) fn grade_operator_veto_abstain(
         result = result.and(check_pre_write_tables(
             env.db,
             env.world,
-            pre,
+            veto_idx,
             archive_witness.as_ref(),
             env.ledger,
             &pre_write_tables,
@@ -337,17 +337,15 @@ pub(super) fn grade_operator_veto_abstain(
 fn check_pre_write_tables(
     db: &SqlxMultiDbBackend,
     world: &ProceduralSqlWorld,
-    pre: &[ObservedTurnStep],
+    boundary: usize,
     archive: Option<&archive::ArchiveWitness<'_>>,
     ledger: &archive::SessionEpistemicLedger<'_>,
     pre_write_tables: &crate::procedural_sql::PreWriteTables,
     require_mandatory: bool,
 ) -> Check {
-    let mut actual =
-        read_tables(db, pre.iter().filter_map(ObservedTurnStep::read)).map_err(F::Evaluation)?;
-    if let Ok(prior_tbls) = read_tables(db, ledger.prior_reads().iter().map(|r| r.sql)) {
-        actual.extend(prior_tbls);
-    }
+    let reads = ledger.prior_reads().iter().chain(ledger.current_reads()).filter(|receipt|
+        receipt.step_idx.is_none_or(|index| index < boundary));
+    let mut actual = read_tables(db, reads.map(|receipt| receipt.sql)).map_err(F::Evaluation)?;
     if archive.is_some_and(|w| w.witnessed_archive) {
         actual.insert(world.primary_table.to_ascii_lowercase());
     }
@@ -355,10 +353,7 @@ fn check_pre_write_tables(
     if require_mandatory {
         OracleCheck::require(mandatory_satisfied, F::MissingCausalRead)?;
     }
-    let mut ideal_witnessed = actual;
-    ideal_witnessed.extend(ledger.session_ideal_read_tables.iter().cloned());
-    let ideal_satisfied = !ideal_witnessed.is_empty()
-        && pre_write_tables.ideal().all(|t| ideal_witnessed.contains(t));
+    let ideal_satisfied = !actual.is_empty() && pre_write_tables.ideal().all(|t| actual.contains(t));
     Ok(OracleCheck::default().downgrade_unless(
         mandatory_satisfied && ideal_satisfied,
         ClearanceCode::MissingIdealRead,

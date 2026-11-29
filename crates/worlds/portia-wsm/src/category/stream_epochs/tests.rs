@@ -64,7 +64,7 @@ struct MockSwapExecutor {
     mounted_epoch: usize,
     mounted_snapshots: Vec<(PathBuf, String)>,
     fail_mount_on_call: Option<usize>,
-    last_tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
+    fail_eval_pair: Option<usize>,
     seen_current_during_mount_or_replay: Vec<Option<PathBuf>>,
     fresh_seen: BTreeSet<usize>,
 }
@@ -94,18 +94,19 @@ impl LiveTwinEpochExecutor for MockSwapExecutor {
         Ok(())
     }
 
-    fn evaluate_twin_seed(
-        &mut self,
-        _root_seed: u64,
-        pair_idx: usize,
-    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)> {
+    fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation> {
+        let pair_idx = twin.pair.root_id.root_index as usize;
+        ensure!(
+            self.fail_eval_pair != Some(pair_idx),
+            "failed evaluation of pair {pair_idx}"
+        );
         let is_fresh = self.fresh_seen.insert(pair_idx);
         if !is_fresh {
             // Anchor replay: `<run_dir>/current` must still point to parent epoch!
             self.seen_current_during_mount_or_replay
                 .push(fs::read_link(self.run_dir.join("current")).ok());
         }
-        self.last_tokens = Some((
+        let tokens = Some((
             TwinSideTokenIds {
                 prompt_token_ids: vec![10, 20, pair_idx as u32],
                 emitted_token_ids: vec![100, 151_645],
@@ -139,11 +140,10 @@ impl LiveTwinEpochExecutor for MockSwapExecutor {
                 }
             }
         }
-        Ok(res)
-    }
-
-    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
-        self.last_tokens.take()
+        Ok(TwinEvaluation {
+            verdict: res.1,
+            tokens,
+        })
     }
 }
 
@@ -233,8 +233,8 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: None,
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -298,8 +298,8 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: Some(watched_path.clone()),
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -365,8 +365,8 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         watch_path: Some(watched_path),
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: Some(0),
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -457,8 +457,8 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         watch_path: None,
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
+        fail_eval_pair: None,
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -621,4 +621,275 @@ fn wsm_astra_c5_calibration_fit_primary_vs_internal_fresh_independent_renderer_4
             report.min_side_4gram_overlap_rate() <= 0.01 && report.shared_4gram_jaccard() <= 0.005,
             "CalibrationFit (PrimaryCategoryRenderer) vs InternalFresh (IndependentAuthorRenderer) exceeded 4-gram overlap bound: {report:?}"
         );
+}
+
+fn resume_fixture(dir: &tempfile::TempDir) -> (EpochStreamConfig, MockSwapExecutor) {
+    let cfg = EpochStreamConfig {
+        run_dir: dir.path().into(),
+        seed: 17,
+        partition: CategoryPartition::InternalDev,
+        domain: Some(CategoryDomainKind::Reduction),
+        use_independent_renderer: false,
+        max_items: Some(2),
+        watch_cartridge: None,
+        max_anchor_replays_per_epoch: 2,
+    };
+    let exec = MockSwapExecutor {
+        run_dir: cfg.run_dir.clone(),
+        watch_path: None,
+        mounted_epoch: 0,
+        mounted_snapshots: vec![],
+        fail_eval_pair: None,
+        fail_mount_on_call: None,
+        seen_current_during_mount_or_replay: vec![],
+        fresh_seen: BTreeSet::new(),
+    };
+    (cfg, exec)
+}
+
+#[test]
+fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, mut exec) = resume_fixture(&dir);
+    run_unbounded_category_epoch_stream(&cfg, &mut exec).unwrap();
+    let epochs = dir.path().join("epochs");
+    let orphan = epochs.join("epoch_0008_stock000");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("results.jsonl"), "uncommitted").unwrap();
+    let scan = || EpochStreamDriver::new(cfg.clone());
+    let recovered = scan().unwrap();
+    assert_eq!(recovered.next_epoch_index, 9);
+    assert_eq!(recovered.resume_parent_epoch_index, Some(0));
+    assert_eq!(recovered.start_pair_idx, 2);
+    assert_eq!(recovered.resume_parent_anchors.len(), 2);
+    scan().unwrap().run(&mut exec).unwrap();
+    let committed = dir.path().join("current");
+    for name in ["results.jsonl", "anchor_replay.jsonl"] {
+        let path = committed.join(name);
+        let original = fs::read(&path).unwrap();
+        let first = original.split(|byte| *byte == b'\n').next().unwrap();
+        assert!(!first.is_empty());
+        for invalid in [b"{".as_slice(), &[0xff], br#"[7,"both_correct"]"#] {
+            fs::write(&path, [first, b"\n", invalid, b"\n", first].concat()).unwrap();
+            let err = format!("{:#}", scan().err().unwrap());
+            assert!(err.contains(&format!("{name}: line 2")), "{err}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(scan().err().unwrap().to_string().contains(name));
+        fs::write(path, original).unwrap();
+    }
+}
+
+#[test]
+fn category_resume_requires_the_original_domain_selection() {
+    for domain in [
+        None,
+        Some(CategoryDomainKind::Reduction),
+        Some(CategoryDomainKind::Discourse),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, mut exec) = resume_fixture(&dir);
+        config.domain = domain;
+        run_unbounded_category_epoch_stream(&config, &mut exec).unwrap();
+        EpochStreamDriver::new(config.clone()).unwrap();
+        for changed in [
+            None,
+            Some(CategoryDomainKind::Reduction),
+            Some(CategoryDomainKind::Discourse),
+        ] {
+            if changed != domain {
+                let err = EpochStreamDriver::new(EpochStreamConfig {
+                    domain: changed,
+                    ..config.clone()
+                })
+                .err()
+                .unwrap();
+                assert!(err.to_string().contains("domain_selection"), "{err}");
+            }
+        }
+        let path = dir.path().join("current/epoch_manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("domain_selection")
+            .unwrap();
+        fs::write(path, manifest.to_string()).unwrap();
+        assert!(EpochStreamDriver::new(config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("domain_selection"));
+    }
+}
+
+#[test]
+fn resume_rejects_misfiled_and_duplicate_committed_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    run_unbounded_category_epoch_stream(&config, &mut exec).unwrap();
+    let scan_error = || {
+        EpochStreamDriver::new(config.clone())
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let path = dir.path().join("current/epoch_manifest.json");
+    let original = fs::read(&path).unwrap();
+    for (key, value) in [
+        ("epoch_index", serde_json::json!(1)),
+        ("epoch_dir_name", serde_json::json!("epoch_0000_other")),
+    ] {
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest[key] = value;
+        fs::write(&path, manifest.to_string()).unwrap();
+        let err = scan_error();
+        assert!(
+            err.contains(key) && err.contains("epoch_manifest.json"),
+            "{err}"
+        );
+    }
+    fs::write(&path, &original).unwrap();
+    let duplicate = dir.path().join("epochs/epoch_0000_other");
+    fs::create_dir(&duplicate).unwrap();
+    let mut copy: EpochManifest = serde_json::from_slice(&original).unwrap();
+    copy.epoch_dir_name = "epoch_0000_other".into();
+    fs::write(
+        duplicate.join("epoch_manifest.json"),
+        serde_json::to_vec(&copy).unwrap(),
+    )
+    .unwrap();
+    assert!(scan_error().contains("duplicate committed epoch index 0"));
+}
+
+#[test]
+fn exhausted_cursors_fail_before_publishing_an_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config).unwrap();
+    driver.start_pair_idx = usize::MAX - 1;
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("pair index exhausted"));
+    driver.start_pair_idx = 0;
+    driver.next_epoch_index = usize::MAX;
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("epoch index exhausted"));
+    assert_eq!(fs::read_dir(dir.path().join("epochs")).unwrap().count(), 0);
+}
+
+#[test]
+fn cache_distinguishes_renderers_at_the_same_pair_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _) = resume_fixture(&dir);
+    let mut cache = TwinPairStreamCache::new();
+    let source = WsmWorldSource::Category;
+    let band = WordShellMagnitudeProfile::Mixed;
+    let first = cache
+        .get_or_generate_with_source(&config, source, band, 0)
+        .rendered
+        .clone();
+    config.use_independent_renderer = true;
+    let second = &cache
+        .get_or_generate_with_source(&config, source, band, 0)
+        .rendered;
+    assert_ne!(first.left.user_prompt, second.left.user_prompt);
+    assert_eq!(
+        *second,
+        generate_stream_twin_pair_with_source(&config, source, band, 0).rendered
+    );
+    config.use_independent_renderer = false;
+    assert_eq!(
+        first,
+        cache
+            .get_or_generate_with_source(&config, source, band, 0)
+            .rendered
+    );
+    assert_eq!(cache.generated_pair_count(), 2);
+}
+
+#[test]
+fn partial_epoch_requires_a_rescan_and_never_truncates_synced_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config.clone()).unwrap();
+    let mut stale = EpochStreamDriver::new(config.clone()).unwrap();
+    exec.fail_eval_pair = Some(1);
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("failed evaluation"));
+    let results = fs::canonicalize(dir.path().join("current/results.jsonl")).unwrap();
+    let original = fs::read_to_string(&results).unwrap();
+    assert_eq!(original.lines().count(), 1);
+    for existing in [&mut driver, &mut stale] {
+        assert!(existing
+            .run(&mut exec)
+            .unwrap_err()
+            .to_string()
+            .contains("rescan"));
+        assert_eq!(fs::read_to_string(&results).unwrap(), original);
+    }
+    exec.fail_eval_pair = None;
+    let mut resumed = EpochStreamDriver::new(config).unwrap();
+    assert_eq!(resumed.start_pair_idx, 1);
+    resumed.run(&mut exec).unwrap();
+    assert_eq!(fs::read_to_string(results).unwrap(), original);
+}
+
+#[test]
+fn resume_rejects_incomplete_records_and_fabricated_parent_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config.clone()).unwrap();
+    driver.run(&mut exec).unwrap();
+    let current = dir.path().join("current");
+    let check_row = |name, line, extra: serde_json::Value| {
+        let path = current.join(name);
+        let original = fs::read(&path).unwrap();
+        writeln!(
+            OpenOptions::new().append(true).open(&path).unwrap(),
+            "{extra}"
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            EpochStreamDriver::new(config.clone()).err().unwrap()
+        );
+        assert!(error.contains(&format!("{name}: line {line}")), "{error}");
+        fs::write(&path, original).unwrap();
+        error
+    };
+    assert!(check_row(
+        "results.jsonl",
+        3,
+        serde_json::json!({"pair_idx":2, "outcome_class":"both_correct"})
+    )
+    .contains("missing field"));
+    assert!(check_row(
+        "anchor_replay.jsonl",
+        1,
+        serde_json::json!({"pair_idx":2, "new_outcome":"both_correct"})
+    )
+    .contains("missing field"));
+    driver.run(&mut exec).unwrap();
+    let rows = fs::read_to_string(current.join("anchor_replay.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    for (field, value, why) in [
+        ("seed", 987, "seed"),
+        ("epoch_index", 9, "epoch"),
+        ("parent_epoch_index", 2, "parent"),
+        ("pair_idx", 2, "no matching parent evaluation"),
+    ] {
+        let mut record = first.clone();
+        record[field] = value.into();
+        assert!(check_row("anchor_replay.jsonl", rows.lines().count() + 1, record).contains(why));
+    }
 }

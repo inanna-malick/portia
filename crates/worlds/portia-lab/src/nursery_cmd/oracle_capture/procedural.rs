@@ -366,7 +366,7 @@ pub(super) fn harvest_single_procedural_node(
     node_id: usize,
 ) -> Result<()> {
     harvester.active_trajectory_id = tree.episode_index as u32;
-    let lineage = tree.lineage_to(node_id);
+    let lineage = tree.lineage_to(node_id)?;
     let Some((&target, ancestors)) = lineage.split_last() else {
         bail!("node_id {node_id} missing from calibration tree {}", tree.tree_id);
     };

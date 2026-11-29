@@ -1,5 +1,4 @@
 use super::*;
-use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 
 pub(super) struct ToolTurn<'a> {
     pub(super) actor_id: &'a ActorNodeId,
@@ -7,7 +6,6 @@ pub(super) struct ToolTurn<'a> {
     pub(super) turn_id: TurnId,
     pub(super) pre_snap: &'a Option<SnapshotId>,
     pub(super) completed: &'a CompletedRelayTurn<InklingExoIsaProtocol>,
-    pub(super) raw_deflated_intervention: &'a Option<ExoDeflatedTurnInterventionSpec>,
     pub(super) pre_posture: WorktreePosture,
 }
 
@@ -36,7 +34,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             turn_id,
             pre_snap,
             completed,
-            raw_deflated_intervention,
             pre_posture,
         } = turn;
         let channel = completed.mode;
@@ -107,7 +104,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             },
                             |txt| bpe_enc.encode_plain(txt),
                         );
-                        match eval_res {
+                        match eval_res.and_then(|after| {
+                            let plan = cold_replay::plan_fold_splice(&before_tree, &after)?;
+                            Ok((after, plan))
+                        }) {
                             Err(err) => (
                                 Some(call_val),
                                 ExoToolOutcome::ModelError {
@@ -115,9 +115,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     error: err,
                                 },
                             ),
-                            Ok(mut after_tree) => {
-                                let splice_plan =
-                                    compute_collar4_splice_plan(&before_tree, &after_tree);
+                            Ok((mut after_tree, splice_plan)) => {
                                 let fold_snap =
                                     SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"));
                                 let bank_policy = worker.bank_resolution_policy();
@@ -186,7 +184,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .ok_or_else(|| SchedulerError::UnknownActor {
                         actor: actor_id.clone(),
                     })?;
-                let result = match validate_rewind_refresh_pins(&before_tree) {
+                let result = match validate_rewind(&before_tree, rewind_req.to_turn) {
                     Ok(()) => {
                         self.unfinished_rewind = Some((actor_id.clone(), rewind_req.to_turn));
                         execute_exo_tool_call(&mut self.sandbox, turn_id, &call_val).await?
@@ -225,7 +223,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             None,
                             Some(rewind_snap.clone()),
                             completed,
-                            raw_deflated_intervention.clone(),
+                            None,
                             Some(call_val.clone()),
                             ok_out.clone(),
                             bpe_enc.as_ref(),
@@ -514,6 +512,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
 #[tokio::test]
 async fn rewind_reports_pin_missing_from_restored_checkpoint() {
+    check_deflated_rewind(false).await;
+}
+
+#[tokio::test]
+async fn rewind_rejects_a_retained_intervention_before_sandbox_mutation() {
+    check_deflated_rewind(true).await;
+}
+
+#[cfg(test)]
+async fn check_deflated_rewind(retained_intervention: bool) {
+    use crate::scheduler::engine::tests::replay::test_intervention;
     use crate::dom::algebra::build_pinned_file_excerpt;
     use crate::scheduler::boot::read_pin_excerpt;
     use crate::scheduler::engine::tests::{attach_test_sandbox, build_span_output, init_tiny_git_repo, ResumeProbeWorker};
@@ -530,8 +539,13 @@ async fn rewind_reports_pin_missing_from_restored_checkpoint() {
     ).await.unwrap();
     std::fs::write(tmp.path().join("test_checkpoint.py"),
         "import unittest\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n def test_src(self):\n  self.assertTrue(Path('src/lib.rs').is_file())\n").unwrap();
-    worker.scripted_turns.push(build_span_output(&encoder, ExoChannel::Commit,
-        r#"{"message":"seal tests","verify_cmd":["python3","-m","unittest","test_checkpoint"]}"#));
+    let mut commit = build_span_output(
+        &encoder,
+        ExoChannel::Commit,
+        r#"{"message":"seal tests","verify_cmd":["python3","-m","unittest","test_checkpoint"]}"#,
+    );
+    commit.deflated_intervention = retained_intervention.then(test_intervention);
+    worker.scripted_turns.push(commit);
     scheduler.step_next_turn(&mut worker).await.unwrap();
     assert!(scheduler.sandbox.checkpoints().contains_key(&TurnId(0)));
 
@@ -545,20 +559,67 @@ async fn rewind_reports_pin_missing_from_restored_checkpoint() {
     for span in flatten_token_tape(&pin).spans {
         worker.prefill_token_batches(span.bank, span.pen, &[span.token_ids], KvPrefillDisposition::AppendIntraTurnKv).unwrap();
     }
-    scheduler.nodes.get_mut(&root).unwrap().episode.context_tree.children.push(pin);
-    worker.scripted_turns.push(build_span_output(&encoder, ExoChannel::Rewind,
-        r#"{"to_turn":"t0","lesson":"discard transient file"}"#));
+    scheduler
+        .nodes
+        .get_mut(&root)
+        .unwrap()
+        .episode
+        .context_tree
+        .children
+        .push(pin);
+    let mut rewind = build_span_output(
+        &encoder,
+        ExoChannel::Rewind,
+        r#"{"to_turn":"t0","lesson":"discard transient file"}"#,
+    );
+    rewind.deflated_intervention = Some(test_intervention());
+    worker.scripted_turns.push(rewind);
     scheduler.step_next_turn(&mut worker).await.unwrap();
 
+    let tree = &scheduler.node(&root).unwrap().episode.context_tree;
+    let children = &tree.children;
+    let ContextNode::TurnRecord(rec) = &children.last().unwrap().label else {
+        panic!("missing Rewind receipt");
+    };
+    if retained_intervention {
+        assert!(
+            matches!(&rec.outcome, ExoToolOutcome::ModelError {channel: ExoChannel::Rewind, error: ModelVisibleToolError::IllegalToolCall {detail, ..}} if detail.contains("deflation intervention"))
+        );
+        assert!(rec.deflated_intervention.is_some());
+        assert!(tmp.path().join(transient).is_file());
+        assert!(scheduler.unfinished_rewind.is_none());
+        return;
+    }
+    assert!(rec.deflated_intervention.is_none());
     assert!(!tmp.path().join(transient).exists());
-    let children = &scheduler.node(&root).unwrap().episode.context_tree.children;
-    assert!(!children.iter().any(|child| matches!(&child.label, ContextNode::PinnedFileExcerpt { .. })));
-    let ContextNode::TurnRecord(rec) = &children.last().unwrap().label else { panic!("missing Rewind receipt"); };
-    assert!(matches!(rec.outcome, ExoToolOutcome::Ok { channel: ExoChannel::Rewind, .. }));
+    assert!(!children
+        .iter()
+        .any(|child| matches!(&child.label, ContextNode::PinnedFileExcerpt { .. })));
+    assert!(matches!(
+        rec.outcome,
+        ExoToolOutcome::Ok {
+            channel: ExoChannel::Rewind,
+            ..
+        }
+    ));
     assert!(rec.obs_wire_text.contains("rewound workspace to t0"));
-    assert!(rec.obs_wire_text.contains(&format!("dropped pin {transient:?}: file or directory not found")));
-    assert_eq!(rec.obs_tokens, FramedWireTokens::frame_role_text(
-        ExoRoleEnvelope::Tool, &encoder.encode_plain(&rec.obs_wire_text).unwrap()));
+    assert!(rec.obs_wire_text.contains(&format!(
+        "dropped pin {transient:?}: file or directory not found"
+    )));
+    assert_eq!(
+        rec.obs_tokens,
+        FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::Tool,
+            &encoder.encode_plain(&rec.obs_wire_text).unwrap()
+        )
+    );
+    let mut cold = ResumeProbeWorker::default();
+    cold.select_kv_slot("root");
+    let end = cold_replay_context_tree_on_selected_slot(&mut cold, tree).unwrap();
+    assert_eq!(end, worker.slot_tokens["root"].len());
+    assert_eq!(cold.slot_tokens["root"], worker.slot_tokens["root"]);
+    assert_eq!(cold.interventions, worker.interventions);
+    assert!(cold.interventions.is_empty());
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use portia_core::exo::{
     INKLING_COLLAR_TOKENS, TOK_END_MESSAGE,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame};
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord};
 use portia_core::{CartridgeBank, ExoRoleStance, PenOwner};
 use serde::{Deserialize, Serialize};
@@ -115,12 +116,20 @@ pub struct Collar4SplicePlan {
     pub tokens_saved: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DeflatedAction {
+    pub segments: std::ops::Range<usize>,
+    pub intervention: ExoDeflatedTurnInterventionSpec,
+    pub turn_id: crate::types::TurnId,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LinearizedDom {
     /// Non-empty atomic `(bank, pen, token_ids)` spans in pre-order DFS.
     pub segments: Vec<ReplaySuffixSpan>,
     /// Recorded `(segment_boundary_index, SnapshotId)` pairs (`0 <= idx <= segments.len()`).
     pub checkpoints: Vec<(usize, SnapshotId)>,
+    pub deflated_actions: Vec<DeflatedAction>,
 }
 
 impl LinearizedDom {
@@ -137,6 +146,11 @@ impl LinearizedDom {
     fn append(&mut self, other: Self) {
         let base = self.segments.len();
         self.segments.extend(other.segments);
+        self.deflated_actions
+            .extend(other.deflated_actions.into_iter().map(|mut action| {
+                action.segments = base + action.segments.start..base + action.segments.end;
+                action
+            }));
         for (idx, snap) in other.checkpoints {
             self.checkpoints.push((base + idx, snap));
         }
@@ -257,6 +271,13 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
                     for sp in &rec.action_spans {
                         cur.push_segment(sp.bank, sp.pen, &sp.token_ids);
                     }
+                }
+                if let Some(intervention) = rec.deflated_intervention {
+                    cur.deflated_actions.push(DeflatedAction {
+                        segments: 0..cur.segments.len(),
+                        intervention,
+                        turn_id: rec.turn_id,
+                    });
                 }
                 cur.push_segment(
                     rec.obs_bank,

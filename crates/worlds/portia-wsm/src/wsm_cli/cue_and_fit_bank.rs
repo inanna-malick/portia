@@ -610,7 +610,6 @@ for line in sys.stdin:
             "Qwen/Qwen3-0.6B",
             "Qwen/Qwen3-0.6B".into(),
             CategoryPartition::InternalDev,
-            false,
             None,
             CartridgeBank::Base,
             None,

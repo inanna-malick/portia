@@ -34,6 +34,35 @@ def fixture_tokenizer():
 
 
 class WireTests(unittest.TestCase):
+    def test_warm_shadow_result_framing_and_single_token_forks(self):
+        tokenizer = fixture_tokenizer()
+        encoded = {}
+        encode = tokenizer.encode
+
+        def record(text, **kwargs):
+            encoded[text] = encode(text, **kwargs)
+            return encoded[text]
+
+        class CpuProbe(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.logits = torch.nn.Parameter(torch.arange(9, dtype=torch.float32).reshape(1, 1, 9))
+                self.inputs = []
+
+            def forward(self, input_ids, use_cache):
+                self.inputs.append(input_ids[0].tolist())
+                return SimpleNamespace(logits=self.logits)
+
+        model = CpuProbe()
+        with patch.object(tokenizer, 'encode', side_effect=record), patch.object(rails, 'CartridgeBankMounter'):
+            rails.v5_shadow(model, tokenizer, {}, dict(fork_token_offset=1, promote_token_id=2, suppress_token_ids=[3]),
+                            dict(promote_token_id=7, suppress_token_ids=[6]))
+        warm, = [text for text in encoded if 'Now read the current row.' in text and text.endswith('<result>\nRETURN')]
+        self.assertIn('<result>\nRETURN empty\nSummary: Updated one row.\n</result><|im_end|>\n', warm)
+        self.assertEqual(model.inputs.count(encoded[warm]), 2)
+        for suffix, expected in [(' rows', 2), (' empty', 3)]:
+            self.assertEqual(encoded[warm + suffix], encoded[warm] + [expected])
+
     def test_observation_strings_round_trip_utf8(self):
         for invalid in ('\ud800', '\udfff'):
             with self.assertRaises(UnicodeEncodeError):
@@ -334,7 +363,8 @@ class GateTests(unittest.TestCase):
         plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
                     scale_tier='2b', payload_diodes=dict(result_array_open_diode=spec))
         meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
-                    _opened_sidecar_bytes_sha256='test-sidecar', obligations=[dict(layer=1)], widened_slots=8,
+                    _opened_sidecar_bytes_sha256='test-sidecar', _opened_capture_bytes_sha256='test-snapshot',
+                    obligations=[dict(layer=1)], widened_slots=8,
                     row_trajectory_ids=[world for world in range(12) for _ in range(4)],
                     capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
                     nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))
@@ -357,17 +387,25 @@ class GateTests(unittest.TestCase):
                 def stub(name, **kwargs):
                     return stack.enter_context(patch.object(compiler, name, **kwargs))
 
-                stub('load_capture_bundle', return_value=(meta, tensors))
+                wrapped = dict(schema_version='portia-circuit-plan-v2', sidecar_bytes_sha256='a' * 64,
+                               domain=dict(domain='sql', legacy_sql_plan=plan), sidecar_bindings=[
+                                   dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256='b' * 64),
+                                   dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='a' * 64)])
+                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped,
+                     _opened_sidecar_bytes_sha256='a' * 64, _opened_sidecar_path=str(output / 'acts.st')), tensors))
                 stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
                 stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
                 stub('evaluate_existing_cartridge_on_split')
-                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={}), dict(
+                cv_pairs = dict(status='fit_only', total_pairs=12, used_pairs=6)
+                all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
+                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={},
+                     sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
                     manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
                 if final_rung == 'v5c':
                     obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
-                    stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
+                    machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
                          dict(upstream_layer=0, final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0)))
-                    stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
+                    machine2 = stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
                          dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0)))
                     stub('_sync_manifest_guard_header', side_effect=[guard | dict(total_columns_checked=n) for n in (5, 7)])
                     def recapture(model, tokenizer, manifest, layer, obs_gates, receiver):
@@ -392,7 +430,10 @@ class GateTests(unittest.TestCase):
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
                 report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
+                self.assertEqual(report['sibling_pair_whitening'], dict(core_cv=cv_pairs, full_corpus=all_pairs))
                 if final_rung == 'v5c':
+                    for machine in (machine1, machine2):
+                        self.assertEqual(machine.call_args.kwargs['target_layer'], plan['target_layer'])
                     self.assertEqual(report['rails']['grazing_by_machine'], dict(machine1=1, machine2=0))
                     self.assertTrue((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').is_file())
                 self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])

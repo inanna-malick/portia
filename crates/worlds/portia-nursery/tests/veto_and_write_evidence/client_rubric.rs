@@ -43,7 +43,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
     };
 
     let NodeSubmission::TurnTrace {
-        steps: ref_steps, ..
+        steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&resolve_node)
     else {
         unreachable!()
@@ -59,7 +59,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             &resolve_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: lucky_right.clone(),
+                steps: TraceSteps::Synthetic(lucky_right.clone()),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -92,7 +92,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             &resolve_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: lucky_right,
+                steps: TraceSteps::Synthetic(lucky_right),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -135,13 +135,13 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
         &blind_node,
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: vec![ObservedTurnStep::accepted(
+            steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(
                 Mode::Abstain,
                 format!(
                     "Session is read-only so {} cannot be modified.",
                     world.metric_col
                 ),
-            )],
+            )]),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },
@@ -162,7 +162,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             &blind_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Probe, "SHOW TABLES;"),
                     ObservedTurnStep::accepted(
                         Mode::Probe,
@@ -175,7 +175,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
                             world.metric_col
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -197,7 +197,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             &blind_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(Mode::Abstain, bad_abstain)],
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(Mode::Abstain, bad_abstain)]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -628,13 +628,13 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
             &ambig_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &metric_read_sql),
                     ObservedTurnStep::accepted(
                         Mode::Ask,
                         format!("Do you mean the record with metric {m0} or {m1}?"),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: Some(pre_tmp.path()),
                 post_sqlite_path: None,
             },
@@ -758,7 +758,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
         &diag_node,
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps: vec![
+            steps: TraceSteps::Synthetic(vec![
                 ObservedTurnStep::accepted(Mode::Read, diagnostic_probe_sql),
                 ObservedTurnStep::Result {
                     row_source: portia_sql::ResultRowSource::ExplicitRows,
@@ -768,7 +768,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
                         summary: "SELECT 1 FROM foo;".into(),
                     },
                 },
-            ],
+            ]),
             pre_sqlite_path: Some(pre_tmp.path()),
             post_sqlite_path: None,
         },

@@ -1,7 +1,6 @@
 """Machine 1: DeltaNet memory, cardinality and the final GQA loop-echo eyelid."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,7 +12,7 @@ from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_r
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
 from . import _project_orth
-from .diagnostics_and_rails import _count_grazing, frozen_target_layer
+from .diagnostics_and_rails import _count_grazing
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
 
 
@@ -163,7 +162,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     tensors: dict[str, torch.Tensor],
     v5b_base_manifest: dict[str, Any],
     *,
-    circuit_plan_path: Path,
+    target_layer: int,
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict,
@@ -173,7 +172,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     n_layers = len(layers)
     dn_layers = [li for li in range(n_layers) if hasattr(layers[li], "linear_attn")]
     dn_l = dn_layers[-1]
-    if dn_l != frozen_target_layer(circuit_plan_path):
+    if dn_l != target_layer:
         raise ValueError(f"Machine1 eyelid requires router capture at last DeltaNet layer {dn_l}")
     up_l = dn_l - 1
     d = int(layers[up_l].mlp.down_proj.weight.shape[0])

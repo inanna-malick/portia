@@ -356,7 +356,12 @@ pub fn is_qwen3_base_model(model: &str, model_family: Option<&str>) -> bool {
                 Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
                 Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
                 Some(serde_json::Value::Object(obj)) => !obj.is_empty(),
-                _ => false,
+                Some(
+                    serde_json::Value::Null
+                    | serde_json::Value::Bool(_)
+                    | serde_json::Value::Number(_),
+                )
+                | None => false,
             };
             return !has_chat_template;
         }
@@ -481,7 +486,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 register_mux,
                 register_mux_sha256,
             )?
-            .with_world_source(parsed_world_source, parsed_magnitude_band)?
             .with_tensor_vm_bundle_dir(tensor_vm_bundle_dir)?;
             let transitions = run_unbounded_category_epoch_stream_with_source(
                 &config,

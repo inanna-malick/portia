@@ -73,6 +73,15 @@ pub struct WireVisiblePage {
 }
 
 impl WireVisiblePage {
+    /// Compare a replay at the recorded visibility boundary, not at a fresh execution budget.
+    pub(super) fn within_observation(mut self, observed: &Self) -> Self {
+        if observed.rows_truncated && self.relation.rows.len() > observed.relation.rows.len() {
+            self.relation.rows.truncate(observed.relation.rows.len());
+            self.rows_truncated = true;
+        }
+        self
+    }
+
     /// Two `<tool_response>` pages are indistinguishable on the model wire when their truncation
     /// bit and visible rows match (note: `0`-row JSON `ReadOk` omits column headers unless
     /// duplicate columns were projected).
@@ -120,7 +129,7 @@ pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<
     Ok(TypedRelation { columns, rows })
 }
 
-fn project_wire_page_from_raw(
+pub(super) fn project_wire_page_from_raw(
     raw_columns: &[String],
     raw_rows: &[Vec<serde_json::Value>],
     has_more_rows: bool,
@@ -145,7 +154,7 @@ fn project_wire_page_from_raw(
 /// Project a `Mode::Read` query result through the exact `<tool_response>` row (`50`), cell, and
 /// byte (`16 KiB`) caps together with its `rows_truncated` wire bit.
 pub(super) fn truncated_wire_page(
-    result: portia_sql::ReadonlyQueryOutcome,
+    result: &portia_sql::ReadonlyQueryOutcome,
 ) -> Result<Option<WireVisiblePage>> {
     if result.completeness().is_aborted_before_first_row() { return Ok(None); }
     project_wire_page_from_raw(

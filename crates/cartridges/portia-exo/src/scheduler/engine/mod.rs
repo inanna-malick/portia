@@ -22,16 +22,15 @@ pub use self::telemetry_and_basis::{
     top5_opcode_logits_from_map, ActorTurnStreamRecord, ExoTurnAnchorTelemetry, PenSpanWindow,
 };
 
+pub use self::cold_replay::{cold_replay_context_tree_on_selected_slot, tree_has_any_deflated_turn};
 use self::cold_replay::{
-    coalesce_replay_spans, cold_replay_context_tree_on_selected_slot,
-    infer_goal_clause_spans_if_empty, initial_replay_tape_for_episode,
-    prefill_replay_span_or_fallback, slice_replay_spans_from_token_offset,
-    tree_has_deflated_turn_from_offset, PreparedActorTurn,
+    infer_goal_clause_spans_if_empty, initial_replay_tape_for_episode, prefill_replay_span,
+    slice_replay_spans_from_token_offset, PreparedActorTurn,
 };
 use self::turn_and_mailbox::{
     build_pen_span_windows, build_turn_record_for_completed, format_mailbox_envelope,
     format_recoverable_fork_error, revalidate_posture, rewind_tree_to_turn_in_sandbox,
-    validate_rewind_refresh_pins,
+    validate_rewind,
 };
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
@@ -48,7 +47,7 @@ use crate::automaton::{
     parse_channel_payload, ExoEpisodeState, ExoTransitionEvent, SessionAccessMode, WorktreePosture,
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
-use crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot;
+use crate::dom::snapshot_cursor::{coalesce_replay_spans, stamp_tail_post_replay_snapshot};
 use crate::dom::{
     compute_collar4_splice_plan, compute_resolved_snapshot_replay_plan,
     compute_resolved_token_tape_prefix_sha256, evaluate_fold_program, flatten_token_tape,

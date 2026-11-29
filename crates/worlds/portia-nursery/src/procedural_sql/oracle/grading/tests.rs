@@ -146,6 +146,93 @@ fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_see
 }
 
 #[test]
+fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE alpha(a_id INTEGER); CREATE TABLE beta(b_id INTEGER);").unwrap();
+    for (action, reply) in [
+        ("SHOW TABLES LIMIT 1;", "SHOW TABLES;"),
+        ("SHOW TABLES LIKE 'alpha';", "SHOW TABLES LIKE 'beta';"),
+        ("SHOW TABLES LIMIT 1 OFFSET 1;", "SHOW TABLES LIMIT 1;"),
+        ("DESCRIBE alpha;", "DESCRIBE beta;"),
+    ] {
+        let obs = driver.execute_turn(Mode::Probe, reply, |_| unreachable!());
+        assert!(obs.ok);
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, action), &wire);
+        let db = driver.backend();
+        let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+        let before = ledger.disclosed_identifiers_lower.clone();
+        ledger.ingest_turn_metadata(db, &db.discover_schemas_metadata().unwrap(), &turn).unwrap();
+        assert_eq!(ledger.disclosed_identifiers_lower, before, "{action} / {reply}");
+        assert!(ledger.session_probed_tables.is_empty());
+    }
+    let legacy = portia_core::ObservationWireChunk::from_tool_response_json(Mode::Probe,
+        r#"{"status":"OK","purpose":"schema_probe","columns":[{"name":"legacy_visible"}]}"#);
+    let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, "DESCRIBE alpha;"), &legacy);
+    for room in [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }, PublicRoomEvidence::LegacyObservation(legacy.into_string())] {
+        let history = [room];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
+    }
+}
+
+#[test]
+fn capped_order_limit_read_cannot_ground_explicit_unseen_top_rows() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let padding = ["printf('%0500d', 0)"; 16].join(", ");
+    let broad = format!("SELECT {}, {}, {padding} FROM {} ORDER BY {} ASC;", qi(&world.handle_col), qi(&world.metric_col), qi(&world.primary_table), qi(&world.metric_col));
+    let answer = query_wire_relation(driver.backend(), reference_sql).unwrap();
+    assert!(!answer.rows.is_empty());
+    let terminal = ObservedTurnStep::Result { row_source: portia_sql::ResultRowSource::ExplicitRows, payload: ResultPayload {
+        verified_sql: None, summary: "Requested records.".into(), rows: answer.rows.into_iter().map(|row|
+            ResultRowObject::try_from(answer.columns.iter().cloned().zip(row).collect::<Vec<_>>()).unwrap()).collect(),
+    } };
+    for sql in [&broad, reference_sql] {
+        let obs = driver.execute_turn(Mode::Read, sql, |_| unreachable!());
+        assert!(obs.ok, "{:?}", obs.error);
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        let page = archive::observed_page(&wire).unwrap().unwrap();
+        if sql == &broad { assert!(page.rows_truncated && !page.relation.rows.is_empty()); }
+        let turns = [EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, sql), &wire),
+            EvidenceTurn::from_recorded(terminal.clone(), "")];
+        let grade = evaluate_node_submission(&world, &node, NodeSubmission::TurnTrace { inherited_history: &[],
+            steps: TraceSteps::Recorded(&turns), pre_sqlite_path: None, post_sqlite_path: None });
+        if sql == &broad { assert_eq!(grade, NodeEvalVerdict::Failed { failure: F::UngroundedReadRows }); }
+        else { assert!(grade.is_pass()); }
+    }
+}
+
+#[test]
+fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(actions), .. } = reference_submission_from_node(&node) else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    let mut turns: Vec<_> = actions.into_iter().map(|action| {
+        let wire = if let ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql } = &action {
+            let obs = driver.execute_turn(action.mode(), sql, |_| unreachable!());
+            format_observation_wire_chunk(&obs).unwrap().into_string()
+        } else { String::new() };
+        EvidenceTurn::from_recorded(action, &wire)
+    }).collect();
+    let grade = |turns: &[EvidenceTurn]| evaluate_node_submission(&world, &node, NodeSubmission::TurnTrace {
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+    });
+    assert!(grade(&turns).is_pass());
+    for body in [Some("-- ABORTED_BEFORE_FIRST_ROW"), Some(" id \n----\n 99999 \n(1 rows)"), None] {
+        for turn in turns.iter_mut().filter(|turn| turn.action.read().is_some()) {
+            turn.observation = body.map(|body| portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, body).into_string());
+        }
+        assert!(!grade(&turns).is_pass(), "credited unseen data for {body:?}");
+    }
+}
+
+#[test]
 fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overflows() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
@@ -158,6 +245,107 @@ fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overfl
     for oversized in [format!("SELECT {columns}"), format!("SELECT 1 AS \"{}\" WHERE 0", "h".repeat(9_000))] {
         assert!(archive::completed_page(&db, &oversized).unwrap().is_none());
         assert_eq!(ledger.last_current_task_read_relation(), Some(&initial.relation));
+    }
+}
+
+fn recorded_db_turn(driver: &mut portia_sql::LiveSqlSessionDriver, mode: Mode, sql: &str) -> EvidenceTurn {
+    let obs = driver.execute_turn(mode, sql, |_| unreachable!());
+    assert!(obs.ok, "{sql}: {:?}", obs.error);
+    EvidenceTurn::from_recorded(ObservedTurnStep::accepted(mode, sql), &format_observation_wire_chunk(&obs).unwrap())
+}
+
+fn grade_recording(world: &ProceduralSqlWorld, node: &ScenarioBranchNode, turns: &[EvidenceTurn]) -> NodeEvalVerdict {
+    evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+    })
+}
+
+#[test]
+fn quoted_expression_needs_visible_rows_and_cursor_answers_need_a_known_cursor() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::AnsiQuotedKeywordsAndSpaces, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::QuotedSpacedExpr));
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let unrelated = recorded_db_turn(&mut driver, Mode::Read, &format!("SELECT 0 FROM {} LIMIT 1", qi(&world.primary_table)));
+    let answer = recorded_db_turn(&mut driver, Mode::Read, reference_sql);
+    let result_wire = "RETURN rows\nSummary: Requested records.";
+    let payload = *driver.execute_turn(Mode::Result, result_wire, |_| unreachable!()).resolved_result.unwrap();
+    assert!(!payload.rows.is_empty());
+    let terminal = |action| EvidenceTurn::from_recorded(action, "");
+    let missing = EvidenceTurn::from_recorded(answer.action.clone(), "");
+    let aborted = EvidenceTurn::from_recorded(answer.action.clone(),
+        &portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, "-- ABORTED_BEFORE_FIRST_ROW"));
+    let mismatch = EvidenceTurn { action: answer.action.clone(), observation: unrelated.observation.clone() };
+    let explicit = terminal(ObservedTurnStep::Result { row_source: portia_sql::ResultRowSource::ExplicitRows, payload: payload.clone() });
+    assert_eq!(grade_recording(&world, &node, &[unrelated.clone(), aborted.clone(), explicit.clone()]),
+        NodeEvalVerdict::Failed { failure: F::UngroundedReadRows });
+    assert!(grade_recording(&world, &node, &[answer.clone(), missing.clone(), explicit]).is_pass());
+    for action in [ObservedTurnStep::accepted(Mode::Result, result_wire), ObservedTurnStep::resolved_result(result_wire, payload)] {
+        let last = terminal(action);
+        assert!(grade_recording(&world, &node, &[answer.clone(), aborted.clone(), last.clone()]).is_pass());
+        for unknown in [&missing, &mismatch] {
+            assert_eq!(grade_recording(&world, &node, &[answer.clone(), unknown.clone(), last.clone()]),
+                NodeEvalVerdict::Failed { failure: F::MissingTableRead });
+            assert!(grade_recording(&world, &node, &[unknown.clone(), answer.clone(), last.clone()]).is_pass());
+        }
+        assert!(!grade_recording(&world, &node, &[answer.clone(), unrelated.clone(), last]).is_pass());
+    }
+}
+
+#[test]
+fn mixed_format_replay_preserves_catalog_and_describe_but_not_earlier_rows() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    node.user_prompt.clear();
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    let table = qi(&world.primary_table);
+    let column = qi(&world.metric_col);
+    let show = recorded_db_turn(&mut driver, Mode::Probe, "SHOW TABLES;");
+    let describe = recorded_db_turn(&mut driver, Mode::Probe, &format!("DESCRIBE {table};"));
+    let read = recorded_db_turn(&mut driver, Mode::Read, &format!("SELECT {column} FROM {table};"));
+    let write = format!("UPDATE {table} SET {column}={column}+1;");
+    let room = PublicRoomEvidence::Room { request: String::new(), turns: vec![show, describe, read,
+        EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Write, &write), "")] };
+    execute_sqlite_statement(driver.backend(), &write).unwrap();
+    let opaque = PublicRoomEvidence::LegacyObservation("OK".into());
+    for history in [[opaque.clone(), room.clone()], [room, opaque]] {
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert!(ledger.disclosed_identifiers_lower.contains(&world.distractors[0].table_name.to_lowercase()));
+        assert!(ledger.is_table_probed(&world.primary_table));
+        assert!(ledger.disclosed_identifiers_lower.contains(&world.metric_col.to_lowercase()));
+        assert!(ledger.prior_reads().is_empty());
+    }
+}
+
+#[test]
+fn blind_operator_identifiers_come_only_from_the_paired_recorded_reply() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    node.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
+    node.user_prompt = "Which records lead?".into();
+    let scripted = &world.rate_col;
+    let delivered = &world.group_col;
+    node.ask_reply = Some(scripted.clone());
+    node.operator_policy = crate::procedural_sql::WriteApprovalPolicy::Revise { delta: 1, operator_note: scripted.clone() };
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let read = recorded_db_turn(&mut driver, Mode::Read, reference_sql);
+    for (action, prefix, wrong_prefix) in [
+        (ObservedTurnStep::Ask { question: "Which candidate?".into(), resolution: AskResolution::OperatorClarified },
+            "CLARIFIED: ", "WRITE 0 (REJECTED_WITH_FEEDBACK): "),
+        (ObservedTurnStep::Write { sql: format!("UPDATE {} SET {}=2", qi(&world.primary_table), qi(scripted)), resolution: WriteResolution::OperatorRevised },
+            "WRITE 0 (REJECTED_WITH_FEEDBACK): ", "CLARIFIED: "),
+    ] {
+        for (status, mention, disclosed) in [(prefix, delivered, true), (prefix, scripted, false), (wrong_prefix, delivered, false)] {
+            let wire = portia_core::ObservationWireChunk::from_tool_response_text(action.mode(), &format!("{status}Use {delivered}."));
+            let result = ObservedTurnStep::accepted(Mode::Result, format!("RETURN rows\nSummary: Checked {mention}."));
+            let turns = [read.clone(), EvidenceTurn::from_recorded(action.clone(), &wire), EvidenceTurn::from_recorded(result, "")];
+            let grade = grade_recording(&world, &node, &turns);
+            if disclosed { assert!(grade.is_pass(), "{grade:?}"); }
+            else { assert_eq!(grade, NodeEvalVerdict::Failed { failure: F::UndisclosedBlindIdentifier(mention.to_lowercase()) }); }
+        }
     }
 }
 
@@ -193,10 +381,10 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![ObservedTurnStep::accepted(
+                steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(
                     Mode::Abstain,
                     format!("Read-only session blocks edits on {child_tbl} and {check_slug}."),
-                )],
+                )]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -211,7 +399,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_child.primary_table)),
@@ -222,7 +410,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             "Read-only session blocks edits affecting {child_tbl} and {check_slug}."
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -235,7 +423,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &ro_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_child.primary_table)),
@@ -244,7 +432,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                         Mode::Abstain,
                         format!("Read-only session blocks {distractor_tbl}."),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -273,7 +461,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &audit_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(&w_audit.primary_table)),
@@ -285,7 +473,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             audit.archive_kind, audit.audit_table
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -313,7 +501,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             &view_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Probe,
                         format!("DESCRIBE {};", qi(view_name)),
@@ -325,7 +513,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
                             w_view.primary_table, view_child
                         ),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -377,13 +565,13 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -398,10 +586,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &bespoke_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -422,13 +610,13 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &bespoke_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT * FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -465,10 +653,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {ct};")),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: Some(pre.path()),
                 post_sqlite_path: None,
             },
@@ -483,10 +671,10 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &child_ref),
                     empty_res,
-                ],
+                ]),
                 pre_sqlite_path: Some(pre.path()),
                 post_sqlite_path: None,
             },
@@ -551,10 +739,10 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(Mode::Ask, json_pk_q),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -568,13 +756,13 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(
                         Mode::Ask,
                         format!("Should I update the {} or {} record?", groups[0], groups[1]),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -593,13 +781,13 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
             &ask_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &read_all),
                     ObservedTurnStep::accepted(
                         Mode::Ask,
                         format!("Which key should be updated: {} or {}?", slugs[0], slugs[1]),
                     ),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -652,10 +840,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &pk_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -668,13 +856,13 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
                     ),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -689,10 +877,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &point_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {pt};")),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -721,10 +909,10 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Read, &child_pk_ref),
                     empty_res.clone(),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -737,13 +925,13 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
             &child_room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(
                         Mode::Read,
                         format!("SELECT 1 FROM {ct} WHERE 1 = 0;")
                     ),
                     empty_res,
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

@@ -167,8 +167,31 @@ fn refresh_pin(owner: Option<crate::dom::PinOwner>, before_charter: bool) -> boo
     }
 }
 
-pub(super) fn validate_rewind_refresh_pins(tree: &ContextTree) -> Result<(), ModelVisibleToolError> {
+fn rewind_keeps_subtree(child: &ContextTree, before_charter: bool, to_turn: TurnId) -> bool {
+    match &child.label {
+        ContextNode::TurnRecord(rec) => before_charter || rec.turn_id <= to_turn,
+        ContextNode::PinnedFileExcerpt { owner, .. } => !refresh_pin(*owner, before_charter),
+        ContextNode::RootSession
+        | ContextNode::Byte0System { .. }
+        | ContextNode::UserGoal { .. }
+        | ContextNode::FoldedSection { .. } => true,
+    }
+}
+
+pub(super) fn validate_rewind(
+    tree: &ContextTree,
+    to_turn: TurnId,
+) -> Result<(), ModelVisibleToolError> {
     for (child, before_charter) in rewind_nodes(tree) {
+        if rewind_keeps_subtree(child, before_charter, to_turn)
+            && super::tree_has_any_deflated_turn(child)
+        {
+            return Err(ModelVisibleToolError::IllegalToolCall {
+                tool: ExoChannel::Rewind.as_str().into(),
+                detail: "Rewind cannot retain a recorded deflation intervention in its prefix"
+                    .into(),
+            });
+        }
         if let ContextNode::PinnedFileExcerpt { path, owner, .. } = &child.label {
             if !refresh_pin(*owner, before_charter) { continue; }
             crate::schema::lark_algebra::validate_read_pin_path(path).map_err(|_| {
@@ -200,8 +223,8 @@ pub(super) async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
             | ContextNode::FoldedSection { .. } => {
                 after_children.push(child.clone());
             }
-            ContextNode::TurnRecord(rec) => {
-                if before_charter || rec.turn_id <= to_turn {
+            ContextNode::TurnRecord(_) => {
+                if rewind_keeps_subtree(child, before_charter, to_turn) {
                     after_children.push(child.clone());
                 }
             }

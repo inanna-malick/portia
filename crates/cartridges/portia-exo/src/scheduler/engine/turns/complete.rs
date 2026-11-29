@@ -137,7 +137,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     turn_id,
                     pre_snap: &pre_snap,
                     completed: &completed,
-                    raw_deflated_intervention: &raw_deflated_intervention,
                     pre_posture,
                 },
                 parsed_res,

@@ -158,7 +158,7 @@ def _compile_rungs(args, rungs):
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
-                      capture_sha256=hashlib.sha256(args.captures.read_bytes()).hexdigest(),
+                      capture_sha256=meta['_opened_capture_bytes_sha256'],
                       sidecar_sha256=meta['_opened_sidecar_bytes_sha256'], plan_path=str(plan_path), plan_source=args.plan_source,
                       sidecar_declared_sha256=(meta.get('activations_safetensors_sha256') or meta.get('sidecar_bytes_sha256')
                                                or plan.get('activations_safetensors_sha256')),
@@ -174,7 +174,7 @@ def _compile_rungs(args, rungs):
         out.mkdir(parents=True, exist_ok=True)
         path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
         if stage < 2:
-            options = dict(preloaded_bundle=(dict(meta, widened_slots=meta['widened_slots'] + 4) if stage else meta, tensors),
+            options = dict(preloaded_bundle=(meta, tensors), extra_widened_slots=4 if stage else 0,
                            model=model, tokenizer=tokenizer, circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
             core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
@@ -183,7 +183,7 @@ def _compile_rungs(args, rungs):
             manifest = full['manifest']
             if stage:
                 ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
-                    meta, tensors, manifest, circuit_plan_path=plan_path, model=model, tokenizer=tokenizer,
+                    meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
                     guard_rows=synthetic)
                 add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 add_machine_entries(manifest, 'OrientTrunk', ml, recv)
@@ -193,7 +193,7 @@ def _compile_rungs(args, rungs):
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
             ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
-                circuit_plan_path=plan_path, model=model, tokenizer=tokenizer, guard_rows=synthetic)
+                target_layer=plan['target_layer'], model=model, tokenizer=tokenizer, guard_rows=synthetic)
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
@@ -216,6 +216,8 @@ def _compile_rungs(args, rungs):
         rails = assess_rails(manifest, deployed_guard, coaxial, sil, machines)
         receipt = dict(rails=rails, **machines, provenance=provenance, crossfire=cf, silence=sil, shadowing=shd,
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
+                       sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening'],
+                                                   full_corpus=full['sibling_pair_whitening']),
                        supplemental_guard_layers=sorted(set(synthetic) - set(tensors)),
                        diagnostics_scope=dict(silence='odd worlds, published full-fit weights (not CV)',
                                               crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),

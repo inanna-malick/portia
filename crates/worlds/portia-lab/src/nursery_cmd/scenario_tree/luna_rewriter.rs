@@ -709,7 +709,7 @@ pub fn rewrite_scenario_branch_tree(
                 paired_indices.entry(*first_idx).or_default().push(idx);
                 continue;
             }
-            let lineage = updated.lineage_to(nid);
+            let lineage = updated.lineage_to(nid)?;
             let ancestor_prompts: Vec<String> = lineage
                 .iter()
                 .take(lineage.len().saturating_sub(1))

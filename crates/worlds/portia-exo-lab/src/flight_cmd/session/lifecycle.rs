@@ -236,7 +236,14 @@ impl<P: GuestExecPort> FlightSession<P> {
         // pending operator `--directive` so a missing or shortened `root_slot` (e.g. after a
         // historical `flight deflate`) never skips prior tokens or double-applies the directive!
         let root_slot = state.root_kv_slot();
-        let mut slot_is_warm = warm_kv_already_live;
+        let has_intervention = portia_exo::scheduler::engine::tree_has_any_deflated_turn;
+        let mut slot_is_warm = warm_kv_already_live
+            && !has_intervention(&ep_state.context_tree)
+            && !state
+                .persisted_scheduler_state
+                .as_ref()
+                .and_then(|scheduler| scheduler.nodes.get(&scheduler.root_id))
+                .is_some_and(|root| has_intervention(&root.episode.context_tree));
         if slot_is_warm {
             let bank_policy = worker.bank_resolution_policy();
             worker.select_kv_slot(root_slot.as_str());

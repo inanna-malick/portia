@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
+from portia_schemas._json import read_json_object
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
@@ -54,7 +55,9 @@ def freeze_plan(source, capture, meta, path):
     embedded = meta.get('lowered_circuit_plan')
     if not isinstance(embedded, dict) or not embedded.get('schema_version'):
         raise ValueError('missing harvest-embedded Rust plan; cannot establish 1:1 provenance')
-    original = _unwrap_sql_circuit_plan(embedded)
+    opened = meta.get('_opened_sidecar_path')
+    sidecar = dict(opened_sidecar=Path(opened), base_dir=Path(capture).parent) if opened else {}
+    original = _unwrap_sql_circuit_plan(embedded, **sidecar)
     raw = embedded
     if source == 'fresh':
         binary = resolve_portia_cli_binary()
@@ -62,8 +65,8 @@ def freeze_plan(source, capture, meta, path):
             emitted = Path(tmp) / 'plan.json'
             subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--input-json', str(capture),
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
-            raw = json.loads(emitted.read_bytes())
-        fresh = _unwrap_sql_circuit_plan(raw)
+            raw = read_json_object(emitted)
+        fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
         if fresh != original:
             changed = sorted(k for k in fresh.keys() | original.keys() if k not in fresh or k not in original or fresh[k] != original[k])
             raise ValueError(f'fresh Rust plan differs from harvest: {changed}; use --plan-source embedded for 1:1')
@@ -77,11 +80,7 @@ def freeze_plan(source, capture, meta, path):
     except FileExistsError:
         if path.read_bytes() != data:
             raise ValueError(f'frozen plan differs: {path}; use a separate output directory')
-    return _unwrap_sql_circuit_plan(raw)
-
-
-def frozen_target_layer(circuit_plan_path):
-    return _unwrap_sql_circuit_plan(json.loads(circuit_plan_path.read_bytes()))['target_layer']
+    return original
 
 
 def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
@@ -136,7 +135,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain):
     table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
     start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
     ancestor = ('<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Confirm change.\n</think>\n'
-                '<result>\nRETURN empty\nUpdated one row.\n</result><|im_end|>\n'
+                '<result>\nRETURN empty\nSummary: Updated one row.\n</result><|im_end|>\n'
                 '<|im_start|>user\nNow read the current row.<|im_end|>\n')
     tail = (sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10') +
             tool_response(psql_rows((pk, num), [(10, 42)])) +

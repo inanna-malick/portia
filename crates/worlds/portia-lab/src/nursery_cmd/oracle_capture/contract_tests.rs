@@ -434,7 +434,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     .expect("checkpoint lineage");
     let checkpoint_wire: String = frontier.wire_history.iter().map(|s| s.text.as_str()).collect();
 
-    let lineage = tree.lineage_to(deep_node.node_id());
+    let lineage = tree.lineage_to(deep_node.node_id()).unwrap();
     let ancestors = &lineage[..lineage.len() - 1];
     let mut ff_driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     let mut ff_wire = String::new();

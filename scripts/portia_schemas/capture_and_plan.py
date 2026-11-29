@@ -24,35 +24,78 @@ def _is_wire_layer_key(key: object) -> bool:
             and (key == "0" or not key.startswith("0")) and int(key) < 1024)
 
 
-def _plan_digests(plan: Field) -> Iterator[Field]:
-    yield plan.get("activations_safetensors_sha256", None)
-    first = next(plan.get("sidecar_bindings", []).items(), None)
-    if first is not None:
-        yield first.get("raw_safetensors_sha256")
+def domain_tag(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
+def capture_sidecar_path(capture: Path, data: object) -> Path:
+    name = Field(data).get("activations_safetensors", None).optional_text()
+    return (capture.parent / (name if name and name.strip() else capture.name + ".activations.safetensors")).resolve()
+
+
+def row_trajectory_ids(data: object) -> list[int]:
+    return [item.uint(_U32_MAX) for item in Field(data).get("row_trajectory_ids", []).items()]
+
+
+def _digest_sources(plan: Field) -> Iterator[Field]:
+    yield plan
     legacy = plan.get("legacy_sql_plan", None)
     for key in ("domain_spec", "domain"):
         domain = plan.get(key, None)
-        if isinstance(domain.value, dict) and domain.get("domain", None).value == "sql":
+        if isinstance(domain.value, dict) and domain_tag(domain.get("domain", None).value) == "sql":
             nested = domain.get("legacy_sql_plan", None)
             if nested.value is not None:
-                yield nested.get("activations_safetensors_sha256", None)
+                yield nested
     if legacy.value is not None:
-        yield legacy.get("activations_safetensors_sha256", None)
+        yield legacy
 
 
-def resolved_sidecar_sha256(data: object) -> str | None:
-    """Resolve raw byte witnesses in captures or SQL plans. Never use a logical tensor digest."""
+def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
+                            base_dir: Path = Path(".")) -> str | None:
+    """Reconcile witnesses for one activation file. Receipt paths are relative to the capture."""
     root = Field(data)
-    fields = [root.get("sidecar_bytes_sha256", None), *_plan_digests(root)]
+    nodes = list(_digest_sources(root))
     plan = root.get("lowered_circuit_plan", None)
     if plan.value is not None:
-        fields.extend(_plan_digests(plan))
+        nodes.extend(_digest_sources(plan))
+    target = opened_sidecar
+    if target is None and (name := root.get("activations_safetensors", None).optional_text()):
+        target = base_dir / name
+    if target is not None:
+        target = target.resolve()
+    fields = []
+    inferred_target = None
+    for node in nodes:
+        fields.extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
+        bindings = node.get("sidecar_bindings", [])
+        matched = False
+        for receipt in bindings.items():
+            name = receipt.get("sidecar_rel_path", None).optional_text()
+            if name is not None:
+                if not name.strip():
+                    receipt.fail("empty sidecar_rel_path")
+                path = (base_dir / name).resolve()
+                if target is None:
+                    if inferred_target is not None and path != inferred_target:
+                        receipt.fail("ambiguous sidecar receipts without an opened sidecar path")
+                    inferred_target = path
+                elif path != target:
+                    continue
+            raw = receipt.get("raw_safetensors_sha256")
+            if not raw.text().strip():
+                raw.fail("missing raw sidecar SHA-256")
+            fields.append(raw)
+            matched = True
+        if bindings.value and not matched:
+            bindings.fail(f"no receipt matches activation sidecar {target}")
     previous = None
     witness_path = None
     for field in fields:
         if field.value is None:
             continue
         digest = field.text().strip().lower()
+        if not digest:
+            continue
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             field.fail("expected a 64-digit hexadecimal raw sidecar SHA-256")
         if previous is not None and previous != digest:
@@ -85,17 +128,18 @@ class CaptureMetadata:
     row_trajectory_ids: tuple[int, ...]
 
     @classmethod
-    def from_dict(cls, data: object) -> CaptureMetadata:
+    def from_dict(cls, data: object, *, capture_path: Path | None = None) -> CaptureMetadata:
         root = Field(data)
         rows = root.get("obligations", None)
+        context = {} if capture_path is None else dict(opened_sidecar=capture_sidecar_path(capture_path, data),
+                                                       base_dir=capture_path.parent)
         return cls(root.get("model_family", None).optional_text(), root.get("checkpoint_revision", None).optional_text(),
-                   resolved_sidecar_sha256(data), () if rows.value is None else tuple(
-                       CaptureObligation._read(row) for row in rows.items()),
-                   tuple(item.uint(_U32_MAX) for item in root.get("row_trajectory_ids", []).items()))
+                   resolved_sidecar_sha256(data, **context), () if rows.value is None else tuple(
+                       CaptureObligation._read(row) for row in rows.items()), tuple(row_trajectory_ids(data)))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> CaptureMetadata:
-        return cls.from_dict(read_json(path))
+        return cls.from_dict(read_json(path), capture_path=Path(path))
 
 
 @dataclass(frozen=True)

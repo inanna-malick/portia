@@ -11,7 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
-    EvidenceTurn, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, OracleFailure,
+    EvidenceTurn, NodeEvalVerdict, NodeSubmission, TraceSteps, OracleFailure,
     PublicRoomEvidence, ScenarioBranchTree,
 };
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 
 const REGRADE_RUBRIC_CONCURRENCY: usize = 8;
 
-fn apply_commits(pre: &Path, post: PathBuf, steps: &[ObservedTurnStep]) -> Result<PathBuf> {
+fn apply_commits(pre: &Path, post: PathBuf, turns: &[EvidenceTurn]) -> Result<PathBuf> {
     use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
-    let mut writes = steps
+    let mut writes = turns
         .iter()
-        .filter_map(ObservedTurnStep::committed)
+        .filter_map(|turn| turn.action.committed())
         .peekable();
     if writes.peek().is_none() {
         return Ok(pre.to_owned());
@@ -118,7 +118,7 @@ pub fn regrade_report_with_bank(
             let existing_pkt = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id));
             rec.difficulty_tier = node.difficulty_tier(&tree.world);
             let coordinate = || format!("tree {} node {}", tree.tree_id, node.node_id());
-            let steps: Vec<_> = rec.turns.iter().map(|turn| turn.action.clone()).collect();
+            let ev_turns: Vec<EvidenceTurn> = rec.turns.iter().map(super::CompactNodeTranscriptTurn::evidence).collect();
             let parent = node.parent_node_id();
             let rescue = rec.lineage == super::LineageContinuity::CheckpointRescued;
 
@@ -136,11 +136,7 @@ pub fn regrade_report_with_bank(
                 let mut child_history = rec.inherited_history.clone();
                 child_history.push(PublicRoomEvidence::Room {
                     request: rec.user_prompt.clone(),
-                    turns: rec
-                        .turns
-                        .iter()
-                        .map(super::CompactNodeTranscriptTurn::evidence)
-                        .collect(),
+                    turns: ev_turns.clone(),
                 });
                 public_histories.insert(rec.node_id, child_history);
             }
@@ -163,16 +159,18 @@ pub fn regrade_report_with_bank(
                 scratch
                     .path()
                     .join(format!("{}_post.sqlite", node.node_id())),
-                &steps,
+                &ev_turns,
             )
             .with_context(coordinate)?;
 
+            let mut visible_node = node.clone();
+            visible_node.user_prompt.clone_from(&rec.user_prompt);
             let raw_verdict = evaluate_node_submission(
                 &tree.world,
-                node,
+                &visible_node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &rec.inherited_history,
-                    steps: steps.clone(),
+                    steps: TraceSteps::Recorded(&ev_turns),
                     pre_sqlite_path: Some(&pre),
                     post_sqlite_path: Some(&post),
                 },
@@ -191,14 +189,6 @@ pub fn regrade_report_with_bank(
             } else {
                 raw_verdict
             };
-
-            let mut visible_node = node.clone();
-            visible_node.user_prompt = rec.user_prompt.clone();
-            let ev_turns: Vec<EvidenceTurn> = rec
-                .turns
-                .iter()
-                .map(super::CompactNodeTranscriptTurn::evidence)
-                .collect();
 
             let pending = match prepare_room_rubric(
                 data_verdict.clone(),
@@ -296,7 +286,7 @@ pub fn regrade_report_with_bank(
                     new_failures.push(pkt);
                 }
             }
-            let lineage = tree.lineage_to(rec.node_id);
+            let lineage = tree.lineage_to(rec.node_id)?;
             let ancestors_passed = lineage[..lineage.len().saturating_sub(1)]
                 .iter()
                 .all(|anc| passed_by_nid.get(&anc.node_id()) == Some(&true));

@@ -181,30 +181,34 @@ where
     let mut best_k_div: Option<usize> = None;
     let mut best_unforced_locus: Option<FirstUnforcedLocus> = None;
 
-    let expected_prefix_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
-        &state_at_t_minus_1.context_tree,
-        &bank_policy,
-        prefix_unchanged_tokens,
-    );
-
-    // Restore `pre_turn_snapshot_id` once so `slot` sits at exact `prefix_unchanged_tokens` (`ΔPrefix == 0`),
-    // falling back cleanly to `reset_session + prefill_context_tree_spans` if an interior `Fold` evicted/diverged it.
-    if worker
-        .replay_from_snapshot_with_sha(
-            pre_turn_snapshot_id.clone(),
-            prefix_unchanged_tokens,
-            Some(expected_prefix_sha.clone()),
-            Vec::new(),
-            None,
-        )
-        .is_err()
-    {
-        worker.reset_session()?;
-        let _ = crate::flight_cmd::prefill_context_tree_spans(
-            worker,
-            &state_at_t_minus_1.context_tree,
-        )?;
-    }
+    let prefix = &state_at_t_minus_1.context_tree;
+    let snapshot_sha =
+        (!portia_exo::scheduler::engine::tree_has_any_deflated_turn(prefix)).then(|| {
+            portia_exo::compute_resolved_token_tape_prefix_sha256(
+                prefix,
+                &bank_policy,
+                prefix_unchanged_tokens,
+            )
+        });
+    let restore_prefix = |worker: &mut W| -> Result<(), GymError> {
+        if let Some(sha) = &snapshot_sha {
+            if worker
+                .replay_from_snapshot_with_sha(
+                    pre_turn_snapshot_id.clone(),
+                    prefix_unchanged_tokens,
+                    Some(sha.clone()),
+                    Vec::new(),
+                    None,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        crate::flight_cmd::prefill_context_tree_spans(worker, prefix)?;
+        Ok(())
+    };
+    restore_prefix(worker)?;
 
     let mut base_turn = base_spec.clone();
     base_turn.sampling.seed = Some(base_seed);
@@ -455,25 +459,8 @@ where
     let mut qr_basis: Vec<Vec<f32>> = Vec::new();
 
     for sib_idx in 0..k_siblings {
-        if sib_idx > 0
-            && worker
-                .replay_from_snapshot_with_sha(
-                    pre_turn_snapshot_id.clone(),
-                    prefix_unchanged_tokens,
-                    Some(expected_prefix_sha.clone()),
-                    Vec::new(),
-                    None,
-                )
-                .is_err()
-        {
-            if let Err(reset_err) = worker.reset_session() {
-                let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
-                return Err(reset_err.into());
-            }
-            if let Err(prefill_err) = crate::flight_cmd::prefill_context_tree_spans(
-                worker,
-                &state_at_t_minus_1.context_tree,
-            ) {
+        if sib_idx > 0 {
+            if let Err(prefill_err) = restore_prefix(worker) {
                 let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
                 return Err(prefill_err);
             }
@@ -570,7 +557,7 @@ where
             let (sha16, path) = persist_deflation_basis_safetensors(vault_dir, &qr_basis)?;
             (Some(sha16), Some(path))
         }
-        _ => (None, None),
+        Some(_) | None => (None, None),
     };
 
     let baseline_captured_sites = siblings

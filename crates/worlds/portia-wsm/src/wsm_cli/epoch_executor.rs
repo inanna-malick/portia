@@ -2,8 +2,9 @@
 //! loader helpers (`0` subprocess respawn across `hot_mount_cartridge`, `0` double-prefill).
 
 use super::{format_qwen3_wsm_prompt_with_family, select_active_bank_from_manifest};
-use crate::category::stream_epochs::{LiveTwinEpochExecutor, TwinSideTokenIds, WsmWorldSource};
-use crate::category::IndependentAuthorRenderer;
+use crate::category::stream_epochs::{
+    LiveTwinEpochExecutor, StreamTwin, TwinEvaluation, TwinSideTokenIds,
+};
 use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
 use portia_compiler::wire::WireCartridgeManifestJson;
@@ -13,16 +14,13 @@ use portia_core::relay::protocol::sibling_deflation::{
 use portia_core::relay::QwenStopReason;
 use portia_core::{CartridgeBank, NormalizedWireChunk, PenOwner};
 use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair,
-    generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
-    DiscourseTwinRecipe, LatentRootId, ModelObservation, ObservedStopReason,
-    PrimaryCategoryRenderer, ReductionTwinRecipe, StandardCategoryGrader, ToolCreditPolicy,
-    TwinOutcomeClass, TwinPair, TwinPairVerdict, WordShellMagnitudeProfile, WorldRenderer,
-    QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
-};
 use portia_runtime::{
     is_unpatched_base_or_stock_sentinel, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+};
+use portia_worlds_extra::category::{
+    CategoryGrader, CategoryPartition, ModelObservation, ObservedStopReason,
+    StandardCategoryGrader, ToolCreditPolicy, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID,
+    QWEN3_IM_START_TOKEN_ID,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -63,9 +61,6 @@ pub struct LiveQwenEpochExecutor {
     explicit_model_family: Option<String>,
     model_family: String,
     partition: CategoryPartition,
-    world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
-    independent_renderer: bool,
     explicit_bank: Option<CartridgeBank>,
     active_bank: CartridgeBank,
     register_mux: Option<BranchlessBankMuxWireSpec>,
@@ -74,7 +69,6 @@ pub struct LiveQwenEpochExecutor {
     local_bpe_encoder: Option<HfPlainBpeEncoder>,
     initial_worker_pid: u32,
     mounted_cartridge_sha256: Option<String>,
-    last_twin_tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
     worker: StdioQwenWorkerClient,
 }
 
@@ -134,7 +128,7 @@ impl LiveQwenEpochExecutor {
                     select_active_bank_from_manifest(Some(&manifest), explicit_bank, has_mux)?;
                 (p.to_path_buf(), Some(sha256), bank)
             }
-            _ => {
+            Some(_) | None => {
                 let bank = select_active_bank_from_manifest(None, explicit_bank, has_mux)?;
                 (PathBuf::from("none"), None, bank)
             }
@@ -161,7 +155,6 @@ impl LiveQwenEpochExecutor {
             model,
             model_family,
             partition,
-            independent_renderer,
             explicit_bank,
             active_bank,
             register_mux,
@@ -179,7 +172,6 @@ impl LiveQwenEpochExecutor {
         model: &str,
         model_family: String,
         partition: CategoryPartition,
-        independent_renderer: bool,
         explicit_bank: Option<CartridgeBank>,
         active_bank: CartridgeBank,
         register_mux: Option<BranchlessBankMuxWireSpec>,
@@ -189,16 +181,11 @@ impl LiveQwenEpochExecutor {
     ) -> Self {
         let initial_worker_pid = worker.worker_pid();
         let register_mux_sha256 = register_mux.as_ref().and_then(compute_mux_spec_sha256);
-        let independent_renderer =
-            independent_renderer || partition == CategoryPartition::InternalFresh;
         Self {
             model: model.to_string(),
             explicit_model_family: None,
             model_family,
             partition,
-            world_source: WsmWorldSource::Category,
-            magnitude_band: WordShellMagnitudeProfile::Mixed,
-            independent_renderer,
             explicit_bank,
             active_bank,
             register_mux,
@@ -207,31 +194,8 @@ impl LiveQwenEpochExecutor {
             local_bpe_encoder,
             initial_worker_pid,
             mounted_cartridge_sha256,
-            last_twin_tokens: None,
             worker,
         }
-    }
-
-    /// Configure the procedural world source (`Category` vs `LunaWordShells`) and magnitude profile,
-    /// failing closed if `LunaWordShells` is requested on `InternalFresh` or with `independent_renderer`.
-    pub fn with_world_source(
-        mut self,
-        world_source: WsmWorldSource,
-        magnitude_band: WordShellMagnitudeProfile,
-    ) -> Result<Self> {
-        if world_source == WsmWorldSource::LunaWordShells {
-            ensure!(
-                self.partition != CategoryPartition::InternalFresh,
-                "--world-source luna-word-shells is forbidden on InternalFresh holdout executor"
-            );
-            ensure!(
-                !self.independent_renderer,
-                "--world-source luna-word-shells cannot be combined with --independent-renderer"
-            );
-        }
-        self.world_source = world_source;
-        self.magnitude_band = magnitude_band;
-        Ok(self)
     }
 
     /// Mount an optional compiled `TorchTensorVm` bundle directory (`manifest.json` + `tables.safetensors`)
@@ -473,73 +437,25 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
         Ok(())
     }
 
-    fn evaluate_twin_seed(
-        &mut self,
-        root_seed: u64,
-        pair_idx: usize,
-    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)> {
-        let partition = self.partition;
-        let (pair, rendered) = if self.world_source == WsmWorldSource::LunaWordShells {
-            let root = LatentRootId::new(
-                partition,
-                CategoryDomainKind::Reduction,
-                root_seed,
-                pair_idx as u64,
-            );
-            let word_pair = generate_word_shell_twin_in_profile(root, pair_idx, self.magnitude_band)
-                .context("generating Luna WordShellTwinPair in LiveQwenEpochExecutor")?;
-            let rendered = word_pair.rendered_prompts();
-            (word_pair.to_category_twin_pair(), rendered)
-        } else {
-            let use_discourse = pair_idx.is_multiple_of(2);
-            let pair: TwinPair = if use_discourse {
-                let root = LatentRootId::new(
-                    partition,
-                    CategoryDomainKind::Discourse,
-                    root_seed,
-                    pair_idx as u64,
-                );
-                let recipes = DiscourseTwinRecipe::ALL;
-                generate_discourse_twin_pair(root, recipes[(pair_idx / 2) % recipes.len()])
-            } else {
-                let root = LatentRootId::new(
-                    partition,
-                    CategoryDomainKind::Reduction,
-                    root_seed,
-                    pair_idx as u64,
-                );
-                let recipes = ReductionTwinRecipe::ALL;
-                generate_reduction_twin_pair(root, recipes[(pair_idx / 2) % recipes.len()])
-            };
-
-            let mut left_tape = pair.left_tape.clone();
-            let mut right_tape = pair.right_tape.clone();
-            let use_independent =
-                self.independent_renderer || partition == CategoryPartition::InternalFresh;
-            let rendered = if use_independent {
-                IndependentAuthorRenderer.render_twin(&pair, &mut left_tape, &mut right_tape)
-            } else {
-                PrimaryCategoryRenderer.render_twin(&pair, &mut left_tape, &mut right_tape)
-            };
-            (pair, rendered)
-        };
-
-        self.last_twin_tokens = None;
+    fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation> {
+        ensure!(
+            twin.pair.root_id.partition == self.partition,
+            "canonical twin does not belong to the executor partition"
+        );
+        let rendered = &twin.rendered;
         let (left_obs, _, left_tokens) =
             self.generate_continuation_with_side_tokens(&rendered.left.user_prompt, "", 256)?;
         let (right_obs, _, right_tokens) =
             self.generate_continuation_with_side_tokens(&rendered.right.user_prompt, "", 256)?;
-        self.last_twin_tokens = Some((left_tokens, right_tokens));
         let verdict = StandardCategoryGrader.grade_twin(
-            &pair,
+            &twin.pair,
             &left_obs,
             &right_obs,
             ToolCreditPolicy::RowA1ZeroCreditForToolCall,
         );
-        Ok((verdict.outcome_class, verdict))
-    }
-
-    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
-        self.last_twin_tokens.take()
+        Ok(TwinEvaluation {
+            verdict,
+            tokens: Some((left_tokens, right_tokens)),
+        })
     }
 }

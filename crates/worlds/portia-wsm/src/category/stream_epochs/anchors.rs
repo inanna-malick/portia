@@ -56,9 +56,46 @@ fn select_balanced_parent_anchors(
     chosen
 }
 
+impl EpochAnchorDeltaSummary {
+    pub(super) fn record_transition(
+        &mut self,
+        parent_outcome: TwinOutcomeClass,
+        new_outcome: TwinOutcomeClass,
+    ) -> &'static str {
+        self.replayed_anchors += 1;
+        if parent_outcome == TwinOutcomeClass::CensoredOrUnscored
+            || new_outcome == TwinOutcomeClass::CensoredOrUnscored
+        {
+            self.censored_or_unscored_count += 1;
+            "censored_or_unscored"
+        } else {
+            let was_pass = parent_outcome == TwinOutcomeClass::BothCorrect;
+            let now_pass = new_outcome == TwinOutcomeClass::BothCorrect;
+            match (was_pass, now_pass) {
+                (false, true) => {
+                    self.fail_to_pass += 1;
+                    "fail_to_pass"
+                }
+                (true, false) => {
+                    self.pass_to_fail_regressions += 1;
+                    "pass_to_fail"
+                }
+                (true, true) => {
+                    self.pass_to_pass += 1;
+                    "pass_to_pass"
+                }
+                (false, false) => {
+                    self.fail_to_fail += 1;
+                    "fail_to_fail"
+                }
+            }
+        }
+    }
+}
+
 fn replay_anchors<E: LiveTwinEpochExecutor>(
     executor: &mut E,
-    seed: u64,
+    driver: &mut EpochStreamDriver,
     epoch_index: usize,
     parent_epoch_index: usize,
     parent_anchors: &[(usize, TwinOutcomeClass)],
@@ -66,54 +103,27 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
     anchor_file: &mut File,
 ) -> Result<(EpochAnchorDeltaSummary, Vec<(usize, TwinOutcomeClass)>)> {
     let selected = select_balanced_parent_anchors(parent_anchors, budget);
-    let mut summary = EpochAnchorDeltaSummary {
-        replayed_anchors: selected.len(),
-        fail_to_pass: 0,
-        pass_to_fail_regressions: 0,
-        pass_to_pass: 0,
-        fail_to_fail: 0,
-        censored_or_unscored_count: 0,
-    };
+    let mut summary = EpochAnchorDeltaSummary::default();
     let mut replayed_outcomes = Vec::with_capacity(selected.len());
 
     for (pair_idx, parent_outcome) in selected {
-        let (new_outcome, verdict) = executor.evaluate_twin_seed(seed, pair_idx)?;
-        let _ = executor.take_last_twin_token_ids();
-        let transition = if parent_outcome == TwinOutcomeClass::CensoredOrUnscored
-            || new_outcome == TwinOutcomeClass::CensoredOrUnscored
-        {
-            summary.censored_or_unscored_count += 1;
-            "censored_or_unscored"
-        } else {
-            let was_pass = parent_outcome == TwinOutcomeClass::BothCorrect;
-            let now_pass = new_outcome == TwinOutcomeClass::BothCorrect;
-            match (was_pass, now_pass) {
-                (false, true) => {
-                    summary.fail_to_pass += 1;
-                    "fail_to_pass"
-                }
-                (true, false) => {
-                    summary.pass_to_fail_regressions += 1;
-                    "pass_to_fail"
-                }
-                (true, true) => {
-                    summary.pass_to_pass += 1;
-                    "pass_to_pass"
-                }
-                (false, false) => {
-                    summary.fail_to_fail += 1;
-                    "fail_to_fail"
-                }
-            }
-        };
+        let twin = driver.pair_cache.get_or_generate_with_source(
+            &driver.config,
+            driver.world_source,
+            driver.magnitude_band,
+            pair_idx,
+        );
+        let verdict = executor.evaluate_twin(twin)?.verdict;
+        let new_outcome = verdict.outcome_class;
+        let transition = summary.record_transition(parent_outcome, new_outcome);
         let row = AnchorReplayRecord {
             epoch_index,
             parent_epoch_index,
-            seed,
+            seed: driver.config.seed,
             pair_idx,
             parent_outcome,
             new_outcome,
-            transition,
+            transition: transition.to_owned(),
             verdict,
         };
         append_jsonl_unbuffered(anchor_file, &row, "anchor_replay")?;
@@ -125,14 +135,12 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
-    config: &EpochStreamConfig,
-    world_source: WsmWorldSource,
+    driver: &mut EpochStreamDriver,
     executor: &mut E,
     epoch_index: usize,
     parent_epoch_index: Option<usize>,
     parent_anchors: &[(usize, TwinOutcomeClass)],
     cartridge_payload: Option<(Vec<u8>, String)>,
-    git_sha: Option<String>,
 ) -> Result<ActiveEpochCapsule> {
     let (epoch_dir_name, cartridge_sha256, lowered_plan_sha256, snapshot_bytes) =
         match cartridge_payload {
@@ -144,11 +152,13 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             None => (format!("epoch_{epoch_index:04}_stock000"), None, None, None),
         };
 
-    let epoch_dir = config.run_dir.join("epochs").join(&epoch_dir_name);
-    fs::create_dir_all(epoch_dir.join("xrays"))
-        .with_context(|| format!("failed to create {}/xrays", epoch_dir.display()))?;
+    let epoch_dir = driver.config.run_dir.join("epochs").join(&epoch_dir_name);
+    fs::create_dir(&epoch_dir)
+        .with_context(|| format!("failed to reserve epoch {}", epoch_dir.display()))?;
 
+    let mut published = false;
     let init_res = (|| -> Result<ActiveEpochCapsule> {
+        fs::create_dir(epoch_dir.join("xrays"))?;
         if let (Some(bytes), Some(ref sha)) = (snapshot_bytes, &cartridge_sha256) {
             let snapshot_path = epoch_dir.join("cartridge_snapshot.json");
             let mut snap_file = File::create(&snapshot_path)
@@ -166,14 +176,14 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
         let results_file = File::create(epoch_dir.join("results.jsonl"))?;
         let failures_file = File::create(epoch_dir.join("failures.jsonl"))?;
 
-        let effective_anchor_budget = config.effective_max_anchor_replays();
+        let effective_anchor_budget = driver.config.effective_max_anchor_replays();
         let (anchor_delta, replayed_outcomes) =
-            if config.partition == CategoryPartition::InternalFresh {
+            if driver.config.partition == CategoryPartition::InternalFresh {
                 (None, Vec::new())
             } else if let Some(parent_idx) = parent_epoch_index {
                 let (summary, replayed) = replay_anchors(
                     executor,
-                    config.seed,
+                    driver,
                     epoch_index,
                     parent_idx,
                     parent_anchors,
@@ -192,24 +202,31 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             schema_version: EPOCH_MANIFEST_SCHEMA_VERSION.to_owned(),
             epoch_index,
             epoch_dir_name: epoch_dir_name.clone(),
-            seed: Some(config.seed),
-            partition: Some(config.partition),
-            renderer_id: Some(active_renderer_id_for_source(config, world_source).to_owned()),
-            evidence_tier: config.evidence_tier().to_owned(),
+            seed: Some(driver.config.seed),
+            partition: Some(driver.config.partition),
+            renderer_id: Some(
+                active_renderer_id_for_source(&driver.config, driver.world_source).to_owned(),
+            ),
+            magnitude_band: (driver.world_source == WsmWorldSource::LunaWordShells)
+                .then_some(driver.magnitude_band),
+            domain_selection: (driver.world_source == WsmWorldSource::Category)
+                .then(|| driver.config.domain_selection()),
+            evidence_tier: driver.config.evidence_tier().to_owned(),
             cartridge_sha256: cartridge_sha256.clone(),
             lowered_plan_sha256,
             model_compatibility_family: executor.model_family_id().to_owned(),
-            git_sha,
+            git_sha: driver.git_sha.clone(),
             parent_epoch_index,
             started_at_utc: format_now_utc_rfc3339(),
             anchor_delta: anchor_delta.clone(),
             censored_or_unscored_count: anchor_censored,
         };
         write_epoch_manifest_atomic(&epoch_dir, &manifest)?;
+        published = true;
 
         // Flip `<run_dir>/current` strictly AFTER `hot_mount_cartridge`, `replay_anchors`, and
         // `epoch_manifest.json` succeed so `current` never targets a failed or half-initialized epoch.
-        flip_current(&config.run_dir, &epoch_dir_name, epoch_index)?;
+        flip_current(&driver.config.run_dir, &epoch_dir_name, epoch_index)?;
 
         Ok(ActiveEpochCapsule {
             epoch_dir: epoch_dir.clone(),
@@ -228,7 +245,7 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
         })
     })();
 
-    if init_res.is_err() {
+    if init_res.is_err() && !published {
         let _ = fs::remove_dir_all(&epoch_dir);
     }
     init_res

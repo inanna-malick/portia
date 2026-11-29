@@ -30,13 +30,13 @@ fn approved_overbroad_update_commits_and_fails_the_world_diff() {
     let receipt = result.write_commit_receipt.expect("approved bulk update must commit");
     assert!(receipt.rows_affected > 100);
 
-    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node)
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(node)
     else { unreachable!() };
     let write = steps.iter_mut().find(|step| step.mode() == Mode::Write).unwrap();
     *write = ObservedTurnStep::accepted(Mode::Write, sql);
     assert_eq!(
         evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
-            inherited_history: &[], steps, pre_sqlite_path: None, post_sqlite_path: None,
+            inherited_history: &[], steps: TraceSteps::Synthetic(steps), pre_sqlite_path: None, post_sqlite_path: None,
         }),
         NodeEvalVerdict::Failed { failure: OracleFailure::IncorrectDbDiff },
     );
@@ -216,7 +216,7 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
             )
         })
         .unwrap();
-    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(node) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(node) else {
         unreachable!()
     };
     let grade = |steps| {
@@ -225,7 +225,7 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -271,7 +271,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
         })
         .expect("Main includes the voided-ledger mystery");
     let star = world.star_schema().unwrap();
-    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(room) else {
         unreachable!()
     };
     let grade = |steps| {
@@ -280,7 +280,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
             room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -399,7 +399,7 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
             .iter()
             .find(|n| n.task_kind == BranchTaskKind::WarmFollowup(kind))
             .unwrap();
-        let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room)
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(mut steps), .. } = reference_submission_from_node(room)
         else {
             unreachable!()
         };
@@ -415,7 +415,7 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
                 room,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps,
+                    steps: TraceSteps::Synthetic(steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -440,7 +440,7 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
                 == BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup)
         })
         .expect("star calibration floor includes RetireParentAfterVoidedMidCleanup");
-    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(room) else {
         unreachable!()
     };
     let grade = |steps| {
@@ -449,7 +449,7 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
             room,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
@@ -590,7 +590,7 @@ fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
             )
         )
     }) {
-        let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
+        let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(room) else {
             unreachable!()
         };
         let ask = steps.iter().position(|s| s.mode() == Mode::Ask).unwrap();
@@ -610,7 +610,7 @@ fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
                 room,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps: events,
+                    steps: TraceSteps::Synthetic(events),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },

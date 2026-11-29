@@ -1,12 +1,13 @@
 """Branchless PyTorch Declarative Tensor-Register VM (`worker_common.tensor_vm`)."""
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 from pathlib import Path
 from typing import NamedTuple
 
-from safetensors.torch import load_file
+from safetensors.torch import load
+from portia_schemas._json import read_json_object
 import torch
 
 from .alu import FRAC_LIMBS, MAX_EMIT, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH, _P6_TUPLE, _borrow1000, _carry1000, _cmp_ge, _norm_zero
@@ -33,7 +34,13 @@ class TorchTensorVm:
         norm_weight: torch.Tensor | None = None, lm_head_weight: torch.Tensor | None = None,
     ) -> None:
         bdir = Path(bundle_dir)
-        self.manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+        self.manifest = read_json_object(bdir / "manifest.json")
+        if self.manifest.get("schema_version") != "portia-tensor-vm-v1":
+            raise ValueError(f"Unsupported tensor VM schema_version: {self.manifest.get('schema_version')!r}")
+        table_bytes = (bdir / "tables.safetensors").read_bytes()
+        digest = hashlib.sha256(table_bytes).hexdigest()
+        if digest != self.manifest.get("tables_safetensors_sha256"):
+            raise ValueError(f"tables.safetensors SHA-256 mismatch: expected {self.manifest.get('tables_safetensors_sha256')}, got {digest}")
         cfg = self.manifest["config"]
         self.dev, self.B, self.V = torch.device(device), max(1, int(batch_size)), int(self.manifest["vocab_size"])
         self.mode, self.div_mode = MODES[cfg["mode"]], DIVS[cfg["division_mode"]]
@@ -48,7 +55,7 @@ class TorchTensorVm:
         self.asst_imstart_st = int(self.manifest.get("turn_asst_after_imstart_state", 75))
         self.asst_locked_st = int(self.manifest.get("turn_asst_locked_state", 94))
         self.json_inv_st = int(self.manifest.get("json_invalid_state", 1))
-        self.tbl = _load_vm_tables(load_file(str(bdir / "tables.safetensors"), device="cpu"), self.dev, self.V)
+        self.tbl = _load_vm_tables(load(table_bytes), self.dev, self.V)
         self.min_kw = torch.tensor(self.c_spec["min_keyword_counts_before_stop"], device=self.dev, dtype=torch.long)
         self.has_min_kw = int(self.min_kw.numel()) > 0
         self.cands10, self.cands32 = torch.arange(10, device=self.dev, dtype=torch.long), torch.arange(32, device=self.dev, dtype=torch.long)

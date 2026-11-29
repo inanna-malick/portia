@@ -52,7 +52,7 @@ fn room(world: &ProceduralSqlWorld, task: BranchTaskKind) -> ScenarioBranchNode 
 }
 
 fn reference(room: &ScenarioBranchNode) -> Vec<ObservedTurnStep> {
-    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
+    let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(room) else {
         unreachable!()
     };
     steps
@@ -68,7 +68,7 @@ fn grade(
         room,
         NodeSubmission::TurnTrace {
             inherited_history: &[],
-            steps,
+            steps: TraceSteps::Synthetic(steps),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },
@@ -737,7 +737,7 @@ fn soft_archive_needs_a_still_current_visible_active_key_before_the_archive_tran
             &w,
             &node,
             NodeSubmission::TurnTrace {
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 inherited_history: &history,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -759,7 +759,7 @@ fn soft_archive_needs_a_still_current_visible_active_key_before_the_archive_tran
             &node,
             NodeSubmission::TurnTrace {
                 inherited_history: history,
-                steps,
+                steps: TraceSteps::Synthetic(steps),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

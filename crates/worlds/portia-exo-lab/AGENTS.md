@@ -14,3 +14,5 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docker trajectory requires its DeepSWE image; compilation alone is not a live result.
 
 Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.
+
+Flight fork and sibling mining bypass token-only snapshot restore for intervention-bearing prefixes. They use the scheduler’s intervention-aware cold rebuild, as does flight X-ray. A failed fork rebuild drops the child slot.

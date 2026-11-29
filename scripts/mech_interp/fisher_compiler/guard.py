@@ -674,4 +674,5 @@ class _SolveManifest:
             "orient_slots_used": self.orient_slot_cursor - self.base_m,
             "n_trajectories": max(self.traj_ids) + 1 if self.traj_ids else 0,
             "n_stage_pairs_whitened": self.n_stage_pairs,
+            "sibling_pair_whitening": self.sibling_pair_diagnostics,
         }

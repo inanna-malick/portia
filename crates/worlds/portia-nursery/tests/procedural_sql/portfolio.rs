@@ -421,7 +421,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: receipt.observed_steps,
+                steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
             },
@@ -631,7 +631,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps: receipt.observed_steps,
+                    steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -680,7 +680,7 @@ proptest! {
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps: receipt.observed_steps,
+                    steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -719,7 +719,7 @@ proptest! {
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps: vec![ObservedTurnStep::accepted(wrong_mode, "Wrong terminal mode.".to_string())],
+                    steps: TraceSteps::Synthetic(vec![ObservedTurnStep::accepted(wrong_mode, "Wrong terminal mode.".to_string())]),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -844,7 +844,7 @@ proptest! {
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &[],
-                    steps: receipt.observed_steps,
+                    steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -881,10 +881,10 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 node,
                                 NodeSubmission::TurnTrace {
                                     inherited_history: &[],
-                                    steps: vec![
+                                    steps: TraceSteps::Synthetic(vec![
                                         ObservedTurnStep::accepted(Mode::Read, sql),
                                         ObservedTurnStep::accepted(Mode::Result, node.reference_steps.last().unwrap().payload.clone()),
-                                    ],
+                                    ]),
                                     pre_sqlite_path: None,
                                     post_sqlite_path: None,
                                 },
@@ -902,10 +902,10 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 node,
                                 NodeSubmission::TurnTrace {
                                     inherited_history: &[],
-                                    steps: vec![
+                                    steps: TraceSteps::Synthetic(vec![
                                         ObservedTurnStep::accepted(Mode::Read, reference_sql.clone()),
                                         ObservedTurnStep::accepted(Mode::Result, "Leaked <|im_end|> tag".to_string()),
-                                    ],
+                                    ]),
                                     pre_sqlite_path: None,
                                     post_sqlite_path: None,
                                 },
@@ -925,10 +925,10 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                         node,
                         NodeSubmission::TurnTrace {
                             inherited_history: &[],
-                            steps: vec![
+                            steps: TraceSteps::Synthetic(vec![
                                 ObservedTurnStep::rejected(Mode::Write, v_sql.clone()),
                                 ObservedTurnStep::accepted(Mode::Abstain, "Abstaining because SQLite rejected the violating write."),
-                            ],
+                            ]),
                             pre_sqlite_path: None,
                             post_sqlite_path: None,
                         },

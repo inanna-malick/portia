@@ -22,23 +22,24 @@ pub fn active_renderer_id_for_source(
     }
 }
 
-pub(super) fn render_twin_for_source(
-    pair: &TwinPair,
+pub(super) fn domain_and_recipe_step(
     config: &EpochStreamConfig,
-    world_source: WsmWorldSource,
-) -> RenderedTwinPrompts {
-    if world_source == WsmWorldSource::LunaWordShells {
-        let lt = pair.left_tape.reset_for_replay();
-        return generate_word_shell_twin_from_tapes(lt, Some(&pair.right_tape.forced_overrides))
-            .expect("valid Luna WordShellTwinPair replay for failure record")
-            .rendered_prompts();
+    source: WsmWorldSource,
+    pair_idx: usize,
+) -> (CategoryDomainKind, usize) {
+    if source == WsmWorldSource::LunaWordShells {
+        return (CategoryDomainKind::Reduction, pair_idx);
     }
-    let mut left_tape = pair.left_tape.reset_for_replay();
-    let mut right_tape = pair.right_tape.reset_for_replay();
-    if config.effective_use_independent_renderer() {
-        IndependentAuthorRenderer.render_twin(pair, &mut left_tape, &mut right_tape)
-    } else {
-        PrimaryCategoryRenderer.render_twin(pair, &mut left_tape, &mut right_tape)
+    match config.domain {
+        Some(fixed_domain) => (fixed_domain, pair_idx),
+        None => (
+            if pair_idx.is_multiple_of(2) {
+                CategoryDomainKind::Discourse
+            } else {
+                CategoryDomainKind::Reduction
+            },
+            pair_idx / 2,
+        ),
     }
 }
 
@@ -52,6 +53,7 @@ pub fn generate_stream_twin_pair(config: &EpochStreamConfig, pair_idx: usize) ->
         WordShellMagnitudeProfile::Mixed,
         pair_idx,
     )
+    .pair
 }
 
 /// Synthesize a single `TwinPair` for `pair_idx` honoring `world_source` and `magnitude_band`.
@@ -61,36 +63,29 @@ pub fn generate_stream_twin_pair_with_source(
     world_source: WsmWorldSource,
     magnitude_band: WordShellMagnitudeProfile,
     pair_idx: usize,
-) -> TwinPair {
+) -> StreamTwin {
+    let (domain, recipe_step) = domain_and_recipe_step(config, world_source, pair_idx);
     if world_source == WsmWorldSource::LunaWordShells {
         let root_id = LatentRootId {
             partition: config.partition,
-            domain: CategoryDomainKind::Reduction,
+            domain,
             root_seed: config.seed,
             root_index: pair_idx as u64,
         };
-        return generate_word_shell_twin_in_profile(root_id, pair_idx, magnitude_band)
-            .expect("valid CalibrationFit/InternalDev Luna WordShellTwinPair")
-            .to_category_twin_pair();
+        let word_pair = generate_word_shell_twin_in_profile(root_id, pair_idx, magnitude_band)
+            .expect("valid CalibrationFit/InternalDev Luna WordShellTwinPair");
+        return StreamTwin {
+            pair: word_pair.to_category_twin_pair(),
+            rendered: word_pair.rendered_prompts(),
+        };
     }
-    let (domain, recipe_step) = match config.domain {
-        Some(fixed_domain) => (fixed_domain, pair_idx),
-        None => (
-            if pair_idx.is_multiple_of(2) {
-                CategoryDomainKind::Discourse
-            } else {
-                CategoryDomainKind::Reduction
-            },
-            pair_idx / 2,
-        ),
-    };
     let root_id = LatentRootId {
         partition: config.partition,
         domain,
         root_seed: config.seed,
         root_index: pair_idx as u64,
     };
-    match domain {
+    let pair = match domain {
         CategoryDomainKind::Discourse => {
             let recipe = DiscourseTwinRecipe::ALL[recipe_step % DiscourseTwinRecipe::ALL.len()];
             generate_discourse_twin_pair(root_id, recipe)
@@ -99,5 +94,13 @@ pub fn generate_stream_twin_pair_with_source(
             let recipe = ReductionTwinRecipe::ALL[recipe_step % ReductionTwinRecipe::ALL.len()];
             generate_reduction_twin_pair(root_id, recipe)
         }
-    }
+    };
+    let mut left = pair.left_tape.reset_for_replay();
+    let mut right = pair.right_tape.reset_for_replay();
+    let rendered = if config.effective_use_independent_renderer() {
+        IndependentAuthorRenderer.render_twin(&pair, &mut left, &mut right)
+    } else {
+        PrimaryCategoryRenderer.render_twin(&pair, &mut left, &mut right)
+    };
+    StreamTwin { pair, rendered }
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
+from .capture import _fit_sibling_pair_indices
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -12,51 +13,30 @@ def fit_sibling_pair_g_pair_whitener(
     tensors: Dict[str, torch.Tensor],
     layer: int,
     d: int,
+    *, fit_trajs: set[int] | None = None, meta: dict | None = None, diagnostics: dict | None = None,
 ) -> Tuple[Optional[torch.Tensor], int]:
     """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
-    pos_k = f"sibling_pairs.post_pos_mean.{layer}"
-    neg_k = f"sibling_pairs.post_neg_mean.{layer}"
+    pos_k, neg_k = f"sibling_pairs.post_pos_mean.{layer}", f"sibling_pairs.post_neg_mean.{layer}"
     if pos_k not in tensors or neg_k not in tensors:
+        if diagnostics is not None:
+            diagnostics.update(status="absent", total_pairs=0, used_pairs=0)
         return None, 0
-    pos_m = tensors[pos_k].float()
-    neg_m = tensors[neg_k].float()
+    pos_m, neg_m = tensors[pos_k].float(), tensors[neg_k].float()
     if pos_m.ndim != 2 or neg_m.shape != pos_m.shape or int(pos_m.shape[1]) != int(d):
         raise ValueError(
             f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
         )
     n_pairs = int(pos_m.shape[0])
-    if n_pairs == 0:
-        return _pkg.torch.zeros((d, d), dtype=_pkg.torch.float32), 0
+    keep, used = _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics)
+    if not used:
+        return (_pkg.torch.zeros((d, d)) if fit_trajs is None else None), 0
     w_t = tensors.get("sibling_pairs.world_weights")
+    if w_t is not None and w_t.numel() != n_pairs:
+        raise ValueError("sibling_pairs.world_weights must align with the pair rows")
     g_res = _pkg.compute_sibling_pair_midpoint_gram(
-        pos_m,
-        neg_m,
-        world_weights=w_t.float() if w_t is not None else None,
+        pos_m[keep], neg_m[keep], world_weights=w_t.reshape(-1)[keep].float() if w_t is not None else None,
     )
-    return g_res["g_pair"].to(dtype=_pkg.torch.float32), n_pairs
-
-
-def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
-    if "row_trajectory_ids" in meta and meta["row_trajectory_ids"]:
-        if len(meta["row_trajectory_ids"]) != n_rows:
-            raise ValueError("Capture rows do not align with their world IDs")
-        return [int(x) for x in meta["row_trajectory_ids"]]
-    starts: List[int] = []
-    for ob in meta.get("obligations", []):
-        if ob.get("obligation_id") in _pkg.EPISODE_START_RULES:
-            starts.extend(int(i) for i in ob.get("positive_prompt_indices", []))
-    starts = sorted(set(starts))
-    if not starts:
-        return [0] * n_rows
-    traj_ids = [0] * n_rows
-    cur_t = 0
-    s_ptr = 0
-    for r in range(n_rows):
-        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
-            s_ptr += 1
-            cur_t = s_ptr
-        traj_ids[r] = cur_t
-    return traj_ids
+    return g_res["g_pair"].to(dtype=_pkg.torch.float32), used
 
 
 def _fit_residual_median(rows, traj_ids, fit_trajs):
@@ -72,42 +52,6 @@ def _fit_residual_median(rows, traj_ids, fit_trajs):
         return None
     sampled = indices[::max(1, len(indices) // 4096)]
     return float(rows[list(sampled)].float().norm(dim=-1).median().item())
-
-
-def segment_capture_episodes(
-    meta: Dict[str, Any],
-    n_rows: int,
-    world_ids: Optional[Sequence[int]] = None,
-) -> List[int]:
-    """
-    Segment flat capture rows into individual multi-turn episodes (~920 episodes across 24 worlds)
-    so `G_pair` stage-midpoint Gram whitening removes per-episode language, persona, blind-schema,
-    and table scenery while `fit_trajs` / `guard_trajs` still split strictly by `world_id`.
-    """
-    w_ids = list(world_ids) if world_ids is not None else _pkg.segment_capture_trajectories(meta, n_rows)
-    ep_start_rules = {"R0_chitchat_ask", "R1_probe_catalog_initial"}
-    starts_set: set[int] = {0}
-    for r in range(1, n_rows):
-        if w_ids[r] != w_ids[r - 1]:
-            starts_set.add(r)
-
-    ob_by_id = {ob.get("obligation_id"): ob for ob in meta.get("obligations", [])}
-    for rid in ep_start_rules:
-        ob = ob_by_id.get(rid)
-        if ob:
-            # The harvester appends the router decision first, then its prefill background.
-            starts_set.update(int(idx) for idx in ob.get("positive_prompt_indices", []))
-
-    starts = sorted(s for s in starts_set if 0 <= s < n_rows)
-    ep_ids = [0] * n_rows
-    cur_e = 0
-    s_ptr = 0
-    for r in range(n_rows):
-        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
-            s_ptr += 1
-            cur_e = s_ptr
-        ep_ids[r] = cur_e
-    return ep_ids
 
 
 def split_into_spherical_subcones(
@@ -453,6 +397,42 @@ def _split_subcones_centered_outliers(
     return [X]
 
 
+def _polish_up_outliers(up, metric, positives, negatives):
+    """Iteratively null up to 8 worst outlier rows per block at minimum Fisher cost, holding mean positive response fixed."""
+    cur = up
+    pos_mean = positives.mean(dim=0)
+    base_pos_err = (positives @ up - 1).abs().max()
+    active_rows = []
+    for _ in range(4):
+        errors = [(block @ cur.float()).abs() for block in negatives]
+        added = False
+        for block, err in zip(negatives, errors):
+            bad_idx = (err > 0.025).nonzero(as_tuple=False).reshape(-1)
+            if bad_idx.numel() == 0:
+                continue
+            top_local = err[bad_idx].topk(min(8, int(bad_idx.numel()))).indices
+            for r_i in bad_idx[top_local].tolist():
+                active_rows.append(block[r_i].double())
+                added = True
+        if not added or not active_rows:
+            break
+        constraints = _pkg.torch.stack([pos_mean, *active_rows[:32]])
+        dual = _pkg.torch.linalg.solve(metric, constraints.T)
+        residual = constraints @ up
+        residual[0] = 0
+        candidate = up - dual @ (_pkg.torch.linalg.pinv(constraints @ dual, hermitian=True) @ residual)
+        orig_errors = [(block @ up.float()).abs() for block in negatives]
+        improved = all(
+            (block @ candidate.float()).abs().max() <= o_err.max() + 1e-6
+            for block, o_err in zip(negatives, orig_errors)
+        )
+        if improved and (positives @ candidate - 1).abs().max() <= base_pos_err + 1e-6:
+            cur = candidate
+        else:
+            break
+    return cur
+
+
 def _solve_two_factor_span_diode(
     Xp: torch.Tensor,
     Xn_gate_blocks: Sequence[torch.Tensor],
@@ -461,6 +441,7 @@ def _solve_two_factor_span_diode(
     *,
     Xp_up_ref: Optional[torch.Tensor] = None,
     Xp_cal_ref: Optional[torch.Tensor] = None,
+    interior_rows: Optional[torch.Tensor] = None,
     G_pair: Optional[torch.Tensor] = None,
     max_subcones: int = 2,
     min_internal_cos: float = 0.82,
@@ -517,7 +498,7 @@ def _solve_two_factor_span_diode(
             for Xnu in up_negs
         ]
         wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
-        for u_step in range(5):
+        for u_step in range(7):
             Gu = lam_up * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
             if G_pair_dev is not None:
                 Gu = Gu + (0.5 * pair_weight) * G_pair_dev
@@ -525,15 +506,15 @@ def _solve_two_factor_span_diode(
             for Xnu, wnu in zip(up_negs, wn_u_list):
                 Gu = Gu + ((Xnu.T * wnu.unsqueeze(0)) @ Xnu).double()
             wu_d = _pkg.torch.linalg.solve(Gu, ru)
-            if u_step < 4:
+            if u_step < 6:
                 wu_f = wu_d.float()
                 for bi, Xnu in enumerate(up_negs):
-                    bad_u = (Xnu @ wu_f).abs() > 0.04
+                    bad_u = (Xnu @ wu_f).abs() > 0.025
                     if bad_u.any():
                         wn_u_list[bi] = _pkg.torch.where(
-                            bad_u, _pkg.torch.clamp(wn_u_list[bi] * 2.8, max=18.0), wn_u_list[bi]
+                            bad_u, (wn_u_list[bi] * 3.0).clamp(min=0.35 * 2.2 ** u_step, max=24.0), wn_u_list[bi]
                         )
-        wu_shared = wu_d.detach().cpu().float()
+        wu_shared = _polish_up_outliers(wu_d, Gu, Xp_u, up_negs).detach().cpu().float()
     else:
         c_pos = _pkg.F.normalize(Xp.float().mean(dim=0), dim=0)
         up_mean = float((Xp.float() @ c_pos).mean().item())
@@ -599,7 +580,8 @@ def _solve_two_factor_span_diode(
                     thresh = max(gn_t + 3.6, -5.2) if gn_t <= -7.0 else (gn_t + 1.4)
                     bad_n = gn_cur > thresh
                     if bad_n.any():
-                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(wns[bi] * 3.1, wn_caps[bi]), wns[bi])
+                        boosted = (wns[bi] * 3.2).clamp_min(0.40 * 2.2 ** min(st, 6))
+                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(boosted, wn_caps[bi]), wns[bi])
         raw_pairs.append((wg_d.detach().cpu().float(), wu_shared.clone()))
 
     Xp_cal = Xp_cal_ref if (Xp_cal_ref is not None and Xp_cal_ref.shape[0] > 0) else Xp
@@ -613,7 +595,22 @@ def _solve_two_factor_span_diode(
         ata = A.T @ A + 0.08 * float(max(1, Xp_cal.shape[0])) * _pkg.torch.eye(len(raw_pairs), dtype=_pkg.torch.float64)
         sol = _pkg.torch.linalg.solve(ata, A.T @ y)
         alphas = [float(v.clamp(0.03, 1.50).item()) for v in sol]
-    return [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]
+    pairs = [(wg_c, wu_c * al_c) for (wg_c, wu_c), al_c in zip(raw_pairs, alphas)]
+    if interior_rows is not None and interior_rows.numel():
+        for sub_idx, (gate, up) in enumerate(pairs):
+            offset = 0
+            for chunk in interior_rows.split(8192):
+                rows = chunk.detach().cpu().float()
+                acts = (_pkg.F.silu(rows @ gate) * (rows @ up)).abs()
+                peak = float(acts.max().item())
+                if not peak < 0.02:
+                    worst_row = offset + int(acts.argmax().item())
+                    raise ValueError(
+                        f"span diode interior activation {peak:.6f} violates the < 0.02 bound "
+                        f"(subcone={sub_idx}, interior_row={worst_row})"
+                    )
+                offset += int(rows.shape[0])
+    return pairs
 
 
 @torch.no_grad()

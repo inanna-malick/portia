@@ -4,6 +4,7 @@ use crate::sandbox::InProcessGuestPort;
 use crate::scheduler::BytePlusOneBpeEncoder;
 use portia_core::exo::ReplaySuffixSpan;
 use portia_core::hylo::RoseTree;
+use portia_core::relay::protocol::inkling_exo_isa::ExoDeflatedTurnInterventionSpec;
 use portia_core::relay::protocol::ExoIsaTurnOutput;
 use portia_core::relay::{BankResolutionPolicy, GrammarCartridgeSpec, PenSpanRecord, RelayPhase};
 use portia_core::{NormalizedWireChunk, Mode};
@@ -11,14 +12,37 @@ use portia_runtime::{
     ClonedKvSlotOutcome, ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome,
 };
 
+#[derive(Clone)]
+struct ProbeSnapshot {
+    spans: Vec<ReplaySuffixSpan>,
+    interventions: Vec<(usize, ExoDeflatedTurnInterventionSpec)>,
+}
+
 #[derive(Default)]
 pub(super) struct ResumeProbeWorker {
     active_slot: String,
     pub(super) slot_tokens: BTreeMap<String, Vec<u32>>,
     slot_spans: BTreeMap<String, Vec<ReplaySuffixSpan>>,
     reset_calls: usize,
+    unsupported_token_batches: bool,
+    pub(super) interventions: Vec<(usize, ExoDeflatedTurnInterventionSpec)>,
     fail_clone_probe: bool,
+    reported_deflated_cursor: Option<usize>,
+    snapshots: BTreeMap<(String, SnapshotId), ProbeSnapshot>,
     pub(super) scripted_turns: Vec<ExoIsaTurnOutput>,
+}
+
+impl ResumeProbeWorker {
+    fn save_tip(&mut self, save: Option<SnapshotId>) {
+        if let Some(id) = save {
+            let snapshot = ProbeSnapshot {
+                spans: self.slot_spans[&self.active_slot].clone(),
+                interventions: self.interventions.clone(),
+            };
+            self.snapshots
+                .insert((self.active_slot.clone(), id), snapshot);
+        }
+    }
 }
 
 impl WorkerTransport for ResumeProbeWorker {
@@ -26,8 +50,12 @@ impl WorkerTransport for ResumeProbeWorker {
         Ok(self.clone_kv_slot_with_role(src, dst, None, vec![])?.existed)
     }
 
-    fn splice_kv_slot(&mut self, splice: Collar4SpliceWireSpec, suffix: Vec<ReplaySuffixSpan>,
-        _save: Option<SnapshotId>) -> portia_runtime::Result<portia_runtime::SplicedKvSlotOutcome> {
+    fn splice_kv_slot(
+        &mut self,
+        splice: Collar4SpliceWireSpec,
+        suffix: Vec<ReplaySuffixSpan>,
+        save: Option<SnapshotId>,
+    ) -> portia_runtime::Result<portia_runtime::SplicedKvSlotOutcome> {
         let spans = self.slot_spans.get_mut(&self.active_slot).unwrap();
         let old_len = self.slot_tokens[&self.active_slot].len();
         let mut keep = splice.prefix_unchanged_tokens - splice.collar_tokens;
@@ -37,15 +65,24 @@ impl WorkerTransport for ResumeProbeWorker {
             !span.token_ids.is_empty()
         });
         assert_eq!(keep, 0);
+        self.interventions
+            .retain(|(offset, _)| *offset < splice.prefix_unchanged_tokens);
         spans.extend(suffix);
         let tokens: Vec<_> = spans.iter().flat_map(|span| span.token_ids.iter().copied()).collect();
         let seq_len_after = tokens.len();
         self.slot_tokens.insert(self.active_slot.clone(), tokens);
-        Ok(portia_runtime::SplicedKvSlotOutcome { seq_len_after, receipt: portia_core::exo::ExoSpliceReceipt {
-            regime: splice.regime, prefix_unchanged_tokens: splice.prefix_unchanged_tokens,
-            old_suffix_start_token: splice.old_suffix_start_token, new_suffix_start_token: splice.new_suffix_start_token,
-            collar_recompute_tokens: splice.collar_tokens, tokens_saved: old_len.saturating_sub(seq_len_after),
-        }})
+        self.save_tip(save);
+        Ok(portia_runtime::SplicedKvSlotOutcome {
+            seq_len_after,
+            receipt: portia_core::exo::ExoSpliceReceipt {
+                regime: splice.regime,
+                prefix_unchanged_tokens: splice.prefix_unchanged_tokens,
+                old_suffix_start_token: splice.old_suffix_start_token,
+                new_suffix_start_token: splice.new_suffix_start_token,
+                collar_recompute_tokens: splice.collar_tokens,
+                tokens_saved: old_len.saturating_sub(seq_len_after),
+            },
+        })
     }
 
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
@@ -53,11 +90,34 @@ impl WorkerTransport for ResumeProbeWorker {
     }
 
     fn replay_from_snapshot_with_sha(
-        &mut self, snapshot_id: SnapshotId, prefix: usize, expected: Option<String>,
-        suffix: Vec<ReplaySuffixSpan>, _save: Option<SnapshotId>,
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix: usize,
+        expected: Option<String>,
+        suffix: Vec<ReplaySuffixSpan>,
+        save: Option<SnapshotId>,
     ) -> portia_runtime::Result<portia_runtime::ReplayedSnapshotOutcome> {
         let spans = self.slot_spans.get_mut(&self.active_slot).unwrap();
-        assert_eq!(expected, Some(crate::dom::compute_spans_prefix_sha256(spans, prefix)));
+        if let Some(saved) = self
+            .snapshots
+            .get(&(self.active_slot.clone(), snapshot_id.clone()))
+        {
+            assert_eq!(
+                prefix,
+                saved
+                    .spans
+                    .iter()
+                    .map(|span| span.token_ids.len())
+                    .sum::<usize>()
+            );
+            spans.clone_from(&saved.spans);
+            self.interventions.clone_from(&saved.interventions);
+        }
+        self.interventions.retain(|(offset, _)| *offset < prefix);
+        assert_eq!(
+            expected,
+            Some(crate::dom::compute_spans_prefix_sha256(spans, prefix))
+        );
         let mut remaining = prefix;
         spans.retain_mut(|span| {
             span.token_ids.truncate(remaining);
@@ -67,13 +127,27 @@ impl WorkerTransport for ResumeProbeWorker {
         assert_eq!(remaining, 0);
         let replayed_suffix_tokens = suffix.iter().map(|span| span.token_ids.len()).sum();
         spans.extend(suffix);
-        self.slot_tokens.insert(self.active_slot.clone(), spans.iter().flat_map(|s| s.token_ids.iter().copied()).collect());
-        Ok(portia_runtime::ReplayedSnapshotOutcome { snapshot_id, prefix_unchanged_tokens: prefix,
-            replayed_suffix_tokens, seq_len_after: prefix + replayed_suffix_tokens })
+        self.slot_tokens.insert(
+            self.active_slot.clone(),
+            spans
+                .iter()
+                .flat_map(|s| s.token_ids.iter().copied())
+                .collect(),
+        );
+        self.save_tip(save);
+        Ok(portia_runtime::ReplayedSnapshotOutcome {
+            snapshot_id,
+            prefix_unchanged_tokens: prefix,
+            replayed_suffix_tokens,
+            seq_len_after: prefix + replayed_suffix_tokens,
+        })
     }
 
     fn reset_session(&mut self) -> portia_runtime::Result<()> {
         self.reset_calls += 1;
+        self.snapshots
+            .retain(|(slot, _), _| slot != &self.active_slot);
+        self.interventions.clear();
         self.slot_tokens
             .entry(self.active_slot.clone())
             .or_default()
@@ -162,7 +236,13 @@ impl WorkerTransport for ResumeProbeWorker {
         batches: &[Vec<u32>],
         kv_disposition: KvPrefillDisposition,
     ) -> portia_runtime::Result<()> {
-        let slot = self.slot_tokens.entry(self.active_slot.clone()).or_default();
+        if self.unsupported_token_batches {
+            return Err(WorkerFatalError::UnsupportedTokenBatchReplay.into());
+        }
+        let slot = self
+            .slot_tokens
+            .entry(self.active_slot.clone())
+            .or_default();
         let sp_slot = self.slot_spans.entry(self.active_slot.clone()).or_default();
         if matches!(kv_disposition, KvPrefillDisposition::ResetSessionKv) {
             slot.clear();
@@ -177,6 +257,30 @@ impl WorkerTransport for ResumeProbeWorker {
             });
         }
         Ok(())
+    }
+
+    fn replay_deflated_turn(
+        &mut self,
+        spans: Vec<ReplaySuffixSpan>,
+        intervention: ExoDeflatedTurnInterventionSpec,
+        save: Option<SnapshotId>,
+    ) -> portia_runtime::Result<portia_runtime::stdio_client::ReplayedDeflatedTurnOutcome> {
+        let prefix = self.slot_tokens[&self.active_slot].len();
+        self.interventions.push((prefix, intervention));
+        for span in spans {
+            self.prefill_token_batches(
+                span.bank,
+                span.pen,
+                &[span.token_ids],
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )?;
+        }
+        self.save_tip(save);
+        Ok(portia_runtime::stdio_client::ReplayedDeflatedTurnOutcome {
+            seq_len_after: self
+                .reported_deflated_cursor
+                .unwrap_or(self.slot_tokens[&self.active_slot].len()),
+        })
     }
 
     fn sample_token(
@@ -215,6 +319,9 @@ impl WorkerTransport for ResumeProbeWorker {
             .map_or("root", |s| s.as_str())
             .to_string();
         let slot = self.slot_tokens.entry(slot_name.clone()).or_default();
+        if let Some(intervention) = &out.deflated_intervention {
+            self.interventions.push((slot.len(), intervention.clone()));
+        }
         for sp in &out.spans {
             slot.extend_from_slice(&sp.token_ids);
         }
@@ -463,9 +570,11 @@ async fn rewind_reuses_pinned_read_snapshot_only_for_unchanged_content() {
     };
     *path = WorkspaceRelPath::new("src/ file.rs").unwrap();
     *owner = None;
-    let err = validate_rewind_refresh_pins(&tree).unwrap_err();
-    assert!(matches!(err, ModelVisibleToolError::IllegalToolCall { tool, detail }
-        if tool == "rewind" && detail.contains("src/ file.rs") && detail.contains("Fold")));
+    let err = validate_rewind(&tree, TurnId(0)).unwrap_err();
+    assert!(
+        matches!(err, ModelVisibleToolError::IllegalToolCall { tool, detail }
+        if tool == "rewind" && detail.contains("src/ file.rs") && detail.contains("Fold"))
+    );
 
     tree.children.push(RoseTree {
         label: ContextNode::UserGoal {
@@ -492,8 +601,10 @@ async fn rewind_reuses_pinned_read_snapshot_only_for_unchanged_content() {
         ).unwrap();
         tree.children.push(RoseTree { label: ContextNode::TurnRecord(Box::new(record)), children: vec![] });
     }
-    validate_rewind_refresh_pins(&tree).expect("pin before last charter is not refreshed");
-    let (projected, notices) = rewind_tree_to_turn_in_sandbox(&sandbox, &tree, TurnId(1), &encoder).await.unwrap();
+    validate_rewind(&tree, TurnId(0)).expect("pin before last charter is not refreshed");
+    let (projected, notices) = rewind_tree_to_turn_in_sandbox(&sandbox, &tree, TurnId(1), &encoder)
+        .await
+        .unwrap();
     assert!(notices.contains("historical pin \"src/ file.rs\": ownership unknown; not refreshed"));
     assert_eq!(projected.children, tree.children[..charter_end + 1]);
     let pins = resolve_fold_pin_cache(&sandbox, &program.statements)
@@ -765,221 +876,4 @@ async fn invalid_cached_trim_rejects_fork_before_allocating_any_sibling() {
     assert_eq!(worker.slot_tokens.keys().collect::<Vec<_>>(), [&root.kv_slot.as_str()]);
 }
 
-#[tokio::test]
-async fn resume_persisted_root_hardens_cold_fallback_drift_transport_err_dangling_children_and_ui_turns()
-{
-    let tmp = tempfile::tempdir().unwrap();
-    init_tiny_git_repo(tmp.path());
-    let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
-
-    let sb0 = attach_test_sandbox(&tmp).await;
-    let mut boot_worker = ResumeProbeWorker::default();
-    boot_worker
-        .scripted_turns
-        .push(build_read_span_output(enc.as_ref()));
-
-    let mut cfg = ActorSchedulerConfig::default();
-    cfg.resource_profile.breakpoints.pause_every_turns = 1;
-
-    let mut sched0 = ActorScheduler::boot_root(
-        &mut boot_worker,
-        sb0,
-        "Inspect src/lib.rs",
-        TmlReasoningEffort::XHigh099,
-        cfg.clone(),
-        42,
-        Arc::clone(&enc),
-    )
-    .await
-    .unwrap();
-    let r0 = sched0.run_until_root_done(&mut boot_worker).await.unwrap();
-    assert_eq!(r0.total_turns_executed, 1);
-
-    let mut persisted = sched0.node(&ActorNodeId::root()).unwrap().episode.clone();
-    // Stamp a snapshot on the tree so we can verify cold fallback clears stale snapshots:
-    stamp_tail_post_replay_snapshot(&mut persisted.context_tree, SnapshotId::new("stale_snap"));
-
-    // (d) Dangling live child actors (`active_children > 0` or `has_suspended_children`) fail closed:
-    let mut dangling_active = persisted.clone();
-    dangling_active.epistemic.active_children = 2;
-    let sb_d1 = attach_test_sandbox(&tmp).await;
-    let err_active = ActorScheduler::resume_persisted_root(
-        &mut boot_worker,
-        sb_d1,
-        dangling_active,
-        1,
-        cfg.clone(),
-        42,
-        Arc::clone(&enc),
-        true,
-    )
-    .await
-    .err()
-    .expect("active_children > 0 must fail closed");
-    assert!(matches!(
-        err_active,
-        SchedulerError::Harness(HarnessInternalError::InvalidStateTransition { .. })
-    ));
-
-    let mut dangling_susp = persisted.clone();
-    dangling_susp.epistemic.has_suspended_children = true;
-    let sb_d2 = attach_test_sandbox(&tmp).await;
-    let err_susp = ActorScheduler::resume_persisted_root(
-        &mut boot_worker,
-        sb_d2,
-        dangling_susp,
-        1,
-        cfg.clone(),
-        42,
-        Arc::clone(&enc),
-        true,
-    )
-    .await
-    .err()
-    .expect("has_suspended_children must fail closed");
-    assert!(matches!(
-        err_susp,
-        SchedulerError::Harness(HarnessInternalError::InvalidStateTransition { .. })
-    ));
-
-    // (c) Transport `Err` from `clone_kv_slot_with_role` propagates fail-closed (`?`):
-    let mut failing_worker = ResumeProbeWorker {
-        fail_clone_probe: true,
-        ..ResumeProbeWorker::default()
-    };
-    let sb_err = attach_test_sandbox(&tmp).await;
-    let err_transport = ActorScheduler::resume_persisted_root(
-        &mut failing_worker,
-        sb_err,
-        persisted.clone(),
-        1,
-        cfg.clone(),
-        42,
-        Arc::clone(&enc),
-        true,
-    )
-    .await
-    .err()
-    .expect("transport error must not be swallowed");
-    assert!(matches!(err_transport, SchedulerError::Runtime(_)));
-
-    // (a) `!probe.existed` on `warm_kv_already_live == true` falls back cleanly to cold prefill:
-    let expected_tokens = flatten_token_tape(&persisted.context_tree).total_tokens;
-    let mut restarted_worker = ResumeProbeWorker::default();
-    let sb_cold = attach_test_sandbox(&tmp).await;
-    let mut legacy_state = persisted.clone();
-    legacy_state.epistemic.posture = WorktreePosture::VerifiedDiff;
-    let sched_restarted = ActorScheduler::resume_persisted_root(
-        &mut restarted_worker,
-        sb_cold,
-        legacy_state,
-        1,
-        cfg.clone(),
-        42,
-        Arc::clone(&enc),
-        true,
-    )
-    .await
-    .expect("missing KV slot must fall back to cold prefill");
-    assert_eq!(
-        sched_restarted.node(&ActorNodeId::root()).unwrap().episode.epistemic.posture,
-        WorktreePosture::Clean,
-        "a legacy verified flag has no receipt for the resumed tree"
-    );
-    assert_eq!(restarted_worker.reset_calls, 1);
-    assert_eq!(restarted_worker.slot_tokens["root"].len(), expected_tokens);
-    assert!(
-        crate::dom::snapshot_cursor::linearize_dom_tree(
-            &sched_restarted
-                .node(&ActorNodeId::root())
-                .unwrap()
-                .episode
-                .context_tree
-        )
-        .checkpoints
-        .is_empty(),
-        "stale worker snapshots must be cleared on cold fallback"
-    );
-
-    // (b) `probe.seq_len > tape.total_tokens` resets & cold-replays cleanly, plus nested
-    //     `RoseTree` `TurnRecord` (`TurnId(9)`) & `replay_root_on_cpu` `base_ui_turn_index`:
-    let mut nested_state = persisted.clone();
-    if let Some(turn_tree) = nested_state.context_tree.children.pop() {
-        if let ContextNode::TurnRecord(mut rec) = turn_tree.label {
-            rec.turn_id = TurnId(9);
-            let hdr = enc.encode_plain("folded").unwrap();
-            let body = enc.encode_plain("nested container").unwrap();
-            let toks =
-                FramedWireTokens::frame_exo_role_obs(ExoRoleEnvelope::Tool, &hdr, &body);
-            nested_state.context_tree.children.push(RoseTree {
-                label: ContextNode::FoldedSection {
-                    title: "nested".to_string(),
-                    markdown_body: "nested container".to_string(),
-                    wire_text: "nested container".to_string(),
-                    tokens: toks,
-                    post_node_snapshot: None,
-                },
-                children: vec![RoseTree {
-                    label: ContextNode::TurnRecord(rec),
-                    children: Vec::new(),
-                }],
-            });
-        }
-    }
-    assert_eq!(max_next_turn_id_in_tree(&nested_state.context_tree), 10);
-    let nested_expected_tokens = flatten_token_tape(&nested_state.context_tree).total_tokens;
-
-    let mut drifted_worker = ResumeProbeWorker::default();
-    drifted_worker
-        .slot_tokens
-        .insert("root".to_string(), vec![7u32; nested_expected_tokens + 64]);
-    drifted_worker
-        .scripted_turns
-        .push(build_read_span_output(enc.as_ref()));
-
-    let sb_drift = attach_test_sandbox(&tmp).await;
-    let mut sched_drift = ActorScheduler::resume_persisted_root(
-        &mut drifted_worker,
-        sb_drift,
-        nested_state,
-        10,
-        cfg,
-        42,
-        Arc::clone(&enc),
-        true,
-    )
-    .await
-    .expect("drifted seq_len > total_tokens must reset and cold-replay");
-    assert_eq!(drifted_worker.reset_calls, 1);
-    assert_eq!(
-        drifted_worker.slot_tokens["root"].len(),
-        nested_expected_tokens
-    );
-
-    let r_resumed = sched_drift
-        .run_until_root_done(&mut drifted_worker)
-        .await
-        .unwrap();
-    assert_eq!(r_resumed.turn_records.len(), 1);
-    assert_eq!(r_resumed.turn_records[0].turn_id, TurnId(10));
-
-    let (_final_env, _summary, wire_spans) = r_resumed
-        .replay_root_on_cpu(BankResolutionPolicy::AllRequestedMounted)
-        .expect("replay_root_on_cpu on resumed receipt");
-    let assistant_ui_turns: Vec<usize> = wire_spans
-        .iter()
-        .filter_map(|sp| match sp.kind {
-            portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { turn_index, .. }
-            | portia_runtime::EpisodeSpanKind::AssistantRelaySpan { turn_index, .. } => {
-                Some(turn_index)
-            }
-            portia_runtime::EpisodeSpanKind::UserPromptSegment { .. }
-            | portia_runtime::EpisodeSpanKind::ToolObservation { .. } => None,
-        })
-        .collect();
-    assert!(
-        !assistant_ui_turns.is_empty() && assistant_ui_turns.iter().all(|&idx| idx == 10),
-        "expected monotonic base_ui_turn_index == 10 on resumed replay, got {assistant_ui_turns:?}"
-    );
-    let _ = Mode::Read;
-}
+pub(super) mod replay;

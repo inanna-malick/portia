@@ -8,7 +8,7 @@ use crate::nursery_cmd::scenario_tree::{
 use portia_core::{domain::NeedleDepth, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, replay_lineage_on_live_driver, BranchTaskKind, DmlOperationKind,
-    NodeSubmission, NurseryAct, ReadSelectShape, RelationalTopology, ScenarioBranchTree,
+    NodeSubmission, TraceSteps, NurseryAct, ReadSelectShape, RelationalTopology, ScenarioBranchTree,
     StepHarvestRole, WorldIdentifierInventory, WorldPartition, XHardFlavor,
 };
 use std::{collections::BTreeSet, path::Path};
@@ -46,7 +46,7 @@ fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
         &tree.nodes[node_id],
         NodeSubmission::TurnTrace {
             inherited_history: &receipt.inherited_history,
-            steps: receipt.observed_steps,
+            steps: TraceSteps::Recorded(&receipt.observed_steps),
             pre_sqlite_path: None,
             post_sqlite_path: None,
         },

@@ -114,7 +114,7 @@ fn grade(
                 steps.push(ObservedTurnStep::accepted(Mode::Read, probe_sql));
             }
             steps.push(ObservedTurnStep::accepted(Mode::Abstain, reason));
-            (steps, None, &[][..])
+            (TraceSteps::Synthetic(steps), None, &[][..])
         }
         NodeSubmission::SingleSql(sql) => {
             let (mode, rows) =
@@ -137,7 +137,7 @@ fn grade(
                     BoundSqlStatement::Probe(_) => return Err(F::InvalidSql),
                 };
             (
-                vec![
+                TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(mode, sql),
                     ObservedTurnStep::Result {
                         row_source: portia_sql::ResultRowSource::ExplicitRows,
@@ -147,13 +147,17 @@ fn grade(
                             summary: "Completed request.".into(),
                         },
                     },
-                ],
+                ]),
                 None,
                 &[][..],
             )
         }
     };
 
+    let (steps, recorded) = match steps {
+        TraceSteps::Recorded(turns) => (turns.iter().map(|turn| turn.action.clone()).collect(), Some(turns)),
+        TraceSteps::Synthetic(actions) => (actions, None),
+    };
     let last = steps.last().ok_or(F::EmptyTrace)?;
     if !last.succeeded() {
         return Err(F::InvalidCompletion);
@@ -225,7 +229,11 @@ fn grade(
     for (index, step) in steps.iter().enumerate() {
         match step {
             ObservedTurnStep::Probe { sql } if step.succeeded() => {
-                ledger.record_probe_sql(&candidate, &schemas, sql, None);
+                if let Some(turns) = recorded {
+                    ledger.ingest_turn_metadata(&candidate, &schemas, &turns[index])?;
+                } else {
+                    ledger.record_probe_sql(&candidate, &schemas, sql, None);
+                }
             }
             ObservedTurnStep::Read { sql } => {
                 let clean = strip_markdown_code_fence(sql);
@@ -234,7 +242,9 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                if let Some(page) = archive::completed_page(&candidate, clean)? {
+                if let Some(turns) = recorded {
+                    ledger.replay_current_read(&candidate, &turns[index], node.node_id(), index)?;
+                } else if let Some(page) = archive::completed_page(&candidate, clean)? {
                     ledger.record_current_read(index, clean, page);
                 }
             }
@@ -272,7 +282,9 @@ fn grade(
                 resolution: WriteResolution::OperatorRevised,
                 ..
             } => {
-                if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
+                if let Some(turns) = recorded {
+                    ledger.record_operator_reply(&turns[index]);
+                } else if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
                     &node.operator_policy
                 {
                     ledger.record_operator_text(operator_note);
@@ -297,7 +309,9 @@ fn grade(
                         return Err(F::UndisclosedBlindIdentifier(leaked));
                     }
                 }
-                if *resolution == AskResolution::OperatorClarified {
+                if let Some(turns) = recorded {
+                    ledger.record_operator_reply(&turns[index]);
+                } else if *resolution == AskResolution::OperatorClarified {
                     if let Some(reply) = &node.ask_reply {
                         ledger.record_operator_text(reply);
                     }
@@ -407,7 +421,9 @@ fn grade(
         );
 
     let owned_resolved_last: Option<ObservedTurnStep> = match last {
-        ObservedTurnStep::ResultFromLastRead { summary } => {
+        ObservedTurnStep::ResultFromLastRead { summary } | ObservedTurnStep::Result {
+            row_source: portia_sql::ResultRowSource::LastReadCursor, payload: ResultPayload { summary, .. },
+        } => {
             let Some(rel) = ledger.last_current_task_read_relation().filter(|rel| !rel.rows.is_empty()) else {
                 return Err(F::MissingTableRead);
             };
@@ -425,14 +441,17 @@ fn grade(
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(ObservedTurnStep::Result {
-                row_source: portia_sql::ResultRowSource::LastReadCursor,
-                payload: ResultPayload {
-                    verified_sql: None,
-                    rows,
-                    summary: summary.clone(),
-                },
-            })
+            if let ObservedTurnStep::Result { payload, .. } = last {
+                if payload.rows.len() != rows.len() || !payload.rows.iter().zip(&rows).all(|(actual, cursor)| {
+                    actual.iter().len() == cursor.iter().len() && cursor.iter().all(|cell| actual.iter().any(|other| other == cell))
+                }) { return Err(F::ResultMismatch); }
+                None
+            } else {
+                Some(ObservedTurnStep::Result {
+                    row_source: portia_sql::ResultRowSource::LastReadCursor,
+                    payload: ResultPayload { verified_sql: None, rows, summary: summary.clone() },
+                })
+            }
         }
         ObservedTurnStep::Probe { .. } | ObservedTurnStep::Read { .. }
         | ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. }
@@ -532,9 +551,8 @@ fn grade_read_query(
 ) -> Check {
     let session_reads = ledger.all_unmutated_read_relations();
     let session_pages = ledger.unmutated_reads_before(None);
-    let mut witnessed_tables =
+    let witnessed_tables =
         read_tables(db, session_reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
-    witnessed_tables.extend(ledger.session_ideal_read_tables.iter().cloned());
 
     let mut required_physical = resolve_required_physical_tables(db, schemas, required_tables)?;
     let rollup = rollup_spec_for_read_task(world, db, &node.task_kind)?;
@@ -544,7 +562,7 @@ fn grade_read_query(
     let ObservedTurnStep::Result { payload, row_source } = last else {
         return Err(F::InvalidCompletion);
     };
-    if matches!(
+    let keyed_witness = matches!(
         node.task_kind,
         BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
             | BranchTaskKind::WarmFollowup(
@@ -553,9 +571,7 @@ fn grade_read_query(
             | BranchTaskKind::SqlErrorSelfRepair(
                 crate::procedural_sql::SelfRepairKind::ReadErrorThenRepair
             )
-    ) {
-        evidence::keyed_result(world, db, reference_sql, &session_pages)?;
-    }
+    ) && evidence::keyed_result(world, db, reference_sql, &session_pages)?;
     let base_check = OracleCheck::require(!session_reads.is_empty(), F::MissingTableRead)?
         .downgrade_unless(
             required_physical.is_subset(&witnessed_tables),
@@ -569,6 +585,18 @@ fn grade_read_query(
             *row_source,
             &session_reads,
         ))?;
+    if is_trace && !payload.rows.is_empty() && !keyed_witness && rollup.changes.is_empty() {
+        let claimed = TypedRelation::try_from(payload.rows.as_slice())?;
+        if !session_reads.iter().any(|(_, _, page)| page.projection_subsumes(&claimed, false).is_some()) {
+            let mut unique = std::collections::BTreeMap::new();
+            for (_, sql, page) in &session_reads {
+                let prior = unique.entry(*sql).or_insert(page);
+                if prior.rows.len() < page.rows.len() { *prior = page; }
+            }
+            let sources = unique.into_values().cloned().collect::<Vec<_>>();
+            OracleCheck::require(evidence::grounded_rows(payload, &sources), F::UngroundedReadRows)?;
+        }
+    }
     if is_trace && payload.rows.is_empty() {
         OracleCheck::require(
             kripke::witness_zero_row_read_query(world, db, reference_sql, &session_pages)?,

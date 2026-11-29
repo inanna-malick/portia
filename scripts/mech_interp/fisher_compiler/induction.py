@@ -324,6 +324,7 @@ class _SolveInduction:
                     [Xp_l_act, Xn_l],
                     Xp_up_ref=Xp_l_act,
                     Xp_cal_ref=Xp_l_act,
+                    interior_rows=Xn_l if bname_l.startswith("ModePlan:") else None,
                     max_subcones=k_ledge,
                     min_internal_cos=0.80,
                     min_cluster_size=1,
@@ -471,7 +472,10 @@ class _SolveInduction:
                         continue
                 filtered_pos_res.append(lo_r + fork_off)
                 matched_r4_count += 1
-            if matched_r4_count > 0 or explicit_empty_pos2 or not cand_r4_runs:
+            explicit_empty_fit = {
+                i for i in explicit_empty_pos2 if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs
+            }
+            if matched_r4_count > 0 or explicit_empty_fit or not cand_r4_runs:
                 pos_res = filtered_pos_res
                 neg_r10_pos2.extend(inferred_empty_r4_pos2)
             else:
@@ -479,7 +483,7 @@ class _SolveInduction:
                     lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)
                 ]
                 nonempty_r10_starts.update(lo_r for lo_r, _ in r10_runs)
-                neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_pos2]
+                neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_fit]
             v_prom_res = self._tok_eff(int(res_diode["promote_token_id"]))
             supp_vs_res = [
                 self._tok_eff(int(t))
@@ -536,7 +540,8 @@ class _SolveInduction:
                     within_res,
                     Xp_up_ref=Xp_res,
                     Xp_cal_ref=Xp_res,
-                    G_pair=None,
+                    interior_rows=up_neg_res[-1],
+                    G_pair=G_res,
                     max_subcones=k_res,
                     min_internal_cos=0.90,
                     min_cluster_size=2,
@@ -545,7 +550,7 @@ class _SolveInduction:
                     pos_weight=300.0,
                     neg_weight=380.0,
                     within_weight=50.0,
-                    pair_weight=0.0,
+                    pair_weight=450.0 if G_res is not None else 0.0,
                     lam_gate=20.0 if Xp_res.shape[0] >= 8 else 35.0,
                     lam_up=25.0 if Xp_res.shape[0] >= 8 else 40.0,
                     irls_steps=11,
@@ -661,6 +666,7 @@ class _SolveInduction:
                         within_pr4,
                         Xp_up_ref=Xp_pr4_clean,
                         Xp_cal_ref=Xp_pr4_clean,
+                        interior_rows=gate_neg_pr4[0],
                         G_pair=G_pr4,
                         max_subcones=k_pr4,
                         min_internal_cos=0.88,

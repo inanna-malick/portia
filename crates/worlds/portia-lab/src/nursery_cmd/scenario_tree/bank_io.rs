@@ -12,7 +12,7 @@ use portia_nursery::procedural_sql::{
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
     evaluate_node_submission, mix64, replay_lineage_on_live_driver, BranchTreeConfig,
-    InteractionChannel, NodeSubmission, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
+    InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
 use serde::{Deserialize, Serialize};
@@ -263,6 +263,7 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
     }
 
     for tree in &bank.trees {
+        tree.validate_topology().with_context(|| format!("invalid topology for tree {}", tree.tree_id))?;
         ensure!(
             tree.world.spec.partition == bank.partition,
             "tree {} partition {:?} does not match bank partition {:?}",
@@ -353,7 +354,7 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &replay.inherited_history,
-                    steps: replay.observed_steps,
+                    steps: TraceSteps::Recorded(&replay.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },

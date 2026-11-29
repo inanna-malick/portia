@@ -6,26 +6,28 @@ from .. import fisher_compiler as _pkg
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from portia_schemas.capture_and_plan import capture_sidecar_path
 
 
 class _SolveGeometry:
     def prepare(self):
         cpath = _pkg.Path(self.capture_json_path)
-        self.capture_sha256 = _pkg.hashlib.sha256(cpath.read_bytes()).hexdigest()
         if self.preloaded_bundle is not None:
-            self.meta, self.tensors = self.preloaded_bundle
-            self.opened_sidecar_sha: Optional[str] = _pkg._verify_preloaded_bundle_provenance(cpath, self.meta, self.tensors)
+            cached_meta, self.tensors = self.preloaded_bundle
+            self.meta = _pkg._verify_preloaded_bundle_provenance(cpath, cached_meta, self.tensors)
         else:
             self.meta, self.tensors = _pkg.load_capture_bundle(cpath)
-            self.opened_sidecar_sha = self.meta.get("_opened_sidecar_bytes_sha256")
+        self.capture_sha256 = self.meta["_opened_capture_bytes_sha256"]
+        self.opened_sidecar_sha = self.meta.get("_opened_sidecar_bytes_sha256")
         raw_plan = _pkg.resolve_lowered_circuit_plan(
             cpath,
             self.meta,
             circuit_plan_path=self.circuit_plan_path,
             prefer_fresh_rust_plan=self.prefer_fresh_rust_plan,
         )
-        self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan)
-        plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256") or self.meta.get("activations_safetensors_sha256")
+        opened_path = self.meta.get("_opened_sidecar_path") or capture_sidecar_path(cpath, self.meta)
+        self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan, opened_sidecar=_pkg.Path(opened_path), base_dir=cpath.parent)
+        plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256")
         if plan_expected_sidecar_sha and (self.opened_sidecar_sha or "").lower() != str(plan_expected_sidecar_sha).strip().lower():
             raise ValueError(
                 f"Plan/capture sidecar SHA-256 mismatch: expected {plan_expected_sidecar_sha}, opened {self.opened_sidecar_sha}"
@@ -56,7 +58,7 @@ class _SolveGeometry:
         self.use_centroid_ray_up = bool(self.router_plan.get("centroid_ray_up", True))
 
         self.base_m = int(self.meta["base_intermediate_size"])
-        self.widened_cap = int(self.meta["widened_slots"])
+        self.widened_cap = int(self.meta["widened_slots"]) + self.extra_widened_slots
         self.X_all = self.tensors[f"activations.{self.layer}"]
         self.R_all = self.tensors.get(f"residuals.{self.layer}")
         self.n_rows, self.d = self.X_all.shape
@@ -66,6 +68,8 @@ class _SolveGeometry:
                 self.fit_trajs = set(self.traj_ids) - self.guard_trajs
             if self.fit_trajs & self.guard_trajs:
                 raise ValueError("Fit and guard worlds overlap")
+        if self.fit_trajs is not None:
+            self.fit_trajs = self.fit_trajs.intersection(self.traj_ids)
         self.ep_ids = _pkg.segment_capture_episodes(self.meta, self.n_rows, world_ids=self.traj_ids)
 
         # Constant-angle geodesic scaling (`rot_sod`): scale residual writes by measured
@@ -83,7 +87,11 @@ class _SolveGeometry:
         )
         protected_pairs = self.router_plan.get("protected_contrast_pairs") or []
         G_pair, self.n_stage_pairs = _pkg.compute_trajectory_pair_midpoint_gram(self.traj_means_fit, self.d, protected_pairs)
-        g_sib_pair, n_sib_pairs = _pkg.fit_sibling_pair_g_pair_whitener(self.tensors, self.layer, self.d)
+        self.sibling_pair_diagnostics = {}
+        g_sib_pair, n_sib_pairs = _pkg.fit_sibling_pair_g_pair_whitener(
+            self.tensors, self.layer, self.d, fit_trajs=self.fit_trajs, meta=self.meta,
+            diagnostics=self.sibling_pair_diagnostics,
+        )
         if g_sib_pair is not None and n_sib_pairs > 0:
             G_pair = G_pair + g_sib_pair
             self.n_stage_pairs += n_sib_pairs

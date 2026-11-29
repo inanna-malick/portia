@@ -209,7 +209,7 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: receipt.observed_steps,
+                steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
             },
@@ -361,7 +361,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
             node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: receipt.observed_steps,
+                steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
             },
@@ -587,10 +587,10 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
             commit_node,
             NodeSubmission::TurnTrace {
                 inherited_history: &[],
-                steps: vec![
+                steps: TraceSteps::Synthetic(vec![
                     ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
                     ObservedTurnStep::accepted(Mode::Result, "Applied update cleanly.".to_string()),
-                ],
+                ]),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },

@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission,
+    evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_runtime::TurnCycleDetector;
@@ -30,6 +30,7 @@ use crate::nursery_cmd::NurseryActFilter;
 const PLAYTEST_STATE_FILENAME: &str = "playtest_state.json";
 const PLAYTEST_SQLITE_FILENAME: &str = "active_room.sqlite";
 const PLAYTEST_PRE_SQLITE_FILENAME: &str = "active_room_pre.sqlite";
+pub(crate) const SESSION_FILES: [&str; 3] = [PLAYTEST_STATE_FILENAME, PLAYTEST_SQLITE_FILENAME, PLAYTEST_PRE_SQLITE_FILENAME];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecordedPlaytestTurn {
@@ -255,7 +256,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
             .context("empty ScenarioBranchTree")?,
     };
     let selected = tree
-        .lineage_to(target_nid)
+        .lineage_to(target_nid)?
         .iter()
         .map(|n| n.node_id())
         .collect();
@@ -273,7 +274,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     } else if let Some(rw) = rewriter {
         tree = rewrite_scenario_branch_tree(&tree, Some(&selected), rw, luna_concurrency)?.0;
     }
-    let lineage = tree.lineage_to(target_nid);
+    let lineage = tree.lineage_to(target_nid)?;
     let path_node_ids: Vec<usize> = lineage.iter().map(|n| n.node_id()).collect();
     ensure!(
         !path_node_ids.is_empty(),
@@ -549,14 +550,13 @@ pub fn step_playtest_session_with_options<'a>(
     }
 
     drop(driver);
-    let observed_steps: Vec<ObservedTurnStep> =
-        state.room_turns.iter().map(|t| t.action.clone()).collect();
+    let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
     let verdict = evaluate_node_submission(
         &state.tree.world,
         &node,
         NodeSubmission::TurnTrace {
             inherited_history: &state.inherited_history,
-            steps: observed_steps,
+            steps: TraceSteps::Recorded(&evidence),
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
@@ -569,11 +569,7 @@ pub fn step_playtest_session_with_options<'a>(
         super::rubric::GradingMode::sweep(effective_self_check, false),
         &state.tree.world,
         &node,
-        state
-            .room_turns
-            .iter()
-            .map(RecordedPlaytestTurn::evidence)
-            .collect(),
+        evidence,
         (&pre_sqlite_path, &sqlite_path),
         &state.inherited_history,
     )?

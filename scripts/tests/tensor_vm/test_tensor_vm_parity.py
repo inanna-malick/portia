@@ -551,19 +551,23 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             corrupt_dir = td / "corrupt_sha"
             _build_compact_v64_bundle(src_bdir, corrupt_dir)
             mf_corrupt = json.loads((corrupt_dir / "manifest.json").read_text(encoding="utf-8"))
-            mf_corrupt["tables_safetensors_sha256"] = "0" * 64
-            (corrupt_dir / "manifest.json").write_text(json.dumps(mf_corrupt), encoding="utf-8")
+            tables = corrupt_dir / "tables.safetensors"
+            tables.write_bytes(tables.read_bytes() + b"!")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                TorchTensorVm(corrupt_dir)
             with self.assertRaises(ValueError):
                 handle_worker_request(
                     eng,
-                    {
-                        "op": "generate_raw_tokens",
-                        "slot_id": "bad_sha",
-                        "prompt_token_ids": [tok.tid(" Step"), tok.tid("\n")],
-                        "max_new_tokens": 2,
-                        "tensor_vm_bundle_dir": str(corrupt_dir),
-                    },
+                    dict(op="generate_raw_tokens", slot_id="bad_sha", prompt_token_ids=[tok.tid(" Step"), tok.tid("\n")],
+                         max_new_tokens=2, tensor_vm_bundle_dir=str(corrupt_dir)),
                 )
+            (corrupt_dir / "manifest.json").write_text(json.dumps(dict(mf_corrupt, schema_version="future")))
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                TorchTensorVm(corrupt_dir)
+            for raw, error in [('[]', 'expected an object'), ('{"schema_version":0,"schema_version":1}', 'duplicate')]:
+                (corrupt_dir / 'manifest.json').write_text(raw)
+                with self.assertRaisesRegex(ValueError, error):
+                    TorchTensorVm(corrupt_dir)
 
             prompt_ids = tok.encode(" Step 1\n")
             for label, temp, top_p, min_p in (

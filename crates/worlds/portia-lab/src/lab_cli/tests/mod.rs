@@ -270,6 +270,56 @@ fn nursery_rejects_explicit_progress_path_collisions_before_any_io() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn progress_destination_resolves_symlinked_parent_before_creating_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    for (progress, flag, output) in [
+        ("missing/shared", "--out-json", "missing/shared"),
+        ("missing", "--out-json", "missing/report.json"),
+        ("missing/progress.json", "--out-json", "missing"),
+        ("missing/run.json.activations.safetensors", "--oracle-capture-out", "missing/run.json"),
+    ] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab", "nursery", "--progress-file", alias.join(progress).to_str().unwrap(),
+            flag, dir.path().join(output).to_str().unwrap(),
+        ]).unwrap();
+        let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+        assert!(err.contains("--progress-file") && err.contains(flag), "{err}");
+        assert!(!dir.path().join("missing").exists());
+    }
+}
+
+#[test]
+fn progress_cannot_replace_playtest_state_or_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    for file in ["playtest_state.json", "active_room.sqlite", "active_room_pre.sqlite"] {
+        let progress = session.join(file);
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--playtest-dir", session.to_str().unwrap(),
+            "--progress-file", progress.to_str().unwrap()]).unwrap();
+        let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+        assert!(err.contains("--progress-file") && err.contains(file), "{err}");
+        assert!(!session.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn progress_rejects_dangling_output_alias_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("report.json");
+    let target = dir.path().join("progress.json");
+    std::os::unix::fs::symlink("progress.json", &alias).unwrap();
+    let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--progress-file", target.to_str().unwrap(),
+        "--out-json", alias.to_str().unwrap()]).unwrap();
+    let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+    assert!(err.contains("dangling destination symlink"), "{err}");
+    assert!(alias.is_symlink() && !target.exists());
+}
+
 #[test]
 fn nursery_progress_file_completes_without_out_json_or_a_tick() {
     let dir = tempfile::tempdir().unwrap();
@@ -836,7 +886,7 @@ fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
     for (args, reason) in [
         (vec!["--act", "early", "--save-bank-json", "human.json"], "requires --act three-act"),
         (vec!["--act", "three-act"], "requires --save-bank-json"),
-        (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "same destination"),
+        (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "overlapping destinations"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--canary-bank-json", "canary.json"], "--canary-bank-json conflicts"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--channel", "subagent"], "requires --channel colleague"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires --act three-act"),

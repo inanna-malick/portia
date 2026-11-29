@@ -287,7 +287,10 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             .clone_kv_slot(parent_root_slot.as_str(), &child_root_slot)
             .is_ok();
         w.select_kv_slot(&child_root_slot);
-        let replay_ok = if cloned_ok {
+        let replay_ok = if cloned_ok
+            && !portia_exo::scheduler::engine::tree_has_any_deflated_turn(
+                &restored_ep_state.context_tree,
+            ) {
             let bank_policy = w.bank_resolution_policy();
             let expected_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
                 &restored_ep_state.context_tree,
@@ -306,8 +309,10 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             false
         };
         if !replay_ok {
-            w.reset_session()?;
-            let _ = prefill_context_tree_spans(*w, &restored_ep_state.context_tree)?;
+            if let Err(error) = prefill_context_tree_spans(*w, &restored_ep_state.context_tree) {
+                let _ = w.drop_kv_slot(&child_root_slot);
+                return Err(error);
+            }
         }
     }
 

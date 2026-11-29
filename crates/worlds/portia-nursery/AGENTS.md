@@ -4,7 +4,11 @@
 
 ---
 
-Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. A recorded `SHOW TABLES` discloses only actual entries and their visible key metadata, never identifiers echoed in pagination hints. With no recorded body, reconstruct the same count-width-independent, byte-bounded page.
+Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. `TraceSteps::Recorded` grades target-room tool observations just like ancestor receipts: an absent or aborted read supplies no rows. Only `TraceSteps::Synthetic` requests shadow execution without wire evidence. A recorded `SHOW TABLES` discloses only actual entries and their visible key metadata, never identifiers echoed in pagination hints.
+
+`ScenarioBranchTree` is a session forest: roots have no parent and depth zero. IDs are dense; a child's parent precedes it and has depth one less. Deserialization validates the forest, and `lineage_to` checks the requested ancestry because callers can modify public nodes in memory.
+
+Read grading accepts a verified derivation (for example, a point answer assembled from two reads or a rollup computed from visible detail rows); otherwise the claimed rows need a direct visibility witness. A recorded first-row abort preserves the previous cursor, but a missing or unverifiable read reply makes the cursor unknown without deleting earlier evidence. Recorded operator disclosures come from the paired wire reply, not the scenario script. Legacy commandless and JSON probe receipts retain their historical disclosure rules.
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 

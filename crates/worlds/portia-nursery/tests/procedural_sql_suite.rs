@@ -31,7 +31,7 @@ use portia_nursery::procedural_sql::{
     BranchNodeCoord, BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind,
     DiagnosticReadStyle,
     DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic, ModifierCard,
-    NodeOracleSpec, NodeStateTransition, NodeSubmission, NodeWorldState, NurseryAct,
+    NodeOracleSpec, NodeStateTransition, NodeSubmission, TraceSteps, NodeWorldState, NurseryAct,
     ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
     ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology,
     RogueliteStressVector, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
@@ -182,7 +182,7 @@ fn ensure_shared_portfolio_audited() {
                     assert!(node.prompt_contract.forbidden_literals.is_empty());
                 }
                 let mut lin_ops = BTreeSet::new();
-                for anc in tree.lineage_to(node.node_id()) {
+                for anc in tree.lineage_to(node.node_id()).unwrap() {
                     assert!(lin_ops.insert(base_op(&anc.task_kind)));
                 }
                 if node.is_blind_schema() {
@@ -258,7 +258,7 @@ fn ensure_shared_portfolio_audited() {
                 assert!(node.task_kind.is_inhabited(&tree.world, node.session.access_mode, &node.transition.entering));
                 let receipt = replay_lineage_on_live_driver(tree, node.node_id()).expect("live replay");
                 if node.reference_steps.iter().any(|step| step.mode == Mode::Result) {
-                    let Some(ObservedTurnStep::Result { payload: result, .. }) = receipt.observed_steps.last() else {
+                    let Some(ObservedTurnStep::Result { payload: result, .. }) = receipt.observed_steps.last().map(|turn| &turn.action) else {
                         panic!("Result reference step did not materialize its payload");
                     };
                     match &node.oracle {
@@ -283,7 +283,8 @@ fn ensure_shared_portfolio_audited() {
                                 }
                             }
                         }
-                        _ => panic!("unexpected result"),
+                        NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. }
+                        | NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => panic!("unexpected result"),
                     }
                 }
                 let verdict = evaluate_node_submission(
@@ -291,7 +292,7 @@ fn ensure_shared_portfolio_audited() {
                     node,
                     NodeSubmission::TurnTrace {
                         inherited_history: &[],
-                        steps: receipt.observed_steps,
+                        steps: TraceSteps::Recorded(&receipt.observed_steps),
                         pre_sqlite_path: None,
                         post_sqlite_path: None,
                     },

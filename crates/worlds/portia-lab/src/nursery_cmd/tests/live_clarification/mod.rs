@@ -50,7 +50,7 @@ fn play(
 ) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
     let tmp = tempfile::tempdir().unwrap();
     let rooms: Vec<Vec<Value>> = tree
-        .lineage_to(leaf)
+        .lineage_to(leaf).unwrap()
         .iter()
         .map(|node| {
             let mut tokens = vec![];
@@ -468,7 +468,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         .find(|n| n.depth() == 2)
         .expect("depth-2 node")
         .clone();
-    let lineage_chain: Vec<_> = tree.lineage_to(d2_leaf.node_id()).into_iter().cloned().collect();
+    let lineage_chain: Vec<_> = tree.lineage_to(d2_leaf.node_id()).unwrap().into_iter().cloned().collect();
     assert_eq!(lineage_chain.len(), 3);
     let mut d1_friction = lineage_chain[1].clone();
     if let Some(last_step) = d1_friction.reference_steps.last_mut() {

@@ -216,6 +216,7 @@ fn is_default_pass_scale(v: &[f32; 3]) -> bool {
 
 /// Wire entry for physical widened MLP range `[slot_lo .. slot_hi)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SlotEntryFields")]
 pub struct WireSlotEntryJson {
     pub slot_lo: usize,
     pub slot_hi: usize,
@@ -233,6 +234,41 @@ pub struct WireSlotEntryJson {
         skip_serializing_if = "is_default_pass_scale"
     )]
     pub pass_scale: [f32; 3],
+}
+
+#[derive(Deserialize)]
+struct SlotEntryFields {
+    slot_lo: usize,
+    slot_hi: usize,
+    w_gate: Vec<Vec<f32>>,
+    w_up: Vec<Vec<f32>>,
+    w_down: Vec<Vec<f32>>,
+    router_weights: Option<Vec<Vec<f32>>>,
+    router_biases: Option<Vec<f32>>,
+    #[serde(default)]
+    post_conv_calibrated: bool,
+    #[serde(default = "default_pass_scale")]
+    pass_scale: [f32; 3],
+}
+
+impl TryFrom<SlotEntryFields> for WireSlotEntryJson {
+    type Error = V2CompilerError;
+
+    fn try_from(fields: SlotEntryFields) -> Result<Self, Self::Error> {
+        let entry = Self {
+            slot_lo: fields.slot_lo,
+            slot_hi: fields.slot_hi,
+            w_gate: fields.w_gate,
+            w_up: fields.w_up,
+            w_down: fields.w_down,
+            router_weights: fields.router_weights,
+            router_biases: fields.router_biases,
+            post_conv_calibrated: fields.post_conv_calibrated,
+            pass_scale: fields.pass_scale,
+        };
+        entry.routed_slot_gate()?;
+        Ok(entry)
+    }
 }
 
 impl Default for WireSlotEntryJson {

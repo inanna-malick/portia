@@ -76,6 +76,14 @@ class Field:
 
 
 def read_json(path: str | Path) -> object:
+    return parse_json(Path(path).read_text(encoding="utf-8"), path)
+
+
+def read_json_object(path: str | Path) -> dict:
+    return Field(read_json(path), f"{path}: $").obj()
+
+
+def parse_json(raw: str | bytes, source: str | Path) -> object:
     duplicate = object()
     has_duplicates = False
 
@@ -100,9 +108,9 @@ def read_json(path: str | Path) -> object:
                 reject_duplicates(item)
 
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=decode_object)
+        data = json.loads(raw, object_pairs_hook=decode_object)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"{path}: $: {exc}") from exc
+        raise ValueError(f"{source}: $: {exc}") from exc
     if has_duplicates:
-        reject_duplicates(Field(data, f"{path}: $"))
+        reject_duplicates(Field(data, f"{source}: $"))
     return data

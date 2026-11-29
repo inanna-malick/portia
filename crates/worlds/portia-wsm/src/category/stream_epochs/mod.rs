@@ -5,7 +5,7 @@ use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
 use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
+    generate_discourse_twin_pair, generate_reduction_twin_pair,
     generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryPartition, CategoryWorldSpec,
     ChoiceTape, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer, ReductionTwinRecipe,
     RenderedTwinPrompts, TwinOutcomeClass, TwinPair, TwinPairVerdict, WorldRenderer,
@@ -120,6 +120,22 @@ pub struct EpochAnchorDeltaSummary {
     pub censored_or_unscored_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CategoryDomainSelection {
+    Alternating,
+    Fixed(CategoryDomainKind),
+}
+
+impl EpochStreamConfig {
+    fn domain_selection(&self) -> CategoryDomainSelection {
+        self.domain.map_or(
+            CategoryDomainSelection::Alternating,
+            CategoryDomainSelection::Fixed,
+        )
+    }
+}
+
 /// Persisted inside `<run_dir>/epochs/epoch_NNNN_<sha8>/epoch_manifest.json` alongside `cartridge_snapshot.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochManifest {
@@ -132,6 +148,10 @@ pub struct EpochManifest {
     pub partition: Option<CategoryPartition>,
     #[serde(default)]
     pub renderer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_band: Option<WordShellMagnitudeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_selection: Option<CategoryDomainSelection>,
     #[serde(default = "default_adaptive_dev_evidence_tier")]
     pub evidence_tier: String,
     pub cartridge_sha256: Option<String>,
@@ -228,6 +248,17 @@ pub struct StreamedTwinFailureRecord {
     pub verdict: TwinPairVerdict,
 }
 
+#[derive(Debug)]
+pub struct StreamTwin {
+    pub pair: TwinPair,
+    pub rendered: RenderedTwinPrompts,
+}
+
+pub struct TwinEvaluation {
+    pub verdict: TwinPairVerdict,
+    pub tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
+}
+
 /// Trait abstracting warm-worker twin evaluation & millisecond `mount_banks` hot-swap so offline
 /// `< 2s` unit/proptests verify per-epoch directory creation, `current` symlink updates,
 /// `cartridge_snapshot.json` freezing, and `anchor_replay.jsonl` without requiring a GPU.
@@ -238,22 +269,26 @@ pub trait LiveTwinEpochExecutor {
         cartridge_json_path: &Path,
         expected_sha256: &str,
     ) -> Result<()>;
-    fn evaluate_twin_seed(
-        &mut self,
-        root_seed: u64,
-        pair_idx: usize,
-    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)>;
-    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
-        None
-    }
+    fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation>;
 }
 
 /// Single-pass `TwinPair` cache ensuring each `pair_idx` is synthesized once across `side = 0` (`left`),
 /// `side = 1` (`right`), failure prompt rendering, and parent-epoch anchor replays.
 #[derive(Debug, Default)]
 pub struct TwinPairStreamCache {
-    pairs: BTreeMap<usize, TwinPair>,
+    pairs: BTreeMap<TwinCacheKey, StreamTwin>,
     generated_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TwinCacheKey {
+    pair_idx: usize,
+    seed: u64,
+    partition: CategoryPartition,
+    domain: Option<CategoryDomainKind>,
+    renderer: &'static str,
+    world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
 }
 
 impl TwinPairStreamCache {
@@ -263,12 +298,14 @@ impl TwinPairStreamCache {
     }
 
     pub fn get_or_generate(&mut self, config: &EpochStreamConfig, pair_idx: usize) -> &TwinPair {
-        self.get_or_generate_with_source(
-            config,
-            WsmWorldSource::Category,
-            WordShellMagnitudeProfile::Mixed,
-            pair_idx,
-        )
+        &self
+            .get_or_generate_with_source(
+                config,
+                WsmWorldSource::Category,
+                WordShellMagnitudeProfile::Mixed,
+                pair_idx,
+            )
+            .pair
     }
 
     pub fn get_or_generate_with_source(
@@ -277,17 +314,26 @@ impl TwinPairStreamCache {
         world_source: WsmWorldSource,
         magnitude_band: WordShellMagnitudeProfile,
         pair_idx: usize,
-    ) -> &TwinPair {
-        if !self.pairs.contains_key(&pair_idx) {
+    ) -> &StreamTwin {
+        let key = TwinCacheKey {
+            pair_idx,
+            seed: config.seed,
+            partition: config.partition,
+            domain: config.domain,
+            renderer: active_renderer_id_for_source(config, world_source),
+            world_source,
+            magnitude_band,
+        };
+        if !self.pairs.contains_key(&key) {
             if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
                 let _ = self.pairs.pop_first();
             }
             let pair =
                 generate_stream_twin_pair_with_source(config, world_source, magnitude_band, pair_idx);
             self.generated_count += 1;
-            self.pairs.insert(pair_idx, pair);
+            self.pairs.insert(key, pair);
         }
-        &self.pairs[&pair_idx]
+        &self.pairs[&key]
     }
 
     pub fn world_and_tape_for_side(
@@ -323,6 +369,7 @@ pub struct EpochStreamDriver {
     resume_parent_anchors: Vec<(usize, TwinOutcomeClass)>,
     start_pair_idx: usize,
     pair_cache: TwinPairStreamCache,
+    needs_rescan: bool,
 }
 
 impl EpochStreamDriver {
@@ -362,7 +409,7 @@ impl EpochStreamDriver {
         let epochs_dir = config.run_dir.join("epochs");
         fs::create_dir_all(&epochs_dir)
             .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
-        let resume = scan_existing_epochs(&epochs_dir, &config, world_source)?;
+        let resume = scan_existing_epochs(&epochs_dir, &config, world_source, magnitude_band)?;
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
                 resume.next_epoch_index == 0,
@@ -393,6 +440,7 @@ impl EpochStreamDriver {
             resume_parent_anchors: resume.parent_anchors,
             start_pair_idx: resume.next_pair_idx,
             pair_cache: TwinPairStreamCache::new(),
+            needs_rescan: false,
         })
     }
 
@@ -410,33 +458,52 @@ impl EpochStreamDriver {
         &mut self,
         executor: &mut E,
     ) -> Result<Vec<EpochTransitionRecord>> {
+        ensure!(
+            !self.needs_rescan,
+            "epoch run interrupted; reopen the driver to rescan committed evidence"
+        );
         let initial_payload = match self.config.watch_cartridge.as_deref() {
             Some(path) => Some(read_sha256(path)?),
             None => None,
         };
         let mut epoch_index = self.next_epoch_index;
+        let mut next_epoch_index = epoch_index
+            .checked_add(1)
+            .context("epoch index exhausted")?;
+        let mut next_pair_idx = self.start_pair_idx;
+        next_pair_idx
+            .checked_add(self.config.max_items.unwrap_or(1))
+            .context("pair index exhausted")?;
+        let parent_anchors = self.resume_parent_anchors.clone();
+        let epochs_dir = self.config.run_dir.join("epochs");
+        let _lock = storage::reserve_epoch_writer(&epochs_dir)?;
+        self.needs_rescan = true;
+        ensure!(
+            storage::list_epoch_dirs(&epochs_dir)?.0 == epoch_index,
+            "stale epoch cursor; reopen the driver to rescan committed evidence"
+        );
         let mut active = open_epoch(
-            &self.config,
-            self.world_source,
+            self,
             executor,
             epoch_index,
             self.resume_parent_epoch_index,
-            &self.resume_parent_anchors,
+            &parent_anchors,
             initial_payload,
-            self.git_sha.clone(),
         )?;
 
         let renderer_id = active_renderer_id_for_source(&self.config, self.world_source);
         let evidence_tier = self.config.evidence_tier();
         let mut transitions = Vec::new();
 
-        for step in 0usize.. {
-            if self.config.max_items.is_some_and(|limit| step >= limit) {
-                break;
-            }
-            let pair_idx = self.start_pair_idx + step;
+        while self
+            .config
+            .max_items
+            .is_none_or(|limit| next_pair_idx - self.start_pair_idx < limit)
+        {
+            let pair_idx = next_pair_idx;
+            next_pair_idx = pair_idx.checked_add(1).context("pair index exhausted")?;
 
-            if step > 0 {
+            if pair_idx != self.start_pair_idx {
                 if let Some(ref watch_path) = self.config.watch_cartridge {
                     ensure!(
                         self.config.partition != CategoryPartition::InternalFresh,
@@ -444,44 +511,42 @@ impl EpochStreamDriver {
                     );
                     let (bytes, sha256) = read_sha256(watch_path)?;
                     if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
+                        epoch_index = next_epoch_index;
+                        next_epoch_index = epoch_index
+                            .checked_add(1)
+                            .context("epoch index exhausted")?;
                         let prev_idx = active.epoch_index;
                         let (rec, parent_anchors) = active.seal_and_into_transition_record()?;
                         append_jsonl_unbuffered(&mut self.stream_index_file, &rec, "stream_index")?;
                         transitions.push(rec);
 
-                        epoch_index += 1;
                         active = open_epoch(
-                            &self.config,
-                            self.world_source,
+                            self,
                             executor,
                             epoch_index,
                             Some(prev_idx),
                             &parent_anchors,
                             Some((bytes, sha256)),
-                            self.git_sha.clone(),
                         )?;
                     }
                 }
             }
 
-            let (pair_id, domain, held_constant_digest, rendered_for_failure) = {
-                let twin = self.pair_cache.get_or_generate_with_source(
-                    &self.config,
-                    self.world_source,
-                    self.magnitude_band,
-                    pair_idx,
-                );
-                (
-                    twin.pair_id.clone(),
-                    twin.root_id.domain,
-                    hex::encode(twin.held_constant_digest),
-                    twin.clone(),
-                )
-            };
-
-            let (outcome_class, verdict) =
-                executor.evaluate_twin_seed(self.config.seed, pair_idx)?;
-            let captured_tokens = executor.take_last_twin_token_ids();
+            let twin = self.pair_cache.get_or_generate_with_source(
+                &self.config,
+                self.world_source,
+                self.magnitude_band,
+                pair_idx,
+            );
+            let pair_id = twin.pair.pair_id.clone();
+            let domain = twin.pair.root_id.domain;
+            let held_constant_digest = hex::encode(twin.pair.held_constant_digest);
+            let TwinEvaluation {
+                verdict,
+                tokens: captured_tokens,
+            } = executor.evaluate_twin(twin)?;
+            let outcome_class = verdict.outcome_class;
+            let rendered = &twin.rendered;
 
             active.fresh_twins_evaluated += 1;
             match outcome_class {
@@ -504,8 +569,8 @@ impl EpochStreamDriver {
                 seed: self.config.seed,
                 partition: self.config.partition,
                 domain,
-                renderer_id,
-                evidence_tier,
+                renderer_id: renderer_id.to_owned(),
+                evidence_tier: evidence_tier.to_owned(),
                 held_constant_digest: held_constant_digest.clone(),
                 outcome_class,
                 verdict: verdict.clone(),
@@ -562,11 +627,6 @@ impl EpochStreamDriver {
                         verdict,
                     }
                 } else {
-                    let rendered = render_twin_for_source(
-                        &rendered_for_failure,
-                        &self.config,
-                        self.world_source,
-                    );
                     let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
                     let (
                         user_prompt,
@@ -613,13 +673,13 @@ impl EpochStreamDriver {
                         raw_stop_token_id,
                         active_bank,
                         register_mux_sha256,
-                        left_user_prompt: rendered.left.user_prompt,
+                        left_user_prompt: rendered.left.user_prompt.clone(),
                         left_prompt_token_ids: left_toks.prompt_token_ids,
                         left_emitted_token_ids: left_toks.emitted_token_ids,
                         left_raw_stop_token_id: left_toks.raw_stop_token_id,
                         left_active_bank: left_toks.active_bank,
                         left_register_mux_sha256: left_toks.register_mux_sha256,
-                        right_user_prompt: rendered.right.user_prompt,
+                        right_user_prompt: rendered.right.user_prompt.clone(),
                         right_prompt_token_ids: right_toks.prompt_token_ids,
                         right_emitted_token_ids: right_toks.emitted_token_ids,
                         right_raw_stop_token_id: right_toks.raw_stop_token_id,
@@ -641,13 +701,11 @@ impl EpochStreamDriver {
         append_jsonl_unbuffered(&mut self.stream_index_file, &final_rec, "stream_index")?;
         transitions.push(final_rec);
 
-        self.next_epoch_index = final_epoch_index + 1;
+        self.next_epoch_index = next_epoch_index;
         self.resume_parent_epoch_index = Some(final_epoch_index);
         self.resume_parent_anchors = final_anchors;
-        self.start_pair_idx += transitions
-            .iter()
-            .map(|r| r.fresh_twins_evaluated)
-            .sum::<usize>();
+        self.start_pair_idx = next_pair_idx;
+        self.needs_rescan = false;
 
         Ok(transitions)
     }
@@ -658,7 +716,6 @@ pub use twins::{
     active_renderer_id, active_renderer_id_for_source, generate_stream_twin_pair,
     generate_stream_twin_pair_with_source,
 };
-use twins::render_twin_for_source;
 
 /// Stream lazy generated `TwinPair`s (`0, 1, 2, ...` up to optional `max_items`), polling
 /// `watch_cartridge` SHA-256 between items to roll cleanly into `epochs/epoch_NNNN_<sha8>/`
@@ -690,10 +747,7 @@ pub fn run_unbounded_category_epoch_stream_with_source<E: LiveTwinEpochExecutor>
 }
 
 mod records;
-use records::{
-    ActiveEpochCapsule, AnchorReplayRecord, ResumeScanState, StoredAnchorMinimal,
-    StoredResultMinimal, StreamedTwinResultRecord,
-};
+use records::{ActiveEpochCapsule, AnchorReplayRecord, ResumeScanState, StreamedTwinResultRecord};
 mod storage;
 use storage::{
     append_jsonl_synced, append_jsonl_unbuffered, extract_lowered_plan_sha256, flip_current,
