@@ -73,8 +73,8 @@ pub fn compile_epistemic_span_grammar_with_tier(
                         let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
                         let max_extra = crate::bound_sql::MAX_DESCRIBE_TABLES - 1;
                         (
-                            format!("(\"DESCRIBE \" | \"describe \") probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
-                            format!("\nprobe_next: \", \" | \",\" | /;[ \\n]*(DESCRIBE|describe) /\nprobe_tbl: {table_rhs}{def_suffix}"),
+                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]+/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
+                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]*(DESCRIBE|describe)[ \\t\\r\\n]+/\nprobe_tbl: {table_rhs}{def_suffix}"),
                         )
                     }
                 };
