@@ -8,6 +8,22 @@ from typing import Iterator
 from ._json import Field, read_json
 
 
+_U32_MAX = 0xFFFF_FFFF
+_EXO_CHANNELS = "fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split()
+_WIRE_BANK_KEYS = frozenset({
+    "Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
+    *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
+    *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
+      for mode in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")),
+    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in _EXO_CHANNELS),
+})
+
+
+def _is_wire_layer_key(key: object) -> bool:
+    return (isinstance(key, str) and 1 <= len(key) <= 4 and key.isascii() and key.isdecimal()
+            and (key == "0" or not key.startswith("0")) and int(key) < 1024)
+
+
 def _plan_digests(plan: Field) -> Iterator[Field]:
     yield plan.get("activations_safetensors_sha256", None)
     first = next(plan.get("sidecar_bindings", []).items(), None)
@@ -75,7 +91,7 @@ class CaptureMetadata:
         return cls(root.get("model_family", None).optional_text(), root.get("checkpoint_revision", None).optional_text(),
                    resolved_sidecar_sha256(data), () if rows.value is None else tuple(
                        CaptureObligation._read(row) for row in rows.items()),
-                   tuple(item.uint(2**32 - 1) for item in root.get("row_trajectory_ids", []).items()))
+                   tuple(item.uint(_U32_MAX) for item in root.get("row_trajectory_ids", []).items()))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> CaptureMetadata:
@@ -91,7 +107,8 @@ class TokenContrast:
 
     @classmethod
     def _read(cls, row: Field) -> TokenContrast:
-        return cls(row.get("promote_token_id").uint(), tuple(token.uint() for token in row.get("suppress_token_ids").items()),
+        return cls(row.get("promote_token_id").uint(_U32_MAX),
+                   tuple(token.uint(_U32_MAX) for token in row.get("suppress_token_ids").items()),
                    row.get("suppress_weight").number(), row.get("base_amp").number())
 
 
@@ -204,10 +221,12 @@ class CartridgeManifestHeader:
         banks = root.get("banks", {})
         for name in banks.obj():
             layers = banks.get(name)
+            if name not in _WIRE_BANK_KEYS:
+                layers.fail("expected a canonical WireBankKey")
             for layer in layers.obj():
                 entries = layers.get(layer)
-                if not isinstance(layer, str) or not layer.isascii() or not layer.isdecimal():
-                    entries.fail("expected a layer index")
+                if not _is_wire_layer_key(layer):
+                    entries.fail("expected a canonical decimal layer key in [0, 1024)")
                 for slot in entries.items():
                     slot.get("slot_lo").uint()
                     slot.get("slot_hi").uint()

@@ -6,7 +6,7 @@
 
 ## Directory Map
 
-- `portia_schemas/` — Frozen, standard-library Python readers for Rust SQL nursery v3 reports, forensic and bank turns, capture metadata, lowered SQL plans, and cartridge manifest headers. `NurseryReport` rejects ungraded nodes unless explicitly opted in; even then ungraded nodes have no pass/fail value. Fisher capture loading shares the raw sidecar SHA resolver (conflicting declarations are errors; logical digests are not raw-byte witnesses). Run `tests/portia_schemas/` in normal unittest discovery.
+- `portia_schemas/` — Frozen, standard-library Python readers for Rust SQL nursery v3 reports, forensic and bank turns, capture metadata, lowered SQL plans, and cartridge manifest headers. File readers reject duplicate JSON keys. `NurseryReport` requires clearance codes and rejects ungraded nodes unless explicitly opted in; even then they have no pass/fail value. Capture metadata rejects conflicting raw sidecar SHA declarations. Manifest headers accept only canonical bank and layer keys. `tests/portia_schemas/` cross-checks key validation against the worker without importing it into the schema package.
 
 - `hf_release/export_hf_eval_dataset.py` — From the repository root, run `python3 -m scripts.hf_release.export_hf_eval_dataset --reports-dir REPORTS --out-dir eval_dataset`. Defaults to the nine pinned scoreboard winners; pass `--vault-runs-dir RUNS` or `--manifest-json receipts.json` (a JSON array of ledger receipts) to select from a supplied release ledger. Output is a standard HF dataset card and flat JSONL splits. `tests/reproduction/` checks joins, official totals and `notebooks/reproduce_evals.ipynb` offline.
 

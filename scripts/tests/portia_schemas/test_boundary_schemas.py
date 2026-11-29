@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,6 +65,24 @@ class NurseryTests(unittest.TestCase):
                     ValueError, r"episodes\[0\].nodes\[0\].verdict"
                 ):
                     NurseryReport.from_dict(report_with(wire), allow_ungraded=allow)
+
+    def test_cleared_requires_a_code(self):
+        for allow in (True, False):
+            with self.subTest(allow=allow), self.assertRaisesRegex(
+                ValueError, r"\$\.episodes\[0\]\.nodes\[0\]\.verdict\.cleared\.codes:"
+            ):
+                NurseryReport.from_dict(report_with({"cleared": {"codes": []}}), allow_ungraded=allow)
+
+    def test_repeated_keys_rejected_before_field_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            for raw, field in [('{"model_id":0,"model_id":1}', r"\$\.model_id"),
+                               (r'{"episodes":[{"nodes":[{"verdict":"failed","\u0076erdict":"perfect"}]}]}',
+                                r"\$\.episodes\[0\]\.nodes\[0\]\.verdict"),
+                               ('{"unprojected":[{"extra":null,"extra":false}]}', r"\$\.unprojected\[0\]\.extra")]:
+                path.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, field + ": duplicate JSON object key"):
+                    NurseryReport.from_json_path(path)
 
     def test_forensics_and_recorded_turns(self):
         actions = [({"mode": "probe", "sql": "SHOW TABLES;"}, "probe", "SHOW TABLES;"),
@@ -151,14 +170,73 @@ class CompilerBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, path):
                 CaptureMetadata.from_dict(malformed)
 
-    def test_fisher_rejects_conflicting_declarations_before_opening_sidecar(self):
-        from mech_interp.fisher_compiler import load_capture_bundle
+    def test_capture_rejects_conflicting_declarations_from_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
             path.write_text(json.dumps({"activations_safetensors": "missing", "sidecar_bytes_sha256": "1"*64,
                                         "activations_safetensors_sha256": "2"*64}))
             with self.assertRaisesRegex(ValueError, "activations_safetensors_sha256.*sidecar_bytes_sha256"):
-                load_capture_bundle(path)
+                CaptureMetadata.from_json_path(path)
+
+    def test_plan_requires_finite_floats_and_u32_tokens(self):
+        diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0, "base_amp": 2}
+        plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 22,
+                "step_zero_induction_ledges": [], "step_zero_obligation_diodes": [],
+                "payload_diodes": {"include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
+        self.assertEqual(LoweredCircuitPlan.from_dict(plan).payload_diodes.result_array_open_diode.suppress_token_ids,
+                         (0xFFFF_FFFF,))
+        for field, values, suffix in [
+            ("suppress_weight", [float("nan"), float("inf"), float("-inf"), 10**400], ""),
+            ("promote_token_id", [-1, 2**32, True, 1.0], ""),
+            ("suppress_token_ids", [[0, -1], [0, 2**32]], r"\[1\]"),
+        ]:
+            for value in values:
+                plan["payload_diodes"]["result_array_open_diode"] = {**diode, field: value}
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                    ValueError, r"\$\.payload_diodes\.result_array_open_diode\." + field + suffix + ":"
+                ):
+                    LoweredCircuitPlan.from_dict(plan)
+
+    def test_manifest_bank_keys_match_canonical_worker_spellings(self):
+        from scripts.worker_common import banks as worker
+
+        keys = ["Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
+                *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
+                  for mode in ("Read", "Write", "Ask", "Abstain", "Result", "Probe")),
+                *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
+                *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in worker.EXO_13_CHANNELS),
+                "UnifiedStatic", "role:implementer", "ExoRole:spectester", "ExoPayload:RG", "ModePlan:READ",
+                " Base", "Prefill:User ", "ModePlan:Other", "", "unknown"]
+        for key in keys:
+            with self.subTest(key=key):
+                try:
+                    canonical = worker.canonical_manifest_bank(key) == key
+                except ValueError:
+                    canonical = False
+                manifest = {"base_intermediate_size": 1, "widened_slots": 0, "banks": {key: {}}}
+                if canonical:
+                    self.assertEqual(CartridgeManifestHeader.from_dict(manifest).banks, (key,))
+                else:
+                    with self.assertRaisesRegex(ValueError, "expected a canonical WireBankKey"):
+                        CartridgeManifestHeader.from_dict(manifest)
+
+    def test_manifest_layer_keys_match_worker(self):
+        from scripts.worker_common import banks as worker
+
+        for key in ("0", "1", "999", "1023", "1024", "1025", "00", "01", "0001", "-1", "+0", " 0", "２", "1@2", "", 0):
+            with self.subTest(key=key):
+                manifest = {"base_intermediate_size": 1, "widened_slots": 0, "banks": {"Base": {key: []}}}
+                if worker._is_canonical_layer_key(key):
+                    self.assertEqual(CartridgeManifestHeader.from_dict(manifest).banks, ("Base",))
+                else:
+                    with self.assertRaisesRegex(ValueError, r"\$\.banks\.Base\..*: expected a canonical decimal layer key"):
+                        CartridgeManifestHeader.from_dict(manifest)
+
+    def test_runtime_import_is_stdlib_only(self):
+        subprocess.run([sys.executable, "-IS", "-c",
+                        "import sys; sys.path.insert(0, sys.argv[1]); import portia_schemas; "
+                        "assert 'torch' not in sys.modules and 'worker_common' not in sys.modules", str(ROOT / "scripts")],
+                       check=True)
 
     def test_manifest_header(self):
         header = CartridgeManifestHeader.from_json_path(ROOT / "artifacts/portia_v3_unified_cartridge_08b_base.json")

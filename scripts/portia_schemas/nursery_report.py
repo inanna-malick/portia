@@ -76,7 +76,10 @@ class VerdictInfo:
             return cls("perfect", rubric, unbroken)
         tag, data = field.variant()
         if tag == "cleared":
-            codes = tuple(code.one_of(_CLEARANCE_CODES) for code in data.get("codes").items())
+            codes_field = data.get("codes")
+            codes = tuple(code.one_of(_CLEARANCE_CODES) for code in codes_field.items())
+            if not codes:
+                codes_field.fail("a cleared verdict requires at least one clearance code")
             return cls("cleared", rubric, unbroken, codes=codes)
         if tag == "failed":
             return cls("failed", rubric, unbroken, failure_tag=_failure_tag(data.get("failure")))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, NoReturn
@@ -53,7 +54,13 @@ class Field:
     def number(self) -> float:
         if type(self.value) not in (int, float):
             self.fail("expected a number")
-        return float(self.value)
+        try:
+            number = float(self.value)
+        except OverflowError as exc:
+            raise ValueError(f"{self.path}: expected a finite number") from exc
+        if not math.isfinite(number):
+            self.fail("expected a finite number")
+        return number
 
     def boolean(self) -> bool:
         if not isinstance(self.value, bool):
@@ -69,8 +76,33 @@ class Field:
 
 
 def read_json(path: str | Path) -> object:
-    with Path(path).open(encoding="utf-8") as source:
-        try:
-            return json.load(source)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path}: $: {exc}") from exc
+    duplicate = object()
+    has_duplicates = False
+
+    def decode_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal has_duplicates
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                has_duplicates = True
+                value = duplicate
+            result[key] = value
+        return result
+
+    def reject_duplicates(field: Field) -> None:
+        if field.value is duplicate:
+            field.fail("duplicate JSON object key")
+        if isinstance(field.value, dict):
+            for key in field.value:
+                reject_duplicates(field.get(key))
+        elif isinstance(field.value, list):
+            for item in field.items():
+                reject_duplicates(item)
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=decode_object)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: $: {exc}") from exc
+    if has_duplicates:
+        reject_duplicates(Field(data, f"{path}: $"))
+    return data

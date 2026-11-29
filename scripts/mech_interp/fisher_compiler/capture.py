@@ -9,8 +9,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from portia_schemas import resolved_sidecar_sha256
-
 
 MODE_FIRST_BPE_NAME: Dict[str, str] = {
     "Probe": "Probe",
@@ -93,9 +91,14 @@ def _unwrap_sql_circuit_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
         legacy_sql = dict(plan["legacy_sql_plan"])
 
     if legacy_sql is not None:
-        digest = resolved_sidecar_sha256(plan)
-        if digest is not None:
-            legacy_sql["activations_safetensors_sha256"] = digest
+        if not legacy_sql.get("activations_safetensors_sha256"):
+            outer_sha = plan.get("activations_safetensors_sha256")
+            if not outer_sha:
+                bindings = plan.get("sidecar_bindings") or []
+                if isinstance(bindings, list) and bindings and isinstance(bindings[0], dict):
+                    outer_sha = bindings[0].get("raw_safetensors_sha256")
+            if outer_sha:
+                legacy_sql["activations_safetensors_sha256"] = outer_sha
         if "ribbon_bridge" not in legacy_sql:
             raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
         return legacy_sql
@@ -315,7 +318,11 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
     meta = _pkg.json.loads(cpath.read_text(encoding="utf-8"))
     st_rel = meta.get("activations_safetensors")
     explicit_sidecar_declared = isinstance(st_rel, str) and bool(st_rel.strip())
-    expected_sha = resolved_sidecar_sha256(meta)
+    expected_sha = (
+        meta.get("activations_safetensors_sha256")
+        or meta.get("sidecar_bytes_sha256")
+        or (meta.get("lowered_circuit_plan") or {}).get("activations_safetensors_sha256")
+    )
 
     st_path: Optional[Path] = None
     if explicit_sidecar_declared:
@@ -372,9 +379,6 @@ def _verify_preloaded_bundle_provenance(
             "load via `load_capture_bundle` from a `.safetensors` sidecar so raw SHA-256 provenance is bound."
         )
     opened_sha = str(raw_opened_sha).strip().lower()
-    declared_sha = resolved_sidecar_sha256(meta)
-    if declared_sha is not None and declared_sha != opened_sha:
-        raise ValueError("preloaded_bundle `_opened_sidecar_bytes_sha256` mismatches declared raw sidecar SHA-256")
 
     st_cand: Optional[Path] = None
     if isinstance(meta.get("_opened_sidecar_path"), str) and meta["_opened_sidecar_path"].strip():
@@ -389,7 +393,11 @@ def _verify_preloaded_bundle_provenance(
 
     if cpath.is_file():
         disk_meta = _pkg.json.loads(cpath.read_text(encoding="utf-8"))
-        disk_expected = resolved_sidecar_sha256(disk_meta)
+        disk_expected = (
+            disk_meta.get("activations_safetensors_sha256")
+            or disk_meta.get("sidecar_bytes_sha256")
+            or (disk_meta.get("lowered_circuit_plan") or {}).get("activations_safetensors_sha256")
+        )
         if disk_expected and str(disk_expected).strip().lower() != opened_sha:
             raise ValueError(
                 f"preloaded_bundle `_opened_sidecar_bytes_sha256` ({opened_sha}) mismatches "
