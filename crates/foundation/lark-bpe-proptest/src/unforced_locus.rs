@@ -184,9 +184,9 @@ impl GrammarVerifier {
         Ok((parser, ended, byte_offset))
     }
 
-    /// Classify every token position in `tokens` into [`TokenLocusKind::ForcedSyntax`] (`Ker`,
-    /// fast-forwarded via `LLMatcher::compute_ff_tokens()` / `|Allowed| == 1`) vs.
-    /// [`TokenLocusKind::UnforcedChoice`] (`B_choice`, `|Allowed| >= 2`).
+    /// Classify every token position in `tokens` into [`TokenLocusKind::ForcedSyntax`] (tokens
+    /// fast-forwarded via `LLMatcher::compute_ff_tokens()` or `|Allowed| == 1`) vs.
+    /// [`TokenLocusKind::UnforcedChoice`] (`|Allowed| >= 2`).
     pub fn classify_unforced_trace(
         &self,
         tokens: &[u32],
@@ -596,6 +596,24 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, GrammarHarnessError::InvalidGrammar(message)
             if message.contains("classify_unforced_trace check stopped state, step 1, token 98:") && message.contains("cancelled")));
+
+        let low_budget = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+            GrammarUnderTest::Lark(
+                "start: \"x\" (\"a\" r1 | \"b\")\nr1: p1 | p2 | p3 | p4\np1: \"c\"\np2: \"c\" \"d\"\np3: \"c\" \"e\"\np4: \"c\" \"f\"".into(),
+            ),
+        )
+        .unwrap()
+        .with_step_max_items_for_test(1);
+        let native_err = low_budget
+            .classify_unforced_trace(&[b'x'.into(), b'a'.into(), b'c'.into()])
+            .unwrap_err();
+        assert!(matches!(native_err, GrammarHarnessError::InvalidGrammar(message)
+            if (message.contains("classify_unforced_trace compute_ff_tokens, step 0, token 120:")
+                || message.contains("classify_unforced_trace compute_mask, step 0, token 120:")
+                || message.contains("classify_unforced_trace compute_ff_tokens, step 1, token 97:")
+                || message.contains("classify_unforced_trace compute_mask, step 1, token 97:"))
+                && message.to_ascii_lowercase().contains("too many items")));
     }
 
     #[test]

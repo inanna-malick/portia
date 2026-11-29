@@ -190,6 +190,22 @@ impl GrammarVerifier {
         parser
     }
 
+    #[cfg(test)]
+    pub(super) fn with_step_max_items_for_test(mut self, step_max_items: usize) -> Self {
+        let mut limits = self.factory.limits().clone();
+        limits.step_max_items = step_max_items;
+        self.canonical = self
+            .factory
+            .create_parser_from_init_ext(
+                parser_init(&self.grammar_ir, &self.lexer, false),
+                Logger::new(0, 0),
+                self.canonical.inference_caps.clone(),
+                limits,
+            )
+            .expect("test parser init");
+        self
+    }
+
     pub(crate) fn greedy_tokens_checked(&self, text: &str) -> Result<Vec<u32>> {
         self.greedy_tokens(text)
     }
