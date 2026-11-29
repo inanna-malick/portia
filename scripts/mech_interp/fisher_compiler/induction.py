@@ -244,6 +244,7 @@ class _SolveInduction:
         self.norm_w_t = _pkg._resolve_final_norm_scale(self.geom, self.d, meta=self.meta, model=self.model)
         self.compiled_pos_rows_by_bank: Dict[str, set[int]] = {}
         self.compiled_neg_rows_by_bank: Dict[str, set[int]] = {}
+        self.compiled_neg_sets_by_bank: Dict[str, List[set[int]]] = {}
         self.live_w_u: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if self.model is not None:
             try:
@@ -359,9 +360,11 @@ class _SolveInduction:
                     pure_int_neg_l = [i for i in neg_l if i not in closer_set_l]
                     self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l + closer_pos_l)
                     self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(pure_int_neg_l)
+                    self.compiled_neg_sets_by_bank.setdefault(bname_l, []).append(set(pure_int_neg_l))
                 else:
                     self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l)
                     self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(neg_l)
+                    self.compiled_neg_sets_by_bank.setdefault(bname_l, []).append(set(neg_l))
                 for wg_l, wu_l in ledge_pairs:
                     cur_lo = self._alloc_payload_slot_pair(bname_l)
                     self.banks_out.setdefault(bname_l, {}).setdefault(str(self.layer), []).append({
@@ -579,10 +582,10 @@ class _SolveInduction:
                     rms_norm_eps=self.rms_norm_eps,
                 )
                 wd_res = float(res_diode.get("base_amp", 2.25)) * self.wd_pou_gain * self.eff_scale * d_res
+                all_res_negs = neg_r10_pos2 + neg_res_pos0 + neg_res_pos1 + neg_res_int3
                 self.compiled_pos_rows_by_bank.setdefault("ModePayload:Result", set()).update(pos_res)
-                self.compiled_neg_rows_by_bank.setdefault("ModePayload:Result", set()).update(
-                    neg_r10_pos2 + neg_res_pos0 + neg_res_pos1 + neg_res_int3
-                )
+                self.compiled_neg_rows_by_bank.setdefault("ModePayload:Result", set()).update(all_res_negs)
+                self.compiled_neg_sets_by_bank.setdefault("ModePayload:Result", []).append(set(all_res_negs))
                 for wg_res, wu_res in res_pairs:
                     cur_lo_res = self._alloc_payload_slot_pair("ModePayload:Result")
                     self.banks_out.setdefault("ModePayload:Result", {}).setdefault(str(self.layer), []).append({
@@ -721,9 +724,11 @@ class _SolveInduction:
                             pos_plan_r4 + neg_plan_r10_pos0 + closer_pr4
                         )
                         self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(pure_neg_pr4)
+                        self.compiled_neg_sets_by_bank.setdefault("ModePlan:Result", []).append(set(pure_neg_pr4))
                     else:
                         self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4 + neg_plan_r10_pos0)
                         self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(neg_plan_int)
+                        self.compiled_neg_sets_by_bank.setdefault("ModePlan:Result", []).append(set(neg_plan_int))
                     for wg_pr4, wu_pr4 in pr4_pairs:
                         cur_lo_pr4 = self._alloc_payload_slot_pair("ModePlan:Result")
                         self.banks_out.setdefault("ModePlan:Result", {}).setdefault(str(self.layer), []).append({

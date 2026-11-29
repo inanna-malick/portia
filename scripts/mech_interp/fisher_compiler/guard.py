@@ -602,7 +602,12 @@ class _SolveManifest:
                 for p in pos_rows_g
                 if 0 <= int(p) < self.n_rows
             }
-            cand_negs_g = self.compiled_neg_rows_by_bank.get(bname_g, set()) - pos_rows_g
+            neg_sets_g = getattr(self, "compiled_neg_sets_by_bank", {}).get(bname_g, [])
+            if neg_sets_g:
+                joint_negs_g = set.intersection(*neg_sets_g)
+            else:
+                joint_negs_g = set(self.compiled_neg_rows_by_bank.get(bname_g, set()))
+            cand_negs_g = joint_negs_g - pos_rows_g
             pure_negs_g = [
                 int(i)
                 for i in sorted(cand_negs_g)

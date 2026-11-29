@@ -538,7 +538,20 @@ class GrammarCache:
             if proto is not None:
                 self._cache.move_to_end(cache_key)
                 return proto.deep_copy()
-            proto = llguidance.LLMatcher(ll_tok, lark, log_level=0)
+            limits = (
+                llguidance.LLParserLimits(
+                    step_max_items=250_000,
+                    max_items_in_row=6_000,
+                    step_lexer_fuel=500_000,
+                )
+                if hasattr(llguidance, "LLParserLimits")
+                else None
+            )
+            proto = (
+                llguidance.LLMatcher(ll_tok, lark, log_level=0, limits=limits)
+                if limits is not None
+                else llguidance.LLMatcher(ll_tok, lark, log_level=0)
+            )
             if proto.is_error():
                 raise ValueError(f"Invalid llguidance grammar: {proto.get_error()}")
             if self.max_entries > 0:

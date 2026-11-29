@@ -303,6 +303,7 @@ class _SolveObligations:
                     wd_pl = float(sp_cfg["base_amp"]) * self.wd_pou_gain * self.eff_scale * d_pl
                     self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx + neg_s0)
                     self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_int)
+                    self.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(neg_int))
                     for wg_pl, wu_pl in pl_pairs:
                         cur_lo = self._alloc_payload_slot_pair(bank_name)
                         self.banks_out.setdefault(bank_name, {}).setdefault(str(self.layer), []).append({
@@ -385,6 +386,7 @@ class _SolveObligations:
                     wd_dot = period_base_amp * self.wd_pou_gain * self.eff_scale * d_dot
                     self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
                     self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx)
+                    self.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(neg_idx))
                     for wg_dot, wu_dot in dot_pairs:
                         cur_lo = self._alloc_payload_slot_pair(bank_name)
                         self.banks_out.setdefault(bank_name, {}).setdefault(str(self.layer), []).append({
@@ -527,6 +529,7 @@ class _SolveObligations:
             net_wd = self.eff_payload_base_beta * self.wd_pou_gain * self.eff_scale * d_unit
             self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
             self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx + bg_idx)
+            self.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(neg_idx + bg_idx))
             for wg, wu in pay_pairs:
                 cur_lo = self._alloc_payload_slot_pair(bank_name)
                 self.banks_out.setdefault(bank_name, {}).setdefault(str(self.layer), []).append({

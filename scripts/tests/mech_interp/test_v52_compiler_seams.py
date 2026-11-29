@@ -430,6 +430,25 @@ class CompilerSeams(unittest.TestCase):
             meta['obligations'][-2]['positive_prompt_indices'].append(dup_start + 1)
             meta['obligations'][-2]['negative_prompt_indices'].extend([dup_start + 2, dup_start + 3])
 
+            # Two-sentence ModePlan:Probe with a mid-plan sentence-1 '.' cursor (`target = ' The'`):
+            # harvester.rs excludes `after_sentence_punct` from `plan_probe_close_0_198.negative_prompt_indices`
+            # (since period-closer is supposed to fire there), while `plan_probe_post_catalog` keeps it in its negatives.
+            two_sent_start = len(rows)
+            two_sent_span = torch.stack([
+                torch.randn(width, generator=gen) * 0.1,
+                probe_s0 + torch.randn(width, generator=gen) * 0.01,
+                probe_dot,
+                probe_mid + torch.randn(width, generator=gen) * 0.01,
+                probe_dot,
+            ])
+            rows = torch.cat([rows, two_sent_span], dim=0)
+            meta['capture_row_banks'].extend(['OrientTrunk'] + ['ModePlan:Probe'] * 4)
+            meta['row_trajectory_ids'].extend([0] * 5)
+            meta['obligations'][-2]['positive_prompt_indices'].append(two_sent_start + 1)
+            meta['obligations'][-2]['negative_prompt_indices'].extend([two_sent_start + 2, two_sent_start + 3, two_sent_start + 4])
+            meta['obligations'][-1]['positive_prompt_indices'].append(two_sent_start + 4)
+            meta['obligations'][-1]['negative_prompt_indices'].append(two_sent_start + 3)
+
             capture.write_text(json.dumps(meta))
             save_file({'activations.22': rows, 'residuals.22': rows.clone()}, Path(str(capture) + '.activations.safetensors'))
             cv_compiled = compile_fisher_cartridge_from_captures(
