@@ -139,6 +139,36 @@ pub struct RuntimeProvenance {
     pub measured_hello: Option<MeasuredWorkerHello>,
 }
 
+impl RuntimeProvenance {
+    /// Resolve the active [`portia_core::QwenTurnWireStyle`] from `resolved_model_family`
+    /// (falling back to `requested_model` / `resolved_model_path`), defaulting to
+    /// [`portia_core::QwenTurnWireStyle::PreThinkWithPlan`] when unknown or `-Base`.
+    #[must_use]
+    pub fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
+        for cand in [
+            self.resolved_model_family.as_deref(),
+            self.measured_hello
+                .as_ref()
+                .map(|h| h.canonical_model_family.as_str()),
+            Some(self.requested_model.as_str()),
+            self.resolved_model_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() {
+                if let Ok(fam) = ModelFamily::parse_flexible(trimmed) {
+                    if !matches!(fam, ModelFamily::CustomRepo(_)) {
+                        return fam.default_qwen_wire_style();
+                    }
+                }
+            }
+        }
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotProvenanceError {
     #[error("checkpoint snapshot directory does not exist: {0}")]

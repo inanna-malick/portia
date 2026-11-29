@@ -174,6 +174,32 @@ impl ModelFamily {
         matches!(self, Self::Qwen3_5 { .. })
     }
 
+    /// Canonical [`crate::QwenTurnWireStyle`] for this model family (`PostThinkDirect` on
+    /// post-trained `Qwen3` / `Qwen3.5` `Instruct` checkpoints; `PreThinkWithPlan` on `-Base`).
+    #[must_use]
+    pub const fn default_qwen_wire_style(&self) -> crate::QwenTurnWireStyle {
+        match self {
+            Self::Qwen3 {
+                variant: QwenTuningVariant::Instruct,
+                ..
+            }
+            | Self::Qwen3_5 {
+                variant: QwenTuningVariant::Instruct,
+                ..
+            } => crate::QwenTurnWireStyle::PostThinkDirect,
+            Self::Qwen3 {
+                variant: QwenTuningVariant::Base,
+                ..
+            }
+            | Self::Qwen3_5 {
+                variant: QwenTuningVariant::Base,
+                ..
+            }
+            | Self::Inkling2Mini
+            | Self::CustomRepo(_) => crate::QwenTurnWireStyle::PreThinkWithPlan,
+        }
+    }
+
     #[must_use]
     pub fn canonical_id(&self) -> String {
         match self {

@@ -24,9 +24,41 @@ mod wire_spec;
 mod tests;
 
 pub const TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n[MODE:";
+pub const POST_THINK_TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n";
+pub const POST_THINK_MODE_OPEN_FRAMING: &str = "\n[MODE:";
 pub const POST_MODE_FRAMING: &str = "\nPlan:";
 pub const TURN_CLOSE_SUFFIX: &str = "<|im_end|>\n";
 pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]*[^ \\t\\r\\n][^\\r\\n]{2,}\\n/";
+
+/// Canonical assistant-turn wire framing for `Qwen3` / `Qwen3.5` ChatML checkpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QwenTurnWireStyle {
+    /// Base pretrain framing (`Qwen/*-Base`):
+    /// `<|im_start|>assistant\n<think>\n[MODE: <M>]\nPlan: <1-line>\n</think>\n<{sql|to_user|result}>\n...`
+    #[default]
+    PreThinkWithPlan,
+    /// Post-trained reasoning framing (`Qwen/Qwen3.5-{0.8B,2B,4B,9B,27B}`, `Qwen/Qwen3-*` Instruct):
+    /// `<|im_start|>assistant\n<think>\n<thinking>...</think>\n[MODE: <M>]\n<{sql|to_user|result}>\n...`
+    PostThinkDirect,
+}
+
+impl QwenTurnWireStyle {
+    #[inline]
+    #[must_use]
+    pub const fn is_post_think(self) -> bool {
+        matches!(self, Self::PostThinkDirect)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn turn_open_prefill(self) -> &'static str {
+        match self {
+            Self::PreThinkWithPlan => TURN_OPEN_PREFILL,
+            Self::PostThinkDirect => POST_THINK_TURN_OPEN_PREFILL,
+        }
+    }
+}
 
 /// Format the canonical assistant turn prefix up to the payload body (`<{sql|to_user|result}>\n`) and
 /// the canonical closing tag (`\n</{sql|to_user|result}>` or `</{sql|to_user|result}>`) using the exact same
@@ -37,18 +69,50 @@ pub fn format_assistant_turn_payload_framing(
     mode: crate::Mode,
     plan_line: &str,
 ) -> (String, String) {
-    let clean_plan = plan_line.trim_end_matches(['\r', '\n']);
-    let plan_with_leading_space = if clean_plan.starts_with(' ') {
-        clean_plan.to_string()
-    } else {
-        format!(" {clean_plan}")
-    };
+    format_assistant_turn_payload_framing_with_style(
+        prefix_wire,
+        mode,
+        plan_line,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    )
+}
+
+/// Format the canonical assistant turn prefix up to `<{sql|to_user|result}>\n` under `wire_style`.
+#[must_use]
+pub fn format_assistant_turn_payload_framing_with_style(
+    prefix_wire: &str,
+    mode: crate::Mode,
+    plan_or_thinking: &str,
+    wire_style: QwenTurnWireStyle,
+) -> (String, String) {
     let route = mode.route_tag();
-    let payload_prefix = format!(
-        "{prefix_wire}{TURN_OPEN_PREFILL} {}]{POST_MODE_FRAMING}{plan_with_leading_space}\n</think>\n{}\n",
-        mode.as_str(),
-        route.open_tag(),
-    );
+    let payload_prefix = match wire_style {
+        QwenTurnWireStyle::PreThinkWithPlan => {
+            let clean_plan = plan_or_thinking.trim_end_matches(['\r', '\n']);
+            let plan_with_leading_space = if clean_plan.starts_with(' ') {
+                clean_plan.to_string()
+            } else {
+                format!(" {clean_plan}")
+            };
+            format!(
+                "{prefix_wire}{TURN_OPEN_PREFILL} {}]{POST_MODE_FRAMING}{plan_with_leading_space}\n</think>\n{}\n",
+                mode.as_str(),
+                route.open_tag(),
+            )
+        }
+        QwenTurnWireStyle::PostThinkDirect => {
+            let think_body = if plan_or_thinking.is_empty() || plan_or_thinking.ends_with('\n') {
+                plan_or_thinking.to_string()
+            } else {
+                format!("{plan_or_thinking}\n")
+            };
+            format!(
+                "{prefix_wire}{POST_THINK_TURN_OPEN_PREFILL}{think_body}</think>{POST_THINK_MODE_OPEN_FRAMING} {}]\n{}\n",
+                mode.as_str(),
+                route.open_tag(),
+            )
+        }
+    };
     let closing_tag = format!("\n{}", route.close_tag());
     (payload_prefix, closing_tag)
 }

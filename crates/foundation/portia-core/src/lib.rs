@@ -98,9 +98,9 @@ pub use relay::{
     PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
     QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    QwenStopReason, SiblingDivergenceVerdict, SiblingPairVerdictKind, SpanCartridge,
-    SpanGrammarSource, TopTokenLogit, UnconstrainedGrammarCartridge, WhitenerArtifactRef,
-    WireModeLabel, WireProtocol,
+    QwenStopReason, QwenTurnWireStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
+    SpanCartridge, SpanGrammarSource, TopTokenLogit, UnconstrainedGrammarCartridge,
+    WhitenerArtifactRef, WireModeLabel, WireProtocol,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).
