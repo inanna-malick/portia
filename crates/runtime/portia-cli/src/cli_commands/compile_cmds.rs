@@ -159,7 +159,7 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                 .join("tokenizer.json");
             path.is_file().then_some(path)
         });
-        if let Some(path) = tokenizer {
+        if let Some(path) = &tokenizer {
             anyhow::ensure!(
                 path.is_file(),
                 "tokenizer file not found: {}",
@@ -179,6 +179,7 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                     .as_ref()
                     .context("--model is required without --input-json")?,
                 out_json,
+                tokenizer.as_deref(),
             )?,
         };
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

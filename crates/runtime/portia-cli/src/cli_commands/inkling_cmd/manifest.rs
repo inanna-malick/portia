@@ -1,4 +1,5 @@
 use super::*;
+use crate::write_json_bytes_atomic;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct CompileManifestArgs {

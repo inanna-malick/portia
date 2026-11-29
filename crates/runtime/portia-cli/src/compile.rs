@@ -50,6 +50,7 @@ pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
 pub(crate) fn emit_plan_for_model(
     source: &ModelSourceSpec,
     out_json: &Path,
+    tokenizer: Option<&Path>,
 ) -> Result<LoweredSqlCircuitPlan> {
     use crate::model_identity::{resolve_model_family, ModelIdentityError};
 
@@ -61,6 +62,11 @@ pub(crate) fn emit_plan_for_model(
         ),
         ModelSourceSpec::LocalCheckpointDir { path, .. } => {
             let path = path.as_path();
+            ensure!(
+                path.join("config.json").is_file(),
+                "expected a regular config.json in {}; {COMPILE_MODEL_HELP}",
+                path.display()
+            );
             let hint = || {
                 format!(
                     "cannot resolve compile --model snapshot {}; {COMPILE_MODEL_HELP}",
@@ -109,6 +115,9 @@ pub(crate) fn emit_plan_for_model(
             .with_context(|| {
             format!("invalid snapshot for compile --model {id}; {COMPILE_MODEL_HELP}")
         })?;
+        let model_type = config.model_type.as_deref().unwrap_or_default();
+        ensure!(["qwen3_5", "qwen3_5_text"].iter().any(|kind| model_type.eq_ignore_ascii_case(kind)),
+            "snapshot model_type {model_type:?} is not a supported dense Qwen3.5 architecture; {COMPILE_MODEL_HELP}");
         let geometry = (
             config.num_hidden_layers,
             config.d_model,
@@ -118,12 +127,70 @@ pub(crate) fn emit_plan_for_model(
             "snapshot geometry (layers, hidden_size, intermediate_size) {geometry:?} does not match {id}: expected ({layers}, {hidden_dim}, {intermediate}); {COMPILE_MODEL_HELP}");
     }
     let plan = elaborate_sql_scale_circuit_plan(Some(&id), hidden_dim, None, router_layer, None)?;
-    if let Some(parent) = out_json.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    fs::write(out_json, serde_json::to_vec_pretty(&plan)?)
+    check_plan_destination(
+        out_json,
+        source.local_checkpoint_dir().map(|dir| dir.as_path()),
+        tokenizer,
+    )?;
+    crate::write_json_bytes_atomic(out_json, &serde_json::to_vec_pretty(&plan)?)
         .with_context(|| format!("writing circuit plan {}", out_json.display()))?;
     Ok(plan)
+}
+
+fn check_plan_destination(
+    out: &Path,
+    snapshot: Option<&Path>,
+    tokenizer: Option<&Path>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    const INPUTS: [&str; 3] = [
+        "config.json",
+        "portia_model_provenance.json",
+        "tokenizer.json",
+    ];
+    let name = out.file_name().context("choose a file for --out-json")?;
+    let parent = out
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    if let Some(snapshot) = snapshot.filter(|_| INPUTS.iter().any(|input| name == *input)) {
+        ensure!(
+            parent.canonicalize()? != snapshot,
+            "{} is reserved for snapshot metadata; choose a different --out-json",
+            out.display()
+        );
+    }
+    let dest = match fs::metadata(out) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking --out-json {}", out.display()))
+        }
+    };
+    ensure!(
+        dest.is_file(),
+        "{} is not a regular file; choose a different --out-json",
+        out.display()
+    );
+    let inputs = snapshot
+        .into_iter()
+        .flat_map(|dir| INPUTS.map(|name| dir.join(name)));
+    for input in inputs.chain(tokenizer.map(Path::to_owned)) {
+        match fs::metadata(&input) {
+            Ok(meta) => ensure!(
+                (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),
+                "{} aliases input {}; choose a different --out-json",
+                out.display(),
+                input.display()
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(err).with_context(|| format!("checking input {}", input.display()))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_target_database(db: Option<&Path>) -> Result<()> {

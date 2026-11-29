@@ -104,6 +104,37 @@ fn compile_plan(cwd: &Path, model: &str, out: &str) -> Command {
     compile
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_rejects_fifo_config_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(
+        cwd.join("portia_model_provenance.json"),
+        r#"{"model_family":"Qwen/Qwen3.5-4B-Base"}"#,
+    )
+    .unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(cwd.join("config.json"))
+        .status()
+        .unwrap()
+        .success());
+    let cli = compile_plan(cwd, ".", "plan.json");
+    let output = Command::new("timeout")
+        .current_dir(cwd)
+        .arg("5")
+        .arg(cli.get_program())
+        .args(cli.get_args())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular config.json"),
+        "{output:?}"
+    );
+    assert!(!cwd.join("plan.json").exists());
+}
+
 #[test]
 fn compile_prefers_relative_snapshot_over_catalog_alias() {
     let dir = tempfile::tempdir().unwrap();

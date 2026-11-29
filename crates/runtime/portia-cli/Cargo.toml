@@ -28,6 +28,7 @@ rustyline = "17.0.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
@@ -35,6 +36,5 @@ half.workspace = true
 proptest.workspace = true
 safetensors.workspace = true
 sqlx.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true

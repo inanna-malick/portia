@@ -64,6 +64,21 @@ fn preflight_protects_existing_files_without_building_any_elfs() {
     fs::write(&unrelated, b"private notes").unwrap();
     check(&unrelated);
     assert_eq!(fs::read(unrelated).unwrap(), b"private notes");
+    let target = root.path().join("dedicated");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join(FILES[0]), b"do not replace").unwrap();
+    symlink(&target, root.path().join("link")).unwrap();
+    for spelling in ["link", "link/.", "link/.//./"] {
+        rejected(
+            Command::new(SCRIPT)
+                .current_dir(root.path())
+                .args(["--src-dir", "missing-source", "--out-dir", spelling])
+                .output()
+                .unwrap(),
+            "Not a writable package directory",
+        );
+        assert_eq!(fs::read(target.join(FILES[0])).unwrap(), b"do not replace");
+    }
 }
 
 fn elf_tools_available() -> bool {
@@ -73,6 +88,10 @@ fn elf_tools_available() -> bool {
             return false;
         }
     }
+    true
+}
+
+fn exchange_available() -> bool {
     let help = success(Command::new("mv").arg("--help").output().unwrap());
     if !help.contains("--exchange") || !help.contains("--no-copy") {
         eprintln!("real ELF packaging test requires GNU mv with atomic exchange support");
@@ -100,9 +119,57 @@ fn generation(out: &Path) -> [Vec<u8>; 3] {
     FILES.map(|name| fs::read(out.join(name)).unwrap())
 }
 
+fn package_with_mv(cwd: &Path, src: &str, shim: &str) -> Command {
+    let real = success(
+        Command::new("sh")
+            .args(["-c", "command -v mv"])
+            .output()
+            .unwrap(),
+    );
+    let path = cwd.join("mv");
+    fs::write(
+        &path,
+        format!("#!/usr/bin/env bash\nset -eu\n{shim}\nexec \"$REAL_MV\" \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![cwd.to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut cmd = package(cwd, src);
+    cmd.env("PATH", std::env::join_paths(paths).unwrap())
+        .env("REAL_MV", real.trim_end());
+    cmd
+}
+
+#[test]
+fn fresh_package_does_not_need_exchange_and_replacement_checks_support_first() {
+    if !elf_tools_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    build_pair(&cwd.join("src"), "int main(void) { return 0; }", &[]);
+    let old_mv = r#"for arg do case "$arg" in --exchange|--no-copy) exit 2 ;; esac; done"#;
+    success(package_with_mv(cwd, "src", old_mv).output().unwrap());
+    let out = cwd.join(OUT);
+    let before = generation(&out);
+    rejected(
+        package_with_mv(cwd, "absent-source", old_mv)
+            .output()
+            .unwrap(),
+        "fresh --out-dir",
+    );
+    assert_eq!(generation(&out), before);
+    assert!(!fs::read_dir(cwd).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .starts_with(b".exchange.")));
+}
+
 #[test]
 fn real_elf_generations_survive_competing_publishers_and_a_failed_exchange() {
-    if !elf_tools_available() {
+    if !elf_tools_available() || !exchange_available() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -143,24 +210,30 @@ fn real_elf_generations_survive_competing_publishers_and_a_failed_exchange() {
             .unwrap(),
     );
 
-    let failing_mv = cwd.join("mv");
-    fs::write(
-        &failing_mv,
-        "#!/bin/sh\necho 'injected publication failure' >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(failing_mv, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths = vec![cwd.to_owned()];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let other = if before == first { "second" } else { "first" };
+    let failing_mv = r#"if [[ ${!#} == */-portable ]]; then echo 'injected publication failure' >&2; exit 1; fi"#;
     rejected(
-        package(cwd, other)
-            .env("PATH", std::env::join_paths(paths).unwrap())
-            .output()
-            .unwrap(),
+        package_with_mv(cwd, other, failing_mv).output().unwrap(),
         "injected publication failure",
     );
     assert_eq!(generation(&out), before);
+
+    let add_notes = r#"if [[ ${!#} == */-portable ]]; then echo 'keep me' > "${!#}/.notes"; fi"#;
+    let output = package_with_mv(cwd, other, add_notes).output().unwrap();
+    let displaced = fs::read_dir(cwd)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|entry| entry.join(".notes").exists())
+        .expect("late file must survive exchange");
+    rejected(
+        output,
+        &format!("Unexpected contents preserved in {}", displaced.display()),
+    );
+    assert_eq!(fs::read(displaced.join(".notes")).unwrap(), b"keep me\n");
+    assert_eq!(
+        generation(&out),
+        if other == "first" { first } else { second }
+    );
 }
 
 #[test]
