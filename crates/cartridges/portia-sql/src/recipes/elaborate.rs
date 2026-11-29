@@ -32,6 +32,27 @@ pub fn elaborate_sql_scale_circuit_plan(
     target_layer: usize,
     custom_overlay: Option<ScaleTierOverlay>,
 ) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
+    let wire_style = resolve_recipe_wire_style(model_family);
+    elaborate_sql_scale_circuit_plan_with_wire_style(
+        model_family,
+        d_model,
+        aux_layer,
+        target_layer,
+        custom_overlay,
+        wire_style,
+    )
+}
+
+/// Elaborate and statically verify (`circuit.capture_plan()`) the composed
+/// `SharedEpistemicCore + ScaleTierOverlay` [`Circuit`] under an explicit [`portia_core::QwenTurnWireStyle`].
+pub fn elaborate_sql_scale_circuit_plan_with_wire_style(
+    model_family: Option<&str>,
+    d_model: usize,
+    aux_layer: Option<usize>,
+    target_layer: usize,
+    custom_overlay: Option<ScaleTierOverlay>,
+    wire_style: portia_core::QwenTurnWireStyle,
+) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
     if d_model == 0 {
         return Err(V2CompilerError::InvalidConfig {
             context: "elaborate_sql_scale_circuit_plan",
@@ -63,16 +84,38 @@ pub fn elaborate_sql_scale_circuit_plan(
         orient_router.mode_prior_betas.insert(*m_key, *beta_override);
     }
     let sentence_period_diode = shared_sentence_period_diode_plan();
-    let shared_induction_ledges = shared_abstain_induction_ledges_for_tier(scale_tier);
+    let shared_induction_ledges =
+        shared_abstain_induction_ledges_for_tier_and_style(scale_tier, wire_style);
     let mut payload_diodes = shared_payload_span_diode_plan();
-    if !overlay.enable_readonly_plan_step0_diode {
+    if wire_style.is_post_think() || !overlay.enable_readonly_plan_step0_diode {
         payload_diodes.readonly_plan_step0_diode = None;
     }
+    let step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec> =
+        if wire_style.is_post_think() {
+            overlay
+                .step_zero_obligation_diodes
+                .into_iter()
+                .filter(|d| !matches!(d.bank, NonBaseCartridgeBank::ModePlan(_)))
+                .collect()
+        } else {
+            overlay.step_zero_obligation_diodes
+        };
+    let step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec> =
+        if wire_style.is_post_think() {
+            overlay
+                .step_zero_induction_ledges
+                .into_iter()
+                .filter(|l| !matches!(l.bank, NonBaseCartridgeBank::ModePlan(_)))
+                .collect()
+        } else {
+            overlay.step_zero_induction_ledges
+        };
     let mut all_ledges = shared_induction_ledges.clone();
-    all_ledges.extend(overlay.step_zero_induction_ledges.iter().cloned());
+    all_ledges.extend(step_zero_induction_ledges.iter().cloned());
 
     let (circuit, causal_stage_count) = build_sql_scale_circuit(
         scale_tier,
+        wire_style,
         d_model,
         eff_aux,
         target_layer,
@@ -80,7 +123,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         gqa_habit_unblend.as_ref(),
         deltanet_observation.as_ref(),
         relational_epistemic_bridge.as_ref(),
-        &overlay.step_zero_obligation_diodes,
+        &step_zero_obligation_diodes,
         &all_ledges,
         &sentence_period_diode,
         &payload_diodes,
@@ -88,6 +131,7 @@ pub fn elaborate_sql_scale_circuit_plan(
 
     Ok(LoweredSqlCircuitPlan {
         schema_version: SQL_CIRCUIT_PLAN_SCHEMA_VERSION.to_string(),
+        wire_style,
         scale_tier,
         harvest_targets: scale_tier.harvest_targets(),
         d_model,
@@ -101,9 +145,9 @@ pub fn elaborate_sql_scale_circuit_plan(
         deltanet_observation,
         relational_epistemic_bridge,
         orient_router,
-        step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
+        step_zero_obligation_diodes,
         shared_induction_ledges,
-        step_zero_induction_ledges: overlay.step_zero_induction_ledges,
+        step_zero_induction_ledges,
         sentence_period_diode,
         payload_diodes,
     })
@@ -134,11 +178,15 @@ pub fn shared_relational_epistemic_bridge_plan(
 }
 
 pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
-    shared_abstain_induction_ledges_for_tier(ModelScaleTier::Sub1B)
+    shared_abstain_induction_ledges_for_tier_and_style(
+        ModelScaleTier::Sub1B,
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+    )
 }
 
-pub fn shared_abstain_induction_ledges_for_tier(
+pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
     scale_tier: ModelScaleTier,
+    wire_style: portia_core::QwenTurnWireStyle,
 ) -> Vec<StepZeroInductionLedgeSpec> {
     let base_amp = match scale_tier {
         ModelScaleTier::Sub1B => 2.85,
@@ -146,10 +194,15 @@ pub fn shared_abstain_induction_ledges_for_tier(
         ModelScaleTier::Mid4B => 0.85,
         ModelScaleTier::Large9BPlus => 0.65,
     };
+    let preceding_bank = if wire_style.is_post_think() {
+        CartridgeBank::OrientTrunk
+    } else {
+        CartridgeBank::ModePlan(Mode::Abstain)
+    };
     vec![StepZeroInductionLedgeSpec {
         name: "payload_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
-        preceding_bank: CartridgeBank::ModePlan(Mode::Abstain),
+        preceding_bank,
         promote_token_id: TokenId::new(238_998), // `'Abst'` (polarity-safe stem; attenuated on 4B/9B to prevent ancestor FK-reason copy)
         suppress_token_ids: [40, 353, 4703, 5328, 1591, 4149, 760]
             .into_iter()
@@ -186,6 +239,7 @@ pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_sql_scale_circuit(
     scale_tier: ModelScaleTier,
+    wire_style: portia_core::QwenTurnWireStyle,
     d_model: usize,
     eff_aux: Option<usize>,
     target_layer: usize,
@@ -326,63 +380,65 @@ pub(super) fn build_sql_scale_circuit(
                 .mounted_on(HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)),
         );
     }
-    for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
-        let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
-        let mut plan_leaves = Vec::new();
-        for ob_diode in step_zero_obligation_diodes {
-            if ob_diode.bank == target_plan_bank {
-                let org = Organ::ResidualRotation {
-                    layer: dst_l,
-                    target_dir: unit_axis(d_model, 64 + m_i),
-                    angle: theta_diode,
-                };
-                plan_leaves
-                    .push(mk_leaf(org, ob_diode.obligation_id.clone()).scoped("tier_overlay_prosthetic"));
+    if !wire_style.is_post_think() {
+        for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
+            let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
+            let mut plan_leaves = Vec::new();
+            for ob_diode in step_zero_obligation_diodes {
+                if ob_diode.bank == target_plan_bank {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: unit_axis(d_model, 64 + m_i),
+                        angle: theta_diode,
+                    };
+                    plan_leaves
+                        .push(mk_leaf(org, ob_diode.obligation_id.clone()).scoped("tier_overlay_prosthetic"));
+                }
             }
-        }
-        for ledge in step_zero_induction_ledges {
-            if ledge.bank == target_plan_bank {
-                let org = Organ::ResidualRotation {
-                    layer: dst_l,
-                    target_dir: unit_axis(d_model, 80 + m_i),
-                    angle: theta_diode,
-                };
-                plan_leaves.push(mk_leaf(org, ledge.name.clone()).scoped("tier_overlay_induction_ledge"));
+            for ledge in step_zero_induction_ledges {
+                if ledge.bank == target_plan_bank {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: unit_axis(d_model, 80 + m_i),
+                        angle: theta_diode,
+                    };
+                    plan_leaves.push(mk_leaf(org, ledge.name.clone()).scoped("tier_overlay_induction_ledge"));
+                }
             }
-        }
-        if mode == Mode::Result {
-            if let Some(ref plan_r4) = payload_diodes.readonly_plan_step0_diode {
-                let org = Organ::ResidualRotation {
-                    layer: dst_l,
-                    target_dir: unit_axis(d_model, 88),
-                    angle: theta_diode,
-                };
-                plan_leaves.push(
-                    mk_leaf(
-                        org,
-                        format!("plan_result_readonly_step0_{}", plan_r4.promote_token_id),
-                    )
-                    .scoped("shared_r4_plan_diode"),
-                );
+            if mode == Mode::Result {
+                if let Some(ref plan_r4) = payload_diodes.readonly_plan_step0_diode {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: unit_axis(d_model, 88),
+                        angle: theta_diode,
+                    };
+                    plan_leaves.push(
+                        mk_leaf(
+                            org,
+                            format!("plan_result_readonly_step0_{}", plan_r4.promote_token_id),
+                        )
+                        .scoped("shared_r4_plan_diode"),
+                    );
+                }
             }
+            let close_org = Organ::ResidualRotation {
+                layer: dst_l,
+                target_dir: unit_axis(d_model, 96 + m_i),
+                angle: theta_diode,
+            };
+            plan_leaves.push(
+                mk_leaf(
+                    close_org,
+                    format!(
+                        "plan_{}_close_0_{}",
+                        mode.as_str().to_lowercase(),
+                        sentence_period_diode.promote_token_id
+                    ),
+                )
+                .scoped("shared_period_diode"),
+            );
+            top_branches.push(fold_parallel(plan_leaves)?.mounted_on(HostSpan::mode_plan(mode)));
         }
-        let close_org = Organ::ResidualRotation {
-            layer: dst_l,
-            target_dir: unit_axis(d_model, 96 + m_i),
-            angle: theta_diode,
-        };
-        plan_leaves.push(
-            mk_leaf(
-                close_org,
-                format!(
-                    "plan_{}_close_0_{}",
-                    mode.as_str().to_lowercase(),
-                    sentence_period_diode.promote_token_id
-                ),
-            )
-            .scoped("shared_period_diode"),
-        );
-        top_branches.push(fold_parallel(plan_leaves)?.mounted_on(HostSpan::mode_plan(mode)));
     }
 
     // 3. Build `ModePayload:*` (`Shared` span closers, `Result` array commitment, `Abstain` refusal, & `Write` openers):

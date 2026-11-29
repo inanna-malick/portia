@@ -20,6 +20,8 @@ fn canonicalize_display_model_id(raw: &str) -> String {
 fn archived_failure_bucket(reason: &str) -> &'static str {
     if reason.contains("token_budget_exceeded:PlanBody") {
         "Token budget exceeded in PlanBody (2,048 tokens)"
+    } else if reason.contains("token_budget_exceeded:ThinkingBody") {
+        "Token budget exceeded in ThinkingBody (8,192 tokens)"
     } else if reason.contains("token_budget_exceeded:PayloadBody") {
         "Token budget exceeded in PayloadBody (2,048 tokens)"
     } else if reason.contains("RepeatedTurn") || reason.contains("repeated_turn") {

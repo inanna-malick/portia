@@ -349,11 +349,18 @@ fn append_mode_plan_obligations(
         });
         *slot_off += 2;
     }
+    let has_plan_captures =
+        !harvester.wire_style.is_post_think() && !harvester.plan_positive_rows.is_empty();
     let period = portia_sql::recipes::shared_sentence_period_diode_plan();
     payload_tokens.insert(period.promote_token_id.get());
+    let extra_plan_ledges = if has_plan_captures {
+        overlay.step_zero_induction_ledges
+    } else {
+        Vec::new()
+    };
     for ledge in portia_sql::recipes::shared_abstain_induction_ledges()
         .into_iter()
-        .chain(overlay.step_zero_induction_ledges)
+        .chain(extra_plan_ledges)
     {
         payload_tokens.insert(ledge.promote_token_id.get());
         payload_tokens.extend(ledge.suppress_token_ids.into_iter().map(|t| t.get()));
@@ -363,9 +370,11 @@ fn append_mode_plan_obligations(
         payload_tokens.insert(res_diode.promote_token_id.get());
         payload_tokens.extend(res_diode.suppress_token_ids.into_iter().map(|t| t.get()));
     }
-    if let Some(plan_r4_diode) = shared_payload_diodes.readonly_plan_step0_diode {
-        payload_tokens.insert(plan_r4_diode.promote_token_id.get());
-        payload_tokens.extend(plan_r4_diode.suppress_token_ids.into_iter().map(|t| t.get()));
+    if has_plan_captures {
+        if let Some(plan_r4_diode) = shared_payload_diodes.readonly_plan_step0_diode {
+            payload_tokens.insert(plan_r4_diode.promote_token_id.get());
+            payload_tokens.extend(plan_r4_diode.suppress_token_ids.into_iter().map(|t| t.get()));
+        }
     }
 
     for mode in Mode::ALL {
@@ -375,15 +384,26 @@ fn append_mode_plan_obligations(
         if rows.is_empty() {
             continue;
         }
+        let Some(scope_rows) = harvester.plan_scope_rows.get(&mode) else {
+            continue;
+        };
         let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), TOKEN_NEWLINE);
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
-        *distinct_payload_positives += distinct.len();
-        let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
         let pos_keys: BTreeSet<Vec<u64>> = distinct
             .iter()
             .map(|i| activation_key(&harvester.pre_rows[*i]))
             .collect();
+        let neg_distinct = distinct_suppression_rows(
+            &harvester.pre_rows,
+            scope_rows.iter().copied(),
+            &pos_keys,
+        );
+        if distinct.is_empty() || neg_distinct.is_empty() {
+            continue;
+        }
+        *distinct_payload_positives += distinct.len();
+        let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
         let competitor_by_row: BTreeMap<usize, TokenId> = rows
             .iter()
             .filter(|(row, _)| distinct_set.contains(row))
@@ -415,11 +435,7 @@ fn append_mode_plan_obligations(
             layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + *slot_off),
             positive_prompt_indices: distinct,
-            negative_prompt_indices: distinct_suppression_rows(
-                &harvester.pre_rows,
-                harvester.plan_scope_rows[&mode].iter().copied(),
-                &pos_keys,
-            ),
+            negative_prompt_indices: neg_distinct,
             background_prompt_indices: Vec::new(),
             v_target: Vec::new(),
             theta_rad: targets.plan_close.theta_rad,

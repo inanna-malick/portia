@@ -382,6 +382,25 @@ impl ScaleTierOverlay {
     }
 }
 
+/// Resolve the canonical [`portia_core::QwenTurnWireStyle`] from `model_family`
+/// (`PostThinkDirect` on post-trained `Qwen3` / `Qwen3.5` `Instruct` checkpoints;
+/// `PreThinkWithPlan` on `-Base` or unknown checkpoints).
+#[must_use]
+pub fn resolve_recipe_wire_style(model_family: Option<&str>) -> portia_core::QwenTurnWireStyle {
+    if let Some(raw) = model_family.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(fam) = portia_core::ModelFamily::parse_flexible(raw) {
+            if !matches!(fam, portia_core::ModelFamily::CustomRepo(_)) {
+                return fam.default_qwen_wire_style();
+            }
+        }
+    }
+    portia_core::QwenTurnWireStyle::PreThinkWithPlan
+}
+
+const fn is_pre_think_wire_style(style: &portia_core::QwenTurnWireStyle) -> bool {
+    !style.is_post_think()
+}
+
 /// Complete Rust-lowered circuit program & solver contract (`SharedEpistemicCore + ScaleTierOverlay`),
 /// validated through `circuit.capture_plan()` and serialized compactly (`< 32 KB` JSON, omitting the
 /// dense `unit_axis` `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
@@ -389,6 +408,8 @@ impl ScaleTierOverlay {
 #[serde(try_from = "LoweredSqlCircuitPlanWire")]
 pub struct LoweredSqlCircuitPlan {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "is_pre_think_wire_style")]
+    pub wire_style: portia_core::QwenTurnWireStyle,
     pub scale_tier: ModelScaleTier,
     pub harvest_targets: HarvestTargets,
     pub d_model: usize,
@@ -418,6 +439,8 @@ pub struct LoweredSqlCircuitPlan {
 #[derive(Deserialize)]
 struct LoweredSqlCircuitPlanWire {
     schema_version: String,
+    #[serde(default)]
+    wire_style: portia_core::QwenTurnWireStyle,
     scale_tier: ModelScaleTier,
     harvest_targets: HarvestTargets,
     d_model: usize,
@@ -460,6 +483,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
         all_ledges.extend(wire.step_zero_induction_ledges.iter().cloned());
         let (circuit, stage_count) = build_sql_scale_circuit(
             wire.scale_tier,
+            wire.wire_style,
             wire.d_model,
             wire.aux_layer,
             wire.target_layer,
@@ -483,6 +507,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
         }
         Ok(Self {
             schema_version: wire.schema_version,
+            wire_style: wire.wire_style,
             scale_tier: wire.scale_tier,
             harvest_targets: wire.harvest_targets,
             d_model: wire.d_model,
@@ -511,7 +536,8 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, shared_abstain_induction_ledges, shared_payload_span_diode_plan,
+    elaborate_sql_scale_circuit_plan, elaborate_sql_scale_circuit_plan_with_wire_style,
+    shared_abstain_induction_ledges, shared_payload_span_diode_plan,
 };
 #[cfg(test)]
 mod tests;

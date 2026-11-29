@@ -53,6 +53,7 @@ pub(crate) fn activation_sidecar_name(output_path: &Path) -> Result<String> {
 
 pub(super) struct HarvestGeometrySetup {
     pub(super) model_family: String,
+    pub(super) wire_style: portia_core::QwenTurnWireStyle,
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
     pub(super) aux_layer: Option<usize>,
@@ -104,6 +105,12 @@ pub(super) fn prepare_harvest_geometry(
         .resolved_model_family
         .clone()
         .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
+    let provenance_style = worker.provenance.qwen_turn_wire_style();
+    let wire_style = if provenance_style.is_post_think() {
+        provenance_style
+    } else {
+        portia_sql::recipes::resolve_recipe_wire_style(Some(&model_family))
+    };
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     let effective_episodes = config
         .load_bank_trees
@@ -135,6 +142,7 @@ pub(super) fn prepare_harvest_geometry(
     }
     Ok(HarvestGeometrySetup {
         model_family,
+        wire_style,
         checkpoint_revision,
         checkpoint_dir,
         aux_layer,
@@ -199,7 +207,8 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,
-    );
+    )
+    .with_wire_style(setup.wire_style);
     merge_shards_in_canonical_order(&mut harvester, shards);
     finalize_oracle_capture_harvest(
         harvester,
@@ -289,14 +298,16 @@ pub(super) fn finalize_oracle_capture_harvest(
     write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
-    let lowered_circuit_plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
-        Some(&setup.model_family),
-        setup.expected_hidden_dim,
-        setup.aux_layer,
-        setup.resolved_layer,
-        None,
-    )
-    .context("failed elaborating multi-scale SQL circuit plan")?;
+    let lowered_circuit_plan =
+        portia_sql::recipes::elaborate_sql_scale_circuit_plan_with_wire_style(
+            Some(&setup.model_family),
+            setup.expected_hidden_dim,
+            setup.aux_layer,
+            setup.resolved_layer,
+            None,
+            harvester.wire_style,
+        )
+        .context("failed elaborating multi-scale SQL circuit plan")?;
 
     let bundle_json = OracleCaptureBundleJson {
         compile_input: CompileCartridgeInputSpec {

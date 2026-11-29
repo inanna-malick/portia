@@ -259,6 +259,45 @@ fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
 }
 
 #[test]
+fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge() {
+    use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
+
+    let p_4b_post = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-4B"), 2560, Some(19), 30, None)
+        .expect("4B PostThinkDirect plan");
+    let p_08b_post = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B"), 1024, Some(15), 22, None)
+        .expect("0.8B PostThinkDirect plan");
+    for p in [&p_4b_post, &p_08b_post] {
+        assert_eq!(p.wire_style, QwenTurnWireStyle::PostThinkDirect);
+        assert!(p.step_zero_obligation_diodes.is_empty());
+        assert!(p.step_zero_induction_ledges.is_empty());
+        assert!(p.payload_diodes.readonly_plan_step0_diode.is_none());
+        assert_eq!(
+            p.shared_induction_ledges[0].preceding_bank,
+            CartridgeBank::OrientTrunk
+        );
+        let json = serde_json::to_string(p).expect("serialize PostThinkDirect plan");
+        let roundtrip: LoweredSqlCircuitPlan =
+            serde_json::from_str(&json).expect("deserialize PostThinkDirect plan");
+        assert_eq!(&roundtrip, p);
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cap_path = tmp.path().join("postthink_capture.json");
+    let out_path = tmp.path().join("postthink_plan.json");
+    let cap_json = serde_json::json!({
+        "status": "activations",
+        "model_family": "custom/local-postthink-4b",
+        "activations": { "30": [[0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.3, 0.4]] },
+        "capture_row_banks": [WireBankKey(CartridgeBank::OrientTrunk)],
+    });
+    std::fs::write(&cap_path, serde_json::to_string(&cap_json).unwrap()).unwrap();
+    let exported = emit_sql_circuit_plan_from_capture_json(&cap_path, &out_path)
+        .expect("export PostThinkDirect circuit plan without ModePlan rows");
+    assert_eq!(exported.wire_style, QwenTurnWireStyle::PostThinkDirect);
+    assert!(exported.payload_diodes.readonly_plan_step0_diode.is_none());
+}
+
+#[test]
 #[ignore = "on-demand helper to emit LoweredSqlCircuitPlan JSON files without building portia-cli"]
 fn emit_r3b_circuit_plans_from_capture_jsons() {
     let out_dir = std::path::PathBuf::from(

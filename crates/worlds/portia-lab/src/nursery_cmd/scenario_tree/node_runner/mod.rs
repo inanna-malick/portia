@@ -76,9 +76,14 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         false
     };
 
+    let max_tokens_per_turn = if worker.provenance().qwen_turn_wire_style().is_post_think() {
+        8192
+    } else {
+        portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
+    };
     let ep_cfg = EpisodeConfig {
         max_turns: turn_budget,
-        max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
+        max_tokens_per_turn,
         base_ui_turn_index: node.depth(),
         reset_policy: if reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession

@@ -236,7 +236,7 @@ impl LiveSqlSessionDriver {
         let cart = EpistemicSqlGrammarCartridge {
             dialect: self.backend.dialect(),
             surfaced_table_names: &surfaced,
-            has_unsurfaced_tables: surfaced.len() < total,
+            has_unsurfaced_tables: catalog.is_discovered() && surfaced.len() < total,
             catalog,
             phase: self.phase_at_observed_epoch(epoch, probed_schemas.len()),
             mutability: if self.is_read_only() {
