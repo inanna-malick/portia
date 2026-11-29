@@ -55,5 +55,5 @@ for bin in "${bins[@]}"; do
     '
 done
 (cd -- "$stage" && sha256sum "${bins[@]}" > SHA256SUMS)
-if [[ -e $out || -L $out ]]; then preflight; chmod --reference="$out" "$stage"; fi
+if [[ -e $out || -L $out ]]; then preflight; chmod --reference="$out" "$stage"; else chmod 0755 "$stage"; fi
 mv -T "${exchange[@]}" -- "$stage" "$out"
