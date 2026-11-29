@@ -10,6 +10,8 @@ let
     import sys
     import sysconfig
 
+    if not os.path.samefile(sys.base_prefix, sys.argv[1]):
+        sys.exit(f"Unexpected base Python: {sys.base_prefix} (expected {sys.argv[1]})")
     for root in {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}:
         for entry in os.scandir(root):
             if not entry.name.endswith(".dist-info"):
@@ -29,7 +31,7 @@ let
       [[ -f "$1/pyvenv.cfg" ]] && has_python "$1" && env -u UV "$1/bin/python" -IBc \
         'import os, sys; sys.exit(not (sys.prefix != sys.base_prefix and os.path.samefile(sys.prefix, sys.argv[1])))' "$1"
     }
-    converted_venv() { [[ ! -L "$1/bin" && -L "$1/bin/python" ]] && is_venv "$1"; }
+    converted_venv() { [[ ! -L "$1/bin" ]] && is_venv "$1"; }
   '';
   materializeBorrower = pkgs.writeShellScript "portia-materialize-borrower" ''
     set -eu
@@ -164,10 +166,12 @@ PY
         fi
       )
       (
+        export UV_LINK_MODE=symlink
         source "$activationPath"
         test "$VIRTUAL_ENV" = "$generation1"
         test "$(cat "$VIRTUAL_ENV/.portia_uv_lock_stamp")" = "$hash"
         test "$(version "$PORTIA_PYTHON")" = 1
+        "$PORTIA_PYTHON" -IBc 'from pathlib import Path; import version_probe; assert not Path(version_probe.__file__).is_symlink()'
         test "$(command -v python)" = "$PORTIA_PYTHON"
         test -f .venv/.portia-launchers
         test ! -e .venv/pyvenv.cfg
@@ -182,22 +186,28 @@ PY
     touch .venv/pyvenv.cfg
     (source "$activationPath"; test ! -e .venv/pyvenv.cfg; test -f .venv/.portia-launchers
      test "$(version .venv/bin/python)" = 1; test "$(version .venv/bin/python3)" = 1)
-    git worktree add -q --detach ../converted
-    (
-      cd ../converted
-      source "$activationPath"
-      uv venv --no-project --allow-existing --python ${pkgs.python3}/bin/python3 .venv
-      test -f .venv/.portia-launchers && test -L .venv/bin/python
-      uv sync --locked
-      test -f .venv/.portia-launchers && test "$(version .venv/bin/python)" = 1
-      printf '%s\n' "$hash" > .venv/.portia_uv_lock_stamp
-      converted_digest() { tar -cf - --exclude='./.portia-launchers' -C .venv . | sha256sum; }
-      before=$(converted_digest)
-      source "$activationPath"
-      test ! -e .venv/.portia-launchers && test "$VIRTUAL_ENV" = "$PWD/.venv"
-      test "$(converted_digest)" = "$before"
-      test "$(version .venv/bin/python3)" = 1
-    )
+    for layout in symlink copied; do
+      git worktree add -q --detach "../converted-$layout"
+      (
+        cd "../converted-$layout"
+        source "$activationPath"
+        uv venv --no-project --allow-existing --python ${pkgs.python3}/bin/python3 .venv
+        test -f .venv/.portia-launchers && test -L .venv/bin/python
+        uv sync --locked
+        if [ "$layout" = copied ]; then
+          cp -L .venv/bin/python .venv/bin/copied-python && mv -fT .venv/bin/copied-python .venv/bin/python
+          test ! -L .venv/bin/python
+        fi
+        test -f .venv/.portia-launchers && test "$(version .venv/bin/python)" = 1
+        printf '%s\n' "$hash" > .venv/.portia_uv_lock_stamp
+        converted_digest() { tar -cf - --exclude='./.portia-launchers' -C .venv . | sha256sum; }
+        before=$(converted_digest)
+        source "$activationPath"
+        test ! -e .venv/.portia-launchers && test "$VIRTUAL_ENV" = "$PWD/.venv"
+        test "$(converted_digest)" = "$before"
+        test "$(version .venv/bin/python3)" = 1
+      )
+    done
     (
       source "$activationPath"
       (
@@ -423,14 +433,14 @@ PY
           cmp -s -- "$1/.portia_uv_lock_stamp" <(printf '%s\n' "$LOCK_HASH")
       }
       installed_as_locked() (
-        is_venv "$1" && "$1/bin/python" -IB ${checkRecords} || exit 1
+        is_venv "$1" && "$1/bin/python" -IB ${checkRecords} "${pkgs.python3}" || exit 1
         local audit="$1"
         if [[ ! -f "$audit/.lock" || -L "$audit/.lock" ]]; then
           audit=$(mktemp -d) || exit 1
           trap 'rm -rf -- "$audit"' EXIT
           ln -s -- "$1"/{pyvenv.cfg,bin,lib,lib64} "$audit/" || exit 1
         fi
-        UV_PROJECT_ENVIRONMENT="$audit" uv sync --project "$2" --locked --check --offline --quiet --python "${pkgs.python3}/bin/python3"
+        UV_PROJECT_ENVIRONMENT="$audit" uv sync --project "$2" --locked --check --offline --quiet --python "$audit/bin/python"
       )
       valid_environment() { stamped_venv "$1" && installed_as_locked "$1" "$PWD"; }
       if [[ ! -L .venv && -f .venv/.portia-launchers && -f .venv/pyvenv.cfg ]]; then
@@ -456,7 +466,7 @@ PY
           cp -- pyproject.toml uv.lock "$snapshot/" || exit 1
           check_inputs "$snapshot" 'before sync' 'not publishing' || exit 1
           rm -rf -- "$venv" || exit 1
-          UV_PROJECT_ENVIRONMENT="$venv" uv sync --project "$snapshot" --locked --python "${pkgs.python3}/bin/python3" || exit 1
+          UV_LINK_MODE=hardlink UV_PROJECT_ENVIRONMENT="$venv" uv sync --project "$snapshot" --locked --python "${pkgs.python3}/bin/python3" || exit 1
           check_inputs . 'during sync' 'not publishing' || exit 1
           if ! has_python "$venv"; then
             echo "PORTIA: not a regular executable after sync: $venv/bin/python" >&2; exit 1

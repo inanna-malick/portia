@@ -2,6 +2,7 @@ use crate::tokenizer::{is_eos_token, is_ordinary_payload_token};
 use crate::*;
 use llguidance::{
     api::{GrammarInit, TopLevelGrammar},
+    earley::{lexerspec::LexerSpec, Grammar},
     Logger, ParserFactory, TokenParser,
 };
 use std::{
@@ -23,13 +24,18 @@ pub(super) fn guard_trace<T>(
         phase: "start_without_prompt",
         locus: None,
     };
-    catch_unwind(AssertUnwindSafe(|| run(&mut context))).map_err(|panic| {
-        let location = context.locus.map_or_else(String::new, |(step, token)| {
-            format!(", step {step}, token {token}")
-        });
-        let cause = llguidance::panic_utils::mk_panic_error(&panic);
-        invalid(format!("{operation} {}{location}: {cause}", context.phase))
-    })?
+    let cause = match catch_unwind(AssertUnwindSafe(|| run(&mut context))) {
+        Ok(Err(GrammarHarnessError::InvalidGrammar(cause))) => cause,
+        Ok(result) => return result,
+        Err(panic) => llguidance::panic_utils::mk_panic_error(&panic),
+    };
+    let location = context.locus.map_or_else(String::new, |(step, token)| {
+        format!(", step {step}, token {token}")
+    });
+    Err(invalid(format!(
+        "{operation} {}{location}: {cause}",
+        context.phase
+    )))
 }
 fn invalid(error: impl std::fmt::Display) -> GrammarHarnessError {
     GrammarHarnessError::InvalidGrammar(error.to_string())
@@ -80,24 +86,17 @@ pub(super) fn consume_allowed(
     step_index: usize,
     phase: &mut &'static str,
 ) -> Result<Option<TraceVerdict>> {
-    let context = |err| invalid(format!("step {step_index}, token {token_id}: {err}"));
     if !parser.stopped() {
         *phase = "consume_token";
-        if parser
-            .consume_token(token_id)
-            .map_err(|err| context(err.to_string()))?
-            != 0
-        {
-            return Err(context("unexpected backtracking".into()));
+        if parser.consume_token(token_id).map_err(invalid)? != 0 {
+            return Err(invalid("unexpected backtracking"));
         }
         *phase = "check_stop";
-        parser
-            .check_stop()
-            .map_err(|err| context(err.to_string()))?;
+        parser.check_stop().map_err(invalid)?;
     }
     *phase = "check completion";
     let incomplete = is_eos_token(parser.token_env.tok_trie(), token_id) && !parser.is_accepting();
-    check_parser(parser).map_err(|err| context(err.to_string()))?;
+    check_parser(parser)?;
     Ok(incomplete.then_some(TraceVerdict::IncompleteAtEnd {
         steps: step_index + 1,
     }))
@@ -114,6 +113,19 @@ struct Stats {
 struct Trace {
     verdict: TraceVerdict,
     stats: Stats,
+}
+
+#[derive(Clone, Copy)]
+struct ItemCeiling<'a> {
+    mode: &'static str,
+    input: &'a str,
+    max_allowed_items: usize,
+}
+
+fn parser_init(grammar: &Grammar, lexer: &LexerSpec, no_forcing: bool) -> GrammarInit {
+    let mut lexer = lexer.clone();
+    lexer.no_forcing = no_forcing;
+    GrammarInit::Internal(grammar.clone(), lexer)
 }
 
 impl GrammarVerifier {
@@ -140,23 +152,21 @@ impl GrammarVerifier {
             };
             let mut factory = ParserFactory::new_simple(harness.tok_env()).map_err(invalid)?;
             factory.quiet();
-            let (grammar_ir, mut lexer) = GrammarInit::Serialized(top_level)
+            let (grammar_ir, lexer) = GrammarInit::Serialized(top_level)
                 .to_internal(Some(harness.tok_env().clone()), factory.limits().clone())
                 .map_err(invalid)?;
-            lexer.no_forcing = false;
-            let canonical_init = GrammarInit::Internal(grammar_ir.clone(), lexer.clone());
             let canonical = factory
-                .create_parser_from_init_default(canonical_init.clone())
+                .create_parser_from_init_default(parser_init(&grammar_ir, &lexer, false))
                 .map_err(invalid)?;
-            lexer.no_forcing = true;
             let unforced = factory
-                .create_parser_from_init_default(GrammarInit::Internal(grammar_ir, lexer))
+                .create_parser_from_init_default(parser_init(&grammar_ir, &lexer, true))
                 .map_err(invalid)?;
             Ok(Self {
                 harness,
                 grammar,
                 factory,
-                canonical_init,
+                grammar_ir,
+                lexer,
                 canonical,
                 unforced,
             })
@@ -202,10 +212,11 @@ impl GrammarVerifier {
         &self,
         mut parser: TokenParser,
         tokens: &[u32],
-        ceiling: Option<(&str, usize)>,
+        ceiling: Option<ItemCeiling<'_>>,
         duration: &mut impl FnMut(u64) -> u64,
     ) -> Result<Trace> {
-        guard_trace("grammar trace", |context| {
+        let operation = ceiling.map_or("grammar trace", |limit| limit.mode);
+        guard_trace(operation, |context| {
             parser.start_without_prompt();
             let trie = self.harness.tok_env().tok_trie();
             let mut stats = Stats::default();
@@ -255,9 +266,15 @@ impl GrammarVerifier {
                 stats.max_lexer_cost = stats
                     .max_lexer_cost
                     .max(lexer_fuel_delta(fuel_before, fuel_after));
-                if let Some((input, max_allowed_items)) = ceiling {
+                if let Some(ItemCeiling {
+                    mode,
+                    input,
+                    max_allowed_items,
+                }) = ceiling
+                {
                     if items > max_allowed_items {
                         return Err(GrammarHarnessError::StepItemCeilingExceeded {
+                            mode,
                             input: input.to_owned(),
                             step_index,
                             token_id,
@@ -266,12 +283,10 @@ impl GrammarVerifier {
                         });
                     }
                 }
-                let step_error =
-                    |err: String| invalid(format!("step {step_index}, token {token_id}: {err}"));
                 if let Some(err) = parser.parser.get_error() {
-                    return Err(step_error(err.message()));
+                    return Err(invalid(err.message()));
                 }
-                let mask = mask.map_err(|err| step_error(err.to_string()))?;
+                let mask = mask.map_err(invalid)?;
                 stats.calls += 1;
                 stats.max = stats.max.max(elapsed_micros);
                 stats.total = stats.total.saturating_add(elapsed_micros);
@@ -348,7 +363,8 @@ impl GrammarVerifier {
     pub fn verify_string_greedy(&self, text: &str) -> Result<TraceVerdict> {
         self.verify_token_sequence_canonical(&self.greedy_tokens(text)?)
     }
-    /// Verify production masks with an inclusive per-step Earley item ceiling, even on rejection.
+    /// Check greedy tokens in both forcing modes, even on rejection. On agreement, return the
+    /// canonical verdict and its telemetry. Both modes must meet the inclusive ceiling.
     pub fn verify_str_with_item_ceiling(
         &self,
         text: &str,
@@ -356,23 +372,43 @@ impl GrammarVerifier {
     ) -> Result<TraceVerdict> {
         let mut limits = self.factory.limits().clone();
         limits.step_max_items = limits.step_max_items.min(max_allowed_items);
-        let parser = self
-            .factory
-            .create_parser_from_init_ext(
-                self.canonical_init.clone(),
-                Logger::new(0, 0),
-                self.canonical.inference_caps.clone(),
-                limits,
-            )
-            .map_err(invalid)?;
-        Ok(self
-            .trace_parser(
-                parser,
-                &self.greedy_tokens(text)?,
-                Some((text, max_allowed_items)),
-                &mut |micros| micros,
-            )?
-            .verdict)
+        let tokens = self.greedy_tokens(text)?;
+        let bounded = |no_forcing| -> Result<TraceVerdict> {
+            let mode = if no_forcing {
+                "forcing-disabled"
+            } else {
+                "canonical-forcing"
+            };
+            let parser = self
+                .factory
+                .create_parser_from_init_ext(
+                    parser_init(&self.grammar_ir, &self.lexer, no_forcing),
+                    Logger::new(0, 0),
+                    self.canonical.inference_caps.clone(),
+                    limits.clone(),
+                )
+                .map_err(|err| invalid(format!("{mode}: {err}")))?;
+            Ok(self
+                .trace_parser(
+                    parser,
+                    &tokens,
+                    Some(ItemCeiling {
+                        mode,
+                        input: text,
+                        max_allowed_items,
+                    }),
+                    &mut |micros| micros,
+                )?
+                .verdict)
+        };
+        let canonical = bounded(false)?;
+        let unforced = bounded(true)?;
+        if canonical.is_accepted() != unforced.is_accepted() {
+            return Err(invalid(format!(
+                "{text:?}: canonical-forcing: {canonical:?}; forcing-disabled: {unforced:?}"
+            )));
+        }
+        Ok(canonical)
     }
     /// Verify an exact payload partition with native token forcing disabled.
     pub fn verify_string_under_partition(
@@ -553,9 +589,35 @@ fn forced_multi_lexeme_prefix_counts_even_on_a_rejected_token() {
     assert_eq!(parser.last_step_stats().all_items, 0);
     for (input, token) in [("ababababx", b'a'), ("z", b'z')] {
         assert!(matches!(verifier.verify_str_with_item_ceiling(input, 1),
-            Err(GrammarHarnessError::StepItemCeilingExceeded {step_index: 0, token_id, actual_items, ..})
+            Err(GrammarHarnessError::StepItemCeilingExceeded {mode: "canonical-forcing", step_index: 0, token_id, actual_items, ..})
             if token_id == u32::from(token) && actual_items > 1));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn forcing_disabled_can_exceed_the_canonical_item_peak() {
+    let tokenizer =
+        TokenizerHarness::synthetic_byte_bpe(&[b"babab".to_vec(), b"bababba".to_vec()], b"EOS")
+            .unwrap();
+    let tokens = tokenizer.tokenize_str("az");
+    let verifier = GrammarVerifier::new(
+        tokenizer,
+        GrammarUnderTest::Lark(
+            "start: a b a b a tail\ntail: (a | b b)+\na[capture]: \"a\"\nb[capture]: \"b\"".into(),
+        ),
+    )
+    .unwrap();
+    let ceiling = verifier
+        .trace(&tokens, true, &mut |_| 0)
+        .unwrap()
+        .stats
+        .max_step_items;
+    assert!(
+        matches!(verifier.verify_str_with_item_ceiling("az", ceiling),
+        Err(GrammarHarnessError::StepItemCeilingExceeded {mode: "forcing-disabled", step_index: 1, token_id, actual_items, ..})
+        if token_id == u32::from(b'z') && actual_items > ceiling)
+    );
 }
 
 #[cfg(test)]

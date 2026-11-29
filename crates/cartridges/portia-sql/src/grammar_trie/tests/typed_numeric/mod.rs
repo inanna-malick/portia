@@ -188,6 +188,12 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 GrammarUnderTest::Lark(extract_lark(grammar)),
             )
             .unwrap_or_else(|err| panic!("{case}: {err}"));
+            let check = |sql: &str, accepted| {
+                let verdict = verifier
+                    .verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                    .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
+                assert_eq!(verdict.is_accepted(), accepted, "{case}: {sql}: canonical-forcing and forcing-disabled: {verdict:?}");
+            };
             if shared {
                 for sql in [
                     "SELECT tab_0.id AS source_id FROM tab_0;",
@@ -196,10 +202,7 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                     "SELECT tab_1.tab_0 AS collision FROM tab_1;",
                 ] {
                     assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
-                    let verdict = verifier
-                        .verify_str_with_item_ceiling(sql, ITEM_CEILING)
-                        .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
-                    assert!(verdict.is_accepted(), "{case}: {sql}: {verdict:?}");
+                    check(sql, true);
                 }
                 continue;
             }
@@ -220,25 +223,9 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 ("tab_0.invented", false),
             ] {
                 let sql = format!("SELECT {projection} FROM tab_0;");
-                let verdict = if accepted {
-                    verifier.verify_str_with_item_ceiling(&sql, ITEM_CEILING)
-                } else {
-                    verifier.verify_string_greedy(&sql)
-                }
-                .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
-                assert_eq!(
-                    verdict.is_accepted(),
-                    accepted,
-                    "{tables}x{columns} {tier:?}: {sql}: {verdict:?}"
-                );
+                check(&sql, accepted);
             }
-            let glued = verifier
-                .verify_string_greedy("SELECTx.val_0_0 FROM tab_0;")
-                .unwrap();
-            assert!(
-                !glued.is_accepted(),
-                "{tables}x{columns} {tier:?}: {glued:?}"
-            );
+            check("SELECTx.val_0_0 FROM tab_0;", false);
         }
     }
 }

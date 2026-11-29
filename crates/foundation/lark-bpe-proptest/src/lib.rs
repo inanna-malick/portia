@@ -123,8 +123,9 @@ pub enum GrammarHarnessError {
         budget_micros: u64,
     },
 
-    #[error("step {step_index}, token {token_id} used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
+    #[error("{mode} step {step_index}, token {token_id} used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
     StepItemCeilingExceeded {
+        mode: &'static str,
         input: String,
         step_index: usize,
         token_id: u32,
@@ -145,7 +146,8 @@ pub struct GrammarVerifier {
     harness: TokenizerHarness,
     grammar: GrammarUnderTest,
     factory: llguidance::ParserFactory,
-    canonical_init: llguidance::api::GrammarInit,
+    grammar_ir: llguidance::earley::Grammar,
+    lexer: llguidance::earley::lexerspec::LexerSpec,
     canonical: llguidance::TokenParser,
     unforced: llguidance::TokenParser,
 }

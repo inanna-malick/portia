@@ -572,6 +572,33 @@ mod tests {
     }
 
     #[test]
+    fn replay_native_error_reports_operation_phase_and_token() {
+        let verifier = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+            GrammarUnderTest::Regex("ab".into()),
+        )
+        .unwrap();
+        let error = guard_trace("classify_unforced_trace", |context| {
+            verifier
+                .replay_prefix(
+                    &[97, 98],
+                    context,
+                    |parser, context| {
+                        if context.locus == Some((1, 98)) {
+                            parser.enable_cancellation().cancel();
+                        }
+                        GrammarVerifier::replay_cursor(parser, context)
+                    },
+                    |_| {},
+                )
+                .map(|_| ())
+        })
+        .unwrap_err();
+        assert!(matches!(error, GrammarHarnessError::InvalidGrammar(message)
+            if message.contains("classify_unforced_trace check stopped state, step 1, token 98:") && message.contains("cancelled")));
+    }
+
+    #[test]
     fn replay_panic_reports_operation_phase_and_token() {
         let verifier = GrammarVerifier::new(
             TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
