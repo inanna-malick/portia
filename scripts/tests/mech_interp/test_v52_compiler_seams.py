@@ -26,6 +26,13 @@ class CompilerSeams(unittest.TestCase):
         def project(basis, negatives=()):
             return _guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], negatives, basis)
         torch.testing.assert_close(project(carry), torch.tensor([0., 2.]))
+        eye_dir = torch.tensor([1., -.4])
+        self.assertGreater(gate @ eye_dir, 0.)
+        self.assertLess(project(carry) @ eye_dir, 0.)
+        self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
+                                          eye_dir=eye_dir), gate)
+        torch.testing.assert_close(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
+                                                       eye_dir=carry[0]), project(carry))
         self.assertIs(project(carry[1:]), gate)
         self.assertIs(project(carry, [-4 * carry[:1]]), gate)
         gate = torch.tensor([-2., -4., 8.])

@@ -20,6 +20,20 @@ from .diagnostics_and_rails import _count_grazing
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_paths
 
 
+class Machine1ReplayError(ValueError):
+    """A Machine-1 publication check could not be certified."""
+
+
+def _deployed_z_min(rows, entry):
+    columns = torch.tensor(entry['w_down'], dtype=torch.bfloat16).double()
+    drives = rows.double() @ columns
+    open_gates = drives.isfinite() & (drives > 0)
+    if not open_gates.all():
+        row, column = (~open_gates).nonzero()[0].tolist()
+        raise Machine1ReplayError(f'Machine1 bf16 receiver column {column} does not open selected z row {row}: {drives[row, column].item()}')
+    return drives.min().item()
+
+
 def _open_receiver(query, rows, forbidden):
     """Minimum-norm correction to the projected query subject to all z half-spaces."""
     rows = F.normalize(rows.double(), dim=1)
@@ -333,6 +347,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         _mk_entry(wg_a, wu_a, Xp_ambig, u_ambig_tx, 3.1),
     ]
     orient_recv_entries = [_mk_entry(wg_r, wu_r, Xp_recv, u_recv, 2.9)]
+    deployed_z_min = _deployed_z_min(selected_z, orient_recv_entries[0])
 
     # The final GQA eyelid targets query gates without modifying the unembedding weights.
     final_eyelid_entries: list[dict[str, Any]] = []
@@ -393,9 +408,10 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "vt_cgs2_leak_norm": nerve["vt_cgs2_leak_norm"],
         "vpin_leak_norm": nerve["vpin_leak_norm"],
         "downstream_orient_gate_leak_max": round(downstream_gate_leak, 7),
+        "deployed_bf16_z_drive_min": deployed_z_min,
         "final_gqa_eyelid_active": bool(final_eyelid_entries),
         "final_eyelid_candidate_grazing": eye_grazing,
-        "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
+        "final_eyelid_candidate_source": "keep-open rows from frozen harvest activations",
         "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
         "interior_neg_max": round(float(max((Xn_int @ gate).max().item() for gate in (wg_d, wg_s, wg_z, wg_a))), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
@@ -411,63 +427,78 @@ class _Span(NamedTuple):
     marker: int | None
 
 
-def _token_schedule(tokenizer, chat):
+def _token_schedule(tokenizer, chat, *, fixture):
+    """Encode each Rust calibration literal separately; collapse only same-bank steps."""
     spans = _segment_wire_text_into_spans(chat)
     if ''.join(span.text for span in spans) != chat:
-        raise ValueError('Machine1 span segmentation changed the wire')
-    cuts = [0]
-    end = 0
-    for index, span in enumerate(spans):
-        end += len(span.text)
-        following = spans[index + 1] if index + 1 < len(spans) else None
-        if span.span_role == 'payload':
-            if (not span.text.startswith('</think>\n<sql>\n') or following is None or
-                    following.span_role != 'close' or following.text != '</sql><|im_end|>\n'):
-                raise ValueError('Machine1 requires a single-line SQL payload followed by its matching close')
-        elif span.span_role == 'close' and (not index or spans[index - 1].span_role != 'payload'):
-            raise ValueError('Machine1 close without payload')
-        elif span.span_role == 'other_framing' or span.span_role == 'cursor' and span.text != TURN_OPEN_PREFILL:
-            raise ValueError('Machine1 unsupported or truncated wire layout')
-        elif span.span_role == 'orient':
-            if not span.text.endswith(']') or following is None or not following.text.startswith('\nPlan:'):
-                raise ValueError('Machine1 incomplete mode-to-plan handoff')
-            cuts.extend((end - 1, end, end + len('\nPlan:')))
-    cuts.append(len(chat))
-    ids, offsets = [], []
-    for begin, end in zip(cuts, cuts[1:]):
-        block_ids, block_offsets = encoded_offsets(tokenizer, chat[begin:end])
-        ids.extend(block_ids)
-        offsets.extend((begin + lo, begin + hi) for lo, hi in block_offsets)
-    schedule = []
-    start = char = 0
-    for index, span in enumerate(spans):
-        end = char + len(span.text)
-        stop = at_char(offsets, end - 1, 'span end', span.span_role) + 1
-        if span.span_role == 'payload':
-            tag_completion = chat.index('>', end)
-            stop = at_char(offsets, tag_completion, 'tag completion', 'payload')
-        marker = None
-        if span.span_role == 'tool_obs':
-            if not span.text.startswith(OBS_OPEN) or not span.text.endswith(OBS_CLOSE):
-                raise ValueError('Machine1 incomplete observation span')
-            if offsets[stop - 1][1] != end or stop < len(ids) and offsets[stop][0] != end:
-                raise ValueError(f'Machine1 observation-to-assistant handoff is not a token boundary at {end}')
-            marker = at_char(offsets, end - len(OBS_CLOSE) + 1, 'observation close', 'tool_obs')
-        elif span.requested_bank == 'OrientTrunk':
-            if not span.text.startswith(TURN_OPEN_PREFILL):
-                raise ValueError('Machine1 missing decision prefix')
-            marker = at_char(offsets, char + len(TURN_OPEN_PREFILL) - 1, 'mode decision', 'orient')
-        if stop <= start or marker is not None and not start <= marker < stop:
-            raise ValueError(f'Machine1 invalid {span.span_role} token boundary: {start}:{stop}')
-        schedule.append(_Span(span.requested_bank, span.span_role, start, stop, marker))
-        start, char = stop, end
-    if start != len(ids):
-        raise ValueError('Machine1 incomplete token schedule')
+        raise Machine1ReplayError(f'{fixture}: span segmentation changed the wire')
+    ids, schedule = [], []
+    def encode(literal):
+        return tokenizer.encode(literal, add_special_tokens=False)
+    def append(span, tokens, marker=None):
+        start = len(ids)
+        if not tokens or marker is not None and not 0 <= marker < len(tokens):
+            raise Machine1ReplayError(f'{fixture}: incomplete {span.span_role} at token {start}')
+        ids.extend(tokens)
+        schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker))
+
+    headers = {' PROBE]': (' PRO', 'BE', ']'), ' READ]': (' READ', ']'), ' WRITE]': (' WRITE', ']')}
+    sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    cursor_tokens = encode(TURN_OPEN_PREFILL)
+    index = char = 0
+    while index < len(spans):
+        span = spans[index]
+        if span.span_role == 'orient':
+            header = headers.get(span.text.removeprefix(TURN_OPEN_PREFILL))
+            if header is None or not span.text.startswith(TURN_OPEN_PREFILL):
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char}')
+            turn = spans[index:index + 4]
+            if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            _, plan, payload, close = turn
+            plan_body = plan.text.removeprefix('\nPlan:')
+            body = payload.text.removeprefix(sql_open).removesuffix('\n')
+            if (plan_body == plan.text or not plan_body.strip() or not plan_body.endswith('\n') or
+                    not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
+                    '\n' in body or close.text != sql_close[1:] + suffix):
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            header_ids = []
+            for piece in header:
+                tokens = encode(piece)
+                if len(tokens) != 1 or tokenizer.decode(tokens) != piece:
+                    raise Machine1ReplayError(f'{fixture}: cannot encode forced mode piece {piece!r}: {tokens}')
+                header_ids.extend(tokens)
+            append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1)
+            append(plan, encode('\nPlan:') + encode(plan_body))
+            close_ids = encode(sql_close)
+            if not close_ids:
+                raise Machine1ReplayError(f'{fixture}: empty SQL close literal')
+            append(payload, encode(sql_open) + encode(body) + close_ids[:-1])
+            append(close, close_ids[-1:] + encode(suffix))
+            index += len(turn)
+            char += sum(len(part.text) for part in turn)
+            continue
+        if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
+            append(span, cursor_tokens, len(cursor_tokens) - 1)
+        elif span.span_role in ('user_prompt', 'ancestor_room'):
+            append(span, encode(span.text))
+        elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
+            size = len(span.text)
+            if index + 1 < len(spans):
+                joint, edges = encoded_offsets(tokenizer, span.text + TURN_OPEN_PREFILL)
+                hit = next((offset for offset, (_, hi) in enumerate(edges) if hi >= size), None)
+                if hit is None or edges[hit][1] != size or hit + 1 == len(edges) or edges[hit + 1][0] != size:
+                    detail = (f'token_id={joint[hit]} offsets={tuple(char + pos for pos in edges[hit])}'
+                              if hit is not None else f'no token at offsets=({char + size - 1}, {char + size})')
+                    raise Machine1ReplayError(f'{fixture}: {span.requested_bank} tool_obs[{index}] '
+                                              f'observation-to-assistant boundary at {char + size}: {detail}')
+            tokens, edges = encoded_offsets(tokenizer, span.text)
+            append(span, tokens, at_char(edges, size - len(OBS_CLOSE) + 1, 'observation close', fixture))
+        else:
+            raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
+        char += len(span.text)
+        index += 1
     return ids, schedule
-
-
-class Machine1ReplayError(ValueError):
-    """A mandatory cached observation could not be measured."""
 
 
 def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=None):
@@ -489,22 +520,29 @@ def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=Non
 
 
 @torch.no_grad()
-def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None):
+def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None):
     names = ('describe', 'one_read', 'zero', 'ambig_cand')
     groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
     pins = []
-    captured = []
-    with CartridgeBankMounter(model, manifest) as mounter, _get_layers(model)[layer].mlp.register_forward_pre_hook(
-            lambda _, inp: captured.append(inp[0].detach().float().cpu())):
+    captured = {layer: []}
+    if eye_rows is not None:
+        captured[layer + 1] = []
+    with CartridgeBankMounter(model, manifest) as mounter, ExitStack() as hooks:
+        for target, samples in captured.items():
+            hooks.enter_context(_get_layers(model)[target].mlp.register_forward_pre_hook(
+                lambda _, inp, samples=samples: samples.append(inp[0].detach().float().cpu())))
         for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-            seen = set()
+            seen, eye_seen = set(), set()
             for path, labels in machine1_paths(idx, schema):
-                ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL)
-                captured.clear()
-                _cached_replay(model, mounter, manifest, ids, spans, fixture=f'{schema[0]}/{"/".join(labels) or "user"}')
-                if len(captured) != 1 or captured[0].shape[1] != len(ids):
-                    raise ValueError('Machine1 activation/token count mismatch')
-                seq = captured[0][0]
+                fixture = f'{schema[0]}/{"/".join(labels) or "user"}'
+                ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL, fixture=fixture)
+                for samples in captured.values():
+                    samples.clear()
+                _cached_replay(model, mounter, manifest, ids, spans, fixture=fixture)
+                for target, samples in captured.items():
+                    if len(samples) != 1 or samples[0].shape[1] != len(ids):
+                        raise Machine1ReplayError(f'{fixture}: L{target} activation/token count mismatch')
+                seq = captured[layer][0][0]
                 if not labels:
                     pins.append(F.normalize(seq[3:spans[0].stop - 2].mean(dim=0), dim=0))
                 count = 0
@@ -522,6 +560,13 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None)
                         else:
                             label = 'recv' if count > 2 and token == span.marker else 'cold'
                         prefix = tuple(ids[:token + 1])
+                        if eye_rows is not None and span.bank == 'OrientTrunk' and prefix not in eye_seen:
+                            is_cursor = token == span.marker
+                            if not is_cursor or span.role == 'orient':
+                                eye_seen.add(prefix)
+                                eye_label = 'keep_open_cursor' if is_cursor else 'orient_non_cursor'
+                                eye_rows[eye_label].append(captured[layer + 1][0][0, token])
+                                locations.setdefault(eye_label, []).append(f'{fixture} {span.role}[{span_index}] token {token}')
                         if (span.bank, prefix) in seen:
                             continue
                         seen.add((span.bank, prefix))
@@ -535,16 +580,22 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None)
     return tuple(torch.stack(groups[name]) for name in names), *(torch.stack(groups[name]) for name in ('recv', 'cold', 'interior', 'catalog')), torch.stack(pins)
 
 
-def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype):
+def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype, *, eye_check=None):
     groups = dict(zip(('describe', 'one_read', 'zero', 'ambig_cand'), classes, strict=True))
-    groups.update(interior=interior, catalog=catalog)
+    checks = [(name, entry, groups | dict(interior=interior, catalog=catalog), dtype)
+              for name, entry in zip(groups, obs, strict=True)]
+    receiver, = recv
+    checks.append(('recv', receiver, {'cold': cold}, dtype))
+    if eye_check is not None:
+        checks.append(('eyelid', *eye_check))
     maximum, grazes = 0., 0
+    eye_report = {}
     peak_at = graze_at = None
-    for own, entry in zip(('describe', 'one_read', 'zero', 'ambig_cand', 'recv'), (*obs, *recv), strict=True):
+    for own, entry, negatives, dtype in checks:
         gates, ups = (torch.tensor(entry[key], dtype=dtype) for key in ('w_gate', 'w_up'))
         if not torch.equal(gates, gates[:1].expand_as(gates)):
             raise ValueError(f'Machine1 {own} slot pair has different gates')
-        for label, rows in ({'cold': cold} if own == 'recv' else groups).items():
+        for label, rows in negatives.items():
             if label == own:
                 continue
             inputs = rows.to(dtype)
@@ -552,16 +603,20 @@ def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, d
             acts = (F.silu(logits) * (inputs @ ups.T)).float().abs().amax(dim=1)
             if not torch.isfinite(acts).all():
                 raise ValueError(f'Machine1 nonfinite {own} activation: {locations[label][int((~acts.isfinite()).nonzero()[0])]}')
-            grazes += _count_grazing(logits[:, 0])
+            label_grazes = _count_grazing(logits[:, 0])
+            grazes += label_grazes
             if graze_at is None:
                 hits = ((logits[:, 0] >= -3) & (logits[:, 0] <= .5)).nonzero()
                 if len(hits):
                     graze_at = f'{own} on {locations[label][int(hits[0])]}'
             peak, index = acts.max(dim=0)
+            if own == 'eyelid':
+                eye_report[label] = dict(tokens=len(rows), grazing=label_grazes, act_max=peak.item(),
+                                         peak_at=locations[label][int(index)])
             if peak_at is None or peak > maximum:
                 maximum, peak_at = peak.item(), f'{own} on {locations[label][int(index)]}'
     return dict(off_target_boundary_grazing_count=grazes, off_target_act_max=maximum,
-                off_target_peak_at=peak_at, first_grazing_at=graze_at)
+                off_target_peak_at=peak_at, first_grazing_at=graze_at, final_eyelid_replay=eye_report)
 
 
 class _ParentSlotAblation:
@@ -609,10 +664,11 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
         for path, labels in machine1_paths(idx, schema):
             if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
                 continue
-            ids, spans = _token_schedule(tokenizer, path)
+            fixture = f'{schema[0]}/{labels[-1]}'
+            ids, spans = _token_schedule(tokenizer, path, fixture=fixture)
             observations = [span for span in spans if span.role == 'tool_obs']
             parent, child = observations[-2:]
-            parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0])
+            parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0], fixture=fixture + '/parent')
             if parent_ids != ids[:parent.stop] or parent_spans != spans[:spans.index(parent) + 1]:
                 raise ValueError(f'Machine1 {schema[0]}/{labels[-1]} changed standalone parent token prefix')
             trials[schema[0], labels[-1]] = ids, spans, parent, child
@@ -653,13 +709,21 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
 
 
 @torch.no_grad()
-def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, heads):
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads):
     if not {'OrientTrunk', 'Prefill:ToolObs'} <= manifest['banks'].keys():
         raise ValueError('Machine1 recapture requires both deployed banks')
-    locations = {}
-    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer, locations=locations)
-    mlp = _get_layers(model)[layer].mlp
-    dtype = mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
-    scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype)
+    placed = manifest['banks']['OrientTrunk'].get(str(layer + 1), [])
+    if len(eye) != 1 or 'slot_lo' not in eye[0] or eye[0] not in placed:
+        raise Machine1ReplayError(f'Machine1 requires the placed final eyelid at OrientTrunk L{layer + 1}')
+    locations, eye_rows = {}, {'keep_open_cursor': [], 'orient_non_cursor': []}
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer,
+                                                                    locations=locations, eye_rows=eye_rows)
+    if not all(eye_rows.values()):
+        raise Machine1ReplayError('Machine1 eyelid replay lacks keep-open cursors or OrientTrunk non-cursors')
+    def dtype(target):
+        mlp = _get_layers(model)[target].mlp
+        return mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
+    eye_check = eye[0], {label: torch.stack(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
+    scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
     return dict(**scores, catalog_negative_tokens=len(catalog), grazing_source='cached replay on assembled manifest',
                 witness_retained_fractions=_witness_retention(model, tokenizer, manifest, layer, heads, obs[3]['slot_lo']))

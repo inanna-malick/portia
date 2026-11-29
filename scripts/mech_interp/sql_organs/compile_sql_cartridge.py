@@ -202,7 +202,7 @@ def _compile_rungs(args, rungs):
                         guard_rows=synthetic)
                 obs = add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 recv = add_machine_entries(manifest, 'OrientTrunk', ml, recv)
-                add_machine_entries(manifest, 'OrientTrunk', layer, eye)
+                eye = add_machine_entries(manifest, 'OrientTrunk', layer, eye)
                 machines['machine1'] = metrics
             render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
@@ -217,7 +217,7 @@ def _compile_rungs(args, rungs):
         if stage:
             with _report_replay_failure(out, rung, provenance):
                 machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
-                                            machines['machine1']['upstream_layer'], obs, recv, machines['machine1']['mem_heads']))
+                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads']))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
         sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)

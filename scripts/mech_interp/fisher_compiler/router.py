@@ -21,7 +21,7 @@ def _stage_carry_deltas(stages):
             yield stage, stages[stage].float() - stages[reference].float()
 
 
-def _guarded_carry_gate(rule, gate, positives, negatives, carry):
+def _guarded_carry_gate(rule, gate, positives, negatives, carry, *, eye_dir=None):
     if not carry.numel() or rule not in (
         'R0_chitchat_ask', 'R3b_read_on_followup_prompt', 'R4_result_readonly_answer',
         'R6_ask_ambiguous_candidates', 'R5_abstain_zero_rows', 'R7a_abstain_fk_restrict',
@@ -41,6 +41,8 @@ def _guarded_carry_gate(rule, gate, positives, negatives, carry):
     if not (orth.norm() > 0.35 * gate.norm() and before > 0.5 and after > 0.5):
         return gate
     candidate = orth * (before / after)
+    if eye_dir is not None and not torch.dot(candidate, eye_dir) >= 0:
+        return gate
     blocks = [block for block in negatives if block.shape[0]]
     if blocks:
         check = torch.cat(blocks).float()
@@ -583,12 +585,13 @@ class _SolveRouter:
                     min_pos_row_cap=58.0 if boost_exit_speaker else None,
                     centroid_ray_up=self.use_centroid_ray_up,
                 )
+                eye_dir = None
                 if rid in self.coupled_eyelid_rules and self.coupled_eyelid_vec is not None:
                     eye_dir = _pkg.F.normalize(self.gamma_l22_cpu * self.coupled_eyelid_vec.float(), dim=0)
                     dot_eye = float(_pkg.torch.dot(wg, eye_dir).item())
                     if dot_eye < 0.0:
                         wg = wg - dot_eye * eye_dir
-                wg = _guarded_carry_gate(rid, wg, Xp_sub, neg_blocks, V_carry)
+                wg = _guarded_carry_gate(rid, wg, Xp_sub, neg_blocks, V_carry, eye_dir=eye_dir)
                 cur_s = self.orient_slot_cursor
                 self.orient_slot_cursor += 2
                 raw_slots_by_rule[rid].append((cur_s, wg, wu, net_wd))
