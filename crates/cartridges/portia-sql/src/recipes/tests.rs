@@ -139,10 +139,24 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
             .expect("repeat 2B circuit plan");
     assert_eq!(json, serde_json::to_string(&p_2b_repeat).unwrap());
-    let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
-    assert_eq!(decoded, p_2b);
-    assert_eq!(decoded.circuit.capture_plan().unwrap().stages.len(), 2);
-}
+        let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
+        assert_eq!(decoded, p_2b);
+        let cap_plan = decoded.circuit.capture_plan().unwrap();
+        assert_eq!(cap_plan.stages.len(), 2);
+        assert_eq!(cap_plan.epistemic_buses.len(), 1);
+        assert_eq!(cap_plan.epistemic_buses[0].reader_count, 1);
+        assert!(p_2b.deltanet_observation.as_ref().unwrap().enabled);
+        assert!(p_2b.relational_epistemic_bridge.as_ref().unwrap().full_select_span_from_pos0);
+        assert!(
+            p_2b.orient_router.mode_readout_mixes[&Mode::Probe].explicit_neg_weights[&Mode::Write]
+                > p_2b.orient_router.mode_readout_mixes[&Mode::Probe].explicit_neg_weights[&Mode::Read],
+            "Mode::Probe must subtract Write more strongly than Read to prevent post-DESCRIBE Read->Write flip"
+        );
+        assert!(
+            p_4b.shared_induction_ledges[0].base_amp < p_08b.shared_induction_ledges[0].base_amp,
+            "4B/9B must attenuate Abstain starter ledge vs Sub1B to avoid ancestor reason copy"
+        );
+    }
 
 #[test]
 fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {

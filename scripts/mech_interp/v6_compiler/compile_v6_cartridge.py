@@ -1,0 +1,572 @@
+"""Portia v6 unified SQL cartridge compiler (`S1` transport + `S2` full-`SELECT` NoPE bridge + `S3` ablation + `S4` static fusion).
+
+Consumes Rust's upgraded 5-organ `LoweredSqlCircuitPlan` (`--plan-source fresh` or `embedded`) and a
+verified `CalibrationTrain` `.safetensors` capture bundle, executing all four v6 stations:
+  1. Station S1 (`fit_laminar_transport_basis`): measures real `aux_layer -> target_layer` Jacobian transport.
+  2. Station S2 (`compile_rank_r_nope_relational_bridge`): compiles an input-dependent rank-`r` `NoPE[64:256]`
+     `Q <-> K` schema/FK bridge active from `SELECT ` (`pos = 0`) across both single-table and `JOIN` queries.
+  3. Station S3 (`evaluate_and_prune_organ_slices`): runs leave-one-organ-out evaluation across auxiliary
+     `OrientTrunk` slices (`aux_layer` ribbon wires + `Machine-1` orient receivers/eyelids) and prunes barnacles.
+  4. Station S4 (`fuse_banks_into_static_manifest`): fuses dynamic per-phase banks into a single `"Base"`
+     static `.safetensors`-ready manifest certified under `torch.bfloat16` bisimulation.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+import torch
+import torch.nn as nn
+
+SCRIPT_ROOT = Path(__file__).resolve().parents[2]
+if str(SCRIPT_ROOT) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_ROOT))
+
+from mech_interp import CartridgeBankMounter
+from mech_interp.fisher_compiler import (
+    _extract_top_vocab_basis,
+    compile_fisher_cartridge_from_captures,
+    load_capture_bundle,
+)
+from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, load_qwen_for_mech_interp
+from mech_interp.sql_organs.compile_sql_cartridge import MODELS, _report_values, _reserve_tag, add_machine_entries, write_json
+from mech_interp.sql_organs.diagnostics_and_rails import (
+    _count_grazing,
+    _sync_manifest_guard_header,
+    assess_rails,
+    calibration_audit,
+    freeze_plan,
+    render_v5_card,
+    v5_shadow,
+    v5_silence,
+)
+from mech_interp.sql_organs.machine1_deltanet_eyelid import (
+    compile_machine1_cgs2_and_cardinality_organ,
+    recapture_machine1_grazing,
+)
+from mech_interp.sql_organs.wire_templates import (
+    CAL_JOIN_SYNTH_SCHEMAS,
+    at_char,
+    contained_tokens,
+    encoded_offsets,
+    machine1_paths,
+    machine2_wire,
+    result_contract,
+    result_rows,
+)
+from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
+
+from .ablation import evaluate_and_prune_organ_slices
+from .propagator import fit_laminar_transport_basis
+from .relational_bridge import compile_rank_r_nope_relational_bridge
+from .static_fusion import fuse_banks_into_static_manifest
+from .types import OrganAblationReport, OrganSliceSpec, RelationalBridgeReceipt, RelationalMatchPair
+
+
+def build_orient_ablation_slices(
+    manifest: dict[str, Any], aux_layer: int, target_layer: int, core_target_entry_count: int
+) -> list[OrganSliceSpec]:
+    """Build disjoint `OrganSliceSpec`s for every auxiliary `OrientTrunk` organ above the `target_layer` router."""
+    slices: list[OrganSliceSpec] = []
+    orient = (manifest.get("banks") or {}).get("OrientTrunk") or {}
+    aux_key, tgt_key = str(aux_layer), str(target_layer)
+
+    for idx, ent in enumerate(orient.get(aux_key) or []):
+        lo, hi = int(ent["slot_lo"]), int(ent["slot_hi"])
+        slices.append(OrganSliceSpec(f"aux_L{aux_key}_wire_{idx:02d}", (("OrientTrunk", aux_key, lo, hi),)))
+
+    for l_key, entries in sorted(orient.items(), key=lambda kv: int(kv[0])):
+        if l_key in (aux_key, tgt_key) or not entries:
+            continue
+        lo = min(int(e["slot_lo"]) for e in entries)
+        hi = max(int(e["slot_hi"]) for e in entries)
+        slices.append(OrganSliceSpec(f"machine1_orient_recv_L{l_key}", (("OrientTrunk", l_key, lo, hi),)))
+
+    tgt_entries = orient.get(tgt_key) or []
+    if len(tgt_entries) > core_target_entry_count:
+        extra = tgt_entries[core_target_entry_count:]
+        lo = min(int(e["slot_lo"]) for e in extra)
+        hi = max(int(e["slot_hi"]) for e in extra)
+        slices.append(OrganSliceSpec("machine1_final_gqa_eyelid", (("OrientTrunk", tgt_key, lo, hi),)))
+    return slices
+
+
+@torch.no_grad()
+def harvest_and_compile_full_select_relational_bridge(
+    meta: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    upstream_manifest: dict[str, Any],
+    *,
+    target_layer: int,
+    rank_r: int,
+    full_select_from_pos0: bool,
+    model: nn.Module,
+    tokenizer: Any,
+    guard_rows: dict[str, torch.Tensor],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], RelationalBridgeReceipt]:
+    """Harvest `up_l = gqa_l - 1` states across single-table and `JOIN` `SELECT`s and fit Station S2."""
+    layers = _get_layers(model)
+    gqa_layers = [li for li in range(len(layers)) if hasattr(layers[li], "self_attn")]
+    gqa_l = gqa_layers[-2] if len(gqa_layers) >= 2 else gqa_layers[-1]
+    if gqa_l - 1 == target_layer and len(gqa_layers) >= 3:
+        gqa_l = gqa_layers[-3]
+    up_l = gqa_l - 1
+    d = int(layers[up_l].mlp.down_proj.weight.shape[0])
+    dev = next(model.parameters()).device
+
+    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model).double()
+    forb_list: list[torch.Tensor] = [V_top] if V_top.numel() > 0 else []
+    read_dn_ents = (upstream_manifest.get("banks") or {}).get("ModePayload:Read", {}).get(str(target_layer), [])
+    if read_dn_ents:
+        gamma_post_t = _get_norm_multiplier(layers[target_layer].post_attention_layernorm, d, dev, model=model).float().cpu()
+        wg_rd = (torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in read_dn_ents], dim=0) * gamma_post_t.unsqueeze(0)).double()
+        forb_list.append(wg_rd)
+    v_forb = torch.cat(forb_list, dim=0) if forb_list else None
+
+    edge_pairs: list[RelationalMatchPair] = []
+    ddl_off_rows: list[torch.Tensor] = []
+    qry_off_rows: list[torch.Tensor] = []
+    qry_pos_all: list[torch.Tensor] = []
+    ddl_pos_all: list[torch.Tensor] = []
+
+    captured: list[torch.Tensor] = []
+    h_pre = layers[up_l].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
+    try:
+        with CartridgeBankMounter(model, upstream_manifest) as mounter:
+            for schema in CAL_JOIN_SYNTH_SCHEMAS:
+                table, child, pk, num, txt = schema
+                mounter.mount("Prefill:ToolObs")
+                chat_join, child_ddl_span = machine2_wire(schema, join=True)
+                ids_j, offs_j = encoded_offsets(tokenizer, chat_join)
+                fix_j = f"{table}/{child} v6_join"
+                captured.clear()
+                model(input_ids=torch.tensor([ids_j], dtype=torch.long, device=dev), use_cache=False)
+                act_obs = captured[0][0]
+
+                p_start = chat_join.index(f"CREATE TABLE {table} (\n") + len(f"CREATE TABLE {table} (\n")
+                p_end = chat_join.index("\n);", p_start)
+                p_lo, p_hi = contained_tokens(offs_j, p_start, p_end)
+                c_lo, c_hi = contained_tokens(offs_j, *child_ddl_span)
+                obs_close_tok = at_char(offs_j, chat_join.rindex("</tool_response>"), "DDL close", fix_j) + 1
+
+                tok_p_pk = at_char(offs_j, chat_join.index(f"  {pk} INTEGER PRIMARY KEY", p_start) + 2, "parent pk", fix_j)
+                tok_p_num = at_char(offs_j, chat_join.index(f"  {num} INTEGER", p_start) + 2, "parent num", fix_j)
+                tok_c_seq = at_char(offs_j, chat_join.index("  seq_no INTEGER", child_ddl_span[0]) + 2, "child seq", fix_j)
+                tok_c_pk = at_char(offs_j, chat_join.index(f"  {pk} INTEGER", child_ddl_span[0]) + 2, "child fk", fix_j)
+                tok_c_txt = at_char(offs_j, chat_join.index(f"  {txt} TEXT", child_ddl_span[0]) + 2, "child txt", fix_j)
+
+                ddl_keep = set(range(p_lo, p_hi)) | set(range(c_lo, c_hi))
+                ddl_off_rows.extend(act_obs[i] for i in range(obs_close_tok) if i not in ddl_keep)
+                ddl_pos_all.extend(act_obs[i] for i in sorted(ddl_keep))
+
+                mounter.mount("ModePayload:Read")
+                captured.clear()
+                model(input_ids=torch.tensor([ids_j], dtype=torch.long, device=dev), use_cache=False)
+                act_read_j = captured[0][0]
+
+                sql_idx_j = chat_join.rindex("SELECT ")
+                sql_open_j = at_char(offs_j, sql_idx_j, "SELECT", fix_j)
+                join_kw_j = at_char(offs_j, chat_join.rindex(" JOIN ") + 1, "JOIN", fix_j)
+                semi_j = at_char(offs_j, chat_join.rindex(";\n</sql>"), "semi", fix_j)
+
+                cur_proj_txt = max(sql_open_j, at_char(offs_j, chat_join.index(f"{child}.{txt}", sql_idx_j) + len(child), "proj dot", fix_j))
+                cur_on_pk = at_char(offs_j, chat_join.index(f"= {child}.{pk}", sql_idx_j) + len(f"= {child}"), "on dot", fix_j)
+
+                edge_pairs.append(
+                    RelationalMatchPair(
+                        x_ddl_pos=act_obs[tok_c_txt],
+                        x_qry_pos=act_read_j[cur_proj_txt],
+                        x_ddl_decoys=torch.stack([act_obs[tok_c_seq], act_obs[tok_c_pk], act_obs[tok_p_num]], dim=0),
+                    )
+                )
+                edge_pairs.append(
+                    RelationalMatchPair(
+                        x_ddl_pos=act_obs[tok_c_pk],
+                        x_qry_pos=act_read_j[cur_on_pk],
+                        x_ddl_decoys=torch.stack([act_obs[tok_c_seq], act_obs[tok_c_txt], act_obs[tok_p_num]], dim=0),
+                    )
+                )
+                if full_select_from_pos0:
+                    qry_pos_all.extend(act_read_j[sql_open_j:semi_j])
+                    qry_off_rows.extend(act_read_j[semi_j:])
+                else:
+                    qry_pos_all.extend(act_read_j[join_kw_j:semi_j])
+                    qry_off_rows.extend(act_read_j[sql_open_j:join_kw_j])
+                    qry_off_rows.extend(act_read_j[semi_j:])
+
+                # Single-table `SELECT {num} FROM {table}` projection alignment at `pos = 0` (`SELECT `):
+                chat_s, _ = machine2_wire(schema, join=False)
+                ids_s, offs_s = encoded_offsets(tokenizer, chat_s)
+                fix_s = f"{table} v6_single"
+                captured.clear()
+                model(input_ids=torch.tensor([ids_s], dtype=torch.long, device=dev), use_cache=False)
+                act_read_s = captured[0][0]
+                sql_idx_s = chat_s.rindex("SELECT ")
+                sql_open_s = at_char(offs_s, sql_idx_s, "SELECT single", fix_s)
+                semi_s = at_char(offs_s, chat_s.rindex(";\n</sql>"), "semi single", fix_s)
+                if full_select_from_pos0:
+                    edge_pairs.append(
+                        RelationalMatchPair(
+                            x_ddl_pos=act_obs[tok_p_num],
+                            x_qry_pos=act_read_s[sql_open_s],
+                            x_ddl_decoys=torch.stack([act_obs[tok_p_pk], act_obs[tok_c_seq], act_obs[tok_c_txt]], dim=0),
+                        )
+                    )
+                    qry_pos_all.extend(act_read_s[sql_open_s:semi_s])
+                    qry_off_rows.extend(act_read_s[semi_s:])
+                else:
+                    qry_off_rows.extend(act_read_s[sql_open_s:])
+    finally:
+        h_pre.remove()
+
+    X_ddl_off = torch.stack(ddl_off_rows, dim=0)
+    X_qry_off = torch.stack(qry_off_rows, dim=0)
+    if f"activations.{up_l}" in tensors:
+        x_cap = tensors[f"activations.{up_l}"].float()
+        X_bg = x_cap[:: max(1, int(x_cap.shape[0]) // 512)][:512]
+    else:
+        X_bg = X_ddl_off[:: max(1, len(ddl_off_rows) // 384)][:384]
+
+    guard_rows.setdefault(
+        f"activations.{up_l}",
+        torch.cat((torch.stack(ddl_pos_all, dim=0), torch.stack(qry_pos_all, dim=0), X_qry_off, X_bg[:384]), dim=0),
+    )
+
+    bridge_rec = compile_rank_r_nope_relational_bridge(
+        model,
+        gqa_l,
+        edge_pairs,
+        X_ddl_off,
+        X_qry_off,
+        X_bg,
+        v_forb_basis=v_forb,
+        rank_r=rank_r,
+    )
+    wg_q_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in bridge_rec.query_entries], dim=0)
+    wg_k_cat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in bridge_rec.key_entries], dim=0)
+    grazing = int(_count_grazing(X_qry_off @ wg_q_cat.T) + _count_grazing(X_ddl_off @ wg_k_cat.T))
+    metrics = {
+        "gqa_layer": int(bridge_rec.gqa_layer),
+        "upstream_layer": int(bridge_rec.upstream_layer),
+        "rank_r": int(bridge_rec.rank_r),
+        "full_select_span_from_pos0": bool(full_select_from_pos0),
+        "copy_heads": list(bridge_rec.copy_heads),
+        "wv_linear_leakage_max": round(float(bridge_rec.wv_leak_max), 7),
+        "forb_leakage_max": round(float(bridge_rec.forb_leak_max), 7),
+        "off_target_read_act_max": float(bridge_rec.off_cursor_act_max),
+        "off_target_boundary_grazing_count": grazing,
+        "mean_matched_vs_decoy_margin_before": round(float(bridge_rec.mean_matched_vs_decoy_margin_before), 4),
+        "mean_matched_vs_decoy_margin_after": round(float(bridge_rec.mean_matched_vs_decoy_margin_after), 4),
+    }
+    return str(up_l), list(bridge_rec.key_entries), list(bridge_rec.query_entries), metrics, bridge_rec
+
+
+def fuse_v6_manifest_two_tier(
+    manifest: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    row_banks: Sequence[str],
+    extra_layer_rows: dict[str, tuple[list[str], torch.Tensor]] | None = None,
+) -> dict[str, Any]:
+    """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
+    cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
+    cap_manifest = copy.deepcopy(manifest)
+    supp_banks: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for b_name, l_map in list(cap_manifest.get("banks", {}).items()):
+        keep_l, extra_l = {}, {}
+        for l_str, ents in l_map.items():
+            (keep_l if l_str in cap_layers else extra_l)[l_str] = ents
+        if keep_l:
+            cap_manifest["banks"][b_name] = keep_l
+        else:
+            del cap_manifest["banks"][b_name]
+        if extra_l:
+            supp_banks[b_name] = extra_l
+
+    main_rec = fuse_banks_into_static_manifest(cap_manifest, tensors, row_banks)
+    static_manifest = copy.deepcopy(main_rec.static_manifest)
+    max_slots = int(main_rec.total_static_slots)
+    total_cols = int(main_rec.total_static_columns)
+    max_leak = float(main_rec.max_cross_bank_leak_l2_f32)
+    max_bisim = float(main_rec.max_bisimulation_error_l2_bf16)
+
+    if supp_banks and extra_layer_rows:
+        supp_layers = sorted({l_s for lm in supp_banks.values() for l_s in lm}, key=int)
+        for l_s in supp_layers:
+            if l_s not in extra_layer_rows:
+                continue
+            l_banks, l_act = extra_layer_rows[l_s]
+            sub_m = {
+                "base_intermediate_size": manifest["base_intermediate_size"],
+                "banks": {b: {l_s: lm[l_s]} for b, lm in supp_banks.items() if l_s in lm},
+            }
+            sub_rec = fuse_banks_into_static_manifest(sub_m, {f"activations.{l_s}": l_act}, l_banks)
+            static_manifest["banks"]["Base"][l_s] = sub_rec.static_manifest["banks"]["Base"][l_s]
+            max_slots = max(max_slots, int(sub_rec.total_static_slots))
+            total_cols += int(sub_rec.total_static_columns)
+            max_leak = max(max_leak, float(sub_rec.max_cross_bank_leak_l2_f32))
+            max_bisim = max(max_bisim, float(sub_rec.max_bisimulation_error_l2_bf16))
+
+    static_manifest["widened_slots"] = max_slots
+    return {
+        "total_static_slots": max_slots,
+        "total_static_columns": total_cols,
+        "max_cross_bank_leak_l2_f32": round(max_leak, 6),
+        "max_bisimulation_error_l2_bf16": round(max_bisim, 6),
+        "static_manifest": static_manifest,
+    }
+
+
+@torch.no_grad()
+def _capture_supplemental_bank_rows(
+    model: nn.Module, tokenizer: Any, manifest: dict[str, Any], supp_layers: Sequence[int]
+) -> dict[str, tuple[list[str], torch.Tensor]]:
+    """Capture labeled multi-bank activations at supplemental layers (`Machine-1` / `Station S2`) for static fusion."""
+    if not supp_layers:
+        return {}
+    layers = _get_layers(model)
+    dev = next(model.parameters()).device
+    rows_by_layer: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
+    bank_labels: list[str] = []
+    boxes: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
+    handles = [
+        layers[li].mlp.register_forward_pre_hook(
+            lambda _m, inp, li=li: boxes[li].append(inp[0].detach().float().cpu())
+        )
+        for li in supp_layers
+    ]
+    try:
+        with CartridgeBankMounter(model, manifest) as mounter:
+            for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
+                chat_j, _ = machine2_wire(schema, join=True)
+                ids, offs = encoded_offsets(tokenizer, chat_j)
+                obs_lo = at_char(offs, chat_j.index("<tool_response>"), "obs", "supp")
+                obs_hi = at_char(offs, chat_j.rindex("</tool_response>"), "obs end", "supp")
+                orient_lo = at_char(offs, chat_j.rindex("[MODE:"), "orient", "supp")
+                plan_lo = at_char(offs, chat_j.rindex("Plan: "), "plan", "supp")
+                sql_lo = at_char(offs, chat_j.rindex("SELECT "), "sql", "supp")
+                spans = [
+                    ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
+                    ("OrientTrunk", range(orient_lo, min(orient_lo + 4, plan_lo))),
+                    ("ModePlan:Read", range(plan_lo, min(plan_lo + 6, sql_lo))),
+                    ("ModePayload:Read", range(sql_lo, len(ids))),
+                ]
+                for b_name, tok_rng in spans:
+                    idx_l = list(tok_rng)
+                    if not idx_l:
+                        continue
+                    mounter.mount(b_name)
+                    for b in boxes.values():
+                        b.clear()
+                    model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
+                    for li in supp_layers:
+                        rows_by_layer[li].append(boxes[li][0][0][idx_l])
+                    bank_labels.extend([b_name] * len(idx_l))
+            for idx_m, (wire, _, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0])):
+                if idx_m >= 4:
+                    break
+                ids_m = tokenizer.encode(wire + "<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)
+                mounter.mount("OrientTrunk")
+                for b in boxes.values():
+                    b.clear()
+                model(input_ids=torch.tensor([ids_m], dtype=torch.long, device=dev), use_cache=False)
+                for li in supp_layers:
+                    rows_by_layer[li].append(boxes[li][0][0][-2:])
+                bank_labels.extend(["OrientTrunk"] * 2)
+    finally:
+        for h in handles:
+            h.remove()
+    return {str(li): (list(bank_labels), torch.cat(rows_by_layer[li], dim=0)) for li in supp_layers if rows_by_layer[li]}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Compile Portia v6 dynamic & static SQL cartridges (`S1 + S2 + S3 + S4`).")
+    ap.add_argument("--captures", required=True, type=Path)
+    ap.add_argument("--plan-source", choices=("fresh", "embedded"), default="fresh")
+    ap.add_argument("--tag", required=True, choices=MODELS)
+    ap.add_argument("--out-root", required=True, type=Path)
+    ap.add_argument("--pair-weight", type=float, default=350.0)
+    ap.add_argument("--skip-static-fusion", action="store_true")
+    args = ap.parse_args()
+
+    with _reserve_tag(args.out_root, args.tag):
+        _run_v6_pipeline(args)
+
+
+def _run_v6_pipeline(args: argparse.Namespace) -> None:
+    model_id = MODELS[args.tag]
+    meta, tensors = load_capture_bundle(args.captures)
+    if meta["model_family"] != model_id or not meta.get("_opened_sidecar_bytes_sha256"):
+        raise ValueError(f"Expected {model_id} capture with verified safetensors")
+    target_layer = int(meta["obligations"][0]["layer"])
+    traj_ids = meta["row_trajectory_ids"]
+    worlds = set(traj_ids)
+    fit = {i for i in worlds if i % 2 == 0}
+    guard = worlds - fit
+
+    plan_path = (args.out_root / f"plan_v6_{args.tag}.json").resolve()
+    plan = freeze_plan(args.plan_source, args.captures, meta, plan_path)
+    aux_layer = int(plan["aux_layer"])
+
+    from transformers.utils import cached_file
+    snapshot = Path(cached_file(model_id, "config.json", revision=meta["checkpoint_revision"], local_files_only=True)).parent
+    model, tokenizer, resolved_path = load_qwen_for_mech_interp(str(snapshot), device="cuda" if torch.cuda.is_available() else "cpu")
+
+    fork = result_contract(plan, tokenizer)
+    fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
+    abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
+    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)
+
+    # Station S1: Measure actual `aux_layer -> target_layer` laminar Jacobian transport on live SQL prefixes
+    d_model = int(plan["d_model"])
+    v_top = _extract_top_vocab_basis(meta, tensors, d_model, top_k=96, model=model)
+    probe_seqs = [
+        tokenizer.encode(w + "<|im_start|>assistant\n<think>\n[MODE:", add_special_tokens=False)[-256:]
+        for w, _, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0]))[:4]
+    ]
+    transport_rec = fit_laminar_transport_basis(
+        model, aux_layer, target_layer, probe_seqs, v_top, num_carriers=min(8, max(2, d_model // 256)), probe_subspace_rank=24
+    )
+    print(
+        f"[{args.tag}] S1 Transport L{aux_layer}->L{target_layer}: gains={[round(g, 3) for g in transport_rec.singular_gains[:4]]} "
+        f"identity_cos={[round(c, 3) for c in transport_rec.identity_cos_by_carrier[:4]]} forb_leak={transport_rec.max_forb_leak:.2e}",
+        flush=True,
+    )
+
+    # Compile Wave-B core (`Mode::Probe Write > Read` + graduated `Abstain` ledge) + Machine-1 + Station S2 full-`SELECT` bridge
+    options = dict(
+        preloaded_bundle=(meta, tensors), extra_widened_slots=4, model=model, tokenizer=tokenizer,
+        circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
+        enable_unblending_clutches=True, enable_toolobs_decay_scrub=True, probe_token_ids=probe_ids,
+    )
+    core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
+    full = compile_fisher_cartridge_from_captures(args.captures, **options)
+    manifest = full["manifest"]
+    core_tgt_count = len((manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(target_layer), []))
+
+    synthetic: dict[str, torch.Tensor] = {}
+    ml1, obs, recv, eye, m1_metrics = compile_machine1_cgs2_and_cardinality_organ(
+        meta, tensors, manifest, target_layer=target_layer, model=model, tokenizer=tokenizer, guard_rows=synthetic
+    )
+    obs = add_machine_entries(manifest, "Prefill:ToolObs", ml1, obs)
+    recv = add_machine_entries(manifest, "OrientTrunk", ml1, recv)
+    eye = add_machine_entries(manifest, "OrientTrunk", target_layer, eye)
+
+    bridge_cfg = plan.get("relational_epistemic_bridge") or {}
+    rank_r = int(bridge_cfg.get("rank_r", 4))
+    full_from_pos0 = bool(bridge_cfg.get("full_select_span_from_pos0", True))
+    ml2, s2_key, s2_qry, s2_metrics, _s2_rec = harvest_and_compile_full_select_relational_bridge(
+        meta, tensors, manifest, target_layer=target_layer, rank_r=rank_r, full_select_from_pos0=full_from_pos0,
+        model=model, tokenizer=tokenizer, guard_rows=synthetic,
+    )
+    add_machine_entries(manifest, "Prefill:ToolObs", ml2, s2_key)
+    add_machine_entries(manifest, "ModePayload:Read", ml2, s2_qry)
+    print(
+        f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
+        f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",
+        flush=True,
+    )
+
+    # Station S3: Leave-one-organ-out ablation on auxiliary `OrientTrunk` organs
+    orient_slices = build_orient_ablation_slices(manifest, aux_layer, target_layer, core_tgt_count)
+    ablation_rep: OrganAblationReport = evaluate_and_prune_organ_slices(
+        manifest, meta, tensors, traj_ids, guard, orient_slices, model=model
+    )
+    pruned_manifest = ablation_rep.pruned_manifest
+    print(
+        f"[{args.tag}] S3 Ablation: cols {ablation_rep.baseline_columns} -> {ablation_rep.pruned_columns}, "
+        f"min_q05 {ablation_rep.baseline_min_q05_margin:+.3f} -> {ablation_rep.pruned_min_q05_margin:+.3f}, "
+        f"bleed {ablation_rep.baseline_max_bleed_l2:.3f} -> {ablation_rep.pruned_max_bleed_l2:.3f}",
+        flush=True,
+    )
+
+    deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
+    m1_survives = any(
+        int(e["slot_lo"]) >= int(pruned_manifest["base_intermediate_size"])
+        for e in (pruned_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(ml1), [])
+    )
+    if m1_survives:
+        m1_metrics.update(recapture_machine1_grazing(model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"]))
+    machines = {"machine1": m1_metrics, "machine2": s2_metrics}
+
+    out_gate = args.out_root / f"gate1_v6_{args.tag}"
+    out_gate.mkdir(parents=True, exist_ok=True)
+    cf = compute_ribbon_crossfire_and_tail_margins(pruned_manifest, meta, tensors, traj_ids, guard, model=model)
+    sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
+    shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain)
+    render_v5_card(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
+    rails = assess_rails(pruned_manifest, deployed_guard, full["coaxial_l15_metrics"], sil, machines)
+    if rails["failures"]:
+        write_json(out_gate / "xray_summary.json", _report_values({"rails": rails}))
+        raise RuntimeError(f"v6 {args.tag} Gate-1 failed: {rails['failures']}")
+
+    dyn_path = args.out_root / "cartridges_v6" / f"portia_v6_dynamic_cartridge_{args.tag}_base.json"
+    write_json(dyn_path, pruned_manifest, compact=True)
+
+    static_summary: dict[str, Any] | None = None
+    if not args.skip_static_fusion:
+        cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
+        all_manifest_layers = sorted({int(l_s) for lm in pruned_manifest["banks"].values() for l_s in lm})
+        supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
+        extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers)
+        fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows)
+        stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{args.tag}_base.json"
+        write_json(stat_path, fused["static_manifest"], compact=True)
+        static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}
+        static_summary["static_cartridge_path"] = str(stat_path)
+        print(f"[{args.tag}] S4 Static Fusion: {static_summary}", flush=True)
+
+    ablation_table = [
+        {
+            "organ_name": r.organ_name,
+            "verdict": str(r.verdict),
+            "columns_removed": r.columns_removed,
+            "delta_min_q05_margin": round(r.delta_min_q05_margin, 4),
+            "ablated_worst_min_margin": round(r.ablated_worst_min_margin, 4),
+            "ablated_max_bleed_l2": round(r.ablated_max_bleed_l2, 4),
+            "worst_rule_after_ablation": r.worst_rule_after_ablation,
+        }
+        for r in ablation_rep.rows
+    ]
+    summary = {
+        "tag": args.tag,
+        "model": model_id,
+        "checkpoint_path": str(resolved_path),
+        "plan_source": args.plan_source,
+        "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+        "rails": rails,
+        "s1_transport": {
+            "src_layer": transport_rec.src_layer,
+            "dst_layer": transport_rec.dst_layer,
+            "singular_gains": [round(g, 5) for g in transport_rec.singular_gains],
+            "identity_cos_by_carrier": [round(c, 5) for c in transport_rec.identity_cos_by_carrier],
+            "max_forb_leak": transport_rec.max_forb_leak,
+        },
+        "s2_relational_bridge": s2_metrics,
+        "s3_ablation": {
+            "baseline_columns": ablation_rep.baseline_columns,
+            "pruned_columns": ablation_rep.pruned_columns,
+            "baseline_min_q05_margin": round(ablation_rep.baseline_min_q05_margin, 4),
+            "pruned_min_q05_margin": round(ablation_rep.pruned_min_q05_margin, 4),
+            "baseline_max_bleed_l2": round(ablation_rep.baseline_max_bleed_l2, 4),
+            "pruned_max_bleed_l2": round(ablation_rep.pruned_max_bleed_l2, 4),
+            "rows": ablation_table,
+        },
+        "s4_static_fusion": static_summary,
+        "crossfire": cf,
+        "silence": sil,
+        "shadowing": shd,
+        "core_cv_diagnostics": core_cv["diagnostics"],
+        "starter_audit": starter_audit,
+        "dynamic_cartridge_path": str(dyn_path),
+    }
+    write_json(out_gate / "xray_summary.json", _report_values(summary))
+    print(f"[v6] DONE {args.tag}: dynamic={dyn_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

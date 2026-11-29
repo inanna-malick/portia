@@ -69,6 +69,23 @@ impl EpistemicBus {
         }
     }
 
+    /// Construct a call-to-call deterministic [`EpistemicBus`] for pure recipe elaboration and
+    /// compact wire plan reconstruction (`origin_line == 0`).
+    #[must_use]
+    pub const fn deterministic_bus(
+        id: NonZeroU64,
+        window: GqaWindow,
+        symbolic_copy_heads: NonEmptyHeads,
+    ) -> Self {
+        Self {
+            id,
+            window,
+            symbolic_copy_heads,
+            origin_file: "<recipe>",
+            origin_line: 0,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn id(&self) -> NonZeroU64 {

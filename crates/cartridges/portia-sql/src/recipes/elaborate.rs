@@ -1,4 +1,10 @@
 use super::*;
+use portia_compiler::discovery::gqa_bus::EpistemicAxis;
+use portia_compiler::ir::bus::EpistemicBus;
+use portia_compiler::ir::gqa::{GqaWindow, NonEmptyHeads, PointerActuation};
+use portia_compiler::ir::organ::{DeltaNetActuation, DeltaNetWindow};
+use portia_core::PrefillSegmentKind;
+use std::num::NonZeroU64;
 
 fn unit_axis(d_model: usize, coord: usize) -> Vec<f64> {
     let d = d_model.max(8);
@@ -49,12 +55,15 @@ pub fn elaborate_sql_scale_circuit_plan(
 
     let ribbon_bridge = shared_ribbon_bridge_plan();
     let gqa_habit_unblend = eff_aux.map(|_| shared_gqa_habit_unblend_plan(scale_tier));
+    let deltanet_observation = eff_aux.map(|_| shared_deltanet_observation_plan());
+    let relational_epistemic_bridge =
+        eff_aux.map(|_| shared_relational_epistemic_bridge_plan(scale_tier));
     let mut orient_router = shared_orient_router_plan();
     for (m_key, beta_override) in &overlay.mode_beta_overrides {
         orient_router.mode_prior_betas.insert(*m_key, *beta_override);
     }
     let sentence_period_diode = shared_sentence_period_diode_plan();
-    let shared_induction_ledges = shared_abstain_induction_ledges();
+    let shared_induction_ledges = shared_abstain_induction_ledges_for_tier(scale_tier);
     let mut payload_diodes = shared_payload_span_diode_plan();
     if !overlay.enable_readonly_plan_step0_diode {
         payload_diodes.readonly_plan_step0_diode = None;
@@ -69,6 +78,8 @@ pub fn elaborate_sql_scale_circuit_plan(
         target_layer,
         &ribbon_bridge,
         gqa_habit_unblend.as_ref(),
+        deltanet_observation.as_ref(),
+        relational_epistemic_bridge.as_ref(),
         &overlay.step_zero_obligation_diodes,
         &all_ledges,
         &sentence_period_diode,
@@ -87,6 +98,8 @@ pub fn elaborate_sql_scale_circuit_plan(
         circuit,
         ribbon_bridge,
         gqa_habit_unblend,
+        deltanet_observation,
+        relational_epistemic_bridge,
         orient_router,
         step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
         shared_induction_ledges,
@@ -96,18 +109,54 @@ pub fn elaborate_sql_scale_circuit_plan(
     })
 }
 
+pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
+    DeltaNetObservationPlan {
+        enabled: true,
+        flush_heads: vec![0, 1, 2, 3],
+        lock_heads: vec![4, 5, 6, 7],
+    }
+}
+
+pub fn shared_relational_epistemic_bridge_plan(
+    scale_tier: ModelScaleTier,
+) -> RelationalEpistemicBridgePlan {
+    let rank_r = match scale_tier {
+        ModelScaleTier::Sub1B => 3,
+        ModelScaleTier::Mid2B | ModelScaleTier::Mid4B | ModelScaleTier::Large9BPlus => 4,
+    };
+    RelationalEpistemicBridgePlan {
+        enabled: true,
+        rank_r,
+        copy_head_count: 3,
+        full_select_span_from_pos0: true,
+        suppress_think_verification_weight: 0.5,
+    }
+}
+
 pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
+    shared_abstain_induction_ledges_for_tier(ModelScaleTier::Sub1B)
+}
+
+pub fn shared_abstain_induction_ledges_for_tier(
+    scale_tier: ModelScaleTier,
+) -> Vec<StepZeroInductionLedgeSpec> {
+    let base_amp = match scale_tier {
+        ModelScaleTier::Sub1B => 2.85,
+        ModelScaleTier::Mid2B => 1.65,
+        ModelScaleTier::Mid4B => 0.85,
+        ModelScaleTier::Large9BPlus => 0.65,
+    };
     vec![StepZeroInductionLedgeSpec {
         name: "payload_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
         preceding_bank: CartridgeBank::ModePlan(Mode::Abstain),
-        promote_token_id: TokenId::new(238_998), // `'Abst'` (polarity-safe stem -> `'aining'`, avoids `'Cannot abstain.'` double-negative)
+        promote_token_id: TokenId::new(238_998), // `'Abst'` (polarity-safe stem; attenuated on 4B/9B to prevent ancestor FK-reason copy)
         suppress_token_ids: [40, 353, 4703, 5328, 1591, 4149, 760]
             .into_iter()
             .map(TokenId::new)
             .collect(), // `'I'`, `' I'`, `'SELECT'`, `'Please'`, `'Set'`, `'Update'`, `'The'`
         suppress_weight: 0.88,
-        base_amp: 2.85,
+        base_amp,
     }]
 }
 
@@ -142,6 +191,8 @@ pub(super) fn build_sql_scale_circuit(
     target_layer: usize,
     ribbon_bridge: &DarkRibbonBridgePlan,
     gqa_habit_unblend: Option<&GqaHabitGateUnblendPlan>,
+    deltanet_observation: Option<&DeltaNetObservationPlan>,
+    relational_epistemic_bridge: Option<&RelationalEpistemicBridgePlan>,
     step_zero_obligation_diodes: &[StepZeroObligationDiodeSpec],
     step_zero_induction_ledges: &[StepZeroInductionLedgeSpec],
     sentence_period_diode: &SentencePeriodDiodePlan,
@@ -157,14 +208,39 @@ pub(super) fn build_sql_scale_circuit(
     let theta_ribbon = ChordalAngleRad::try_new(0.36)?;
     let theta_diode = ChordalAngleRad::try_new(0.42)?;
 
-    let mut next_local_id = 1_u64;
-    let mut mk_leaf = |org: Organ, name: String| -> Circuit {
-        let id = std::num::NonZeroU64::new(next_local_id).expect("non-zero local locus id");
-        next_local_id += 1;
-        let loc = Locus::deterministic_wire(id);
+    let next_local_id = std::cell::Cell::new(1_u64);
+    let mint_det_locus = || -> Locus {
+        let cur = next_local_id.get();
+        let id = NonZeroU64::new(cur).expect("non-zero local locus id");
+        next_local_id.set(cur + 1);
+        Locus::deterministic_wire(id)
+    };
+    let mk_leaf = |org: Organ, name: String| -> Circuit {
+        let loc = mint_det_locus();
         Circuit::Wire(Box::new(
             WireLeaf::new(TriggerHandle::Locus(loc), org).with_name(name),
         ))
+    };
+
+    // Optional shared `EpistemicBus` (`aux_layer -> penultimate_gqa`) bridging `Prefill:ToolObs`
+    // schema `Provenance` and `OrientTrunk` `<think>` `Verification` into `ModePayload:Read`:
+    let sql_epistemic_bus = if let (Some(src_idx), Some(bridge)) =
+        (eff_aux, relational_epistemic_bridge.filter(|b| b.enabled))
+    {
+        let src_l = LayerIndex::new(src_idx);
+        let penult_gqa = LayerIndex::new((src_idx + 4).min(target_layer));
+        let gqa_win = GqaWindow::new(src_l, penult_gqa)?;
+        let copy_heads = NonEmptyHeads::try_new(0..bridge.copy_head_count.max(1))?;
+        Some((
+            EpistemicBus::deterministic_bus(
+                NonZeroU64::new(1).expect("non-zero bus id"),
+                gqa_win,
+                copy_heads,
+            ),
+            bridge.suppress_think_verification_weight,
+        ))
+    } else {
+        None
     };
 
     // 1. Build `OrientTrunk` (`aux_layer >> target_layer` when coaxial dark ribbon is active):
@@ -183,8 +259,11 @@ pub(super) fn build_sql_scale_circuit(
         .collect();
     let orient_l22 = fold_parallel(orient_l22_leaves)?.scoped("shared_orient_router");
 
+    let mut toolobs_leaves: Vec<Circuit> = Vec::new();
     let orient_branch = if let Some(src_idx) = eff_aux {
         let src_l = LayerIndex::new(src_idx);
+        let penult_gqa = LayerIndex::new((src_idx + 4).min(target_layer));
+        let next_dn = LayerIndex::new((src_idx + 1).min(target_layer));
         let mut ribbon_leaves: Vec<Circuit> = ribbon_bridge
             .wires
             .iter()
@@ -198,13 +277,39 @@ pub(super) fn build_sql_scale_circuit(
                 mk_leaf(org, format!("ribbon_{}", wire.rule))
             })
             .collect();
-        if gqa_habit_unblend.is_some_and(|u| u.enabled) {
-            let eyelid_org = Organ::ResidualRotation {
-                layer: src_l,
-                target_dir: unit_axis(d_model, 48),
+        if let Some(unblend) = gqa_habit_unblend.filter(|u| u.enabled) {
+            let eyelid_org = Organ::SubmergedPointer {
+                window: GqaWindow::new(src_l, penult_gqa)?,
+                actuation: PointerActuation::FocusHeadGates {
+                    boost_symbolic_copy_heads: Vec::new(),
+                    squelch_broad_semantic_heads: NonEmptyHeads::try_new(
+                        0..unblend.max_habit_heads.max(1),
+                    )?,
+                },
                 angle: theta_ribbon,
             };
             ribbon_leaves.push(mk_leaf(eyelid_org, "gqa_habit_eyelid_unblend".to_string()));
+        }
+        if let Some((ref bus, _)) = sql_epistemic_bus {
+            ribbon_leaves.push(
+                bus.stamp(EpistemicAxis::Verification, mint_det_locus(), theta_ribbon)
+                    .named("stamp_think_verification"),
+            );
+            toolobs_leaves.push(
+                bus.stamp(EpistemicAxis::Provenance, mint_det_locus(), theta_ribbon)
+                    .named("stamp_toolobs_schema_provenance"),
+            );
+        }
+        if let Some(dn) = deltanet_observation.filter(|d| d.enabled) {
+            let dn_org = Organ::DeltaNetControl {
+                window: DeltaNetWindow::new(src_l, next_dn)?,
+                actuation: DeltaNetActuation::DecayScrub {
+                    flush_heads: dn.flush_heads.clone(),
+                    lock_heads: dn.lock_heads.clone(),
+                },
+                angle: theta_ribbon,
+            };
+            toolobs_leaves.push(mk_leaf(dn_org, "toolobs_deltanet_decay_scrub".to_string()));
         }
         let l15_ribbon = fold_parallel(ribbon_leaves)?.scoped("shared_dark_ribbon");
         (l15_ribbon >> orient_l22).mounted_on(HostSpan::orient_trunk())
@@ -212,8 +317,15 @@ pub(super) fn build_sql_scale_circuit(
         orient_l22.mounted_on(HostSpan::orient_trunk())
     };
 
-    // 2. Build `ModePlan:*` (`Shared` sentence-period closer + `ScaleTierOverlay` step-0 prosthetics):
+    // 2. Build `Prefill:ToolObs` + `ModePlan:*`:
     let mut top_branches = vec![orient_branch];
+    if !toolobs_leaves.is_empty() {
+        top_branches.push(
+            fold_parallel(toolobs_leaves)?
+                .scoped("toolobs_epistemic_and_deltanet")
+                .mounted_on(HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)),
+        );
+    }
     for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
         let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
         let mut plan_leaves = Vec::new();
@@ -322,7 +434,24 @@ pub(super) fn build_sql_scale_circuit(
             ));
         }
         if !pay_leaves.is_empty() {
-            top_branches.push(fold_parallel(pay_leaves)?.mounted_on(HostSpan::mode_payload(mode)));
+            let pay_l22 = fold_parallel(pay_leaves)?;
+            let pay_branch = if mode == Mode::Read {
+                if let Some((ref bus, verif_w)) = sql_epistemic_bus {
+                    let read_bus_leaf = bus
+                        .try_read(
+                            EpistemicAxis::Provenance - verif_w * EpistemicAxis::Verification,
+                            mint_det_locus(),
+                            theta_ribbon,
+                        )?
+                        .named("read_full_select_schema_epistemic_bus");
+                    read_bus_leaf >> pay_l22
+                } else {
+                    pay_l22
+                }
+            } else {
+                pay_l22
+            };
+            top_branches.push(pay_branch.mounted_on(HostSpan::mode_payload(mode)));
         }
     }
 

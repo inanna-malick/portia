@@ -359,7 +359,13 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
                 0.06,
             ),
         ),
-        (Mode::Probe, mix(&[(Mode::Read, 0.38), (Mode::Ask, 0.32)], 0.30)),
+        (
+            Mode::Probe,
+            mix(
+                &[(Mode::Write, 0.36), (Mode::Ask, 0.28), (Mode::Read, 0.20)],
+                0.16,
+            ),
+        ),
         (Mode::Read, mix(&[(Mode::Probe, 0.44)], 0.56)),
         (
             Mode::Ask,

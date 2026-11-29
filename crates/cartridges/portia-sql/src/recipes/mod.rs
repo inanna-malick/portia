@@ -168,6 +168,27 @@ pub struct GqaHabitGateUnblendPlan {
     pub rules_by_disposition: BTreeMap<EyelidDisposition, Vec<EpistemicRuleTag>>,
 }
 
+/// Submerged `aux_layer -> next_deltanet` `Prefill:ToolObs` decay/memory controller specification
+/// lowered via [`Organ::DeltaNetControl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaNetObservationPlan {
+    pub enabled: bool,
+    pub flush_heads: Vec<usize>,
+    pub lock_heads: Vec<usize>,
+}
+
+/// Submerged `aux_layer -> penultimate_gqa` `NoPE` relational & provenance [`portia_compiler::ir::EpistemicBus`]
+/// specification lowered via [`Organ::EpistemicStamp`] (`ToolObs` `Provenance` + `OrientTrunk` `Verification`)
+/// and [`Organ::EpistemicRead`] (`ModePayload:Read` active from `SELECT ` `pos = 0` across full query span).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationalEpistemicBridgePlan {
+    pub enabled: bool,
+    pub rank_r: usize,
+    pub copy_head_count: usize,
+    pub full_select_span_from_pos0: bool,
+    pub suppress_think_verification_weight: f64,
+}
+
 /// Competitive mode unembedding subtraction weights (`v_pos - ∑ w_i v_neg_i`) for one [`Mode`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeReadoutMixSpec {
@@ -381,6 +402,10 @@ pub struct LoweredSqlCircuitPlan {
     pub ribbon_bridge: DarkRibbonBridgePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deltanet_observation: Option<DeltaNetObservationPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relational_epistemic_bridge: Option<RelationalEpistemicBridgePlan>,
     pub orient_router: ModeWideRouterPlan,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -404,6 +429,10 @@ struct LoweredSqlCircuitPlanWire {
     ribbon_bridge: DarkRibbonBridgePlan,
     #[serde(default)]
     gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
+    #[serde(default)]
+    deltanet_observation: Option<DeltaNetObservationPlan>,
+    #[serde(default)]
+    relational_epistemic_bridge: Option<RelationalEpistemicBridgePlan>,
     orient_router: ModeWideRouterPlan,
     step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     #[serde(default)]
@@ -436,6 +465,8 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             wire.target_layer,
             &wire.ribbon_bridge,
             wire.gqa_habit_unblend.as_ref(),
+            wire.deltanet_observation.as_ref(),
+            wire.relational_epistemic_bridge.as_ref(),
             &wire.step_zero_obligation_diodes,
             &all_ledges,
             &wire.sentence_period_diode,
@@ -462,6 +493,8 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             circuit,
             ribbon_bridge: wire.ribbon_bridge,
             gqa_habit_unblend: wire.gqa_habit_unblend,
+            deltanet_observation: wire.deltanet_observation,
+            relational_epistemic_bridge: wire.relational_epistemic_bridge,
             orient_router: wire.orient_router,
             step_zero_obligation_diodes: wire.step_zero_obligation_diodes,
             shared_induction_ledges: wire.shared_induction_ledges,
