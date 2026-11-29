@@ -117,7 +117,7 @@ fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltere
     let pk_col = qi(world.pk.names()[0]);
     let other_id = match &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key {
         PrimaryKeyValue::Single(id) => *id,
-        _ => unreachable!(),
+        PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. } => unreachable!(),
     };
 
     for sham_verify_sql in [

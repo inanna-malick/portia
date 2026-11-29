@@ -1,5 +1,9 @@
 use super::*;
 
+fn files_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
 fn output_destination(path: &std::path::Path) -> Result<PathBuf> {
     use std::path::Component;
     let mut dest = PathBuf::new();
@@ -227,14 +231,14 @@ impl NurseryCommandMode {
             let twin_dest = output_destination(twin)?;
             let human_dest = output_destination(human)?;
             ensure!(
-                !twin_dest.starts_with(&human_dest) && !human_dest.starts_with(&twin_dest),
+                !files_overlap(&twin_dest, &human_dest),
                 "--save-subagent-twin-json conflicts with --save-bank-json: overlapping destinations"
             );
             for (flag, path) in [("--out-json", &out_json), ("--out-md", &out_md), ("--failures-jsonl", &failures_jsonl),
                 ("--trace-jsonl", &trace_jsonl), ("--cartridge", &cartridge)] {
                 if let Some(path) = path {
                     let dest = output_destination(path)?;
-                    ensure!(dest != twin_dest && dest != human_dest, "{flag} conflicts with a twinned bank destination");
+                    ensure!(!files_overlap(&dest, &twin_dest) && !files_overlap(&dest, &human_dest), "{flag} conflicts with a twinned bank destination");
                 }
             }
         }
@@ -246,11 +250,21 @@ impl NurseryCommandMode {
         }
         if let Some(path) = &progress_file {
             let destination = output_destination(path)?;
+            let check_file = |other: &std::path::Path, flag: &str| -> Result<()> {
+                ensure!(!files_overlap(&destination, &output_destination(other)?),
+                    "--progress-file {} conflicts with {flag}", path.display());
+                Ok(())
+            };
             if let Some(dir) = &playtest_dir {
+                ensure!(!output_destination(dir)?.starts_with(&destination),
+                    "--progress-file {} conflicts with --playtest-dir", path.display());
                 for file in crate::nursery_cmd::scenario_tree::playtest::SESSION_FILES {
-                    ensure!(destination != output_destination(&dir.join(file))?,
-                        "--progress-file {} conflicts with --playtest-dir file {file}", path.display());
+                    check_file(&dir.join(file), &format!("--playtest-dir file {file}"))?;
                 }
+            }
+            if let Some(capture) = &oracle_capture_out {
+                let name = crate::nursery_cmd::activation_sidecar_name(capture)?;
+                check_file(&capture.with_file_name(name), "--oracle-capture-out activation sidecar")?;
             }
             for (flag, other) in [
                 ("--out-json", &out_json),
@@ -259,7 +273,6 @@ impl NurseryCommandMode {
                 ("--load-bank-json", &load_bank_json),
                 ("--save-bank-json", &save_bank_json),
                 ("--save-subagent-twin-json", &save_subagent_twin_json),
-                ("--playtest-dir", &playtest_dir),
                 ("--oracle-capture-out", &oracle_capture_out),
                 ("--from-report-json", &from_report_json),
                 ("--canary-bank-json", &canary_bank_json),
@@ -267,11 +280,7 @@ impl NurseryCommandMode {
                 ("--cartridge", &cartridge),
             ] {
                 if let Some(other) = other {
-                    ensure!(
-                        destination != output_destination(other)?,
-                        "--progress-file {} conflicts with {flag}",
-                        path.display()
-                    );
+                    check_file(other, flag)?;
                 }
             }
         }

@@ -283,7 +283,8 @@ fn ensure_shared_portfolio_audited() {
                                 }
                             }
                         }
-                        _ => panic!("unexpected result"),
+                        NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. }
+                        | NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => panic!("unexpected result"),
                     }
                 }
                 let verdict = evaluate_node_submission(

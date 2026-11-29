@@ -204,7 +204,7 @@ pub(super) fn keyed_result(
     db: &SqlxMultiDbBackend,
     reference: &str,
     session_reads: &[(&str, &WireVisiblePage)],
-) -> Check {
+) -> Result<bool, F> {
     if session_reads.is_empty() {
         return Err(F::UngroundedReadRows);
     }
@@ -217,7 +217,7 @@ pub(super) fn keyed_result(
         .map(|column| column.to_ascii_lowercase())
         .collect();
     if needed.is_empty() {
-        return Ok(OracleCheck::default());
+        return Ok(false);
     }
     let pk_names = world.pk.names();
     let expanded = portia_sql::with_context_columns(db, reference, Some(table), &pk_names)
@@ -287,7 +287,8 @@ pub(super) fn keyed_result(
     OracleCheck::require(
         kripke::all_worlds_distinguished_by_reads(db, session_reads, &worlds)?,
         F::UngroundedReadRows,
-    )
+    )?;
+    Ok(!worlds.is_empty() && origins.iter().all(Option::is_some))
 }
 
 fn pk_where_sql(pk_names: &[&str], key: &[SqlScalar]) -> Result<String, F> {

@@ -45,6 +45,12 @@ use portia_runtime::StdioQwenWorkerClient;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn activation_sidecar_name(output_path: &Path) -> Result<String> {
+    let name = output_path.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid oracle capture output_path {output_path:?}"))?;
+    Ok(format!("{name}.activations.safetensors"))
+}
+
 pub(super) struct HarvestGeometrySetup {
     pub(super) model_family: String,
     pub(super) checkpoint_revision: Option<String>,
@@ -253,12 +259,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     })?;
     let geom_matrices = weight_geometry.take_safetensors_matrices();
 
-    let out_file_name = output_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("invalid oracle capture output_path {output_path:?}"))?;
-    let sidecar_file_name = format!("{out_file_name}.activations.safetensors");
+    let sidecar_file_name = activation_sidecar_name(output_path)?;
     let sidecar_path = output_path.with_file_name(&sidecar_file_name);
     let mut sidecar_tensors: BTreeMap<String, &[Vec<f64>]> = BTreeMap::from([
         (

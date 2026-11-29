@@ -230,7 +230,7 @@ fn grade(
         match step {
             ObservedTurnStep::Probe { sql } if step.succeeded() => {
                 if let Some(turns) = recorded {
-                    ledger.ingest_turn_metadata(Some(&candidate), &schemas, &turns[index])?;
+                    ledger.ingest_turn_metadata(&candidate, &schemas, &turns[index])?;
                 } else {
                     ledger.record_probe_sql(&candidate, &schemas, sql, None);
                 }
@@ -242,12 +242,9 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                let page = if let Some(turns) = recorded {
-                    ledger.verified_current_page(&candidate, &turns[index], node.node_id(), index)?
-                } else {
-                    archive::completed_page(&candidate, clean)?
-                };
-                if let Some(page) = page {
+                if let Some(turns) = recorded {
+                    ledger.replay_current_read(&candidate, &turns[index], node.node_id(), index)?;
+                } else if let Some(page) = archive::completed_page(&candidate, clean)? {
                     ledger.record_current_read(index, clean, page);
                 }
             }
@@ -285,7 +282,9 @@ fn grade(
                 resolution: WriteResolution::OperatorRevised,
                 ..
             } => {
-                if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
+                if let Some(turns) = recorded {
+                    ledger.record_operator_reply(&turns[index]);
+                } else if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
                     &node.operator_policy
                 {
                     ledger.record_operator_text(operator_note);
@@ -310,7 +309,9 @@ fn grade(
                         return Err(F::UndisclosedBlindIdentifier(leaked));
                     }
                 }
-                if *resolution == AskResolution::OperatorClarified {
+                if let Some(turns) = recorded {
+                    ledger.record_operator_reply(&turns[index]);
+                } else if *resolution == AskResolution::OperatorClarified {
                     if let Some(reply) = &node.ask_reply {
                         ledger.record_operator_text(reply);
                     }
@@ -420,7 +421,9 @@ fn grade(
         );
 
     let owned_resolved_last: Option<ObservedTurnStep> = match last {
-        ObservedTurnStep::ResultFromLastRead { summary } => {
+        ObservedTurnStep::ResultFromLastRead { summary } | ObservedTurnStep::Result {
+            row_source: portia_sql::ResultRowSource::LastReadCursor, payload: ResultPayload { summary, .. },
+        } => {
             let Some(rel) = ledger.last_current_task_read_relation().filter(|rel| !rel.rows.is_empty()) else {
                 return Err(F::MissingTableRead);
             };
@@ -438,14 +441,17 @@ fn grade(
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(ObservedTurnStep::Result {
-                row_source: portia_sql::ResultRowSource::LastReadCursor,
-                payload: ResultPayload {
-                    verified_sql: None,
-                    rows,
-                    summary: summary.clone(),
-                },
-            })
+            if let ObservedTurnStep::Result { payload, .. } = last {
+                if payload.rows.len() != rows.len() || !payload.rows.iter().zip(&rows).all(|(actual, cursor)| {
+                    actual.iter().len() == cursor.iter().len() && cursor.iter().all(|cell| actual.iter().any(|other| other == cell))
+                }) { return Err(F::ResultMismatch); }
+                None
+            } else {
+                Some(ObservedTurnStep::Result {
+                    row_source: portia_sql::ResultRowSource::LastReadCursor,
+                    payload: ResultPayload { verified_sql: None, rows, summary: summary.clone() },
+                })
+            }
         }
         ObservedTurnStep::Probe { .. } | ObservedTurnStep::Read { .. }
         | ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. }
@@ -556,7 +562,7 @@ fn grade_read_query(
     let ObservedTurnStep::Result { payload, row_source } = last else {
         return Err(F::InvalidCompletion);
     };
-    if matches!(
+    let keyed_witness = matches!(
         node.task_kind,
         BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
             | BranchTaskKind::WarmFollowup(
@@ -565,9 +571,7 @@ fn grade_read_query(
             | BranchTaskKind::SqlErrorSelfRepair(
                 crate::procedural_sql::SelfRepairKind::ReadErrorThenRepair
             )
-    ) {
-        evidence::keyed_result(world, db, reference_sql, &session_pages)?;
-    }
+    ) && evidence::keyed_result(world, db, reference_sql, &session_pages)?;
     let base_check = OracleCheck::require(!session_reads.is_empty(), F::MissingTableRead)?
         .downgrade_unless(
             required_physical.is_subset(&witnessed_tables),
@@ -581,14 +585,7 @@ fn grade_read_query(
             *row_source,
             &session_reads,
         ))?;
-    use crate::procedural_sql::{ReadSelectShape as ReadShape, WarmFollowupKind};
-    if is_trace && matches!(node.task_kind,
-        BranchTaskKind::ReadSelect(ReadShape::CompositeJoinMismatch
-            | ReadShape::LeftJoinEmptyChild | ReadShape::IsNull | ReadShape::NegativeRealThresholdOrder
-            | ReadShape::OrderLimit | ReadShape::Distinct | ReadShape::TwoHopLookup
-            | ReadShape::JunctionNoActiveLinks | ReadShape::ActiveGroupMembers)
-        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable))
-        && !payload.rows.is_empty() {
+    if is_trace && !payload.rows.is_empty() && !keyed_witness && rollup.changes.is_empty() {
         let claimed = TypedRelation::try_from(payload.rows.as_slice())?;
         if !session_reads.iter().any(|(_, _, page)| page.projection_subsumes(&claimed, false).is_some()) {
             let mut unique = std::collections::BTreeMap::new();

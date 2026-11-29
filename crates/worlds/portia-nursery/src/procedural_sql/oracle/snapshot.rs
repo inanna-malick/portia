@@ -75,7 +75,7 @@ pub struct WireVisiblePage {
 impl WireVisiblePage {
     /// Compare a replay at the recorded visibility boundary, not at a fresh execution budget.
     pub(super) fn within_observation(mut self, observed: &Self) -> Self {
-        if observed.rows_truncated && self.relation.rows.len() >= observed.relation.rows.len() {
+        if observed.rows_truncated && self.relation.rows.len() > observed.relation.rows.len() {
             self.relation.rows.truncate(observed.relation.rows.len());
             self.rows_truncated = true;
         }

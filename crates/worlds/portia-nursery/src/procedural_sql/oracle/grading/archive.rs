@@ -24,6 +24,7 @@ pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     pub disclosed_identifiers_lower: BTreeSet<String>,
     prior_reads: Vec<SessionReadReceipt<'a>>,
     current_reads: Vec<SessionReadReceipt<'a>>,
+    cursor: Option<usize>,
     current_epoch_start: usize,
 }
 
@@ -66,6 +67,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             disclosed_identifiers_lower: disclosed,
             prior_reads: Vec::new(),
             current_reads: Vec::new(),
+            cursor: None,
             current_epoch_start: 0,
         };
 
@@ -78,8 +80,9 @@ impl<'a> SessionEpistemicLedger<'a> {
             PublicRoomEvidence::Room { turns, .. } => turns.iter().rposition(|turn| turn.action.committed().is_some()).map(|step| (room, step)),
         }).next_back();
         let opaque = history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_)));
-        let past = (!opaque && last_barrier.is_some()).then(|| world.open_in_memory()).transpose()?;
-        let shadow = past.as_ref().unwrap_or(db);
+        let has_commit = history.iter().any(|room| matches!(room, PublicRoomEvidence::Room { turns, .. }
+            if turns.iter().any(|turn| turn.action.committed().is_some())));
+        let past = has_commit.then(|| world.open_in_memory()).transpose()?;
         for (room_index, room) in history.iter().enumerate() {
             match room {
                 PublicRoomEvidence::LegacyObservation(obs) => {
@@ -101,8 +104,8 @@ impl<'a> SessionEpistemicLedger<'a> {
                     let mut task_start = ledger.prior_reads.len();
                     for (step, turn) in turns.iter().enumerate() {
                         let known_epoch = !opaque || Some((room_index, step)) > last_barrier;
-                        ledger.ingest_turn_metadata(known_epoch.then_some(shadow), &schemas, turn)?;
-                        if !known_epoch { continue; }
+                        let shadow = if opaque && known_epoch { db } else { past.as_ref().unwrap_or(db) };
+                        ledger.ingest_turn_metadata(shadow, &schemas, turn)?;
                         if let Some(sql) = turn.action.committed() {
                             if execute_sqlite_statement(shadow, strip_markdown_code_fence(sql)).is_err() {
                                 ledger.prior_reads.clear();
@@ -110,6 +113,8 @@ impl<'a> SessionEpistemicLedger<'a> {
                                 ledger.retain_unmutated_prior_reads(shadow)?;
                             }
                             task_start = ledger.prior_reads.len();
+                        } else if !known_epoch {
+                            continue;
                         } else if let Some(receipt) = Self::verify_read_at(shadow, turn,
                             &ledger.prior_reads[task_start..], node.node_id(), Some(room_index), step)? {
                             ledger.record_read_identifiers(&receipt.page);
@@ -127,7 +132,7 @@ impl<'a> SessionEpistemicLedger<'a> {
 
     pub(super) fn ingest_turn_metadata(
         &mut self,
-        db: Option<&SqlxMultiDbBackend>,
+        db: &SqlxMultiDbBackend,
         schemas: &[TableSchema],
         turn: &'a EvidenceTurn,
     ) -> Result<(), F> {
@@ -137,12 +142,7 @@ impl<'a> SessionEpistemicLedger<'a> {
                 Ok(portia_sql::session::ParsedSqlToolResponse::Error { .. })
             )
         });
-        if let Some(wire) = &turn.observation {
-            if !is_err_obs && !matches!(turn.action.mode(), Mode::Probe | Mode::Read) {
-                self.disclosed_identifiers_lower
-                    .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(wire));
-            }
-        }
+        self.record_operator_reply(turn);
         match &turn.action {
             ObservedTurnStep::Probe { sql } if turn.action.succeeded() && !is_err_obs => {
                 if let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog })) =
@@ -154,7 +154,7 @@ impl<'a> SessionEpistemicLedger<'a> {
                             self.disclosed_identifiers_lower
                                 .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(wire));
                         }
-                    } else if let Some(db) = db {
+                    } else {
                         self.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
                     }
                 }
@@ -194,7 +194,8 @@ impl<'a> SessionEpistemicLedger<'a> {
             let prior_row_count = query.rows.len();
             let prefix_len = seen_page.relation.rows.len();
             let matching_prefix = !repeated && seen_page.rows_truncated && prefix_len > 0
-                && prefix_len <= prior_row_count && project_wire_page_from_raw(&query.columns,
+                && (prefix_len < prior_row_count || (!complete && prefix_len == prior_row_count))
+                && project_wire_page_from_raw(&query.columns,
                     &query.rows[..prefix_len], true)?.is_some_and(|page| page.wire_eq(&seen_page));
             let mut preview = DriverObservation::ok_read("oracle", 0, Default::default(), query.columns, query.rows, None, Default::default());
             preview.repeated_read = Some(Box::new(portia_sql::session::observation::RepeatedRead {
@@ -202,7 +203,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             }));
             let preview_wire = format_observation_wire_chunk(&preview)?;
             let repeat_matches = complete && observed_read(&preview_wire)?.is_some_and(|(page, marked)| {
-                marked == repeated && page.wire_eq(&seen_page) && (marked || same_markerless_preview(wire, &preview_wire))
+                marked == repeated && page.wire_eq(&seen_page) && same_repeat_preview(wire, &preview_wire, marked)
             });
             if repeat_matches {
                 earlier.iter().rev().find(|receipt| receipt.still_unmutated && receipt.sql == sql && Some(&receipt.page) == live_page.as_ref())
@@ -235,9 +236,14 @@ impl<'a> SessionEpistemicLedger<'a> {
         Ok(None)
     }
 
-    pub(super) fn verified_current_page(&self, db: &SqlxMultiDbBackend, turn: &'a EvidenceTurn, node: usize, index: usize) -> Result<Option<WireVisiblePage>, F> {
-        Ok(Self::verify_read_at(db, turn, &self.current_reads[self.current_epoch_start..], node, None, index)?
-            .map(|receipt| receipt.page))
+    pub(super) fn replay_current_read(&mut self, db: &SqlxMultiDbBackend, turn: &'a EvidenceTurn, node: usize, index: usize) -> Result<(), F> {
+        if let Some(receipt) = Self::verify_read_at(db, turn, &self.current_reads[self.current_epoch_start..], node, None, index)? {
+            self.record_current_read(index, receipt.sql, receipt.page);
+        } else if !turn.observation.as_deref().is_some_and(|wire| matches!(portia_sql::session::parse_sql_tool_response_wire(wire),
+            Ok(portia_sql::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }))) {
+            self.cursor = None;
+        }
+        Ok(())
     }
 
     fn retain_unmutated_prior_reads(&mut self, db: &SqlxMultiDbBackend) -> Result<(), F> {
@@ -293,6 +299,17 @@ impl<'a> SessionEpistemicLedger<'a> {
             .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(text));
     }
 
+    pub(super) fn record_operator_reply(&mut self, turn: &EvidenceTurn) {
+        use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse as Reply};
+        let Some(Ok(reply)) = turn.observation.as_deref().map(parse_sql_tool_response_wire) else { return; };
+        if let (ObservedTurnStep::Ask { resolution: AskResolution::OperatorClarified, .. }, Reply::AskClarified { clarification: text })
+            | (ObservedTurnStep::Ask { resolution: AskResolution::PrematureNudgeDelivered, .. }, Reply::AskNudged { message: text })
+            | (ObservedTurnStep::Write { resolution: WriteResolution::OperatorRevised, .. }, Reply::WriteRejectedWithFeedback { operator_note: text })
+            = (&turn.action, reply) {
+            self.record_operator_text(&text);
+        }
+    }
+
     pub(in crate::procedural_sql::oracle) fn record_current_read(
         &mut self,
         step_idx: usize,
@@ -300,6 +317,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         page: WireVisiblePage,
     ) {
         self.record_read_identifiers(&page);
+        self.cursor = Some(self.current_reads.len());
         self.current_reads.push(SessionReadReceipt {
             step_idx: Some(step_idx), sql, page, still_unmutated: true,
         });
@@ -435,7 +453,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         &self,
     ) -> Option<&TypedRelation> {
         self.current_reads
-            .last()
+            .get(self.cursor?)
             .filter(|r| r.still_unmutated)
             .map(|r| &r.page.relation)
     }
@@ -446,11 +464,20 @@ fn disclose_ident_or_expr(raw: &str, out: &mut BTreeSet<String>) {
     out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(raw));
 }
 
-fn same_markerless_preview(wire: &str, preview: &str) -> bool {
+fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
     let body = portia_core::ObservationWireChunk::extract_tool_response_body;
-    if let (Ok(actual), Ok(expected)) = (body(wire), body(preview)) {
-        actual == expected || actual.strip_prefix(expected).is_some_and(|tail| tail.starts_with('\n'))
-    } else { false }
+    let (Ok(actual), Ok(expected)) = (body(wire), body(preview)) else { return false; };
+    let (actual, expected) = if marked {
+        let (Some((annotation, actual)), Some((short, expected))) =
+            (actual.split_once('\n'), expected.split_once('\n')) else { return false; };
+        if annotation != short {
+            let unread = short.strip_suffix(')').and_then(|prefix| annotation.strip_prefix(prefix))
+                .and_then(|suffix| suffix.strip_prefix("; unread: ")).and_then(|names| names.strip_suffix(')'));
+            if unread.is_none_or(str::is_empty) { return false; }
+        }
+        (actual, expected)
+    } else { (actual, expected) };
+    actual == expected || actual.strip_prefix(expected).is_some_and(|tail| tail.starts_with('\n'))
 }
 
 fn disclose_catalog_names(body: &str, schemas: &[TableSchema], out: &mut BTreeSet<String>) {
@@ -632,6 +659,25 @@ mod tests {
     }
 
     #[test]
+    fn removing_only_row_51_invalidates_the_first_50_row_receipt() {
+        let setup = "CREATE TABLE nums(n INTEGER PRIMARY KEY); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<51) INSERT INTO nums SELECT n FROM seq;";
+        let sql = "SELECT n FROM nums ORDER BY n;";
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(setup).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let obs = driver.execute_turn(Mode::Read, sql, |_| unreachable!());
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, sql), &wire);
+        let db = driver.backend();
+        let recorded = SessionEpistemicLedger::decode_verified_turn_read(db, &turn, &[]).unwrap().unwrap().page;
+        assert!(recorded.rows_truncated && recorded.relation.rows.len() == 50);
+        execute_sqlite_statement(db, "DELETE FROM nums WHERE n=51").unwrap();
+        let fresh = visible_page(db, sql).unwrap().within_observation(&recorded);
+        assert_eq!(fresh.relation, recorded.relation);
+        assert!(!fresh.rows_truncated && !fresh.wire_eq(&recorded));
+        assert!(SessionEpistemicLedger::decode_verified_turn_read(db, &turn, &[]).is_err());
+    }
+
+    #[test]
     fn replay_verifies_the_repeat_preview_but_retains_the_initial_visible_page() {
         let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70) INSERT INTO t SELECT n FROM seq;";
         verify_repeat(setup, "SELECT id FROM t ORDER BY id;", [50, 16], true);
@@ -670,6 +716,20 @@ mod tests {
             let receipt = SessionEpistemicLedger::decode_verified_turn_read(&db, turn, &earlier).unwrap().unwrap();
             if let Some(initial) = earlier.first() {
                 assert_eq!(receipt.page, initial.page);
+                if repeat_marked {
+                    for (before, after, valid) in [
+                        ("of 70 rows, truncated", "of 2 rows, truncated", false),
+                        ("(70 rows)", "(3 rows)", false),
+                        ("(70 rows)", "(70 rows; unread: other_table)", true),
+                        ("rows, truncated)", "rows, truncated)\n-- session_tx: committed INSERT t (1 row(s) affected)\n-- session_access: READ_ONLY (writes disabled)", true),
+                    ] {
+                        let changed = wire.replace(before, after);
+                        assert_ne!(wire, changed);
+                        let changed = EvidenceTurn::from_recorded(turn.action.clone(), &changed);
+                        let verified = SessionEpistemicLedger::decode_verified_turn_read(&db, &changed, &earlier);
+                        assert_eq!(verified.is_ok_and(|receipt| receipt.is_some()), valid, "{before} -> {after}");
+                    }
+                }
             } else {
                 assert_eq!(receipt.page, seen);
             }

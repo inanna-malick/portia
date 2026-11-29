@@ -706,9 +706,10 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         let mut paired = false;
         for parent in &tree.nodes {
             let children = tree.children_of(Some(parent.node_id()));
-            let mut arms: Vec<_> = children.iter().filter_map(|&node| match node.task_kind {
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)) => Some((choice, node)),
-                _ => None,
+            let mut arms: Vec<_> = children.iter().filter_map(|&node| {
+                if let BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)) = node.task_kind {
+                    Some((choice, node))
+                } else { None }
             }).collect();
             arms.sort_by_key(|(choice, _)| *choice);
             if let [(_, first), (_, second)] = arms.as_slice() {
@@ -770,7 +771,12 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                             ) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
                         )
                     }),
-                    _ => false,
+                    DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate | DmlOperationKind::UniqueHandleLookupUpdate
+                    | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+                    | DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete
+                    | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::InsertJunctionLink
+                    | DmlOperationKind::UnlinkDeprecatedMapping | DmlOperationKind::ReconcileSummaryDrift
+                    | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => false,
                 };
                 if is_detective_followup {
                     detective_arcs.insert((tree.act, op));

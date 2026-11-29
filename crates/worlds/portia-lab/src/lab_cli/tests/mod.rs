@@ -276,15 +276,20 @@ fn progress_destination_resolves_symlinked_parent_before_creating_output() {
     let dir = tempfile::tempdir().unwrap();
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
-    let output = dir.path().join("missing/shared");
-    let progress = alias.join("missing/shared");
-    let cli = LabCli::try_parse_from([
-        "portia-lab", "nursery", "--progress-file", progress.to_str().unwrap(),
-        "--out-json", output.to_str().unwrap(),
-    ]).unwrap();
-    let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
-    assert!(err.contains("--progress-file") && err.contains("--out-json"), "{err}");
-    assert!(!dir.path().join("missing").exists());
+    for (progress, flag, output) in [
+        ("missing/shared", "--out-json", "missing/shared"),
+        ("missing", "--out-json", "missing/report.json"),
+        ("missing/progress.json", "--out-json", "missing"),
+        ("missing/run.json.activations.safetensors", "--oracle-capture-out", "missing/run.json"),
+    ] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab", "nursery", "--progress-file", alias.join(progress).to_str().unwrap(),
+            flag, dir.path().join(output).to_str().unwrap(),
+        ]).unwrap();
+        let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+        assert!(err.contains("--progress-file") && err.contains(flag), "{err}");
+        assert!(!dir.path().join("missing").exists());
+    }
 }
 
 #[test]

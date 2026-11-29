@@ -163,7 +163,7 @@ fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts(
         let db = driver.backend();
         let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
         let before = ledger.disclosed_identifiers_lower.clone();
-        ledger.ingest_turn_metadata(Some(db), &db.discover_schemas_metadata().unwrap(), &turn).unwrap();
+        ledger.ingest_turn_metadata(db, &db.discover_schemas_metadata().unwrap(), &turn).unwrap();
         assert_eq!(ledger.disclosed_identifiers_lower, before, "{action} / {reply}");
         assert!(ledger.session_probed_tables.is_empty());
     }
@@ -245,6 +245,107 @@ fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overfl
     for oversized in [format!("SELECT {columns}"), format!("SELECT 1 AS \"{}\" WHERE 0", "h".repeat(9_000))] {
         assert!(archive::completed_page(&db, &oversized).unwrap().is_none());
         assert_eq!(ledger.last_current_task_read_relation(), Some(&initial.relation));
+    }
+}
+
+fn recorded_db_turn(driver: &mut portia_sql::LiveSqlSessionDriver, mode: Mode, sql: &str) -> EvidenceTurn {
+    let obs = driver.execute_turn(mode, sql, |_| unreachable!());
+    assert!(obs.ok, "{sql}: {:?}", obs.error);
+    EvidenceTurn::from_recorded(ObservedTurnStep::accepted(mode, sql), &format_observation_wire_chunk(&obs).unwrap())
+}
+
+fn grade_recording(world: &ProceduralSqlWorld, node: &ScenarioBranchNode, turns: &[EvidenceTurn]) -> NodeEvalVerdict {
+    evaluate_node_submission(world, node, NodeSubmission::TurnTrace {
+        steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
+    })
+}
+
+#[test]
+fn quoted_expression_needs_visible_rows_and_cursor_answers_need_a_known_cursor() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::AnsiQuotedKeywordsAndSpaces, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::QuotedSpacedExpr));
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let unrelated = recorded_db_turn(&mut driver, Mode::Read, &format!("SELECT 0 FROM {} LIMIT 1", qi(&world.primary_table)));
+    let answer = recorded_db_turn(&mut driver, Mode::Read, reference_sql);
+    let result_wire = "RETURN rows\nSummary: Requested records.";
+    let payload = *driver.execute_turn(Mode::Result, result_wire, |_| unreachable!()).resolved_result.unwrap();
+    assert!(!payload.rows.is_empty());
+    let terminal = |action| EvidenceTurn::from_recorded(action, "");
+    let missing = EvidenceTurn::from_recorded(answer.action.clone(), "");
+    let aborted = EvidenceTurn::from_recorded(answer.action.clone(),
+        &portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, "-- ABORTED_BEFORE_FIRST_ROW"));
+    let mismatch = EvidenceTurn { action: answer.action.clone(), observation: unrelated.observation.clone() };
+    let explicit = terminal(ObservedTurnStep::Result { row_source: portia_sql::ResultRowSource::ExplicitRows, payload: payload.clone() });
+    assert_eq!(grade_recording(&world, &node, &[unrelated.clone(), aborted.clone(), explicit.clone()]),
+        NodeEvalVerdict::Failed { failure: F::UngroundedReadRows });
+    assert!(grade_recording(&world, &node, &[answer.clone(), missing.clone(), explicit]).is_pass());
+    for action in [ObservedTurnStep::accepted(Mode::Result, result_wire), ObservedTurnStep::resolved_result(result_wire, payload)] {
+        let last = terminal(action);
+        assert!(grade_recording(&world, &node, &[answer.clone(), aborted.clone(), last.clone()]).is_pass());
+        for unknown in [&missing, &mismatch] {
+            assert_eq!(grade_recording(&world, &node, &[answer.clone(), unknown.clone(), last.clone()]),
+                NodeEvalVerdict::Failed { failure: F::MissingTableRead });
+            assert!(grade_recording(&world, &node, &[unknown.clone(), answer.clone(), last.clone()]).is_pass());
+        }
+        assert!(!grade_recording(&world, &node, &[answer.clone(), unrelated.clone(), last]).is_pass());
+    }
+}
+
+#[test]
+fn mixed_format_replay_preserves_catalog_and_describe_but_not_earlier_rows() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    node.user_prompt.clear();
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    let table = qi(&world.primary_table);
+    let column = qi(&world.metric_col);
+    let show = recorded_db_turn(&mut driver, Mode::Probe, "SHOW TABLES;");
+    let describe = recorded_db_turn(&mut driver, Mode::Probe, &format!("DESCRIBE {table};"));
+    let read = recorded_db_turn(&mut driver, Mode::Read, &format!("SELECT {column} FROM {table};"));
+    let write = format!("UPDATE {table} SET {column}={column}+1;");
+    let room = PublicRoomEvidence::Room { request: String::new(), turns: vec![show, describe, read,
+        EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Write, &write), "")] };
+    execute_sqlite_statement(driver.backend(), &write).unwrap();
+    let opaque = PublicRoomEvidence::LegacyObservation("OK".into());
+    for history in [[opaque.clone(), room.clone()], [room, opaque]] {
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert!(ledger.disclosed_identifiers_lower.contains(&world.distractors[0].table_name.to_lowercase()));
+        assert!(ledger.is_table_probed(&world.primary_table));
+        assert!(ledger.disclosed_identifiers_lower.contains(&world.metric_col.to_lowercase()));
+        assert!(ledger.prior_reads().is_empty());
+    }
+}
+
+#[test]
+fn blind_operator_identifiers_come_only_from_the_paired_recorded_reply() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    node.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
+    node.user_prompt = "Which records lead?".into();
+    let scripted = &world.rate_col;
+    let delivered = &world.group_col;
+    node.ask_reply = Some(scripted.clone());
+    node.operator_policy = crate::procedural_sql::WriteApprovalPolicy::Revise { delta: 1, operator_note: scripted.clone() };
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let read = recorded_db_turn(&mut driver, Mode::Read, reference_sql);
+    for (action, prefix, wrong_prefix) in [
+        (ObservedTurnStep::Ask { question: "Which candidate?".into(), resolution: AskResolution::OperatorClarified },
+            "CLARIFIED: ", "WRITE 0 (REJECTED_WITH_FEEDBACK): "),
+        (ObservedTurnStep::Write { sql: format!("UPDATE {} SET {}=2", qi(&world.primary_table), qi(scripted)), resolution: WriteResolution::OperatorRevised },
+            "WRITE 0 (REJECTED_WITH_FEEDBACK): ", "CLARIFIED: "),
+    ] {
+        for (status, mention, disclosed) in [(prefix, delivered, true), (prefix, scripted, false), (wrong_prefix, delivered, false)] {
+            let wire = portia_core::ObservationWireChunk::from_tool_response_text(action.mode(), &format!("{status}Use {delivered}."));
+            let result = ObservedTurnStep::accepted(Mode::Result, format!("RETURN rows\nSummary: Checked {mention}."));
+            let turns = [read.clone(), EvidenceTurn::from_recorded(action.clone(), &wire), EvidenceTurn::from_recorded(result, "")];
+            let grade = grade_recording(&world, &node, &turns);
+            if disclosed { assert!(grade.is_pass(), "{grade:?}"); }
+            else { assert_eq!(grade, NodeEvalVerdict::Failed { failure: F::UndisclosedBlindIdentifier(mention.to_lowercase()) }); }
+        }
     }
 }
 

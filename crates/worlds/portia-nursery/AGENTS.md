@@ -8,6 +8,8 @@ Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSumma
 
 `ScenarioBranchTree` is a session forest: roots have no parent and depth zero. IDs are dense; a child's parent precedes it and has depth one less. Deserialization validates the forest, and `lineage_to` checks the requested ancestry because callers can modify public nodes in memory.
 
+Read grading accepts a verified derivation (for example, a point answer assembled from two reads or a rollup computed from visible detail rows); otherwise the claimed rows need a direct visibility witness. A recorded first-row abort preserves the previous cursor, but a missing or unverifiable read reply makes the cursor unknown without deleting earlier evidence. Recorded operator disclosures come from the paired wire reply, not the scenario script. Legacy commandless and JSON probe receipts retain their historical disclosure rules.
+
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 
 All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
