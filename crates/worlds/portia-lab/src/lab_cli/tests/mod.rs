@@ -243,6 +243,8 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     let json_path = tmp.path().join("report.json");
     let md_live_path = tmp.path().join("live_data.md");
     let md_reemit_path = tmp.path().join("reemit_data.md");
+    let sidecar = tmp.path().join("report.json.progress");
+    std::fs::write(&sidecar, "stale progress").unwrap();
 
     let run_cli = LabCli::try_parse_from([
         "portia-lab",
@@ -261,6 +263,8 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     ])
     .expect("parse --out-md");
     crate::execute_lab_command(run_cli.command).expect("execute self-check with --out-md");
+    assert!(json_path.is_file());
+    assert!(!sidecar.exists(), "clean report write must retire the sidecar");
 
     let reemit_cli = LabCli::try_parse_from([
         "portia-lab",

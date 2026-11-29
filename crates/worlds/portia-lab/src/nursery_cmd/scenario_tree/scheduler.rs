@@ -314,10 +314,13 @@ pub fn run_procedural_nursery_tree_sweep(
 
                 let snap_dir = snapshot_root.clone();
                 let cfg_ref = Arc::clone(&exec_cfg);
-                let (level_outcomes, returned_workers) = run_with_prewarmed_workers(
+                let (progress, observe) =
+                    super::progress::wave(depth, depth_work.len(), exec_cfg.progress_path.as_deref());
+                let run_level = run_with_prewarmed_workers(
                     workers,
                     depth_work,
                     move |worker_opt, slot, (t_pos, tree, node, canonical, parent_state)| {
+                        progress.started(slot, tree.episode_index, node.node_id());
                         let out = execute_single_scenario_node(
                             &tree,
                             &node,
@@ -327,11 +330,13 @@ pub fn run_procedural_nursery_tree_sweep(
                             &cfg_ref,
                             worker_opt.as_mut(),
                             slot,
-                        )?;
-                        Ok((t_pos, out))
+                        );
+                        progress.finished(slot, out.as_ref().ok().map(|out| &out.receipt.verdict));
+                        out.map(|out| (t_pos, out))
                     },
-                )
-                .await?;
+                );
+                let ((level_outcomes, returned_workers), ()) =
+                    tokio::try_join!(run_level, observe)?;
                 workers = returned_workers;
 
                 let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =

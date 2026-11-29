@@ -445,6 +445,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 );
             }
 
+            let progress_path = out_json
+                .as_ref()
+                .filter(|_| matches!(app_filter, NurseryAppFilter::Sql | NurseryAppFilter::All))
+                .map(|path| path.with_added_extension("progress"));
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
                 model: model.clone(),
                 cartridge: cartridge.clone(),
@@ -472,6 +476,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 luna_concurrency,
                 run_coroner: coroner,
                 failures_jsonl: failures_jsonl.clone(),
+                progress_path: progress_path.clone(),
             };
 
             let write_md_if_requested =
@@ -546,6 +551,13 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             if let Some(ref path) = out_json {
                 std::fs::write(path, &json_txt)?;
+                if let Some(sidecar) = progress_path {
+                    if let Err(err) = std::fs::remove_file(&sidecar) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!("[nursery] could not remove {}: {err}", sidecar.display());
+                        }
+                    }
+                }
             }
             println!("{json_txt}");
             Ok(())
