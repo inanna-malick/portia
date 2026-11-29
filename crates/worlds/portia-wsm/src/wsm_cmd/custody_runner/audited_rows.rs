@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{value::RawValue, Map, Value};
 use std::{
@@ -15,6 +15,12 @@ struct RowVisitor;
 fn is_audited_field(name: &str) -> bool {
     matches!(name, "finish" | "strict" | "loose" | "key" | "response")
 }
+
+fn is_row_field(name: &str) -> bool {
+    is_audited_field(name) || matches!(name, "out" | "text")
+}
+
+const MIXED_ROW_ERROR: &str = "mixed custody row and rows envelope";
 
 impl<'de> Visitor<'de> for RowVisitor {
     type Value = AuditedRow;
@@ -35,6 +41,9 @@ impl<'de> Visitor<'de> for RowVisitor {
                 )));
             }
             row.insert(name, fields.next_value()?);
+        }
+        if row.contains_key("rows") && row.keys().any(|name| is_row_field(name)) {
+            return Err(Fields::Error::custom(MIXED_ROW_ERROR));
         }
         Ok(AuditedRow(Value::Object(row)))
     }
@@ -68,13 +77,12 @@ impl<'de> Visitor<'de> for EnvelopeVisitor {
                 }
                 rows = Some(fields.next_value::<&RawValue>()?);
             } else {
-                has_row_fields |=
-                    is_audited_field(&name) || matches!(name.as_str(), "out" | "text");
-                fields.next_value::<IgnoredAny>()?;
+                has_row_fields |= is_row_field(&name);
+                fields.next_value::<Value>()?;
             }
         }
-        if has_row_fields && rows.is_some_and(|raw| raw.get().starts_with('[')) {
-            return Err(Fields::Error::custom("mixed custody row and rows envelope"));
+        if has_row_fields && rows.is_some() {
+            return Err(Fields::Error::custom(MIXED_ROW_ERROR));
         }
         Ok(rows)
     }
@@ -91,15 +99,24 @@ fn envelope_rows<'a>(text: &'a str, path: &Path) -> Result<Option<&'a RawValue>>
     Ok(rows)
 }
 
+fn parse_row(text: &str) -> Result<Value> {
+    ensure!(text.starts_with('{'), "expected a custody row object");
+    Ok(serde_json::from_str::<AuditedRow>(text)?.0)
+}
+
 fn parse_array(array: &str, path: &Path) -> Result<Vec<Value>> {
+    ensure!(
+        array.trim_start().starts_with('['),
+        "expected `rows` array in {}",
+        path.display()
+    );
     let rows: Vec<&RawValue> = serde_json::from_str(array)
         .with_context(|| format!("invalid custody rows in {}", path.display()))?;
     rows.into_iter()
         .enumerate()
         .map(|(index, raw)| {
-            let row: AuditedRow = serde_json::from_str(raw.get())
-                .with_context(|| format!("invalid custody rows[{index}] in {}", path.display()))?;
-            Ok(row.0)
+            parse_row(raw.get())
+                .with_context(|| format!("invalid custody rows[{index}] in {}", path.display()))
         })
         .collect()
 }
@@ -123,7 +140,10 @@ pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<Value>> {
     if text.trim_start().starts_with('[') {
         return parse_array(&text, path);
     }
-    if let Ok(root) = serde_json::from_str::<&RawValue>(&text) {
+    if let Some(root) = serde_json::from_str::<&RawValue>(&text)
+        .ok()
+        .filter(|raw| raw.get().starts_with('{'))
+    {
         if let Some(array) =
             envelope_rows(root.get(), path)?.filter(|rows| rows.get().starts_with('['))
         {
@@ -163,8 +183,8 @@ fn visit_jsonl_rows(
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             let location = || format!("invalid JSONL row at {}:{}", path.display(), idx + 1);
-            let row: AuditedRow = serde_json::from_str(trimmed).with_context(location)?;
-            visit(trimmed, row.0).with_context(location)?;
+            let row = parse_row(trimmed).with_context(location)?;
+            visit(trimmed, row).with_context(location)?;
         }
     }
     Ok(())

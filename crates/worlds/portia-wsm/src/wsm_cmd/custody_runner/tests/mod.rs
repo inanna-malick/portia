@@ -88,6 +88,75 @@ fn row_payload_cannot_disguise_itself_as_an_envelope() {
 }
 
 #[test]
+fn mixed_rows_are_rejected_inside_every_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.json");
+    for mixed in [r#"{"out":"answer","rows":[]}"#, r#"{"rows":null,"key":11}"#] {
+        let envelope = format!(r#"{{"metadata":{{}},"rows":[{{}},{mixed}]}}"#);
+        for (input, location) in [
+            (envelope.clone(), "rows[1]"),
+            (format!("[{{}},{mixed}]"), "rows[1]"),
+            (format!("{{}}\n{mixed}\n"), "mixed.json:2"),
+            (mixed.to_owned(), "mixed.json"),
+        ] {
+            fs::write(&path, input).unwrap();
+            let diagnostic = format!("{:#}", load_json_rows_flexible(&path).unwrap_err());
+            assert!(diagnostic.contains("mixed custody row"), "{diagnostic}");
+            assert!(diagnostic.contains(location), "{diagnostic}");
+        }
+        fs::write(&path, envelope).unwrap();
+        let diagnostic = format!("{:#}", load_scorer_rows(&path).unwrap_err());
+        assert!(diagnostic.contains("mixed custody row") && diagnostic.contains("rows[1]"));
+    }
+}
+
+#[test]
+fn non_object_rows_do_not_disclose_the_payload_in_any_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("non-object.json");
+    let canary = "SEALED_RESPONSE_CANARY";
+    let check = |error: anyhow::Error, location: &str| {
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("expected a custody row object"));
+        assert!(diagnostic.contains(location));
+        assert!(!diagnostic.contains(canary));
+        assert!(error.chain().all(|cause| !cause.to_string().contains(canary)));
+    };
+    fs::write(&path, format!(r#"{{"rows":[{{}},"{canary}"]}}"#)).unwrap();
+    for load in [load_scorer_rows, load_json_rows_flexible] {
+        check(load(&path).unwrap_err(), "rows[1]");
+    }
+    for (input, location) in [
+        (format!(r#"[{{}},"{canary}"]"#), "rows[1]"),
+        (format!("{{}}\n\"{canary}\"\n"), "non-object.json:2"),
+        (format!(r#""{canary}""#), "non-object.json:1"),
+    ] {
+        fs::write(&path, input).unwrap();
+        check(load_json_rows_flexible(&path).unwrap_err(), location);
+    }
+}
+
+#[test]
+fn envelope_metadata_must_decode_as_json_even_when_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("envelope.json");
+    for load in [load_scorer_rows, load_json_rows_flexible] {
+        for invalid in [
+            br#"{"metadata":"SEALED_RESPONSE_CANARY\uD800","rows":[{}]}"#.as_slice(),
+            br#"{"rows":[{}],"metadata":[{"nested":"\uDC00"}]}"#,
+            b"{\"metadata\":\"\xff\",\"rows\":[{}]}",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let diagnostic = format!("{:#}", load(&path).unwrap_err());
+            assert!(diagnostic.contains("envelope.json"));
+            assert!(!diagnostic.contains("SEALED_RESPONSE_CANARY"));
+        }
+        fs::write(&path, r#"{"rows":[{}],"metadata":[{"nested":"\uD83D\uDE00"}]}"#).unwrap();
+        assert_eq!(load(&path).unwrap(), [serde_json::json!({})]);
+    }
+}
+
+#[test]
 fn raw_mux_rows_check_duplicate_fields_in_every_supported_format() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mux");
