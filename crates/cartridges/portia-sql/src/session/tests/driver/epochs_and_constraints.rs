@@ -152,6 +152,15 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
             .execute_turn(Mode::Write, miss, |_| unreachable!())
             .ok
     );
+    for _ in 0..2 {
+        let observation = driver.execute_turn(Mode::Read, read, |_| unreachable!());
+        assert!(observation.ok, "{observation:?}");
+        assert_eq!(
+            observation.operation,
+            Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+        );
+    }
+    assert!(driver.task_epistemic_phase().epoch_relations_saturated);
     let idempotent = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 7 WHERE id = 1;",
@@ -159,6 +168,7 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
     );
     assert!(idempotent.write_commit_receipt.is_some());
     assert_eq!(driver.db_version(), epoch);
+    assert!(!driver.task_epistemic_phase().epoch_relations_saturated);
     assert!(driver.task().executed_reads_for_version(epoch).is_empty());
     assert!(
         !driver

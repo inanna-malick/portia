@@ -151,7 +151,9 @@ impl ResultForm<'_> {
         match self {
             Self::Explicit(_) if phase.has_committed_write => return Ok(()),
             Self::Cursor(cart) if vetoed => {
-                return if observed && !cart.probed_schemas().is_empty() {
+                return if cart.probed_schemas().is_empty() {
+                    Err("no table schema is currently probed")
+                } else if observed {
                     Ok(())
                 } else {
                     Err(CURSOR_VETO)
