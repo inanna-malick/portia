@@ -154,11 +154,16 @@ pub(super) fn grade_commit_write(
     };
     if !payload.rows.is_empty() {
         let mut sources = Vec::new();
-        let mut seen_sql = BTreeSet::new();
+        let mut seen_sql_rel: Vec<(String, TypedRelation)> = Vec::new();
         for (sql, observed) in env.ledger.all_session_observed_relations() {
-            if !seen_sql.insert(sql.trim()) {
+            let trimmed_sql = sql.trim();
+            if seen_sql_rel
+                .iter()
+                .any(|(prev_sql, prev_rel)| prev_sql == trimmed_sql && *prev_rel == *observed)
+            {
                 continue;
             }
+            seen_sql_rel.push((trimmed_sql.to_string(), observed.clone()));
             let touched = read_tables(env.candidate, [sql]).map_err(F::Evaluation)?;
             if touched.is_empty() {
                 continue;
@@ -179,7 +184,13 @@ pub(super) fn grade_commit_write(
             }
             for (i, col_name) in observed.columns.iter().enumerate() {
                 if !table_backed.contains(&i)
-                    && portia_sql::computed_context_column(env.candidate, sql, col_name)
+                    && (portia_sql::computed_context_column(env.candidate, sql, col_name)
+                        || portia_sql::declared_view_projection_column(
+                            env.candidate,
+                            env.schemas,
+                            sql,
+                            col_name,
+                        ))
                 {
                     table_backed.insert(i);
                 }

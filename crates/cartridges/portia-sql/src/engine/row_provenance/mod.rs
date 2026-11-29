@@ -2,7 +2,10 @@
 mod counterfactual;
 pub use counterfactual::{probe_mutation, candidate_removal_matches, CandidateRemovalEffect};
 mod origins;
-pub use origins::{computed_context_column, projected_origins, with_context_columns};
+pub use origins::{
+    computed_context_column, declared_view_projection_column, projected_origins,
+    with_context_columns,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_sql_types::SqlScalar;

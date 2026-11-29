@@ -49,7 +49,8 @@ pub use backend::{
 };
 pub use engine::{
     candidate_removal_matches, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
-    computed_context_column, diff_shadow_databases, dump_all_tables, inspect_row_provenance,
+    computed_context_column, declared_view_projection_column, diff_shadow_databases,
+    dump_all_tables, inspect_row_provenance,
     inspect_row_provenance_with_handles, list_sqlite_user_tables,
     parse_normalized_probe_command_typed_for_dialect, parse_read_or_probe_tables,
     parse_single_write_target_table, probe_mutation, projected_origins, reference_order_ranks,

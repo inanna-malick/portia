@@ -371,6 +371,61 @@ proptest! {
                 failure: OracleFailure::InvalidSql
             }
         );
+
+        // Re-running the exact same SELECT against the summary view before and after the committed
+        // UPDATE must retain the post-write observation and ground declared view rollup columns,
+        // while a literal aliased to the view column (`SELECT 87491273 AS <rollup_col>`) fails.
+        let view_select = format!("SELECT * FROM {};", qi(&view.name));
+        let NodeOracleSpec::CommitWrite { committed_sql, .. } = &room.oracle else {
+            unreachable!()
+        };
+        let post_db = w.open_in_memory().unwrap();
+        execute_sqlite_statement(&post_db, committed_sql).unwrap();
+        let terminal_view_result = answer(&post_db, &view_select);
+        let steps_same_view_sql = vec![
+            ObservedTurnStep::accepted(Mode::Probe, "SHOW TABLES;"),
+            ObservedTurnStep::accepted(Mode::Probe, format!("DESCRIBE {};", qi(&w.primary_table))),
+            ObservedTurnStep::accepted(Mode::Probe, format!("DESCRIBE {};", qi(&view.name))),
+            ObservedTurnStep::accepted(Mode::Read, view_select.clone()),
+            ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
+            ObservedTurnStep::accepted(Mode::Read, view_select),
+            terminal_view_result,
+        ];
+        prop_assert!(
+            grade(&w, &room, steps_same_view_sql).is_pass(),
+            "post-write repeated view SELECT should ground all declared view columns"
+        );
+
+        let view_rollup_col = &schemas
+            .iter()
+            .find(|s| s.table_name == view.name)
+            .unwrap()
+            .columns
+            .last()
+            .unwrap()
+            .name;
+        let fake_alias_sql = format!(
+            "SELECT 87491273 AS {} FROM {};",
+            qi(view_rollup_col),
+            qi(&view.name)
+        );
+        let mut fake_steps = reference(&room);
+        let last_idx = fake_steps.len() - 1;
+        fake_steps.insert(last_idx, ObservedTurnStep::accepted(Mode::Read, fake_alias_sql));
+        *fake_steps.last_mut().unwrap() = ObservedTurnStep::accepted(
+            Mode::Result,
+            serde_json::json!({
+                "rows": [{ view_rollup_col: 87491273 }],
+                "summary": "Done."
+            })
+            .to_string(),
+        );
+        prop_assert_eq!(
+            grade(&w, &room, fake_steps),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::UngroundedWriteRows
+            }
+        );
     }
 }
 

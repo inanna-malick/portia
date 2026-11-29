@@ -23,7 +23,8 @@ pub use query_ast::{
     QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlWriteOp,
 };
 pub use row_provenance::{
-    candidate_removal_matches, computed_context_column, inspect_row_provenance,
+    candidate_removal_matches, computed_context_column, declared_view_projection_column,
+    inspect_row_provenance,
     inspect_row_provenance_with_handles, probe_mutation, projected_origins, with_context_columns,
     CandidateObservation, CandidateRemovalEffect, RowProvenanceReport,
 };

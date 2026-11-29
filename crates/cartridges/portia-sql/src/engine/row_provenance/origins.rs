@@ -182,3 +182,101 @@ pub fn computed_context_column(db: &SqlxMultiDbBackend, sql: &str, label: &str) 
             .is_break()
     })
 }
+
+/// Return true if `sql` directly projects a declared column of a referenced [`RelationKind::View`]
+/// under output column name `label` (needed because SQLite's `sqlite3_column_origin_name` returns
+/// `NULL` for aggregate/expression columns defined inside a `CREATE VIEW`).
+pub fn declared_view_projection_column(
+    db: &SqlxMultiDbBackend,
+    schemas: &[crate::schema::TableSchema],
+    sql: &str,
+    label: &str,
+) -> bool {
+    use crate::schema::{RelationKind, TableSchema};
+    use sqlparser::ast::{Expr, ObjectName, SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::parser::Parser;
+
+    let Ok(statements) = Parser::parse_sql(db.dialect().sqlparser_dialect(), sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+
+    let shadows_cte = |ident: &str| {
+        query.with.as_ref().is_some_and(|w| {
+            w.cte_tables
+                .iter()
+                .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(ident))
+        })
+    };
+
+    let mut ref_views: Vec<(String, &TableSchema)> = Vec::new();
+    let mut collect_factor = |factor: &TableFactor| {
+        if let TableFactor::Table { name, alias, .. } = factor {
+            if let Some(t_ident) = name.0.last() {
+                if name.0.len() == 1 && shadows_cte(&t_ident.value) {
+                    return;
+                }
+                if let Some(vs) = schemas.iter().find(|s| {
+                    s.relation_kind == RelationKind::View
+                        && s.table_name.eq_ignore_ascii_case(&t_ident.value)
+                }) {
+                    ref_views.push((vs.table_name.clone(), vs));
+                    if let Some(al) = alias {
+                        ref_views.push((al.name.value.clone(), vs));
+                    }
+                }
+            }
+        }
+    };
+    for twj in &select.from {
+        collect_factor(&twj.relation);
+        for join in &twj.joins {
+            collect_factor(&join.relation);
+        }
+    }
+    if ref_views.is_empty() {
+        return false;
+    }
+
+    let has_col = |vs: &TableSchema, col: &str| {
+        vs.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col))
+    };
+    let match_qualifier = |qual: &str, col: &str| {
+        ref_views
+            .iter()
+            .any(|(q, vs)| q.eq_ignore_ascii_case(qual) && has_col(vs, col))
+    };
+
+    select.projection.iter().any(|item| match item {
+        SelectItem::Wildcard(_) => ref_views.iter().any(|(_, vs)| has_col(vs, label)),
+        SelectItem::QualifiedWildcard(ObjectName(parts), _) => {
+            parts.last().is_some_and(|q| match_qualifier(&q.value, label))
+        }
+        SelectItem::UnnamedExpr(expr) => match expr {
+            Expr::Identifier(id) => {
+                id.value.eq_ignore_ascii_case(label)
+                    && ref_views.iter().any(|(_, vs)| has_col(vs, &id.value))
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                parts[1].value.eq_ignore_ascii_case(label)
+                    && match_qualifier(&parts[0].value, &parts[1].value)
+            }
+            _ => false,
+        },
+        SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(label) => {
+            match expr {
+                Expr::Identifier(id) => ref_views.iter().any(|(_, vs)| has_col(vs, &id.value)),
+                Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                    match_qualifier(&parts[0].value, &parts[1].value)
+                }
+                _ => false,
+            }
+        }
+        SelectItem::ExprWithAlias { .. } => false,
+    })
+}
