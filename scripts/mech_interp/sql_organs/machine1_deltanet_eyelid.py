@@ -1,0 +1,432 @@
+"""Machine 1: DeltaNet memory, cardinality and the final GQA loop-echo eyelid."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from mech_interp import CartridgeBankMounter
+from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_reverse_bias_slot_pair
+from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
+
+from . import _project_orth
+from .diagnostics_and_rails import _count_grazing, frozen_target_layer
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
+
+
+@torch.no_grad()
+def build_cgs2_deltanet_nerve_vectors(
+    model: nn.Module,
+    tokenizer: Any,
+    dn_l: int,
+    *,
+    v_pin_basis: torch.Tensor | None = None,
+    forb_basis: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Target native CGS2 deflation (`S_t = S_{t-1}(I - d_j d_j^T)`) in the ideal zero-value limit:
+      - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-READ`), `α_t -> 1` (`-w_a`),
+      - `u_sel`: removes the retained right singular directions of `[W_V, M_modes, V_pin, V_top]`
+        (rank-capped truncated-SVD projection at `d - 32`, not necessarily the full kernel),
+        driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-READ` heads!
+      - `u_recv`: queries `q = d_j` + opens `z` gate at `[MODE:`.
+    """
+    layers = _get_layers(model)
+    dev = next(model.parameters()).device
+    dn_mod = layers[dn_l].linear_attn
+    d = int(layers[dn_l - 1].mlp.down_proj.weight.shape[0])
+
+    w_u, gamma_f = _get_unembedding_and_final_norm(model)
+    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
+    mode_tids = {
+        m: tokenizer.encode(f" {m}", add_special_tokens=False)[0]
+        for m in ("READ", "RESULT", "ABSTAIN", "WRITE", "ASK", "PROBE")
+    }
+    v_read_vs_exit = F.normalize(
+        w_u_eff[mode_tids["READ"]]
+        - (w_u_eff[mode_tids["RESULT"]] + w_u_eff[mode_tids["ABSTAIN"]] + w_u_eff[mode_tids["WRITE"]] + w_u_eff[mode_tids["ASK"]]) / 4.0,
+        dim=0,
+    )
+    M_modes = torch.stack([w_u_eff[tid] for tid in mode_tids.values()], dim=0).double()
+
+    base_forb_list = [M_modes]
+    if v_pin_basis is not None and v_pin_basis.numel() > 0:
+        base_forb_list.append(v_pin_basis.double())
+    if forb_basis is not None and forb_basis.numel() > 0:
+        base_forb_list.append(forb_basis.double())
+    F_base = torch.cat(base_forb_list, dim=0)
+    _, S_b, Vh_b = torch.linalg.svd(F_base, full_matrices=False)
+    Q_base = Vh_b[S_b > 1e-6 * float(S_b[0].item())]
+
+    gamma_dn = _get_norm_multiplier(layers[dn_l].input_layernorm, d, dev, model=model).float().cpu()
+    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    in_z = dn_mod.in_proj_z.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    in_qkv = dn_mod.in_proj_qkv.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_lag0 = dn_mod.conv1d.weight.detach().float().cpu()[:, 0, -1]
+    A_exp = dn_mod.A_log.detach().float().cpu().exp()
+    dt_b = dn_mod.dt_bias.detach().float().cpu()
+    wo = dn_mod.out_proj.weight.detach().float().cpu()
+    n_h = int(w_a.shape[0])
+    d_v = int(wo.shape[1]) // n_h
+    n_k_h = int(dn_mod.num_k_heads)
+    d_k = int(dn_mod.head_k_dim)
+    k_dim = n_k_h * d_k
+    grp_kv = max(1, n_h // max(1, n_k_h))
+    norm_v = _get_norm_multiplier(dn_mod.norm, d_v, dev, model=model).float().cpu()
+
+    alpha_idle = torch.exp(-A_exp * F.softplus(dt_b))
+    head_rank = sorted(
+        [
+            (
+                float(alpha_idle[h].item()) * float((wo[:, h * d_v : (h + 1) * d_v].T @ v_read_vs_exit).norm().item()),
+                h,
+            )
+            for h in range(n_h)
+            if float(alpha_idle[h].item()) >= 0.85
+        ],
+        reverse=True,
+    )
+    if not head_rank:
+        raise ValueError('no DeltaNet heads match idle-alpha selection')
+    mem_heads = [head for _, head in head_rank[:4]]
+
+    wv_mem_rows = torch.cat(
+        [in_qkv[2 * k_dim + h * d_v : 2 * k_dim + (h + 1) * d_v] for h in mem_heads],
+        dim=0,
+    ).double()
+    F_sel = torch.cat([F_base, wv_mem_rows], dim=0)
+    _, S_s, Vh_s = torch.linalg.svd(F_sel, full_matrices=False)
+    max_sel_rank = min(int((S_s > 1e-6 * float(S_s[0].item())).sum().item()), d - 32)
+    Q_sel = Vh_s[:max_sel_rank]
+
+    desc_raw = torch.zeros(d, dtype=torch.float32)
+    sel_raw = torch.zeros(d, dtype=torch.float32)
+    recv_raw = torch.zeros(d, dtype=torch.float32)
+
+    for h in mem_heads:
+        kh = h // grp_kv
+        q_off = kh * d_k
+        k_off = k_dim + kh * d_k
+        v_off = 2 * k_dim + h * d_v
+
+        joint_tap = w_lag0[q_off : q_off + d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
+        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
+        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
+        q_pull = sum(float(torch.sign(w_lag0[q_off + c]).item()) * F.normalize(in_qkv[q_off + c], dim=0) for c in top_c)
+
+        eff_wo_h = wo[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
+        v_taps = w_lag0[v_off : v_off + d_v]
+        read_sc = (eff_wo_h.T @ v_read_vs_exit) * (v_taps.abs() > 0.04).float()
+        j_read = torch.topk(read_sc, k=min(16, d_v)).indices.tolist()
+        v_unread_pull = sum(
+            float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0)
+            for j in j_read if float(read_sc[j].item()) > 0.0
+        )
+        z_open_pull = sum(F.normalize(in_z[h * d_v + j], dim=0) for j in j_read)
+
+        wb_unit = F.normalize(w_b[h], dim=0)
+        wa_lock = -F.normalize(w_a[h], dim=0)  # α_t -> 1.0
+
+        # DESCRIBE: graded β_desc (~0.42 so 2 DESCRIBEs accumulate) + V_unread write + α_t -> 1:
+        desc_raw = desc_raw + 1.20 * F.normalize(k_pull, dim=0) + 2.50 * F.normalize(v_unread_pull, dim=0) - 0.18 * wb_unit + 0.55 * wa_lock
+        sel_raw = sel_raw + 1.65 * F.normalize(k_pull, dim=0) + 0.85 * wb_unit + 0.55 * wa_lock
+        recv_raw = recv_raw + 1.55 * F.normalize(q_pull, dim=0) + 1.55 * F.normalize(z_open_pull, dim=0)
+
+    flush_heads = [h for h in range(n_h) if h not in mem_heads]
+    if flush_heads:
+        sel_raw = sel_raw + 0.65 * F.normalize(sum(F.normalize(w_a[h], dim=0) for h in flush_heads), dim=0)
+
+    u_desc = _project_orth(desc_raw, Q_base)
+    u_sel = _project_orth(sel_raw, Q_sel)
+    u_recv = _project_orth(recv_raw, Q_base)
+    vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
+    vpin_leak = float((v_pin_basis.float() @ u_sel).norm().item()) if (v_pin_basis is not None and v_pin_basis.numel() > 0) else 0.0
+    return {
+        "u_desc": u_desc,
+        "u_sel": u_sel,
+        "u_recv": u_recv,
+        "mem_heads": mem_heads,
+        "alphas": [round(float(alpha_idle[h].item()), 4) for h in mem_heads],
+        "vt_cgs2_leak_norm": round(vt_cgs2_leak, 7),
+        "vpin_leak_norm": round(vpin_leak, 7),
+        "M_modes": M_modes,
+        "mode_tids": mode_tids,
+    }
+
+
+@torch.no_grad()
+def compile_machine1_cgs2_and_cardinality_organ(
+    meta: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    v5b_base_manifest: dict[str, Any],
+    *,
+    circuit_plan_path: Path,
+    model: nn.Module,
+    tokenizer: Any,
+    guard_rows: dict,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Fit ToolObs transmitters, the OrientTrunk receiver, and the final W_Q_gate eyelid in order."""
+    layers = _get_layers(model)
+    n_layers = len(layers)
+    dn_layers = [li for li in range(n_layers) if hasattr(layers[li], "linear_attn")]
+    dn_l = dn_layers[-1]
+    if dn_l != frozen_target_layer(circuit_plan_path):
+        raise ValueError(f"Machine1 eyelid requires router capture at last DeltaNet layer {dn_l}")
+    up_l = dn_l - 1
+    d = int(layers[up_l].mlp.down_proj.weight.shape[0])
+    dev = next(model.parameters()).device
+
+    classes, Xp_recv, Xn_cold, Xn_int, catalog, U_pin = _capture_machine1_rows(model, tokenizer, v5b_base_manifest, up_l)
+    Xp_desc, Xp_sel, Xp_zero, Xp_ambig = classes
+    Xb = tensors[f"activations.{up_l}"].float()[:: max(1, tensors[f"activations.{up_l}"].shape[0] // 512)][:512] if f"activations.{up_l}" in tensors else Xn_int
+
+    guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_desc, Xp_sel, Xp_zero, Xp_ambig, Xp_recv, Xb[:512])))
+    _, S_p, Vh_p = torch.linalg.svd(U_pin.double(), full_matrices=False)
+    V_pin = Vh_p[: min(6, int((S_p > 1e-4 * float(S_p[0].item())).sum().item()))].float()
+    V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
+
+    nerve = build_cgs2_deltanet_nerve_vectors(model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top)
+    u_desc, u_sel, u_recv_raw = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
+    M_modes, mode_tids = nerve["M_modes"], nerve["mode_tids"]
+
+    # Build orthogonal Cardinality/Write-Spin DeltaNet value vectors (`u_zero_tx` -> `+ABSTAIN - WRITE`, `u_ambig_tx` -> `+ASK - WRITE`):
+    w_u, gamma_f = _get_unembedding_and_final_norm(model)
+    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
+    v_abs_dir = F.normalize(w_u_eff[mode_tids["ABSTAIN"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
+    v_ask_dir = F.normalize(w_u_eff[mode_tids["ASK"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
+
+    dn_mod = layers[dn_l].linear_attn
+    gamma_dn = _get_norm_multiplier(layers[dn_l].input_layernorm, d, dev, model=model).float().cpu()
+    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    in_qkv = dn_mod.in_proj_qkv.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
+    w_lag0 = dn_mod.conv1d.weight.detach().float().cpu()[:, 0, -1]
+    wo_dn = dn_mod.out_proj.weight.detach().float().cpu()
+    n_h = int(w_a.shape[0])
+    d_v = int(wo_dn.shape[1]) // n_h
+    n_k_h = int(dn_mod.num_k_heads)
+    d_k = int(dn_mod.head_k_dim)
+    k_dim = n_k_h * d_k
+    grp_kv = max(1, n_h // max(1, n_k_h))
+    norm_v = _get_norm_multiplier(dn_mod.norm, d_v, dev, model=model).float().cpu()
+
+    F_forb_tx = torch.cat([M_modes, V_pin.double(), V_top.double()], dim=0)
+    _, S_ftx, Vh_ftx = torch.linalg.svd(F_forb_tx, full_matrices=False)
+    Q_ftx = Vh_ftx[: min(int((S_ftx > 1e-6 * float(S_ftx[0].item())).sum().item()), d - 64)]
+
+    zero_raw = torch.zeros(d, dtype=torch.float32)
+    ambig_raw = torch.zeros(d, dtype=torch.float32)
+    for h in nerve["mem_heads"]:
+        kh = h // grp_kv
+        k_off = k_dim + kh * d_k
+        v_off = 2 * k_dim + h * d_v
+        joint_tap = w_lag0[kh * d_k : (kh + 1) * d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
+        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
+        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
+        eff_wo_h = wo_dn[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
+        v_taps = w_lag0[v_off : v_off + d_v]
+        for target_v, accum in ((v_abs_dir, zero_raw), (v_ask_dir, ambig_raw)):
+            sc = (eff_wo_h.T @ target_v) * (v_taps.abs() > 0.04).float()
+            j_top = torch.topk(sc, k=min(16, d_v)).indices.tolist()
+            vp = sum(float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0) for j in j_top if float(sc[j].item()) > 0.0)
+            if isinstance(vp, torch.Tensor):
+                accum.add_(1.35 * F.normalize(k_pull, dim=0) + 2.35 * F.normalize(vp, dim=0) + 0.65 * F.normalize(w_b[h], dim=0) - 0.55 * F.normalize(w_a[h], dim=0))
+    if min(zero_raw.norm().item(), ambig_raw.norm().item()) <= 1e-6:
+        raise ValueError('Machine1 cardinality fit has no direction; refusing a duplicate one-row transmitter')
+    u_zero_tx = _project_orth(zero_raw, Q_ftx)
+    u_ambig_tx = _project_orth(ambig_raw, Q_ftx)
+
+    gamma_post_dn = _get_norm_multiplier(layers[dn_l].post_attention_layernorm, d, dev, model=model).float().cpu()
+    orient_dn_ents = (v5b_base_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(dn_l), [])
+    if orient_dn_ents:
+        wg_dn_mat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in orient_dn_ents], dim=0) * gamma_post_dn.unsqueeze(0)
+        F_recv = torch.cat([M_modes, V_top.double(), wg_dn_mat.double()], dim=0)
+    else:
+        F_recv = torch.cat([M_modes, V_top.double()], dim=0)
+    _, S_fr, Vh_fr = torch.linalg.svd(F_recv, full_matrices=False)
+    Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
+    u_recv = _project_orth(u_recv_raw, Q_frecv)
+    downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if orient_dn_ents else 0.0
+
+    def _fit_obs_diode(Xp: torch.Tensor, Xn_list: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        return solve_fisher_reverse_bias_slot_pair(
+            Xp, Xn_list, Xb, [Xp, Xn_int],
+            pos_weight=240.0, neg_weight=280.0, bg_weight=230.0, within_weight=35.0, pair_weight=0.0,
+            lam=48.0, g_pos=4.8, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-7.8,
+        )
+
+    wg_d, wu_d = _fit_obs_diode(Xp_desc, [Xp_sel, Xp_zero, Xp_ambig, Xn_int])
+    wg_s, wu_s = _fit_obs_diode(Xp_sel, [Xp_desc, Xp_zero, Xp_ambig, Xn_int])
+    wg_z, wu_z = _fit_obs_diode(Xp_zero, [Xp_desc, Xp_sel, Xp_ambig, Xn_int])
+    wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int])
+    wg_r, wu_r = solve_fisher_reverse_bias_slot_pair(
+        Xp_recv, [Xn_cold, Xn_int], Xb, [Xp_recv, Xn_int],
+        pos_weight=240.0, neg_weight=300.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
+        lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
+    )
+
+    r_dn_med = (
+        float(tensors[f"residuals.{dn_l}"].float().norm(dim=-1).median().item())
+        if f"residuals.{dn_l}" in tensors
+        else float(Xp_recv.norm(dim=-1).median().item())
+    )
+    width_scale = max(float((d / 1024.0) ** 0.5), r_dn_med / 14.0)
+    def _mk_entry(wg: torch.Tensor, wu: torch.Tensor, Xp: torch.Tensor, u_vec: torch.Tensor, amp: float) -> dict[str, Any]:
+        act_m = max(0.5, float((F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
+        wd = ((amp * width_scale) / act_m) * u_vec
+        return {
+            "w_gate": torch.stack([wg, wg], dim=0).tolist(),
+            "w_up": torch.stack([wu, wu], dim=0).tolist(),
+            "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist(),
+        }
+
+    toolobs_entries = [
+        _mk_entry(wg_d, wu_d, Xp_desc, u_desc, 3.2),
+        _mk_entry(wg_s, wu_s, Xp_sel, u_sel, 3.0),
+        _mk_entry(wg_z, wu_z, Xp_zero, u_zero_tx, 3.1),
+        _mk_entry(wg_a, wu_a, Xp_ambig, u_ambig_tx, 3.1),
+    ]
+    orient_recv_entries = [_mk_entry(wg_r, wu_r, Xp_recv, u_recv, 2.9)]
+
+    # The final GQA eyelid targets query gates without modifying the unembedding weights.
+    final_eyelid_entries: list[dict[str, Any]] = []
+    eye_grazing = None
+    final_gqa_l = dn_l + 1
+    if final_gqa_l < n_layers and hasattr(layers[final_gqa_l], "self_attn") and f"activations.{dn_l}" in tensors:
+        attn_f = layers[final_gqa_l].self_attn
+        wq_f = attn_f.q_proj.weight.detach().float().cpu()
+        wv_f = attn_f.v_proj.weight.detach().float().cpu()
+        wo_f = attn_f.o_proj.weight.detach().float().cpu()
+        hd_f = int(attn_f.q_norm.weight.shape[0])
+        if int(wq_f.shape[0]) == 2 * int(wo_f.shape[1]):
+            gamma_f_in = _get_norm_multiplier(layers[final_gqa_l].input_layernorm, d, dev, model=model).float().cpu()
+            num_qh = int(wo_f.shape[1]) // hd_f
+            num_kvh = max(1, int(wv_f.shape[0]) // hd_f)
+            grp_f = max(1, num_qh // num_kvh)
+            v_echo = F.normalize(0.55 * w_u_eff[mode_tids["READ"]] + 0.45 * w_u_eff[mode_tids["WRITE"]] - 0.50 * w_u_eff[mode_tids["ABSTAIN"]] - 0.50 * w_u_eff[mode_tids["ASK"]], dim=0)
+            echo_scores = []
+            for hh in range(num_qh):
+                kvh = hh // grp_f
+                ov_p = wo_f[:, hh * hd_f : (hh + 1) * hd_f] @ ((wv_f[kvh * hd_f : (kvh + 1) * hd_f] * gamma_f_in.unsqueeze(0)) @ v_echo)
+                echo_scores.append((float((v_echo @ ov_p).item()), hh))
+            echo_scores.sort(reverse=True)
+            top_echo_h = [hh for _, hh in echo_scores[:2]]
+            eye_raw = sum(-F.normalize(wq_f[hh * 2 * hd_f + hd_f : hh * 2 * hd_f + 2 * hd_f].mean(dim=0) * gamma_f_in, dim=0) for hh in top_echo_h)
+            u_final_eye = _project_orth(eye_raw, Q_ftx, require_direction='Machine1 eyelid')
+            X_dn_all = tensors[f"activations.{dn_l}"].float()
+            exit_rows, keep_open_rows, bg_dn_rows = [], [], []
+            for ob in meta.get("obligations", []):
+                if ob.get("bank_name") != "OrientTrunk":
+                    continue
+                em = str(ob.get("expected_mode") or "")
+                p_idx = ob.get("positive_prompt_indices", [])
+                if em in ("Abstain", "Result") or ob.get("obligation_id") == "R6_ask_ambiguous_candidates":
+                    exit_rows.extend(p_idx)
+                elif em in ("Read", "Probe", "Write") or ob.get("obligation_id") == "R0_chitchat_ask":
+                    keep_open_rows.extend(p_idx)
+                bg_dn_rows.extend(ob.get("background_prompt_indices", [])[:32])
+            exit_rows = sorted(set(exit_rows))
+            keep_open_rows = sorted(set(keep_open_rows) - set(exit_rows))
+            bg_dn_rows = sorted(set(bg_dn_rows))[:512]
+            if len(exit_rows) >= 8 and len(keep_open_rows) >= 8:
+                Xp_ex, Xn_op = X_dn_all[exit_rows], X_dn_all[keep_open_rows]
+                Xb_dn = X_dn_all[bg_dn_rows] if bg_dn_rows else Xn_op
+                wg_ey, wu_ey = solve_fisher_reverse_bias_slot_pair(
+                    Xp_ex, [Xn_op, Xn_op], Xb_dn, [Xp_ex, Xn_op],
+                    pos_weight=190.0, neg_weight=260.0, bg_weight=240.0, within_weight=40.0, pair_weight=0.0,
+                    lam=52.0, g_pos=4.5, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-7.8,
+                )
+                eye_grazing = _count_grazing(Xn_op @ wg_ey)
+                if eye_grazing == 0:
+                    final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
+
+    grazing_total = _machine1_grazing(classes, (wg_d, wg_s, wg_z, wg_a), wg_r, Xn_cold, Xn_int, catalog)
+    metrics = {
+        "upstream_layer": int(up_l),
+        "deltanet_layer": int(dn_l),
+        "mem_heads": [int(h) for h in nerve["mem_heads"]],
+        "vt_cgs2_leak_norm": nerve["vt_cgs2_leak_norm"],
+        "vpin_leak_norm": nerve["vpin_leak_norm"],
+        "downstream_orient_gate_leak_max": round(downstream_gate_leak, 7),
+        "off_target_boundary_grazing_count": int(grazing_total),
+        "grazing_source": "synthetic rows on v5b core before Machine-1 fit",
+        "catalog_negative_tokens": len(catalog),
+        "final_gqa_eyelid_active": bool(final_eyelid_entries),
+        "final_eyelid_candidate_grazing": eye_grazing,
+        "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
+        "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
+        "interior_neg_max": round(float(max((Xn_int @ wg_d).max().item(), (Xn_int @ wg_s).max().item(), (Xn_int @ wg_z).max().item(), (Xn_int @ wg_a).max().item(), (Xn_int @ wg_r).max().item())), 2),
+        "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
+    }
+    return str(up_l), toolobs_entries, orient_recv_entries, final_eyelid_entries, metrics
+
+
+def _observation_grazing(classes, gates, interior):
+    """Count each gate on interior tokens and on all other classes' boundaries."""
+    return sum(_count_grazing(interior @ gate) + sum(
+        _count_grazing(rows @ gate) for index, rows in enumerate(classes) if index != own
+    ) for own, (_, gate) in enumerate(zip(classes, gates, strict=True)))
+
+
+def _machine1_grazing(classes, gates, receiver, cold, interior, catalog):
+    negatives = torch.cat((interior, catalog))
+    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver) + _count_grazing(negatives @ receiver)
+
+
+@torch.no_grad()
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv):
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer)
+    gates = [torch.tensor(entry['w_gate'][0]) for entry in obs]
+    receiver = torch.tensor(recv[0]['w_gate'][0])
+    return dict(off_target_boundary_grazing_count=_machine1_grazing(classes, gates, receiver, cold, interior, catalog),
+                catalog_negative_tokens=len(catalog), grazing_source='synthetic rows recaptured on assembled v5c manifest')
+
+
+def _capture_machine1_rows(model, tokenizer, manifest, layer):
+    classes = {name: [] for name in ('describe', 'one_read', 'zero', 'ambig_cand')}
+    recv, cold, interior, catalog, pins = [], [], [], [], []
+    captured = []
+    device = next(model.parameters()).device
+    def forward(ids):
+        captured.clear()
+        model(input_ids=torch.tensor([ids], device=device), use_cache=False)
+        seq = captured[0][0]
+        if len(seq) != len(ids):
+            raise ValueError('Machine1 activation/token count mismatch')
+        return seq
+    hook = _get_layers(model)[layer].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach().float().cpu()))
+    try:
+        with CartridgeBankMounter(model, manifest) as mounter:
+            for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+                desc, variants = machine1_wire(idx, schema)
+                user = f'<|im_start|>user\nInspect {schema[0]} and {schema[1]}.'
+                orient = '<|im_start|>assistant\n<think>\n[MODE:'
+                mounter.mount('OrientTrunk')
+                seq = forward(tokenizer.encode(user + '<|im_end|>\n' + orient, add_special_tokens=False))
+                cold.append(seq[-1]); interior.extend(seq[-8:-1])
+                pins.append(F.normalize(seq[3:max(4, len(tokenizer.encode(user, add_special_tokens=False)))].mean(dim=0), dim=0))
+                for kind, turn, body in [('describe', '', None), *variants]:
+                    chat = desc if body is None else desc + turn + tool_response(body)
+                    mounter.mount('Prefill:ToolObs')
+                    ids, offsets = encoded_offsets(tokenizer, chat)
+                    seq = forward(ids)
+                    fixture = f'{schema[0]}/{schema[1]} {kind}'
+                    start = at_char(offsets, chat.rindex(OBS_OPEN), 'observation open', fixture)
+                    close = at_char(offsets, chat.rindex('</tool_response>'), 'observation close', fixture)
+                    classes[kind if kind in classes else 'zero'].append(seq[close])
+                    interior.extend(seq[start:close]); interior.extend(seq[close + 1:])
+                    if kind == 'describe':
+                        lo = at_char(offsets, chat.index(OBS_OPEN), 'catalog open', fixture)
+                        hi = at_char(offsets, chat.index(OBS_CLOSE) + len(OBS_CLOSE) - 1, 'catalog end', fixture)
+                        catalog.extend(seq[lo:hi + 1])
+                    else:
+                        mounter.mount('OrientTrunk')
+                        recv.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
+    finally:
+        hook.remove()
+    if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:
+        raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
+    return tuple(map(torch.stack, classes.values())), *map(torch.stack, (recv, cold, interior, catalog, pins))

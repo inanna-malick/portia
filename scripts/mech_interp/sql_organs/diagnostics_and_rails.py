@@ -1,0 +1,262 @@
+"""Plan provenance, payload diagnostics and deployment rails for the SQL v5 ladder."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from mech_interp import CartridgeBankMounter
+from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
+from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
+
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
+
+
+def _check_abstain_ids(readout, vocab_size):
+    suppress = readout.get('suppress_token_ids')
+    if not isinstance(suppress, list) or not suppress:
+        raise ValueError('Abstain requires a nonempty suppression list')
+    if any(type(token) is not int or not 0 <= token < vocab_size for token in [readout['promote_token_id'], *suppress]):
+        raise ValueError(f'Abstain token IDs must be integers in logit vocabulary [0, {vocab_size})')
+
+
+def calibration_audit(plan, tokenizer, meta, model):
+    readout, = [spec for spec in plan['shared_induction_ledges'] if spec['name'] == 'payload_abstain_refusal_step0']
+    _check_abstain_ids(readout, model.get_output_embeddings().weight.shape[0])
+    token = readout['promote_token_id']
+    starter = tokenizer.decode([token], clean_up_tokenization_spaces=False)
+    if (token, starter) not in ((16928, 'Cannot'), (238998, 'Abst')) or tokenizer.encode(starter, add_special_tokens=False) != [token]:
+        raise ValueError(f"unexpected Abstain step-0 prescription: {token} decodes to {starter!r}")
+    obligations = {ob['obligation_id']: ob for ob in meta['obligations']}
+    audit = {readout['name']: dict(promote_token_id=token, decoded_starter=starter,
+                                   suppress_token_ids=readout['suppress_token_ids'])}
+    for spec in plan['step_zero_obligation_diodes']:
+        rule = spec['obligation_id']
+        pieces = [spec['promote_starter'], *spec['suppress_starters']]
+        tokens = [tokenizer.encode(piece, add_special_tokens=False) for piece in pieces]
+        if any(len(ids) != 1 for ids in tokens):
+            raise ValueError(f'{rule}: multi-token plan starter: {dict(zip(pieces, tokens))}')
+        support = obligations.get(rule, {}).get('positive_prompt_indices', [])
+        audit[rule] = dict(starters=dict(zip(pieces, tokens)), positive_rows=len(support),
+                           matching_target_rows=sum(meta['capture_row_token_ids'][row] == tokens[0][0] for row in support))
+    return readout, audit
+
+
+def freeze_plan(source, capture, meta, path):
+    embedded = meta.get('lowered_circuit_plan')
+    if not isinstance(embedded, dict) or not embedded.get('schema_version'):
+        raise ValueError('missing harvest-embedded Rust plan; cannot establish 1:1 provenance')
+    original = _unwrap_sql_circuit_plan(embedded)
+    raw = embedded
+    if source == 'fresh':
+        binary = resolve_portia_cli_binary()
+        with tempfile.TemporaryDirectory() as tmp:
+            emitted = Path(tmp) / 'plan.json'
+            subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--input-json', str(capture),
+                            '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
+            raw = json.loads(emitted.read_bytes())
+        fresh = _unwrap_sql_circuit_plan(raw)
+        if fresh != original:
+            changed = sorted(k for k in fresh.keys() | original.keys() if k not in fresh or k not in original or fresh[k] != original[k])
+            raise ValueError(f'fresh Rust plan differs from harvest: {changed}; use --plan-source embedded for 1:1')
+    elif source != 'embedded':
+        raise ValueError(f'unknown plan source: {source}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(raw, indent=2, allow_nan=False) + '\n').encode()
+    try:
+        with path.open('xb') as stream:
+            stream.write(data)
+    except FileExistsError:
+        if path.read_bytes() != data:
+            raise ValueError(f'frozen plan differs: {path}; use a separate output directory')
+    return _unwrap_sql_circuit_plan(raw)
+
+
+def frozen_target_layer(circuit_plan_path):
+    return _unwrap_sql_circuit_plan(json.loads(circuit_plan_path.read_bytes()))['target_layer']
+
+
+def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
+    bank = 'ModePayload:Result'
+    others = dict(manifest['banks'])
+    result_layers = others.pop(bank, {})
+    guard_meta = dict(meta, obligations=[dict(ob, **{key: [i for i in ob[key] if world_ids[i] in guard]
+                                                      for key in ('positive_prompt_indices', 'negative_prompt_indices') if key in ob})
+                                         for ob in meta['obligations']])
+    diag = compute_payload_and_plan_cursor_silence(dict(manifest, banks=others), guard_meta, tensors, world_ids, guard)
+    rows = [row for row in diag['rows'] if row['bank'] != bank]
+    obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
+                          for ob in guard_meta['obligations']}
+    run_interiors = {}
+    labels = list(zip(world_ids, meta['capture_row_banks'], strict=True))
+    for prev, current in zip(labels, labels[1:]):
+        world, name = current
+        if world in guard and prev == current:
+            run_interiors[name] = run_interiors.get(name, 0) + 1
+    for row in rows:
+        if row['status'] == 'compiled':
+            support = obligation_support.get((row['bank'], row['id']), run_interiors.get(row['bank'], 0))
+            if not support:
+                raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
+    layer = str(meta['obligations'][0]['layer'])
+    entries = result_layers.get(layer)
+    if not entries or any(ob['bank_name'] == bank for ob in meta['obligations']):
+        raise ValueError('expected a dedicated Result fork diode, without Result closer obligations')
+    classes, interior = fork_rows
+    positives, empty = ([i for i in sorted(classes[token]) if world_ids[i] in guard]
+                        for token in [fork['promote_token_id'], fork['suppress_token_ids'][0]])
+    negatives = [i for i in interior if world_ids[i] in guard]
+    if not positives or not empty or not negatives:
+        raise ValueError('missing rows/empty/interior Result support in guard worlds')
+    features = tensors[f'activations.{layer}'].float()
+    gates, ups = (torch.cat([torch.tensor(entry[key]) for entry in entries]) for key in ('w_gate', 'w_up'))
+    down = torch.cat([torch.tensor(entry['w_down']) for entry in entries], dim=1)
+    neg_g = features[negatives] @ gates.T
+    acts = F.silu(neg_g) * (features[negatives] @ ups.T)
+    rows.append(dict(id=f"{bank}[fork={fork['fork_token_offset']}]", bank=bank, status='compiled',
+                     n_rows=len(positives), n_empty=len(empty), n_interior=len(negatives),
+                     pos_gate_min=(features[positives] @ gates.T).amax(dim=1).min().item(),
+                     empty_gate_max=(features[empty] @ gates.T).max().item(), interior_neg_gate_max=neg_g.max().item(),
+                     interior_act_max=acts.abs().max().item(), interior_write_l2_max=(acts @ down.T).norm(dim=1).max().item()))
+    maxima = [row['interior_act_max'] for row in rows if row['status'] == 'compiled']
+    worst = next((value for value in maxima if not math.isfinite(value)), max(maxima))
+    return dict(diag, rows=rows, max_compiled_interior_act=worst)
+
+
+@torch.no_grad()
+def v5_shadow(model, tokenizer, manifest, fork, abstain):
+    table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
+    start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
+    ancestor = ('<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Confirm change.\n</think>\n'
+                '<result>\nRETURN empty\nUpdated one row.\n</result><|im_end|>\n'
+                '<|im_start|>user\nNow read the current row.<|im_end|>\n')
+    tail = (sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10') +
+            tool_response(psql_rows((pk, num), [(10, 42)])) +
+            '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN')
+    def margin(wire):
+        ids = tokenizer.encode(wire, add_special_tokens=False)
+        for suffix, tid in [(' rows', fork['promote_token_id']), (' empty', fork['suppress_token_ids'][0])]:
+            if tokenizer.encode(wire + suffix, add_special_tokens=False) != ids + [tid]:
+                raise ValueError(f'straddled decision cursor: {suffix}')
+        logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
+        return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
+    cold, warm = margin(start + tail), margin(start + ancestor + tail)
+    abstain_wire = start + '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
+    def abstain_margin():
+        ids = tokenizer.encode(abstain_wire, add_special_tokens=False)
+        logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
+        _check_abstain_ids(abstain, logits.shape[-1])
+        return (logits[abstain['promote_token_id']] - logits[abstain['suppress_token_ids']].max()).item()
+    abstain_base = abstain_margin()
+    with CartridgeBankMounter(model, manifest) as mounter:
+        mounter.mount('ModePayload:Result')
+        patched = margin(start + ancestor + tail)
+        mounter.mount('ModePayload:Abstain')
+        abstain_patched = abstain_margin()
+    return dict(fork_token_offset=fork['fork_token_offset'], cold_base=cold, warm_base=warm, warm_cartridge=patched,
+                abstain_pos0_margins=dict(base=abstain_base, cartridge=abstain_patched),
+                warm_lift=patched-warm, probe='one-bank whole-prefix synthetic prefill, not a phase-switched rollout')
+
+
+def _count_grazing(gates: torch.Tensor, lo: float = -3.0, hi: float = 0.5) -> int:
+    if not gates.numel() or not torch.isfinite(gates).all():
+        raise ValueError('grazing requires nonempty finite gate values')
+    return int(((gates >= lo) & (gates <= hi)).sum().item())
+
+
+def _sync_manifest_guard_header(
+    manifest: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    model: nn.Module,
+    probe_ids: list[int],
+) -> dict[str, Any]:
+    base_m = int(manifest["base_intermediate_size"])
+    manifest["widened_slots"] = 128
+    for bname, lmap in (manifest.get("banks") or {}).items():
+        for lyr, ents in (lmap or {}).items():
+            ents_sorted = sorted(ents, key=lambda e: int(e["slot_lo"]))
+            tot_w = sum(int(e["slot_hi"]) - int(e["slot_lo"]) for e in ents_sorted)
+            if tot_w > 128:
+                raise RuntimeError(f"{bname} L{lyr} slot width {tot_w} > 128")
+            max_rel = max((int(e["slot_hi"]) - base_m for e in ents_sorted), default=0)
+            if max_rel > 128:
+                cur = base_m + min(int(ents_sorted[0]["slot_lo"]) - base_m, 128 - tot_w)
+                for e in ents_sorted:
+                    w = int(e["slot_hi"]) - int(e["slot_lo"])
+                    e["slot_lo"] = cur
+                    e["slot_hi"] = cur + w
+                    cur += w
+                lmap[lyr] = ents_sorted
+    gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids)
+    manifest["header"]["bf16_guard_receipt"] = {
+        "dtype": gr["dtype"],
+        "total_columns_checked": gr["total_columns_checked"],
+        "unhooked_forward_verified": gr["unhooked_forward_verified"],
+        "recursive_hook_count_after": gr["recursive_hook_count_after"],
+    }
+    return gr
+
+
+def _nonfinite_metrics(value, path):
+    if isinstance(value, dict):
+        for key, metric in value.items():
+            yield from _nonfinite_metrics(metric, f'{path}.{key}')
+    elif isinstance(value, (list, tuple)):
+        for index, metric in enumerate(value):
+            yield from _nonfinite_metrics(metric, f'{path}[{index}]')
+    elif isinstance(value, float) and not math.isfinite(value):
+        yield path
+
+
+def assess_rails(manifest, guard, coaxial, silence, machines):
+    expected = sum(entry['slot_hi'] - entry['slot_lo'] for layers in manifest['banks'].values()
+                   for entries in layers.values() for entry in entries)
+    aux = [m['bg_max_act'] for m in coaxial.values() if isinstance(m, dict) and 'bg_max_act' in m]
+    interior = silence['max_compiled_interior_act']
+    grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
+    failures = []
+    if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
+        failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
+    if not math.isfinite(interior) or interior >= .02:
+        failures.append('guard-world interior activation nonfinite or >= 0.02')
+    if guard['dtype'] != 'bfloat16' or expected <= 0 or guard['total_columns_checked'] != expected:
+        failures.append('bf16 guard did not verify every deployed column')
+    if not guard.get('banks'):
+        failures.append('bf16 guard missing per-bank receipts')
+    else:
+        failures.extend(f'nonfinite bf16 guard metric: {path}' for path in _nonfinite_metrics(guard['banks'], 'banks'))
+    if guard['unhooked_forward_verified'] is not True or guard['recursive_hook_count_after'] != 0:
+        failures.append('unhooked bf16 forward not verified')
+    if any(n != 0 for n in grazing.values()):
+        failures.append('nonzero off-target boundary grazing')
+    if 'machine1' in machines and machines['machine1'].get('final_gqa_eyelid_active') is not True:
+        failures.append('Machine1 final eyelid missing; inspect candidate support/grazing')
+    if 'machine2' in machines:
+        leak = machines['machine2'].get('off_target_read_act_max')
+        if type(leak) not in (int, float) or not 0 <= leak < .02:
+            failures.append('Machine2 off-target Read activation missing, nonfinite or outside [0, 0.02)')
+    return dict(status='failed' if failures else 'passed', failures=failures,
+                aux_bg_max=max(aux, default=None), max_compiled_interior_act=interior,
+                min_eyelid_cos=None, off_target_boundary_grazing_count=sum(grazing.values()) if machines else None,
+                grazing_by_machine=grazing, expected_columns=expected,
+                **{key: guard[key] for key in ('dtype', 'total_columns_checked', 'unhooked_forward_verified', 'recursive_hook_count_after')})
+
+
+def render_v5_card(silence, shadow, path):
+    import matplotlib.pyplot as plt
+    fig, (left, right) = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
+    compiled = [row for row in silence['rows'] if row['status'] == 'compiled']
+    left.bar(range(len(compiled)), [row['interior_act_max'] for row in compiled])
+    left.axhline(.02, color='red'); left.set(title='Interior activation by compiled group', xlabel='Group (receipt order)')
+    keys = ['cold_base', 'warm_base', 'warm_cartridge']
+    right.bar(keys, [shadow[key] for key in keys]); right.axhline(0, color='black')
+    right.set_title('At RETURN: logit( rows) − logit( empty)')
+    fig.savefig(path); plt.close(fig)
