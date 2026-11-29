@@ -88,20 +88,47 @@ pkgs.mkShell rec {
           test "$(cat "$VIRTUAL_ENV/.portia_uv_lock_stamp")" = "$hash"
         fi
         test "$(command -v python)" = "$PORTIA_PYTHON"
-        "$PORTIA_PYTHON" -V
+        test -f .venv/pyvenv.cfg && test ! -L .venv/pyvenv.cfg
+        for launcher in .venv/bin/python .venv/bin/python3; do
+          test "$(env -u PORTIA_PYTHON "$launcher" -c 'import sys;print(sys.prefix)')" = "$PWD/.venv"
+        done
+        if [ "$fixture" = mismatched ]; then
+          shared_lib=$("$PORTIA_PYTHON" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
+          mkdir "$shared_lib/shared_probe" "$shared_lib/shared_probe-1.dist-info"
+          echo 'value = 42' > "$shared_lib/shared_probe/__init__.py"
+          printf 'Metadata-Version: 2.1\nName: shared-probe\nVersion: 1\n' > "$shared_lib/shared_probe-1.dist-info/METADATA"
+          printf 'shared_probe/__init__.py,,\nshared_probe-1.dist-info/METADATA,,\nshared_probe-1.dist-info/RECORD,,\n' > "$shared_lib/shared_probe-1.dist-info/RECORD"
+          before=$(tar -cf - -C "$VIRTUAL_ENV" . | sha256sum)
+          .venv/bin/python -Ic 'import shared_probe; assert shared_probe.value == 42'
+          uv sync --locked --python "${pkgs.python3}/bin/python3"
+          test "$(tar -cf - -C "$VIRTUAL_ENV" . | sha256sum)" = "$before"
+        fi
       )
     done
+    rm -r "$donor/bin/python"
+    uv venv --allow-existing --python "${pkgs.python3}/bin/python3" "$donor"
+    (cd "../main tree"; source "$activationPath"; test ! -e .venv/.portia-launchers)
     rm -rf "$donor" "$pool"
-    if (
-      uv() {
-        if [ "$1" = sync ]; then mkdir -p "$UV_PROJECT_ENVIRONMENT/bin/python"; else command uv "$@"; fi
-      }
-      source "$activationPath"
-    ); then
-      echo 'Shell accepted a sync that produced a directory instead of Python' >&2; exit 1
-    fi
-    test -d "$pool"/*/bin/python
-    test -z "$(find "$pool" -name .portia_uv_lock_stamp -print)"
+    for fault in directory changed_lock; do
+      rm -rf .venv "$pool"
+      if (
+        uv() {
+          if [ "$1" != sync ]; then command uv "$@"
+          elif [ "$fault" = directory ]; then mkdir -p "$UV_PROJECT_ENVIRONMENT/bin/python"
+          else printf '\n' >> uv.lock; fi
+        }
+        source "$activationPath"
+      ) 2>sync.err; then
+        echo "Shell published a bad sync ($fault)" >&2; exit 1
+      fi
+      expected="$pool/${builtins.baseNameOf (toString pkgs.python3)}-$hash"
+      if [ "$fault" = directory ]; then
+        grep -F "not a regular executable after sync: $expected/bin/python" sync.err
+      else
+        grep -F "uv.lock changed during sync; not publishing $expected" sync.err
+      fi
+      test -z "$(find "$pool" -name .portia_uv_lock_stamp -print)"
+    done
     touch "$out"
   '';
 
@@ -167,13 +194,53 @@ pkgs.mkShell rec {
             fi
             echo "[portia nix-shell] Creating pinned Python environment: $venv"
             UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python "${pkgs.python3}/bin/python3" || exit 1
-            [ "$(lock_hash)" = "$LOCK_HASH" ] && has_python "$venv" &&
-              printf '%s\n' "$LOCK_HASH" > "$venv/.stamp.tmp" &&
+            if [ "$(lock_hash)" != "$LOCK_HASH" ]; then
+              echo "PORTIA: uv.lock changed during sync; not publishing $venv" >&2; exit 1
+            fi
+            if ! has_python "$venv"; then
+              echo "PORTIA: not a regular executable after sync: $venv/bin/python" >&2; exit 1
+            fi
+            printf '%s\n' "$LOCK_HASH" > "$venv/.stamp.tmp" &&
               mv "$venv/.stamp.tmp" "$venv/.portia_uv_lock_stamp"
           ) 9>"$venv.lock" || exit 1
         fi
       fi
       export PORTIA_PYTHON="$venv/bin/python"
+      if [[ ! -e .venv && ! -L .venv || -f .venv/.portia-launchers && ! -L .venv ]]; then
+        "$PORTIA_PYTHON" -IB - <<'PY' || exit 1
+import os, site, sys, sysconfig, tempfile
+from pathlib import Path
+
+root = Path.cwd() / ".venv"
+with tempfile.TemporaryDirectory(dir=root.parent, prefix=".venv-launchers.") as tmp:
+    stage = Path(tmp)
+    facade = stage / "env"
+    (facade / "bin").mkdir(parents=True)
+    (facade / "bin/python").symlink_to(sys.executable)
+    (facade / "bin/python3").symlink_to("python")
+    (facade / "pyvenv.cfg").write_text(f"home = {Path(sys._base_executable).parent}\ninclude-system-site-packages = false\n")
+    (facade / ".portia-launchers").touch()
+    paths = sysconfig.get_paths(vars={"base": str(facade), "platbase": str(facade)})
+    relative_lib = Path(paths["purelib"]).relative_to(facade)
+    lib = facade / relative_lib
+    lib.mkdir(parents=True)
+    pth = relative_lib / "_portia_shared.pth"
+    (facade / pth).write_text(
+        "import sys; sys.pycache_prefix = sys.pycache_prefix or sys.prefix + '/.pycache'\n"
+        + "".join(f"import site; site.addsitedir({path!r})\n" for path in site.getsitepackages([sys.prefix]))
+    )
+    if not os.path.lexists(root):
+        try:
+            facade.rename(root)
+        except OSError:
+            if not root.is_dir():
+                raise
+    if not root.is_symlink() and (root / ".portia-launchers").is_file() and facade.exists():
+        (root / relative_lib).mkdir(parents=True, exist_ok=True)
+        for entry in (pth, Path("pyvenv.cfg"), Path("bin/python")):
+            (facade / entry).replace(root / entry)
+PY
+      fi
       export VIRTUAL_ENV="$venv"
       export PATH="$venv/bin:$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$PATH"
       export PYTHONPATH="$PWD/scripts:''${PYTHONPATH:-}"

@@ -70,8 +70,10 @@ SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; r
 
 ## Verification
 
+In `nix-shell`, `"$PORTIA_PYTHON"` selects the lock-matched interpreter. In fresh worktrees `.venv/bin/python` and `.venv/bin/python3` use that interpreter and can import its packages, but have a local install directory and bytecode cache. Plain `uv sync` therefore targets the worktree, not the pool. Do not pass `--active` to sync a shared `$VIRTUAL_ENV`. Existing standalone `.venv` directories are left alone.
+
 ```bash
-nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python scripts/portia_inkling_stdio_worker.py --self-test"
+nix-shell --run 'OMP_NUM_THREADS=2 "$PORTIA_PYTHON" scripts/portia_inkling_stdio_worker.py --self-test'
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python scripts/portia_qwen_stdio_worker.py --self-test"
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'"
 ```

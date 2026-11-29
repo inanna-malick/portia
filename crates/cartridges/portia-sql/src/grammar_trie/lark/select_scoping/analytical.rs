@@ -68,11 +68,13 @@ pub(super) fn emit_analytical_select(out: &mut String) {
             format!("K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {family}_expr )?");
         let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
         let _ = writeln!(out, "{prefix}end: ({order} limit_tail? | limit_tail)?");
+        let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
+        let _ = writeln!(out, "{prefix}joins: {relation} K_ON {predicate} | {prefix}joins {join}");
         let _ = writeln!(out, "{prefix}any: K_FROM {relation} {prefix}tail");
-        let _ = writeln!(out, "{prefix}tail: ({join} {prefix}tail | {filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail)?");
+        let _ = writeln!(out, "{prefix}tail: (JOIN_OP {prefix}joins ({post_join})? | {post_join})?");
         let _ = writeln!(
             out,
-            "{prefix}grouped: K_FROM {relation} ({join})* ({filter})? {group} {prefix}end"
+            "{prefix}grouped: K_FROM {relation} (JOIN_OP {prefix}joins)? ({filter})? {group} {prefix}end"
         );
         let (scalar, aggregate, mixed) = if matches!(scope, "first" | "def") {
             (

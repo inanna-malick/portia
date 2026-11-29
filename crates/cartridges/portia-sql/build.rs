@@ -88,12 +88,7 @@ fn item_boundaries(line: &str) -> impl Iterator<Item = usize> + '_ {
             {
                 return Some(index)
             }
-            '%' if depth == 0
-                && !line[index..].starts_with("%if")
-                && !line[index..].starts_with("%lark") =>
-            {
-                return Some(index)
-            }
+            '%' if depth == 0 && !line[index..].starts_with("%if") => return Some(index),
             _ => (),
         }
         None
@@ -102,6 +97,9 @@ fn item_boundaries(line: &str) -> impl Iterator<Item = usize> + '_ {
 
 fn rooted_name(source: &str) -> Result<Option<&str>, &'static str> {
     let line = source.trim();
+    if line.contains("%lark") {
+        return Err("nested %lark blocks are not allowed in the flat SQL core");
+    }
     if line.is_empty() {
         return Ok(None);
     }
@@ -245,6 +243,20 @@ fn rules_and_continuations_must_end_before_another_item() {
             )
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_lark_is_not_a_flat_core_item() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    verify_core(&format!("{core}\nprobe: \"%lark\" | /%lark/ // %lark"));
+    let line = r#"probe: %lark { start: "ok" -> label orphan: missing_symbol -> ignored }"#;
+    let source = format!("{core}\n{line}");
+    let error = std::panic::catch_unwind(|| verify_core(&source)).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<String>().unwrap(),
+        &format!("{CORE}:{}: nested %lark blocks are not allowed in the flat SQL core: {line}", source.lines().count())
+    );
 }
 
 #[cfg(test)]
