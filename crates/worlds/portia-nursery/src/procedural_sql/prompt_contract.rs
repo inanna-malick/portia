@@ -105,6 +105,56 @@ pub struct ColleagueInterruptSpec {
 /// Script-aware lexical & numeric token scanner for multilingual SQL prompts and replies.
 pub struct SqlPromptLexemeScanner;
 
+struct QuotedSpans {
+    outside: String,
+    values: Vec<(char, String)>,
+}
+
+impl QuotedSpans {
+    fn scan(text: &str, prose: bool) -> Self {
+        let mut outside = String::new();
+        let mut values = Vec::new();
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
+            let close = match ch {
+                '\'' if !prose || !text[..start].ends_with(char::is_alphanumeric) => '\'',
+                '"' => '"',
+                '‘' if prose => '’',
+                '“' if prose => '”',
+                _ => { outside.push(ch); continue; }
+            };
+            let mut value = String::new();
+            loop {
+                match chars.next() {
+                    Some((_, next)) if next != close => value.push(next),
+                    Some(_) if chars.next_if(|(_, next)| *next == close).is_some() => value.push(close),
+                    Some(_) => { values.push((ch, value)); outside.push(' '); break; }
+                    None => { if prose { outside.push_str(&text[start..]); } break; }
+                }
+            }
+        }
+        Self { outside, values }
+    }
+}
+
+pub(crate) struct PromptStrings {
+    outside_lower: String,
+    quoted_lower: BTreeSet<String>,
+}
+
+impl PromptStrings {
+    pub(crate) fn new(prompt: &str) -> Self {
+        let spans = QuotedSpans::scan(prompt, true);
+        Self { outside_lower: spans.outside.to_lowercase(),
+            quoted_lower: spans.values.into_iter().map(|(_, value)| value.to_lowercase()).collect() }
+    }
+
+    pub(crate) fn contains(&self, value: &str) -> bool {
+        let lower = value.to_lowercase();
+        self.quoted_lower.contains(&lower) || self.outside_lower.contains(&lower)
+    }
+}
+
 impl SqlPromptLexemeScanner {
     /// True for bicameral/alphabetic script characters (Latin + Cyrillic) that form word tokens,
     /// excluding CJK Unified Ideographs, Hiragana, Katakana, and Hangul so identifiers embedded
@@ -181,32 +231,20 @@ impl SqlPromptLexemeScanner {
     /// true unquoted SQL numeric literals.
     #[must_use]
     pub fn strip_sql_quoted_spans(sql: &str) -> String {
-        let chars: Vec<char> = sql.chars().collect();
-        let mut out = String::with_capacity(sql.len());
-        let mut i = 0;
-        while i < chars.len() {
-            let quote = chars[i];
-            if quote == '\'' || quote == '"' {
-                out.push(' ');
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == quote {
-                        if i + 1 < chars.len() && chars[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push(' ');
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
-        }
-        out
+        QuotedSpans::scan(sql, false).outside
+    }
+
+    pub(crate) fn sql_text_literals(sql: &str) -> impl Iterator<Item = String> {
+        QuotedSpans::scan(sql, false).values.into_iter()
+            .filter_map(|(quote, value)| (quote == '\'').then_some(value))
+    }
+
+    #[must_use]
+    pub fn explicit_prompt_literals(prompt: &str) -> BTreeSet<SqlLiteralToken> {
+        let strings = PromptStrings::new(prompt);
+        strings.quoted_lower.into_iter().map(SqlLiteralToken::Text).chain(
+            Self::extract_normalized_numbers(&strings.outside_lower).into_iter().map(SqlLiteralToken::SignedNumber)
+        ).collect()
     }
 
     /// Extract normalized signed numeric literals from unquoted SQL spans (`'...'` and `"..."` stripped).
@@ -338,6 +376,7 @@ impl SqlPromptLexemeScanner {
     /// Verify that `utterance` satisfies all required/forbidden identifier and literal constraints.
     pub fn verify_prompt_contract(contract: &PromptContract, utterance: &str) -> Result<(), String> {
         let lower_text = utterance.to_lowercase();
+        let strings = PromptStrings::new(utterance);
         let word_tokens = Self::extract_identifier_candidates_lower(utterance);
         let num_tokens = Self::extract_normalized_numbers(utterance);
 
@@ -359,8 +398,7 @@ impl SqlPromptLexemeScanner {
         for lit in &contract.required_literals {
             match lit {
                 SqlLiteralToken::Text(s) => {
-                    let s_low = s.to_lowercase();
-                    if !lower_text.contains(&s_low) {
+                    if !strings.contains(s) {
                         return Err(format!(
                             "rewritten prompt dropped required string literal `{s}`"
                         ));
@@ -380,8 +418,7 @@ impl SqlPromptLexemeScanner {
         for lit in &contract.forbidden_literals {
             match lit {
                 SqlLiteralToken::Text(s) => {
-                    let s_low = s.to_lowercase();
-                    if !s_low.is_empty() && lower_text.contains(&s_low) {
+                    if !s.is_empty() && strings.contains(s) {
                         return Err(format!(
                             "rewritten prompt leaked withheld string literal `{s}`"
                         ));
@@ -445,6 +482,18 @@ mod tests {
         assert!(tokens.contains("tx_jwzpnr"));
         assert!(tokens.contains("références"));
         assert!(tokens.contains("cx_gbkspg"));
+    }
+
+    #[test]
+    fn synthesis_and_validation_decode_complete_quoted_values() {
+        let sql = "SELECT \"O'Brien\" FROM t WHERE surname = 'O''Brien' AND region = 'north-east'";
+        let literals: Vec<_> = SqlPromptLexemeScanner::sql_text_literals(sql).map(SqlLiteralToken::text).collect();
+        assert_eq!(literals, [SqlLiteralToken::text("O'Brien"), SqlLiteralToken::text("north-east")]);
+        let contract = PromptContract { required_literals: literals, forbidden_literals: vec![SqlLiteralToken::text("north")], ..Default::default() };
+        for (text, valid) in [("Don't omit 'O''Brien' in 'north-east'.", true),
+            ("Use 'O''Brien Jr.' in 'north-east'.", false), ("Use 'O''Brien' in 'north-east' or 'north'.", false)] {
+            assert_eq!(SqlPromptLexemeScanner::verify_prompt_contract(&contract, text).is_ok(), valid);
+        }
     }
 
     #[test]

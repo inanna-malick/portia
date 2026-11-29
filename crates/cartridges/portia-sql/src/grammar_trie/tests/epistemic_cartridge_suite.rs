@@ -121,6 +121,49 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
 }
 
 #[test]
+fn catalog_count_rollover_preserves_preview_page_and_witness() {
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page};
+    let next = "b".repeat(32_500);
+    for width in [216, 217, 235] {
+        let col = "x".repeat(width);
+        let mut previous = None;
+        for count in [9, 10] {
+            let mut first = TableSchema::new("a", vec![col_new(&col, "TEXT", false)]);
+            first.row_count = count;
+            let schemas = [first, TableSchema::new(&next, vec![])];
+            let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+            let entries = witnessed_catalog_page(&page, &schemas, None, None, None).unwrap();
+            if width == 235 && count == 10 {
+                let saved = format!("-- a (9 rows, cols: {col})\n-- (showing 1..1 of 2 tables; SHOW TABLES OFFSET 1;)");
+                assert_eq!(witnessed_catalog_page(&saved, &schemas, None, None, None).unwrap()[0].preview_columns, [col.as_str()]);
+            }
+            let expected_cols = if width == 216 { vec![col.as_str()] } else { vec![] };
+            assert_eq!(entries[0].preview_columns, expected_cols);
+            assert_eq!(entries.iter().map(|entry| &entry.schema.table_name).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
+            assert_eq!(more, width == 216);
+            assert_eq!(entries.len(), if more { 1 } else { 2 });
+            let normalized = page.replace(&format!("({count} rows"), "(? rows");
+            if let Some(prior) = previous.replace(normalized.clone()) { assert_eq!(normalized, prior); }
+        }
+    }
+}
+
+#[test]
+fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page, LiveSqlSessionDriver};
+    let driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parent(\"x\ny\" INTEGER PRIMARY KEY);
+        CREATE TABLE items(\"a\nb\" INTEGER PRIMARY KEY, \"a\\nb\" TEXT, \"not\rcopyable\" TEXT,
+            \"child\nkey\" INTEGER REFERENCES parent(\"x\ny\"));").unwrap();
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+    assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb")"#);
+    let entries = witnessed_catalog_page(&page, &schemas, None, None, None).unwrap();
+    assert!(entries[0].keys_visible);
+    assert_eq!(entries[0].preview_columns, [r"a\nb"]);
+    assert!(witnessed_catalog_page(&page.replace("pk: E", "pk: "), &schemas, None, None, None).is_none());
+}
+
+#[test]
 fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
     use crate::schema::RelationKind;
     use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_entries, MAX_WIRE_PROBE_BYTES};
@@ -130,6 +173,7 @@ fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
             col_new("first_col", "TEXT", false), col_new(&tail, "TEXT", false)]).with_relation_kind(kind);
         let (page, _, _) = render_show_tables_catalog_sql_paged(std::slice::from_ref(&schema), None, None, None).unwrap();
         let entries = witnessed_catalog_entries(&page, std::slice::from_ref(&schema));
+        assert!(witnessed_catalog_entries("-- items", std::slice::from_ref(&schema)).is_empty());
         assert_eq!(entries.len(), 1);
         if kind == RelationKind::View {
             assert_eq!(page, "-- items (view)");

@@ -127,6 +127,24 @@ fn catalog_discloses_only_listed_columns_without_probing_relations() {
         assert!(!ledger.disclosed_identifiers_lower.contains(&long));
         assert!(!ledger.is_table_probed("supply") && !ledger.is_table_probed("cargo"));
     }
+    for (body, preview) in [("-- cargo (view)\n-- supply (97 rows, pk: supply_id)", false),
+        ("-- cargo (view, cols: paint_code)\n-- supply (97 rows, pk: supply_id, cols: crate_color, +1 more)", true)] {
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire);
+        let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, db).unwrap();
+        for name in ["supply", "supply_id", "cargo"] { assert!(ledger.disclosed_identifiers_lower.contains(name)); }
+        for name in ["paint_code", "crate_color"] { assert_eq!(ledger.disclosed_identifiers_lower.contains(name), preview); }
+        assert!(!ledger.disclosed_identifiers_lower.contains(&long) && ledger.session_probed_tables.is_empty());
+    }
+    let bare = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, "-- supply");
+    let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &bare);
+    for (room, commandless) in [(PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }, false),
+        (PublicRoomEvidence::LegacyObservation(bare.into_string()), true)] {
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, std::slice::from_ref(&room), db).unwrap();
+        assert_eq!(ledger.disclosed_identifiers_lower.contains("supply"), commandless);
+        assert!(!ledger.disclosed_identifiers_lower.contains("supply_id") && ledger.session_probed_tables.is_empty());
+    }
 }
 
 #[test]
@@ -198,6 +216,16 @@ fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts(
         let history = [room];
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
         assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
+    }
+    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id));").unwrap();
+    let old = "-- table: pairs (17 rows)\nCREATE TABLE pairs (\n  left_id INTEGER NOT NULL,  -- range: 1..2 (2 distinct)\n  right_id INTEGER NOT NULL,\n  PRIMARY KEY (right_id, left_id)\n);";
+    for (body, valid) in [(old.to_owned(), true), (old.replace("left_id INTEGER", "other INTEGER"), false), (old.trim_end_matches(';').into(), false)] {
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body);
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, "DESCRIBE pairs;"), &wire);
+        let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert_eq!(ledger.is_table_probed("pairs"), valid);
+        assert_eq!(ledger.disclosed_identifiers_lower.contains("left_id"), valid);
     }
 }
 

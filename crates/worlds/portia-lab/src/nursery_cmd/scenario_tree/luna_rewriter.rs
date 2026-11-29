@@ -585,30 +585,24 @@ pub fn rewrite_single_scenario_node(
     rewrite_with_shared_prose(transport, model_label, world, node, ancestor_prompts, &[], &BTreeSet::new())
 }
 
-fn mentions_literal(prose: &str, literal: &SqlLiteralToken) -> bool {
+fn mentions_literal(tokens: &BTreeSet<SqlLiteralToken>, literal: &SqlLiteralToken) -> bool {
     match literal {
-        SqlLiteralToken::SignedNumber(value) => !SqlPromptLexemeScanner::extract_normalized_numbers(value)
-            .is_disjoint(&SqlPromptLexemeScanner::extract_normalized_numbers(prose)),
-        SqlLiteralToken::Text(value) => {
-            let text = prose.to_lowercase();
-            let value = value.to_lowercase();
-            let word = SqlPromptLexemeScanner::is_word_script_char;
-            !value.is_empty() && text.match_indices(&value).any(|(start, matched)| {
-                !text[..start].chars().next_back().is_some_and(word)
-                    && !text[start + matched.len()..].chars().next().is_some_and(word)
-            })
-        }
+        SqlLiteralToken::SignedNumber(value) => SqlPromptLexemeScanner::extract_normalized_numbers(value)
+            .into_iter().any(|n| tokens.contains(&SqlLiteralToken::SignedNumber(n))),
+        SqlLiteralToken::Text(value) => tokens.contains(&SqlLiteralToken::text(value.to_lowercase())),
     }
 }
 
 fn stale_literals<'a>(ancestors: impl Iterator<Item = &'a PromptContract>, current: &PromptContract, canonical: &str) -> BTreeSet<SqlLiteralToken> {
+    let allowed = SqlPromptLexemeScanner::explicit_prompt_literals(canonical);
     ancestors.flat_map(|contract| &contract.required_literals)
-        .filter(|lit| !current.required_literals.contains(lit) && !mentions_literal(canonical, lit))
+        .filter(|lit| !current.required_literals.contains(lit) && !mentions_literal(&allowed, lit))
         .cloned().collect()
 }
 
 fn reject_ancestor_bleed(stale: &BTreeSet<SqlLiteralToken>, utterance: &str) -> Result<()> {
-    if let Some(literal) = stale.iter().find(|lit| mentions_literal(utterance, lit)) {
+    let tokens = SqlPromptLexemeScanner::explicit_prompt_literals(utterance);
+    if let Some(literal) = stale.iter().find(|lit| mentions_literal(&tokens, lit)) {
         bail!("rewritten utterance leaked ancestor filter literal {literal:?}");
     }
     Ok(())
@@ -663,7 +657,10 @@ fn rewrite_with_shared_prose(
             Ok(valid) => return Ok(valid),
             Err(err) => {
                 if attempt + 1 < 3 {
-                    let contract_remind = format_contract_preservation_block(node);
+                    let mut contract_remind = format_contract_preservation_block(node);
+                    if !stale.is_empty() {
+                        contract_remind.push_str("\nOmit filters from prior turns unless they are part of the current request.");
+                    }
                     let retry_guidance = if node.session.channel.is_subagent() {
                         format!(
                             "Return a concise English parent-agent subagent task delegation as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical commission, preserve every required ASCII identifier and exact literal verbatim (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey all disclosure rules.\n{contract_remind}"
@@ -880,12 +877,13 @@ mod ancestor_literal_tests {
     #[test]
     fn ancestor_filter_is_token_exact_and_allows_current_literals() {
         let ancestor = PromptContract { required_literals: vec![SqlLiteralToken::text("old group"),
+            SqlLiteralToken::text("O'Brien"), SqlLiteralToken::text("active"), SqlLiteralToken::text("north"),
             SqlLiteralToken::int(-17), SqlLiteralToken::int(5), SqlLiteralToken::text("shared-tag")], ..Default::default() };
         let child = PromptContract { required_literals: vec![SqlLiteralToken::text("shared-tag")], ..Default::default() };
-        let stale = stale_literals([&ancestor].into_iter(), &child, "please return 5 entries");
-        assert_eq!(stale.len(), 2);
-        assert!(reject_ancestor_bleed(&stale, "Return 5 'shared-tag' entries, not 17 or -177 old groups.").is_ok());
-        for candidate in ["Use 'Old Group' again.", "Filter to −17,0 again."] {
+        let stale = stale_literals([&ancestor].into_iter(), &child, "please return 5 active entries in 'north-east'");
+        assert_eq!(stale.len(), 5);
+        assert!(reject_ancestor_bleed(&stale, "Return 5 active 'shared-tag' entries in 'north-east', not 17 or -177 old groups.").is_ok());
+        for candidate in ["Use 'Old Group' again.", "Filter to −17,0 again.", "Don't use 'O''Brien'.", "Use 'active'.", "Count 'north-east' and 'north'."] {
             assert!(reject_ancestor_bleed(&stale, candidate).is_err());
         }
     }
@@ -897,11 +895,13 @@ mod ancestor_literal_tests {
         #[derive(Clone)]
         struct LeakThenRepair { attempts: Arc<AtomicUsize> }
         impl ChatCompletionTransport for LeakThenRepair {
-            fn complete_chat(&mut self, _: &ChatCompletionRequest) -> Result<String> {
-                let utterance = match self.attempts.fetch_add(1, Ordering::Relaxed) {
-                    0 => "Please count the 'retired-cohort' entries.",
-                    1 => "Please count entries in group 93457.",
-                    _ => "Please count all entries.",
+            fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt > 0 { assert!(req.messages.last().unwrap().content.contains("Omit filters from prior turns")); }
+                let utterance = match attempt {
+                    0 => "Please count entries in 'north-east' and 'north'.",
+                    1 => "Please count entries in 'north-east' in group 93457.",
+                    _ => "Please count entries in 'north-east'.",
                 };
                 Ok(json!({"utterance": utterance}).to_string())
             }
@@ -911,13 +911,13 @@ mod ancestor_literal_tests {
             seed: 0x51A6_1E77, branch_factor: 3, max_depth: 2, max_total_nodes: 16, blind_schema: false }.materialize();
         let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
         let parent = tree.nodes[child].parent_node_id().unwrap();
-        tree.nodes[parent].prompt_contract.required_literals = vec![SqlLiteralToken::text("retired-cohort"), SqlLiteralToken::int(93457)];
-        tree.nodes[child].prompt_contract = PromptContract::default();
-        tree.nodes[child].canonical_spec = Some("Count all entries.".into());
+        tree.nodes[parent].prompt_contract.required_literals = vec![SqlLiteralToken::text("north"), SqlLiteralToken::int(93457)];
+        tree.nodes[child].prompt_contract = PromptContract { required_literals: vec![SqlLiteralToken::text("north-east")], ..Default::default() };
+        tree.nodes[child].canonical_spec = Some("Count entries in 'north-east'.".into());
         let attempts = Arc::new(AtomicUsize::new(0));
         let transport = SharedRewriteTransport::new(LeakThenRepair { attempts: Arc::clone(&attempts) }, "mock");
         let (rewritten, _) = rewrite_scenario_branch_tree(&tree, Some(&BTreeSet::from([child])), &transport, 1).unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
-        assert_eq!(rewritten.nodes[child].user_prompt, "Please count all entries.");
+        assert_eq!(rewritten.nodes[child].user_prompt, "Please count entries in 'north-east'.");
     }
 }
