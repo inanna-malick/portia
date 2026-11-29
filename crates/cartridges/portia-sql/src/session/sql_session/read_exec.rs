@@ -37,7 +37,32 @@ impl LiveSqlSessionDriver {
             }
         };
 
-        match bind_sql_for_dialect(sql, dialect, Some(&schemas)) {
+        let probed_only: Vec<_>;
+        let bind_schemas: &[crate::schema::TableSchema] =
+            if self.read_grammar_tier == crate::ReadGrammarTier::AnalyticalWithCteAndAliases {
+                probed_only = schemas
+                    .iter()
+                    .filter(|s| {
+                        self.probed_table_names
+                            .contains(&self.dialect_table_name(&s.table_name))
+                    })
+                    .cloned()
+                    .collect();
+                if probed_only.is_empty() {
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Read,
+                        "Mode::Read requires at least one probed table schema before analytical queries"
+                            .into(),
+                        None,
+                    );
+                }
+                &probed_only
+            } else {
+                &schemas
+            };
+
+        match bind_sql_for_dialect(sql, dialect, Some(bind_schemas)) {
             Ok(BoundSqlStatement::Read(_)) => {}
             Ok(BoundSqlStatement::Probe(_)) => {
                 return self.fail_obs(

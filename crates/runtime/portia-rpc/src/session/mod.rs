@@ -78,7 +78,7 @@ impl ManagedSqlSession {
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
         let max_turns = args.max_turns.unwrap_or(64).max(1);
 
-        let driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
+        let mut driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
         let model_source = match args
             .model
@@ -147,12 +147,13 @@ impl ManagedSqlSession {
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer.get()));
         }
-        let model_scale = ModelScaleSpec::resolve(
-            worker
-                .provenance
-                .resolved_model_family
-                .as_deref()
-                .unwrap_or(&worker_model_id),
+        let resolved_family = worker
+            .provenance
+            .resolved_model_family
+            .as_deref()
+            .unwrap_or(&worker_model_id);
+        driver.configure_for_model(resolved_family);
+        let model_scale = ModelScaleSpec::resolve(resolved_family,
             worker
                 .provenance
                 .cartridge_path

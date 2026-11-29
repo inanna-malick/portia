@@ -16,9 +16,9 @@ mod tests;
 pub use crate::schema::{ColumnSchema, TableSchema};
 
 pub use cartridge::{
-    compile_epistemic_span_grammar, sealed_mode_empty_payload_spec, CatalogDiscovery,
-    DiscoveryPhase, EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation,
-    SessionMutability,
+    compile_epistemic_span_grammar, compile_epistemic_span_grammar_with_tier,
+    sealed_mode_empty_payload_spec, CatalogDiscovery, DiscoveryPhase, EpistemicPhaseState,
+    EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability,
 };
 pub use catalog_bridge::{
     inspect_all_table_schemas, inspect_table_schema,

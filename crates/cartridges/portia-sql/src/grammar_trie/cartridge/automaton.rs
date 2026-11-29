@@ -8,7 +8,10 @@ use portia_core::{PriorReadState, ResultPayload, ResultWireCommit, WriteConfirmS
 
 use crate::schema::TableSchema;
 
-pub use super::span_grammar::{compile_epistemic_span_grammar, sealed_mode_empty_payload_spec};
+pub use super::span_grammar::{
+    compile_epistemic_span_grammar, compile_epistemic_span_grammar_with_tier,
+    sealed_mode_empty_payload_spec,
+};
 
 /// Causal discovery lattice: an undiscovered catalog provably has zero probed schemas, so
 /// "catalog not discovered, yet schemas probed" is not representable.

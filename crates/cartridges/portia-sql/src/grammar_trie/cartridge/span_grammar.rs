@@ -5,7 +5,8 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::EpistemicSqlGrammarCartridge;
 use crate::grammar_trie::lark::{
-    compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
+    compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas_with_tier,
+    ReadGrammarTier,
 };
 
 const TERMINAL_TO_USER_PROSE_LARK: &str = concat!(
@@ -41,6 +42,15 @@ pub fn sealed_mode_empty_payload_spec(mode: Mode) -> GrammarCartridgeSpec {
 pub fn compile_epistemic_span_grammar(
     cart: &EpistemicSqlGrammarCartridge<'_>,
     mode: Mode,
+) -> Result<GrammarCartridgeSpec> {
+    compile_epistemic_span_grammar_with_tier(cart, mode, ReadGrammarTier::StrictContextFree)
+}
+
+/// Compile the `llguidance` [`GrammarCartridgeSpec`] for `cart` under `mode` and `read_tier`.
+pub fn compile_epistemic_span_grammar_with_tier(
+    cart: &EpistemicSqlGrammarCartridge<'_>,
+    mode: Mode,
+    read_tier: ReadGrammarTier,
 ) -> Result<GrammarCartridgeSpec> {
     match mode {
         Mode::Probe => {
@@ -144,13 +154,18 @@ pub fn compile_epistemic_span_grammar(
             } else {
                 (&[][..], None)
             };
-            Ok(specialize_portable_lark_for_schemas(
+            Ok(specialize_portable_lark_for_schemas_with_tier(
                 cart.probed_schemas(),
                 start_rule,
                 mode,
                 cart.dialect,
                 epoch_reads,
                 required_unread.as_ref(),
+                if mode == Mode::Read {
+                    read_tier
+                } else {
+                    ReadGrammarTier::StrictContextFree
+                },
             ))
         }
         Mode::Ask => {

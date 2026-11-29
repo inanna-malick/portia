@@ -486,7 +486,7 @@ where
     Some((terminal_name.to_string(), Some(term_def)))
 }
 
-pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
+fn specialize_portable_lark_for_schemas(
     schemas: &[TableSchema],
     start_rule: &str,
     empty_fallback_mode: portia_core::Mode,
