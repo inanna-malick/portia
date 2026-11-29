@@ -119,7 +119,6 @@ impl LiveSqlSessionDriver {
                         operator_note: note,
                     } if !note.trim().is_empty() => {
                         self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
-                        self.task.record_rejected_write(self.db_version, sql);
                         self.task.ask_latch.on_db_step();
                         self.task.observations.reset_read_saturation();
                         return DriverObservation::ok_write_revised(
