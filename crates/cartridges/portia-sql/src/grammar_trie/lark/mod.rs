@@ -1,5 +1,9 @@
 //! Portable ANSI SQL Lark specialization, 3-dialect reserved keywords, and programmatic schema-parameterized DML lowering.
 
+#[cfg(test)]
+#[path = "../../../build.rs"]
+mod build_verification;
+
 mod dml_builder;
 mod keywords_and_idents;
 mod numeric_exprs;

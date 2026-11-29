@@ -52,6 +52,9 @@ pub enum TraceVerdict {
         max_step_micros: u64,
         total_micros: u64,
         max_step_items: usize,
+        /// Zero-based mask step and token ID of the first item peak, if any mask ran.
+        #[serde(default)]
+        peak_item_locus: Option<(usize, u32)>,
         max_lexer_cost: u64,
     },
     /// A token at `step_index` was disallowed by the grammar's token bitmask (or matcher already stopped).
@@ -120,9 +123,11 @@ pub enum GrammarHarnessError {
         budget_micros: u64,
     },
 
-    #[error("step mask used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
+    #[error("step {step_index}, token {token_id} used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
     StepItemCeilingExceeded {
         input: String,
+        step_index: usize,
+        token_id: u32,
         actual_items: usize,
         max_allowed_items: usize,
     },
@@ -139,6 +144,8 @@ pub struct TokenizerHarness {
 pub struct GrammarVerifier {
     harness: TokenizerHarness,
     grammar: GrammarUnderTest,
-    canonical: llguidance::Matcher,
-    unforced: llguidance::Matcher,
+    factory: llguidance::ParserFactory,
+    canonical_init: llguidance::api::GrammarInit,
+    canonical: llguidance::TokenParser,
+    unforced: llguidance::TokenParser,
 }

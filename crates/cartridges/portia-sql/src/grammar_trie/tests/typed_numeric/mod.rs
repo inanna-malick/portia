@@ -130,12 +130,26 @@ fn fermentation_schema() -> Vec<TableSchema> {
 
 #[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
+    let tokenizer = cached_qwen35_tokenizer().expect(
+        "Qwen headroom gate requires tokenizer.json: run `hf download Qwen/Qwen3.5-0.8B-Base tokenizer.json` or set HF_HUB_CACHE to the populated hub cache",
+    );
+    check_wide_projections(
+        tokenizer,
+        &[(16, 12, false), (20, 15, false), (16, 12, true)],
+    );
+}
+
+#[test]
+fn projection_aliases_under_synthetic_masks() {
+    check_wide_projections(synthetic_sql_tokenizer(), &[(2, 3, false)]);
+}
+
+fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, bool)]) {
     const ITEM_CEILING: usize = 35_000;
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
-    let tokenizer = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
     let alias_token = tokenizer.tokenize_str(" AS");
     assert_eq!(alias_token.len(), 1);
-    for (tables, columns, shared) in [(16, 12, false), (20, 15, false), (16, 12, true)] {
+    for &(tables, columns, shared) in shapes {
         let schemas: Vec<_> = (0..tables)
             .map(|table| {
                 TableSchema::new(
@@ -154,6 +168,7 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
             ReadGrammarTier::StrictContextFree,
             ReadGrammarTier::AnalyticalWithCteAndAliases,
         ] {
+            let case = format!("{tables}x{columns} shared={shared} {tier:?}");
             let grammar = specialize_portable_lark_for_schemas_with_tier(
                 &schemas,
                 "start: select_stmt \";\"",
@@ -167,7 +182,7 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 tokenizer.clone(),
                 GrammarUnderTest::Lark(extract_lark(grammar)),
             )
-            .unwrap();
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
             if shared {
                 for sql in [
                     "SELECT tab_0.id AS source_id FROM tab_0;",
@@ -178,8 +193,8 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                     assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
                     let verdict = verifier
                         .verify_str_with_item_ceiling(sql, ITEM_CEILING)
-                        .unwrap();
-                    assert!(verdict.is_accepted(), "{tier:?}: {sql}: {verdict:?}");
+                        .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
+                    assert!(verdict.is_accepted(), "{case}: {sql}: {verdict:?}");
                 }
                 continue;
             }
@@ -205,7 +220,7 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 } else {
                     verifier.verify_string_greedy(&sql)
                 }
-                .unwrap();
+                .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
                 assert_eq!(
                     verdict.is_accepted(),
                     accepted,

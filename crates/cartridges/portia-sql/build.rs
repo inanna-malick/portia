@@ -2,7 +2,6 @@ use llguidance::{
     api::{GrammarInit, ParserLimits, TopLevelGrammar},
     Logger,
 };
-use std::{env, fs, path::Path};
 
 const CORE: &str = "../../../grammars/portable_sql_expr_core.lark";
 
@@ -29,19 +28,32 @@ subq_sc_cmp: subq_sc_add
 subq_sc_flat_atom: column_name
 "#;
 
-fn main() {
-    println!("cargo:rerun-if-changed={CORE}");
-    let manifest = env::var_os("CARGO_MANIFEST_DIR").expect("missing Cargo manifest directory");
-    let core = fs::read_to_string(Path::new(&manifest).join(CORE))
-        .unwrap_or_else(|err| panic!("cannot read {CORE}: {err}"));
+fn declaration_name(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches('!').trim_start_matches('?');
+    let end = line.find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))?;
+    let (name, tail) = line.split_at(end);
+    let tail = tail.trim_start();
+    let has_attributes = tail.starts_with('[')
+        && tail
+            .match_indices(']')
+            .any(|(end, _)| tail[end + 1..].trim_start().starts_with(':'));
+    (!name.is_empty() && (tail.starts_with(':') || has_attributes)).then_some(name)
+}
+
+fn verify_core(core: &str) {
     let mut full_lark = format!("{core}\n{SCHEMA_STUBS}\nstart: select_stmt");
-    for line in core.lines().map(str::trim) {
+    for (index, line) in core.lines().map(str::trim).enumerate() {
         if line.is_empty() || line.starts_with(['%', '|', '#']) || line.starts_with("//") {
             continue;
         }
-        let (name, _) = line.split_once(':').expect("expected a core declaration");
+        let name = declaration_name(line).unwrap_or_else(|| {
+            panic!(
+                "{CORE}:{}: expected a one-line declaration header",
+                index + 1
+            )
+        });
         full_lark.push_str(" | ");
-        full_lark.push_str(name.trim());
+        full_lark.push_str(name);
     }
     GrammarInit::Serialized(TopLevelGrammar::from_lark(full_lark))
         .to_cgrammar(
@@ -51,4 +63,30 @@ fn main() {
             vec![],
         )
         .unwrap_or_else(|err| panic!("invalid {CORE}: {err:#}"));
+}
+
+#[cfg(not(test))]
+fn main() {
+    use std::{env, fs, path::Path};
+    println!("cargo:rerun-if-changed={CORE}");
+    let manifest = env::var_os("CARGO_MANIFEST_DIR").expect("missing Cargo manifest directory");
+    let core = fs::read_to_string(Path::new(&manifest).join(CORE))
+        .unwrap_or_else(|err| panic!("cannot read {CORE}: {err}"));
+    verify_core(&core);
+}
+
+#[cfg(test)]
+#[test]
+fn verify_unreachable_declarations_with_attributes() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    verify_core(&format!("{core}\norphan[capture] : having_expr"));
+    for invalid in ["missing_symbol", "/[abc/", "(having_expr"] {
+        assert!(
+            std::panic::catch_unwind(|| verify_core(&format!(
+                "{core}\norphan[capture]: {invalid}"
+            )))
+            .is_err(),
+            "accepted {invalid}"
+        );
+    }
 }

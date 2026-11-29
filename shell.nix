@@ -34,6 +34,7 @@ pkgs.mkShell {
     pkgs.libclang
     pkgs.python3
     pkgs.uv
+    pkgs.git
     pkgs.jujutsu
     pkgs.ripgrep
     pkgs.fd
@@ -74,28 +75,51 @@ pkgs.mkShell {
     fi
 
     if [ -f pyproject.toml ] && [ -f uv.lock ]; then
-      LOCK_HASH="$(cksum uv.lock | awk '{print $1 "-" $2}')"
-      venv="$PWD/.venv"
+      lock_hash() { sha256sum < uv.lock | cut -d' ' -f1; }
+      LOCK_HASH="$(lock_hash)"
+      uv lock --check --python "${pkgs.python3}/bin/python3" || exit 1
+      generation="${builtins.baseNameOf (toString pkgs.python3)}-$LOCK_HASH"
+      pool="''${XDG_CACHE_HOME:-$HOME/.cache}/portia-venvs"
+      if common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
+          common_dir="$(realpath "$common_dir")" && [[ "$common_dir" != *:* ]]; then
+        pool="$common_dir/portia-venvs"
+      fi
+      mkdir -p "$pool" || exit 1
+      pool="$(realpath "$pool")" || exit 1
+      [[ "$pool" != *:* ]] || { echo "PORTIA: venv cache path cannot contain ':' ($pool)" >&2; exit 1; }
+      venv="$pool/$generation"
       valid_venv() {
-        [ -x "$1/bin/python" ] && [ -f "$1/.portia_uv_lock_stamp" ] &&
+        [[ "$1" != *:* && "$1" == */portia-venvs/"$generation" ]] &&
+          [ -x "$1/bin/python" ] && [ -f "$1/.portia_uv_lock_stamp" ] &&
           [ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]
       }
       if ! valid_venv "$venv"; then
         while IFS= read -r -d "" field; do
-          if [[ "$field" == 'worktree '* ]] && valid_venv "''${field#worktree }/.venv"; then
-            venv="''${field#worktree }/.venv"
+          [[ "$field" == 'worktree '* && "$field" != *:* ]] || continue
+          candidate="$(realpath -e "''${field#worktree }/.venv" 2>/dev/null)" || continue
+          if valid_venv "$candidate"; then
+            venv="$candidate"
             break
           fi
         done < <(git worktree list --porcelain -z 2>/dev/null)
         if ! valid_venv "$venv"; then
-          echo "[portia nix-shell] Syncing pinned Python environment (.venv) from uv.lock..."
-          UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python "${pkgs.python3}/bin/python3" || exit 1
-          echo "$LOCK_HASH" > "$venv/.portia_uv_lock_stamp"
+          (
+            ${if pkgs.stdenv.isLinux then pkgs.util-linux else pkgs.flock}/bin/flock -x 9 || exit 1
+            valid_venv "$venv" && exit 0
+            if [ -e "$venv/.portia_uv_lock_stamp" ]; then
+              echo "PORTIA: damaged published environment: $venv" >&2; exit 1
+            fi
+            echo "[portia nix-shell] Creating pinned Python environment: $venv"
+            UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python "${pkgs.python3}/bin/python3" || exit 1
+            [ "$(lock_hash)" = "$LOCK_HASH" ] && [ -x "$venv/bin/python" ] &&
+              printf '%s\n' "$LOCK_HASH" > "$venv/.stamp.tmp" &&
+              mv "$venv/.stamp.tmp" "$venv/.portia_uv_lock_stamp"
+          ) 9>"$venv.lock" || exit 1
         fi
       fi
       export PORTIA_PYTHON="$venv/bin/python"
       export VIRTUAL_ENV="$venv"
-      export PATH="$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$venv/bin:$PATH"
+      export PATH="$venv/bin:$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$PATH"
       export PYTHONPATH="$PWD/scripts:''${PYTHONPATH:-}"
     fi
 

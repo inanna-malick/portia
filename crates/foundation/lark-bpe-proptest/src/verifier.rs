@@ -2,7 +2,7 @@ use crate::tokenizer::{is_eos_token, is_ordinary_payload_token};
 use crate::*;
 use llguidance::{
     api::{GrammarInit, TopLevelGrammar},
-    Matcher, ParserFactory,
+    Logger, Matcher, ParserFactory, TokenParser,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -33,7 +33,10 @@ fn strict_schema(schema_value: &serde_json::Value) -> Result<()> {
                 strict_schema(child)?;
             }
         }
-        _ => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
     Ok(())
 }
@@ -53,6 +56,7 @@ struct Stats {
     max: u64,
     total: u64,
     max_step_items: usize,
+    peak_item_locus: Option<(usize, u32)>,
     max_lexer_cost: u64,
 }
 struct Trace {
@@ -63,7 +67,7 @@ struct Trace {
 impl GrammarVerifier {
     /// Compile both production and tokenization-invariance modes eagerly.
     pub fn new(harness: TokenizerHarness, grammar: GrammarUnderTest) -> Result<Self> {
-        let compiled = catch_unwind(AssertUnwindSafe(|| -> Result<(Matcher, Matcher)> {
+        catch_unwind(AssertUnwindSafe(|| {
             let top_level = match &grammar {
                 GrammarUnderTest::Lark(source) => TopLevelGrammar::from_lark(source.clone()),
                 GrammarUnderTest::Regex(pattern) => {
@@ -88,24 +92,24 @@ impl GrammarVerifier {
                 .to_internal(Some(harness.tok_env().clone()), factory.limits().clone())
                 .map_err(invalid)?;
             lexer.no_forcing = false;
-            let canonical = Matcher::new(factory.create_parser_from_init_default(
-                GrammarInit::Internal(grammar_ir.clone(), lexer.clone()),
-            ));
-            healthy(&canonical)?;
+            let canonical_init = GrammarInit::Internal(grammar_ir.clone(), lexer.clone());
+            let canonical = factory
+                .create_parser_from_init_default(canonical_init.clone())
+                .map_err(invalid)?;
             lexer.no_forcing = true;
-            let unforced = Matcher::new(
-                factory.create_parser_from_init_default(GrammarInit::Internal(grammar_ir, lexer)),
-            );
-            healthy(&unforced)?;
-            Ok((canonical, unforced))
+            let unforced = factory
+                .create_parser_from_init_default(GrammarInit::Internal(grammar_ir, lexer))
+                .map_err(invalid)?;
+            Ok(Self {
+                harness,
+                grammar,
+                factory,
+                canonical_init,
+                canonical,
+                unforced,
+            })
         }))
-        .map_err(|_| invalid("grammar compilation panicked"))??;
-        Ok(Self {
-            harness,
-            grammar,
-            canonical: compiled.0,
-            unforced: compiled.1,
-        })
+        .map_err(|_| invalid("grammar compilation panicked"))?
     }
     /// Tokenizer used by both verification modes.
     #[must_use]
@@ -119,7 +123,7 @@ impl GrammarVerifier {
     }
 
     pub(crate) fn clone_canonical_matcher(&self) -> Matcher {
-        self.canonical.deep_clone()
+        Matcher::new(Ok(self.canonical.deep_clone()))
     }
 
     pub(crate) fn check_matcher_healthy(matcher: &Matcher) -> Result<()> {
@@ -136,71 +140,127 @@ impl GrammarVerifier {
         canonical: bool,
         duration: &mut impl FnMut(u64) -> u64,
     ) -> Result<Trace> {
-        let mut matcher = if canonical {
+        let parser = if canonical {
             self.canonical.deep_clone()
         } else {
             self.unforced.deep_clone()
         };
-        let trie = self.harness.tok_env().tok_trie();
-        let mut stats = Stats::default();
-        let mut ended = false;
-        for (step_index, &token_id) in tokens.iter().enumerate() {
-            let rejected = || TraceVerdict::MaskRejectedAtStep {
-                step_index,
-                token_id,
-                token_bytes: if (token_id as usize) < trie.vocab_size() {
-                    trie.token(token_id).to_vec()
+        self.trace_parser(parser, tokens, None, duration)
+    }
+
+    fn trace_parser(
+        &self,
+        mut parser: TokenParser,
+        tokens: &[u32],
+        ceiling: Option<(&str, usize)>,
+        duration: &mut impl FnMut(u64) -> u64,
+    ) -> Result<Trace> {
+        catch_unwind(AssertUnwindSafe(|| {
+            parser.start_without_prompt();
+            let trie = self.harness.tok_env().tok_trie();
+            let mut stats = Stats::default();
+            let mut ended = false;
+            for (step_index, &token_id) in tokens.iter().enumerate() {
+                let rejected = || TraceVerdict::MaskRejectedAtStep {
+                    step_index,
+                    token_id,
+                    token_bytes: if (token_id as usize) < trie.vocab_size() {
+                        trie.token(token_id).to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                };
+                if ended || parser.stopped() {
+                    if !ended && is_eos_token(trie, token_id) {
+                        ended = true;
+                        continue;
+                    }
+                    return Ok(Trace {
+                        verdict: rejected(),
+                        stats,
+                    });
+                }
+                let before = parser.parser_stats().clone();
+                let start = Instant::now();
+                let mask = parser.compute_mask();
+                let elapsed_micros =
+                    duration(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                let step = parser.parser_stats().delta(&before);
+                let bias = parser.last_step_stats();
+                let items = step.all_items.max(bias.all_items);
+                if stats.peak_item_locus.is_none() || items > stats.max_step_items {
+                    stats.peak_item_locus = Some((step_index, token_id));
+                    stats.max_step_items = items;
+                }
+                stats.max_lexer_cost = stats
+                    .max_lexer_cost
+                    .max(step.lexer_cost)
+                    .max(bias.lexer_cost);
+                if let Some((input, max_allowed_items)) = ceiling {
+                    if items > max_allowed_items {
+                        return Err(GrammarHarnessError::StepItemCeilingExceeded {
+                            input: input.to_owned(),
+                            step_index,
+                            token_id,
+                            actual_items: items,
+                            max_allowed_items,
+                        });
+                    }
+                }
+                let step_error =
+                    |err: String| invalid(format!("step {step_index}, token {token_id}: {err}"));
+                if let Some(err) = parser.parser.get_error() {
+                    return Err(step_error(err.message()));
+                }
+                let mask = mask.map_err(|err| step_error(err.to_string()))?;
+                stats.calls += 1;
+                stats.max = stats.max.max(elapsed_micros);
+                stats.total = stats.total.saturating_add(elapsed_micros);
+                if token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
+                    return Ok(Trace {
+                        verdict: rejected(),
+                        stats,
+                    });
+                }
+                if is_eos_token(trie, token_id) {
+                    ended = true;
                 } else {
-                    Vec::new()
-                },
-            };
-            if ended {
-                return Ok(Trace {
-                    verdict: rejected(),
-                    stats,
-                });
+                    if parser
+                        .consume_token(token_id)
+                        .map_err(|err| step_error(err.to_string()))?
+                        != 0
+                    {
+                        return Err(step_error("unexpected backtracking".into()));
+                    }
+                    parser
+                        .check_stop()
+                        .map_err(|err| step_error(err.to_string()))?;
+                    if !parser.stop_reason().is_ok() {
+                        return Err(step_error(parser.stop_reason().to_string()));
+                    }
+                }
             }
-            healthy(&matcher)?;
-            let start = Instant::now();
-            let mask = matcher.compute_mask_or_eos().map_err(invalid)?;
-            let elapsed_micros = duration(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
-            let step = matcher.last_step_stats().map_err(invalid)?;
-            stats.max_step_items = stats.max_step_items.max(step.all_items);
-            stats.max_lexer_cost = stats.max_lexer_cost.max(step.lexer_cost);
-            stats.calls += 1;
-            stats.max = stats.max.max(elapsed_micros);
-            stats.total = stats.total.saturating_add(elapsed_micros);
-            healthy(&matcher)?;
-            if token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
-                return Ok(Trace {
-                    verdict: rejected(),
-                    stats,
-                });
+            let accepted = ended || parser.is_accepting();
+            if let Some(err) = parser.parser.get_error() {
+                return Err(invalid(err.message()));
             }
-            if is_eos_token(trie, token_id) {
-                ended = true;
+            let verdict = if accepted {
+                TraceVerdict::Accepted {
+                    steps: stats.calls,
+                    max_step_micros: stats.max,
+                    total_micros: stats.total,
+                    max_step_items: stats.max_step_items,
+                    peak_item_locus: stats.peak_item_locus,
+                    max_lexer_cost: stats.max_lexer_cost,
+                }
             } else {
-                matcher.consume_token(token_id).map_err(invalid)?;
-                healthy(&matcher)?;
-            }
-        }
-        healthy(&matcher)?;
-        let accepted = ended || matcher.is_accepting().map_err(invalid)?;
-        healthy(&matcher)?;
-        let verdict = if accepted {
-            TraceVerdict::Accepted {
-                steps: stats.calls,
-                max_step_micros: stats.max,
-                total_micros: stats.total,
-                max_step_items: stats.max_step_items,
-                max_lexer_cost: stats.max_lexer_cost,
-            }
-        } else {
-            TraceVerdict::IncompleteAtEnd {
-                steps: tokens.len(),
-            }
-        };
-        Ok(Trace { verdict, stats })
+                TraceVerdict::IncompleteAtEnd {
+                    steps: tokens.len(),
+                }
+            };
+            Ok(Trace { verdict, stats })
+        }))
+        .map_err(|_| invalid("grammar trace panicked"))?
     }
     fn check_partition(&self, text: &str, tokens: &[u32]) -> Result<()> {
         let trie = self.harness.tok_env().tok_trie();
@@ -246,15 +306,25 @@ impl GrammarVerifier {
         text: &str,
         max_allowed_items: usize,
     ) -> Result<TraceVerdict> {
-        let trace = self.trace(&self.greedy_tokens(text)?, true, &mut |micros| micros)?;
-        if trace.stats.max_step_items > max_allowed_items {
-            return Err(GrammarHarnessError::StepItemCeilingExceeded {
-                input: text.to_owned(),
-                actual_items: trace.stats.max_step_items,
-                max_allowed_items,
-            });
-        }
-        Ok(trace.verdict)
+        let mut limits = self.factory.limits().clone();
+        limits.step_max_items = limits.step_max_items.min(max_allowed_items);
+        let parser = self
+            .factory
+            .create_parser_from_init_ext(
+                self.canonical_init.clone(),
+                Logger::new(0, 0),
+                self.canonical.inference_caps.clone(),
+                limits,
+            )
+            .map_err(invalid)?;
+        Ok(self
+            .trace_parser(
+                parser,
+                &self.greedy_tokens(text)?,
+                Some((text, max_allowed_items)),
+                &mut |micros| micros,
+            )?
+            .verdict)
     }
     /// Verify an exact payload partition with native token forcing disabled.
     pub fn verify_string_under_partition(
@@ -339,6 +409,46 @@ fn post_eos_token_rejection_does_not_measure_another_mask() {
             TraceVerdict::MaskRejectedAtStep { step_index: 1, .. }
         ));
         assert_eq!((trace.stats.calls, trace.stats.total), (1, 7));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_stop_does_not_time_a_synthetic_eos_mask() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
+    let eos = tokenizer.tok_env().eos_token();
+    let verifier =
+        GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark("start: \"a\"".into())).unwrap();
+    for canonical in [false, true] {
+        for suffix in [u32::from(b'b'), eos] {
+            let trace = verifier
+                .trace(&[u32::from(b'a'), suffix], canonical, &mut |_| 7)
+                .unwrap();
+            assert_eq!(trace.verdict.is_accepted(), suffix == eos);
+            assert_eq!((trace.stats.calls, trace.stats.total), (1, 7));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn forced_multi_lexeme_prefix_counts_even_on_a_rejected_token() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
+    let verifier = GrammarVerifier::new(
+        tokenizer,
+        GrammarUnderTest::Lark(
+            "start: first first first first (\"x\" | \"y\")\nfirst[capture]: \"a\" \"b\"".into(),
+        ),
+    )
+    .unwrap();
+    let mut matcher = verifier.clone_canonical_matcher();
+    let mask = matcher.compute_mask().unwrap();
+    assert!(mask.is_allowed(u32::from(b'a')));
+    assert_eq!(matcher.last_step_stats().unwrap().all_items, 0);
+    for (input, token) in [("ababababx", b'a'), ("z", b'z')] {
+        assert!(matches!(verifier.verify_str_with_item_ceiling(input, 1),
+            Err(GrammarHarnessError::StepItemCeilingExceeded {step_index: 0, token_id, actual_items, ..})
+            if token_id == u32::from(token) && actual_items > 1));
     }
 }
 

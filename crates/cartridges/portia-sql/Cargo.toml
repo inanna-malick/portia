@@ -39,6 +39,7 @@ recursion.workspace = true
 llguidance = { workspace = true }
 
 [dev-dependencies]
+llguidance.workspace = true
 half.workspace = true
 safetensors.workspace = true
 lark-bpe-proptest.workspace = true

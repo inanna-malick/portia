@@ -41,8 +41,11 @@ fn earley_item_ceiling_is_inclusive() {
         "start: pair+\npair: (\"a\" | \"b\") (\"c\" | \"d\")".into(),
     ));
     let text = "acbd";
-    let TraceVerdict::Accepted { max_step_items, .. } =
-        verifier.verify_string_greedy(text).unwrap()
+    let TraceVerdict::Accepted {
+        max_step_items,
+        peak_item_locus: Some(peak),
+        ..
+    } = verifier.verify_string_greedy(text).unwrap()
     else {
         panic!("expected accepted trace");
     };
@@ -53,8 +56,8 @@ fn earley_item_ceiling_is_inclusive() {
         .is_accepted());
     assert!(
         matches!(verifier.verify_str_with_item_ceiling(text, max_step_items - 1),
-        Err(GrammarHarnessError::StepItemCeilingExceeded { actual_items, max_allowed_items, .. })
-            if actual_items == max_step_items && max_allowed_items == max_step_items - 1)
+        Err(GrammarHarnessError::StepItemCeilingExceeded { actual_items, max_allowed_items, step_index, token_id, .. })
+            if actual_items == max_step_items && max_allowed_items == max_step_items - 1 && (step_index, token_id) == peak)
     );
 }
 
@@ -120,13 +123,15 @@ fn terminal_eos_is_allowed_once_including_after_automatic_stop() {
         let eos = verifier.harness().tok_env().eos_token();
         let mut tokens = bytes(text);
         tokens.push(eos);
-        assert_accepted(
-            verifier.verify_token_sequence(&tokens).unwrap(),
-            tokens.len(),
-        );
+        let steps = if pattern == "ok" {
+            text.len()
+        } else {
+            tokens.len()
+        };
+        assert_accepted(verifier.verify_token_sequence(&tokens).unwrap(), steps);
         assert_accepted(
             verifier.verify_token_sequence_canonical(&tokens).unwrap(),
-            tokens.len(),
+            steps,
         );
         tokens.push(eos);
         assert!(matches!(
@@ -354,7 +359,7 @@ fn suite_counts_inspected_masks_across_accepted_and_rejected_traces() {
     assert_eq!(receipt.name, "contract");
     assert_eq!(receipt.accepted_verified, 1);
     assert_eq!(receipt.rejected_verified, 3);
-    assert_eq!(receipt.total_mask_steps, 2 + 1 + 3 + 1);
+    assert_eq!(receipt.total_mask_steps, 2 + 1 + 2 + 1);
 }
 
 #[test]
@@ -410,8 +415,7 @@ fn repeated_calls_start_from_fresh_parser_state() {
 fn matcher_failure_cannot_satisfy_a_negative_suite_case() {
     let grammar = GrammarUnderTest::Regex("ok".into());
     let mut verifier = verifier(grammar.clone());
-    verifier.canonical = verifier.canonical.clone().into_cancellable();
-    verifier.canonical.cancellation_handle().unwrap().cancel();
+    verifier.canonical.enable_cancellation().cancel();
     assert!(matches!(
         verifier.verify_batch_suite(&suite(grammar, &[], &["x"])),
         Err(GrammarHarnessError::InvalidGrammar(_))

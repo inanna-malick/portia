@@ -1,6 +1,8 @@
 // Dialect-invariant ANSI SQL expression, SELECT, JOIN, function, and keyword core
 // shared across SQLite, PostgreSQL, and MySQL (ANSI_QUOTES).
 // Assembled programmatically with generated start, DML, column-partition, and CAST rules.
+// Build-time verification roots every declaration: keep its name, optional [attributes],
+// and colon on one line. Start continuation alternatives with |.
 // The strict SELECT heads omit CTEs and general table aliases. The opt-in analytical
 // heads add those scopes; the schema binder resolves them before execution.
 
