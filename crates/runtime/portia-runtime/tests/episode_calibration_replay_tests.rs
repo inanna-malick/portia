@@ -142,6 +142,40 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
         })
         .collect();
     let wire = serde_json::to_value(&tape).unwrap();
+    let mut boundary = initial.clone();
+    let EpisodeStep::Prefill { cont, .. } = &mut boundary else { panic!("initial prefill") };
+    cont.ledger.config.base_ui_turn_index = usize::MAX;
+    let mut unwitnessed = tape.clone();
+    let RecordedEffectReply::ExecAction { witness, .. } = &mut unwitnessed.0[reads[0]] else { panic!("read demand") };
+    *witness = None;
+    assert!(matches!(replay_episode_from_tape(boundary, &unwitnessed), Err(portia_runtime::RuntimeError::WireFormat(
+        portia_runtime::WireFormatError::TurnIndexOverflow { base: usize::MAX, offset: 1 }))));
+
+    let mut short_worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    for (mode, payload) in [(Mode::Read, "SELECT id FROM accounts;"), (Mode::Ask, "Which account?")] {
+        short_worker.push_turn(mode, "Check.", payload, false);
+    }
+    let mut yielded = EpisodeReplayTape::new();
+    drive_episode_sync(initial.clone(), &mut short_worker, |mut env, req| {
+        let obs = if req.interrupt_reply == Some(SessionInterruptReply::YieldTerminalAsk) {
+            env.chitchat_ask_observation(req.ui_turn_index)
+        } else {
+            env.execute_action(&req.completed_turn.action, &mut |_| unreachable!())
+        };
+        Ok((env, obs))
+    }, |_, _| Ok(SessionInterruptReply::YieldTerminalAsk), Some(&mut yielded)).unwrap();
+    replay_episode_from_tape(initial.clone(), &yielded).unwrap();
+    let mut clarified = tape.clone();
+    let first_ask = |candidate: &EpisodeReplayTape<common::MockObs, MockDomainEnv>| candidate.0.iter().position(|entry|
+        matches!(entry, RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Ask)).unwrap();
+    let (terminal_index, clarification_index) = (first_ask(&yielded), first_ask(&clarified));
+    let (RecordedEffectReply::ExecAction { observation: terminal, .. }, RecordedEffectReply::ExecAction { observation: answer, .. }) =
+        (&mut yielded.0[terminal_index], &mut clarified.0[clarification_index]) else { unreachable!() };
+    std::mem::swap(terminal, answer);
+    for swapped in [yielded, clarified] {
+        assert!(replay_episode_from_tape(initial.clone(), &swapped).unwrap_err().to_string()
+            .contains("interactive Ask observation disagrees with operator yield at UI turn 11"));
+    }
     let entry = serde_json::to_string(&tape.0[reads[0]]).unwrap();
     let duplicate = entry.replacen(r#""sql":"#, r#""sql":"discarded","sql":"#, 1);
     assert_ne!(entry, duplicate);

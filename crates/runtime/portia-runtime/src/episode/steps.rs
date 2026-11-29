@@ -107,7 +107,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             }
             .into());
         }
-        let ui_turn_idx = self.config.base_ui_turn_index + turn_idx;
+        let ui_turn_idx = super::checked_ui_turn_index(self.config.base_ui_turn_index, turn_idx)?;
         on_event(EpisodeStreamEvent::TurnStarted {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,

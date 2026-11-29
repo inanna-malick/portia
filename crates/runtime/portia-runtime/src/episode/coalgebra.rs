@@ -141,6 +141,10 @@ pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
 }
 
 impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
+    pub(super) fn ui_turn_index(&self) -> Result<usize, RuntimeError> {
+        super::checked_ui_turn_index(self.config.base_ui_turn_index, self.turn_index)
+    }
+
     #[must_use]
     pub fn new(config: EpisodeConfig) -> Self {
         Self::with_bank_resolution(config, BankResolutionPolicy::UnpatchedBaseTrunk)

@@ -87,7 +87,7 @@ impl<
     type Error = RuntimeError;
 
     fn resume(mut self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
-        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
         if let Some(span) = P::last_recorded_span(&self.turn_cont.state).cloned() {
             let requested_bank =
                 P::last_requested_consume_bank(&self.turn_cont.state).unwrap_or(span.consumer_bank);
@@ -141,7 +141,7 @@ impl<
         }
         self.ledger.turn_tokens_generated = total_generated;
 
-        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
         let selected_channel = reply.channel;
         let captured_sites = reply.captured_sites.clone();
         let exo_spec = (&self.turn_cont.spec as &dyn Any)
@@ -278,7 +278,7 @@ impl<
     type Error = RuntimeError;
 
     fn resume(self, reply: ExecActionReply<Obs, EnvState>) -> Result<Self::Step, Self::Error> {
-        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
         reply.validate_mode(&self.completed_turn, ui_turn_idx)?;
         let ExecActionReply {
             mut env_state,
@@ -296,6 +296,16 @@ impl<
             ));
         }
 
+        if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) {
+            let expected = match self.yield_policy {
+                PostExecYieldPolicy::ForceYield => Some(true),
+                PostExecYieldPolicy::ForceContinue => Some(false),
+                PostExecYieldPolicy::ClassifyFromEnv => None,
+            };
+            if let Some(expected) = expected {
+                crate::episode::validate_ask_yield(obs.is_chat_continuation(), expected, ui_turn_idx)?;
+            }
+        }
         if qwen_mode == Some(Mode::Write) && obs.write_committed() {
             ledger.cycles.allow_post_write_verification_reads();
         }

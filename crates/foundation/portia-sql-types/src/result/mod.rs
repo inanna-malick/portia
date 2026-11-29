@@ -173,6 +173,10 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError>
 }
 
 impl ResultPayload {
+    pub fn validate_row_keys(&self) -> Result<(), ResultPayloadError> {
+        validate_row_keys(&self.rows)
+    }
+
     /// Parse either a cursor-based SQL commit (`RETURN rows\nSummary: <summary>` / `RETURN empty\nSummary: <summary>`)
     /// or an explicit JSON `{"rows":[...],"summary":"..."}` terminal completion.
     pub fn parse_wire_commit(raw: &str) -> Result<ResultWireCommit, ResultPayloadError> {

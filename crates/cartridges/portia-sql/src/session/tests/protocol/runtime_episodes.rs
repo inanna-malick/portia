@@ -473,6 +473,20 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         let err = emit_replay_spans_for_episode_with_policy(3, "Help", KvPrefillDisposition::ResetSessionKv,
             std::slice::from_ref(&mismatched), &BankResolutionPolicy::UnpatchedBaseTrunk, policy).unwrap_err();
         assert!(err.to_string().contains("observation mode mismatch at UI turn 3"));
+        let encode = |base, events: &[portia_runtime::SessionEvent<DriverObservation>]| {
+            emit_replay_spans_for_episode_with_policy(base, "Help", KvPrefillDisposition::ResetSessionKv,
+                events, &BankResolutionPolicy::UnpatchedBaseTrunk, policy)
+        };
+        let mut clarified = replayed.clone();
+        clarified.observation = clarified_ask();
+        let last = encode(usize::MAX, std::slice::from_ref(&clarified)).unwrap();
+        assert_eq!(last.iter().any(|span| matches!(span.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. })),
+            policy == FinalAskReplayPolicy::FollowObservation);
+        assert!(encode(3, &[replayed.clone(), clarified.clone()]).unwrap_err().to_string()
+            .contains("trailing event after yielded Ask at UI turn 3"));
+        let overflow = encode(usize::MAX, &[clarified, replayed.clone()]).unwrap_err();
+        assert!(matches!(overflow, portia_runtime::RuntimeError::WireFormat(
+            portia_runtime::WireFormatError::TurnIndexOverflow { base: usize::MAX, offset: 1 })));
     }
     let spans = emit_replay_spans_for_episode(
         0,
@@ -491,6 +505,46 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
 fn test_receipt(before: u64, after: u64, rows_affected: usize) -> WriteCommitReceipt {
     WriteCommitReceipt { op: None, target_table: None, db_version_before: before,
         db_version_after: after, rows_affected, mutated_tables: Default::default() }
+}
+
+#[test]
+fn result_row_keys_agree_at_construction_and_both_wire_boundaries() {
+    use serde_json::{from_value, json, to_value};
+    let terminal = DriverObservation::ok_terminal("result", Mode::Result, 0, Default::default(), None, Default::default());
+    let payload: portia_sql_types::ResultPayload = from_value(json!({
+        "rows": [{"a":1,"b":2}, {"b":3,"a":4}], "summary":"two rows"
+    })).unwrap();
+    let valid = terminal.clone().with_resolved_result(Some(payload.clone()));
+    assert_eq!(from_value::<DriverObservation>(to_value(&valid).unwrap()).unwrap(), valid);
+
+    let mut contradictory = payload;
+    contradictory.rows[1] = from_value(json!({"a":4,"c":3})).unwrap();
+    let mut wire = to_value(&valid).unwrap();
+    wire["resolved_result"] = to_value(&contradictory).unwrap();
+    assert!(from_value::<DriverObservation>(wire).is_err());
+    let mut invalid = terminal.clone();
+    invalid.resolved_result = Some(Box::new(contradictory.clone()));
+    assert!(to_value(&invalid).is_err());
+    assert!(std::panic::catch_unwind(|| terminal.with_resolved_result(Some(contradictory))).is_err());
+}
+
+#[test]
+fn writes_cannot_carry_tabular_results() {
+    use serde_json::{from_value, json, to_value};
+    for write in [
+        DriverObservation::ok_write_vetoed("veto", 3, Default::default(), None),
+        DriverObservation::ok_write_revised("revise", 3, Default::default(), None, "retry".into()),
+        DriverObservation::ok_committed_write("commit", Default::default(), None, Default::default(), test_receipt(3, 4, 1)),
+        DriverObservation::domain_err("error", Mode::Write, 3, Default::default(), "failed", None, Default::default()),
+    ] {
+        for (columns, rows) in [(vec!["id".into()], vec![]), (vec![], vec![vec![json!(1)]]), (vec!["id".into()], vec![vec![json!(1)]])] {
+            let mut wire = to_value(&write).unwrap();
+            wire["columns"] = json!(columns);
+            wire["rows"] = json!(rows);
+            assert!(from_value::<DriverObservation>(wire).is_err());
+            assert!(std::panic::catch_unwind(|| write.clone().with_columns_and_rows(columns, rows)).is_err());
+        }
+    }
 }
 
 #[test]

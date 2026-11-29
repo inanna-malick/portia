@@ -265,7 +265,7 @@ where
                 })?;
             }
             EpisodeStep::GenerateSpan { req, cont } => {
-                let ui_turn_idx = cont.ledger.config.base_ui_turn_index + cont.ledger.turn_index;
+                let ui_turn_idx = cont.ledger.ui_turn_index()?;
                 let count = recorded_spans[span_cursor..]
                     .iter()
                     .take_while(|s| {

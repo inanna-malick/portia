@@ -40,7 +40,7 @@ fn finish_completed_turn<
         )?;
     }
 
-    let ui_turn_idx = ledger.config.base_ui_turn_index + ledger.turn_index;
+    let ui_turn_idx = ledger.ui_turn_index()?;
     let disp = env_state.classify_completed_turn(&completed, &ledger);
     let is_qwen_ask = qwen_mode == Some(Mode::Ask);
 
@@ -119,7 +119,7 @@ pub(super) fn lift_turn_step<
     mut ledger: EpisodeLedger<P, Obs>,
     turn_step: TurnCoalgebraStep<P>,
 ) -> Result<EpisodeStep<P, Obs, EnvState>, RuntimeError> {
-    let ui_turn_idx = ledger.config.base_ui_turn_index + ledger.turn_index;
+    let ui_turn_idx = ledger.ui_turn_index()?;
     match turn_step {
         TurnCoalgebraStep::Prefill {
             req,

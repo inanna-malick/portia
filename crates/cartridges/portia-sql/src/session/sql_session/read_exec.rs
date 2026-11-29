@@ -32,12 +32,29 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
     let outcome = driver.backend.query_readonly(sql, Default::default(), Some(&cancellation)).unwrap();
     assert_eq!(outcome.rows.len(), 2);
     driver.interrupt_handle().interrupt();
-    let rejected = driver.finish_read("cancelled".into(), sql, outcome, &cancellation);
+    let rejected = driver.finish_read("cancelled".into(), sql, Ok(outcome), &cancellation);
     assert!(!rejected.ok && rejected.error.unwrap().contains("SQLITE_INTERRUPT"));
     assert!(!external.is_cancelled());
     assert_eq!(driver.task, task);
     assert_eq!(driver.write_ledger, ledger);
     assert_eq!(driver.session_last_read, cursor);
+}
+
+#[test]
+fn interrupt_during_error_cleanup_takes_precedence_without_touching_task_state() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER);").unwrap();
+    driver.task.ask_latch.record_nudge();
+    driver.task.last_execution_limit_hit = Some(crate::SqlStreamLimitHit::MaxRows { limit: 1 });
+    let before = driver.task.clone();
+    let cancellation = driver.operation_cancellation();
+    let sql = "SELECT missing_column FROM items;";
+    let result = driver.backend.query_readonly(sql, Default::default(), Some(&cancellation));
+    assert!(matches!(result, Err(ReadonlyQueryError::Database(_))), "{result:?}");
+    assert!(!cancellation.is_cancelled());
+    driver.interrupt_handle().interrupt();
+    let rejected = driver.finish_read("cancelled".into(), sql, result, &cancellation);
+    assert!(!rejected.ok && rejected.error.unwrap().contains("SQLITE_INTERRUPT"));
+    assert_eq!(driver.task, before);
 }
 
 impl LiveSqlSessionDriver {
@@ -126,20 +143,24 @@ impl LiveSqlSessionDriver {
 
         let budget: SqlQueryBudget = self.execution_budget.into();
         let res = self.backend.query_readonly(sql, budget, Some(&cancellation));
-        match res {
-            Ok(outcome) => self.finish_read(event_id, sql, outcome, &cancellation),
+        self.finish_read(event_id, sql, res, &cancellation)
+    }
+
+    fn finish_read(&mut self, event_id: String, sql: &str, result: Result<ReadonlyQueryOutcome, ReadonlyQueryError>,
+        cancellation: &OperationCancellation) -> DriverObservation {
+        if cancellation.is_cancelled() {
+            return self.read_error(event_id, ReadonlyQueryError::QueryCancelled);
+        }
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
             Err(error) => {
                 if !matches!(error, ReadonlyQueryError::QueryCancelled) {
                     self.task.ask_latch.on_db_step();
                     self.task.last_execution_limit_hit = None;
                 }
-                self.read_error(event_id, error)
+                return self.read_error(event_id, error);
             }
-        }
-    }
-
-    fn finish_read(&mut self, event_id: String, sql: &str, mut outcome: ReadonlyQueryOutcome,
-        cancellation: &OperationCancellation) -> DriverObservation {
+        };
         let dialect = self.backend.dialect();
         let cursor_rows = project_wire_read_cells(&outcome.columns, &outcome.rows, MAX_WIRE_OBSERVATION_ROWS,
             outcome.rows.len(), outcome.limit_hit.is_some()).unwrap_or_else(|required| {

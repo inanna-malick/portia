@@ -42,6 +42,20 @@ use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
+pub(crate) fn checked_ui_turn_index(base: usize, offset: usize) -> Result<usize> {
+    base.checked_add(offset)
+        .ok_or_else(|| crate::WireFormatError::TurnIndexOverflow { base, offset }.into())
+}
+
+fn validate_ask_yield(observed: bool, expected: bool, ui_turn_index: usize) -> Result<()> {
+    if observed != expected {
+        return Err(RuntimeError::invalid_transition(format!(
+            "interactive Ask observation disagrees with operator yield at UI turn {ui_turn_index}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
     NeedsInitialPrefill { user_prompt: String },
@@ -266,6 +280,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                     .unwrap_or("Interactive [MODE: ASK] reply rejected"),
             ));
         }
+        if completed.mode == Mode::Ask {
+            validate_ask_yield(obs.is_chat_continuation(), matches!(reply, SessionInterruptReply::YieldTerminalAsk), ui_turn_idx)?;
+        }
         if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();
         }
@@ -387,19 +404,18 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         receipt
     }
 
-    #[must_use]
-    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Vec<[EpisodeWireSpan; 4]> {
+    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Result<Vec<[EpisodeWireSpan; 4]>> {
         self.events
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
-                emit_replay_spans_for_turn(
-                    self.config.base_ui_turn_index + idx,
+                Ok(emit_replay_spans_for_turn(
+                    checked_ui_turn_index(self.config.base_ui_turn_index, idx)?,
                     ev.mode,
                     &ev.plan,
                     &ev.payload,
                     bank_policy,
-                )
+                ))
             })
             .collect()
     }

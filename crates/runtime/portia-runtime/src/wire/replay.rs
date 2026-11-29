@@ -154,11 +154,18 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
     }
 
     for (idx, ev) in events.iter().enumerate() {
-        let turn_idx = base_turn_index + idx;
+        let turn_idx = crate::episode::checked_ui_turn_index(base_turn_index, idx)?;
         if ev.observation.mode() != ev.mode {
             return Err(RuntimeError::invalid_transition(format!(
                 "observation mode mismatch at UI turn {turn_idx}: event {:?}, observation {:?}",
                 ev.mode, ev.observation.mode()
+            )));
+        }
+        let is_last = idx + 1 == events.len();
+        let chat_continuation = ev.observation.is_chat_continuation();
+        if ev.mode == Mode::Ask && chat_continuation && !is_last {
+            return Err(RuntimeError::invalid_transition(format!(
+                "trailing event after yielded Ask at UI turn {turn_idx}"
             )));
         }
         out.extend(emit_replay_spans_for_turn(
@@ -168,10 +175,9 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
             &ev.payload,
             bank_policy,
         ));
-        let is_last = idx + 1 == events.len();
         let yielded_without_obs = is_last
             && (matches!(ev.mode, Mode::Result | Mode::Abstain)
-                || ev.observation.is_chat_continuation()
+                || chat_continuation
                 || (ev.mode == Mode::Ask
                     && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {

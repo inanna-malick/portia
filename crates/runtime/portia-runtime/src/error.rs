@@ -92,6 +92,8 @@ pub enum WorkerLaunchError {
 /// Wire envelope decoding or serialization failure.
 #[derive(Debug, Error)]
 pub enum WireFormatError {
+    #[error("UI turn index overflow: base {base}, offset {offset}")]
+    TurnIndexOverflow { base: usize, offset: usize },
     #[error("expected a complete tool-response envelope")]
     IncompleteToolResponseEnvelope,
     #[error("{0}")]

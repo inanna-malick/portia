@@ -221,8 +221,14 @@ impl DriverObservation {
         if self.ok != self.error.is_none() {
             return Err("ok must be true exactly when error is absent");
         }
-        if self.resolved_result.is_some() && !(self.ok && self.mode == Mode::Result) {
-            return Err("resolved_result requires a successful Result");
+        if let Some(result) = &self.resolved_result {
+            if !(self.ok && self.mode == Mode::Result) {
+                return Err("resolved_result requires a successful Result");
+            }
+            result.validate_row_keys().map_err(|_| "resolved_result rows have inconsistent column keys")?;
+        }
+        if self.mode == Mode::Write && !(self.columns.is_empty() && self.rows.is_empty()) {
+            return Err("a Write observation cannot carry columns or rows");
         }
         if let Some(receipt) = &self.write_commit_receipt {
             if !(self.ok && self.mode == Mode::Write && self.ask_reply.is_none()) {
