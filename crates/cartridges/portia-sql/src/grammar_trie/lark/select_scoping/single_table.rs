@@ -4,8 +4,7 @@
 use std::fmt::Write as _;
 
 use super::expr_family::{
-    agg_value_nonterminal, emit_agg_expr_rules_dual, emit_full_scoped_select_exprs,
-    emit_scoped_expr_family,
+    emit_agg_expr_rules, emit_full_scoped_select_exprs, emit_scoped_expr_family,
 };
 use super::mealy_heads::{
     emit_bounded_comma_tail, emit_from_tails_ord_and_core, emit_single_head_mealy_select,
@@ -87,6 +86,7 @@ pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: 
 pub(super) fn emit_single_table_select_rules(
     out: &mut String,
     rel_specs: &[CompiledReadRelationSpec],
+    dialect: crate::SqlDialectKind,
 ) {
     let n_rels = rel_specs.len();
     let mut allowed_indices: Vec<usize> = (0..n_rels)
@@ -116,7 +116,7 @@ pub(super) fn emit_single_table_select_rules(
             let rspec = &rel_specs[i];
             let p = format!("s{i}_");
             let p_sc = format!("s{i}_sc_");
-            let typing = rspec.scoped_typing();
+            let typing = rspec.scoped_typing(dialect);
             let tbl = &rspec.tbl_term_name;
             emit_full_scoped_select_exprs(out, &p, &p_sc, &typing, &format!("{tbl} \".\" \"*\""));
             emit_from_tails_ord_and_core(
@@ -310,11 +310,10 @@ pub(super) fn emit_single_table_select_rules(
         let rspec = &rel_specs[i];
         let p = format!("s{i}_");
         let p_sc = format!("s{i}_sc_");
-        let typing = rspec.scoped_typing();
+        let typing = rspec.scoped_typing(dialect);
         emit_scoped_expr_family(out, &p, &typing, false, true);
         emit_scoped_expr_family(out, &p_sc, &typing, true, false);
-        let agg_val_nt = agg_value_nonterminal(&p, &p_sc, &typing);
-        emit_agg_expr_rules_dual(out, &p, &format!("{p_sc}expr"), &agg_val_nt);
+        emit_agg_expr_rules(out, &p, &p_sc, &typing);
         emit_bounded_comma_tail(out, &format!("{p}gt"), &format!("{p_sc}proj_expr"), 5);
         let tbl = &rspec.tbl_term_name;
         let _ = writeln!(

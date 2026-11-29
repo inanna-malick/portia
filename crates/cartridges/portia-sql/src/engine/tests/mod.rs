@@ -154,10 +154,19 @@ fn hylo_visitor_matches_sqlite_cte_forward_shadowing_and_window_trim_tuple_subqu
     assert_eq!(ast_seq, auth_seq);
 
     let self_shadow_cte = "WITH actual AS (SELECT id FROM actual) SELECT * FROM actual;";
+    assert!(parse_read_or_probe_tables(self_shadow_cte)
+        .unwrap_err()
+        .contains("Circular non-recursive CTE reference: actual"));
+    let qualified_cte = "WITH actual AS (SELECT id FROM main.actual) SELECT * FROM actual;";
     assert_eq!(
-        parse_read_or_probe_tables(self_shadow_cte).unwrap(),
+        parse_read_or_probe_tables(qualified_cte).unwrap(),
         BTreeSet::from(["actual".to_string()])
     );
+    let result = db
+        .query_readonly(qualified_cte, SqlQueryBudget::default(), None)
+        .unwrap();
+    assert_eq!(result.rows, vec![vec![serde_json::json!(7)]]);
+    assert_eq!(result.referenced_tables, BTreeSet::from(["actual".into()]));
 
     let outer_inner_sql = "SELECT a.id FROM c a JOIN (
             WITH c AS (SELECT id FROM actual)

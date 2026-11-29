@@ -68,10 +68,33 @@ fn lark_for(schemas: &[TableSchema], mode: Mode) -> String {
 fn analytical_read_verifier(
     schemas: &[TableSchema], dialect: SqlDialectKind, tier: portia_sql::ReadGrammarTier,
 ) -> GrammarVerifier {
-    let GrammarCartridgeSpec::LarkGrammar(lark) = portia_sql::specialize_portable_lark_for_schemas_with_tier(
-        schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None, tier,
-    ) else { panic!("expected read grammar"); };
-    let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    analytical_verifier_with_harness(
+        schemas,
+        dialect,
+        tier,
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+    )
+}
+
+fn analytical_verifier_with_harness(
+    schemas: &[TableSchema],
+    dialect: SqlDialectKind,
+    tier: portia_sql::ReadGrammarTier,
+    harness: TokenizerHarness,
+) -> GrammarVerifier {
+    let GrammarCartridgeSpec::LarkGrammar(lark) =
+        portia_sql::specialize_portable_lark_for_schemas_with_tier(
+            schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            dialect,
+            &[],
+            None,
+            tier,
+        )
+    else {
+        panic!("expected read grammar");
+    };
     GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap()
 }
 
@@ -252,6 +275,112 @@ fn analytical_read_sqlite_view_result_types() {
             CanonicalSqlType::Text
         ]
     );
+}
+
+#[test]
+fn analytical_read_strict_pg_operand_positions() {
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    let pg = SqlDialectKind::Postgres;
+    for tables in [schemas.as_slice(), &schemas[..1]] {
+        let strict =
+            analytical_read_verifier(tables, pg, portia_sql::ReadGrammarTier::StrictContextFree);
+        for arg in [
+            "TRUE",
+            "(is_active)",
+            "(acct_id = 1)",
+            "CAST(acct_id AS BOOLEAN)",
+            "CASE WHEN is_active THEN TRUE ELSE FALSE END",
+        ] {
+            for call in [
+                format!("ABS({arg})"),
+                format!("ROUND(acct_id, {arg})"),
+                format!("SUM({arg})"),
+                format!("SUM({arg}) OVER ()"),
+                format!("DATE({arg})"),
+                format!("EXTRACT(YEAR FROM {arg})"),
+                format!("DATE_TRUNC('day', {arg})"),
+                format!("JSON_EXTRACT_PATH_TEXT({arg}, 'key')"),
+            ] {
+                let sql = format!("SELECT {call} FROM accounts;");
+                assert!(
+                    !strict.verify_string_greedy(&sql).unwrap().is_accepted(),
+                    "{sql}"
+                );
+            }
+        }
+        for sql in [
+            "SELECT EXTRACT(YEAR FROM acct_id) FROM accounts;",
+            "SELECT DATE_TRUNC('day', (123)) FROM accounts;",
+            "SELECT ABS(COUNT(*) > 0) FROM accounts;",
+        ] {
+            assert!(
+                !strict.verify_string_greedy(sql).unwrap().is_accepted(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM accounts;",
+            "SELECT SUM(CASE acct_id WHEN 1 THEN 2 ELSE 0 END) OVER () FROM accounts;",
+            "SELECT ROUND(ABS((acct_id)), 2) FROM accounts;",
+            "SELECT DATE_TRUNC('day', CURRENT_TIMESTAMP) FROM accounts;",
+        ] {
+            assert!(
+                strict.verify_string_greedy(sql).unwrap().is_accepted(),
+                "{sql}"
+            );
+            bind_sql_for_dialect(sql, pg, Some(tables)).unwrap();
+        }
+    }
+    let long_case = format!(
+        "CASE {} ELSE FALSE END",
+        "WHEN a.is_active THEN TRUE ".repeat(32)
+    );
+    let err = bind_sql_for_dialect(
+        &format!("SELECT SUM({long_case}) FROM accounts a;"),
+        pg,
+        Some(&schemas),
+    )
+    .unwrap_err()
+    .to_string();
+    let excerpt = err.split('`').nth(1).unwrap();
+    assert!(
+        excerpt.ends_with('…') && excerpt.chars().count() <= 120,
+        "{err}"
+    );
+}
+
+#[test]
+fn analytical_read_join_frames_and_cte_shadowing() {
+    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for dialect in [
+        SqlDialectKind::Sqlite,
+        SqlDialectKind::Postgres,
+        SqlDialectKind::MySql,
+    ] {
+        for sql in [
+            "WITH q AS (SELECT ev_id AS n, acct_id AS n FROM events) SELECT q.n FROM q;",
+            "SELECT acct_id FROM events e JOIN accounts a ON e.acct_id = a.acct_id;",
+            "SELECT acct_id FROM events e JOIN accounts a USING (acct_id) JOIN events f ON f.ev_id = e.ev_id;",
+            "SELECT e.ev_id FROM events e JOIN accounts a USING (acct_id) JOIN events f ON acct_id = f.acct_id;",
+            "SELECT acct_id FROM events e, accounts a JOIN events f USING (acct_id);",
+        ] {
+            assert!(matches!(bind_sql_for_dialect(sql, dialect, Some(&schemas)), Err(portia_sql::SqlBindError::Schema(msg)) if msg.contains("Ambiguous")), "{sql}");
+        }
+        for sql in [
+            "SELECT e.acct_id FROM events e JOIN accounts a ON e.acct_id = a.acct_id;",
+            "SELECT acct_id FROM events e JOIN accounts a USING (acct_id) JOIN events f USING (acct_id);",
+            "WITH q AS (SELECT * FROM events JOIN accounts USING (acct_id)) SELECT q.acct_id FROM q;",
+            "SELECT acct_id FROM accounts a WHERE EXISTS (SELECT acct_id FROM events e WHERE a.acct_id = e.acct_id);",
+            "SELECT a.acct_id FROM accounts a WHERE EXISTS (SELECT e.ev_id FROM events e WHERE label = a.label);",
+        ] {
+            bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap();
+            if dialect == SqlDialectKind::Sqlite { sqlite.query_readonly(sql, SqlQueryBudget::default(), None).unwrap(); }
+        }
+    }
+    for (sql, ok) in [("WITH accounts AS (SELECT a.acct_id FROM accounts a) SELECT acct_id FROM accounts;", false), ("WITH accounts AS (SELECT a.acct_id FROM main.accounts a) SELECT acct_id FROM accounts;", true)] {
+        assert_eq!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), ok, "{sql}");
+        assert_eq!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_ok(), ok, "{sql}");
+    }
 }
 
 fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choice: usize) -> String {
@@ -471,6 +600,35 @@ proptest! {
                 "BoundSqlStatement accepted SQL `{bad_sql}` that failed SQLite with {err:?}!",
             );
         }
+    }
+
+    #[test]
+    fn analytical_read_straddles_real_window_cte_and_alias_boundaries(
+        merges in arb_adversarial_bpe_merges(vec![], 6),
+        threshold in 1..5i32,
+        mysql in any::<bool>(),
+    ) {
+        let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+        let dialect = if mysql { SqlDialectKind::MySql } else { SqlDialectKind::Sqlite };
+        let crossings = [") OVER (", "),", "a\nJOIN"];
+        let vocab: Vec<_> = crossings.iter().map(|piece| piece.as_bytes().to_vec()).chain(merges).collect();
+        let harness = TokenizerHarness::synthetic_byte_bpe(&vocab, b"<eos>").unwrap();
+        let verifier = analytical_verifier_with_harness(&schemas, dialect, portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases, harness.clone());
+        let sql = format!("WITH ranked AS (SELECT e.acct_id, ROW_NUMBER() OVER (ORDER BY e.ev_id) AS rn FROM events e), chosen AS (SELECT r.acct_id FROM ranked r WHERE r.rn <= {threshold}) SELECT a.acct_id FROM accounts a\nJOIN chosen c ON a.acct_id = c.acct_id;");
+        let mut remainder = sql.as_str();
+        let mut tokens = Vec::new();
+        for crossing in crossings {
+            let (prefix, suffix) = remainder.split_once(crossing).unwrap();
+            tokens.extend(harness.tokenize_str(prefix));
+            let encoded = harness.tokenize_str(crossing);
+            prop_assert_eq!(encoded.len(), 1);
+            tokens.extend(encoded);
+            remainder = suffix;
+        }
+        tokens.extend(harness.tokenize_str(remainder));
+        prop_assert!(verifier.verify_string_under_partition(&sql, &tokens).unwrap().is_accepted(), "{dialect}: {sql}");
+        prop_assert!(bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(), "{sql}");
+        prop_assert!(sqlite.query_readonly(&sql, SqlQueryBudget::default(), None).is_ok());
     }
 }
 

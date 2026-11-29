@@ -12,8 +12,7 @@ pub(super) use super::scope_cols::{
     ast_object_name_leaf_ident, ensure_ident_not_unquoted_reserved,
     ensure_object_name_not_unquoted_reserved, find_table_schema, is_ignored_sqlite_system_table,
     is_reserved_unquoted_for_dialect, normalize_column_ident, normalize_schema_column_name,
-    schema_has_column_ident, validate_column_ref_in_scope, BoundRelationCols, ColScopeCheck,
-    ScopeEnv,
+    resolve_column, schema_has_column_ident, BoundRelationCols, ColScopeCheck, ScopeEnv,
 };
 use super::{QualifiedTableRef, SqlBindError};
 
@@ -27,6 +26,16 @@ struct SinglePassExprBinder<'a, 'b, 'c> {
     scalar_queries: HashMap<*const Query, ExprResultType>,
 }
 
+fn diagnostic_excerpt(expr: &Expr) -> String {
+    let rendered = expr.to_string();
+    if let Some((end, _)) = rendered.char_indices().nth(119) {
+        if rendered[end..].chars().nth(1).is_some() {
+            return format!("{}…", &rendered[..end]);
+        }
+    }
+    rendered
+}
+
 impl SinglePassExprBinder<'_, '_, '_> {
     fn result_type(&self, expr: &Expr) -> ExprResultType {
         let Some((scope, _)) = self.col_check else {
@@ -36,7 +45,22 @@ impl SinglePassExprBinder<'_, '_, '_> {
         infer_result_type(
             expr,
             dialect,
-            &|ids| super::scope_cols::scoped_column_type(ids, dialect, scope),
+            &|ids| {
+                let Some((column, prefix)) = ids.split_last() else {
+                    return ExprResultType::Unknown;
+                };
+                let qualifier = prefix
+                    .last()
+                    .map(|id| TableName::from_ast_ident(id, dialect));
+                resolve_column(
+                    qualifier.as_ref(),
+                    column,
+                    dialect,
+                    scope,
+                    self.clause_label,
+                )
+                .map_or(ExprResultType::Unknown, |output| output.result_type)
+            },
             &|query| {
                 self.scalar_queries
                     .get(&ptr::from_ref(query))
@@ -55,8 +79,9 @@ impl SinglePassExprBinder<'_, '_, '_> {
         if let ExprResultType::Known(actual) = self.result_type(expr) {
             if (actual == CanonicalSqlType::Boolean) != required {
                 return Err(SqlBindError::Schema(format!(
-                    "{context} requires a {} operand; `{expr}` has type {actual}",
-                    if required { "BOOLEAN" } else { "non-BOOLEAN" }
+                    "{context} requires a {} operand; `{}` has type {actual}",
+                    if required { "BOOLEAN" } else { "non-BOOLEAN" },
+                    diagnostic_excerpt(expr)
                 )));
             }
         }
@@ -77,7 +102,8 @@ impl SinglePassExprBinder<'_, '_, '_> {
                     .is_some_and(|previous| previous != is_boolean)
                 {
                     return Err(SqlBindError::Schema(format!(
-                        "{context} mixes BOOLEAN and non-BOOLEAN operands at `{operand}`"
+                        "{context} mixes BOOLEAN and non-BOOLEAN operands at `{}`",
+                        diagnostic_excerpt(operand)
                     )));
                 }
             }
@@ -284,12 +310,10 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if select_aliases.is_some_and(|al| al.contains(&norm)) {
                     return ControlFlow::Continue(());
                 }
-                if let Err(e) =
-                    validate_column_ref_in_scope(None, ident, dialect, scope, self.clause_label)
-                {
-                    return ControlFlow::Break(e);
+                match resolve_column(None, ident, dialect, scope, self.clause_label) {
+                    Ok(output) => self.acc.column_refs.extend(output.origins),
+                    Err(err) => return ControlFlow::Break(err),
                 }
-                self.acc.column_refs.extend(super::scope_cols::resolved_column(None, ident, dialect, scope));
             }
             Expr::CompoundIdentifier(idents) => {
                 for ident in idents {
@@ -302,16 +326,16 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if let Some(col_ident) = idents.last() {
                     let qual = (idents.len() >= 2)
                         .then(|| TableName::from_ast_ident(&idents[idents.len() - 2], dialect));
-                    if let Err(e) = validate_column_ref_in_scope(
+                    match resolve_column(
                         qual.as_ref(),
                         col_ident,
                         dialect,
                         scope,
                         self.clause_label,
                     ) {
-                        return ControlFlow::Break(e);
+                        Ok(output) => self.acc.column_refs.extend(output.origins),
+                        Err(err) => return ControlFlow::Break(err),
                     }
-                    self.acc.column_refs.extend(super::scope_cols::resolved_column(qual.as_ref(), col_ident, dialect, scope));
                 }
             }
             _ => {}

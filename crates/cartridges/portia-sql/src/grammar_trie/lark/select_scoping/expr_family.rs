@@ -64,34 +64,34 @@ pub(super) fn extend_typing_with_using_terms<'a>(
     )
 }
 
-/// Resolve the inner value nonterminal fed into `SUM`/`AVG`/`MIN`/`MAX` (`AGG_OPEN`) so strict
-/// PostgreSQL `Boolean` columns cannot be passed directly into numeric aggregates.
-pub(super) fn agg_value_nonterminal(p: &str, p_sc: &str, typing: &ScopedColumnTyping) -> String {
-    if typing.bool_col_ref_rhs.is_some() {
-        if typing.num_col_ref_rhs.is_some() || typing.non_num_col_ref_rhs.is_some() {
-            format!("{p}agg_val_sc_expr")
-        } else {
-            format!("{p_sc}non_num_add")
-        }
-    } else {
-        format!("{p_sc}expr")
-    }
-}
-
-/// Emit aggregate-only projection, `HAVING`, and `ORDER BY` rules prefixed by `p`.
-pub(super) fn emit_agg_expr_rules_dual(
+pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
     out: &mut String,
     p: &str,
-    count_inner_nt: &str,
-    agg_inner_nt: &str,
+    scalar: &str,
+    typing: &ScopedColumnTyping,
 ) {
+    let count_inner_nt = format!("{scalar}expr");
+    let (agg_inner_nt, wrapper, precision) = if typing.strict_pg_operands {
+        let _ = writeln!(out, "{p}agg_measure: COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | AGG_OPEN K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}agg_measure \")\" | ROUND_OPEN {p}agg_measure ( \",\" {scalar}non_bool_val )? \")\"");
+        (
+            format!("{scalar}non_bool_val"),
+            format!("{p}agg_measure"),
+            format!("{scalar}non_bool_val"),
+        )
+    } else {
+        (
+            count_inner_nt.clone(),
+            format!("{p}agg_inner"),
+            format!("{p}agg_arg"),
+        )
+    };
     let _ = writeln!(
         out,
         concat!(
             "{p}agg_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
             "            \t| AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
-            "            \t| NUM_FUNC1_OPEN {p}agg_inner \")\"\n",
-            "            \t| ROUND_OPEN {p}agg_inner ( \",\" {p}agg_arg )? \")\"\n",
+            "            \t| NUM_FUNC1_OPEN {wrapper} \")\"\n",
+            "            \t| ROUND_OPEN {wrapper} ( \",\" {precision} )? \")\"\n",
             "            \t| NULLIF_OPEN ( {p}agg_inner \",\" {p}agg_arg | literal_value \",\" {p}agg_inner ) \")\"\n",
             "            \t| COALESCE_OPEN ( {p}agg_inner ( \",\" {p}agg_arg )+ | literal_value \",\" {p}agg_inner ( \",\" {p}agg_arg )* ) \")\"\n",
             "{p}agg_atom\t: {p}agg_call\n",
@@ -113,17 +113,8 @@ pub(super) fn emit_agg_expr_rules_dual(
         ),
         p = p,
         cnt_nt = count_inner_nt,
-        agg_nt = agg_inner_nt,
+        agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
     );
-}
-
-#[inline]
-pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
-    out: &mut String,
-    p: &str,
-    sc_expr_nt: &str,
-) {
-    emit_agg_expr_rules_dual(out, p, sc_expr_nt, sc_expr_nt);
 }
 
 /// Emit paired `{p}` (aggregate-capable) and `{p_sc}` (scalar-only) expression families plus
@@ -137,8 +128,7 @@ pub(super) fn emit_full_scoped_select_exprs(
 ) {
     emit_scoped_expr_family(out, p, typing, true, true);
     emit_scoped_expr_family(out, p_sc, typing, true, false);
-    let agg_val_nt = agg_value_nonterminal(p, p_sc, typing);
-    emit_agg_expr_rules_dual(out, p, &format!("{p_sc}expr"), &agg_val_nt);
+    emit_agg_expr_rules(out, p, p_sc, typing);
     let _ = writeln!(
         out,
         concat!(
@@ -166,16 +156,55 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     let has_text = typing.text_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
-    let measure = match (has_bool, has_arith_col) {
-        (true, true) => format!("( {p}non_num_add | {p}col_ref )"),
-        (true, false) => format!("{p}non_num_add"),
-        (false, _) => format!("{p}expr"),
+    let strict = typing.strict_pg_operands;
+    let measure = if strict {
+        format!("{p}non_bool_val")
+    } else {
+        format!("{p}expr")
+    };
+    let numeric = if strict {
+        measure.clone()
+    } else {
+        format!("{p}non_str_expr")
+    };
+    let temporal = if strict {
+        format!("{p}temporal_val")
+    } else {
+        format!("{p}expr")
     };
     let date_funcs = if include_proj {
-        format!(" | temporal_prefix {measure} \")\" | json_open {p}expr \",\" json_key \")\"")
+        format!(" | temporal_prefix {temporal} \")\" | json_open {measure} \",\" json_key \")\"")
     } else {
         String::new()
     };
+    if strict {
+        let columns = if has_arith_col {
+            format!(" | {p}col_ref")
+        } else {
+            String::new()
+        };
+        let dates = if has_non_num {
+            format!(" | {p}non_num_col_ref")
+        } else {
+            String::new()
+        };
+        let strings = if has_text {
+            format!(" | {p}str_func_call | LENGTH_OPEN {p}str_arg \")\"")
+        } else {
+            String::new()
+        };
+        let aggregate = if allow_agg {
+            format!(" | COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\" | AGG_OPEN K_DISTINCT? {p}sc_non_bool_val \")\"")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "{p}non_bool_val: ( \"+\" | \"-\" )? {p}non_bool_atom ( ( \"+\" | \"-\" | \"*\" | \"/\" | \"%\" | \"||\" ) {p}non_bool_atom )*");
+        let _ = writeln!(out, "{p}non_bool_atom: pg_non_bool_literal{columns}{strings}{aggregate} | \"(\" {measure} \")\" | CAST_OPEN {p}expr K_AS PG_NON_BOOL_CAST \")\" | {p}non_bool_case | NUM_FUNC1_OPEN {measure} \")\" | ROUND_OPEN {measure} ( \",\" {measure} )? \")\" | NULLIF_OPEN {measure} \",\" {measure} \")\" | COALESCE_OPEN {measure} ( \",\" {measure} )+ \")\"{date_funcs}");
+        let _ = writeln!(out, "{p}temporal_val: pg_temporal_literal{dates} | \"(\" {temporal} \")\" | {p}temporal_case | CAST_OPEN {p}expr K_AS PG_TEMPORAL_CAST \")\" | temporal_prefix {temporal} \")\"");
+        for (case, value) in [("non_bool_case", &measure), ("temporal_case", &temporal)] {
+            let _ = writeln!(out, "{p}{case}: K_CASE ( WHEN_HEAD {p}expr | {p}expr K_WHEN {p}expr ) K_THEN {value} ( K_WHEN {p}expr K_THEN {value} )* ( K_ELSE {value} )? K_END");
+        }
+    }
     if include_proj && !allow_agg {
         let _ = writeln!(out, concat!(
             "{p}select_value: {p}proj_expr | {p}window\n",
@@ -194,15 +223,8 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     };
 
     if allow_agg {
-        let agg_arg_nt = if has_bool && has_arith_col {
-            let _ = writeln!(
-                out,
-                "{p}agg_val_sc_expr : {p}sc_non_num_add | {p}sc_col_ref",
-                p = p
-            );
-            format!("{p}agg_val_sc_expr")
-        } else if has_bool && !has_arith_col {
-            format!("{p}sc_non_num_add")
+        let agg_arg_nt = if strict {
+            format!("{p}sc_non_bool_val")
         } else {
             format!("{p}sc_expr")
         };
@@ -211,8 +233,8 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             concat!(
                 "{p}function_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\"\n",
                 "                | AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
-                "                | NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
-                "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
+                "                | NUM_FUNC1_OPEN {numeric} \")\"{len_b}\n",
+                "                | ROUND_OPEN {numeric} ( \",\" {numeric} )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
                 "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\"{date_funcs}"
             ),
@@ -220,19 +242,21 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
             agg_nt = agg_arg_nt,
             date_funcs = date_funcs,
             len_b = len_branch,
+            numeric = numeric,
         );
     } else {
         let _ = writeln!(
             out,
             concat!(
-                "{p}function_call\t: NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
-                "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
+                "{p}function_call\t: NUM_FUNC1_OPEN {numeric} \")\"{len_b}\n",
+                "                | ROUND_OPEN {numeric} ( \",\" {numeric} )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
                 "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\"{date_funcs}"
             ),
             p = p,
             date_funcs = date_funcs,
             len_b = len_branch,
+            numeric = numeric,
         );
     }
 

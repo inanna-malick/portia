@@ -76,10 +76,6 @@ impl<'a> BoundRelationCols<'a> {
         }
     }
 
-    pub(super) const fn is_opaque(&self) -> bool {
-        matches!(self, Self::OpaqueDerived)
-    }
-
     pub(super) const fn physical_schema(&self) -> Option<&'a TableSchema> {
         match self {
             Self::Physical(sc) => Some(sc),
@@ -121,13 +117,10 @@ impl<'a> BoundRelationCols<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ScopeEnv<'a, 'b> {
     pub(super) ctes: &'b BTreeMap<TableName, usize>,
-    pub(super) outer_scope: &'b [(TableName, BoundRelationCols<'a>)],
+    pub(super) outer_scope: &'b [ColumnFrame<'a>],
 }
 
-pub(super) type ColScopeCheck<'a, 'b> = (
-    &'b [(TableName, BoundRelationCols<'a>)],
-    Option<&'b BTreeSet<String>>,
-);
+pub(super) type ColScopeCheck<'a, 'b> = (&'b [ColumnFrame<'a>], Option<&'b BTreeSet<String>>);
 
 /// Normalize a column [`Ident`] according to `dialect` case semantics:
 /// - `Postgres`: unquoted column identifiers fold to ASCII lowercase; quoted identifiers preserve exact case.
@@ -214,134 +207,150 @@ pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind
     dialect == SqlDialectKind::Sqlite && name.to_ascii_lowercase().starts_with("sqlite_")
 }
 
-/// Record a physical reference only when its scope identifies a single source.
-pub(super) fn resolved_column(
+#[derive(Clone, Default)]
+pub(super) struct ColumnFrame<'a> {
+    pub(super) relations: Vec<(TableName, BoundRelationCols<'a>)>,
+    merged: BTreeMap<String, BTreeMap<usize, usize>>,
+}
+
+impl ColumnFrame<'_> {
+    pub(super) fn visible(&self, column: &str, index: usize) -> bool {
+        !self
+            .merged
+            .get(column)
+            .is_some_and(|edges| edges.contains_key(&index))
+    }
+
+    fn lookup(
+        &self,
+        range: std::ops::Range<usize>,
+        qualifier: Option<&TableName>,
+        column: &Ident,
+        dialect: SqlDialectKind,
+        clause: &str,
+    ) -> Result<Option<(usize, ColumnOutput)>, SqlBindError> {
+        let name = normalize_column_ident(column, dialect);
+        let mut result: Option<(usize, ColumnOutput)> = None;
+        for index in range {
+            let (alias, relation) = &self.relations[index];
+            if qualifier.is_some_and(|qual| alias != qual) {
+                continue;
+            }
+            if !relation.matches_column(column, dialect) {
+                if qualifier.is_some() {
+                    return Err(SqlBindError::Schema(format!(
+                        "Hallucinated column `{name}` in {clause} clause for `{alias}`"
+                    )));
+                }
+                continue;
+            }
+            let mut representative = index;
+            if qualifier.is_none() {
+                if let Some(edges) = self.merged.get(&name) {
+                    while let Some(&left) = edges.get(&representative) {
+                        representative = left;
+                    }
+                }
+            }
+            let mut output = relation.column_output(&name, dialect, clause)?;
+            if let Some((first, previous)) = &mut result {
+                if *first != representative {
+                    return Err(SqlBindError::Schema(format!(
+                        "Ambiguous column `{name}` in {clause}"
+                    )));
+                }
+                previous.origins.append(&mut output.origins);
+            } else {
+                result = Some((representative, output));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn merge_using(
+        &mut self,
+        column: &Ident,
+        start: usize,
+        right_start: usize,
+        dialect: SqlDialectKind,
+    ) -> Result<BTreeSet<ColumnOrigin>, SqlBindError> {
+        let side = |range| {
+            self.lookup(range, None, column, dialect, "JOIN USING")?
+                .ok_or_else(|| {
+                    SqlBindError::Schema(format!(
+                        "Missing column `{column}` on one side of JOIN USING"
+                    ))
+                })
+        };
+        let (left, mut output) = side(start..right_start)?;
+        let (right, other) = side(right_start..self.relations.len())?;
+        if left != right {
+            self.merged
+                .entry(normalize_column_ident(column, dialect))
+                .or_default()
+                .insert(right, left);
+        }
+        output.origins.extend(other.origins);
+        Ok(output.origins)
+    }
+}
+
+impl BoundRelationCols<'_> {
+    fn column_output(
+        &self,
+        name: &str,
+        dialect: SqlDialectKind,
+        clause: &str,
+    ) -> Result<ColumnOutput, SqlBindError> {
+        let unknown = ColumnOutput {
+            origins: BTreeSet::new(),
+            result_type: ExprResultType::Unknown,
+        };
+        match self {
+            Self::Physical(schema) => Ok(schema
+                .columns
+                .iter()
+                .find(|col| normalize_schema_column_name(&col.name, dialect) == name)
+                .map_or(unknown, |col| ColumnOutput {
+                    origins: BTreeSet::from([(
+                        TableName::for_dialect(&schema.table_name, dialect),
+                        Some(name.into()),
+                    )]),
+                    result_type: ExprResultType::Known(col.col_type),
+                })),
+            Self::DerivedCols(_, outputs) => {
+                let mut matches = outputs.iter().filter(|(col, _)| col == name);
+                let found = matches.next();
+                if matches.next().is_some() {
+                    return Err(SqlBindError::Schema(format!(
+                        "Ambiguous output column `{name}` in {clause}"
+                    )));
+                }
+                Ok(found.map_or(unknown, |(_, output)| output.clone()))
+            }
+            Self::OpaqueDerived => Ok(unknown),
+        }
+    }
+}
+
+pub(super) fn resolve_column(
     qualifier: Option<&TableName>,
     column: &Ident,
     dialect: SqlDialectKind,
-    scope: &[(TableName, BoundRelationCols<'_>)],
-) -> BTreeSet<ColumnOrigin> {
-    let mut candidates = scope.iter().filter(|(name, rel)| {
-        qualifier.is_none_or(|q| name == q) && rel.matches_column(column, dialect)
-    });
-    let Some((_, rel)) = candidates.next() else {
-        return BTreeSet::new();
-    };
-    if candidates.next().is_some() {
-        return BTreeSet::new();
-    }
-    let name = normalize_column_ident(column, dialect);
-    if let Some(schema) = rel.physical_schema() {
-        return BTreeSet::from([(
-            TableName::for_dialect(&schema.table_name, dialect),
-            Some(name),
-        )]);
-    }
-    rel.output_origins(dialect)
-        .filter(|(n, _)| *n == name)
-        .flat_map(|(_, origins)| origins)
-        .collect()
-}
-
-pub(super) fn scoped_column_type(
-    idents: &[Ident],
-    dialect: SqlDialectKind,
-    scope: &[(TableName, BoundRelationCols<'_>)],
-) -> ExprResultType {
-    let Some((column, prefix)) = idents.split_last() else {
-        return ExprResultType::Unknown;
-    };
-    let qualifier = prefix
-        .last()
-        .map(|ident| TableName::from_ast_ident(ident, dialect));
-    let name = normalize_column_ident(column, dialect);
-    let Some((_, relation)) = scope.iter().find(|(alias, rel)| {
-        qualifier
-            .as_ref()
-            .map_or_else(|| rel.matches_column(column, dialect), |qual| qual == alias)
-    }) else {
-        return ExprResultType::Unknown;
-    };
-    match relation {
-        BoundRelationCols::Physical(schema) => schema
-            .columns
-            .iter()
-            .find(|col| normalize_schema_column_name(&col.name, dialect) == name)
-            .map_or(ExprResultType::Unknown, |col| {
-                ExprResultType::Known(col.col_type)
-            }),
-        BoundRelationCols::DerivedCols(_, outputs) => outputs
-            .iter()
-            .find(|(col, _)| col == &name)
-            .map_or(ExprResultType::Unknown, |(_, output)| output.result_type),
-        BoundRelationCols::OpaqueDerived => ExprResultType::Unknown,
-    }
-}
-
-pub(super) fn validate_column_ref_in_scope(
-    qual: Option<&TableName>,
-    col_ident: &Ident,
-    dialect: SqlDialectKind,
-    in_scope: &[(TableName, BoundRelationCols<'_>)],
-    clause_label: &str,
-) -> Result<(), SqlBindError> {
-    let col_name = &col_ident.value;
-    if in_scope.is_empty() {
-        return Err(SqlBindError::Schema(format!(
-            "Hallucinated or out-of-scope column `{col_name}` in {clause_label} clause without an in-scope FROM table"
-        )));
-    }
-    if let Some(q) = qual {
-        let Some((_, rel_cols)) = in_scope.iter().find(|(scope_key, _)| scope_key == q) else {
-            return Err(SqlBindError::Schema(format!(
-                "Unknown table or alias qualifier `{q}` for column `{col_name}` in {clause_label} clause"
-            )));
-        };
-        if !rel_cols.matches_column(col_ident, dialect) {
-            return match rel_cols {
-                BoundRelationCols::Physical(sc) => {
-                    let valid_cols: BTreeSet<String> = sc
-                        .columns
-                        .iter()
-                        .map(|c| normalize_schema_column_name(&c.name, dialect))
-                        .collect();
-                    Err(SqlBindError::Schema(format!(
-                        "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
-                        sc.table_name, valid_cols
-                    )))
-                }
-                BoundRelationCols::DerivedCols(cols, _) => Err(SqlBindError::Schema(format!(
-                    "Hallucinated column `{col_name}` in {clause_label} clause for relation `{q}` (valid: {:?})",
-                    cols
-                ))),
-                BoundRelationCols::OpaqueDerived => Ok(()),
-            };
+    scope: &[ColumnFrame<'_>],
+    clause: &str,
+) -> Result<ColumnOutput, SqlBindError> {
+    for frame in scope {
+        if let Some((_, output)) =
+            frame.lookup(0..frame.relations.len(), qualifier, column, dialect, clause)?
+        {
+            return Ok(output);
         }
-        return Ok(());
     }
-
-    if in_scope
-        .iter()
-        .any(|(_, rel_cols)| rel_cols.is_opaque() || rel_cols.matches_column(col_ident, dialect))
-    {
-        return Ok(());
-    }
-
-    if let Some((_, BoundRelationCols::Physical(primary_sc))) = in_scope
-        .iter()
-        .find(|(_, rel)| rel.physical_schema().is_some())
-    {
-        let valid_cols: BTreeSet<String> = primary_sc
-            .columns
-            .iter()
-            .map(|c| normalize_schema_column_name(&c.name, dialect))
-            .collect();
-        return Err(SqlBindError::Schema(format!(
-            "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
-            primary_sc.table_name, valid_cols
-        )));
-    }
-    Err(SqlBindError::Schema(format!(
-        "Hallucinated column `{col_name}` in {clause_label} clause"
-    )))
+    Err(SqlBindError::Schema(match qualifier {
+        Some(qual) => {
+            format!("Unknown table or alias qualifier `{qual}` for column `{column}` in {clause}")
+        }
+        None => format!("Hallucinated column `{column}` in {clause} clause"),
+    }))
 }

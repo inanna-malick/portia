@@ -36,7 +36,7 @@ pub(super) struct CompiledReadRelationSpec {
 }
 
 impl CompiledReadRelationSpec {
-    pub(super) fn scoped_typing(&self) -> ScopedColumnTyping {
+    pub(super) fn scoped_typing(&self, dialect: SqlDialectKind) -> ScopedColumnTyping {
         let qual_prefix = format!("( {} \".\" )?", self.tbl_term_name);
         if self.untyped_any
             || (self.num_term_name.is_none()
@@ -45,6 +45,7 @@ impl CompiledReadRelationSpec {
         {
             let rhs = format!("{qual_prefix} any_name");
             return ScopedColumnTyping {
+                strict_pg_operands: dialect == SqlDialectKind::Postgres,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(rhs.clone()),
                 text_col_ref_rhs: Some(rhs),
@@ -52,6 +53,7 @@ impl CompiledReadRelationSpec {
             };
         }
         ScopedColumnTyping {
+            strict_pg_operands: dialect == SqlDialectKind::Postgres,
             num_col_ref_rhs: self
                 .num_term_name
                 .as_ref()

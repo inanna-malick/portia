@@ -275,17 +275,7 @@ impl<'a> QueryBinder<'a> {
             let mut pending = BTreeMap::new();
             for (cte_id, cte_name, cte_query, _, names) in cte_meta {
                 let inner_ctes = match self.dialect {
-                    SqlDialectKind::Sqlite => {
-                        let mut env = all_scoped.clone();
-                        if !with.recursive && env.get(&cte_name) == Some(&cte_id) {
-                            if let Some(&outer_id) = outer_env.ctes.get(&cte_name) {
-                                env.insert(cte_name.clone(), outer_id);
-                            } else {
-                                env.remove(&cte_name);
-                            }
-                        }
-                        env
-                    }
+                    SqlDialectKind::Sqlite => all_scoped.clone(),
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => {
                         let mut env = prefix_scoped.clone();
                         if with.recursive {
@@ -300,7 +290,7 @@ impl<'a> QueryBinder<'a> {
                 };
                 let nested_start = self.cte_defs.len();
                 self.bind_cte_body(cte_id, cte_query, cte_env, names)?;
-                if self.dialect == SqlDialectKind::Sqlite && self.schemas.is_some() {
+                if self.dialect == SqlDialectKind::Sqlite {
                     let mut dependencies = BTreeSet::new();
                     let mut stack: Vec<_> = self.cte_defs[cte_id]
                         .referenced_cte_ids
@@ -311,7 +301,12 @@ impl<'a> QueryBinder<'a> {
                     while let Some(id) = stack.pop() {
                         if id >= nested_start && visited.insert(id) {
                             stack.extend(&self.cte_defs[id].referenced_cte_ids);
-                        } else if (base_id..sibling_end).contains(&id)
+                        } else if id == cte_id && !with.recursive {
+                            return Err(SqlBindError::Schema(format!(
+                                "Circular non-recursive CTE reference: {cte_name}"
+                            )));
+                        } else if self.schemas.is_some()
+                            && (base_id..sibling_end).contains(&id)
                             && (id > cte_id || pending.contains_key(&id))
                         {
                             dependencies.insert(id);

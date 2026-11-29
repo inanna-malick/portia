@@ -36,6 +36,7 @@ const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 /// strict `TEXT`-affinity, and (on PostgreSQL) strict `Boolean` columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ScopedColumnTyping {
+    pub strict_pg_operands: bool,
     pub num_col_ref_rhs: Option<String>,
     pub non_num_col_ref_rhs: Option<String>,
     pub text_col_ref_rhs: Option<String>,
@@ -59,6 +60,7 @@ impl ScopedColumnTyping {
             }
         }
         Self {
+            strict_pg_operands: self.strict_pg_operands,
             num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
             non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
             text_col_ref_rhs: append_rhs(self.text_col_ref_rhs.as_deref(), extra_text),
@@ -436,7 +438,7 @@ pub(super) fn emit_select_scoping_rules(
         "compound_tail\t: compound_operator select_core limit_tail?\n",
         "select_core\t: select_single_core | select_join_multi\n",
     ));
-    single_table::emit_single_table_select_rules(out, &rel_specs);
+    single_table::emit_single_table_select_rules(out, &rel_specs, dialect);
     multi_join::emit_homonym_qualified_join_rules(
         out,
         terminal_defs,

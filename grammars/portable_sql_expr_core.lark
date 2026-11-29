@@ -86,6 +86,11 @@ cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
 
 type_name	: CAST_TYPE
 
+pg_temporal_literal : STRING_LITERAL | K_NULL | K_CURRENT_DATE | K_CURRENT_TIME | K_CURRENT_TIMESTAMP
+pg_non_bool_literal : pg_temporal_literal | NUMERIC_LITERAL
+PG_TEMPORAL_CAST : /(?i-u:date|time|timestamp)/
+PG_NON_BOOL_CAST : CAST_TYPE & ~/(?i-u:boolean)/
+
 non_str_literal	: NUMERIC_LITERAL | K_TRUE | K_FALSE | K_NULL | K_CURRENT_DATE | K_CURRENT_TIME | K_CURRENT_TIMESTAMP
 literal_value	: STRING_LITERAL | non_str_literal
 

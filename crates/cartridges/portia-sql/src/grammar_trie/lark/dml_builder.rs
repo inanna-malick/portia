@@ -558,6 +558,7 @@ fn emit_per_table_write_dml_rules(
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
             let any_col = format!("( {tbl} \".\" )? any_name");
             ScopedColumnTyping {
+                strict_pg_operands: false,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
                 text_col_ref_rhs: Some(any_col),
@@ -577,6 +578,7 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
+                strict_pg_operands: false,
                 num_col_ref_rhs: spec
                     .expr_cols
                     .num_term
@@ -877,7 +879,13 @@ pub(super) fn assemble_specialized_portable_lark(
         },
         mode == Mode::Read && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
     );
-    emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition, &qual_rules);
+    emit_typed_expr_rules(
+        &mut out,
+        &mut terminal_defs,
+        &partition,
+        &qual_rules,
+        dialect,
+    );
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
     out.push_str(match dialect {
         SqlDialectKind::Sqlite => concat!(

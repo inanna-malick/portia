@@ -224,12 +224,18 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
     );
 
     for dialect in SqlDialectKind::ALL {
+        let unqualified = "WITH orders AS (SELECT id FROM orders) SELECT * FROM orders;";
+        let physical_read = match dialect {
+            SqlDialectKind::Sqlite => {
+                assert!(read_or_probe_for_dialect(unqualified, dialect)
+                    .unwrap_err()
+                    .contains("Circular non-recursive CTE reference: orders"));
+                "WITH orders AS (SELECT id FROM main.orders) SELECT * FROM orders;"
+            }
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => unqualified,
+        };
         assert_eq!(
-            read_or_probe_for_dialect(
-                "WITH orders AS (SELECT id FROM orders) SELECT * FROM orders;",
-                dialect,
-            )
-            .unwrap(),
+            read_or_probe_for_dialect(physical_read, dialect).unwrap(),
             BTreeSet::from(["orders".to_string()]),
         );
         let expected_fwd = match dialect {
