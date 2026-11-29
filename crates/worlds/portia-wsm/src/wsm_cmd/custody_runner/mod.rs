@@ -84,6 +84,25 @@ pub struct HashedCustodyItemVerdict {
     pub emitted_tokens: usize,
 }
 
+fn normalize_known_finish_kind(raw: &str) -> Result<String> {
+    match raw {
+        "stop" | "eos" => Ok("stop".to_string()),
+        "length" | "max_tokens" => Ok("length".to_string()),
+        _other => bail!("unrecognized `finish` string"),
+    }
+}
+
+fn optional_scorer_finish_kind(value: Option<&serde_json::Value>) -> Result<String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok("unknown".to_string()),
+        Some(value) => match value.as_str() {
+            Some("unknown") => Ok("unknown".to_string()),
+            Some(raw) => normalize_known_finish_kind(raw),
+            None => bail!("expected a string or null for `finish`"),
+        },
+    }
+}
+
 pub(super) fn sha256_hex_str(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());

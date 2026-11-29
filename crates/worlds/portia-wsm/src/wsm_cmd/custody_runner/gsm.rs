@@ -578,10 +578,8 @@ fn build_gsm_verdicts_from_rows(
                     .map(Vec::len)
             })
             .unwrap_or_else(|| out_txt.split_whitespace().count());
-        let finish_kind = row
-            .get("finish")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| "stop".to_string(), str::to_owned);
+        let finish_kind = super::optional_scorer_finish_kind(row.get("finish"))
+            .with_context(|| format!("invalid `finish` for GSM item gsm:{split}:{idx}"))?;
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&format!("gsm:{split}:{idx}")),
@@ -606,6 +604,14 @@ fn build_gsm_verdicts_from_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsm_row_finish_contract() {
+        super::super::tests::assert_optional_finish_contract("gsm:test:17", |path| {
+            let (rows, _) = parse_and_hash_gsm_rows(None, path, "test")?;
+            Ok(rows[0].finish_kind.clone())
+        });
+    }
 
     #[test]
     fn gsm_shot_annotation_stripping_comma_normalization_and_malformed_shots_rejection() {

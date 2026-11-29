@@ -213,23 +213,21 @@ fn build_bbh_verdicts_from_rows(
         } else {
             canonical_task.to_string()
         };
-        let item_id_sha256 = if let Some(c) = compose_ref {
-            sha256_hex_str(&format!("compose:{}", c.id))
+        let item_id = if let Some(item) = compose_ref {
+            format!("compose:{}", item.id)
         } else {
-            sha256_hex_str(&format!("{canonical_task}:{item_idx}"))
+            format!("{canonical_task}:{item_idx}")
         };
         let emitted_tokens = row
             .get("n_tok")
             .or_else(|| row.get("ntok"))
             .and_then(serde_json::Value::as_u64)
             .map_or_else(|| out_txt.split_whitespace().count(), |n| n as usize);
-        let finish_kind = row
-            .get("finish")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| "stop".to_string(), str::to_owned);
+        let finish_kind = super::super::optional_scorer_finish_kind(row.get("finish"))
+            .with_context(|| format!("invalid `finish` for BBH item {item_id}"))?;
 
         verdicts.push(HashedCustodyItemVerdict {
-            item_id_sha256,
+            item_id_sha256: sha256_hex_str(&item_id),
             stratum,
             passed: ok,
             response_sha256: sha256_hex_str(out_txt),

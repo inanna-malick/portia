@@ -6,8 +6,8 @@ use super::bbh::{
 };
 use super::gsm::load_wsm_gsm_task_gold_and_inputs;
 use super::ifeval::{
-    extract_ifeval_odd_keys, format_qwen3_chatml_ifeval_doc_for_checkpoint,
-    format_single_turn_chat_for_checkpoint, resolve_checkpoint_chat_template_style,
+    format_qwen3_chatml_ifeval_doc_for_checkpoint, format_single_turn_chat_for_checkpoint,
+    load_ifeval_instruction_counts, resolve_checkpoint_chat_template_style,
 };
 use super::topic_fence::{
     extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,

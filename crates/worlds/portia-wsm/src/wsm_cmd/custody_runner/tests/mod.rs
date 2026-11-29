@@ -1,5 +1,43 @@
 use super::*;
 
+pub(super) fn assert_optional_finish_contract(
+    item_id: &str,
+    read_finish: impl Fn(&Path) -> Result<String>,
+) {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.json");
+    let read = |finish| {
+        let mut row = json!({"task": "navigate", "idx": 17, "ok": true, "out": "(A)"});
+        if let Some(value) = finish {
+            row["finish"] = value;
+        }
+        fs::write(&path, serde_json::to_vec(&json!({"rows": [row]})).unwrap()).unwrap();
+        read_finish(&path)
+    };
+    for (finish, expected) in [
+        (None, "unknown"),
+        (Some(json!(null)), "unknown"),
+        (Some(json!("unknown")), "unknown"),
+        (Some(json!("stop")), "stop"),
+        (Some(json!("eos")), "stop"),
+        (Some(json!("length")), "length"),
+        (Some(json!("max_tokens")), "length"),
+    ] {
+        assert_eq!(read(finish).unwrap(), expected);
+    }
+    for invalid in [
+        json!(123),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!("timeout"),
+    ] {
+        let err = read(Some(invalid)).unwrap_err().to_string();
+        assert!(err.contains("finish") && err.contains(item_id), "{err}");
+    }
+}
+
 #[test]
 fn custody_eval_config_paired_controls_custody_guard_and_row_a2_no_plain_fallback() {
     let tmp = tempfile::TempDir::new().unwrap();

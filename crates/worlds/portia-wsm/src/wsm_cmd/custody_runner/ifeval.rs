@@ -6,7 +6,7 @@ use super::{
 };
 use crate::wsm_cli::is_qwen3_base_model;
 use crate::wsm_cmd::custody_preflight::{expected_suite_item_count, WsmSuiteKind};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -31,10 +31,11 @@ pub(super) fn run_ifeval_custody_suite(
         data_jsonl.display()
     );
 
-    let odd_selection = if suite == WsmSuiteKind::IfEvalOdd299 {
-        let (odd_keys, odd_set) = extract_ifeval_odd_keys(&data_jsonl)?;
-        let csv_keys = odd_keys
-            .iter()
+    let odd_only = suite == WsmSuiteKind::IfEvalOdd299;
+    let instruction_counts = load_ifeval_instruction_counts(&data_jsonl, odd_only)?;
+    let odd_selection = if odd_only {
+        let csv_keys = instruction_counts
+            .keys()
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join(",");
@@ -43,7 +44,7 @@ pub(super) fn run_ifeval_custody_suite(
         fs::write(&keys_file, format!("{csv_keys}\n")).with_context(|| {
             format!("failed writing deterministic key file {}", keys_file.display())
         })?;
-        Some((csv_keys, odd_set))
+        Some(csv_keys)
     } else {
         None
     };
@@ -57,7 +58,7 @@ pub(super) fn run_ifeval_custody_suite(
         stage_ifeval_mux_generations(
             mux_path,
             &arm_run,
-            odd_selection.as_ref().map(|(_, s)| s),
+            odd_only.then_some(&instruction_counts),
             expected_suite_item_count(suite),
         )?;
     } else {
@@ -76,7 +77,7 @@ pub(super) fn run_ifeval_custody_suite(
                 "--max_new",
                 "2048",
             ]);
-        if let Some((csv_keys, _)) = &odd_selection {
+        if let Some(csv_keys) = &odd_selection {
             gen_cmd.args(["--keys", csv_keys]);
         }
         run_checked_command(&mut gen_cmd, "ifeval/run_t.py")?;
@@ -90,7 +91,7 @@ pub(super) fn run_ifeval_custody_suite(
         &arm_score.to_string_lossy(),
     ]);
     run_checked_command(&mut red_cmd, "ifeval/reduce_seeded.py")?;
-    parse_and_hash_ifeval_reduced(&arm_score)
+    parse_and_hash_ifeval_reduced(&arm_score, &instruction_counts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,16 +254,19 @@ fn format_ifeval_doc_with_style(
 }
 
 #[derive(Deserialize)]
-struct IfEvalKeyHeaderOnly {
+struct IfEvalInstructionHeader {
     key: i64,
+    instruction_id_list: Vec<String>,
 }
 
-pub(super) fn extract_ifeval_odd_keys(data_jsonl: &Path) -> Result<(Vec<i64>, BTreeSet<i64>)> {
+pub(super) fn load_ifeval_instruction_counts(
+    data_jsonl: &Path,
+    odd_only: bool,
+) -> Result<BTreeMap<i64, usize>> {
     let file = fs::File::open(data_jsonl)
         .with_context(|| format!("failed opening {}", data_jsonl.display()))?;
     let reader = BufReader::new(file);
-    let mut seen_all = BTreeSet::new();
-    let mut odd_set = BTreeSet::new();
+    let mut counts = BTreeMap::new();
 
     for (line_no, line_res) in reader.lines().enumerate() {
         let line = line_res
@@ -271,33 +275,34 @@ pub(super) fn extract_ifeval_odd_keys(data_jsonl: &Path) -> Result<(Vec<i64>, BT
         if trimmed.is_empty() {
             continue;
         }
-        let hdr: IfEvalKeyHeaderOnly = serde_json::from_str(trimmed).with_context(|| {
+        let hdr: IfEvalInstructionHeader = serde_json::from_str(trimmed).with_context(|| {
             format!(
-                "invalid IFEval JSONL key header at {}:{}",
+                "invalid IFEval JSONL instruction header at {}:{}",
                 data_jsonl.display(),
                 line_no + 1
             )
         })?;
         ensure!(
-            seen_all.insert(hdr.key),
+            counts
+                .insert(hdr.key, hdr.instruction_id_list.len())
+                .is_none(),
             "duplicate key {} in {}",
             hdr.key,
             data_jsonl.display()
         );
-        if hdr.key.rem_euclid(2) == 1 {
-            odd_set.insert(hdr.key);
-        }
     }
 
-    let expected_odd = expected_suite_item_count(WsmSuiteKind::IfEvalOdd299);
-    ensure!(
-        odd_set.len() == expected_odd,
-        "IfEvalOdd299 requires exactly {expected_odd} odd keys in {}, found {}",
-        data_jsonl.display(),
-        odd_set.len()
-    );
-    let odd_keys: Vec<i64> = odd_set.iter().copied().collect();
-    Ok((odd_keys, odd_set))
+    if odd_only {
+        counts.retain(|key, _| key.rem_euclid(2) == 1);
+        let expected_odd = expected_suite_item_count(WsmSuiteKind::IfEvalOdd299);
+        ensure!(
+            counts.len() == expected_odd,
+            "IfEvalOdd299 requires exactly {expected_odd} odd keys in {}, found {}",
+            data_jsonl.display(),
+            counts.len()
+        );
+    }
+    Ok(counts)
 }
 
 #[derive(Deserialize)]
@@ -309,7 +314,7 @@ struct IfEvalGenHeaderOnly {
 fn stage_ifeval_mux_generations(
     mux_path: &Path,
     dst_run_jsonl: &Path,
-    odd_filter: Option<&BTreeSet<i64>>,
+    odd_filter: Option<&BTreeMap<i64, usize>>,
     expected_count: usize,
 ) -> Result<()> {
     let file = fs::File::open(mux_path)
@@ -339,7 +344,7 @@ fn stage_ifeval_mux_generations(
             hdr.key,
             mux_path.display()
         );
-        if odd_filter.is_none_or(|set| set.contains(&hdr.key)) {
+        if odd_filter.is_none_or(|counts| counts.contains_key(&hdr.key)) {
             kept_lines.push(trimmed.to_string());
         }
     }
@@ -368,16 +373,20 @@ fn normalize_ifeval_finish_kind(val: Option<&serde_json::Value>) -> Result<Strin
                 "missing or non-string `finish` in IFEval reduced row (boolean/null forbidden): {val:?}"
             )
         })?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "stop" | "eos" => Ok("stop".to_string()),
-        "length" | "max_tokens" => Ok("length".to_string()),
-        other => bail!(
-            "unrecognized IFEval `finish` string {other:?}; expected \"stop\"/\"eos\" or \"length\"/\"max_tokens\""
-        ),
-    }
+    super::normalize_known_finish_kind(&raw.trim().to_ascii_lowercase())
 }
 
-fn parse_bool_vec_strict(arr: &[serde_json::Value], field: &str, key: i64) -> Result<Vec<bool>> {
+fn parse_bool_vec_strict(
+    arr: &[serde_json::Value],
+    field: &str,
+    key: i64,
+    expected_inst_count: usize,
+) -> Result<Vec<bool>> {
+    let observed_len = arr.len();
+    ensure!(
+        observed_len == expected_inst_count,
+        "wrong `{field}` cardinality in reduced IFEval row key={key}: expected_inst_count={expected_inst_count}, observed_len={observed_len}"
+    );
     ensure!(
         !arr.is_empty(),
         "empty `{field}` instruction vector in reduced IFEval row key={key}"
@@ -394,6 +403,7 @@ fn parse_bool_vec_strict(arr: &[serde_json::Value], field: &str, key: i64) -> Re
 
 fn parse_and_hash_ifeval_reduced(
     score_json: &Path,
+    instruction_counts: &BTreeMap<i64, usize>,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(score_json)?)?;
     let rows = raw
@@ -421,14 +431,23 @@ fn parse_and_hash_ifeval_reduced(
             .ok_or_else(|| {
                 anyhow::anyhow!("missing `strict` array in reduced IFEval row key={key}")
             })?;
-        let strict_vec = parse_bool_vec_strict(strict_arr, "strict", key)?;
+        let &expected_inst_count = instruction_counts.get(&key).with_context(|| {
+            format!(
+                "unknown reduced IFEval row key={key} for pinned selection: expected_inst_count=unknown, observed_len={}",
+                strict_arr.len()
+            )
+        })?;
+        let strict_vec = parse_bool_vec_strict(strict_arr, "strict", key, expected_inst_count)?;
         let strict_all = strict_vec.iter().all(|&b| b);
         prompt_strict_passed += usize::from(strict_all);
         inst_strict_total += strict_vec.len();
         inst_strict_passed += strict_vec.iter().filter(|&&b| b).count();
 
-        if let Some(loose_arr) = row.get("loose").and_then(serde_json::Value::as_array) {
-            let loose_vec = parse_bool_vec_strict(loose_arr, "loose", key)?;
+        if let Some(loose) = row.get("loose") {
+            let loose_arr = loose.as_array().with_context(|| {
+                format!("non-array `loose` in reduced IFEval row key={key}")
+            })?;
+            let loose_vec = parse_bool_vec_strict(loose_arr, "loose", key, expected_inst_count)?;
             prompt_loose_passed += usize::from(loose_vec.iter().all(|&b| b));
             inst_loose_total += loose_vec.len();
             inst_loose_passed += loose_vec.iter().filter(|&&b| b).count();
@@ -440,7 +459,8 @@ fn parse_and_hash_ifeval_reduced(
             .get("resp_sha256")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("missing `resp_sha256` in reduced IFEval row key={key}"))?;
-        let finish_kind = normalize_ifeval_finish_kind(row.get("finish"))?;
+        let finish_kind = normalize_ifeval_finish_kind(row.get("finish"))
+            .with_context(|| format!("invalid `finish` in reduced IFEval row key={key}"))?;
         let raw_ntok = row
             .get("ntok")
             .and_then(serde_json::Value::as_u64)
@@ -507,6 +527,52 @@ mod tests {
         execute_custody_eval, setup_mock_repo_and_ckpt, CustodyEvalConfig,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn reduced_instruction_vectors_must_match_the_pinned_prompt() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("ifeval.jsonl");
+        fs::write(
+            &data,
+            concat!(
+                r#"{"key":10,"instruction_id_list":["a"]}"#, "\n",
+                r#"{"key":11,"instruction_id_list":["a","b"]}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let counts = load_ifeval_instruction_counts(&data, false).unwrap();
+        let score = dir.path().join("score.json");
+        let parse = |row| {
+            fs::write(&score, serde_json::to_vec(&json!({"rows": [row]})).unwrap()).unwrap();
+            parse_and_hash_ifeval_reduced(&score, &counts)
+        };
+        let valid = json!({"key": 11, "strict": [true, false], "finish": "stop",
+                           "ntok": 5, "resp_sha256": "a".repeat(64)});
+        assert!(parse(valid.clone()).is_ok());
+        for field in ["strict", "loose"] {
+            for observed_len in [0, 1, 3] {
+                let mut row = valid.clone();
+                row[field] = json!(vec![true; observed_len]);
+                let err = parse(row).unwrap_err().to_string();
+                for required in [
+                    field,
+                    "key=11",
+                    "expected_inst_count=2",
+                    &format!("observed_len={observed_len}"),
+                ] {
+                    assert!(err.contains(required), "{err}");
+                }
+            }
+        }
+        let mut malformed = valid.clone();
+        malformed["loose"] = json!(false);
+        assert!(parse(malformed).unwrap_err().to_string().contains("non-array `loose`"));
+        let mut unknown = valid;
+        unknown["key"] = json!(12);
+        let err = parse(unknown).unwrap_err().to_string();
+        assert!(err.contains("unknown") && err.contains("key=12"), "{err}");
+    }
 
     #[test]
     fn ifeval_odd299_csv_keys_and_string_finish_contract() {
@@ -612,7 +678,8 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             r#"{"rows":[{"key":1001,"strict":[true],"finish":false,"ntok":10,"resp_sha256":"00"}]}"#,
         )
         .unwrap();
-        assert!(parse_and_hash_ifeval_reduced(&bad_score).is_err());
+        let counts = BTreeMap::from([(1001, 1)]);
+        assert!(parse_and_hash_ifeval_reduced(&bad_score, &counts).is_err());
 
         let missing_ntok = tmp.path().join("missing_ntok.json");
         let sha64 = "a".repeat(64);
@@ -621,7 +688,7 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
             format!(r#"{{"rows":[{{"key":1001,"strict":[true],"finish":"length","resp_sha256":"{sha64}"}}]}}"#),
         )
         .unwrap();
-        assert!(parse_and_hash_ifeval_reduced(&missing_ntok).is_err());
+        assert!(parse_and_hash_ifeval_reduced(&missing_ntok, &counts).is_err());
 
         // A8 witnesses: `-Base` / template-less checkpoint rejected; non-`<think>` ChatML omits `<think>` suffix; Qwen3 Chat includes it.
         let doc = serde_json::json!({

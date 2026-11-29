@@ -254,7 +254,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                 data_jsonl.display()
             );
             let odd_filter = if preflight.suite == WsmSuiteKind::IfEvalOdd299 {
-                Some(extract_ifeval_odd_keys(&data_jsonl)?.1)
+                Some(load_ifeval_instruction_counts(&data_jsonl, true)?)
             } else {
                 None
             };
@@ -272,7 +272,10 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                     .get("key")
                     .and_then(serde_json::Value::as_i64)
                     .ok_or_else(|| anyhow::anyhow!("missing integer `key` in ifeval.jsonl"))?;
-                if odd_filter.as_ref().is_some_and(|set| !set.contains(&key)) {
+                if odd_filter
+                    .as_ref()
+                    .is_some_and(|counts| !counts.contains_key(&key))
+                {
                     continue;
                 }
                 let formatted = format_qwen3_chatml_ifeval_doc_for_checkpoint(

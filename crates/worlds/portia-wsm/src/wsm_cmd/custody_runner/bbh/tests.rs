@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn bbh_row_finish_contract() {
+    super::super::tests::assert_optional_finish_contract("navigate:17", |path| {
+        let (rows, _) = parse_and_hash_bbh_rows(None, path, true)?;
+        Ok(rows[0].finish_kind.clone())
+    });
+}
+
+#[test]
 fn bbh27_micro_macro_protocol_split_and_stable_per_task_ids_contract() {
     assert!(BBH27_TOOL_TASKS.contains(&"multistep_arithmetic_two"));
     assert!(!BBH27_TOOL_TASKS.contains(&"date_understanding"));
