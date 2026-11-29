@@ -1,16 +1,17 @@
-"""Compile three SQL v5 rungs from a CalibrationTrain sidecar and its frozen Rust plan:
-  - Rung 1 (`v5a`): Low-Hanging Fruit Regen (positive neutral `w_up`, `Stock-PASS` shield, Gram-whitened `1+w` readouts; `0` ToolObs, `0` clutches).
-  - Rung 2 (`v5b`): + Pair-#1/#2 Unblending Clutches (`Read/Probe` + `Write`-Confabulation, `0` `W_U` painted), `Prefill:ToolObs` `DecayScrub`,
-    Sequential `f >=> g` Machine-1 Native `DeltaNet` `v_t = 0` CGS2 Deflation (`d_j ⊥ V_pin`) + `ZeroRow/WriteSpin` & `Ambig>=2` Cardinality Nerve
-    (`u_recv ∈ ker(W_{gate, OrientTrunk})`), and `L_{N-2} -> L_{N-1}` Final `Full-GQA` `W_Q_gate` Loop-Echo Eyelid (`0` boundary grazing).
-  - Rung 3 (`v5c`): + Sequential `f >=> g` Machine-2 `NoPE[64..256) ∩ ker(W_V ∪ W_U_top)` Factored `(TableSlot × PK/FK_Edge × ColType)`
-    Relational `JOIN` Bus + `Full-GQA` `OV` Copy-Head `W_Q_gate` Opener.
+"""Compile three SQL v5 rungs from a CalibrationTrain sidecar and its frozen Rust plan.
+
+v5a fits the Fisher core with positive neutral carriers and Gram-whitened readouts.
+v5b adds mode separation, observation decay control, DeltaNet CGS2 deflation,
+cardinality signals and a final GQA query-gate eyelid without editing the unembedding.
+v5c adds a NoPE[64:256] JOIN bus with a rank-capped truncated-SVD projection
+and opens the selected GQA copy heads.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -66,6 +67,17 @@ def write_json(path, obj, *, compact=False):
     tmp.replace(path)
 
 
+def _report_values(value):
+    """Keep non-finite measurements legible in diagnostic JSON, never in weights."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return 'NaN' if math.isnan(value) else ('Inf' if value > 0 else '-Inf')
+    if isinstance(value, dict):
+        return {key: _report_values(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_report_values(item) for item in value]
+    return value
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description='Compile SQL v5 against the harvest Rust plan and CalibrationTrain sidecar.')
     ap.add_argument('--captures', required=True, type=Path)
@@ -76,6 +88,8 @@ def main() -> None:
     ap.add_argument('--tag', required=True, choices=MODELS)
     ap.add_argument('--out-root', required=True, type=Path)
     ap.add_argument('--pair-weight', type=float, default=350.)
+    ap.add_argument('--include-legacy-json-controls', action='store_true',
+                    help='also render the v5a legacy JSON fig5 control (not used for deployment checks)')
     ap.add_argument('--only-rungs', default='all', help='all | v5a | v5b,v5c; rebuilds prerequisites')
     args = ap.parse_args()
     rungs = ['v5a', 'v5b', 'v5c']
@@ -152,7 +166,7 @@ def main() -> None:
             if stage:
                 ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
                     meta, tensors, manifest, circuit_plan_path=plan_path, model=model, tokenizer=tokenizer,
-                    base_m=manifest['base_intermediate_size'], guard_rows=synthetic)
+                    guard_rows=synthetic)
                 add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 add_machine_entries(manifest, 'OrientTrunk', ml, recv)
                 add_machine_entries(manifest, 'OrientTrunk', layer, eye)
@@ -160,9 +174,8 @@ def main() -> None:
             render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
-            base = manifest['base_intermediate_size']
             ml, obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
-                circuit_plan_path=plan_path, model=model, tokenizer=tokenizer, base_m=base, read_slot_lo=base, toolobs_slot_lo=base, guard_rows=synthetic)
+                circuit_plan_path=plan_path, model=model, tokenizer=tokenizer, guard_rows=synthetic)
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
@@ -170,10 +183,11 @@ def main() -> None:
                           if stage else full['bf16_guard_receipt'])
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
-        sil = v5_silence(diag_manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
+        sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
         shd = v5_shadow(model, tokenizer, manifest, fork, abstain)
         render_v5_card(sil, shd, out / 'fig6_payload_cursor_shadowing_and_interior_silence.png')
-        if stage == 0:
+        legacy_control = stage == 0 and args.include_legacy_json_controls
+        if legacy_control:
             legacy = out / 'legacy_json_control'; legacy.mkdir(exist_ok=True)
             dn = run_repeated_turn_deltanet_and_gqa_xray(model, tokenizer, manifest, legacy, target_layer=layer)
             render_ribbon_crossfire_and_post_router_gqa_card(cf, dn, legacy / 'fig5_ribbon_crossfire_and_post_router_gqa.png')
@@ -182,13 +196,13 @@ def main() -> None:
         receipt = dict(rails=rails, **machines, provenance=provenance, crossfire=cf, silence=sil, shadowing=shd,
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
                        supplemental_guard_layers=sorted(set(synthetic) - set(tensors)),
-                       diagnostics_scope='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core',
+                       diagnostics_scope=dict(silence='odd worlds, published full-fit weights (not CV)',
+                                              crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),
+                       legacy_json_control_rendered=legacy_control,
                        limitations=['No upstream min-eyelid cosine metric; not a measured zero.',
-                                    'Upstream Fisher scrub and habit-head calibration retain JSON exemplars.',
-                                    'Legacy fig5/7 use JSON controls, not v5 evidence.',
                                     'Machine fits use single-bank whole-prefix forwards, not production bank-switch/KV replay.',
                                     'Machine grazing is a fit-set count, not a held-out error rate.'])
-        write_json(out / 'xray_summary.json', receipt)
+        write_json(out / 'xray_summary.json', _report_values(receipt))
         if rails['failures']:
             raise RuntimeError(f"{rung}: {rails['failures']} (see {out}/xray_summary.json)")
         write_json(path, manifest, compact=True)

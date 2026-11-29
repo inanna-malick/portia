@@ -104,7 +104,9 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                      pos_gate_min=(features[positives] @ gates.T).amax(dim=1).min().item(),
                      empty_gate_max=(features[empty] @ gates.T).max().item(), interior_neg_gate_max=neg_g.max().item(),
                      interior_act_max=acts.abs().max().item(), interior_write_l2_max=(acts @ down.T).norm(dim=1).max().item()))
-    return dict(diag, rows=rows, max_compiled_interior_act=max(row['interior_act_max'] for row in rows if row['status'] == 'compiled'))
+    maxima = [row['interior_act_max'] for row in rows if row['status'] == 'compiled']
+    worst = next((value for value in maxima if not math.isfinite(value)), max(maxima))
+    return dict(diag, rows=rows, max_compiled_interior_act=worst)
 
 
 @torch.no_grad()
@@ -188,7 +190,7 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
     failures = []
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
-        failures.append('auxiliary fit background activation missing or >= 0.02')
+        failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
     if not math.isfinite(interior) or interior >= .02:
         failures.append('guard-world interior activation nonfinite or >= 0.02')
     if guard['dtype'] != 'bfloat16' or expected <= 0 or guard['total_columns_checked'] != expected:

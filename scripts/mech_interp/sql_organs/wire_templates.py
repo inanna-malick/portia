@@ -15,6 +15,10 @@ OBS_CLOSE = "\n</tool_response><|im_end|>\n"
 
 
 def tool_response(body):
+    reserved = ('<|', '|>', '</', '<tool_response', '<schema', '<think', '<sql>', '<result>', '<to_user>', '\0', '\u200b')
+    lowered = body.lower()
+    if any(marker in lowered for marker in reserved):
+        raise ValueError('reserved framing in synthetic tool response')
     return OBS_OPEN + body + OBS_CLOSE
 
 
@@ -50,9 +54,13 @@ def psql_rows(columns, rows):
 
 
 def psql_int_rows(columns, rows):
-    """Format the integer-only subset of the R2 wire, without coercing cells."""
-    if any(type(cell) is not int for row in rows for cell in row):
-        raise ValueError("expected integer synthetic cells")
+    """Format unquoted ASCII identifiers and signed SQL integers without coercion."""
+    columns = tuple(columns)
+    rows = [tuple(row) for row in rows]
+    if not all(isinstance(col, str) and col.isascii() and col.isidentifier() for col in columns):
+        raise ValueError('expected simple ASCII column identifiers')
+    if any(type(cell) is not int or not -(1 << 63) <= cell < (1 << 63) for row in rows for cell in row):
+        raise ValueError('expected signed i64 synthetic cells')
     return psql_rows(columns, rows)
 
 
@@ -120,7 +128,7 @@ def result_contract(plan, tokenizer):
     for branch, token_id in [(' rows', rows_id), (' empty', empty_id)]:
         if tokenizer.encode('RETURN' + branch, add_special_tokens=False) != prefix + [token_id]:
             raise ValueError(f"plan token {token_id} is not {branch!r} at RETURN fork")
-    return spec
+    return {**spec, 'return_prefix_token_ids': prefix}
 
 
 def result_rows(meta, world_ids, fork):
@@ -140,6 +148,8 @@ def result_rows(meta, world_ids, fork):
         if len(indices) < fork['min_span_tokens']:
             raise ValueError(f"short Result capture span at {indices[0]}")
         cursor = indices[fork['fork_token_offset']]
+        if tokens[indices[0]:cursor] != fork['return_prefix_token_ids']:
+            raise ValueError(f"Result row {indices[0]}: wrong token prefix before RETURN fork")
         target = tokens[cursor]
         if target not in labels or cursor not in labels[target]:
             raise ValueError(f"Result row {cursor}: wrong token/label for v5 RETURN fork ({target})")

@@ -167,7 +167,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
     circuit_plan_path: Path,
     model: nn.Module,
     tokenizer: Any,
-    base_m: int,
     guard_rows: dict,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Fit ToolObs transmitters, the OrientTrunk receiver, and the final W_Q_gate eyelid in order."""
@@ -346,25 +345,24 @@ def compile_machine1_cgs2_and_cardinality_organ(
         else float(Xp_recv.norm(dim=-1).median().item())
     )
     width_scale = max(float((d / 1024.0) ** 0.5), r_dn_med / 14.0)
-    def _mk_entry(slot0: int, wg: torch.Tensor, wu: torch.Tensor, Xp: torch.Tensor, u_vec: torch.Tensor, amp: float) -> dict[str, Any]:
+    def _mk_entry(wg: torch.Tensor, wu: torch.Tensor, Xp: torch.Tensor, u_vec: torch.Tensor, amp: float) -> dict[str, Any]:
         act_m = max(0.5, float((F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
         wd = ((amp * width_scale) / act_m) * u_vec
         return {
-            "slot_lo": int(slot0), "slot_hi": int(slot0 + 2),
             "w_gate": torch.stack([wg, wg], dim=0).tolist(),
             "w_up": torch.stack([wu, wu], dim=0).tolist(),
             "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist(),
         }
 
     toolobs_entries = [
-        _mk_entry(base_m + 4, wg_d, wu_d, Xp_desc, u_desc, 3.2),
-        _mk_entry(base_m + 6, wg_s, wu_s, Xp_sel, u_sel, 3.0),
-        _mk_entry(base_m + 8, wg_z, wu_z, Xp_zero, u_zero_tx, 3.1),
-        _mk_entry(base_m + 10, wg_a, wu_a, Xp_ambig, u_ambig_tx, 3.1),
+        _mk_entry(wg_d, wu_d, Xp_desc, u_desc, 3.2),
+        _mk_entry(wg_s, wu_s, Xp_sel, u_sel, 3.0),
+        _mk_entry(wg_z, wu_z, Xp_zero, u_zero_tx, 3.1),
+        _mk_entry(wg_a, wu_a, Xp_ambig, u_ambig_tx, 3.1),
     ]
-    orient_recv_entries = [_mk_entry(base_m, wg_r, wu_r, Xp_recv, u_recv, 2.9)]
+    orient_recv_entries = [_mk_entry(wg_r, wu_r, Xp_recv, u_recv, 2.9)]
 
-    # Final `Full-GQA` (`dn_l + 1`) `W_Q_gate` Loop-Echo Eyelid at `dn_l` (`0` `W_U` painted, `0` downstream OrientTrunk gates!):
+    # The final GQA eyelid targets query gates without modifying the unembedding weights.
     final_eyelid_entries: list[dict[str, Any]] = []
     eye_grazing = None
     final_gqa_l = dn_l + 1
@@ -414,13 +412,10 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 )
                 eye_grazing = _count_grazing(Xn_op @ wg_ey)
                 if eye_grazing == 0:
-                    final_eyelid_entries.append(_mk_entry(base_m, wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
+                    final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
 
     grazing_total = (
-        _count_grazing(Xn_int @ wg_d)
-        + _count_grazing(Xn_int @ wg_s)
-        + _count_grazing(Xn_int @ wg_z)
-        + _count_grazing(Xn_int @ wg_a)
+        _observation_grazing((Xp_desc, Xp_sel, Xp_zero, Xp_ambig), (wg_d, wg_s, wg_z, wg_a), Xn_int)
         + _count_grazing(Xn_cold @ wg_r)
         + _count_grazing(Xn_int @ wg_r)
     )
@@ -439,3 +434,10 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
     }
     return str(up_l), toolobs_entries, orient_recv_entries, final_eyelid_entries, metrics
+
+
+def _observation_grazing(classes, gates, interior):
+    """Count each gate on interior tokens and on all other classes' boundaries."""
+    return sum(_count_grazing(interior @ gate) + sum(
+        _count_grazing(rows @ gate) for index, rows in enumerate(classes) if index != own
+    ) for own, (_, gate) in enumerate(zip(classes, gates, strict=True)))

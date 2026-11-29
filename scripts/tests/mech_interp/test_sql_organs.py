@@ -1,5 +1,5 @@
 """CPU-only SQL v5 calibration, provenance, and deployment contract tests."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from mech_interp.sql_organs import diagnostics_and_rails as rails
+from mech_interp.sql_organs import compile_sql_cartridge as compiler
+from mech_interp.sql_organs.machine1_deltanet_eyelid import _observation_grazing
 from mech_interp.sql_organs import wire_templates as wire
 
 
@@ -30,6 +32,23 @@ def fixture_tokenizer():
 
 
 class WireTests(unittest.TestCase):
+    def test_no_reserved_tokens_inside_observation(self):
+        for token in ('<tool_response>', '</Tool_Response>', '<|im_start|>', '<|endoftext|>', '<THINK>', '\0', '\u200b'):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, 'reserved framing'):
+                wire.tool_response('value: ' + token)
+        self.assertEqual(wire.tool_response('CHECK (qty < 10)'), wire.OBS_OPEN + 'CHECK (qty < 10)' + wire.OBS_CLOSE)
+
+    def test_lossless_integer_limits_and_headers(self):
+        lower, upper = -(1 << 63), (1 << 63) - 1
+        self.assertEqual(wire.psql_int_rows(iter(['id']), iter([(lower,), (upper,)])),
+                         f' id \n----\n {lower} \n {upper} \n(2 rows)')
+        for value in (lower - 1, upper + 1):
+            with self.assertRaisesRegex(ValueError, 'i64'):
+                wire.psql_int_rows(('id',), [(value,)])
+        for column in ('é', '', 'x|y', 'x\ny', 'a '):
+            with self.assertRaisesRegex(ValueError, 'ASCII'):
+                wire.psql_int_rows((column,), [])
+
     def test_psql_scalar_and_integer_rows(self):
         self.assertEqual(wire.psql_rows(('id', 'name'), [(3, "O'Brien")]),
                          " id | name \n----+------\n 3 | 'O''Brien' \n(1 rows)")
@@ -108,7 +127,8 @@ class WireTests(unittest.TestCase):
                 fork = dict(promote_token_id=rows[1], suppress_token_ids=[empty[1]],
                             fork_token_offset=1, min_span_tokens=span)
                 plan = {'payload_diodes': {'result_array_open_diode': fork}}
-                self.assertEqual(wire.result_contract(plan, tokenizer), fork)
+                fork = wire.result_contract(plan, tokenizer)
+                self.assertEqual(fork['return_prefix_token_ids'], rows[:1])
                 tokens = rows + empty
                 meta = dict(capture_row_token_ids=tokens, capture_row_banks=['ModePayload:Result'] * len(tokens),
                             nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[span + 1])
@@ -121,12 +141,74 @@ class WireTests(unittest.TestCase):
                         wire.result_contract({'payload_diodes': {'result_array_open_diode': fork | change}}, tokenizer)
                 for changes, world_ids, spec in [({}, worlds[1:], fork), ({}, worlds, fork | dict(min_span_tokens=span + 1)),
                         (dict(empty_result_pos2_indices=[1, span + 1]), worlds, fork),
+                        (dict(capture_row_token_ids=rows + [0] + empty[1:]), worlds, fork),
                         (dict(capture_row_token_ids=empty + rows), worlds, fork)]:
                     with self.assertRaises(ValueError):
                         wire.result_rows(meta | changes, world_ids, spec)
 
 
 class GateTests(unittest.TestCase):
+    def test_observation_grazing_checks_every_competing_class(self):
+        classes = torch.eye(4).split(1)
+        gates = (-4 * torch.ones(4, 4)).fill_diagonal_(0.0)
+        interior = torch.full((1, 4), 2.0)
+        self.assertEqual(_observation_grazing(classes, gates, interior), 0)
+        for own in range(4):
+            for other in range(4):
+                if own != other:
+                    gates[own, other] = -3.0
+                    self.assertEqual(_observation_grazing(classes, gates, interior), 1)
+                    gates[own, other] = -4.0
+
+    def test_v5a_publication_gate_and_optional_legacy_control(self):
+        tokenizer = fixture_tokenizer()
+        spec = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4)
+        plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
+                    scale_tier='2b', payload_diodes=dict(result_array_open_diode=spec))
+        meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
+                    _opened_sidecar_bytes_sha256='test-sidecar', obligations=[dict(layer=1)],
+                    row_trajectory_ids=[world for world in range(12) for _ in range(4)],
+                    capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
+                    nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))
+        tensors = {f'{name}.{layer}': torch.zeros(48, 2) for name in ('activations', 'residuals') for layer in (0, 1)}
+        full = dict(banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
+        guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                output = Path(directory)
+                capture = output / 'capture.json'
+                capture.write_text('{}')
+                argv = ['compile', '--tag', '2b', '--out-root', directory, '--captures', str(capture), '--only-rungs', 'v5a']
+                stack.enter_context(patch.object(sys, 'argv', argv + (['--include-legacy-json-controls'] if legacy else [])))
+                stack.enter_context(patch('transformers.utils.cached_file', return_value=output / 'test-rev/config.json'))
+                def stub(name, **kwargs):
+                    return stack.enter_context(patch.object(compiler, name, **kwargs))
+
+                stub('load_capture_bundle', return_value=(meta, tensors))
+                stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
+                stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
+                stub('evaluate_existing_cartridge_on_split')
+                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={}), dict(
+                    manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))])
+                stub('render_fisher_vs_conic_diagnostics_figure')
+                stub('compute_ribbon_crossfire_and_tail_margins', return_value={})
+                silence = stub('v5_silence', return_value=dict(max_compiled_interior_act=0 if legacy else float('nan')))
+                stub('v5_shadow', return_value=dict(probes=[float('inf'), -float('inf')]))
+                stub('render_v5_card')
+                xray = stub('run_repeated_turn_deltanet_and_gqa_xray')
+                fig5 = stub('render_ribbon_crossfire_and_post_router_gqa_card')
+                if legacy:
+                    compiler.main()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'interior activation nonfinite'):
+                        compiler.main()
+                self.assertIs(silence.call_args.args[0], full)
+                self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
+                report = json.loads((output / 'gate1_v5a_2b/xray_summary.json').read_text())
+                self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])
+                self.assertEqual(report['rails']['max_compiled_interior_act'], 0 if legacy else 'NaN')
+                self.assertEqual((output / 'cartridges_v5a/portia_v5a_unified_cartridge_2b_base.json').exists(), legacy)
+
     def test_deployment_rails(self):
         manifest = {'banks': {'OrientTrunk': {'22': [dict(slot_lo=10, slot_hi=12)]}}}
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
@@ -173,5 +255,5 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([sys.executable, '-m', 'mech_interp.sql_organs.compile_sql_cartridge', '--help'],
                                     cwd=directory, env=env, capture_output=True, text=True, check=True)
-        for option in ('--captures', '--only-rungs', '--tag', '--out-root', '--plan-source'):
+        for option in ('--captures', '--only-rungs', '--tag', '--out-root', '--plan-source', '--include-legacy-json-controls'):
             self.assertIn(option, result.stdout)

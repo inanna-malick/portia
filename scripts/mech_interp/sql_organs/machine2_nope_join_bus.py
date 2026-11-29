@@ -26,13 +26,14 @@ def compile_machine2_nope_relational_join_bus(
     circuit_plan_path: Path,
     model: nn.Module,
     tokenizer: Any,
-    base_m: int,
-    read_slot_lo: int,
-    toolobs_slot_lo: int,
     guard_rows: dict,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Compile Sequential `f >=> g` Machine 2 (`NoPE[64..256) ∩ ker(W_V ∪ W_U_top)` Factored
-    `(TableSlot × PK/FK_Edge × ColType)` Relational `JOIN` Bus) with upstream `v5b` mounted."""
+    """Fit the NoPE[64:256] factored JOIN bus with the upstream v5b banks mounted.
+
+    Project away the leading right singular vectors of the value, vocabulary and
+    downstream read-gate constraints. The d - 32 rank cap leaves at least 32
+    dimensions available; discarded constraint directions can retain leakage.
+    """
     layers = _get_layers(model)
     n_layers = len(layers)
     gqa_layers = [li for li in range(n_layers) if hasattr(layers[li], "self_attn")]
@@ -183,13 +184,11 @@ def compile_machine2_nope_relational_join_bus(
     wd_q = ((2.4 * width_scale) / act_q) * u_query_read
 
     toolobs_entry = {
-        "slot_lo": int(toolobs_slot_lo), "slot_hi": int(toolobs_slot_lo + 2),
         "w_gate": torch.stack([wg_k, wg_k], dim=0).tolist(),
         "w_up": torch.stack([wu_k, wu_k], dim=0).tolist(),
         "w_down": torch.stack([0.5 * wd_k, 0.5 * wd_k], dim=1).tolist(),
     }
     read_payload_entry = {
-        "slot_lo": int(read_slot_lo), "slot_hi": int(read_slot_lo + 2),
         "w_gate": torch.stack([wg_q, wg_q], dim=0).tolist(),
         "w_up": torch.stack([wu_q, wu_q], dim=0).tolist(),
         "w_down": torch.stack([0.5 * wd_q, 0.5 * wd_q], dim=1).tolist(),
