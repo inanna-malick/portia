@@ -13,7 +13,14 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, at_char, contained_tokens, encoded_offsets, machine2_wire
+from .wire_templates import (
+    CAL_JOIN_SYNTH_SCHEMAS,
+    at_char,
+    contained_tokens,
+    encoded_offsets,
+    machine2_wire,
+    resolve_qwen_wire_style,
+)
 
 
 @torch.no_grad()
@@ -26,6 +33,7 @@ def compile_machine2_nope_relational_join_bus(
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict,
+    wire_style: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Fit the NoPE[64:256] factored JOIN bus with the upstream v5b banks mounted.
 
@@ -115,6 +123,7 @@ def compile_machine2_nope_relational_join_bus(
     wv_leak_key = float((wv_scaled.float() @ u_key_stamp).norm().item())
     wv_leak_qry = float((wv_scaled.float() @ u_query_read).norm().item())
 
+    eff_style = resolve_qwen_wire_style(wire_style=wire_style, meta=meta)
     ddl_col_pos, ddl_other_neg, join_qry_pos, sql_close_and_other_neg = [], [], [], []
     nonjoin_read_rows = []
     captured: list[torch.Tensor] = []
@@ -124,7 +133,7 @@ def compile_machine2_nope_relational_join_bus(
         with CartridgeBankMounter(model, v5b_manifest) as mounter:
             for schema in CAL_JOIN_SYNTH_SCHEMAS:
                 mounter.mount("Prefill:ToolObs")
-                chat_join, ddl_span = machine2_wire(schema)
+                chat_join, ddl_span = machine2_wire(schema, wire_style=eff_style)
                 ids, offsets = encoded_offsets(tokenizer, chat_join)
                 fixture = f'{schema[0]}/{schema[1]} JOIN'
                 obs2_lo, obs2_hi = contained_tokens(offsets, *ddl_span)
@@ -147,7 +156,7 @@ def compile_machine2_nope_relational_join_bus(
                 join_qry_pos.extend(seq_act[join_kw_pos:semi_close_pos])
                 sql_close_and_other_neg.extend(seq_act[sql_open_pos:join_kw_pos])
                 sql_close_and_other_neg.extend(seq_act[semi_close_pos:])
-                nonjoin, _ = machine2_wire(schema, join=False)
+                nonjoin, _ = machine2_wire(schema, join=False, wire_style=eff_style)
                 ids, offsets = encoded_offsets(tokenizer, nonjoin)
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)

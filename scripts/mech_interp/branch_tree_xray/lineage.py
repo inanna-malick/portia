@@ -36,6 +36,8 @@ def parse_requested_lenses(raw: str) -> List[str]:
     return items or ["overview"]
 
 TURN_OPEN_PREFILL = "<|im_start|>assistant\n<think>\n[MODE:"
+POST_THINK_TURN_OPEN_PREFILL = "<|im_start|>assistant\n<think>\n"
+POST_THINK_MODE_OPEN_FRAMING = "\n[MODE:"
 
 MODE_ROUTE_TAGS: Dict[str, Tuple[str, str]] = {
     "Probe": ("<sql>", "</sql>"),

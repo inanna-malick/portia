@@ -45,10 +45,93 @@ from .diagnostics_and_rails import (
 )
 from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
-from .wire_templates import result_contract, result_rows
+from .wire_templates import (
+    POST_THINK_WIRE_STYLE,
+    PRE_THINK_WIRE_STYLE,
+    resolve_qwen_wire_style,
+    result_contract,
+    result_rows,
+    router_turn_open_prefill,
+)
 
 
 MODELS = {tag: f"Qwen/Qwen3.5-{size}B-Base" for tag, size in (("9b", "9"), ("4b", "4"), ("2b", "2"), ("08b", "0.8"))}
+POST_MODELS = {tag: f"Qwen/Qwen3.5-{size}B" for tag, size in (("9b", "9"), ("4b", "4"), ("2b", "2"), ("08b", "0.8"))}
+
+_SCALE_CONFIGS = {
+    "08b": {
+        "tag": "08b",
+        "default_model": "Qwen/Qwen3.5-0.8B-Base",
+        "post_model": "Qwen/Qwen3.5-0.8B",
+        "allowed_models": ("Qwen/Qwen3.5-0.8B-Base", "Qwen/Qwen3.5-0.8B"),
+        "num_hidden_layers": 24,
+        "d_model": 1024,
+        "intermediate_size": 3584,
+        "aux_layer": 15,
+        "nope_layer": 18,
+        "eyelid_layer": 19,
+        "machine1_upstream_layer": 21,
+        "target_layer": 22,
+        "final_gqa_layer": 23,
+    },
+    "2b": {
+        "tag": "2b",
+        "default_model": "Qwen/Qwen3.5-2B-Base",
+        "post_model": "Qwen/Qwen3.5-2B",
+        "allowed_models": ("Qwen/Qwen3.5-2B-Base", "Qwen/Qwen3.5-2B"),
+        "num_hidden_layers": 24,
+        "d_model": 2048,
+        "intermediate_size": 6144,
+        "aux_layer": 15,
+        "nope_layer": 18,
+        "eyelid_layer": 19,
+        "machine1_upstream_layer": 21,
+        "target_layer": 22,
+        "final_gqa_layer": 23,
+    },
+    "4b": {
+        "tag": "4b",
+        "default_model": "Qwen/Qwen3.5-4B-Base",
+        "post_model": "Qwen/Qwen3.5-4B",
+        "allowed_models": ("Qwen/Qwen3.5-4B-Base", "Qwen/Qwen3.5-4B"),
+        "num_hidden_layers": 32,
+        "d_model": 2560,
+        "intermediate_size": 9216,
+        "aux_layer": 23,
+        "nope_layer": 26,
+        "eyelid_layer": 27,
+        "machine1_upstream_layer": 29,
+        "target_layer": 30,
+        "final_gqa_layer": 31,
+    },
+    "9b": {
+        "tag": "9b",
+        "default_model": "Qwen/Qwen3.5-9B-Base",
+        "post_model": "Qwen/Qwen3.5-9B",
+        "allowed_models": ("Qwen/Qwen3.5-9B-Base", "Qwen/Qwen3.5-9B"),
+        "num_hidden_layers": 32,
+        "d_model": 4096,
+        "intermediate_size": 12288,
+        "aux_layer": 23,
+        "nope_layer": 26,
+        "eyelid_layer": 27,
+        "machine1_upstream_layer": 29,
+        "target_layer": 30,
+        "final_gqa_layer": 31,
+    },
+}
+
+
+def resolve_scale_config(tag: str, model: str | None = None) -> tuple[dict, str]:
+    if tag not in _SCALE_CONFIGS:
+        raise ValueError(f"unsupported scale tag {tag!r}; choices={tuple(_SCALE_CONFIGS)}")
+    cfg = dict(_SCALE_CONFIGS[tag])
+    if model is None or not str(model).strip():
+        return cfg, str(cfg["default_model"])
+    cand = str(model).strip()
+    if cand not in cfg["allowed_models"]:
+        raise ValueError(f"--tag {tag} requires --model in {cfg['allowed_models']}, got {cand!r}")
+    return cfg, cand
 
 
 def add_machine_entries(manifest, bank, layer, additions):
@@ -113,7 +196,7 @@ def main() -> None:
                     help='embedded: exact harvest recipe (default, no CLI); fresh: require parity with harvest')
     ap.add_argument('--conic-cartridge', default='none', help='comparison baseline only; none means stock')
     ap.add_argument('--model', help='canonical ID (defaults to tag)')
-    ap.add_argument('--tag', required=True, choices=MODELS)
+    ap.add_argument('--tag', required=True, choices=tuple(_SCALE_CONFIGS))
     ap.add_argument('--out-root', required=True, type=Path)
     ap.add_argument('--pair-weight', type=float, default=350.)
     ap.add_argument('--include-legacy-json-controls', action='store_true',
@@ -124,29 +207,36 @@ def main() -> None:
     wanted = rungs if args.only_rungs == 'all' else args.only_rungs.split(',')
     if any(r not in rungs for r in wanted):
         ap.error('unknown or empty rung')
-    if args.model and args.model != MODELS[args.tag]:
-        ap.error(f'--tag {args.tag} requires --model {MODELS[args.tag]}')
+    try:
+        resolve_scale_config(args.tag, args.model)
+    except ValueError as err:
+        ap.error(str(err))
     with _reserve_tag(args.out_root, args.tag):
         _compile_rungs(args, rungs[:max(map(rungs.index, wanted)) + 1])
 
 
 def _compile_rungs(args, rungs):
+    _, model_id = resolve_scale_config(args.tag, args.model)
+    cart_suffix = f'{args.tag}_base' if model_id.lower().endswith('-base') else args.tag
     for rung in rungs:
-        existing = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
+        existing = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{cart_suffix}.json'
         if existing.exists():
             raise FileExistsError(f'refusing mixed outputs; choose a fresh --out-root ({existing})')
-    model_id = MODELS[args.tag]
     meta, tensors = load_capture_bundle(args.captures)
     if meta['model_family'] != model_id or not meta.get('_opened_sidecar_bytes_sha256'):
         raise ValueError(f'expected {model_id} capture with verified safetensors')
+    wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
+    style_kw = {'wire_style': wire_style} if wire_style != PRE_THINK_WIRE_STYLE else {}
     layer = int(meta['obligations'][0]['layer'])
     x = tensors[f'activations.{layer}']
     traj_ids = meta['row_trajectory_ids']
     if len(traj_ids) != len(x) or any(type(i) != int or i < 0 for i in traj_ids):
         raise ValueError('explicit capture world IDs required')
     worlds = set(traj_ids)
-    if len(worlds) != (24 if args.tag == '08b' else 12):
+    if wire_style == PRE_THINK_WIRE_STYLE and args.tag != '9b' and len(worlds) != (24 if args.tag == '08b' else 12):
         raise ValueError(f'{args.tag}: unexpected CalibrationTrain world count: {len(worlds)}')
+    if len(worlds) < 2:
+        raise ValueError(f'{args.tag}: expected >= 2 CalibrationTrain worlds, got {len(worlds)}')
     fit = {i for i in worlds if i % 2 == 0}; guard = worlds - fit
     if not fit or not guard:
         raise ValueError('both even fit and odd guard worlds required')
@@ -168,10 +258,11 @@ def _compile_rungs(args, rungs):
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:', add_special_tokens=False)
+    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style), add_special_tokens=False)
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
+                      wire_style=wire_style,
                       capture_sha256=meta['_opened_capture_bytes_sha256'],
                       sidecar_sha256=meta['_opened_sidecar_bytes_sha256'], plan_path=str(plan_path), plan_source=args.plan_source,
                       sidecar_declared_sha256=(meta.get('activations_safetensors_sha256') or meta.get('sidecar_bytes_sha256')
@@ -186,7 +277,7 @@ def _compile_rungs(args, rungs):
     for stage, rung in enumerate(rungs):
         out = args.out_root / f'gate1_{rung}_{args.tag}'
         out.mkdir(parents=True, exist_ok=True)
-        path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
+        path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{cart_suffix}.json'
         if stage < 2:
             options = dict(preloaded_bundle=(meta, tensors), extra_widened_slots=4 if stage else 0,
                            model=model, tokenizer=tokenizer, circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
@@ -199,7 +290,7 @@ def _compile_rungs(args, rungs):
                 with _report_replay_failure(out, rung, provenance):
                     ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
                         meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
-                        guard_rows=synthetic)
+                        guard_rows=synthetic, **style_kw)
                 obs = add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 recv = add_machine_entries(manifest, 'OrientTrunk', ml, recv)
                 eye = add_machine_entries(manifest, 'OrientTrunk', layer, eye)
@@ -208,7 +299,7 @@ def _compile_rungs(args, rungs):
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
             ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
-                target_layer=plan['target_layer'], model=model, tokenizer=tokenizer, guard_rows=synthetic)
+                target_layer=plan['target_layer'], model=model, tokenizer=tokenizer, guard_rows=synthetic, **style_kw)
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
@@ -217,11 +308,11 @@ def _compile_rungs(args, rungs):
         if stage:
             with _report_replay_failure(out, rung, provenance):
                 machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
-                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads']))
+                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads'], **style_kw))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
         sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
-        shd = v5_shadow(model, tokenizer, manifest, fork, abstain)
+        shd = v5_shadow(model, tokenizer, manifest, fork, abstain, **style_kw)
         render_v5_card(sil, shd, out / 'fig6_payload_cursor_shadowing_and_interior_silence.png')
         legacy_control = stage == 0 and args.include_legacy_json_controls
         if legacy_control:

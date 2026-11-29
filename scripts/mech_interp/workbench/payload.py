@@ -145,7 +145,7 @@ def compute_payload_and_plan_cursor_silence(
     has_result_diode = False
     has_abstain_step0 = False
     for bname, layer_map in sorted(banks.items()):
-        if bname == "OrientTrunk":
+        if bname in ("OrientTrunk", "Base") or bname.startswith("Prefill:"):
             continue
         raw_ents = sorted(
             (layer_map.get(str(target_layer)) or []),
@@ -164,11 +164,17 @@ def compute_payload_and_plan_cursor_silence(
                         continue
                     if target_trajs and traj_ids[lo_r] not in target_trajs:
                         continue
-                    is_r4 = (
+                    orient_row: Optional[int] = None
+                    if run_k >= 1 and runs[run_k - 1][0] == "OrientTrunk" and traj_ids[runs[run_k - 1][1]] == traj_ids[lo_r]:
+                        orient_row = runs[run_k - 1][1]
+                    elif (
                         run_k >= 2
+                        and runs[run_k - 1][0] in ("ModePlan:Result", "Base")
                         and runs[run_k - 2][0] == "OrientTrunk"
-                        and X_all[runs[run_k - 2][1]].numpy().tobytes() in r4_keys
-                    ) or (not r4_keys)
+                        and traj_ids[runs[run_k - 2][1]] == traj_ids[lo_r]
+                    ):
+                        orient_row = runs[run_k - 2][1]
+                    is_r4 = (orient_row is not None and X_all[orient_row].numpy().tobytes() in r4_keys) or (not r4_keys)
                     if is_r4:
                         p_res.append(lo_r + 2)
                         n_res.extend([lo_r, lo_r + 1, *range(lo_r + 3, hi_r)])

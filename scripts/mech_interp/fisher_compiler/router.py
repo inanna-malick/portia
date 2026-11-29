@@ -49,8 +49,8 @@ class _SolveGeometry:
 
         self.ribbon_plan = self.plan["ribbon_bridge"]
         self.router_plan = self.plan["orient_router"]
-        self.period_plan = self.plan["sentence_period_diode"]
-        self.payload_plan = self.plan["payload_diodes"]
+        self.period_plan = self.plan.get("sentence_period_diode") or {}
+        self.payload_plan = self.plan.get("payload_diodes") or {}
 
         self.eff_orient_base_beta = float(self.orient_beta if self.orient_beta is not None else self.router_plan.get("base_orient_beta", 3.25))
         self.eff_payload_base_beta = float(self.payload_beta if self.payload_beta is not None else self.payload_plan.get("base_payload_beta", 0.95))

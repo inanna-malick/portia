@@ -123,6 +123,34 @@ def _try_peek_sql_circuit_plan(plan: Any) -> Dict[str, Any]:
     return plan
 
 
+def _is_post_think_capture(meta: Optional[Dict[str, Any]], model_id: Optional[str] = None) -> bool:
+    """Return `True` when capture metadata or model ID selects `QwenTurnWireStyle::PostThinkDirect`."""
+    m = meta if isinstance(meta, dict) else {}
+    ws = str(m.get("wire_style") or ((m.get("provenance") or {}).get("wire_style") if isinstance(m.get("provenance"), dict) else "") or "").strip().lower()
+    if ws == "post_think_direct":
+        return True
+    if ws == "pre_think_with_plan":
+        return False
+    for cand in (model_id, m.get("canonical_model_family"), m.get("model_family")):
+        low = str(cand or "").strip().lower()
+        if not low:
+            continue
+        if low.endswith("-base"):
+            return False
+        if "qwen3.5-" in low or "qwen3-" in low:
+            return True
+    rbs = m.get("capture_row_banks")
+    if isinstance(rbs, list) and "OrientTrunk" in rbs and any(str(b).startswith("ModePayload:") for b in rbs):
+        if not any(str(b).startswith("ModePlan:") for b in rbs):
+            has_plan_ob = any(
+                str(ob.get("bank_name") or "").startswith("ModePlan:") and bool(ob.get("positive_prompt_indices"))
+                for ob in (m.get("obligations") or ())
+            )
+            if not has_plan_ob:
+                return True
+    return False
+
+
 def _resolve_rmsnorm_convention_and_eps(
     meta: Optional[Dict[str, Any]] = None,
     geom: Optional[Dict[str, Any]] = None,

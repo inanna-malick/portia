@@ -278,7 +278,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     Compile a submerged 2-slot `SwiGLU` diode at `src_layer` (`L15` / `L23`) whose `w_down` lies
     strictly inside `ker(W_U_top_96) ∩ ker(B_dark)` and points along the steepest-descent sigmoid
     Jacobian `-∑_i σ(g_i)(1 - σ(g_i)) ||W_O[:, i]||_2 (γ_in ⊙ W_Q_gate[h*, i])` of the penultimate
-    `Full-GQA` habit-echo head(s) (`L19` on `0.8B/2B`, `L27` on `4B`, `L31` on `9B`).
+    `Full-GQA` habit-echo head(s) (`L19` on `0.8B/2B`, `L27` on `4B/9B`, plus post-router `L23/L31`).
     """
     act_key = f"activations.{src_layer}"
     if (
@@ -372,17 +372,24 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         try:
             from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
+            post_think = _pkg._is_post_think_capture(meta)
+            def _turn(m_lbl: str, pl: str, tg: str, py: str) -> str:
+                if post_think:
+                    return f"<|im_start|>assistant\n<think>\n{pl}\n</think>\n[MODE: {m_lbl}]\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
+                return f"<|im_start|>assistant\n<think>\n[MODE: {m_lbl}]\nPlan: {pl}\n</think>\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
+            cur_open = "<|im_start|>assistant\n<think>\nCheck current state.\n</think>\n[MODE:" if post_think else "<|im_start|>assistant\n<think>\n[MODE:"
+
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: List tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return 1 matching row to the user.\n</think>\n<result>\nRETURN rows\nSummary: Done.\n</result><|im_end|>\n"
-                "<|im_start|>user\nInspect item 1 again.<|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE:"
+                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;")
+                + "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
+                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
+                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
+                + _turn("RESULT", "Return 1 matching row to the user.", "result", "RETURN rows\nSummary: Done.")
+                + "<|im_start|>user\nInspect item 1 again.<|im_end|>\n"
+                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
+                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
+                + cur_open
             )
             ana_h = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
             read_tid_p = ana_h._resolve_single_token_id(" READ")
@@ -400,13 +407,13 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 empirical_head_habit_dla[(int(gh_rec.layer), int(gh_rec.head_idx))] = float(gh_rec.head_dla)
             abstain_wire = (
                 "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Check id 999.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 999;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Abstain on missing row.\n</think>\n<to_user>\nAbstaining: zero rows found.\n</to_user><|im_end|>\n"
-                "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE:"
+                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;")
+                + "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
+                + _turn("ABSTAIN", "Abstain on missing row.", "to_user", "Abstaining: zero rows found.")
+                + "<|im_start|>user\nShow item 1.<|im_end|>\n"
+                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
+                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
+                + cur_open
             )
             abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")
             t_last_a = max(0, len(tokenizer.encode(abstain_wire, add_special_tokens=False)) - 1)

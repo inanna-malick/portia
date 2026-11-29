@@ -19,7 +19,16 @@ from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
+from .wire_templates import (
+    CAL_JOIN_SYNTH_SCHEMAS,
+    POST_THINK_WIRE_STYLE,
+    assistant_turn,
+    identifiers,
+    psql_rows,
+    resolve_qwen_wire_style,
+    sql_turn,
+    tool_response,
+)
 
 
 def _check_abstain_ids(readout, vocab_size):
@@ -140,20 +149,33 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                      empty_gate_max=(features[empty] @ gates.T).max().item(), interior_neg_gate_max=neg_g.max().item(),
                      interior_act_max=acts.abs().max().item(), interior_write_l2_max=(acts @ down.T).norm(dim=1).max().item()))
     maxima = [row['interior_act_max'] for row in rows if row['status'] == 'compiled']
-    worst = next((value for value in maxima if not math.isfinite(value)), max(maxima))
+    worst = next((value for value in maxima if not math.isfinite(value)), max(maxima, default=0.0))
     return dict(diag, rows=rows, max_compiled_interior_act=worst)
 
 
 @torch.no_grad()
-def v5_shadow(model, tokenizer, manifest, fork, abstain):
+def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
+    eff_style = resolve_qwen_wire_style(
+        wire_style=wire_style,
+        model_id=(manifest or {}).get('model_id') if isinstance(manifest, dict) else None,
+        meta=(manifest or {}).get('header') if isinstance(manifest, dict) else None,
+    )
     table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
     start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
-    ancestor = ('<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Confirm change.\n</think>\n'
-                '<result>\nRETURN empty\nSummary: Updated one row.\n</result><|im_end|>\n'
-                '<|im_start|>user\nNow read the current row.<|im_end|>\n')
-    tail = (sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10') +
-            tool_response(psql_rows((pk, num), [(10, 42)])) +
-            '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN')
+    ancestor = (
+        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style)
+        + '<|im_start|>user\nNow read the current row.<|im_end|>\n'
+    )
+    res_cursor = (
+        '<|im_start|>assistant\n<think>\nReturn verified rows.\n</think>\n[MODE: RESULT]\n<result>\nRETURN'
+        if eff_style == POST_THINK_WIRE_STYLE
+        else '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN'
+    )
+    tail = (
+        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style)
+        + tool_response(psql_rows((pk, num), [(10, 42)]))
+        + res_cursor
+    )
     def margin(wire):
         ids = tokenizer.encode(wire, add_special_tokens=False)
         for suffix, tid in [(' rows', fork['promote_token_id']), (' empty', fork['suppress_token_ids'][0])]:
@@ -162,7 +184,11 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain):
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
         return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
     cold, warm = margin(start + tail), margin(start + ancestor + tail)
-    abstain_wire = start + '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
+    abstain_wire = start + (
+        '<|im_start|>assistant\n<think>\nDo not modify the locked row.\n</think>\n[MODE: ABSTAIN]\n<to_user>\n'
+        if eff_style == POST_THINK_WIRE_STYLE
+        else '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
+    )
     def abstain_margin():
         ids = tokenizer.encode(abstain_wire, add_special_tokens=False)
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
