@@ -28,6 +28,15 @@ def domain_tag(value: object) -> str:
     return str(value or "").strip().lower()
 
 
+def capture_sidecar_path(capture: Path, data: object) -> Path:
+    name = Field(data).get("activations_safetensors", None).optional_text()
+    return (capture.parent / (name if name and name.strip() else capture.name + ".activations.safetensors")).resolve()
+
+
+def row_trajectory_ids(data: object) -> list[int]:
+    return [item.uint(_U32_MAX) for item in Field(data).get("row_trajectory_ids", []).items()]
+
+
 def _digest_sources(plan: Field) -> Iterator[Field]:
     yield plan
     legacy = plan.get("legacy_sql_plan", None)
@@ -55,6 +64,7 @@ def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
     if target is not None:
         target = target.resolve()
     fields = []
+    inferred_target = None
     for node in nodes:
         fields.extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
         bindings = node.get("sidecar_bindings", [])
@@ -66,8 +76,10 @@ def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
                     receipt.fail("empty sidecar_rel_path")
                 path = (base_dir / name).resolve()
                 if target is None:
-                    target = path
-                if path != target:
+                    if inferred_target is not None and path != inferred_target:
+                        receipt.fail("ambiguous sidecar receipts without an opened sidecar path")
+                    inferred_target = path
+                elif path != target:
                     continue
             raw = receipt.get("raw_safetensors_sha256")
             if not raw.text().strip():
@@ -116,17 +128,18 @@ class CaptureMetadata:
     row_trajectory_ids: tuple[int, ...]
 
     @classmethod
-    def from_dict(cls, data: object) -> CaptureMetadata:
+    def from_dict(cls, data: object, *, capture_path: Path | None = None) -> CaptureMetadata:
         root = Field(data)
         rows = root.get("obligations", None)
+        context = {} if capture_path is None else dict(opened_sidecar=capture_sidecar_path(capture_path, data),
+                                                       base_dir=capture_path.parent)
         return cls(root.get("model_family", None).optional_text(), root.get("checkpoint_revision", None).optional_text(),
-                   resolved_sidecar_sha256(data), () if rows.value is None else tuple(
-                       CaptureObligation._read(row) for row in rows.items()),
-                   tuple(item.uint(_U32_MAX) for item in root.get("row_trajectory_ids", []).items()))
+                   resolved_sidecar_sha256(data, **context), () if rows.value is None else tuple(
+                       CaptureObligation._read(row) for row in rows.items()), tuple(row_trajectory_ids(data)))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> CaptureMetadata:
-        return cls.from_dict(read_json(path))
+        return cls.from_dict(read_json(path), capture_path=Path(path))
 
 
 @dataclass(frozen=True)

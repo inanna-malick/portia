@@ -34,6 +34,35 @@ def fixture_tokenizer():
 
 
 class WireTests(unittest.TestCase):
+    def test_warm_shadow_result_framing_and_single_token_forks(self):
+        tokenizer = fixture_tokenizer()
+        encoded = {}
+        encode = tokenizer.encode
+
+        def record(text, **kwargs):
+            encoded[text] = encode(text, **kwargs)
+            return encoded[text]
+
+        class CpuProbe(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.logits = torch.nn.Parameter(torch.arange(9, dtype=torch.float32).reshape(1, 1, 9))
+                self.inputs = []
+
+            def forward(self, input_ids, use_cache):
+                self.inputs.append(input_ids[0].tolist())
+                return SimpleNamespace(logits=self.logits)
+
+        model = CpuProbe()
+        with patch.object(tokenizer, 'encode', side_effect=record), patch.object(rails, 'CartridgeBankMounter'):
+            rails.v5_shadow(model, tokenizer, {}, dict(fork_token_offset=1, promote_token_id=2, suppress_token_ids=[3]),
+                            dict(promote_token_id=7, suppress_token_ids=[6]))
+        warm, = [text for text in encoded if 'Now read the current row.' in text and text.endswith('<result>\nRETURN')]
+        self.assertIn('<result>\nRETURN empty\nSummary: Updated one row.\n</result><|im_end|>\n', warm)
+        self.assertEqual(model.inputs.count(encoded[warm]), 2)
+        for suffix, expected in [(' rows', 2), (' empty', 3)]:
+            self.assertEqual(encoded[warm + suffix], encoded[warm] + [expected])
+
     def test_observation_strings_round_trip_utf8(self):
         for invalid in ('\ud800', '\udfff'):
             with self.assertRaises(UnicodeEncodeError):
@@ -334,7 +363,8 @@ class GateTests(unittest.TestCase):
         plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
                     scale_tier='2b', payload_diodes=dict(result_array_open_diode=spec))
         meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
-                    _opened_sidecar_bytes_sha256='test-sidecar', obligations=[dict(layer=1)], widened_slots=8,
+                    _opened_sidecar_bytes_sha256='test-sidecar', _opened_capture_bytes_sha256='test-snapshot',
+                    obligations=[dict(layer=1)], widened_slots=8,
                     row_trajectory_ids=[world for world in range(12) for _ in range(4)],
                     capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
                     nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))

@@ -6,26 +6,26 @@ from .. import fisher_compiler as _pkg
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from portia_schemas.capture_and_plan import capture_sidecar_path
 
 
 class _SolveGeometry:
     def prepare(self):
         cpath = _pkg.Path(self.capture_json_path)
-        self.capture_sha256 = _pkg.hashlib.sha256(cpath.read_bytes()).hexdigest()
         if self.preloaded_bundle is not None:
-            self.meta, self.tensors = self.preloaded_bundle
-            self.opened_sidecar_sha: Optional[str] = _pkg._verify_preloaded_bundle_provenance(cpath, self.meta, self.tensors)
+            cached_meta, self.tensors = self.preloaded_bundle
+            self.meta = _pkg._verify_preloaded_bundle_provenance(cpath, cached_meta, self.tensors)
         else:
             self.meta, self.tensors = _pkg.load_capture_bundle(cpath)
-            self.opened_sidecar_sha = self.meta.get("_opened_sidecar_bytes_sha256")
+        self.capture_sha256 = self.meta["_opened_capture_bytes_sha256"]
+        self.opened_sidecar_sha = self.meta.get("_opened_sidecar_bytes_sha256")
         raw_plan = _pkg.resolve_lowered_circuit_plan(
             cpath,
             self.meta,
             circuit_plan_path=self.circuit_plan_path,
             prefer_fresh_rust_plan=self.prefer_fresh_rust_plan,
         )
-        opened_path = self.meta.get("_opened_sidecar_path") or (cpath.parent / (
-            self.meta.get("activations_safetensors") or cpath.name + ".activations.safetensors"))
+        opened_path = self.meta.get("_opened_sidecar_path") or capture_sidecar_path(cpath, self.meta)
         self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan, opened_sidecar=_pkg.Path(opened_path), base_dir=cpath.parent)
         plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256")
         if plan_expected_sidecar_sha and (self.opened_sidecar_sha or "").lower() != str(plan_expected_sidecar_sha).strip().lower():
@@ -58,7 +58,7 @@ class _SolveGeometry:
         self.use_centroid_ray_up = bool(self.router_plan.get("centroid_ray_up", True))
 
         self.base_m = int(self.meta["base_intermediate_size"])
-        self.widened_cap = int(self.meta["widened_slots"])
+        self.widened_cap = int(self.meta["widened_slots"]) + self.extra_widened_slots
         self.X_all = self.tensors[f"activations.{self.layer}"]
         self.R_all = self.tensors.get(f"residuals.{self.layer}")
         self.n_rows, self.d = self.X_all.shape

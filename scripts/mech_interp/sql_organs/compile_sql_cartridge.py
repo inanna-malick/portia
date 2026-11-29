@@ -158,7 +158,7 @@ def _compile_rungs(args, rungs):
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
-                      capture_sha256=hashlib.sha256(args.captures.read_bytes()).hexdigest(),
+                      capture_sha256=meta['_opened_capture_bytes_sha256'],
                       sidecar_sha256=meta['_opened_sidecar_bytes_sha256'], plan_path=str(plan_path), plan_source=args.plan_source,
                       sidecar_declared_sha256=(meta.get('activations_safetensors_sha256') or meta.get('sidecar_bytes_sha256')
                                                or plan.get('activations_safetensors_sha256')),
@@ -174,7 +174,7 @@ def _compile_rungs(args, rungs):
         out.mkdir(parents=True, exist_ok=True)
         path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
         if stage < 2:
-            options = dict(preloaded_bundle=(dict(meta, widened_slots=meta['widened_slots'] + 4) if stage else meta, tensors),
+            options = dict(preloaded_bundle=(meta, tensors), extra_widened_slots=4 if stage else 0,
                            model=model, tokenizer=tokenizer, circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
             core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)

@@ -60,6 +60,8 @@ from .capture import (
     _verify_preloaded_bundle_provenance,
     load_capture_bundle,
     resolve_lowered_circuit_plan,
+    segment_capture_episodes,
+    segment_capture_trajectories,
 )
 from .prosthetics import (
     compile_orient_unblending_clutches,
@@ -99,8 +101,6 @@ from .subcones import (
     build_orient_stage_tables,
     compute_trajectory_pair_midpoint_gram,
     fit_sibling_pair_g_pair_whitener,
-    segment_capture_episodes,
-    segment_capture_trajectories,
     solve_fisher_reverse_bias_slot_pair,
     solve_positive_neutral_carrier,
     split_into_spherical_subcones,
@@ -549,6 +549,7 @@ def compile_fisher_cartridge_from_captures(
     circuit_plan_path: Optional[str | Path] = None,
     prefer_fresh_rust_plan: bool = False,
     preloaded_bundle: Optional[Tuple[Dict[str, Any], Dict[str, torch.Tensor]]] = None,
+    extra_widened_slots: int = 0,
     model: Optional[nn.Module] = None,
     tokenizer: Optional[Any] = None,
     enable_coaxial_l15_bridge: bool = True,
@@ -581,6 +582,9 @@ def compile_fisher_cartridge_from_captures(
     fit.circuit_plan_path = circuit_plan_path
     fit.prefer_fresh_rust_plan = prefer_fresh_rust_plan
     fit.preloaded_bundle = preloaded_bundle
+    if type(extra_widened_slots) is not int or extra_widened_slots < 0:
+        raise ValueError("extra_widened_slots must be a nonnegative integer")
+    fit.extra_widened_slots = extra_widened_slots
     fit.model = model
     fit.tokenizer = tokenizer
     fit.enable_coaxial_l15_bridge = enable_coaxial_l15_bridge

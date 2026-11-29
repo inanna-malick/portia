@@ -443,7 +443,11 @@ mod tests {
     fn router_fields_are_a_pair_at_decode_time() {
         let base = serde_json::to_value(sample_slot(32)).unwrap();
         assert!(base.get("pass_scale").is_none());
-        assert!(serde_json::from_value::<WireSlotEntryJson>(base.clone()).is_ok());
+        let decoded: WireSlotEntryJson = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(decoded.pass_scale, [1.0; 3]);
+        let scales = [0.25, 0.5, 0.75];
+        let explicit = serde_json::to_value(WireSlotEntryJson { pass_scale: scales, ..decoded }).unwrap();
+        assert_eq!(serde_json::from_value::<WireSlotEntryJson>(explicit).unwrap().pass_scale, scales);
         let mut both = base.clone();
         for (key, value) in [("router_weights", serde_json::json!([[1.0]])),
                              ("router_biases", serde_json::json!([0.0]))] {

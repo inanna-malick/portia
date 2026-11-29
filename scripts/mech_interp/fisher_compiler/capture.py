@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
-from portia_schemas.capture_and_plan import domain_tag
+from portia_schemas.capture_and_plan import capture_sidecar_path, domain_tag, row_trajectory_ids
 
 import torch
 import torch.nn as nn
@@ -300,6 +300,65 @@ def resolve_lowered_circuit_plan(
 _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 
+def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
+    if ids := row_trajectory_ids(meta):
+        if len(ids) != n_rows:
+            raise ValueError("Capture rows do not align with their world IDs")
+        return ids
+    starts: List[int] = []
+    for ob in meta.get("obligations", []):
+        if ob.get("obligation_id") in _pkg.EPISODE_START_RULES:
+            starts.extend(int(i) for i in ob.get("positive_prompt_indices", []))
+    starts = sorted(set(starts))
+    if not starts:
+        return [0] * n_rows
+    traj_ids = [0] * n_rows
+    cur_t = 0
+    s_ptr = 0
+    for r in range(n_rows):
+        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
+            s_ptr += 1
+            cur_t = s_ptr
+        traj_ids[r] = cur_t
+    return traj_ids
+
+
+def segment_capture_episodes(
+    meta: Dict[str, Any],
+    n_rows: int,
+    world_ids: Optional[Sequence[int]] = None,
+) -> List[int]:
+    """
+    Segment flat capture rows into individual multi-turn episodes (~920 episodes across 24 worlds)
+    so `G_pair` stage-midpoint Gram whitening removes per-episode language, persona, blind-schema,
+    and table scenery while `fit_trajs` / `guard_trajs` still split strictly by `world_id`.
+    """
+    w_ids = list(world_ids) if world_ids is not None else _pkg.segment_capture_trajectories(meta, n_rows)
+    ep_start_rules = {"R0_chitchat_ask", "R1_probe_catalog_initial"}
+    starts_set: set[int] = {0}
+    for r in range(1, n_rows):
+        if w_ids[r] != w_ids[r - 1]:
+            starts_set.add(r)
+
+    ob_by_id = {ob.get("obligation_id"): ob for ob in meta.get("obligations", [])}
+    for rid in ep_start_rules:
+        ob = ob_by_id.get(rid)
+        if ob:
+            # The harvester appends the router decision first, then its prefill background.
+            starts_set.update(int(idx) for idx in ob.get("positive_prompt_indices", []))
+
+    starts = sorted(s for s in starts_set if 0 <= s < n_rows)
+    ep_ids = [0] * n_rows
+    cur_e = 0
+    s_ptr = 0
+    for r in range(n_rows):
+        while s_ptr + 1 < len(starts) and r >= starts[s_ptr + 1]:
+            s_ptr += 1
+            cur_e = s_ptr
+        ep_ids[r] = cur_e
+    return ep_ids
+
+
 def _pair_world_ids(meta, tensors, header_metadata=None):
     """All declarations describe the same ordered array of nullable u32 trajectory IDs."""
     ids = None
@@ -342,20 +401,19 @@ def _sidecar_header(raw):
 
 
 def _load_capture_tensors(raw: bytes) -> Dict[str, torch.Tensor]:
-    return {key: torch.from_numpy(_pkg.np.array(arr, dtype=None if key in _PAIR_ID_KEYS else _pkg.np.float32))
+    return {key: torch.from_numpy(_pkg.np.asarray(arr, dtype=None if key in _PAIR_ID_KEYS else _pkg.np.float32))
             for key, arr in _pkg.safetensors_load_bytes(raw).items()}
 
 
 def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
-    """Hash sorted tensor contents as float32, retaining exact integer pair provenance."""
+    """Bind the names, shapes, dtypes and exact bytes of the hydrated tensors."""
     h = _pkg.hashlib.sha256()
     for k in sorted(tensors.keys()):
         t = tensors[k].detach().cpu().contiguous()
-        if k not in _PAIR_ID_KEYS:
-            t = t.float()
         h.update(k.encode("utf-8") + b"\x00")
         h.update(str(tuple(t.shape)).encode("utf-8") + b"\x00")
-        h.update(t.numpy().tobytes())
+        h.update(str(t.dtype).encode() + b"\x00")
+        h.update(t.numpy())
     return h.hexdigest()
 
 
@@ -368,11 +426,13 @@ def _is_valid_sha256_hex(val: Any) -> bool:
 def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
     """Load capture metadata + `.safetensors` sidecar (`R2-23` fail-closed on declared sidecar + raw SHA-256 witness)."""
     cpath = _pkg.Path(capture_json_path)
-    meta = read_json_object(cpath)
+    raw_capture = cpath.read_bytes()
+    meta = Field(parse_json(raw_capture, cpath), f"{cpath}: $").obj()
+    meta["_opened_capture_bytes_sha256"] = _pkg.hashlib.sha256(raw_capture).hexdigest()
+    del raw_capture
     st_rel = meta.get("activations_safetensors")
     explicit_sidecar_declared = isinstance(st_rel, str) and bool(st_rel.strip())
-    default_st = _pkg.Path(str(cpath) + ".activations.safetensors")
-    st_path = cpath.parent / st_rel if explicit_sidecar_declared else default_st
+    st_path = capture_sidecar_path(cpath, meta)
     expected_sha = resolved_sidecar_sha256(meta, opened_sidecar=st_path, base_dir=cpath.parent)
     if not st_path.is_file():
         if explicit_sidecar_declared:
@@ -383,7 +443,7 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
         if expected_sha:
             raise FileNotFoundError(
                 f"Capture bundle {cpath} declares sidecar SHA-256 {expected_sha!r} without a `.safetensors` file "
-                f"at {default_st} (refusing silent inline fallback)."
+                f"at {st_path} (refusing silent inline fallback)."
             )
         st_path = None
 
@@ -397,6 +457,7 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
             )
         header = _sidecar_header(raw_st_bytes)
         tensors = _load_capture_tensors(raw_st_bytes)
+        del raw_st_bytes
         ids = _pair_world_ids(meta, tensors, header.get("__metadata__"))
         if ids is not None:
             meta["pair_trajectory_ids"] = ids
@@ -417,9 +478,8 @@ def _verify_preloaded_bundle_provenance(
     cpath: Path,
     meta: Dict[str, Any],
     tensors: Dict[str, torch.Tensor],
-) -> str:
-    """Fail-closed `R2-23` provenance check on `preloaded_bundle=(meta, tensors)`:
-    requires a valid `_opened_sidecar_bytes_sha256` AND verifies `tensors` against the raw sidecar."""
+) -> dict:
+    """Return the authoritative capture snapshot only if the supplied tensors belong to it."""
     raw_opened_sha = meta.get("_opened_sidecar_bytes_sha256")
     if not _pkg._is_valid_sha256_hex(raw_opened_sha):
         raise ValueError(
@@ -428,62 +488,24 @@ def _verify_preloaded_bundle_provenance(
         )
     opened_sha = str(raw_opened_sha).strip().lower()
 
-    st_cand: Optional[Path] = None
-    if isinstance(meta.get("_opened_sidecar_path"), str) and meta["_opened_sidecar_path"].strip():
-        st_cand = _pkg.Path(meta["_opened_sidecar_path"])
-    elif isinstance(meta.get("activations_safetensors"), str) and meta["activations_safetensors"].strip():
-        rel_p = _pkg.Path(str(meta["activations_safetensors"]))
-        st_cand = rel_p if rel_p.is_absolute() else (cpath.parent / rel_p)
-    else:
-        default_st = _pkg.Path(str(cpath) + ".activations.safetensors")
-        if default_st.is_file():
-            st_cand = default_st
-
-    disk_meta = {}
-    if cpath.is_file():
-        disk_meta = read_json_object(cpath)
-        if st_cand is None and isinstance(disk_meta.get("activations_safetensors"), str) and disk_meta["activations_safetensors"].strip():
-            st_cand = cpath.parent / disk_meta["activations_safetensors"]
-        disk_expected = resolved_sidecar_sha256(disk_meta, opened_sidecar=st_cand, base_dir=cpath.parent)
-        if disk_expected and str(disk_expected).strip().lower() != opened_sha:
-            raise ValueError(
-                f"preloaded_bundle `_opened_sidecar_bytes_sha256` ({opened_sha}) mismatches "
-                f"on-disk capture SHA-256 ({disk_expected})."
-            )
-
-    expected = resolved_sidecar_sha256(meta, opened_sidecar=st_cand, base_dir=cpath.parent)
+    disk_meta, disk_tensors = load_capture_bundle(cpath)
+    del disk_tensors
+    if disk_meta.get("_opened_sidecar_bytes_sha256") != opened_sha:
+        raise ValueError("preloaded_bundle sidecar SHA-256 mismatch with the current capture")
+    opened_path = Path(disk_meta["_opened_sidecar_path"])
+    for key in ("_opened_sidecar_path", "activations_safetensors"):
+        if meta.get(key) and (cpath.parent / meta[key]).resolve() != opened_path:
+            raise ValueError(f"preloaded_bundle {key} path mismatch with the current capture")
+    expected = resolved_sidecar_sha256(meta, opened_sidecar=opened_path, base_dir=cpath.parent)
     if expected is not None and expected != opened_sha:
         raise ValueError(f"preloaded_bundle sidecar SHA-256 mismatch: expected {expected}, opened {opened_sha}")
 
-    actual_tensors_sha = _pkg._compute_tensors_content_sha256(tensors)
-    recorded_tensors_sha = meta.get("_opened_tensors_content_sha256")
-    recorded = _pkg._is_valid_sha256_hex(recorded_tensors_sha)
-    if recorded and actual_tensors_sha != recorded_tensors_sha.strip().lower():
-        raise ValueError("preloaded_bundle `tensors` content digest does not match `_opened_tensors_content_sha256` "
-                         "from `load_capture_bundle` (in-memory tensor mutation detected).")
-
-    memory_ids = _pair_world_ids(meta, tensors)
-    if st_cand is None or not st_cand.is_file():
-        if recorded and memory_ids == _pair_world_ids(disk_meta, {}):
-            return opened_sha
-        raise ValueError(
-            "preloaded_bundle lacks matching on-disk pair provenance or a verified tensor digest, "
-            "and no `.safetensors` sidecar was found."
-        )
-    raw_st_bytes = st_cand.read_bytes()
-    disk_sha = _pkg.hashlib.sha256(raw_st_bytes).hexdigest().lower()
-    if disk_sha != opened_sha:
-        raise ValueError(
-            f"preloaded_bundle sidecar SHA-256 mismatch vs {st_cand}: expected {opened_sha}, got {disk_sha}"
-        )
-    header = _sidecar_header(raw_st_bytes)
-    disk_tensors = {} if recorded else _load_capture_tensors(raw_st_bytes)
-    if not recorded and actual_tensors_sha != _pkg._compute_tensors_content_sha256(disk_tensors):
-        raise ValueError(
-            f"preloaded_bundle `tensors` do not match deserialized `.safetensors` sidecar {st_cand} (unbound/tampered arrays)."
-        )
-    if recorded and any(key in header for key in _PAIR_ID_KEYS):
-        disk_tensors = _pkg.safetensors_load_bytes(raw_st_bytes)
-    if _pair_world_ids(disk_meta, disk_tensors, header.get("__metadata__")) != memory_ids:
+    if _pair_world_ids(meta, tensors) != disk_meta.get("pair_trajectory_ids"):
         raise ValueError("preloaded_bundle sibling-pair world IDs differ from on-disk capture/sidecar")
-    return opened_sha
+    if row_trajectory_ids(meta) != row_trajectory_ids(disk_meta):
+        raise ValueError("preloaded_bundle row_trajectory_ids mismatch with the current capture")
+    if meta.get("_opened_capture_bytes_sha256") != disk_meta["_opened_capture_bytes_sha256"]:
+        raise ValueError("preloaded_bundle capture JSON SHA-256 mismatch")
+    if _pkg._compute_tensors_content_sha256(tensors) != disk_meta["_opened_tensors_content_sha256"]:
+        raise ValueError("preloaded_bundle tensor digest mismatch with the verified sidecar bytes")
+    return disk_meta

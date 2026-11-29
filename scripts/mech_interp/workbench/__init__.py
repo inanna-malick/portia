@@ -103,8 +103,10 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     model, tokenizer, _ = load_qwen_for_mech_interp(args.model, device="cuda" if torch.cuda.is_available() else "cpu")
 
     plan_path_opt = args.circuit_plan or None
+    capture_bundle = (meta, tensors)
     if plan_path_opt:
-        meta["lowered_circuit_plan"] = json.loads(Path(plan_path_opt).read_text(encoding="utf-8"))
+        from portia_schemas._json import read_json_object
+        meta = dict(meta, lowered_circuit_plan=read_json_object(plan_path_opt))
 
     # 1. Cross-validated comparison: Conic vs Single-Cone Fisher vs v3 (Sub-Cone + Paired-Stems + L15->L22 Coaxial)
     conic_dict = json.loads(Path(args.conic_cartridge).read_text(encoding="utf-8"))
@@ -116,7 +118,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         args.captures,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=(meta, tensors),
+        preloaded_bundle=capture_bundle,
         enable_coaxial_l15_bridge=False,
         enable_subcone_splitting=False,
         include_mode_plan=args.include_mode_plan,
@@ -128,7 +130,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         args.captures,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=(meta, tensors),
+        preloaded_bundle=capture_bundle,
         model=None if args.fast_cv else model,
         tokenizer=None if args.fast_cv else tokenizer,
         router_only=args.fast_cv,
@@ -162,7 +164,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         out_cartridge_path=full_fisher_path,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=(meta, tensors),
+        preloaded_bundle=capture_bundle,
         model=model,
         tokenizer=tokenizer,
         enable_coaxial_l15_bridge=True,
