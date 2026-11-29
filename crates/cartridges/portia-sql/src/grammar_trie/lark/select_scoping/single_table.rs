@@ -29,7 +29,7 @@ pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: 
     );
     if wildcard_seen {
         out.push_str(concat!(
-            "sc_non_wild_res_col\t: sc_proj_expr col_alias_opt\n",
+            "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
             "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
         ));
         emit_wildcard_gated_mealy_select(
@@ -136,7 +136,7 @@ pub(super) fn emit_single_table_select_rules(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "{p_sc}non_wild_res_col\t: {p_sc}proj_expr col_alias_opt\n",
+                        "{p_sc}non_wild_res_col\t: {p_sc}select_value col_alias_opt\n",
                         "{p_sc}wild_atom\t: \"*\" | {tbl} \".\" \"*\""
                     ),
                     p_sc = p_sc,
@@ -248,7 +248,7 @@ pub(super) fn emit_single_table_select_rules(
         let _ = writeln!(
             out,
             concat!(
-                "sc_non_wild_res_col\t: sc_proj_expr col_alias_opt\n",
+                "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
                 "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
                 "w5_f_wsc_ord\t: K_FROM ( {wt} ) w5_end_sc | K_FROM ( {grp_t} ) w5_end_any\n",
                 "w5_f_wsc_core\t: K_FROM ( {wt} | {grp_t} )"

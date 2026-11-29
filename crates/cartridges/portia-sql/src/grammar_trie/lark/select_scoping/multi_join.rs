@@ -417,7 +417,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         concat!(
             "join_multi_clause\t: {join_branches}\n",
             "jn_join_constraint\t: {jn_constraint}\n",
-            "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_proj_expr col_alias_opt\n",
+            "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_select_value col_alias_opt\n",
             "jn_res_col\t: \"*\" | {wildcard_qual} | jn_proj_expr col_alias_opt\n",
             "jn_having_expr\t: jn_expr\n",
             "jn_sc_ordering_term\t: jn_sc_ord_expr ( K_ASC | K_DESC )?\n",

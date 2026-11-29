@@ -143,7 +143,7 @@ pub(super) fn emit_full_scoped_select_exprs(
         out,
         concat!(
             "{p}res_col\t: \"*\" | {wq} | {p}proj_expr col_alias_opt\n",
-            "{p_sc}res_col\t: \"*\" | {wq} | {p_sc}proj_expr col_alias_opt\n",
+            "{p_sc}res_col\t: \"*\" | {wq} | {p_sc}select_value col_alias_opt\n",
             "{p}having_expr\t: {p}expr\n",
             "{p}ordering_term\t: {p}ord_expr ( K_ASC | K_DESC )?\n",
             "{p_sc}ordering_term\t: {p_sc}ord_expr ( K_ASC | K_DESC )?"
@@ -166,6 +166,27 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     let has_text = typing.text_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
+    let date_funcs = if include_proj {
+        format!(" | temporal_prefix {p}expr \")\" | json_open {p}expr \",\" json_key \")\"")
+    } else {
+        String::new()
+    };
+    if include_proj && !allow_agg {
+        let measure = match (has_bool, has_arith_col) {
+            (true, true) => format!("( {p}non_num_add | {p}col_ref )"),
+            (true, false) => format!("{p}non_num_add"),
+            (false, _) => format!("{p}expr"),
+        };
+        let _ = writeln!(out, concat!(
+            "{p}select_value: {p}proj_expr | {p}window\n",
+            "{p}window: RANKING_CALL K_OVER {p}win_rank_order \")\" | {p}win_call K_OVER ( {p}win_rank_order | {p}win_part )? \")\"\n",
+            "{p}win_rank_order: ORDER_HEAD K_BY {p}win_order | {p}win_part K_ORDER K_BY {p}win_order\n",
+            "{p}win_part: PARTITION_HEAD K_BY {p}expr ( \",\" {p}expr )*\n",
+            "{p}win_order: {p}win_key ( \",\" {p}win_key )*\n",
+            "{p}win_key: {p}ord_expr ( K_ASC | K_DESC )?\n",
+            "{p}win_call: COUNT_OPEN ( \"*\" | {p}expr ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {p}expr ( \",\" NUMERIC_LITERAL ( \",\" {p}expr )? )? \")\""
+        ), p = p, measure = measure);
+    }
     let len_branch = if has_text {
         format!("\n                | LENGTH_OPEN {p}str_arg \")\"")
     } else {
@@ -193,10 +214,11 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
                 "                | NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
                 "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
-                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
+                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\"{date_funcs}"
             ),
             p = p,
             agg_nt = agg_arg_nt,
+            date_funcs = date_funcs,
             len_b = len_branch,
         );
     } else {
@@ -206,9 +228,10 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
                 "{p}function_call\t: NUM_FUNC1_OPEN {p}non_str_expr \")\"{len_b}\n",
                 "                | ROUND_OPEN {p}non_str_expr ( \",\" {p}non_str_expr )? \")\"\n",
                 "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
-                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
+                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\"{date_funcs}"
             ),
             p = p,
+            date_funcs = date_funcs,
             len_b = len_branch,
         );
     }

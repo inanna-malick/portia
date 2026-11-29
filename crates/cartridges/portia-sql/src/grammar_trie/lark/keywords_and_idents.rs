@@ -447,13 +447,30 @@ pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
 ) -> portia_core::GrammarCartridgeSpec {
-    super::dml_builder::assemble_specialized_portable_lark(
+    specialize_portable_lark_for_schemas_with_tier(
         schemas,
         start_rule,
         empty_fallback_mode,
         dialect,
         executed_epoch_reads,
         required_unread_tables,
+        super::ReadGrammarTier::StrictContextFree,
+    )
+}
+
+/// Specialize a trusted start rule with the same mode, dialect and replay restrictions as
+/// the live cartridge. The analytical tier requires schema binding before execution.
+pub fn specialize_portable_lark_for_schemas_with_tier(
+    schemas: &[TableSchema],
+    start_rule: &str,
+    mode: portia_core::Mode,
+    dialect: SqlDialectKind,
+    executed_epoch_reads: &[String],
+    required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
+    tier: super::ReadGrammarTier,
+) -> portia_core::GrammarCartridgeSpec {
+    super::dml_builder::assemble_specialized_portable_lark(
+        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, tier,
     )
 }
 

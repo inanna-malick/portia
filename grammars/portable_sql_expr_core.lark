@@ -1,8 +1,8 @@
 // Dialect-invariant ANSI SQL expression, SELECT, JOIN, function, and keyword core
 // shared across SQLite, PostgreSQL, and MySQL (ANSI_QUOTES).
 // Assembled programmatically with generated start, DML, column-partition, and CAST rules.
-// Table aliases, CTEs, derived-table FROM subqueries, comma cross-joins, and leading-literal
-// projections are omitted so every column reference is context-free and bound at H=0.
+// The strict SELECT heads omit CTEs and general table aliases. The opt-in analytical
+// heads add those scopes; the schema binder resolves them before execution.
 
 compound_operator : COMPOUND_OP
 
@@ -13,7 +13,7 @@ sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
 col_alias_opt	: ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
 
 result_column	: "*" | table_name "." "*" | proj_expr col_alias_opt
-sc_result_column : "*" | table_name "." "*" | sc_proj_expr col_alias_opt
+sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
 
 subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? ( sc_result_column subq_s_1 | agg_res_col subq_a_1 )
 subq_s_1	: "," sc_result_column subq_s_2 | "," agg_res_col subq_m_2 | subq_from_sc
@@ -92,6 +92,12 @@ literal_value	: STRING_LITERAL | non_str_literal
 any_name	: IDENTIFIER | QUOTED_IDENT
 
 COUNT_OPEN		: /(?-u:(?:count|COUNT))\(/
+RANKING_CALL : /(?-u:(?:ROW_NUMBER|row_number|RANK|rank|DENSE_RANK|dense_rank))\([ \n]*\)/
+LAG_LEAD_OPEN : /(?-u:(?:LAG|lag|LEAD|lead))\(/
+JSON_FIELD_PATH : /'\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+'/
+K_OVER : /[ \n]+(?-u:(?:OVER|over))[ \n]*\(/
+PARTITION_HEAD : /(?-u:(?:PARTITION|partition))[ \n]+/
+ORDER_HEAD : /(?-u:(?:ORDER|order))[ \n]+/
 AGG_OPEN		: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))\(/
 NUM_FUNC1_OPEN		: /(?-u:(?:abs|ABS|sign|SIGN))\(/
 LENGTH_OPEN		: /(?-u:(?:length|LENGTH))\(/

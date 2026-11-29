@@ -65,6 +65,101 @@ fn lark_for(schemas: &[TableSchema], mode: Mode) -> String {
     }
 }
 
+fn analytical_read_verifier(
+    schemas: &[TableSchema], dialect: SqlDialectKind, tier: portia_sql::ReadGrammarTier,
+) -> GrammarVerifier {
+    let GrammarCartridgeSpec::LarkGrammar(lark) = portia_sql::specialize_portable_lark_for_schemas_with_tier(
+        schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None, tier,
+    ) else { panic!("expected read grammar"); };
+    let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap()
+}
+
+#[test]
+fn analytical_read_rust_specialization_budget() {
+    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
+    use std::time::{Duration, Instant};
+
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for (tier, budget_ms) in [(StrictContextFree, 5), (AnalyticalWithCteAndAliases, 10)] {
+        let mut samples = [Duration::ZERO; 5];
+        for sample in &mut samples {
+            let started = Instant::now();
+            let grammar = portia_sql::specialize_portable_lark_for_schemas_with_tier(
+                &schemas, "start: select_stmt", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+            );
+            *sample = started.elapsed();
+            assert!(matches!(grammar, GrammarCartridgeSpec::LarkGrammar(_)));
+        }
+        samples.sort_unstable();
+        assert!(samples[2] < Duration::from_millis(budget_ms), "{tier:?}: {samples:?}");
+    }
+}
+
+#[test]
+fn analytical_read_projections_bind_and_execute() {
+    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
+    let (conn, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    let ctes = "WITH scored AS (SELECT e.acct_id, CASE WHEN e.delta > 0 THEN 1 ELSE 0 END AS positive, ROW_NUMBER() OVER (PARTITION BY e.acct_id ORDER BY e.ev_id) AS rn FROM events e), top_rows AS (SELECT s.acct_id, s.positive FROM scored AS s WHERE s.rn = 1) SELECT t.positive FROM top_rows t JOIN accounts a ON t.acct_id = a.acct_id ORDER BY a.acct_id;";
+    for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
+        let verifier = analytical_read_verifier(&schemas, SqlDialectKind::Sqlite, tier);
+        let accepts = |sql| verifier.verify_string_greedy(sql).unwrap().is_accepted();
+        for sql in [
+            "SELECT SUM(CASE WHEN delta > 0 THEN 1 ELSE 0 END) FROM events;",
+            "SELECT CASE delta WHEN 0 THEN 0 ELSE 1 END FROM events ORDER BY CASE WHEN delta < 0 THEN 2 ELSE 3 END;",
+            "SELECT acct_id, RANK() OVER (ORDER BY ev_id), DENSE_RANK() OVER (ORDER BY ev_id DESC) FROM events;",
+            "SELECT COUNT(*) OVER (), SUM(delta) OVER (PARTITION BY acct_id), ROW_NUMBER() OVER (PARTITION BY acct_id ORDER BY ev_id) FROM events;",
+            "SELECT LAG(delta) OVER (ORDER BY ev_id), LEAD(delta, 1, 0) OVER (ORDER BY ev_id) FROM events;",
+            "SELECT DATE('2024-02-29'), DATETIME('2024-02-29'), STRFTIME('%Y', '2024-02-29'), JSON_EXTRACT('{\"k\":7}', '$.k') FROM events;",
+        ] {
+            assert!(accepts(sql), "{tier:?}: {sql}");
+            assert!(matches!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
+            conn.query_readonly(sql, SqlQueryBudget::default(), None).unwrap();
+        }
+        for sql in [
+            "SELECT ROW_NUMBER() OVER () FROM events;",
+            "SELECT RANK() OVER (PARTITION BY acct_id) FROM events;",
+            "SELECT delta FROM events WHERE RANK() OVER (ORDER BY ev_id) = 1;",
+            "SELECT delta FROM events GROUP BY RANK() OVER (ORDER BY ev_id);",
+            "SELECT delta FROM events GROUP BY delta HAVING COUNT(*) OVER () > 0;",
+            "SELECT COUNT(ROW_NUMBER() OVER (ORDER BY ev_id)) OVER () FROM events;",
+            "WITH q AS (SELECT SUM(delta) FROM events) SELECT * FROM q;",
+            "WITH q AS (UPDATE events SET delta = 0) SELECT * FROM q;",
+            "WITH q AS (SELECT delta FROM events) DELETE FROM events;",
+            "INSERT INTO events (delta) VALUES (0);",
+        ] { assert!(!accepts(sql), "{tier:?}: {sql}"); }
+        let verdict = verifier.verify_string_greedy(ctes).unwrap();
+        assert_eq!(verdict.is_accepted(), tier == AnalyticalWithCteAndAliases, "{verdict:?}: {ctes}");
+    }
+    assert!(bind_sql_for_dialect(ctes, SqlDialectKind::Sqlite, Some(&schemas)).is_ok());
+    let rows = conn.query_readonly(ctes, SqlQueryBudget::default(), None).unwrap().rows;
+    assert_eq!(serde_json::json!(rows), serde_json::json!([[1], [0]]));
+    for sql in [
+        "WITH q AS (SELECT COUNT(*) AS n FROM events) SELECT q.missing FROM q;",
+        "SELECT a.delta FROM events e;",
+        "SELECT ROW_NUMBER() OVER (PARTITION BY missing ORDER BY ev_id) FROM events;",
+    ] { assert!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_err(), "{sql}"); }
+}
+
+#[test]
+fn analytical_read_dialect_functions() {
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::MySql, SqlDialectKind::Postgres] {
+        let verifier = analytical_read_verifier(&schemas, dialect, portia_sql::ReadGrammarTier::StrictContextFree);
+        for (sql, valid) in [
+            ("SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM accounts;", true),
+            ("SELECT STRFTIME('%Y', '2024-02-29') FROM events;", dialect == SqlDialectKind::Sqlite),
+            ("SELECT DATETIME('2024-02-29') FROM events;", dialect == SqlDialectKind::Sqlite),
+            ("SELECT JSON_EXTRACT(note, '$.k') FROM events;", dialect != SqlDialectKind::Postgres),
+            ("SELECT DATE_TRUNC('day', CURRENT_TIMESTAMP) FROM events;", dialect == SqlDialectKind::Postgres),
+            ("SELECT EXTRACT(YEAR FROM CURRENT_TIMESTAMP) FROM events;", dialect == SqlDialectKind::Postgres),
+        ] {
+            assert_eq!(verifier.verify_string_greedy(sql).unwrap().is_accepted(), valid, "{dialect:?}: {sql}");
+            if valid { assert!(bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_ok(), "{sql}"); }
+        }
+    }
+}
+
 fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choice: usize) -> String {
     let s_lit = ["''", "'O''Reilly'", "'OPEN'", "'alpha'"][str_choice % 4];
     match profile {

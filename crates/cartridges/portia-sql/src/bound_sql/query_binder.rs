@@ -259,7 +259,9 @@ impl<'a> QueryBinder<'a> {
                 all_scoped.insert(cte_name.clone(), *cte_id);
             }
             let mut prefix_scoped = outer_env.ctes.clone();
-            for (cte_id, cte_name, cte_query, explicit_cols, names) in cte_meta {
+            let sibling_end = base_id + cte_meta.len();
+            let mut pending = BTreeMap::new();
+            for (cte_id, cte_name, cte_query, _, names) in cte_meta {
                 let inner_ctes = match self.dialect {
                     SqlDialectKind::Sqlite => {
                         let mut env = all_scoped.clone();
@@ -284,21 +286,53 @@ impl<'a> QueryBinder<'a> {
                     ctes: &inner_ctes,
                     outer_scope: outer_env.outer_scope,
                 };
-                let (mut cte_acc, inferred_cols) =
-                    self.bind_query_scoped_with_cols(cte_query, cte_env)?;
-                for ((name, _), alias) in cte_acc.output_origins.iter_mut().zip(names) {
-                    *name = normalize_column_ident(alias, self.dialect);
-                }
-                self.cte_defs[cte_id] = cte_acc;
-                if explicit_cols.is_none() {
-                    self.cte_output_cols[cte_id] = inferred_cols;
+                let nested_start = self.cte_defs.len();
+                self.bind_cte_body(cte_id, cte_query, cte_env, names)?;
+                if self.dialect == SqlDialectKind::Sqlite && self.schemas.is_some() {
+                    let dependencies: BTreeSet<_> = std::iter::once(&self.cte_defs[cte_id])
+                        .chain(&self.cte_defs[nested_start..])
+                        .flat_map(|scope| scope.referenced_cte_ids.range(base_id..sibling_end))
+                        .copied()
+                        .filter(|id| *id > cte_id || pending.contains_key(id))
+                        .collect();
+                    if !dependencies.is_empty() {
+                        pending.insert(cte_id, (dependencies, inner_ctes));
+                    }
                 }
                 prefix_scoped.insert(cte_name, cte_id);
+            }
+            while !pending.is_empty() {
+                let ready = pending.iter().find_map(|(&id, (deps, _))| {
+                    deps.iter().all(|dep| !pending.contains_key(dep)).then_some(id)
+                });
+                let Some((id, (_, scope))) = ready.and_then(|id| pending.remove_entry(&id)) else {
+                    return Err(SqlBindError::Schema("Circular sibling CTE references".into()));
+                };
+                let cte = &with.cte_tables[id - base_id];
+                self.bind_cte_body(id, &cte.query, ScopeEnv { ctes: &scope, ..outer_env }, &cte.alias.columns)?;
             }
             body_ctes = all_scoped;
         }
 
         Ok(body_ctes)
+    }
+
+    fn bind_cte_body(
+        &mut self,
+        id: usize,
+        query: &Query,
+        env: ScopeEnv<'a, '_>,
+        names: &[Ident],
+    ) -> Result<(), SqlBindError> {
+        let (mut acc, inferred) = self.bind_query_scoped_with_cols(query, env)?;
+        for ((name, _), alias) in acc.output_origins.iter_mut().zip(names) {
+            *name = normalize_column_ident(alias, self.dialect);
+        }
+        self.cte_defs[id] = acc;
+        if names.is_empty() {
+            self.cte_output_cols[id] = inferred;
+        }
+        Ok(())
     }
 
     pub(super) fn bind_query_scoped_with_proj(

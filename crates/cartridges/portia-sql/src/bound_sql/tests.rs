@@ -90,6 +90,12 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     // Forward sibling CTE: legal on SQLite, lexical-error on Postgres & MySQL when `c2` is not a table.
     let fwd_cte = "WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders) SELECT * FROM c1;";
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::Sqlite, Some(&sc)).is_ok());
+    for sql in [
+        "WITH a AS (SELECT b.missing FROM b), b AS (SELECT id FROM orders) SELECT * FROM a;",
+        "WITH a AS (SELECT b.missing FROM b), b AS (SELECT * FROM c), c AS (SELECT id FROM orders) SELECT * FROM a;",
+    ] {
+        assert!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&sc)).is_err(), "{sql}");
+    }
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::Postgres, Some(&sc)).is_err());
     assert!(bind_sql_for_dialect(fwd_cte, SqlDialectKind::MySql, Some(&sc)).is_err());
 
