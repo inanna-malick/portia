@@ -270,7 +270,10 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub fn read_legal(&self) -> bool {
         if self.phase.write_confirm.is_vetoed() {
-            return self.phase.has_committed_write && self.phase.unverified_committed_write
+            return self.phase.has_committed_write
+                && self.phase.unverified_committed_write
+                && !self.phase.unchanged_repeat_read_exhausted
+                && !self.phase.epoch_relations_saturated
                 && !self.probed_schemas().is_empty();
         }
         if self.probed_schemas().is_empty() {

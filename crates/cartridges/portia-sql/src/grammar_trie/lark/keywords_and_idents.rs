@@ -377,7 +377,7 @@ fn schema_ident_terminal<'a>(
     let mut escaped_branches = Vec::new();
 
     for raw in idents {
-        let ident = if probe { raw } else { raw.trim() };
+        let ident = if raw.trim().is_empty() { "" } else { raw };
         if ident.is_empty() || !seen_exact.insert(ident) {
             continue;
         }

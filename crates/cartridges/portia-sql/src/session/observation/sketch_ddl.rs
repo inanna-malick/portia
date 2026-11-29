@@ -296,7 +296,7 @@ pub fn render_show_tables_catalog_sql_paged(
         } else { String::new() };
         let short_hint = if continuation.is_empty() { String::new() } else { format!("\n-- {continuation}") };
         let wire_len = |text: &str| portia_core::sanitize_tool_response_text_for_wire(text).len();
-        let count_reserve = 20 - schema.row_count.to_string().len();
+        let count_reserve = if total <= 1 { 0 } else { 20 - schema.row_count.to_string().len() };
         let fit = |row: String, counted: bool| {
             let size = used + usize::from(!names.is_empty()) + wire_len(&row) + if counted { count_reserve } else { 0 };
             [&hint, &short_hint].into_iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)

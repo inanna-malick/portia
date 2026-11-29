@@ -78,7 +78,10 @@ impl<'a> SessionEpistemicLedger<'a> {
             match room {
                 PublicRoomEvidence::LegacyObservation(obs) => {
                     if let Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog }) = portia_sql::session::parse_sql_tool_response_wire(obs) {
-                        if ddl_or_catalog.starts_with("-- ") {
+                        if ddl_or_catalog.starts_with("-- ")
+                            && !ddl_or_catalog.starts_with("-- table:")
+                            && !ddl_or_catalog.starts_with("-- view:")
+                        {
                             disclose_catalog_names(&ddl_or_catalog, &schemas, &mut ledger.disclosed_identifiers_lower);
                             continue;
                         }
@@ -172,7 +175,14 @@ impl<'a> SessionEpistemicLedger<'a> {
                 if let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog })) =
                     turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire)
                 {
-                    self.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
+                    if ddl_or_catalog.is_empty() {
+                        if let Some(wire) = &turn.observation {
+                            self.disclosed_identifiers_lower
+                                .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(wire));
+                        }
+                    } else {
+                        self.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
+                    }
                 }
             }
             ObservedTurnStep::Read { sql } if turn.action.succeeded() && !is_err_obs => {
