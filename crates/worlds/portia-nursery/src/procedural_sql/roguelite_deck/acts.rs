@@ -184,3 +184,48 @@ pub fn stratified_calibration_act_schedule(count: usize, seed: u64) -> Vec<Nurse
     let mut runner = seeded_test_runner(seed ^ 0xAC70_0000);
     draw_strategy(&mut runner, arb_calibration_act_deck(count))
 }
+
+/// 4-rung evaluation difficulty tier (`easy`, `medium`, `hard`, `xhard`) classifying nodes by
+/// structural SQL/epistemic complexity rather than raw table count (`0` nodes dropped).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalDifficultyTier {
+    #[default]
+    Easy,
+    Medium,
+    Hard,
+    XHard,
+}
+
+impl EvalDifficultyTier {
+    pub const ALL: [Self; 4] = [Self::Easy, Self::Medium, Self::Hard, Self::XHard];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Medium => "medium",
+            Self::Hard => "hard",
+            Self::XHard => "xhard",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "easy" => Some(Self::Easy),
+            "medium" | "med" => Some(Self::Medium),
+            "hard" => Some(Self::Hard),
+            "xhard" | "x_hard" | "x-hard" => Some(Self::XHard),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EvalDifficultyTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}

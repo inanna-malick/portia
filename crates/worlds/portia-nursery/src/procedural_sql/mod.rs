@@ -54,7 +54,7 @@ pub use roguelite_deck::{
     eval_archetype_base_offsets, roll_actor_traits, roll_turn_hazards,
     sample_schema_archetype, seeded_test_runner, stratified_archetype_schedule,
     stratified_calibration_act_schedule, world_spec_for_act, ActorChannelCard, DiagnosticReadStyle,
-    EncounterSessionSpec, EvalEncounterSpec, FloorRelic, ModifierCard,
+    EncounterSessionSpec, EvalDifficultyTier, EvalEncounterSpec, FloorRelic, ModifierCard,
     NurseryAct, PersonaCard, SchemaArchetype, SchemaVisibility, SessionAccessMode, SessionEnvelope,
     TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
 };
@@ -81,9 +81,10 @@ pub use tree::{
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
     build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, calibration_corpus, calibration_corpus_for_channel,
-    stratified_world_spec, stratified_world_spec_for_band, BranchNodeCoord, BranchStance,
-    BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
+    BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
+    DEFAULT_CALIBRATION_V2_WORLD_COUNT,
 };
 
 /// `proptest` strategy sampling [`WorldPartition`].

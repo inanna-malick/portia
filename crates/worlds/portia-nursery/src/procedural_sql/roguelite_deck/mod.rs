@@ -26,7 +26,8 @@ pub use act_worlds::{
     world_spec_for_act, world_spec_for_act_with_visibility,
 };
 pub use acts::{
-    arb_nursery_act, arb_xhard_flavor, stratified_calibration_act_schedule, NurseryAct, XHardFlavor,
+    arb_nursery_act, arb_xhard_flavor, stratified_calibration_act_schedule, EvalDifficultyTier,
+    NurseryAct, XHardFlavor,
 };
 pub use archetypes::{
     arb_schema_archetype, sample_schema_archetype, stratified_archetype_schedule, SchemaArchetype,

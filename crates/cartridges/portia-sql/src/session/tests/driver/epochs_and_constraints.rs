@@ -187,7 +187,7 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
     );
     assert_eq!(driver.task().rejected_writes_for_version(epoch), [miss]);
 
-    for idx in 1..=5 {
+    for idx in 1..=6 {
         let q = format!("SELECT * FROM entries WHERE id = {idx};");
         assert!(driver.execute_turn(Mode::Read, &q, |_| unreachable!()).ok);
     }

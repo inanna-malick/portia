@@ -18,8 +18,9 @@ pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, calibration_corpus, calibration_corpus_for_channel,
-    stratified_world_spec, stratified_world_spec_for_band, BranchTreeConfig,
+    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
+    BranchTreeConfig,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,9 @@ use super::prompts::{
     EnglishPromptOpening, InteractionChannel, ScenarioLanguage, SubagentBriefStyle,
 };
 use super::roguelite_deck::{
-    DiagnosticReadStyle, FloorRelic, ModifierCard, NurseryAct, PersonaCard, SchemaArchetype,
-    SchemaVisibility, SessionEnvelope, TurnHazardCard, TurnHazardContext,
+    DiagnosticReadStyle, EvalDifficultyTier, FloorRelic, ModifierCard, NurseryAct, PersonaCard,
+    SchemaArchetype, SchemaVisibility, SessionEnvelope, TurnHazardCard, TurnHazardContext,
+    UserActorProfile,
 };
 use super::schema::ProceduralSqlWorld;
 use super::task_sql::{synthesize_node_plan, TurnIntentSpec};
@@ -155,6 +157,17 @@ impl ScenarioBranchNode {
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         self.session.access_mode.is_read_only()
+    }
+
+    /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
+    /// (`@scaffold` rail coupler — full task/world/hazard mapping implemented in `gen1-nursery`.)
+    #[must_use]
+    pub fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
+        match world.spec.act {
+            NurseryAct::EarlyGame => EvalDifficultyTier::Easy,
+            NurseryAct::MainGame => EvalDifficultyTier::Medium,
+            NurseryAct::XHard(_) => EvalDifficultyTier::XHard,
+        }
     }
 
     /// Ordered union of active `FloorRelic`s, session `ActorChannelCard`s, and turn `TurnHazardCard`s
@@ -308,6 +321,69 @@ impl ScenarioBranchTree {
         }
         chain.reverse();
         chain
+    }
+
+    /// Project a `HumanColleague` [`ScenarioBranchTree`] onto its `1:1` [`InteractionChannel::SubagentIpc`]
+    /// twin on the identical [`ProceduralSqlWorld`], node coordinates, task kinds, and shadow-SQLite oracles
+    /// (`0` human actor traits, `0` turn hazards, English `DirectEngineer` `BlindDomainConcepts`).
+    #[must_use]
+    pub fn project_subagent_twin(&self) -> Self {
+        let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let session = SessionEnvelope {
+                channel: InteractionChannel::SubagentIpc,
+                actor: UserActorProfile {
+                    language: ScenarioLanguage::English,
+                    persona: PersonaCard::DirectEngineer,
+                    schema_visibility: SchemaVisibility::BlindDomainConcepts,
+                    actor_traits: Vec::new(),
+                },
+                access_mode: node.session.access_mode,
+            };
+            let entering = node.parent_node_id().map_or_else(
+                || node.transition.entering.clone(),
+                |parent| rebuilt[parent].transition.exiting.clone(),
+            );
+            let turn = TurnIntentSpec {
+                task: node.task_kind.clone(),
+                opening_hint: node.opening_hint,
+                diagnostic_style: node.diagnostic_style,
+                turn_hazards: Vec::new(),
+            };
+            let relics = node
+                .floor_relics
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.is_compatible_with_turn(
+                        node.depth(),
+                        &turn.task,
+                        &self.world,
+                        SchemaVisibility::BlindDomainConcepts,
+                    )
+                })
+                .collect();
+            push_synthesized_node(
+                &self.world,
+                &mut rebuilt,
+                node.coord,
+                session,
+                relics,
+                &entering,
+                &turn,
+            );
+        }
+        Self {
+            tree_id: self.tree_id.clone(),
+            episode_index: self.episode_index,
+            channel: InteractionChannel::SubagentIpc,
+            act: self.act,
+            schema_archetype: self.schema_archetype,
+            world: self.world.clone(),
+            branch_factor: self.branch_factor,
+            max_depth: self.max_depth,
+            nodes: rebuilt,
+        }
     }
 }
 
