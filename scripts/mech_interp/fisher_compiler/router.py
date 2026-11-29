@@ -21,6 +21,34 @@ def _stage_carry_deltas(stages):
             yield stage, stages[stage].float() - stages[reference].float()
 
 
+def _guarded_carry_gate(rule, gate, positives, negatives, carry):
+    if not carry.numel() or rule not in (
+        'R0_chitchat_ask', 'R3b_read_on_followup_prompt', 'R4_result_readonly_answer',
+        'R6_ask_ambiguous_candidates', 'R5_abstain_zero_rows', 'R7a_abstain_fk_restrict',
+        'R7c_abstain_readonly_session', 'R8b_write_after_operator_revise',
+    ):
+        return gate
+    centroid = _pkg.F.normalize(positives.double().mean(dim=0), dim=0)
+    rows = carry.double()
+    perp = rows - (rows @ centroid).unsqueeze(1) * centroid
+    _, singular, right = torch.linalg.svd(perp, full_matrices=False)
+    cutoff = max(1e-4 * singular[0].item(), torch.finfo(perp.dtype).eps * max(perp.shape) * rows.norm().item())
+    basis = right[singular > cutoff]
+    if not basis.numel():
+        return gate
+    orth = (gate.double() - basis.T @ (basis @ gate.double())).to(gate.dtype)
+    before, after = (positives.float() @ gate).mean(), (positives.float() @ orth).mean()
+    if not (orth.norm() > 0.35 * gate.norm() and before > 0.5 and after > 0.5):
+        return gate
+    candidate = orth * (before / after)
+    blocks = [block for block in negatives if block.shape[0]]
+    if blocks:
+        check = torch.cat(blocks).float()
+        if (check @ candidate).max().item() > max(-1.8, (check @ gate).max().item() + 1.2):
+            return gate
+    return candidate
+
+
 class _SolveGeometry:
     def prepare(self):
         cpath = _pkg.Path(self.capture_json_path)
@@ -560,32 +588,7 @@ class _SolveRouter:
                     dot_eye = float(_pkg.torch.dot(wg, eye_dir).item())
                     if dot_eye < 0.0:
                         wg = wg - dot_eye * eye_dir
-                if V_carry.shape[0] > 0 and rid in (
-                    "R0_chitchat_ask",
-                    "R3b_read_on_followup_prompt",
-                    "R4_result_readonly_answer",
-                    "R6_ask_ambiguous_candidates",
-                    "R5_abstain_zero_rows",
-                    "R7a_abstain_fk_restrict",
-                    "R7c_abstain_readonly_session",
-                    "R8b_write_after_operator_revise",
-                ):
-                    mu_sub_u = _pkg.F.normalize(Xp_sub.float().mean(dim=0), dim=0)
-                    V_perp = V_carry - (V_carry @ mu_sub_u).unsqueeze(1) * mu_sub_u.unsqueeze(0)
-                    Q_perp, _ = _pkg.torch.linalg.qr(V_perp.T)
-                    wg_orth = wg - Q_perp @ (Q_perp.T @ wg)
-                    if float(wg_orth.norm().item()) > 0.35 * float(wg.norm().item()):
-                        pos_before = float((Xp_sub.float() @ wg).mean().item())
-                        pos_after = float((Xp_sub.float() @ wg_orth).mean().item())
-                        if pos_before > 0.5 and pos_after > 0.5:
-                            wg_cand = wg_orth * (pos_before / pos_after)
-                            neg_ok = True
-                            if neg_blocks:
-                                Xn_chk = _pkg.torch.cat([b for b in neg_blocks if b.shape[0] > 0], dim=0).float()
-                                if Xn_chk.shape[0] > 0 and float((Xn_chk @ wg_cand).max().item()) > max(-1.8, float((Xn_chk @ wg).max().item()) + 1.2):
-                                    neg_ok = False
-                            if neg_ok:
-                                wg = wg_cand
+                wg = _guarded_carry_gate(rid, wg, Xp_sub, neg_blocks, V_carry)
                 cur_s = self.orient_slot_cursor
                 self.orient_slot_cursor += 2
                 raw_slots_by_rule[rid].append((cur_s, wg, wu, net_wd))

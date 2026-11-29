@@ -1,6 +1,5 @@
 """Calibration-only SQL wires and token alignment for the frozen Result fork."""
 from itertools import groupby
-import math
 import re
 
 
@@ -57,13 +56,15 @@ def ddl_sketch(table, rows, declarations):
 
 
 def psql_rows(columns, rows):
-    """Rust psql_header/row/footer for the identifiers and scalar subset used here."""
+    """Rust psql_header/row/footer; REAL fixtures use half-integers in [-1e6, 1e6]."""
     columns = identifiers(columns)
     def cell(value):
         if value is None:
             return 'NULL'
-        if type(value) is float and math.isfinite(value):
-            return str(value)
+        if type(value) is float:
+            if not (abs(value) <= 1_000_000 and (2 * value).is_integer()):
+                raise ValueError('REAL outside canonical half-integer fixture subset')
+            return format(value or 0.0, '.1f')
         if type(value) is int:
             if not -(1 << 63) <= value < (1 << 63):
                 raise ValueError('expected signed i64 synthetic cells')

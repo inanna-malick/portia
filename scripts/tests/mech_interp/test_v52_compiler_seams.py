@@ -15,11 +15,20 @@ from mech_interp.fisher_compiler import (
     resolve_lowered_circuit_plan, segment_capture_trajectories,
 )
 from portia_schemas import CaptureMetadata
-from mech_interp.fisher_compiler.router import _stage_carry_deltas
+from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_revise_carry_rank_loss_keeps_centroid_and_negative_guard(self):
+        carry = torch.eye(2)
+        gate = torch.tensor([1., 2.])
+        def project(basis, negatives=()):
+            return _guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], negatives, basis)
+        torch.testing.assert_close(project(carry), torch.tensor([0., 2.]))
+        self.assertIs(project(carry[1:]), gate)
+        self.assertIs(project(carry, [-4 * carry[:1]]), gate)
+
     def test_carry_uses_matched_stage_references(self):
         readonly, write = 'R4_result_readonly_answer', 'R8a_write_target_row'
         stages = {readonly: torch.tensor([10.]), write: torch.tensor([20.])}

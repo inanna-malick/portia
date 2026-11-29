@@ -24,6 +24,7 @@ from mech_interp.sql_organs import compile_sql_cartridge as compiler
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from mech_interp.sql_organs.machine1_deltanet_eyelid import _observation_grazing
 from mech_interp.sql_organs import wire_templates as wire
+from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
 
 
 def fixture_tokenizer():
@@ -34,6 +35,13 @@ def fixture_tokenizer():
 
 
 class WireTests(unittest.TestCase):
+    def test_real_wire_byte_spelling(self):
+        for value, literal in [(-0.0, b'0.0'), (0.0, b'0.0'), (-1.5, b'-1.5'), (12.5, b'12.5'), (1000000., b'1000000.0')]:
+            self.assertEqual(wire.psql_rows(('v',), [(value,)]).encode(), b' v \n---\n ' + literal + b' \n(1 rows)')
+        for value in [5.960464477539063e-08, 12.25, float('nan'), float('inf')]:
+            with self.assertRaisesRegex(ValueError, 'canonical'):
+                wire.psql_rows(('v',), [(value,)])
+
     def test_warm_shadow_result_framing_and_single_token_forks(self):
         tokenizer = fixture_tokenizer()
         encoded = {}
@@ -331,37 +339,64 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'eyelid write direction collapsed'):
             machine1._project_orth(torch.tensor([1., 0.]), basis, require_direction='Machine1 eyelid')
 
-    def test_recapture_counts_catalog_grazing_only_on_assembled_manifest(self):
+    def test_cached_recapture_audits_both_reads_and_their_successors(self):
         tokenizer = fixture_tokenizer()
-        tokenizer.add_tokens(['List tables.', '-- kiln_batches (3 rows'])
-        catalog_token = tokenizer.convert_tokens_to_ids('-- kiln_batches (3 rows')
+        markers = ['-- kiln_batches (3 rows', '\n(4 rows)', '-- repeated unchanged read', '</tool_response>',
+                   '\n(1 rows)', '\n(0 rows)', 'CREATE TABLE']
+        tokenizer.add_tokens(markers)
+        catalog_token, multi, repeated, close, one, zero, ddl = tokenizer.convert_tokens_to_ids(markers)
         class TinyModel(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.scale = torch.nn.Parameter(torch.tensor(1.))
-                self.mlp = torch.nn.Identity()
-            def forward(self, input_ids, use_cache):
-                active = self.assembled and self.bank == 'Prefill:ToolObs'
-                values = ((input_ids != catalog_token) if active else torch.ones_like(input_ids)).float()
-                return self.mlp(values.unsqueeze(-1) * self.scale)
+                self.layers = [SimpleNamespace(mlp=torch.nn.Identity(), post_attention_layernorm=torch.nn.Identity(),
+                                               self_attn=torch.nn.Identity())]
+                self.fault = catalog_token
+                self.drop_cache = False
+            def forward(self, input_ids, use_cache, past_key_values=None, **kwargs):
+                carry = 0 if past_key_values is None else past_key_values
+                values = torch.ones_like(input_ids).float()
+                if self.bank == 'Prefill:ToolObs':
+                    if self.fault == catalog_token or (multi in input_ids and repeated not in input_ids):
+                        values[input_ids == self.fault] = 0
+                    if ddl in input_ids:
+                        carry = 4
+                    elif multi in input_ids:
+                        carry = 1
+                    elif carry == 1 and (one in input_ids or zero in input_ids):
+                        carry = 2 if one in input_ids else 3
+                received = carry if self.bank == 'OrientTrunk' else 0
+                rows = self.layers[0].mlp(torch.stack((values, torch.full_like(values, received)), dim=-1) * self.scale)
+                cache = None if not use_cache or self.drop_cache and self.bank == 'Prefill:ToolObs' else carry
+                return SimpleNamespace(logits=rows, past_key_values=cache)
         class Mount:
             def __init__(self, model, manifest):
                 self.model = model
-                model.assembled = bool(manifest['banks'])
             def __enter__(self): return self
             def __exit__(self, *_): pass
             def mount(self, bank): self.model.bank = bank
         model = TinyModel()
-        entry = dict(w_gate=[[-4.]])
-        with patch.object(machine1, 'CartridgeBankMounter', Mount), patch.object(machine1, '_get_layers', return_value=[model]):
+        entry = dict(w_gate=[[-4., 0.]])
+        banks = {name: {'0': [entry]} for name in ('Prefill:ToolObs', 'OrientTrunk')}
+        with patch.object(machine1, 'CartridgeBankMounter', Mount):
             def measure(banks):
                 return machine1.recapture_machine1_grazing(model, tokenizer, dict(banks=banks), 0, [entry] * 4, [entry])
             self.assertEqual(measure({})['off_target_boundary_grazing_count'], 0)
-            _, _, cold, _, _, _ = machine1._capture_machine1_rows(model, tokenizer, dict(banks={}), 0)
+            classes, receivers, cold, *_ = machine1._capture_machine1_rows(model, tokenizer, dict(banks=banks), 0)
             self.assertEqual(len(cold), 2 * len(wire.CAL_JOIN_SYNTH_SCHEMAS))
-            receipt = measure({'Prefill:ToolObs': {'0': [entry]}})
+            self.assertEqual(cold[:, 1].tolist(), [0, 4] * len(wire.CAL_JOIN_SYNTH_SCHEMAS))
+            self.assertTrue({1., 2., 3.}.issubset(receivers[:, 1].tolist()))
+            self.assertEqual(len(classes[3]), 8)
+            receipt = measure(banks)
             self.assertGreater(receipt['catalog_negative_tokens'], 0)
             self.assertEqual(receipt['off_target_boundary_grazing_count'], 5)
+            for fault, expected in [(multi, 5), (close, 3)]:
+                model.fault = fault
+                with self.subTest(first_read_fault=fault):
+                    self.assertEqual(measure(banks)['off_target_boundary_grazing_count'], expected)
+            model.drop_cache = True
+            with self.assertRaisesRegex(ValueError, 'requires a recurrent cache'):
+                measure(banks)
 
     def test_receiver_queries_all_keys_and_opens_only_written_values(self):
         width = 128
@@ -373,13 +408,18 @@ class GateTests(unittest.TestCase):
             return SimpleNamespace(weight=matrix)
         for key_dim in (2, 6, 20):
             value_dim = 4
-            taps = torch.ones(2 * key_dim + value_dim, 1, 1)
-            taps[:key_dim, 0, 0] = torch.arange(key_dim, 0, -1)
+            taps = torch.ones(2 * key_dim + value_dim, 1, 2)
+            taps[:key_dim, 0, -1] = torch.arange(key_dim, 0, -1)
+            taps[:, 0, 0] = -0.3
+            qkv = basis[:2 * key_dim + value_dim].clone()
+            if key_dim == 6:
+                for channel in (1, 2):
+                    qkv[key_dim + channel] = (basis[key_dim] + basis[key_dim + channel]) / 2**0.5
             mode_rows = basis[110:116]
             module = SimpleNamespace(num_k_heads=1, head_k_dim=key_dim,
                 in_proj_a=weight(basis[70:71]), in_proj_b=weight(basis[71:72]),
                 in_proj_z=weight(basis[64:68]), conv1d=weight(taps),
-                in_proj_qkv=weight(basis[:2 * key_dim + value_dim]),
+                in_proj_qkv=weight(qkv),
                 out_proj=weight(torch.stack([mode_rows[0], mode_rows[4], mode_rows[2], torch.zeros(width)]).T),
                 A_log=torch.zeros(1), dt_bias=torch.tensor([-6.]), norm=None)
             layers = [SimpleNamespace(mlp=SimpleNamespace(down_proj=weight(basis))),
@@ -391,12 +431,32 @@ class GateTests(unittest.TestCase):
                 channels = list(range(min(18, key_dim)))
                 def active(vector):
                     return (vector.abs() > 1e-6).nonzero().flatten().tolist()
+                key_rows = qkv[key_dim:2 * key_dim]
                 for name, lane in [('u_desc', 0), ('u_sel', 0), ('u_ambig_tx', 1), ('u_zero_tx', 2)]:
-                    self.assertEqual(active(nerve[name][key_dim:2 * key_dim]), channels[lane::3])
+                    self.assertEqual(active(key_rows @ nerve[name]), channels[lane::3])
                 self.assertEqual(active(nerve['u_recv'][:key_dim]), channels)
                 self.assertEqual(active(nerve['u_recv'][64:68]), [0, 1, 2])
                 self.assertTrue((nerve['u_recv'][64:67] > 0).all())
                 if key_dim == 6:
+                    def key_at(name, lag):
+                        drive = taps[key_dim:2 * key_dim, 0, lag] * (key_rows @ nerve[name])
+                        return torch.nn.functional.normalize(torch.nn.functional.silu(drive), dim=0)[None]
+                    ambig = key_at('u_ambig_tx', -1)
+                    witness = torch.tensor([[1., 0.]])
+                    lock = torch.ones(1)
+                    parent, _ = step_deltanet_recurrence_state(torch.zeros(1, key_dim, 2), ambig, witness, lock, lock)
+                    query = torch.nn.functional.silu(taps[:key_dim, 0, -1] * (qkv[:key_dim] @ nerve['u_recv']))
+                    received = (query @ parent[0])[0]
+                    self.assertGreater(received.item(), 0.)
+                    for name in ('u_sel', 'u_zero_tx'):
+                        child = parent
+                        for lag in (-1, 0):
+                            child_key = key_at(name, lag)
+                            child, erased = step_deltanet_recurrence_state(child, child_key, 1 - witness, lock, lock)
+                            torch.testing.assert_close(child_key @ child[0], 1 - witness)
+                            torch.testing.assert_close(erased[:, 0], torch.zeros(1))
+                            torch.testing.assert_close(ambig @ child[0], witness)
+                            torch.testing.assert_close((query @ child[0])[0], received)
                     layers[1].post_attention_layernorm = None
                     layers.append(SimpleNamespace(input_layernorm=None, self_attn=SimpleNamespace(
                         q_proj=weight(basis[80:84]), v_proj=weight(basis[84:86]),

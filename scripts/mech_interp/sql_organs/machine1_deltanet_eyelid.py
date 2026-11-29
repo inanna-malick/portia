@@ -8,6 +8,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
+from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL
+from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_reverse_bias_slot_pair
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
@@ -106,6 +108,7 @@ def build_cgs2_deltanet_nerve_vectors(
     sel_raw = torch.zeros(d, dtype=torch.float32)
     recv_raw = torch.zeros(d, dtype=torch.float32)
     ambig_raw, zero_raw = torch.zeros_like(desc_raw), torch.zeros_like(desc_raw)
+    key_lanes = {}
 
     def signed_pull(offset, channels):
         rows = F.normalize(in_qkv[offset + channels], dim=1)
@@ -120,6 +123,9 @@ def build_cgs2_deltanet_nerve_vectors(
         joint_tap = w_lag0[q_off : q_off + d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
         top_c = torch.topk(joint_tap, k=min(18, d_k)).indices
         c_unread, c_ambig, c_zero = top_c[0::3], top_c[1::3], top_c[2::3]
+        lanes = torch.zeros(d_k, dtype=torch.long)
+        lanes[c_ambig], lanes[c_zero] = 1, 2
+        key_lanes[k_off] = lanes
         k_pull = signed_pull(k_off, c_unread)
         q_pull = signed_pull(q_off, top_c)
 
@@ -149,8 +155,35 @@ def build_cgs2_deltanet_nerve_vectors(
     if flush_heads:
         sel_raw = sel_raw + 0.65 * F.normalize(sum(F.normalize(w_a[h], dim=0) for h in flush_heads), dim=0)
 
-    u_desc = _project_orth(desc_raw, Q_base)
-    u_sel = _project_orth(sel_raw, Q_sel)
+    keys = torch.cat([in_qkv[offset:offset + d_k] for offset in key_lanes]).double()
+    lanes_by_channel = torch.cat(list(key_lanes.values()))
+
+    def isolated_key(raw, forbidden, lane, name):
+        """Null off-register W_K rows jointly with existing constraints, before depthwise conv/SiLU."""
+        off_rows = keys[lanes_by_channel != lane]
+        if off_rows.numel():
+            residual = off_rows - (off_rows @ forbidden.T) @ forbidden
+            _, singular, right = torch.linalg.svd(residual, full_matrices=False)
+            cutoff = torch.finfo(residual.dtype).eps * max(residual.shape) * off_rows.norm()
+            forbidden = torch.cat((forbidden, right[singular > cutoff]))
+        vector = _project_orth(raw, forbidden, require_direction=f'Machine1 {name}')
+        for offset, lanes in key_lanes.items():
+            rows = in_qkv[offset:offset + d_k].double()
+            impulse = rows @ vector.double()
+            available = lanes == lane
+            if available.any():
+                strength = (impulse * w_lag0[offset:offset + d_k])[available].norm()
+                if not strength > 1e-8 * rows.norm():
+                    raise ValueError(f'Machine1 {name}: inactive key register at {offset}')
+                tolerance = 1e-5 * impulse[available].norm()
+            else:
+                tolerance = 1e-7 * rows.norm()
+            if not impulse[~available].norm() <= tolerance:
+                raise ValueError(f'Machine1 {name}: key register leakage at {offset}')
+        return vector
+
+    u_desc = isolated_key(desc_raw, Q_base, 0, 'describe')
+    u_sel = isolated_key(sel_raw, Q_sel, 0, 'one row')
     u_recv = _project_orth(recv_raw, Q_base)
     Q_tx = Q_base[:max(0, d - 64)]
     vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
@@ -159,8 +192,8 @@ def build_cgs2_deltanet_nerve_vectors(
         "u_desc": u_desc,
         "u_sel": u_sel,
         "u_recv": u_recv,
-        "u_ambig_tx": _project_orth(ambig_raw, Q_tx, require_direction='Machine1 ambiguity'),
-        "u_zero_tx": _project_orth(zero_raw, Q_tx, require_direction='Machine1 zero rows'),
+        "u_ambig_tx": isolated_key(ambig_raw, Q_tx, 1, 'ambiguity'),
+        "u_zero_tx": isolated_key(zero_raw, Q_tx, 2, 'zero rows'),
         "tx_forbidden_basis": Q_tx,
         "mode_rows": mode_rows,
         "mem_heads": mem_heads,
@@ -354,47 +387,74 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv):
                 catalog_negative_tokens=len(catalog), grazing_source='synthetic rows recaptured on assembled v5c manifest')
 
 
+@torch.no_grad()
 def _capture_machine1_rows(model, tokenizer, manifest, layer):
     classes = {name: [] for name in ('describe', 'one_read', 'zero', 'ambig_cand')}
     recv, cold, interior, catalog, pins = [], [], [], [], []
     captured = []
     device = next(model.parameters()).device
-    def forward(ids):
+    def replay(chat, mounter):
+        spans = _segment_wire_text_into_spans(chat)
+        if ''.join(span.text for span in spans) != chat:
+            raise ValueError('Machine1 span segmentation changed the wire')
+        schedule, boundaries, ids = [], [], []
+        end_char = 0
+        for span in spans:
+            tokens, offsets = encoded_offsets(tokenizer, span.text)
+            end_char += len(span.text)
+            if span.span_role == 'tool_obs':
+                boundaries.append((span.text, len(ids), offsets, end_char))
+            schedule.append((span.requested_bank, span.span_role, tokens))
+            ids.extend(tokens)
+        proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
         captured.clear()
-        model(input_ids=torch.tensor([ids], device=device), use_cache=False)
-        seq = captured[0][0]
-        if len(seq) != len(ids):
+        proxy(input_ids=torch.tensor([ids], device=device), use_cache=True)
+        if len(captured) != 1 or captured[0].shape[1] != len(ids):
             raise ValueError('Machine1 activation/token count mismatch')
-        return seq
+        return captured[0][0], boundaries
+
+    def require_cache(_, args, output):
+        if getattr(output, 'past_key_values', None) is None:
+            raise ValueError('Machine1 span replay requires a recurrent cache at every bank transition')
+
     hook = _get_layers(model)[layer].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach().float().cpu()))
+    cache_hook = model.register_forward_hook(require_cache)
     try:
         with CartridgeBankMounter(model, manifest) as mounter:
             for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
                 desc, variants = machine1_wire(idx, schema)
                 user = desc.split('<|im_end|>', 1)[0]
-                orient = '<|im_start|>assistant\n<think>\n[MODE:'
-                mounter.mount('OrientTrunk')
-                seq = forward(tokenizer.encode(user + '<|im_end|>\n' + orient, add_special_tokens=False))
+                seq, _ = replay(user + '<|im_end|>\n' + TURN_OPEN_PREFILL, mounter)
                 cold.append(seq[-1]); interior.extend(seq[-8:-1])
                 pins.append(F.normalize(seq[3:max(4, len(tokenizer.encode(user, add_special_tokens=False)))].mean(dim=0), dim=0))
-                for kind, turn, body in [('describe', '', None), *variants]:
-                    chat = desc if body is None else desc + turn + tool_response(body)
-                    mounter.mount('Prefill:ToolObs')
-                    ids, offsets = encoded_offsets(tokenizer, chat)
-                    seq = forward(ids)
-                    fixture = f'{schema[0]}/{schema[1]} {kind}'
-                    start = at_char(offsets, chat.rindex(OBS_OPEN), 'observation open', fixture)
-                    close = at_char(offsets, chat.rindex('</tool_response>'), 'observation close', fixture)
-                    classes[kind if kind in classes else 'zero'].append(seq[close])
-                    interior.extend(seq[start:close]); interior.extend(seq[close + 1:])
-                    if kind == 'describe':
-                        lo = at_char(offsets, chat.index(OBS_OPEN), 'catalog open', fixture)
-                        hi = at_char(offsets, chat.index(OBS_CLOSE) + len(OBS_CLOSE) - 1, 'catalog end', fixture)
-                        catalog.extend(seq[lo:hi + 1])
-                    mounter.mount('OrientTrunk')
-                    receivers = cold if kind == 'describe' else recv
-                    receivers.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
+                branches = {kind: (turn + tool_response(body), (kind,) * (1 + turn.count(OBS_OPEN)))
+                            for kind, turn, body in variants}
+                parent, parent_labels = branches['ambig_cand']
+                paths = [('', ()), *branches.values(),
+                         *((parent + branches[child][0], parent_labels + branches[child][1])
+                           for child in ('one_read', 'zero_read'))]
+                seen = set()
+                for suffix, labels in paths:
+                    chat = desc + suffix + TURN_OPEN_PREFILL
+                    seq, boundaries = replay(chat, mounter)
+                    (recv if labels else cold).append(seq[-1])
+                    for kind, (text, start, offsets, end_char) in zip(('catalog', 'describe', *labels), boundaries, strict=True):
+                        prefix = chat[:end_char]
+                        if prefix in seen:
+                            continue
+                        seen.add(prefix)
+                        if not text.startswith(OBS_OPEN) or not text.endswith(OBS_CLOSE):
+                            raise ValueError('Machine1 incomplete observation span')
+                        rows = seq[start:start + len(offsets)]
+                        if kind == 'catalog':
+                            catalog.extend(rows)
+                        else:
+                            close = at_char(offsets, len(text) - len(OBS_CLOSE) + 1, 'observation close', schema[0])
+                            label = 'zero' if kind in ('zero_read', 'zero_write', 'rollback') else kind
+                            classes[label].append(rows[close])
+                            interior.extend(rows[:close]); interior.extend(rows[close + 1:])
     finally:
+        cache_hook.remove()
         hook.remove()
     if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:
         raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
