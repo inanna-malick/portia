@@ -199,11 +199,7 @@ where
         )
         .is_err()
     {
-        worker.reset_session()?;
-        let _ = crate::flight_cmd::prefill_context_tree_spans(
-            worker,
-            &state_at_t_minus_1.context_tree,
-        )?;
+        crate::flight_cmd::prefill_context_tree_spans(worker, &state_at_t_minus_1.context_tree)?;
     }
 
     let mut base_turn = base_spec.clone();
@@ -466,10 +462,6 @@ where
                 )
                 .is_err()
         {
-            if let Err(reset_err) = worker.reset_session() {
-                let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
-                return Err(reset_err.into());
-            }
             if let Err(prefill_err) = crate::flight_cmd::prefill_context_tree_spans(
                 worker,
                 &state_at_t_minus_1.context_tree,

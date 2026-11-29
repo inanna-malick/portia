@@ -37,3 +37,5 @@
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-exo && CARGO_BUILD_JOBS=2 cargo clippy -p portia-exo --all-targets -- -D warnings"
 ```
+
+`engine/cold_replay.rs` reconstructs a selected slot with the recorded token batches and Visit-41 interventions. Persisted cold replay and warm catchup propagate transport errors; `engine/tests/replay.rs` covers boundary parity and unsupported transports.

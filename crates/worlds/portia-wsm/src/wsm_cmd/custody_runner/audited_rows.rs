@@ -13,7 +13,10 @@ struct AuditedRow(Value);
 struct RowVisitor;
 
 fn is_audited_field(name: &str) -> bool {
-    matches!(name, "finish" | "strict" | "loose" | "key" | "response")
+    matches!(
+        name,
+        "finish" | "strict" | "loose" | "key" | "response" | "ntok" | "resp_sha256"
+    )
 }
 
 fn is_row_field(name: &str) -> bool {

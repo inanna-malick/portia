@@ -11,11 +11,8 @@ use crate::types::{ActorId, ExoToolOutcome};
 use portia_core::exo::{KvSlotId, ReplaySuffixSpan, SnapshotId};
 use portia_core::machine::PrefillReply;
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
-use portia_core::{ExoRoleStance, KvPrefillDisposition, NormalizedWireChunk, PenOwner};
-use portia_runtime::{
-    CaptureRequest, EpisodeReplayTape, RecordedEffectReply, RuntimeError, WorkerFatalError,
-    WorkerTransport,
-};
+use portia_core::{ExoRoleStance, KvPrefillDisposition, PenOwner};
+use portia_runtime::{EpisodeReplayTape, RecordedEffectReply, WorkerTransport};
 use std::collections::BTreeMap;
 
 pub(super) fn initial_replay_tape_for_episode(
@@ -91,7 +88,7 @@ pub(super) fn slice_replay_spans_from_token_offset(
     coalesce_replay_spans(&tail)
 }
 
-pub(super) fn prefill_replay_span_or_fallback<W: WorkerTransport + ?Sized>(
+pub(super) fn prefill_replay_span<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     span: &ReplaySuffixSpan,
     disposition: KvPrefillDisposition,
@@ -99,28 +96,13 @@ pub(super) fn prefill_replay_span_or_fallback<W: WorkerTransport + ?Sized>(
     if span.token_ids.is_empty() {
         return Ok(());
     }
-    match worker.prefill_token_batches(
+    worker.prefill_token_batches(
         span.bank,
         span.pen,
         std::slice::from_ref(&span.token_ids),
         disposition,
-    ) {
-        Ok(()) => Ok(()),
-        Err(RuntimeError::WorkerFatal(WorkerFatalError::UnsupportedTokenBatchReplay)) => {
-            worker.prefill(
-                span.bank,
-                span.pen,
-                NormalizedWireChunk::from_user_prompt_envelope(format!(
-                    "<replay_span len={}>",
-                    span.token_ids.len()
-                )),
-                disposition,
-                &CaptureRequest::none(),
-            )?;
-            Ok(())
-        }
-        Err(other) => Err(other.into()),
-    }
+    )?;
+    Ok(())
 }
 
 pub(super) fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
@@ -149,10 +131,11 @@ pub(super) fn tree_has_deflated_turn_from_offset(tree: &ContextTree, token_offse
     false
 }
 
-pub(super) fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Sized>(
+/// Rebuild the selected slot from an empty session, replaying recorded interventions in order.
+pub fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     tree: &ContextTree,
-) -> Result<(), SchedulerError> {
+) -> Result<usize, SchedulerError> {
     if !tree_has_any_deflated_turn(tree) {
         let tape = flatten_token_tape(tree);
         let coalesced_spans = coalesce_replay_spans(&tape.spans);
@@ -163,13 +146,13 @@ pub(super) fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Si
             } else {
                 KvPrefillDisposition::AppendIntraTurnKv
             };
-            prefill_replay_span_or_fallback(worker, span, disp)?;
+            prefill_replay_span(worker, span, disp)?;
         }
-        return Ok(());
+        return Ok(tape.total_tokens);
     }
 
     worker.reset_session()?;
-    let mut flushed_any = false;
+    let mut tokens_replayed = 0;
     let mut pending_spans: Vec<ReplaySuffixSpan> = Vec::new();
 
     for child in &tree.children {
@@ -178,13 +161,13 @@ pub(super) fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Si
                 let coalesced = coalesce_replay_spans(&pending_spans);
                 pending_spans.clear();
                 for span in &coalesced {
-                    let disp = if !flushed_any {
+                    let disp = if tokens_replayed == 0 {
                         KvPrefillDisposition::ResetSessionKv
                     } else {
                         KvPrefillDisposition::AppendIntraTurnKv
                     };
-                    prefill_replay_span_or_fallback(worker, span, disp)?;
-                    flushed_any = true;
+                    prefill_replay_span(worker, span, disp)?;
+                    tokens_replayed += span.token_ids.len();
                 }
 
                 if let Some(ref interv) = rec.deflated_intervention {
@@ -197,12 +180,14 @@ pub(super) fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Si
                             token_ids: rec.action_tokens.as_slice().to_vec(),
                         }]
                     };
-                    let _ = worker.replay_deflated_turn(
+                    let action_len: usize =
+                        action_spans.iter().map(|span| span.token_ids.len()).sum();
+                    worker.replay_deflated_turn(
                         action_spans,
                         interv.clone(),
                         rec.post_turn_snapshot.clone(),
                     )?;
-                    flushed_any = true;
+                    tokens_replayed += action_len;
                 }
 
                 if !rec.obs_tokens.as_slice().is_empty() {
@@ -226,15 +211,15 @@ pub(super) fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Si
 
     let trailing = coalesce_replay_spans(&pending_spans);
     for span in &trailing {
-        let disp = if !flushed_any {
+        let disp = if tokens_replayed == 0 {
             KvPrefillDisposition::ResetSessionKv
         } else {
             KvPrefillDisposition::AppendIntraTurnKv
         };
-        prefill_replay_span_or_fallback(worker, span, disp)?;
-        flushed_any = true;
+        prefill_replay_span(worker, span, disp)?;
+        tokens_replayed += span.token_ids.len();
     }
-    Ok(())
+    Ok(tokens_replayed)
 }
 
 pub(super) fn infer_goal_clause_spans_if_empty(

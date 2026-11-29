@@ -244,7 +244,6 @@ for line in sys.stdin:
         "Qwen/Qwen3-0.6B",
         "Qwen/Qwen3-0.6B".into(),
         CategoryPartition::InternalDev,
-        false,
         None,
         CartridgeBank::Base,
         None,
@@ -614,19 +613,12 @@ fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
 for line in sys.stdin:
     line = line.strip()
     if not line:
-        continue"#,
-    )
-    .unwrap();
-    fs::write(
-        &mock_py,
-        r#"import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
         continue
     req = json.loads(line)
     op = req.get("op")
     if op == "prefill":
+        with open(sys.argv[1], "a", encoding="utf-8") as log:
+            log.write(json.dumps(req["text"]) + "\n")
         resp = {"status": "prefilled", "token_ids": [11, 22, 33], "seq_len": 3}
     elif op == "generate_raw_tokens":
         inner = req.get("request", req)
@@ -646,14 +638,14 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
-    let worker =
-        StdioQwenWorkerClient::spawn_shell(&format!("exec python3 -u {:?}", mock_py.display()))
-            .unwrap();
+    let wire_log = dir.path().join("prompts.jsonl");
+    let worker = StdioQwenWorkerClient::spawn_shell(&format!(
+        "exec python3 -u {:?} {:?}", mock_py, wire_log
+    )).unwrap();
     let mut exec = LiveQwenEpochExecutor::from_worker(
         "Qwen/Qwen3-0.6B-Base",
         "Qwen/Qwen3-0.6B-Base".into(),
         CategoryPartition::InternalDev,
-        false,
         None,
         CartridgeBank::Base,
         None,
@@ -661,11 +653,6 @@ for line in sys.stdin:
         None,
         worker,
     )
-    .with_world_source(
-        WsmWorldSource::LunaWordShells,
-        WordShellMagnitudeProfile::GsmHard,
-    )
-    .unwrap()
     .with_tensor_vm_bundle_dir(Some(bundle_dir))
     .unwrap();
 
@@ -700,7 +687,58 @@ for line in sys.stdin:
     )
     .unwrap();
     assert_eq!(
+        ep_manifest.magnitude_band,
+        Some(WordShellMagnitudeProfile::GsmHard)
+    );
+    let resume = |band| {
+        crate::category::stream_epochs::EpochStreamDriver::new_with_source(
+            cfg.clone(),
+            WsmWorldSource::LunaWordShells,
+            band,
+        )
+    };
+    assert!(resume(WordShellMagnitudeProfile::GsmHard).is_ok());
+    assert!(resume(WordShellMagnitudeProfile::Mixed)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("magnitude_band"));
+    let manifest_path = stream_dir.join("current/epoch_manifest.json");
+    let mut legacy = serde_json::to_value(&ep_manifest).unwrap();
+    legacy.as_object_mut().unwrap().remove("magnitude_band");
+    fs::write(manifest_path, legacy.to_string()).unwrap();
+    for band in [
+        WordShellMagnitudeProfile::Standard,
+        WordShellMagnitudeProfile::Mixed,
+        WordShellMagnitudeProfile::GsmHard,
+    ] {
+        assert!(resume(band)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("magnitude_band"));
+    }
+    assert_eq!(
         ep_manifest.renderer_id.as_deref(),
         Some("portia-luna-word-shell-v1")
     );
+    let fixed = EpochStreamConfig {
+        run_dir: dir.path().join("fixed_reduction"),
+        domain: Some(portia_worlds_extra::category::CategoryDomainKind::Reduction),
+        ..cfg
+    };
+    fs::write(&wire_log, "").unwrap();
+    run_unbounded_category_epoch_stream_with_source(
+        &fixed, WsmWorldSource::Category, WordShellMagnitudeProfile::Mixed, &mut exec,
+    ).unwrap();
+    let wire_prompts: Vec<String> = fs::read_to_string(wire_log).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let expected: Vec<_> = (0..2).flat_map(|index| {
+        let twin = crate::category::stream_epochs::generate_stream_twin_pair_with_source(
+            &fixed, WsmWorldSource::Category, WordShellMagnitudeProfile::Mixed, index,
+        );
+        [twin.rendered.left.user_prompt, twin.rendered.right.user_prompt]
+    }).collect();
+    assert_eq!(wire_prompts, expected);
+
 }

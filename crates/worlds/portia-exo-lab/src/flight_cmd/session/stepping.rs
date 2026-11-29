@@ -1,42 +1,11 @@
 use super::*;
 
-/// Replay `flatten_token_tape(tree).spans` onto the currently selected `kv_slot` via
-/// `prefill_token_batches` (`exact FramedWireTokens & CartridgeBank parity, 0 string re-tokenization`).
+/// Reconstruct the selected cold slot up to the supplied DOM boundary.
 pub fn prefill_context_tree_spans<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     tree: &ContextTree,
 ) -> Result<usize, GymError> {
-    let tape = flatten_token_tape(tree);
-    let mut pending_group: Option<(CartridgeBank, PenOwner, Vec<Vec<u32>>)> = None;
-    for span in tape.spans {
-        if span.token_ids.is_empty() {
-            continue;
-        }
-        match pending_group.as_mut() {
-            Some((b, p, batches)) if *b == span.bank && *p == span.pen => {
-                batches.push(span.token_ids);
-            }
-            Some((b, p, batches)) => {
-                let prev_b = *b;
-                let prev_p = *p;
-                let prev_batches = std::mem::take(batches);
-                worker.prefill_token_batches(
-                    prev_b,
-                    prev_p,
-                    &prev_batches,
-                    KvPrefillDisposition::AppendIntraTurnKv,
-                )?;
-                pending_group = Some((span.bank, span.pen, vec![span.token_ids]));
-            }
-            None => {
-                pending_group = Some((span.bank, span.pen, vec![span.token_ids]));
-            }
-        }
-    }
-    if let Some((b, p, batches)) = pending_group {
-        worker.prefill_token_batches(b, p, &batches, KvPrefillDisposition::AppendIntraTurnKv)?;
-    }
-    Ok(tape.total_tokens)
+    Ok(portia_exo::scheduler::engine::cold_replay_context_tree_on_selected_slot(worker, tree)?)
 }
 
 fn parse_jj_op_id_lossless(raw: &str) -> JjOpId {

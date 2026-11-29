@@ -9,9 +9,7 @@ pub struct FlightXrayReceipt {
     pub ekg_png: PathBuf,
 }
 
-/// Capture reset-clean single-turn `visit48` activations (prefilling `0..L_pre` via
-/// `prefill_token_batches` over `flatten_token_tape(&pre_tree).spans` so `FramedWireTokens`,
-/// `CartridgeBank`s, and `position_ids` are `100%` exact!) and render all `.png` plates.
+/// Capture single-turn `visit48` activations after rebuilding the prefix with its recorded interventions.
 pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     state: &FlightSessionState,
     mut worker_opt: Option<&mut W>,
@@ -37,7 +35,6 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
         {
             let cap_slot = format!("{}_xray_cap_t{}", state.kv_slot_prefix, rec.global_step);
             w.select_kv_slot(&cap_slot);
-            let _ = w.reset_session();
 
             let pre_tree = state
                 .turn_checkpoints
@@ -48,7 +45,10 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
                 .unwrap_or_else(|| {
                     truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id)
                 });
-            let _ = prefill_context_tree_spans(*w, &pre_tree)?;
+            if let Err(err) = prefill_context_tree_spans(*w, &pre_tree) {
+                let _ = w.drop_kv_slot(&cap_slot);
+                return Err(err);
+            }
 
             let target_st = out_dir.join(format!("t{}.visit48.safetensors", rec.global_step));
             let visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();

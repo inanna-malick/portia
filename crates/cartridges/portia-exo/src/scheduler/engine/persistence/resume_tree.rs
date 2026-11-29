@@ -119,7 +119,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         let tail_spans =
                             slice_replay_spans_from_token_offset(&coalesced_spans, probe.seq_len);
                         for span in &tail_spans {
-                            prefill_replay_span_or_fallback(
+                            prefill_replay_span(
                                 worker,
                                 span,
                                 KvPrefillDisposition::AppendIntraTurnKv,

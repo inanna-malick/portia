@@ -306,8 +306,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             false
         };
         if !replay_ok {
-            w.reset_session()?;
-            let _ = prefill_context_tree_spans(*w, &restored_ep_state.context_tree)?;
+            prefill_context_tree_spans(*w, &restored_ep_state.context_tree)?;
         }
     }
 

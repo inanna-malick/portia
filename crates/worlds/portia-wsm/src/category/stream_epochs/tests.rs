@@ -64,7 +64,6 @@ struct MockSwapExecutor {
     mounted_epoch: usize,
     mounted_snapshots: Vec<(PathBuf, String)>,
     fail_mount_on_call: Option<usize>,
-    last_tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
     seen_current_during_mount_or_replay: Vec<Option<PathBuf>>,
     fresh_seen: BTreeSet<usize>,
 }
@@ -94,18 +93,15 @@ impl LiveTwinEpochExecutor for MockSwapExecutor {
         Ok(())
     }
 
-    fn evaluate_twin_seed(
-        &mut self,
-        _root_seed: u64,
-        pair_idx: usize,
-    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)> {
+    fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation> {
+        let pair_idx = twin.pair.root_id.root_index as usize;
         let is_fresh = self.fresh_seen.insert(pair_idx);
         if !is_fresh {
             // Anchor replay: `<run_dir>/current` must still point to parent epoch!
             self.seen_current_during_mount_or_replay
                 .push(fs::read_link(self.run_dir.join("current")).ok());
         }
-        self.last_tokens = Some((
+        let tokens = Some((
             TwinSideTokenIds {
                 prompt_token_ids: vec![10, 20, pair_idx as u32],
                 emitted_token_ids: vec![100, 151_645],
@@ -139,11 +135,10 @@ impl LiveTwinEpochExecutor for MockSwapExecutor {
                 }
             }
         }
-        Ok(res)
-    }
-
-    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
-        self.last_tokens.take()
+        Ok(TwinEvaluation {
+            verdict: res.1,
+            tokens,
+        })
     }
 }
 
@@ -234,7 +229,6 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -299,7 +293,6 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -366,7 +359,6 @@ fn epoch_stream_handles_resume_post_replay_flip_censored_counts_and_failure_toke
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
         fail_mount_on_call: Some(0),
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -458,7 +450,6 @@ fn wsm_astra_a14_internal_fresh_enforces_independent_renderer_blocks_watch_resum
         mounted_epoch: 0,
         mounted_snapshots: Vec::new(),
         fail_mount_on_call: None,
-        last_tokens: None,
         seen_current_during_mount_or_replay: Vec::new(),
         fresh_seen: BTreeSet::new(),
     };
@@ -621,4 +612,57 @@ fn wsm_astra_c5_calibration_fit_primary_vs_internal_fresh_independent_renderer_4
             report.min_side_4gram_overlap_rate() <= 0.01 && report.shared_4gram_jaccard() <= 0.005,
             "CalibrationFit (PrimaryCategoryRenderer) vs InternalFresh (IndependentAuthorRenderer) exceeded 4-gram overlap bound: {report:?}"
         );
+}
+
+#[test]
+fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EpochStreamConfig {
+        run_dir: dir.path().into(),
+        seed: 17,
+        partition: CategoryPartition::InternalDev,
+        domain: Some(CategoryDomainKind::Reduction),
+        use_independent_renderer: false,
+        max_items: Some(2),
+        watch_cartridge: None,
+        max_anchor_replays_per_epoch: 2,
+    };
+    let mut exec = MockSwapExecutor {
+        run_dir: cfg.run_dir.clone(),
+        watch_path: None,
+        mounted_epoch: 0,
+        mounted_snapshots: vec![],
+        fail_mount_on_call: None,
+        seen_current_during_mount_or_replay: vec![],
+        fresh_seen: BTreeSet::new(),
+    };
+    run_unbounded_category_epoch_stream(&cfg, &mut exec).unwrap();
+    let epochs = dir.path().join("epochs");
+    let orphan = epochs.join("epoch_0008_stock000");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("results.jsonl"), "uncommitted").unwrap();
+    let scan = || EpochStreamDriver::new(cfg.clone());
+    let recovered = scan().unwrap();
+    assert_eq!(recovered.next_epoch_index, 9);
+    assert_eq!(recovered.resume_parent_epoch_index, Some(0));
+    assert_eq!(recovered.start_pair_idx, 2);
+    assert_eq!(recovered.resume_parent_anchors.len(), 2);
+    let committed = dir.path().join("current");
+    for name in ["results.jsonl", "anchor_replay.jsonl"] {
+        let path = committed.join(name);
+        let original = fs::read(&path).unwrap();
+        let first = if name == "results.jsonl" {
+            original.split(|byte| *byte == b'\n').next().unwrap()
+        } else {
+            br#"{"pair_idx":7,"new_outcome":"both_correct"}"#
+        };
+        for invalid in [b"{".as_slice(), &[0xff]] {
+            fs::write(&path, [first, b"\n", invalid, b"\n", first].concat()).unwrap();
+            let err = format!("{:#}", scan().err().unwrap());
+            assert!(err.contains(&format!("{name}: line 2")), "{err}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(scan().err().unwrap().to_string().contains(name));
+        fs::write(path, original).unwrap();
+    }
 }

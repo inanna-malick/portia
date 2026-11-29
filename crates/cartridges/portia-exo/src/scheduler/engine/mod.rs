@@ -22,11 +22,11 @@ pub use self::telemetry_and_basis::{
     top5_opcode_logits_from_map, ActorTurnStreamRecord, ExoTurnAnchorTelemetry, PenSpanWindow,
 };
 
+pub use self::cold_replay::cold_replay_context_tree_on_selected_slot;
 use self::cold_replay::{
-    coalesce_replay_spans, cold_replay_context_tree_on_selected_slot,
-    infer_goal_clause_spans_if_empty, initial_replay_tape_for_episode,
-    prefill_replay_span_or_fallback, slice_replay_spans_from_token_offset,
-    tree_has_deflated_turn_from_offset, PreparedActorTurn,
+    coalesce_replay_spans, infer_goal_clause_spans_if_empty, initial_replay_tape_for_episode,
+    prefill_replay_span, slice_replay_spans_from_token_offset, tree_has_deflated_turn_from_offset,
+    PreparedActorTurn,
 };
 use self::turn_and_mailbox::{
     build_pen_span_windows, build_turn_record_for_completed, format_mailbox_envelope,

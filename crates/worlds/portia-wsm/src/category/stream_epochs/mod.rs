@@ -5,7 +5,7 @@ use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
 use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
+    generate_discourse_twin_pair, generate_reduction_twin_pair,
     generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryPartition, CategoryWorldSpec,
     ChoiceTape, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer, ReductionTwinRecipe,
     RenderedTwinPrompts, TwinOutcomeClass, TwinPair, TwinPairVerdict, WorldRenderer,
@@ -132,6 +132,8 @@ pub struct EpochManifest {
     pub partition: Option<CategoryPartition>,
     #[serde(default)]
     pub renderer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_band: Option<WordShellMagnitudeProfile>,
     #[serde(default = "default_adaptive_dev_evidence_tier")]
     pub evidence_tier: String,
     pub cartridge_sha256: Option<String>,
@@ -228,6 +230,17 @@ pub struct StreamedTwinFailureRecord {
     pub verdict: TwinPairVerdict,
 }
 
+#[derive(Debug)]
+pub struct StreamTwin {
+    pub pair: TwinPair,
+    pub rendered: RenderedTwinPrompts,
+}
+
+pub struct TwinEvaluation {
+    pub verdict: TwinPairVerdict,
+    pub tokens: Option<(TwinSideTokenIds, TwinSideTokenIds)>,
+}
+
 /// Trait abstracting warm-worker twin evaluation & millisecond `mount_banks` hot-swap so offline
 /// `< 2s` unit/proptests verify per-epoch directory creation, `current` symlink updates,
 /// `cartridge_snapshot.json` freezing, and `anchor_replay.jsonl` without requiring a GPU.
@@ -238,21 +251,14 @@ pub trait LiveTwinEpochExecutor {
         cartridge_json_path: &Path,
         expected_sha256: &str,
     ) -> Result<()>;
-    fn evaluate_twin_seed(
-        &mut self,
-        root_seed: u64,
-        pair_idx: usize,
-    ) -> Result<(TwinOutcomeClass, TwinPairVerdict)>;
-    fn take_last_twin_token_ids(&mut self) -> Option<(TwinSideTokenIds, TwinSideTokenIds)> {
-        None
-    }
+    fn evaluate_twin(&mut self, twin: &StreamTwin) -> Result<TwinEvaluation>;
 }
 
 /// Single-pass `TwinPair` cache ensuring each `pair_idx` is synthesized once across `side = 0` (`left`),
 /// `side = 1` (`right`), failure prompt rendering, and parent-epoch anchor replays.
 #[derive(Debug, Default)]
 pub struct TwinPairStreamCache {
-    pairs: BTreeMap<usize, TwinPair>,
+    pairs: BTreeMap<usize, StreamTwin>,
     generated_count: usize,
 }
 
@@ -263,12 +269,14 @@ impl TwinPairStreamCache {
     }
 
     pub fn get_or_generate(&mut self, config: &EpochStreamConfig, pair_idx: usize) -> &TwinPair {
-        self.get_or_generate_with_source(
-            config,
-            WsmWorldSource::Category,
-            WordShellMagnitudeProfile::Mixed,
-            pair_idx,
-        )
+        &self
+            .get_or_generate_with_source(
+                config,
+                WsmWorldSource::Category,
+                WordShellMagnitudeProfile::Mixed,
+                pair_idx,
+            )
+            .pair
     }
 
     pub fn get_or_generate_with_source(
@@ -277,7 +285,7 @@ impl TwinPairStreamCache {
         world_source: WsmWorldSource,
         magnitude_band: WordShellMagnitudeProfile,
         pair_idx: usize,
-    ) -> &TwinPair {
+    ) -> &StreamTwin {
         if !self.pairs.contains_key(&pair_idx) {
             if self.pairs.len() >= MAX_CACHED_STREAM_PAIRS {
                 let _ = self.pairs.pop_first();
@@ -362,7 +370,7 @@ impl EpochStreamDriver {
         let epochs_dir = config.run_dir.join("epochs");
         fs::create_dir_all(&epochs_dir)
             .with_context(|| format!("failed to create {}", epochs_dir.display()))?;
-        let resume = scan_existing_epochs(&epochs_dir, &config, world_source)?;
+        let resume = scan_existing_epochs(&epochs_dir, &config, world_source, magnitude_band)?;
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
                 resume.next_epoch_index == 0,
@@ -415,15 +423,14 @@ impl EpochStreamDriver {
             None => None,
         };
         let mut epoch_index = self.next_epoch_index;
+        let parent_anchors = self.resume_parent_anchors.clone();
         let mut active = open_epoch(
-            &self.config,
-            self.world_source,
+            self,
             executor,
             epoch_index,
             self.resume_parent_epoch_index,
-            &self.resume_parent_anchors,
+            &parent_anchors,
             initial_payload,
-            self.git_sha.clone(),
         )?;
 
         let renderer_id = active_renderer_id_for_source(&self.config, self.world_source);
@@ -451,37 +458,32 @@ impl EpochStreamDriver {
 
                         epoch_index += 1;
                         active = open_epoch(
-                            &self.config,
-                            self.world_source,
+                            self,
                             executor,
                             epoch_index,
                             Some(prev_idx),
                             &parent_anchors,
                             Some((bytes, sha256)),
-                            self.git_sha.clone(),
                         )?;
                     }
                 }
             }
 
-            let (pair_id, domain, held_constant_digest, rendered_for_failure) = {
-                let twin = self.pair_cache.get_or_generate_with_source(
-                    &self.config,
-                    self.world_source,
-                    self.magnitude_band,
-                    pair_idx,
-                );
-                (
-                    twin.pair_id.clone(),
-                    twin.root_id.domain,
-                    hex::encode(twin.held_constant_digest),
-                    twin.clone(),
-                )
-            };
-
-            let (outcome_class, verdict) =
-                executor.evaluate_twin_seed(self.config.seed, pair_idx)?;
-            let captured_tokens = executor.take_last_twin_token_ids();
+            let twin = self.pair_cache.get_or_generate_with_source(
+                &self.config,
+                self.world_source,
+                self.magnitude_band,
+                pair_idx,
+            );
+            let pair_id = twin.pair.pair_id.clone();
+            let domain = twin.pair.root_id.domain;
+            let held_constant_digest = hex::encode(twin.pair.held_constant_digest);
+            let TwinEvaluation {
+                verdict,
+                tokens: captured_tokens,
+            } = executor.evaluate_twin(twin)?;
+            let outcome_class = verdict.outcome_class;
+            let rendered = &twin.rendered;
 
             active.fresh_twins_evaluated += 1;
             match outcome_class {
@@ -562,11 +564,6 @@ impl EpochStreamDriver {
                         verdict,
                     }
                 } else {
-                    let rendered = render_twin_for_source(
-                        &rendered_for_failure,
-                        &self.config,
-                        self.world_source,
-                    );
                     let (left_toks, right_toks) = captured_tokens.unwrap_or_default();
                     let (
                         user_prompt,
@@ -613,13 +610,13 @@ impl EpochStreamDriver {
                         raw_stop_token_id,
                         active_bank,
                         register_mux_sha256,
-                        left_user_prompt: rendered.left.user_prompt,
+                        left_user_prompt: rendered.left.user_prompt.clone(),
                         left_prompt_token_ids: left_toks.prompt_token_ids,
                         left_emitted_token_ids: left_toks.emitted_token_ids,
                         left_raw_stop_token_id: left_toks.raw_stop_token_id,
                         left_active_bank: left_toks.active_bank,
                         left_register_mux_sha256: left_toks.register_mux_sha256,
-                        right_user_prompt: rendered.right.user_prompt,
+                        right_user_prompt: rendered.right.user_prompt.clone(),
                         right_prompt_token_ids: right_toks.prompt_token_ids,
                         right_emitted_token_ids: right_toks.emitted_token_ids,
                         right_raw_stop_token_id: right_toks.raw_stop_token_id,
@@ -658,7 +655,6 @@ pub use twins::{
     active_renderer_id, active_renderer_id_for_source, generate_stream_twin_pair,
     generate_stream_twin_pair_with_source,
 };
-use twins::render_twin_for_source;
 
 /// Stream lazy generated `TwinPair`s (`0, 1, 2, ...` up to optional `max_items`), polling
 /// `watch_cartridge` SHA-256 between items to roll cleanly into `epochs/epoch_NNNN_<sha8>/`

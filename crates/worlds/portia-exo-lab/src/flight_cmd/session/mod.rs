@@ -16,10 +16,7 @@ use portia_core::exo::{
 };
 use portia_core::hylo::RoseTree;
 use portia_core::machine::PrefillReply;
-use portia_core::{
-    CartridgeBank, CoreProtocolError, EpisodeObservation, KvPrefillDisposition, PenOwner,
-    PrefillSegmentKind,
-};
+use portia_core::{CartridgeBank, CoreProtocolError, EpisodeObservation, PrefillSegmentKind};
 use portia_exo::sandbox::SealedCheckpoint;
 use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord,

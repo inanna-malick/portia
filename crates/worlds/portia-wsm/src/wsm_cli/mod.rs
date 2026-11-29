@@ -481,7 +481,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 register_mux,
                 register_mux_sha256,
             )?
-            .with_world_source(parsed_world_source, parsed_magnitude_band)?
             .with_tensor_vm_bundle_dir(tensor_vm_bundle_dir)?;
             let transitions = run_unbounded_category_epoch_stream_with_source(
                 &config,

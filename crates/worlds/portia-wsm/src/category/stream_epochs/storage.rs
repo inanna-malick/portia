@@ -9,26 +9,49 @@ fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
+fn visit_epoch_rows<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    mut visit: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let location = || format!("{}: line {}", path.display(), index + 1);
+        let line = line.with_context(location)?;
+        visit(serde_json::from_str(&line).with_context(location)?).with_context(location)?;
+    }
+    Ok(())
+}
+
 pub(super) fn scan_existing_epochs(
     epochs_dir: &Path,
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,
+    magnitude_band: WordShellMagnitudeProfile,
 ) -> Result<ResumeScanState> {
     let mut epoch_dirs: Vec<(usize, PathBuf)> = Vec::new();
-    if epochs_dir.is_dir() {
-        for entry in fs::read_dir(epochs_dir)
-            .with_context(|| format!("failed reading {}", epochs_dir.display()))?
-        {
-            let entry = entry?;
-            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if let Some(idx) = parse_epoch_dir_index(name_str) {
-                epoch_dirs.push((idx, entry.path()));
+    let mut next_epoch_index = 0;
+    for entry in fs::read_dir(epochs_dir)
+        .with_context(|| format!("failed reading {}", epochs_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(idx) = parse_epoch_dir_index(name_str) {
+            next_epoch_index =
+                next_epoch_index.max(idx.checked_add(1).context("epoch index exhausted")?);
+            let manifest = entry.path().join("epoch_manifest.json");
+            match fs::symlink_metadata(&manifest) {
+                Ok(_) => epoch_dirs.push((idx, entry.path())),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed inspecting {}", manifest.display()))
+                }
             }
         }
     }
@@ -36,7 +59,7 @@ pub(super) fn scan_existing_epochs(
 
     let Some((max_idx, latest_dir)) = epoch_dirs.last().cloned() else {
         return Ok(ResumeScanState {
-            next_epoch_index: 0,
+            next_epoch_index,
             parent_epoch_index: None,
             parent_anchors: Vec::new(),
             next_pair_idx: 0,
@@ -45,101 +68,96 @@ pub(super) fn scan_existing_epochs(
 
     let expected_renderer_id = active_renderer_id_for_source(config, world_source);
     let mut max_seen_pair_idx: Option<usize> = None;
+    let mut seen = BTreeSet::new();
+    let mut parent_anchors = Vec::new();
     for (_, dir_path) in &epoch_dirs {
         let manifest_path = dir_path.join("epoch_manifest.json");
-        if manifest_path.is_file() {
-            let raw_manifest = fs::read(&manifest_path)
-                .with_context(|| format!("failed reading {}", manifest_path.display()))?;
-            let prior_manifest: EpochManifest = serde_json::from_slice(&raw_manifest)
-                .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
-            if let Some(prior_seed) = prior_manifest.seed {
-                if prior_seed != config.seed {
-                    bail!(
+        let raw_manifest = fs::read(&manifest_path)
+            .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+        let prior_manifest: EpochManifest = serde_json::from_slice(&raw_manifest)
+            .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
+        if let Some(prior_seed) = prior_manifest.seed {
+            if prior_seed != config.seed {
+                bail!(
                         "resume mismatch on {}: prior epoch_manifest.json has seed={prior_seed}, requested seed={}",
                         manifest_path.display(),
                         config.seed
                     );
-                }
             }
-            if let Some(prior_partition) = prior_manifest.partition {
-                if prior_partition != config.partition {
-                    bail!(
+        }
+        if let Some(prior_partition) = prior_manifest.partition {
+            if prior_partition != config.partition {
+                bail!(
                         "resume mismatch on {}: prior epoch_manifest.json has partition={prior_partition}, requested partition={}",
                         manifest_path.display(),
                         config.partition
                     );
-                }
             }
-            if let Some(ref prior_renderer) = prior_manifest.renderer_id {
-                if prior_renderer != expected_renderer_id {
-                    bail!(
+        }
+        if let Some(ref prior_renderer) = prior_manifest.renderer_id {
+            if prior_renderer != expected_renderer_id {
+                bail!(
                         "resume mismatch on {}: prior epoch_manifest.json has renderer_id={prior_renderer:?}, requested renderer_id={expected_renderer_id:?}",
                         manifest_path.display()
                     );
-                }
             }
+        }
+        if world_source == WsmWorldSource::LunaWordShells {
+            ensure!(prior_manifest.magnitude_band == Some(magnitude_band),
+                    "resume mismatch on {}: missing or mismatched Luna magnitude_band (requested {magnitude_band})", manifest_path.display());
         }
 
         let res_path = dir_path.join("results.jsonl");
-        if let Ok(f) = File::open(&res_path) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
-                    if let Some(s) = rec.seed {
-                        ensure!(
-                            s == config.seed,
-                            "resume seed mismatch in {}: found {s}, requested {}",
-                            res_path.display(),
-                            config.seed
-                        );
-                    }
-                    if let Some(p) = rec.partition {
-                        ensure!(
-                            p == config.partition,
-                            "resume partition mismatch in {}: found {p}, requested {}",
-                            res_path.display(),
-                            config.partition
-                        );
-                    }
-                    if let Some(ref r) = rec.renderer_id {
-                        ensure!(
+        visit_epoch_rows(&res_path, |rec: StoredResultMinimal| {
+            if let Some(s) = rec.seed {
+                ensure!(
+                    s == config.seed,
+                    "resume seed mismatch in {}: found {s}, requested {}",
+                    res_path.display(),
+                    config.seed
+                );
+            }
+            if let Some(p) = rec.partition {
+                ensure!(
+                    p == config.partition,
+                    "resume partition mismatch in {}: found {p}, requested {}",
+                    res_path.display(),
+                    config.partition
+                );
+            }
+            if let Some(ref r) = rec.renderer_id {
+                ensure!(
                             r == expected_renderer_id,
                             "resume renderer_id mismatch in {}: found {r:?}, requested {expected_renderer_id:?}",
                             res_path.display()
                         );
-                    }
-                    max_seen_pair_idx =
-                        Some(max_seen_pair_idx.map_or(rec.pair_idx, |m| m.max(rec.pair_idx)));
-                }
             }
-        }
+            max_seen_pair_idx =
+                Some(max_seen_pair_idx.map_or(rec.pair_idx, |m| m.max(rec.pair_idx)));
+            if dir_path == &latest_dir && seen.insert(rec.pair_idx) {
+                parent_anchors.push((rec.pair_idx, rec.outcome_class));
+            }
+            Ok(())
+        })?;
     }
 
-    let mut seen = BTreeSet::new();
-    let mut parent_anchors = Vec::new();
-    if let Ok(f) = File::open(latest_dir.join("results.jsonl")) {
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if let Ok(rec) = serde_json::from_str::<StoredResultMinimal>(&line) {
-                if seen.insert(rec.pair_idx) {
-                    parent_anchors.push((rec.pair_idx, rec.outcome_class));
-                }
+    visit_epoch_rows(
+        &latest_dir.join("anchor_replay.jsonl"),
+        |rec: StoredAnchorMinimal| {
+            if seen.insert(rec.pair_idx) {
+                parent_anchors.push((rec.pair_idx, rec.new_outcome));
             }
-        }
-    }
-    if let Ok(f) = File::open(latest_dir.join("anchor_replay.jsonl")) {
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if let Ok(rec) = serde_json::from_str::<StoredAnchorMinimal>(&line) {
-                if seen.insert(rec.pair_idx) {
-                    parent_anchors.push((rec.pair_idx, rec.new_outcome));
-                }
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(ResumeScanState {
-        next_epoch_index: max_idx + 1,
+        next_epoch_index,
         parent_epoch_index: Some(max_idx),
         parent_anchors,
-        next_pair_idx: max_seen_pair_idx.map_or(0, |m| m + 1),
+        next_pair_idx: max_seen_pair_idx
+            .map_or(Some(0), |idx| idx.checked_add(1))
+            .context("pair index exhausted")?,
     })
 }
 
