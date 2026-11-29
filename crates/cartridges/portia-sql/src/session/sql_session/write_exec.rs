@@ -224,7 +224,7 @@ impl LiveSqlSessionDriver {
                     }
                 }
 
-                let commit_receipt = if committed {
+                if committed {
                     self.task.observations.invalidate_after_committed_write(self.db_version);
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
@@ -245,21 +245,14 @@ impl LiveSqlSessionDriver {
                         mutated_tables: verification_clause,
                     };
                     self.task.committed_writes.push(receipt.clone());
-                    Some(receipt)
+                    DriverObservation::ok_committed_write(event_id, self.table_versions.clone(),
+                        Some(write_op), self.task.write_confirm, receipt)
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                     self.task.record_rejected_write(self.db_version, sql);
-                    None
-                };
-                DriverObservation::ok_write(
-                    event_id,
-                    self.db_version,
-                    self.table_versions.clone(),
-                    affected,
-                    Some(write_op),
-                    self.task.write_confirm,
-                )
-                .with_write_commit_receipt(commit_receipt)
+                    DriverObservation::ok_write(event_id, self.db_version, self.table_versions.clone(),
+                        Some(write_op), self.task.write_confirm)
+                }
             }
             Err(e) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;

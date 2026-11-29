@@ -68,15 +68,15 @@ impl LiveSqlSessionDriver {
         };
         let (clarification, status, outcome) = match reply {
             SessionInterruptReply::YieldTerminalAsk => {
-                return DriverObservation::ok_terminal(
+                return DriverObservation::ok_ask(
                     event_id,
-                    Mode::Ask,
                     self.db_version,
                     self.table_versions.clone(),
+                    vec![], vec![], 0,
                     None,
+                    AskUserReply::YieldedToUser,
                     self.task.write_confirm,
-                )
-                .with_ask_reply(Some(AskUserReply::YieldedToUser));
+                );
             }
             SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
                 self.task.ask_latch.record_clarification();
@@ -120,7 +120,7 @@ impl LiveSqlSessionDriver {
             ask_rows,
             1,
             Some(clarification),
-            Some(outcome),
+            outcome,
             self.task.write_confirm,
         )
     }

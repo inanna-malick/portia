@@ -33,7 +33,7 @@ pub use types::{
 use epoch_state::CachedCatalogMetadata;
 use crate::backend::SqlCancellation;
 
-struct OperationCancellation {
+pub(super) struct OperationCancellation {
     oneshot: Arc<AtomicBool>,
     external: Option<Arc<AtomicBool>>,
 }
@@ -428,7 +428,7 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    fn operation_cancellation(&self) -> OperationCancellation {
+    pub(super) fn operation_cancellation(&self) -> OperationCancellation {
         OperationCancellation { oneshot: Arc::clone(&self.oneshot_interrupt), external: self.cancel_flag.clone() }
     }
 
@@ -494,7 +494,7 @@ impl LiveSqlSessionDriver {
             Vec::new(),
             0,
             None,
-            Some(AskUserReply::YieldedToUser),
+            AskUserReply::YieldedToUser,
             self.write_confirm_state(),
         )
     }

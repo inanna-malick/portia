@@ -206,7 +206,7 @@ fn observation_rejects_cross_mode_fields_and_conflicting_read_witnesses() {
         assert!(from_value::<DriverObservation>(invalid).is_err(), "accepted contradictory {field}");
     }
     for reply in [AskUserReply::WriteVetoed, AskUserReply::WriteRevised { operator_note: "revise".into() }] {
-        let ask = DriverObservation::ok_terminal("ask", Mode::Ask, 0, BTreeMap::new(), None, WriteConfirmState::Ready);
+        let ask = clarified_ask();
         let mut invalid = to_value(&ask).unwrap();
         invalid["ask_reply"] = to_value(&reply).unwrap();
         assert!(from_value::<DriverObservation>(invalid).is_err());
@@ -367,7 +367,8 @@ fn read_replacement_and_repeated_previews_agree_at_both_serde_boundaries() {
 
 #[test]
 fn a_veto_cannot_also_claim_a_commit() {
-    let write = |state| DriverObservation::ok_write("write", 1, Default::default(), 1, None, state);
+    let write = |state| DriverObservation::ok_committed_write("write", Default::default(), None, state,
+        test_receipt(0, 1, 1));
     assert!(std::panic::catch_unwind(|| write(WriteConfirmState::OperatorVetoed)).is_err());
     let vetoed = DriverObservation::ok_write_vetoed("veto", 1, Default::default(), None);
     assert_eq!(
@@ -380,16 +381,36 @@ fn a_veto_cannot_also_claim_a_commit() {
     assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
 }
 
+fn clarified_ask() -> DriverObservation {
+    DriverObservation::ok_ask("ask", 0, Default::default(), vec![], vec![], 0, None,
+        AskUserReply::Clarification { clarification: "one".into() }, WriteConfirmState::Ready)
+}
+
+#[test]
+fn successful_asks_require_a_reply_and_yields_carry_no_table_or_count() {
+    use serde_json::json;
+    let ask = clarified_ask();
+    let mut missing = serde_json::to_value(&ask).unwrap();
+    missing.as_object_mut().unwrap().remove("ask_reply");
+    assert!(serde_json::from_value::<DriverObservation>(missing).is_err());
+    assert!(std::panic::catch_unwind(|| ask.clone().with_ask_reply(None)).is_err());
+    let yielded = ask.clone().with_ask_reply(Some(AskUserReply::YieldedToUser));
+    for (columns, rows, count) in [(vec!["id".into()], vec![], 0), (vec![], vec![vec![json!(1)]], 0), (vec![], vec![], 1)] {
+        let mut wire = serde_json::to_value(&yielded).unwrap();
+        wire["columns"] = json!(columns);
+        wire["rows"] = json!(rows);
+        wire["rows_affected"] = json!(count);
+        assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
+        let tabular = ask.clone().with_columns_and_rows(columns.clone(), rows.clone()).with_rows_affected(count);
+        assert!(std::panic::catch_unwind(|| tabular.with_ask_reply(Some(AskUserReply::YieldedToUser))).is_err());
+        assert!(std::panic::catch_unwind(|| DriverObservation::ok_ask("ask", 0, Default::default(),
+            columns, rows, count, None, AskUserReply::YieldedToUser, Default::default())).is_err());
+    }
+}
+
 #[test]
 fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
-    let ask = DriverObservation::ok_terminal(
-        "ask",
-        Mode::Ask,
-        0,
-        BTreeMap::new(),
-        None,
-        WriteConfirmState::Ready,
-    );
+    let ask = clarified_ask();
     let failed = DriverObservation::domain_err(
         "ask",
         Mode::Ask,
@@ -445,6 +466,14 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
     ).unwrap_err().to_string().contains("chat continuation"));
     let replayed: portia_runtime::SessionEvent<DriverObservation> =
         serde_json::from_str(&serialized).unwrap();
+    let mut mismatched = replayed.clone();
+    mismatched.observation = DriverObservation::ok_read("read", 0, Default::default(), vec![], vec![], None, Default::default());
+    use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
+    for policy in [FinalAskReplayPolicy::FollowObservation, FinalAskReplayPolicy::OmitCompletedRoomReply] {
+        let err = emit_replay_spans_for_episode_with_policy(3, "Help", KvPrefillDisposition::ResetSessionKv,
+            std::slice::from_ref(&mismatched), &BankResolutionPolicy::UnpatchedBaseTrunk, policy).unwrap_err();
+        assert!(err.to_string().contains("observation mode mismatch at UI turn 3"));
+    }
     let spans = emit_replay_spans_for_episode(
         0,
         "Help",
@@ -457,6 +486,25 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         span.kind,
         portia_runtime::EpisodeSpanKind::ToolObservation { .. }
     )));
+}
+
+fn test_receipt(before: u64, after: u64, rows_affected: usize) -> WriteCommitReceipt {
+    WriteCommitReceipt { op: None, target_table: None, db_version_before: before,
+        db_version_after: after, rows_affected, mutated_tables: Default::default() }
+}
+
+#[test]
+fn only_explicit_receipts_prove_a_commit_even_at_the_same_epoch() {
+    let status = DriverObservation::ok_write("status", 7, Default::default(), None, Default::default());
+    assert!(!status.write_committed());
+    assert!(status.write_commit_receipt.is_none());
+    for count in [0, 1] {
+        let receipt = test_receipt(7, 7, count);
+        let commit = DriverObservation::ok_committed_write("commit", Default::default(), None, Default::default(), receipt.clone());
+        assert!(commit.write_committed());
+        assert_eq!(commit.write_commit_receipt.as_deref(), Some(&receipt));
+        assert_eq!(serde_json::from_str::<DriverObservation>(&serde_json::to_string(&commit).unwrap()).unwrap(), commit);
+    }
 }
 
 #[test]
@@ -484,22 +532,9 @@ fn revisions_and_commit_receipts_agree_with_write_outcomes() {
         (1, 4, 3, 1, false),
         (1, 1, 3, 1, true),
     ] {
-        let obs = DriverObservation::ok_write(
-            "write",
-            3,
-            Default::default(),
-            affected,
-            None,
-            Default::default(),
-        );
-        let receipt = WriteCommitReceipt {
-            op: None,
-            target_table: None,
-            db_version_before: before,
-            db_version_after: after,
-            rows_affected: receipt_rows,
-            mutated_tables: Default::default(),
-        };
+        let obs = DriverObservation::ok_committed_write("write", Default::default(), None,
+            Default::default(), test_receipt(3, 3, affected));
+        let receipt = test_receipt(before, after, receipt_rows);
         let mut wire = serde_json::to_value(&obs).unwrap();
         wire["write_commit_receipt"] = serde_json::to_value(&receipt).unwrap();
         assert_eq!(
@@ -515,14 +550,7 @@ fn revisions_and_commit_receipts_agree_with_write_outcomes() {
 
 #[test]
 fn empty_task_writes_are_canonical_only_on_reads() {
-    let other = DriverObservation::ok_terminal(
-        "ask",
-        Mode::Ask,
-        3,
-        Default::default(),
-        None,
-        Default::default(),
-    );
+    let other = clarified_ask();
     let mut invalid = serde_json::to_value(&other).unwrap();
     assert!(std::panic::catch_unwind(|| other.with_task_committed_writes(vec![])).is_err());
     invalid["task_committed_writes"] = serde_json::json!([]);
@@ -552,7 +580,7 @@ fn empty_task_writes_are_canonical_only_on_reads() {
 
 #[test]
 fn successful_ask_feedback_requires_nonblank_text() {
-    let ask = DriverObservation::ok_terminal("ask", Mode::Ask, 0, Default::default(), None, Default::default());
+    let ask = clarified_ask();
     for reply in [
         AskUserReply::Clarification { clarification: " \n".into() },
         AskUserReply::PrematureNudge { message: "\t ".into() },
@@ -567,8 +595,8 @@ fn successful_ask_feedback_requires_nonblank_text() {
 #[test]
 fn positive_write_requires_a_receipt_and_matching_known_verbs() {
     use crate::SqlWriteOp::{Delete, Update};
-    let observation = |count| DriverObservation::ok_write("write", 1, Default::default(), count,
-        Some(ObservationOperation::SqlWrite(Update)), Default::default());
+    let observation = |count| DriverObservation::ok_committed_write("write", Default::default(),
+        Some(ObservationOperation::SqlWrite(Update)), Default::default(), test_receipt(0, 1, count));
     for count in [0, 1] {
         let obs = observation(count);
         let mut wire = serde_json::to_value(&obs).unwrap();

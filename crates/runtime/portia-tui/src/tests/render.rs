@@ -192,13 +192,16 @@ pub(super) fn make_obs(
             write_confirm,
         )
         .with_rows_affected(rows_affected),
-        Mode::Write => DriverObservation::ok_write(
+        Mode::Write => DriverObservation::ok_committed_write(
             "ev-test",
-            db_version,
             tv,
-            rows_affected,
             operation,
             write_confirm,
+            portia_sql::WriteCommitReceipt {
+                op: if let Some(ObservationOperation::SqlWrite(op)) = operation { Some(op) } else { None },
+                target_table: None, db_version_before: db_version, db_version_after: db_version,
+                rows_affected, mutated_tables: Default::default(),
+            },
         )
         .with_columns_and_rows(columns, rows),
         Mode::Ask => DriverObservation::ok_ask(
@@ -209,7 +212,7 @@ pub(super) fn make_obs(
             rows,
             rows_affected,
             None,
-            None,
+            portia_sql::AskUserReply::YieldedToUser,
             write_confirm,
         )
         .with_operation(operation),

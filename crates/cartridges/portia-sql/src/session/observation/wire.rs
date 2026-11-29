@@ -136,8 +136,7 @@ fn format_ask_wire_text(obs: &DriverObservation) -> String {
             format!("NUDGED: {}", message.trim())
         }
         Some(AskUserReply::YieldedToUser) => "OK".to_string(),
-        Some(AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => unreachable!("validated Ask reply"),
-        None => "ERROR: Missing structured AskUserReply on [MODE: ASK] observation".to_string(),
+        None | Some(AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => unreachable!("validated Ask reply"),
     }
 }
 

@@ -155,6 +155,12 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
 
     for (idx, ev) in events.iter().enumerate() {
         let turn_idx = base_turn_index + idx;
+        if ev.observation.mode() != ev.mode {
+            return Err(RuntimeError::invalid_transition(format!(
+                "observation mode mismatch at UI turn {turn_idx}: event {:?}, observation {:?}",
+                ev.mode, ev.observation.mode()
+            )));
+        }
         out.extend(emit_replay_spans_for_turn(
             turn_idx,
             ev.mode,

@@ -57,6 +57,7 @@ pub enum RecordedEffectReply<Obs, EnvState> {
 pub struct ActionWitness {
     ui_turn_index: usize,
     mode: serde_json::Value,
+    #[serde(deserialize_with = "portia_core::exo::tml_v0::deserialize_strict_json_value")]
     action: serde_json::Value,
     interrupt_reply: Option<SessionInterruptReply>,
 }

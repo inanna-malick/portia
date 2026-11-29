@@ -17,21 +17,17 @@ fn assert_tool_response(obs: &DriverObservation, expected: &str) {
 
 #[test]
 fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_confirm_decisions() {
-    let insert_obs = DriverObservation::ok_write(
-        "obs-0001",
-        1,
-        BTreeMap::new(),
-        1,
-        Some(ObservationOperation::SqlWrite(
-            portia_sql::SqlWriteOp::Insert,
-        )),
-        WriteConfirmState::Ready,
+    let commit = |op| DriverObservation::ok_committed_write(
+        "obs-0001", BTreeMap::new(), Some(ObservationOperation::SqlWrite(op)), WriteConfirmState::Ready,
+        portia_sql::WriteCommitReceipt {
+            op: Some(op), target_table: None, db_version_before: 0, db_version_after: 1,
+            rows_affected: 1, mutated_tables: Default::default(),
+        },
     );
+    let insert_obs = commit(portia_sql::SqlWriteOp::Insert);
     assert_tool_response(&insert_obs, "INSERT 1 (APPLIED)");
 
-    let delete_obs = insert_obs.clone().with_operation(Some(ObservationOperation::SqlWrite(
-        portia_sql::SqlWriteOp::Delete,
-    )));
+    let delete_obs = commit(portia_sql::SqlWriteOp::Delete);
     assert_tool_response(&delete_obs, "DELETE 1 (APPLIED)");
 
     let veto_obs = DriverObservation::ok_write_vetoed(
@@ -65,9 +61,9 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         vec![],
         0,
         Some("wallet 102".to_string()),
-        Some(AskUserReply::Clarification {
+        AskUserReply::Clarification {
             clarification: "wallet 102".to_string(),
-        }),
+        },
         WriteConfirmState::Ready,
     );
     assert_tool_response(&clarify_obs, "CLARIFIED: wallet 102");
@@ -82,7 +78,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         vec![],
         0,
         Some(multi_clar_raw.to_string()),
-        Some(portia_sql::parse_ask_user_reply(multi_clar_raw).unwrap()),
+        portia_sql::parse_ask_user_reply(multi_clar_raw).unwrap(),
         WriteConfirmState::Ready,
     );
     assert_tool_response(&multi_clar_obs, &format!("CLARIFIED: {multi_clar_raw}"));
@@ -96,7 +92,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         vec![],
         0,
         Some(json_multi_raw.to_string()),
-        Some(portia_sql::parse_ask_user_reply(json_multi_raw).unwrap()),
+        portia_sql::parse_ask_user_reply(json_multi_raw).unwrap(),
         WriteConfirmState::Ready,
     );
     assert_tool_response(&json_multi_obs, "CLARIFIED: 101, 102");

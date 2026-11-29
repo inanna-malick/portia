@@ -142,6 +142,11 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
         })
         .collect();
     let wire = serde_json::to_value(&tape).unwrap();
+    let entry = serde_json::to_string(&tape.0[reads[0]]).unwrap();
+    let duplicate = entry.replacen(r#""sql":"#, r#""sql":"discarded","sql":"#, 1);
+    assert_ne!(entry, duplicate);
+    let error = serde_json::from_str::<RecordedEffectReply<common::MockObs, MockDomainEnv>>(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate JSON object key \"sql\""));
     for (indices, message, witness_path) in [
         (
             &reads,

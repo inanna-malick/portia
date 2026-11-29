@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Structured interactive response recorded on a `Mode::Ask` or `Mode::Write` [`DriverObservation`].
 ///
-/// Note that [`WriteConfirmReply::Approve`] produces a normal committed [`DriverObservation::ok_write`]
+/// Note that [`WriteConfirmReply::Approve`] produces a normal committed [`DriverObservation::ok_committed_write`]
 /// with `ask_reply: None` so `yolo: false` (`Approve`) and `yolo: true` emit **100% byte-identical**
 /// observations and `<tool_response>` wire chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

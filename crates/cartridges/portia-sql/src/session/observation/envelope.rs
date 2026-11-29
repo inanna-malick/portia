@@ -252,6 +252,9 @@ impl DriverObservation {
                 );
             }
         }
+        if self.ok && self.mode == Mode::Ask && self.ask_reply.is_none() {
+            return Err("a successful Ask requires a structured reply");
+        }
         if let Some(reply) = &self.ask_reply {
             if let AskUserReply::WriteRevised { operator_note } = reply {
                 if self.rows_affected != 0 || operator_note.trim().is_empty() {
@@ -260,7 +263,12 @@ impl DriverObservation {
             }
             let mode = match reply {
                 AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. } => Mode::Write,
-                AskUserReply::YieldedToUser => Mode::Ask,
+                AskUserReply::YieldedToUser => {
+                    if !self.columns.is_empty() || !self.rows.is_empty() || self.rows_affected != 0 {
+                        return Err("a yielded Ask cannot carry columns, rows or an affected count");
+                    }
+                    Mode::Ask
+                }
                 AskUserReply::PrematureNudge { message: text }
                 | AskUserReply::Clarification { clarification: text } => {
                     if text.trim().is_empty() {
@@ -418,22 +426,25 @@ impl DriverObservation {
         event_id: impl Into<String>,
         db_version: u64,
         table_versions: BTreeMap<TableName, u64>,
-        rows_affected: usize,
         operation: Option<ObservationOperation>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        let default_receipt = (rows_affected > 0).then(|| WriteCommitReceipt {
-            op: None,
-            target_table: None,
-            db_version_before: db_version.saturating_sub(1),
-            db_version_after: db_version,
-            rows_affected,
-            mutated_tables: BTreeSet::new(),
-        });
-        let mut obs = Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm);
-        obs.rows_affected = rows_affected;
+        Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm)
+            .with_operation(operation)
+    }
+
+    #[must_use]
+    pub fn ok_committed_write(
+        event_id: impl Into<String>,
+        table_versions: BTreeMap<TableName, u64>,
+        operation: Option<ObservationOperation>,
+        write_confirm: WriteConfirmState,
+        receipt: WriteCommitReceipt,
+    ) -> Self {
+        let mut obs = Self::base_ok(event_id, Mode::Write, receipt.db_version_after, table_versions, write_confirm);
+        obs.rows_affected = receipt.rows_affected;
         obs.operation = operation;
-        obs.with_write_commit_receipt(default_receipt)
+        obs.with_write_commit_receipt(Some(receipt))
     }
 
     #[must_use]
@@ -484,14 +495,15 @@ impl DriverObservation {
         rows: Vec<Vec<serde_json::Value>>,
         rows_affected: usize,
         message: Option<String>,
-        ask_reply: Option<AskUserReply>,
+        ask_reply: AskUserReply,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        Self::base_ok(event_id, Mode::Ask, db_version, table_versions, write_confirm)
-            .with_columns_and_rows(columns, rows)
-            .with_rows_affected(rows_affected)
-            .with_message(message)
-            .with_ask_reply(ask_reply)
+        let mut obs = Self::base_ok(event_id, Mode::Ask, db_version, table_versions, write_confirm);
+        obs.columns = columns;
+        obs.rows = rows;
+        obs.rows_affected = rows_affected;
+        obs.message = message;
+        obs.with_ask_reply(Some(ask_reply))
     }
 
     #[must_use]
@@ -503,7 +515,7 @@ impl DriverObservation {
         message: Option<String>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        assert!(matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain));
+        assert!(matches!(mode, Mode::Result | Mode::Abstain));
         Self::base_ok(event_id, mode, db_version, table_versions, write_confirm)
             .with_message(message)
     }
