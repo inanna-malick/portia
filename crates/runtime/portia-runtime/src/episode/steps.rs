@@ -210,7 +210,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 false,
             ),
         };
-        super::validate_action_observation(&completed, &obs, None, ui_turn_idx)?;
+        if let Err(err) = super::validate_action_observation(&completed, &obs, None, ui_turn_idx) {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
+            return Err(err);
+        }
         if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();
         }

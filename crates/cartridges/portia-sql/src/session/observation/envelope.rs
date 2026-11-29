@@ -311,6 +311,12 @@ impl DriverObservation {
             && !(self.ok && self.mode == Mode::Read) {
             return Err("read metadata requires a successful Read");
         }
+        if !self.ok
+            && self.mode == Mode::Read
+            && (!self.columns.is_empty() || !self.rows.is_empty() || self.rows_affected != 0)
+        {
+            return Err("a failed Read cannot carry columns, rows, or a nonzero row count");
+        }
         let count = self.repeated_read.as_ref().map_or(self.rows.len(), |repeat| repeat.prior_row_count);
         if self.ok && self.mode == Mode::Read {
             if self.rows.iter().any(|row| row.len() != self.columns.len()) {

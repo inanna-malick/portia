@@ -298,8 +298,16 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             }
         }
         let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.clone()));
-        validate_action_observation(&completed, &obs, Some(reply), ui_turn_idx)?;
+        if let Err(err) = validate_action_observation(&completed, &obs, Some(reply), ui_turn_idx) {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
+            return Err(err);
+        }
         if completed.mode == Mode::Ask && !obs.is_ok() {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
                     .unwrap_or("Interactive [MODE: ASK] reply rejected"),

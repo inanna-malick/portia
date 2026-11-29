@@ -87,7 +87,8 @@ impl QwenTurnGrammarSpec {
                 return Err(TurnGrammarError::DuplicateMode(mode));
             }
             let grammar = payload_grammars.get(&mode).ok_or(TurnGrammarError::MissingPayloadGrammar(mode))?;
-            if matches!(grammar, GrammarCartridgeSpec::LiteralSet(items) if items.as_slice().iter().any(String::is_empty)) {
+            let sealed_close = format!("\n{}", mode.route_tag().close_tag());
+            if matches!(grammar, GrammarCartridgeSpec::LiteralSet(items) if items.as_slice().iter().any(|s| s.is_empty() || s == &sealed_close)) {
                 return Err(TurnGrammarError::EmptyLiteralAlternative(mode));
             }
         }
