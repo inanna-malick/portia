@@ -168,6 +168,14 @@ impl WorkerTransport for ConfiguredWorkerClient {
         }
     }
 
+    fn active_kv_slot_id(&self) -> &str {
+        match self {
+            Self::Stdio(w) => WorkerTransport::active_kv_slot_id(w),
+            Self::SharedStdio(w) => WorkerTransport::active_kv_slot_id(w),
+            Self::Http(w) => WorkerTransport::active_kv_slot_id(w),
+        }
+    }
+
     fn select_kv_slot(&mut self, kv_slot: &str) {
         match self {
             Self::Stdio(w) => WorkerTransport::select_kv_slot(w, kv_slot),

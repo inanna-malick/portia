@@ -68,11 +68,14 @@ pub struct BankMount {
 /// Exhaustive phase state of a single assistant turn inside [`super::RelayMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelayPhase {
-    /// `InklingExoIsaProtocol`: `PayloadPen` decoding `<|content_thinking|>...` under `ExoRole` / `OrientTrunk`.
+    /// `PayloadPen` decoding `<think>...</think>` (`QwenTurnWireStyle::PostThinkDirect` under `Base`)
+    /// or `<|content_thinking|>...` (`InklingExoIsaProtocol` under `ExoRole` / `OrientTrunk`).
     ThinkingBody,
-    /// `InklingExoIsaProtocol`: `HarnessPen` closing `<|end_message|>` after retained thinking before opcode routing.
+    /// `HarnessPen` prefilling `\n[MODE:` after `</think>` (`PostThinkDirect` under `OrientTrunk`)
+    /// or closing `<|end_message|>` after retained thinking (`InklingExoIsaProtocol`).
     PostThinkingPrefill,
-    /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (or `Inkling` turn-open envelope).
+    /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (`PreThinkWithPlan`),
+    /// `<|im_start|>assistant\n<think>\n` (`PostThinkDirect`), or `Inkling` turn-open envelope.
     TurnOpenPrefill,
     /// `RouterPen` is emitting the mode label / `1–2` `tml_v0` header tokens under `CartridgeBank::OrientTrunk`.
     ModeLabel,
@@ -115,7 +118,11 @@ impl PenSpanRecord {
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => None,
             RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
-            RelayPhase::ThinkingBody | RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
+            RelayPhase::ThinkingBody => match self.producer_bank {
+                Some(CartridgeBank::Base) => Some(CartridgeBank::Base),
+                _ => Some(CartridgeBank::ModePlan(turn_mode)),
+            },
+            RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
             RelayPhase::PayloadBody => Some(CartridgeBank::ModePayload(turn_mode)),
         }
     }
@@ -124,10 +131,19 @@ impl PenSpanRecord {
     #[must_use]
     pub fn requested_consumer_bank(&self, turn_mode: Mode) -> CartridgeBank {
         match self.phase {
-            RelayPhase::PostThinkingPrefill
-            | RelayPhase::TurnOpenPrefill
-            | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::ThinkingBody | RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+            RelayPhase::TurnOpenPrefill => {
+                if self.text == super::POST_THINK_TURN_OPEN_PREFILL {
+                    CartridgeBank::Base
+                } else {
+                    CartridgeBank::OrientTrunk
+                }
+            }
+            RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::ThinkingBody => match self.consumer_bank {
+                CartridgeBank::Base => CartridgeBank::Base,
+                _ => CartridgeBank::ModePlan(turn_mode),
+            },
+            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 CartridgeBank::ModePlan(turn_mode)
             }
             RelayPhase::PostPlanPrefill => CartridgeBank::ModePayload(turn_mode),

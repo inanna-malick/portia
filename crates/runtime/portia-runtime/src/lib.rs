@@ -16,6 +16,7 @@ pub use calibration::{
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache,
     CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow,
     ForcedPayloadSpec, RouterBackgroundStep, MAX_CALIBRATION_PREFIX_SLOTS,
+    POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
 };
 pub use env::{
     sealed_mode_empty_payload_spec, AskChitchatPolicy, AskWidgetKind, CachedTurnGrammar,
@@ -23,14 +24,14 @@ pub use env::{
 };
 pub use episode::{
     attach_session_error, drive_episode_async, drive_episode_replay, drive_episode_sync,
-    drive_episode_with_worker, drive_single_relay_turn, emit_session_outcome_stderr,
-    replay_episode_from_tape, summarize_session_outcome, CycleModePolicy, EpisodeConfig,
-    EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger, EpisodeMachine, EpisodeReplayTape,
-    EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep, EpisodeStreamEvent, EpisodeYield,
-    ExecActionDemand, ExecActionReply, RecordedEffectReply, ReplayFromSnapshotDemand,
-    ReplayFromSnapshotReply, RunCompletionState, SessionEvent, SessionOutcomeStatus,
-    SessionResetPolicy, SessionRunError, SessionSummaryReceipt, SpliceKvSlotDemand,
-    SpliceKvSlotReply, TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,
+    drive_episode_with_worker, drive_single_relay_turn, drive_single_relay_turn_with_style,
+    emit_session_outcome_stderr, replay_episode_from_tape, summarize_session_outcome,
+    CycleModePolicy, EpisodeConfig, EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger,
+    EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep,
+    EpisodeStreamEvent, EpisodeYield, ExecActionDemand, ExecActionReply, RecordedEffectReply,
+    ReplayFromSnapshotDemand, ReplayFromSnapshotReply, RunCompletionState, SessionEvent,
+    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
+    SpliceKvSlotDemand, SpliceKvSlotReply, TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 pub use portia_core::{
     CartridgeRequestSpec, CoalgebraDomainEnv, PostExecYieldPolicy, WorkerEndpointSpec,
@@ -62,7 +63,9 @@ pub use stdio_client::{
 };
 pub use wire::{
     allocate_unique_json_column_keys, build_followup_prompt, build_initial_prompt,
-    emit_replay_spans_for_completed_turn, emit_replay_spans_for_episode, emit_replay_spans_for_turn,
+    emit_replay_spans_for_completed_turn, emit_replay_spans_for_completed_turn_with_style,
+    emit_replay_spans_for_episode, emit_replay_spans_for_episode_with_style,
+    emit_replay_spans_for_turn, emit_replay_spans_for_turn_with_style,
     escape_json_angle_brackets_for_wire, fast_forward_turn_in_env,
     format_user_prompt_envelope, partition_user_prompt_prefill_spans,
     replay_wire_spans_into_worker, sanitize_user_prompt_for_chatml, truncate_wire_cell_value,

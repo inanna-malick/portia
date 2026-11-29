@@ -34,6 +34,14 @@ impl WorkerTransport for StdioQwenWorkerClient {
         }
     }
 
+    fn active_kv_slot_id(&self) -> &str {
+        self.active_kv_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
+
     fn select_kv_slot(&mut self, kv_slot: &str) {
         Self::select_kv_slot(self, kv_slot);
     }

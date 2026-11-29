@@ -11,11 +11,12 @@ use crate::stdio_client::WorkerTransport;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
-    BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction, TURN_OPEN_PREFILL,
+    BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, RelayPhase, TypedTurnAction,
+    POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_OPEN_PREFILL,
 };
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 
-/// Emit the exact 4 `RelayMachine` bank spans for a completed assistant turn:
+/// Emit the exact 4 `RelayMachine` bank spans for a completed assistant turn (`PreThinkWithPlan`):
 /// 0. `OrientTrunk`: `<|im_start|>assistant\n<think>\n[MODE: <M>]` (including closing `]` `tid = 60`!)
 /// 1. `ModePlan(mode)`: `\nPlan: <plan>\n`
 /// 2. `ModePayload(mode)`: `</think>\n<{sql|to_user}>\n<payload>\n` (strictly before `<close_tag>`)
@@ -28,9 +29,37 @@ pub fn emit_replay_spans_for_turn(
     payload: &str,
     bank_policy: &BankResolutionPolicy,
 ) -> [EpisodeWireSpan; 4] {
+    emit_replay_spans_for_turn_with_style(
+        turn_index,
+        mode,
+        plan,
+        payload,
+        bank_policy,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    )
+}
+
+/// Emit the exact 4 `RelayMachine` bank spans for a completed assistant turn under `wire_style`:
+/// - `PreThinkWithPlan`:
+///   0. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `<|im_start|>assistant\n<think>\n[MODE: <M>]`
+///   1. `ModePlan(mode)` (`PayloadPen`, producer `Some(ModePlan(mode))`): `\nPlan: <plan>\n`
+///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `</think>\n<{sql|to_user|result}>\n<payload>\n`
+///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
+/// - `PostThinkDirect`:
+///   0. `Base` (`PayloadPen`, producer `Some(Base)`): `<|im_start|>assistant\n<think>\n{think_body}</think>`
+///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n[MODE: <M>]`
+///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `\n<{sql|to_user|result}>\n<payload>\n`
+///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
+#[must_use]
+pub fn emit_replay_spans_for_turn_with_style(
+    turn_index: usize,
+    mode: Mode,
+    plan: &str,
+    payload: &str,
+    bank_policy: &BankResolutionPolicy,
+    wire_style: QwenTurnWireStyle,
+) -> [EpisodeWireSpan; 4] {
     let route = mode.route_tag();
-    let clean_plan = plan.trim_end_matches(['\r', '\n']);
-    let plan_sep = if clean_plan.is_empty() { "" } else { " " };
 
     let mk = |collapsed_index: usize,
               pen: PenOwner,
@@ -53,50 +82,117 @@ pub fn emit_replay_spans_for_turn(
         captured_sites: SiteMap::new(),
     };
 
-    [
-        mk(
-            0,
-            PenOwner::HarnessPen,
-            CartridgeBank::OrientTrunk,
-            Some(CartridgeBank::OrientTrunk),
-            None,
-            format!("{TURN_OPEN_PREFILL} {}]", mode.as_str()),
-        ),
-        mk(
-            1,
-            PenOwner::PayloadPen,
-            CartridgeBank::ModePlan(mode),
-            Some(CartridgeBank::ModePlan(mode)),
-            Some(mode),
-            format!("\nPlan:{plan_sep}{clean_plan}\n"),
-        ),
-        mk(
-            2,
-            PenOwner::PayloadPen,
-            CartridgeBank::ModePayload(mode),
-            Some(CartridgeBank::ModePayload(mode)),
-            Some(mode),
-            format!("</think>\n{}\n{payload}\n", route.open_tag()),
-        ),
-        mk(
-            3,
-            PenOwner::HarnessPen,
-            CartridgeBank::Base,
-            None,
-            Some(mode),
-            format!("{}<|im_end|>\n", route.close_tag()),
-        ),
-    ]
+    match wire_style {
+        QwenTurnWireStyle::PreThinkWithPlan => {
+            let clean_plan = plan.trim_end_matches(['\r', '\n']);
+            let plan_sep = if clean_plan.is_empty() { "" } else { " " };
+            [
+                mk(
+                    0,
+                    PenOwner::HarnessPen,
+                    CartridgeBank::OrientTrunk,
+                    Some(CartridgeBank::OrientTrunk),
+                    None,
+                    format!("{TURN_OPEN_PREFILL} {}]", mode.as_str()),
+                ),
+                mk(
+                    1,
+                    PenOwner::PayloadPen,
+                    CartridgeBank::ModePlan(mode),
+                    Some(CartridgeBank::ModePlan(mode)),
+                    Some(mode),
+                    format!("\nPlan:{plan_sep}{clean_plan}\n"),
+                ),
+                mk(
+                    2,
+                    PenOwner::PayloadPen,
+                    CartridgeBank::ModePayload(mode),
+                    Some(CartridgeBank::ModePayload(mode)),
+                    Some(mode),
+                    format!("</think>\n{}\n{payload}\n", route.open_tag()),
+                ),
+                mk(
+                    3,
+                    PenOwner::HarnessPen,
+                    CartridgeBank::Base,
+                    None,
+                    Some(mode),
+                    format!("{}<|im_end|>\n", route.close_tag()),
+                ),
+            ]
+        }
+        QwenTurnWireStyle::PostThinkDirect => [
+            mk(
+                0,
+                PenOwner::PayloadPen,
+                CartridgeBank::Base,
+                Some(CartridgeBank::Base),
+                None,
+                format!("{POST_THINK_TURN_OPEN_PREFILL}{plan}</think>"),
+            ),
+            mk(
+                1,
+                PenOwner::HarnessPen,
+                CartridgeBank::OrientTrunk,
+                Some(CartridgeBank::OrientTrunk),
+                None,
+                format!("{POST_THINK_MODE_OPEN_FRAMING} {}]", mode.as_str()),
+            ),
+            mk(
+                2,
+                PenOwner::PayloadPen,
+                CartridgeBank::ModePayload(mode),
+                Some(CartridgeBank::ModePayload(mode)),
+                Some(mode),
+                format!("\n{}\n{payload}\n", route.open_tag()),
+            ),
+            mk(
+                3,
+                PenOwner::HarnessPen,
+                CartridgeBank::Base,
+                None,
+                Some(mode),
+                format!("{}<|im_end|>\n", route.close_tag()),
+            ),
+        ],
+    }
 }
 
-/// Emit the exact 4 replay spans for a [`CompletedRelayTurn`].
+/// Emit the exact 4 replay spans for a [`CompletedRelayTurn`] (auto-detecting `PostThinkDirect` vs `PreThinkWithPlan` from `turn.spans`).
 #[must_use]
 pub fn emit_replay_spans_for_completed_turn(
     turn_index: usize,
     turn: &CompletedRelayTurn,
     bank_policy: &BankResolutionPolicy,
 ) -> [EpisodeWireSpan; 4] {
-    emit_replay_spans_for_turn(turn_index, turn.mode, &turn.plan, &turn.payload, bank_policy)
+    let wire_style = if turn
+        .spans
+        .get(1)
+        .is_some_and(|s| s.phase == RelayPhase::ThinkingBody)
+    {
+        QwenTurnWireStyle::PostThinkDirect
+    } else {
+        QwenTurnWireStyle::PreThinkWithPlan
+    };
+    emit_replay_spans_for_completed_turn_with_style(turn_index, turn, bank_policy, wire_style)
+}
+
+/// Emit the exact 4 replay spans for a [`CompletedRelayTurn`] under an explicit [`QwenTurnWireStyle`].
+#[must_use]
+pub fn emit_replay_spans_for_completed_turn_with_style(
+    turn_index: usize,
+    turn: &CompletedRelayTurn,
+    bank_policy: &BankResolutionPolicy,
+    wire_style: QwenTurnWireStyle,
+) -> [EpisodeWireSpan; 4] {
+    emit_replay_spans_for_turn_with_style(
+        turn_index,
+        turn.mode,
+        &turn.plan,
+        &turn.payload,
+        bank_policy,
+        wire_style,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,13 +210,33 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
     events: &[SessionEvent<Obs>],
     bank_policy: &BankResolutionPolicy,
 ) -> Result<Vec<EpisodeWireSpan>> {
-    emit_replay_spans_for_episode_with_policy(
+    emit_replay_spans_for_episode_with_style(
+        base_turn_index,
+        user_prompt,
+        initial_disposition,
+        events,
+        bank_policy,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    )
+}
+
+/// Emit the full multi-turn replay span sequence under an explicit [`QwenTurnWireStyle`].
+pub fn emit_replay_spans_for_episode_with_style<Obs: EpisodeObservation>(
+    base_turn_index: usize,
+    user_prompt: &str,
+    initial_disposition: KvPrefillDisposition,
+    events: &[SessionEvent<Obs>],
+    bank_policy: &BankResolutionPolicy,
+    wire_style: QwenTurnWireStyle,
+) -> Result<Vec<EpisodeWireSpan>> {
+    emit_replay_spans_for_episode_with_policy_and_style(
         base_turn_index,
         user_prompt,
         initial_disposition,
         events,
         bank_policy,
         FinalAskReplayPolicy::FollowObservation,
+        wire_style,
     )
 }
 
@@ -131,6 +247,26 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
     events: &[SessionEvent<Obs>],
     bank_policy: &BankResolutionPolicy,
     final_ask: FinalAskReplayPolicy,
+) -> Result<Vec<EpisodeWireSpan>> {
+    emit_replay_spans_for_episode_with_policy_and_style(
+        base_turn_index,
+        user_prompt,
+        initial_disposition,
+        events,
+        bank_policy,
+        final_ask,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    )
+}
+
+pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservation>(
+    base_turn_index: usize,
+    user_prompt: &str,
+    initial_disposition: KvPrefillDisposition,
+    events: &[SessionEvent<Obs>],
+    bank_policy: &BankResolutionPolicy,
+    final_ask: FinalAskReplayPolicy,
+    wire_style: QwenTurnWireStyle,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =
         partition_user_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy);
@@ -175,12 +311,13 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
         if matches!(ev.mode, Mode::Result | Mode::Abstain) && !is_last {
             return Err(RuntimeError::invalid_transition(format!("trailing event after {:?} at UI turn {turn_idx}", ev.mode)));
         }
-        out.extend(emit_replay_spans_for_turn(
+        out.extend(emit_replay_spans_for_turn_with_style(
             turn_idx,
             ev.mode,
             &ev.plan,
             &ev.payload,
             bank_policy,
+            wire_style,
         ));
         let yielded_without_obs = is_last
             && (matches!(ev.mode, Mode::Result | Mode::Abstain)

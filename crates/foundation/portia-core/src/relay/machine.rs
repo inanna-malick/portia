@@ -1,14 +1,15 @@
 //! `RelayMachine<P>` runtime state automaton implementing `HarnessPen -> RouterPen -> PayloadPen`
 //! across `QwenChatMlProtocol` (token-stepped) and `InklingExoIsaProtocol` (Option C 1-RTT span RPC).
 
+use super::protocol::qwen_chatml::QwenRelayState;
 use super::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, QwenChatMlProtocol,
     WireProtocol,
 };
 use super::{
     BankResolutionPolicy, CompletedRelayTurn, GrammarCartridgeSpec, NonEmptyLiterals,
-    PayloadGrammarAutomaton, PenSpanRecord, PlannedTrunkStep, RelayPhase, SpanCartridge,
-    PLAN_BODY_SINGLE_LINE_LARK,
+    PayloadGrammarAutomaton, PenSpanRecord, PlannedTrunkStep, QwenTurnWireStyle, RelayPhase,
+    SpanCartridge, PLAN_BODY_SINGLE_LINE_LARK,
 };
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 
@@ -71,6 +72,23 @@ impl RelayMachine<QwenChatMlProtocol> {
     #[must_use]
     pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
         Self::for_protocol(bank_resolution)
+    }
+
+    /// Construct a [`RelayMachine`] with an explicit [`BankResolutionPolicy`] and [`QwenTurnWireStyle`].
+    #[must_use]
+    pub fn with_wire_style(
+        bank_resolution: BankResolutionPolicy,
+        wire_style: QwenTurnWireStyle,
+    ) -> Self {
+        Self {
+            state: QwenRelayState::with_wire_style(bank_resolution, wire_style),
+        }
+    }
+
+    /// Return the active [`QwenTurnWireStyle`] bound onto this turn relay.
+    #[must_use]
+    pub const fn wire_style(&self) -> QwenTurnWireStyle {
+        self.state.wire_style
     }
 
     /// Borrow the currently bound [`BankResolutionPolicy`].
@@ -194,10 +212,26 @@ impl RelayMachine<QwenChatMlProtocol> {
     #[must_use]
     pub fn active_requested_cartridge_bank(&self) -> CartridgeBank {
         match self.state.phase {
-            RelayPhase::PostThinkingPrefill
-            | RelayPhase::TurnOpenPrefill
-            | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::ThinkingBody | RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+            RelayPhase::TurnOpenPrefill => {
+                if self.state.wire_style.is_post_think() {
+                    CartridgeBank::Base
+                } else {
+                    CartridgeBank::OrientTrunk
+                }
+            }
+            RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::ThinkingBody => {
+                if self.state.wire_style.is_post_think() {
+                    CartridgeBank::Base
+                } else {
+                    let mode = self
+                        .state
+                        .selected_mode
+                        .expect("selected_mode must be locked before ModePlan ThinkingBody");
+                    CartridgeBank::ModePlan(mode)
+                }
+            }
+            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 let mode = self
                     .state
                     .selected_mode
@@ -248,7 +282,14 @@ impl RelayMachine<QwenChatMlProtocol> {
         self.state.spans.push(record.clone());
 
         self.state.phase = match self.state.phase {
-            RelayPhase::PostThinkingPrefill | RelayPhase::TurnOpenPrefill => RelayPhase::ModeLabel,
+            RelayPhase::TurnOpenPrefill => {
+                if self.state.wire_style.is_post_think() {
+                    RelayPhase::ThinkingBody
+                } else {
+                    RelayPhase::ModeLabel
+                }
+            }
+            RelayPhase::PostThinkingPrefill => RelayPhase::ModeLabel,
             RelayPhase::PostModePrefill => RelayPhase::PlanBody,
             RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,
             RelayPhase::TurnComplete => RelayPhase::TurnComplete,
@@ -271,6 +312,10 @@ impl RelayMachine<QwenChatMlProtocol> {
         token_piece: &str,
     ) -> Result<PlannedTrunkStep, CoreProtocolError> {
         let (requested_producer_bank, span) = match self.state.phase {
+            RelayPhase::ThinkingBody => (
+                CartridgeBank::Base,
+                self.step_thinking_body_token(token_id, token_piece)?,
+            ),
             RelayPhase::ModeLabel => (
                 CartridgeBank::OrientTrunk,
                 self.step_router_mode_token(token_id, token_piece)?,
@@ -295,8 +340,7 @@ impl RelayMachine<QwenChatMlProtocol> {
                     self.step_payload_body_token(token_id, token_piece)?,
                 )
             }
-            RelayPhase::ThinkingBody
-            | RelayPhase::PostThinkingPrefill
+            RelayPhase::PostThinkingPrefill
             | RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill

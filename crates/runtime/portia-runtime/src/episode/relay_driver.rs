@@ -2,23 +2,63 @@
 //! [`crate::stdio_client::WorkerTransport`].
 
 use super::cycle::SessionRunError;
-use crate::error::{Result, RuntimeError};
+use crate::error::{Result, RuntimeError, WorkerFatalError};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use crate::wire::EpisodeWireSpan;
+use portia_core::bpe::{
+    QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_IM_END, TOKEN_THINK_CLOSE,
+};
 use portia_core::coords::{LayerMap, SiteMap};
-use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
+use portia_core::relay::{
+    CompletedRelayTurn, GenerateRawTokensRequest, QwenTurnWireStyle, RelayMachine, RelayPhase,
+    RelayStreamEvent,
+};
 use portia_core::{
-    GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, PayloadGrammarAutomaton,
-    PenOwner,
+    CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition,
+    NormalizedWireChunk, PayloadGrammarAutomaton, PenOwner,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
+
 /// Drive a single assistant turn through [`RelayMachine`]'s two-phase `Sample -> Plan -> Consume`
-/// loop over any [`WorkerTransport`], returning `(CompletedRelayTurn, Vec<EpisodeWireSpan>)`.
+/// loop over any [`WorkerTransport`], auto-selecting [`QwenTurnWireStyle`] from
+/// `worker.provenance().qwen_turn_wire_style()`.
 pub fn drive_single_relay_turn<W, G>(
     worker: &mut W,
     turn_index: usize,
     max_tokens_per_turn: usize,
+    grammar: &G,
+    capture: &CaptureRequest,
+    cancel_requested: Option<&AtomicBool>,
+    on_event: impl FnMut(&RelayStreamEvent),
+) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
+where
+    W: WorkerTransport + ?Sized,
+    G: PayloadGrammarAutomaton + ?Sized,
+{
+    let wire_style = worker.provenance().qwen_turn_wire_style();
+    drive_single_relay_turn_with_style(
+        worker,
+        turn_index,
+        max_tokens_per_turn,
+        wire_style,
+        grammar,
+        capture,
+        cancel_requested,
+        on_event,
+    )
+}
+
+/// Drive a single assistant turn under an explicit [`QwenTurnWireStyle`], using the 1-RTT
+/// `generate_raw_tokens` fast path on uncaptured `ThinkingBody` spans and falling back seamlessly
+/// to token-stepped `sample_token` + `consume_token` when `UnknownOp` is returned.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_single_relay_turn_with_style<W, G>(
+    worker: &mut W,
+    turn_index: usize,
+    max_tokens_per_turn: usize,
+    wire_style: QwenTurnWireStyle,
     grammar: &G,
     capture: &CaptureRequest,
     cancel_requested: Option<&AtomicBool>,
@@ -28,13 +68,14 @@ where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
-    let mut relay = RelayMachine::with_bank_resolution(worker.bank_resolution_policy());
+    let mut relay = RelayMachine::with_wire_style(worker.bank_resolution_policy(), wire_style);
     let mut steps = 0usize;
     let mut partial_text = String::new();
     let mut requested_banks = Vec::new();
     let mut step_captures: Vec<(LayerMap<CapturedLayerState>, SiteMap<CapturedLayerState>)> =
         Vec::new();
     let mut grammar_mounted_for_phase: Option<RelayPhase> = None;
+    let mut raw_thinking_unsupported = false;
 
     while relay.phase() != RelayPhase::TurnComplete {
         if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -91,6 +132,107 @@ where
                 }
                 .into());
             }
+
+            if relay.phase() == RelayPhase::ThinkingBody
+                && capture.is_empty()
+                && !raw_thinking_unsupported
+            {
+                let base_bank = relay.resolve_bank(CartridgeBank::Base);
+                let raw_budget = max_tokens_per_turn.saturating_sub(steps);
+                let active_slot = worker.active_kv_slot_id().to_string();
+                let raw_req = GenerateRawTokensRequest {
+                    slot_id: None,
+                    prompt_token_ids: Vec::new(),
+                    prefix_slot_id: Some(active_slot),
+                    append_token_ids: Vec::new(),
+                    max_new_tokens: raw_budget,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: None,
+                    stop_token_ids: vec![
+                        TOKEN_THINK_CLOSE,
+                        QWEN3_THINK_CLOSE,
+                        TOKEN_IM_END,
+                        QWEN35_EOS_ENDOFTEXT,
+                        QWEN3_IM_END,
+                        QWEN3_EOS_ENDOFTEXT,
+                    ],
+                    bank: base_bank,
+                    register_mux: None,
+                    tensor_vm_bundle_dir: None,
+                };
+                match worker.generate_raw_tokens(raw_req) {
+                    Ok(reply) => {
+                        let total_emitted = reply.emitted_token_ids.len()
+                            + usize::from(reply.raw_stop_token_id.is_some());
+                        match reply.raw_stop_token_id {
+                            Some(stop_tid @ (TOKEN_THINK_CLOSE | QWEN3_THINK_CLOSE)) => {
+                                if steps + total_emitted > max_tokens_per_turn {
+                                    return Err(SessionRunError::TokenBudgetExceeded {
+                                        tokens_generated: steps + total_emitted,
+                                        token_budget: max_tokens_per_turn,
+                                        phase_at_exhaustion: "ThinkingBody".to_string(),
+                                        partial_text: format!("{partial_text}{}", reply.text),
+                                    }
+                                    .into());
+                                }
+                                let consumed = worker.consume_token(
+                                    base_bank,
+                                    PenOwner::PayloadPen,
+                                    stop_tid,
+                                    capture,
+                                )?;
+                                let span = relay.step_thinking_body_span(
+                                    reply.emitted_token_ids,
+                                    &reply.text,
+                                    Some(stop_tid),
+                                    "</think>",
+                                )?;
+                                steps += total_emitted;
+                                partial_text.push_str(&span.text);
+                                requested_banks.push(CartridgeBank::Base);
+                                step_captures
+                                    .push((consumed.captured_layers, consumed.captured_sites));
+                                let piece = span.text.clone();
+                                on_event(&RelayStreamEvent::TrunkTokenStepped {
+                                    phase_after: relay.phase(),
+                                    selected_mode: relay.selected_mode(),
+                                    piece,
+                                    span,
+                                    plan_so_far: relay.plan_buf().to_string(),
+                                    payload_so_far: relay.payload_buf().to_string(),
+                                });
+                                continue;
+                            }
+                            None => {
+                                return Err(SessionRunError::TokenBudgetExceeded {
+                                    tokens_generated: steps + reply.emitted_token_ids.len(),
+                                    token_budget: max_tokens_per_turn,
+                                    phase_at_exhaustion: "ThinkingBody".to_string(),
+                                    partial_text: format!("{partial_text}{}", reply.text),
+                                }
+                                .into());
+                            }
+                            Some(other_stop) => {
+                                return Err(CoreProtocolError::BoundaryViolation(format!(
+                                    "unclosed <think> in ThinkingBody: stop token {other_stop} emitted before </think>"
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    Err(err)
+                        if err.downcast_ref::<WorkerFatalError>().is_some_and(|wf| {
+                            matches!(wf, WorkerFatalError::UnknownOp { .. })
+                        }) =>
+                    {
+                        raw_thinking_unsupported = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
             steps += 1;
             let (phase, pen) = (relay.phase(), relay.active_pen());
             let mut span_cart = relay.active_span_cartridge(grammar);

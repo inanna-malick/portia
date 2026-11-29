@@ -46,6 +46,12 @@ pub enum QwenTurnWireStyle {
 impl QwenTurnWireStyle {
     #[inline]
     #[must_use]
+    pub const fn is_pre_think(&self) -> bool {
+        matches!(self, Self::PreThinkWithPlan)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn is_post_think(self) -> bool {
         matches!(self, Self::PostThinkDirect)
     }

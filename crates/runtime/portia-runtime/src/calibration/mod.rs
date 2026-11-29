@@ -16,17 +16,28 @@ pub use types::{
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
 };
 
-use crate::error::{CalibrationError, Result};
+use crate::error::{CalibrationError, Result, WorkerFatalError};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
-use crate::wire::{emit_replay_spans_for_turn, partition_user_prompt_prefill_spans, EpisodeSpanKind};
+use crate::wire::{
+    emit_replay_spans_for_turn_with_style, partition_user_prompt_prefill_spans, EpisodeSpanKind,
+};
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
-use portia_core::bpe::TOKEN_CLOSE_BRACKET;
-use portia_core::relay::{TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
-use portia_core::{
-    CartridgeBank, KvPrefillDisposition, NormalizedWireChunk, Mode, PenOwner,
-    PrefillSegmentKind,
+use portia_core::bpe::{
+    heal_delimiter_crossing, QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_THINK_CLOSE,
+    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_THINK_CLOSE,
 };
+use portia_core::relay::{
+    GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_THINK_MODE_OPEN_FRAMING,
+    POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
+};
+use portia_core::{
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
+    PenOwner, PrefillSegmentKind,
+};
+
+const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
+pub const POST_THINK_CALIBRATION_MAX_THINK_TOKENS: usize = 4_096;
 
 /// Drive a single calibration capture turn without cross-turn KV slot caching
 /// (delegates to [`drive_calibration_turn_with_prefix_cache`] with `prefix_cache = None`).
@@ -68,6 +79,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
 ) -> Result<CalibrationTurnCapture> {
     validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
+    let wire_style = worker.provenance().qwen_turn_wire_style();
     let restored_k = match prefix_cache.as_deref_mut() {
         Some(cache) => cache.restore_longest_prefix_into_default(worker, history)?,
         None => 0,
@@ -78,7 +90,8 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
 
     // 1. Reconstruct `prefix_wire` in pure Rust for any cloned prefix `history[..restored_k]`
     //    (0 worker RPCs!), prefill remaining `history[restored_k..]` via `prefill_untraced`,
-    //    optionally snapshot `"default"` into LRU before `[MODE:`, then capture `[MODE:`!
+    //    optionally snapshot `"default"` into LRU before turn-open, then drive `PreThinkWithPlan`
+    //    or `PostThinkDirect` turn capture.
     let mut prefix_wire = String::new();
     let mut cur_disp = KvPrefillDisposition::ResetSessionKv;
     let mut hist_turn_idx = 0usize;
@@ -104,8 +117,14 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                 plan,
                 payload,
             } => {
-                let spans =
-                    emit_replay_spans_for_turn(hist_turn_idx, *mode, plan, payload, &policy);
+                let spans = emit_replay_spans_for_turn_with_style(
+                    hist_turn_idx,
+                    *mode,
+                    plan,
+                    payload,
+                    &policy,
+                    wire_style,
+                );
                 hist_turn_idx += 1;
                 for span in spans {
                     prefix_wire.push_str(&span.text);
@@ -141,6 +160,19 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         if !history.is_empty() && restored_k < history.len() {
             let _ = cache.snapshot_default_into_lru(worker, history)?;
         }
+    }
+
+    if wire_style == QwenTurnWireStyle::PostThinkDirect {
+        return drive_post_think_calibration_turn_after_history(
+            worker,
+            turn_index,
+            &prefix_wire,
+            oracle_mode,
+            plan_mode,
+            forced_payload,
+            capture,
+            &policy,
+        );
     }
     let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
     let open_out = worker.prefill(
@@ -257,7 +289,14 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     span3_tids.extend(close_out.token_ids);
 
     let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
-    let mut spans = emit_replay_spans_for_turn(turn_index, oracle_mode, &generated_plan_line, &payload_body_str, &policy);
+    let mut spans = emit_replay_spans_for_turn_with_style(
+        turn_index,
+        oracle_mode,
+        &generated_plan_line,
+        &payload_body_str,
+        &policy,
+        QwenTurnWireStyle::PreThinkWithPlan,
+    );
     // Only the token that completes the tag detaches ModePayload, even when the
     // tokenizer merges the suffix newline with part or all of the closing tag.
     spans[2].text.pop(); // canonical newline is included in the actual suffix pieces
@@ -285,6 +324,326 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         full_turn_wire,
         spans,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    turn_index: usize,
+    prefix_wire: &str,
+    oracle_mode: Mode,
+    plan_mode: CalibrationPlanMode,
+    forced_payload: ForcedPayloadSpec,
+    capture: &CaptureRequest,
+    policy: &portia_core::relay::BankResolutionPolicy,
+) -> Result<CalibrationTurnCapture> {
+    let base_res = policy.resolve(CartridgeBank::Base);
+    let open_think_out = worker.prefill_untraced(
+        base_res,
+        PenOwner::HarnessPen,
+        NormalizedWireChunk::normalize(POST_THINK_TURN_OPEN_PREFILL, None),
+        KvPrefillDisposition::AppendIntraTurnKv,
+    )?;
+    let mut span0_tids = open_think_out.token_ids;
+
+    // 2. Generate or force `<think>...</think>` untraced under `Base` (1-RTT `generate_raw_tokens`
+    //    up to 4,096 tokens, falling back to `sample_token` + `consume_token` on mock workers, or
+    //    closing via `"\n</think>"` untraced if the 4,096-token budget expires without `</think>`).
+    let (generated_plan_line, remaining_mode_open_framing) = step_post_think_untraced_thinking(
+        worker,
+        base_res,
+        plan_mode,
+        &mut span0_tids,
+    )?;
+
+    // 3. Prefill `\n[MODE:` under `OrientTrunk` WITH `capture` -> `router_decision_layers`!
+    let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
+    let mode_open_out = worker.prefill(
+        orient_res,
+        PenOwner::HarnessPen,
+        NormalizedWireChunk::normalize(&remaining_mode_open_framing, None),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        capture,
+    )?;
+    let router_decision_layers = mode_open_out.captured_layers;
+    let mut span1_tids = mode_open_out.token_ids;
+
+    // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
+    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
+    debug_assert_eq!(
+        mode_header.last().map(|&(t, _)| t),
+        Some(TOKEN_CLOSE_BRACKET)
+    );
+    let mut router_background = Vec::with_capacity(mode_header.len());
+    for (tid, piece) in mode_header {
+        let out = worker.consume_token(orient_res, PenOwner::RouterPen, tid, capture)?;
+        span1_tids.push(tid);
+        router_background.push(RouterBackgroundStep {
+            token_id: tid,
+            token_piece: piece.to_string(),
+            captured_layers: out.captured_layers,
+        });
+    }
+
+    // 5. Skip `\nPlan:` completely! Prefill `\n<{sql|to_user|result}>\n` under `ModePayload(oracle_mode)` WITH `capture` (`pos 0 = Opener`).
+    let payload_res = policy.resolve(CartridgeBank::ModePayload(oracle_mode));
+    let route_open_framing = format!("\n{}\n", oracle_mode.route_tag().open_tag());
+    let post_plan_out = worker.prefill(
+        payload_res,
+        PenOwner::HarnessPen,
+        NormalizedWireChunk::normalize(&route_open_framing, Some(oracle_mode)),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        capture,
+    )?;
+    let mut span2_tids = post_plan_out.token_ids;
+    let mut prev_layers = post_plan_out.captured_layers;
+    let mut prev_top_ids = post_plan_out.top_token_ids;
+
+    // 6. Force payload body under `ModePayload(oracle_mode)` and `\n<close_tag>` detaching to `Base`!
+    let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
+        worker,
+        oracle_mode,
+        payload_res,
+        forced_payload,
+        capture,
+        &mut prev_layers,
+        &mut prev_top_ids,
+    )?;
+    let boundaries =
+        classify_payload_capture_boundaries(&body_tokens.tokens, &close_tag_tokens.tokens);
+    let mut payload_rows = Vec::with_capacity(boundaries.len());
+    for (pos, boundary) in boundaries {
+        let step = if pos < body_tokens.steps.len() {
+            &body_tokens.steps[pos]
+        } else {
+            &close_tag_tokens.steps[pos - body_tokens.steps.len()]
+        };
+        payload_rows.push(CapturedPayloadBoundaryRow {
+            boundary,
+            position: pos,
+            target_token_id: step.target_token_id,
+            competitor_token_id: step.competitor_token_id,
+            captured_layers: step.preceding_layers.clone(),
+        });
+    }
+
+    // 7. Prefill `<|im_end|>\n` under `Base` untraced and assemble the 4 `PostThinkDirect` replay spans.
+    let close_out = worker.prefill_untraced(
+        base_res,
+        PenOwner::HarnessPen,
+        NormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
+        KvPrefillDisposition::AppendIntraTurnKv,
+    )?;
+    let ((last_id, last_piece), preceding) = close_tag_tokens
+        .tokens
+        .split_last()
+        .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
+    span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
+    let mut span3_tids = vec![*last_id];
+    span3_tids.extend(close_out.token_ids);
+
+    let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
+    let mut spans = emit_replay_spans_for_turn_with_style(
+        turn_index,
+        oracle_mode,
+        &generated_plan_line,
+        &payload_body_str,
+        policy,
+        QwenTurnWireStyle::PostThinkDirect,
+    );
+    spans[2].text.pop();
+    for (_, piece) in preceding {
+        spans[2].text.push_str(piece);
+    }
+    spans[3].text = format!("{last_piece}{TURN_CLOSE_SUFFIX}");
+    for (idx, span_tids) in [span0_tids, span1_tids, span2_tids, span3_tids]
+        .into_iter()
+        .enumerate()
+    {
+        spans[idx].kind = EpisodeSpanKind::AssistantCollapsedSpan {
+            turn_index,
+            collapsed_index: idx,
+        };
+        spans[idx].token_ids = span_tids;
+    }
+    spans[1].captured_layers = router_decision_layers.clone();
+    let full_turn_wire = format!(
+        "{prefix_wire}{}{}{}{}",
+        spans[0].text, spans[1].text, spans[2].text, spans[3].text
+    );
+
+    Ok(CalibrationTurnCapture {
+        oracle_mode,
+        generated_plan_line,
+        router_decision_layers,
+        router_background,
+        plan_rows: Vec::new(),
+        payload_rows,
+        full_turn_wire,
+        spans,
+    })
+}
+
+fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    base_res: CartridgeBank,
+    plan_mode: CalibrationPlanMode,
+    span0_tids: &mut Vec<u32>,
+) -> Result<(String, String)> {
+    let untraced = CaptureRequest::none();
+    match plan_mode {
+        CalibrationPlanMode::TeacherForced {
+            plan_line,
+            plan_tokens,
+        } => {
+            if plan_tokens.is_empty() {
+                let think_wire = format!("{plan_line}</think>");
+                let out = worker.prefill_untraced(
+                    base_res,
+                    PenOwner::PayloadPen,
+                    NormalizedWireChunk::from_user_prompt_envelope(&think_wire),
+                    KvPrefillDisposition::AppendIntraTurnKv,
+                )?;
+                span0_tids.extend(out.token_ids);
+                return Ok((plan_line, POST_THINK_MODE_OPEN_FRAMING.to_string()));
+            }
+            let mut acc = String::new();
+            for (tid, piece) in plan_tokens {
+                let _ = worker.consume_token(base_res, PenOwner::PayloadPen, tid, &untraced)?;
+                span0_tids.push(tid);
+                acc.push_str(&piece);
+            }
+            if let Some(split) =
+                heal_delimiter_crossing(&acc, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
+            {
+                return Ok((
+                    split.head_before_delimiter,
+                    split.remaining_framing_to_prefill,
+                ));
+            }
+            let close_out = worker.prefill_untraced(
+                base_res,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope("</think>"),
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )?;
+            span0_tids.extend(close_out.token_ids);
+            Ok((acc, POST_THINK_MODE_OPEN_FRAMING.to_string()))
+        }
+        CalibrationPlanMode::OnPolicy { .. } => {
+            let active_slot = worker.active_kv_slot_id().to_string();
+            let raw_req = GenerateRawTokensRequest {
+                slot_id: None,
+                prompt_token_ids: Vec::new(),
+                prefix_slot_id: Some(active_slot),
+                append_token_ids: Vec::new(),
+                max_new_tokens: POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: None,
+                stop_token_ids: vec![
+                    TOKEN_THINK_CLOSE,
+                    QWEN3_THINK_CLOSE,
+                    TOKEN_IM_END,
+                    QWEN35_EOS_ENDOFTEXT,
+                    QWEN3_IM_END,
+                    QWEN3_EOS_ENDOFTEXT,
+                ],
+                bank: base_res,
+                register_mux: None,
+                tensor_vm_bundle_dir: None,
+            };
+            match worker.generate_raw_tokens(raw_req) {
+                Ok(reply) => {
+                    span0_tids.extend_from_slice(&reply.emitted_token_ids);
+                    if let Some(stop_tid @ (TOKEN_THINK_CLOSE | QWEN3_THINK_CLOSE)) =
+                        reply.raw_stop_token_id
+                    {
+                        let _ = worker.consume_token(
+                            base_res,
+                            PenOwner::PayloadPen,
+                            stop_tid,
+                            &untraced,
+                        )?;
+                        span0_tids.push(stop_tid);
+                        return Ok((reply.text, POST_THINK_MODE_OPEN_FRAMING.to_string()));
+                    }
+                    let close_out = worker.prefill_untraced(
+                        base_res,
+                        PenOwner::HarnessPen,
+                        NormalizedWireChunk::from_user_prompt_envelope("\n</think>"),
+                        KvPrefillDisposition::AppendIntraTurnKv,
+                    )?;
+                    span0_tids.extend(close_out.token_ids);
+                    return Ok((
+                        format!("{}\n", reply.text),
+                        POST_THINK_MODE_OPEN_FRAMING.to_string(),
+                    ));
+                }
+                Err(err)
+                    if err.downcast_ref::<WorkerFatalError>().is_some_and(|wf| {
+                        matches!(wf, WorkerFatalError::UnknownOp { .. })
+                    }) => {}
+                Err(err) => return Err(err),
+            }
+
+            let mut raw_think = String::new();
+            for step_i in 0..POST_THINK_CALIBRATION_MAX_THINK_TOKENS {
+                let gspec = (step_i == 0).then_some(GrammarCartridgeSpec::Unconstrained);
+                let sampled = worker.sample_token(
+                    base_res,
+                    PenOwner::PayloadPen,
+                    RelayPhase::ThinkingBody,
+                    None,
+                    gspec,
+                )?;
+                if matches!(
+                    sampled.token_id,
+                    TOKEN_IM_END | QWEN35_EOS_ENDOFTEXT | QWEN3_IM_END | QWEN3_EOS_ENDOFTEXT
+                ) || sampled.token_piece.contains("<|im_end|>")
+                    || sampled.token_piece.contains("<|endoftext|>")
+                {
+                    break;
+                }
+                let mut candidate = raw_think.clone();
+                candidate.push_str(&sampled.token_piece);
+                if let Some(split) =
+                    heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
+                {
+                    let _ = worker.consume_token(
+                        base_res,
+                        PenOwner::PayloadPen,
+                        sampled.token_id,
+                        &untraced,
+                    )?;
+                    span0_tids.push(sampled.token_id);
+                    return Ok((
+                        split.head_before_delimiter,
+                        split.remaining_framing_to_prefill,
+                    ));
+                }
+                let _ = worker.consume_token(
+                    base_res,
+                    PenOwner::PayloadPen,
+                    sampled.token_id,
+                    &untraced,
+                )?;
+                span0_tids.push(sampled.token_id);
+                raw_think = candidate;
+            }
+
+            let close_out = worker.prefill_untraced(
+                base_res,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope("\n</think>"),
+                KvPrefillDisposition::AppendIntraTurnKv,
+            )?;
+            span0_tids.extend(close_out.token_ids);
+            raw_think.push('\n');
+            Ok((raw_think, POST_THINK_MODE_OPEN_FRAMING.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]

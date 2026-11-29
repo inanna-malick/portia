@@ -38,6 +38,15 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
+    fn active_kv_slot_id(&self) -> &str {
+        let trimmed = self.kv_slot.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
+    }
+
     fn select_kv_slot(&mut self, kv_slot: &str) {
         Self::select_kv_slot(self, kv_slot);
     }

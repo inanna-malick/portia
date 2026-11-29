@@ -23,7 +23,7 @@ pub use driver::{
     drive_episode_async, drive_episode_replay, drive_episode_sync, replay_episode_from_tape,
     EpisodeReplayTape, RecordedEffectReply,
 };
-pub use relay_driver::drive_single_relay_turn;
+pub use relay_driver::{drive_single_relay_turn, drive_single_relay_turn_with_style};
 pub use types::{
     EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy,
     DEFAULT_MAX_TOKENS_PER_TURN,
@@ -36,9 +36,9 @@ use crate::calibration::{
 use crate::env::{AskWidgetKind, EpistemicDomainEnv, EpisodeObservation};
 use crate::error::{BoxedEnvError, Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
-use crate::wire::{emit_replay_spans_for_turn, EpisodeWireSpan};
+use crate::wire::{emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan};
 use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
-use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
+use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, RelayPhase};
 use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
@@ -435,16 +435,38 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     }
 
     pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Result<Vec<[EpisodeWireSpan; 4]>> {
+        let wire_style = if self.spans.iter().any(|s| {
+            matches!(
+                s.kind,
+                EpisodeSpanKind::AssistantRelaySpan {
+                    phase: RelayPhase::ThinkingBody,
+                    ..
+                }
+            )
+        }) {
+            QwenTurnWireStyle::PostThinkDirect
+        } else {
+            QwenTurnWireStyle::PreThinkWithPlan
+        };
+        self.turn_replay_spans_with_style(bank_policy, wire_style)
+    }
+
+    pub fn turn_replay_spans_with_style(
+        &self,
+        bank_policy: &BankResolutionPolicy,
+        wire_style: QwenTurnWireStyle,
+    ) -> Result<Vec<[EpisodeWireSpan; 4]>> {
         self.events
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
-                Ok(emit_replay_spans_for_turn(
+                Ok(emit_replay_spans_for_turn_with_style(
                     checked_ui_turn_index(self.config.base_ui_turn_index, idx)?,
                     ev.mode,
                     &ev.plan,
                     &ev.payload,
                     bank_policy,
+                    wire_style,
                 ))
             })
             .collect()

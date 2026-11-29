@@ -1,0 +1,715 @@
+//! Integration and `proptest` verification for `QwenTurnWireStyle::PostThinkDirect` across
+//! `drive_single_relay_turn` (1-RTT `generate_raw_tokens` fast path + `UnknownOp` token-stepped
+//! fallback), 4-span replay parity, and `drive_calibration_turn_with_prefix_cache`.
+
+use portia_core::bpe::{
+    QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE,
+    TOKEN_SPACE_PRO, TOKEN_THINK_CLOSE,
+};
+use portia_core::coords::LayerMap;
+use portia_core::relay::{
+    verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
+    GenerateRawTokensRequest, QwenStopReason, QwenTurnWireStyle, RelayMachine, RelayPhase,
+    UnconstrainedGrammarCartridge, POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL,
+};
+use portia_core::{
+    CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, Mode,
+    NormalizedWireChunk, PenOwner,
+};
+use portia_runtime::{
+    drive_calibration_turn_with_prefix_cache, drive_single_relay_turn,
+    drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_completed_turn,
+    emit_replay_spans_for_episode_with_style, emit_replay_spans_for_turn_with_style,
+    format_user_prompt_envelope, validate_alternating_chatml_roles, CalibrationHistoryEntry,
+    CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureRequest, CaptureValues,
+    CapturedLayerState, ConsumeTokenOutcome, EpisodeObservation, ForcedPayloadSpec,
+    ObservationWireChunk, PrefillOutcome, Result, RuntimeProvenance, SampledTokenOutcome,
+    SessionEvent, SessionRunError, WorkerFatalError, WorkerRequest, WorkerTransport,
+    POST_THINK_CALIBRATION_MAX_THINK_TOKENS,
+};
+use proptest::prelude::*;
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MockObs {
+    id: String,
+    mode: Mode,
+    json: String,
+}
+
+impl EpisodeObservation for MockObs {
+    fn event_id(&self) -> &str {
+        &self.id
+    }
+    fn mode(&self) -> Mode {
+        self.mode
+    }
+    fn is_ok(&self) -> bool {
+        true
+    }
+    fn error_message(&self) -> Option<&str> {
+        None
+    }
+    fn rows_affected(&self) -> usize {
+        0
+    }
+    fn has_ask_reply(&self) -> bool {
+        false
+    }
+    fn is_chat_continuation(&self) -> bool {
+        false
+    }
+    fn format_wire_chunk(
+        &self,
+    ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
+        Ok(ObservationWireChunk::from_tool_response_json(
+            self.mode, &self.json,
+        ))
+    }
+}
+
+enum RawMode {
+    Unsupported,
+    Reply(GenerateRawTokensReply),
+}
+
+struct PostThinkMockWorker {
+    policy: BankResolutionPolicy,
+    provenance: RuntimeProvenance,
+    active_slot: String,
+    raw_mode: RawMode,
+    last_raw_req: Option<GenerateRawTokensRequest>,
+    sampled_queue: VecDeque<(RelayPhase, u32, String)>,
+    prefills: Vec<(CartridgeBank, PenOwner, String, bool)>,
+    consumes: Vec<(CartridgeBank, PenOwner, u32, bool)>,
+    cloned_slots: BTreeMap<String, Vec<(CartridgeBank, String)>>,
+    step_counter: u32,
+}
+
+impl PostThinkMockWorker {
+    fn new_post_think(policy: BankResolutionPolicy, raw_mode: RawMode) -> Self {
+        Self {
+            policy,
+            provenance: RuntimeProvenance {
+                requested_model: "Qwen/Qwen3.5-4B".to_string(),
+                resolved_model_family: Some("Qwen/Qwen3.5-4B".to_string()),
+                ..RuntimeProvenance::default()
+            },
+            active_slot: "default".to_string(),
+            raw_mode,
+            last_raw_req: None,
+            sampled_queue: VecDeque::new(),
+            prefills: Vec::new(),
+            consumes: Vec::new(),
+            cloned_slots: BTreeMap::new(),
+            step_counter: 0,
+        }
+    }
+
+    fn layer_state(&mut self, tag: f64) -> LayerMap<CapturedLayerState> {
+        self.step_counter += 1;
+        let mut m = LayerMap::new();
+        m.insert(
+            LayerIndex(22),
+            CapturedLayerState {
+                pre_mlp: vec![tag, f64::from(self.step_counter)],
+                residual: Some(vec![tag * 10.0, 1.0]),
+            },
+        );
+        m
+    }
+}
+
+impl WorkerTransport for PostThinkMockWorker {
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        self.policy.clone()
+    }
+    fn provenance(&self) -> RuntimeProvenance {
+        self.provenance.clone()
+    }
+    fn active_kv_slot_id(&self) -> &str {
+        &self.active_slot
+    }
+    fn select_kv_slot(&mut self, kv_slot: &str) {
+        self.active_slot = if kv_slot.trim().is_empty() {
+            "default".to_string()
+        } else {
+            kv_slot.trim().to_string()
+        };
+    }
+    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        let s = if src_slot.trim().is_empty() {
+            "default"
+        } else {
+            src_slot.trim()
+        };
+        let d = if dst_slot.trim().is_empty() {
+            "default"
+        } else {
+            dst_slot.trim()
+        };
+        if s == "default" {
+            let snap: Vec<_> = self
+                .prefills
+                .iter()
+                .map(|(b, _, t, _)| (*b, t.clone()))
+                .collect();
+            self.cloned_slots.insert(d.to_string(), snap);
+            return Ok(true);
+        }
+        if let Some(snap) = self.cloned_slots.get(s).cloned() {
+            if d == "default" {
+                self.prefills = snap
+                    .into_iter()
+                    .map(|(b, t)| (b, PenOwner::HarnessPen, t, false))
+                    .collect();
+            } else {
+                self.cloned_slots.insert(d.to_string(), snap);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        Ok(self.cloned_slots.remove(kv_slot.trim()).is_some())
+    }
+    fn reset_session(&mut self) -> Result<()> {
+        self.prefills.clear();
+        self.consumes.clear();
+        Ok(())
+    }
+    fn reset_task_state(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn prefill(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        chunk: NormalizedWireChunk,
+        _kv_disposition: KvPrefillDisposition,
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let traced = !capture.is_empty();
+        let text = chunk.as_str().to_string();
+        self.prefills.push((bank, pen, text.clone(), traced));
+        let captured_layers = if traced {
+            let tag = if text == POST_THINK_MODE_OPEN_FRAMING {
+                100.0
+            } else {
+                200.0
+            };
+            self.layer_state(tag)
+        } else {
+            LayerMap::new()
+        };
+        Ok(PrefillOutcome {
+            token_ids: vec![text.len() as u32],
+            captured_layers,
+            top_token_ids: vec![77, 88],
+            ..PrefillOutcome::default()
+        })
+    }
+    fn sample_token(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        phase: RelayPhase,
+        _allowed_token_ids: Option<Vec<u32>>,
+        _grammar_spec: Option<GrammarCartridgeSpec>,
+    ) -> Result<SampledTokenOutcome> {
+        let (exp_phase, tid, piece) = self
+            .sampled_queue
+            .pop_front()
+            .unwrap_or((RelayPhase::ThinkingBody, 555, " step".to_string()));
+        assert_eq!(phase, exp_phase, "unexpected phase at sample_token");
+        Ok(SampledTokenOutcome {
+            token_id: tid,
+            token_piece: piece,
+            token_ids: vec![tid],
+            top_token_ids: vec![tid, 99],
+        })
+    }
+    fn consume_token(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        token_id: u32,
+        capture: &CaptureRequest,
+    ) -> Result<ConsumeTokenOutcome> {
+        let traced = !capture.is_empty();
+        self.consumes.push((bank, pen, token_id, traced));
+        let captured_layers = if traced {
+            self.layer_state(300.0)
+        } else {
+            LayerMap::new()
+        };
+        Ok(ConsumeTokenOutcome {
+            token_ids: vec![token_id],
+            captured_layers,
+            top_token_ids: vec![77, 88],
+            ..ConsumeTokenOutcome::default()
+        })
+    }
+    fn generate_raw_tokens(
+        &mut self,
+        request: GenerateRawTokensRequest,
+    ) -> Result<GenerateRawTokensReply> {
+        request.validate()?;
+        self.last_raw_req = Some(request);
+        match &self.raw_mode {
+            RawMode::Unsupported => Err(WorkerFatalError::UnknownOp {
+                op: "generate_raw_tokens".to_string(),
+            }
+            .into()),
+            RawMode::Reply(reply) => Ok(reply.clone()),
+        }
+    }
+}
+
+#[test]
+fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_match() {
+    // 1. 1-RTT fast path with 8,192 budget (un-clamped!) and non-default active KV slot:
+    let mut fast_worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: vec![301, 302, 303],
+            text: "Inspect tables first.\nVerify column types.\n".to_string(),
+            stop_reason: QwenStopReason::OtherStopToken,
+            raw_stop_token_id: Some(TOKEN_THINK_CLOSE),
+            seq_len_after: 12,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        }),
+    );
+    fast_worker.select_kv_slot("branch_node_7");
+    fast_worker.sampled_queue = VecDeque::from([
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".to_string()),
+        (RelayPhase::ModeLabel, 11261, "BE".to_string()),
+        (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".to_string()),
+        (RelayPhase::PayloadBody, 601, "SHOW TABLES;".to_string()),
+        (RelayPhase::PayloadBody, 602, "\n</sql>".to_string()),
+    ]);
+
+    let (fast_turn, fast_wire_spans) = drive_single_relay_turn(
+        &mut fast_worker,
+        0,
+        8_192,
+        &UnconstrainedGrammarCartridge,
+        &CaptureRequest::none(),
+        None,
+        |_| {},
+    )
+    .expect("1-RTT PostThinkDirect turn");
+
+    let raw_req = fast_worker.last_raw_req.as_ref().expect("1-RTT called");
+    assert_eq!(
+        raw_req.max_new_tokens, 8_192,
+        "8,192 per-turn budget must pass through without 3,072 clamping"
+    );
+    assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
+    assert_eq!(raw_req.bank, CartridgeBank::Base);
+    assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
+    assert!(raw_req.stop_token_ids.contains(&QWEN3_THINK_CLOSE));
+    // Closing </think> token must be consumed under Base before \n[MODE: is prefilled!
+    assert_eq!(
+        fast_worker.consumes[0],
+        (CartridgeBank::Base, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
+    );
+    assert_eq!(fast_turn.spans.len(), fast_wire_spans.len());
+    verify_single_pen_schedule(&fast_turn.spans).unwrap();
+
+    // 2. Token-stepped fallback when generate_raw_tokens returns WorkerFatalError::UnknownOp:
+    let mut fallback_worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Unsupported,
+    );
+    fallback_worker.sampled_queue = VecDeque::from([
+        (
+            RelayPhase::ThinkingBody,
+            301,
+            "Inspect tables first.\n".to_string(),
+        ),
+        (
+            RelayPhase::ThinkingBody,
+            302,
+            "Verify column types.\n".to_string(),
+        ),
+        (
+            RelayPhase::ThinkingBody,
+            TOKEN_THINK_CLOSE,
+            "</think>".to_string(),
+        ),
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".to_string()),
+        (RelayPhase::ModeLabel, 11261, "BE".to_string()),
+        (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".to_string()),
+        (RelayPhase::PayloadBody, 601, "SHOW TABLES;".to_string()),
+        (RelayPhase::PayloadBody, 602, "\n</sql>".to_string()),
+    ]);
+
+    let (fallback_turn, fallback_wire_spans) = drive_single_relay_turn(
+        &mut fallback_worker,
+        0,
+        8_192,
+        &UnconstrainedGrammarCartridge,
+        &CaptureRequest::none(),
+        None,
+        |_| {},
+    )
+    .expect("fallback PostThinkDirect turn");
+
+    assert_eq!(fallback_turn.mode, fast_turn.mode);
+    assert_eq!(fallback_turn.plan, fast_turn.plan);
+    assert_eq!(fallback_turn.payload, fast_turn.payload);
+    assert_eq!(fallback_turn.action, fast_turn.action);
+    assert_eq!(fallback_turn.full_wire_text, fast_turn.full_wire_text);
+    assert_eq!(fallback_turn.spans.len(), fallback_wire_spans.len());
+    verify_single_pen_schedule(&fallback_turn.spans).unwrap();
+
+    // Replay parity check:
+    let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted);
+    let replay_concat: String = replay.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(replay_concat, fast_turn.full_wire_text);
+    assert_eq!(replay[0].requested_bank, CartridgeBank::Base);
+    assert_eq!(replay[1].requested_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(
+        replay[2].requested_bank,
+        CartridgeBank::ModePayload(Mode::Probe)
+    );
+    assert_eq!(replay[3].requested_bank, CartridgeBank::Base);
+}
+
+#[test]
+fn drive_single_relay_turn_post_think_enforces_budget_and_unclosed_think_eos_errors() {
+    // Length-cap censorship without </think> -> TokenBudgetExceeded
+    let mut cap_worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: vec![1, 2, 3, 4],
+            text: "endless rambling...".to_string(),
+            stop_reason: QwenStopReason::LengthCapCensored,
+            raw_stop_token_id: None,
+            seq_len_after: 9,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        }),
+    );
+    let err = drive_single_relay_turn(
+        &mut cap_worker,
+        0,
+        4,
+        &UnconstrainedGrammarCartridge,
+        &CaptureRequest::none(),
+        None,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.downcast_ref::<SessionRunError>().is_some_and(|e| {
+        matches!(e, SessionRunError::TokenBudgetExceeded { phase_at_exhaustion, .. } if phase_at_exhaustion == "ThinkingBody")
+    }));
+
+    // Premature <|im_end|> inside <think> -> CoreProtocolError::BoundaryViolation
+    for eos_tid in [TOKEN_IM_END, QWEN3_IM_END] {
+        let mut eos_worker = PostThinkMockWorker::new_post_think(
+            BankResolutionPolicy::AllRequestedMounted,
+            RawMode::Reply(GenerateRawTokensReply {
+                emitted_token_ids: vec![10, 11],
+                text: "aborted thought".to_string(),
+                stop_reason: QwenStopReason::ImEnd151645,
+                raw_stop_token_id: Some(eos_tid),
+                seq_len_after: 7,
+                final_mux_state: None,
+                tensor_vm_any_active: None,
+            }),
+        );
+        let eos_err = drive_single_relay_turn(
+            &mut eos_worker,
+            0,
+            256,
+            &UnconstrainedGrammarCartridge,
+            &CaptureRequest::none(),
+            None,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(eos_err
+            .downcast_ref::<CoreProtocolError>()
+            .is_some_and(|e| matches!(e, CoreProtocolError::BoundaryViolation(_))));
+    }
+}
+
+#[test]
+fn drive_calibration_turn_post_think_captures_router_after_think_and_heals_4096_overflow() {
+    let capture_req = CaptureRequest {
+        layers: vec![22],
+        sites: Vec::new(),
+        values: CaptureValues::PreMlpAndResidual,
+    };
+
+    // Turn 0: 1-RTT <think>...</think> under Base (untraced!), then \n[MODE: under OrientTrunk (traced!).
+    let mut worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: vec![401, 402],
+            text: "Need table list before querying.\n".to_string(),
+            stop_reason: QwenStopReason::OtherStopToken,
+            raw_stop_token_id: Some(TOKEN_THINK_CLOSE),
+            seq_len_after: 10,
+            final_mux_state: None,
+            tensor_vm_any_active: None,
+        }),
+    );
+    let mut cache = CalibrationPrefixSlotCache::new();
+    let hist_t0 = [CalibrationHistoryEntry::UserPrompt(
+        "Count active incidents.".to_string(),
+    )];
+    let cap0 = drive_calibration_turn_with_prefix_cache(
+        &mut worker,
+        Some(&mut cache),
+        0,
+        &hist_t0,
+        Mode::Probe,
+        CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens: vec![(701, "SHOW TABLES;".to_string())],
+            close_tag_tokens: vec![
+                (TOKEN_NEWLINE, "\n".to_string()),
+                (702, "</sql>".to_string()),
+            ],
+        },
+        &capture_req,
+    )
+    .expect("PostThinkDirect calibration turn 0");
+
+    assert_eq!(
+        worker.last_raw_req.as_ref().unwrap().max_new_tokens,
+        POST_THINK_CALIBRATION_MAX_THINK_TOKENS
+    );
+    assert_eq!(POST_THINK_CALIBRATION_MAX_THINK_TOKENS, 4_096);
+    assert!(cap0.plan_rows.is_empty());
+    assert_eq!(cap0.generated_plan_line, "Need table list before querying.\n");
+    // router_decision_layers was captured specifically at POST_THINK_MODE_OPEN_FRAMING ("\n[MODE:" -> tag 100.0)!
+    assert_eq!(
+        cap0.router_decision_layers[&LayerIndex(22)].pre_mlp[0],
+        100.0
+    );
+    // Verify <think> open & </think> consume were strictly untraced, and \nPlan: was never prefilled!
+    assert!(worker
+        .prefills
+        .iter()
+        .any(|(b, _, t, traced)| *b == CartridgeBank::Base
+            && t == POST_THINK_TURN_OPEN_PREFILL
+            && !*traced));
+    assert!(!worker.prefills.iter().any(|(_, _, t, _)| t.contains("Plan:")));
+    assert!(worker
+        .consumes
+        .iter()
+        .any(|(b, _, tid, traced)| *b == CartridgeBank::Base
+            && *tid == TOKEN_THINK_CLOSE
+            && !*traced));
+
+    // Turn 1: multi-turn history replay + >4,096 verbose <think> truncation fallback (prefilling "\n</think>" untraced).
+    worker.raw_mode = RawMode::Reply(GenerateRawTokensReply {
+        emitted_token_ids: vec![501; 8],
+        text: "Verbose multi-table analysis without closing tag".to_string(),
+        stop_reason: QwenStopReason::LengthCapCensored,
+        raw_stop_token_id: None,
+        seq_len_after: 50,
+        final_mux_state: None,
+        tensor_vm_any_active: None,
+    });
+    let obs0 = ObservationWireChunk::from_tool_response_json(Mode::Probe, "{\"tables\":[\"incidents\"]}");
+    let hist_t1 = [
+        hist_t0[0].clone(),
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Probe,
+            plan: cap0.generated_plan_line.clone(),
+            payload: "SHOW TABLES;".to_string(),
+        },
+        CalibrationHistoryEntry::ToolObs(obs0.clone()),
+    ];
+    let cap1 = drive_calibration_turn_with_prefix_cache(
+        &mut worker,
+        Some(&mut cache),
+        1,
+        &hist_t1,
+        Mode::Result,
+        CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens: vec![(801, r#"{"rows":[],"summary":"Zero."}"#.to_string())],
+            close_tag_tokens: vec![
+                (TOKEN_NEWLINE, "\n".to_string()),
+                (802, "</result>".to_string()),
+            ],
+        },
+        &capture_req,
+    )
+    .expect("PostThinkDirect calibration turn 1 with verbose think truncation");
+
+    assert!(cap1.plan_rows.is_empty());
+    assert_eq!(
+        cap1.generated_plan_line,
+        "Verbose multi-table analysis without closing tag\n"
+    );
+    assert!(worker
+        .prefills
+        .iter()
+        .any(|(b, _, t, traced)| *b == CartridgeBank::Base && t == "\n</think>" && !*traced));
+
+    let expected_prefix_t1 = format!("{}{}", cap0.full_turn_wire, obs0.as_str());
+    assert!(cap1.full_turn_wire.starts_with(&expected_prefix_t1));
+    let full_dialogue = format!("{}<|im_start|>user\ndone<|im_end|>\n", cap1.full_turn_wire);
+    validate_alternating_chatml_roles(&full_dialogue).unwrap();
+
+    // Also verify UnknownOp mock fallback in calibration turn:
+    let mut mock_fallback = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::AllRequestedMounted,
+        RawMode::Unsupported,
+    );
+    mock_fallback.sampled_queue = VecDeque::from([
+        (
+            RelayPhase::ThinkingBody,
+            901,
+            "Fallback thought.\n".to_string(),
+        ),
+        (
+            RelayPhase::ThinkingBody,
+            QWEN3_THINK_CLOSE,
+            "</think>".to_string(),
+        ),
+    ]);
+    let cap_fb = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut mock_fallback,
+        0,
+        &hist_t0,
+        Mode::Read,
+        CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens: vec![(910, "SELECT 1;".to_string())],
+            close_tag_tokens: vec![
+                (TOKEN_NEWLINE, "\n".to_string()),
+                (911, "</sql>".to_string()),
+            ],
+        },
+        &capture_req,
+    )
+    .expect("mock fallback calibration");
+    assert_eq!(cap_fb.generated_plan_line, "Fallback thought.\n");
+    assert!(cap_fb.plan_rows.is_empty());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn prop_post_think_replay_spans_match_completed_turn_and_episode_wire_byte_for_byte(
+        mode_idx in 0usize..6usize,
+        think_body in prop_oneof![
+            Just(String::new()),
+            Just("Check constraints.".to_string()),
+            Just("Line 1 東京.\nLine 2 </sql> in thought.\n".to_string()),
+            "[A-Za-z0-9_ ,.:;\\n]{0,60}",
+        ],
+        col in "[a-z_]{2,10}",
+    ) {
+        let mode = Mode::ALL[mode_idx];
+        let payload = match mode {
+            Mode::Probe | Mode::Read | Mode::Write => format!("SELECT {col} FROM t;"),
+            Mode::Ask => format!("Confirm {col}?"),
+            Mode::Result => serde_json::json!({"rows": [], "summary": col}).to_string(),
+            Mode::Abstain => format!("{{\"reason\": \"{col}\"}}"),
+        };
+
+        let policy = BankResolutionPolicy::AllRequestedMounted;
+        let mut relay = RelayMachine::with_wire_style(policy.clone(), QwenTurnWireStyle::PostThinkDirect);
+        relay.flush_harness_prefill(|_| vec![1]).unwrap();
+        relay
+            .step_thinking_body_span(vec![2], &think_body, Some(TOKEN_THINK_CLOSE), "</think>")
+            .unwrap();
+        relay.flush_harness_prefill(|_| vec![3]).unwrap();
+        relay
+            .step_trunk_token(mode.qwen35_first_token_id(), &format!(" {}]", mode.as_str()))
+            .unwrap();
+        relay.flush_harness_prefill(|_| vec![4]).unwrap();
+        relay
+            .step_trunk_token(5, &format!("{payload}\n{}", mode.route_tag().close_tag()))
+            .unwrap();
+        let completed = relay.into_completed_turn(|_| vec![6]).unwrap();
+
+        let spans = emit_replay_spans_for_turn_with_style(
+            0,
+            completed.mode,
+            &completed.plan,
+            &completed.payload,
+            &policy,
+            QwenTurnWireStyle::PostThinkDirect,
+        );
+        let concat: String = spans.iter().map(|s| s.text.as_str()).collect();
+        prop_assert_eq!(&concat, &completed.full_wire_text);
+        prop_assert_eq!(&spans, &emit_replay_spans_for_completed_turn(0, &completed, &policy));
+
+        // Verify JSON-RPC WorkerRequest::Prefill round-trip preserves every PostThinkDirect span verbatim!
+        for s in &spans {
+            let req = WorkerRequest::Prefill {
+                token_batches: Vec::new(),
+                bank: s.resolved_bank,
+                pen: s.pen,
+                text: s.to_wire_chunk(),
+                reset_kv: false,
+                capture_layers: Vec::new(),
+                capture_sites: Vec::new(),
+                capture_residual: false,
+            };
+            let wire_json = serde_json::to_string(&req).unwrap();
+            let back: WorkerRequest = serde_json::from_str(&wire_json).unwrap();
+            let WorkerRequest::Prefill { text, bank, pen, .. } = back else { unreachable!() };
+            prop_assert_eq!(text.as_str(), s.text.as_str());
+            prop_assert_eq!(bank, s.resolved_bank);
+            prop_assert_eq!(pen, s.pen);
+        }
+
+        // Episode-level replay parity:
+        let mut events = vec![SessionEvent {
+            mode: completed.mode,
+            route: completed.route,
+            plan: completed.plan.clone(),
+            payload: completed.payload.clone(),
+            action: completed.action.clone(),
+            observation: MockObs {
+                id: "ev-0".to_string(),
+                mode: completed.mode,
+                json: "{\"ok\":true}".to_string(),
+            },
+            ask_widget: None,
+        }];
+        if !matches!(mode, Mode::Result | Mode::Abstain) {
+            let res_payload = r#"{"rows":[],"summary":"Done."}"#.to_string();
+            events.push(SessionEvent {
+                mode: Mode::Result,
+                route: Mode::Result.route_tag(),
+                plan: "All verified.\n".to_string(),
+                payload: res_payload.clone(),
+                action: portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, &res_payload).unwrap(),
+                observation: MockObs {
+                    id: "ev-1".to_string(),
+                    mode: Mode::Result,
+                    json: "{}".to_string(),
+                },
+                ask_widget: None,
+            });
+        }
+        let prompt = "Inspect t.";
+        let ep_spans = emit_replay_spans_for_episode_with_style(
+            0,
+            prompt,
+            KvPrefillDisposition::ResetSessionKv,
+            &events,
+            &policy,
+            QwenTurnWireStyle::PostThinkDirect,
+        )
+        .unwrap();
+        let ep_wire: String = ep_spans.iter().map(|s| s.text.as_str()).collect();
+        prop_assert!(ep_wire.starts_with(&format_user_prompt_envelope(prompt)));
+        let closed_chat = format!("{ep_wire}<|im_start|>user\nnext<|im_end|>\n");
+        validate_alternating_chatml_roles(&closed_chat).unwrap();
+    }
+}

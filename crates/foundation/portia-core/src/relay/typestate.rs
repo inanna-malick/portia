@@ -3,7 +3,10 @@
 
 #[cfg(test)]
 use super::{CompletedRelayTurn, RelayMachine};
-use super::{PenSpanRecord, RelayPhase, POST_MODE_FRAMING};
+use super::{
+    PenSpanRecord, RelayPhase, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING,
+    POST_THINK_TURN_OPEN_PREFILL,
+};
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 
@@ -155,8 +158,26 @@ fn lock_or_verify_turn_mode(
     Ok(())
 }
 
-fn decode_mode_from_label_spans(mode_label_text: &str, step: usize) -> Result<Mode, CoreProtocolError> {
-    if let Ok(Some(split)) = heal_delimiter_crossing(mode_label_text, "]", POST_MODE_FRAMING) {
+fn decode_mode_from_label_spans(
+    mode_label_text: &str,
+    is_post_think: bool,
+    step: usize,
+) -> Result<Mode, CoreProtocolError> {
+    if is_post_think {
+        if let Some(bracket_pos) = mode_label_text.find(']') {
+            if let Ok(mode) = heal_mode_label_buffer(&mode_label_text[..bracket_pos]) {
+                let upcoming = format!("\n{}\n", mode.route_tag().open_tag());
+                if heal_delimiter_crossing(mode_label_text, "]", &upcoming)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(mode);
+                }
+            }
+        }
+    } else if let Ok(Some(split)) = heal_delimiter_crossing(mode_label_text, "]", POST_MODE_FRAMING)
+    {
         if let Ok(mode) = heal_mode_label_buffer(&split.head_before_delimiter) {
             return Ok(mode);
         }
@@ -170,18 +191,24 @@ fn decode_mode_from_label_spans(mode_label_text: &str, step: usize) -> Result<Mo
 }
 
 /// Verify the Single-Pen handoff law and complete turn-phase DFA across a recorded span trace:
-/// 1. Exact legal phase DFA transitions:
-///    `TurnOpenPrefill` (step 0) `-> ModeLabel+ -> PostModePrefill` (1) `-> PlanBody* -> PostPlanPrefill` (1)
-///    `-> PayloadBody+` (followed by at most one trailing `TurnComplete` seal span).
+/// 1. Exact legal phase DFA transitions for either disjoint Qwen wire framing:
+///    - `PreThinkWithPlan`: `TurnOpenPrefill (OrientTrunk) -> ModeLabel+ -> PostModePrefill (1) -> PlanBody* -> PostPlanPrefill (1) -> PayloadBody+ -> TurnComplete?`
+///    - `PostThinkDirect`: `TurnOpenPrefill (Base) -> ThinkingBody+ (Base) -> PostThinkingPrefill (OrientTrunk) -> ModeLabel+ (OrientTrunk) -> PostPlanPrefill (ModePayload) -> PayloadBody+ -> TurnComplete?`
 /// 2. Consistent `Mode` across the entire turn (`ModeLabel`, `PostModePrefill`/`PlanBody`, `PostPlanPrefill`/`PayloadBody`).
-/// 3. Requested and resolved bank invariants at every phase.
+/// 3. Requested and resolved bank invariants at every phase, rejecting hybrid/malformed mixtures.
 pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
     if spans.is_empty() {
         return Err(violation(0, "empty span schedule"));
     }
 
+    let is_post_think = spans
+        .get(1)
+        .is_some_and(|s| s.phase == RelayPhase::ThinkingBody)
+        || spans[0].text == POST_THINK_TURN_OPEN_PREFILL;
+
     let mut prev_phase: Option<RelayPhase> = None;
     let mut turn_mode: Option<Mode> = None;
+    let mut thinking_text = String::new();
     let mut mode_label_text = String::new();
     let mut mode_label_last_step = 0usize;
     let mut mode_label_verified = false;
@@ -193,16 +220,50 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             return Err(violation(idx, format!("non-contiguous step_index {}", span.step_index)));
         }
 
-        let legal_transition = matches!(
-            (prev_phase, span.phase),
-            (None, RelayPhase::TurnOpenPrefill)
-                | (Some(RelayPhase::TurnOpenPrefill), RelayPhase::ModeLabel)
-                | (Some(RelayPhase::ModeLabel), RelayPhase::ModeLabel | RelayPhase::PostModePrefill)
-                | (Some(RelayPhase::PostModePrefill), RelayPhase::PlanBody | RelayPhase::PostPlanPrefill)
-                | (Some(RelayPhase::PlanBody), RelayPhase::PlanBody | RelayPhase::PostPlanPrefill)
-                | (Some(RelayPhase::PostPlanPrefill), RelayPhase::PayloadBody)
-                | (Some(RelayPhase::PayloadBody), RelayPhase::PayloadBody | RelayPhase::TurnComplete)
-        );
+        let legal_transition = if is_post_think {
+            matches!(
+                (prev_phase, span.phase),
+                (None, RelayPhase::TurnOpenPrefill)
+                    | (Some(RelayPhase::TurnOpenPrefill), RelayPhase::ThinkingBody)
+                    | (
+                        Some(RelayPhase::ThinkingBody),
+                        RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+                    )
+                    | (Some(RelayPhase::PostThinkingPrefill), RelayPhase::ModeLabel)
+                    | (
+                        Some(RelayPhase::ModeLabel),
+                        RelayPhase::ModeLabel | RelayPhase::PostPlanPrefill
+                    )
+                    | (Some(RelayPhase::PostPlanPrefill), RelayPhase::PayloadBody)
+                    | (
+                        Some(RelayPhase::PayloadBody),
+                        RelayPhase::PayloadBody | RelayPhase::TurnComplete
+                    )
+            )
+        } else {
+            matches!(
+                (prev_phase, span.phase),
+                (None, RelayPhase::TurnOpenPrefill)
+                    | (Some(RelayPhase::TurnOpenPrefill), RelayPhase::ModeLabel)
+                    | (
+                        Some(RelayPhase::ModeLabel),
+                        RelayPhase::ModeLabel | RelayPhase::PostModePrefill
+                    )
+                    | (
+                        Some(RelayPhase::PostModePrefill),
+                        RelayPhase::PlanBody | RelayPhase::PostPlanPrefill
+                    )
+                    | (
+                        Some(RelayPhase::PlanBody),
+                        RelayPhase::PlanBody | RelayPhase::PostPlanPrefill
+                    )
+                    | (Some(RelayPhase::PostPlanPrefill), RelayPhase::PayloadBody)
+                    | (
+                        Some(RelayPhase::PayloadBody),
+                        RelayPhase::PayloadBody | RelayPhase::TurnComplete
+                    )
+            )
+        };
         if !legal_transition {
             return Err(violation(
                 idx,
@@ -214,18 +275,41 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             && span.phase != RelayPhase::ModeLabel
             && !mode_label_verified
         {
-            let decoded = decode_mode_from_label_spans(&mode_label_text, mode_label_last_step)?;
+            let decoded =
+                decode_mode_from_label_spans(&mode_label_text, is_post_think, mode_label_last_step)?;
             lock_or_verify_turn_mode(&mut turn_mode, decoded, mode_label_last_step, "ModeLabel")?;
             mode_label_verified = true;
         }
 
         match span.phase {
             RelayPhase::TurnOpenPrefill => {
+                let valid_bank = if is_post_think {
+                    span.consumer_bank == CartridgeBank::Base
+                } else {
+                    matches!(span.consumer_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
+                };
+                if span.pen != PenOwner::HarnessPen || span.producer_bank.is_some() || !valid_bank {
+                    return Err(violation(idx, format!("invalid TurnOpenPrefill span: {span:?}")));
+                }
+            }
+            RelayPhase::ThinkingBody => {
+                if span.pen != PenOwner::PayloadPen
+                    || span.producer_bank != Some(CartridgeBank::Base)
+                    || span.consumer_bank != CartridgeBank::Base
+                {
+                    return Err(violation(idx, format!("invalid ThinkingBody span: {span:?}")));
+                }
+                thinking_text.push_str(&span.text);
+            }
+            RelayPhase::PostThinkingPrefill => {
                 if span.pen != PenOwner::HarnessPen
                     || span.producer_bank.is_some()
                     || !matches!(span.consumer_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
                 {
-                    return Err(violation(idx, format!("invalid TurnOpenPrefill span: {span:?}")));
+                    return Err(violation(
+                        idx,
+                        format!("invalid PostThinkingPrefill span: {span:?}"),
+                    ));
                 }
             }
             RelayPhase::ModeLabel => {
@@ -302,12 +386,6 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                     return Err(violation(idx, format!("invalid TurnComplete span: {span:?}")));
                 }
             }
-            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => {
-                return Err(violation(
-                    idx,
-                    format!("{:?} is valid only on InklingExoIsaProtocol", span.phase),
-                ));
-            }
         }
         prev_phase = Some(span.phase);
     }
@@ -317,6 +395,15 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             spans.len() - 1,
             format!("incomplete schedule terminating in {prev_phase:?}"),
         ));
+    }
+    if is_post_think {
+        let closed_think =
+            heal_delimiter_crossing(&thinking_text, "</think>", POST_THINK_MODE_OPEN_FRAMING)
+                .map_err(|e| violation(1, e.to_string()))?
+                .is_some();
+        if !closed_think {
+            return Err(violation(1, "ThinkingBody missing closing </think> delimiter"));
+        }
     }
     let resolved_mode = turn_mode
         .ok_or_else(|| violation(spans.len() - 1, "schedule completed without a resolved Mode"))?;
@@ -333,15 +420,33 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             span.requested_consumer_bank(resolved_mode),
         );
         let ok = match span.phase {
-            RelayPhase::TurnOpenPrefill => req_prod.is_none() && req_cons == CartridgeBank::OrientTrunk,
+            RelayPhase::TurnOpenPrefill => {
+                let expected_cons = if is_post_think {
+                    CartridgeBank::Base
+                } else {
+                    CartridgeBank::OrientTrunk
+                };
+                req_prod.is_none() && req_cons == expected_cons
+            }
+            RelayPhase::ThinkingBody => {
+                is_post_think
+                    && req_prod == Some(CartridgeBank::Base)
+                    && req_cons == CartridgeBank::Base
+            }
+            RelayPhase::PostThinkingPrefill => {
+                is_post_think && req_prod.is_none() && req_cons == CartridgeBank::OrientTrunk
+            }
             RelayPhase::ModeLabel => {
                 req_prod == Some(CartridgeBank::OrientTrunk) && req_cons == CartridgeBank::OrientTrunk
             }
             RelayPhase::PostModePrefill => {
-                req_prod.is_none() && req_cons == CartridgeBank::ModePlan(resolved_mode)
+                !is_post_think
+                    && req_prod.is_none()
+                    && req_cons == CartridgeBank::ModePlan(resolved_mode)
             }
             RelayPhase::PlanBody => {
-                req_prod == Some(CartridgeBank::ModePlan(resolved_mode))
+                !is_post_think
+                    && req_prod == Some(CartridgeBank::ModePlan(resolved_mode))
                     && req_cons == CartridgeBank::ModePlan(resolved_mode)
             }
             RelayPhase::PostPlanPrefill => {
@@ -353,7 +458,6 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                         || req_cons == CartridgeBank::Base)
             }
             RelayPhase::TurnComplete => req_prod.is_none() && req_cons == CartridgeBank::Base,
-            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => false,
         };
         if !ok {
             return Err(violation(idx, format!("requested bank mismatch at {:?}", span.phase)));

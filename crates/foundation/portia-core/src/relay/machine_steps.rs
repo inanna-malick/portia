@@ -5,12 +5,150 @@ use super::protocol::QwenChatMlProtocol;
 use super::scanners::find_any_close_tag_outside_literals;
 use super::{
     verify_single_pen_schedule, CompletedRelayTurn, PenSpanRecord, RelayMachine, RelayPhase,
-    TypedTurnAction, POST_MODE_FRAMING, TURN_CLOSE_SUFFIX,
+    TypedTurnAction, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING, TURN_CLOSE_SUFFIX,
 };
-use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix};
+use crate::bpe::{
+    heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix,
+    QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START, TOKEN_IM_END, TOKEN_IM_START,
+};
 use crate::{CartridgeBank, CoreProtocolError, PenOwner};
 
+const QWEN35_EOS_ENDOFTEXT: u32 = 248_044;
+
+fn is_forbidden_thinking_stop_id(token_id: u32) -> bool {
+    matches!(
+        token_id,
+        TOKEN_IM_END
+            | QWEN35_EOS_ENDOFTEXT
+            | TOKEN_IM_START
+            | QWEN3_IM_END
+            | QWEN3_EOS_ENDOFTEXT
+            | QWEN3_IM_START
+    )
+}
+
+fn contains_forbidden_thinking_stop_text(text: &str) -> bool {
+    text.contains("<|im_end|>") || text.contains("<|endoftext|>") || text.contains("<|im_start|>")
+}
+
 impl RelayMachine<QwenChatMlProtocol> {
+    pub(super) fn step_thinking_body_token(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        if is_forbidden_thinking_stop_id(token_id) || contains_forbidden_thinking_stop_text(token_piece) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "unclosed <think> in ThinkingBody: stop token ({token_id}, {token_piece:?}) emitted before </think>"
+            )));
+        }
+        let base_bank = self.resolve_bank(CartridgeBank::Base);
+        let mut candidate = self.state.plan_buf.clone();
+        candidate.push_str(token_piece);
+
+        if let Some(split) =
+            heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
+        {
+            self.state.plan_buf = split.head_before_delimiter;
+            let record = PenSpanRecord {
+                step_index: self.state.spans.len(),
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(base_bank),
+                consumer_bank: base_bank,
+                text: token_piece.to_string(),
+                token_ids: vec![token_id],
+            };
+            self.state.full_wire_text.push_str(token_piece);
+            self.state.spans.push(record.clone());
+            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.state.phase = if self.state.pending_harness_prefill.is_empty() {
+                RelayPhase::ModeLabel
+            } else {
+                RelayPhase::PostThinkingPrefill
+            };
+            return Ok(record);
+        }
+
+        self.state.plan_buf = candidate;
+        let record = PenSpanRecord {
+            step_index: self.state.spans.len(),
+            phase: RelayPhase::ThinkingBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(base_bank),
+            consumer_bank: base_bank,
+            text: token_piece.to_string(),
+            token_ids: vec![token_id],
+        };
+        self.state.full_wire_text.push_str(token_piece);
+        self.state.spans.push(record.clone());
+        Ok(record)
+    }
+
+    /// Record a batched 1-RTT `ThinkingBody` span (`<think>` body + closing `"</think>"`) under
+    /// [`CartridgeBank::Base`] and advance directly to [`RelayPhase::PostThinkingPrefill`]
+    /// (or [`RelayPhase::ModeLabel`] if `POST_THINK_MODE_OPEN_FRAMING` was fully straddled).
+    pub fn step_thinking_body_span(
+        &mut self,
+        mut token_ids: Vec<u32>,
+        text_before_close: &str,
+        close_token_id: Option<u32>,
+        close_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        if self.state.phase != RelayPhase::ThinkingBody {
+            return Err(CoreProtocolError::SinglePenViolation {
+                step: self.state.spans.len(),
+                detail: format!(
+                    "step_thinking_body_span called in phase {:?} (expected ThinkingBody)",
+                    self.state.phase
+                ),
+            });
+        }
+        if token_ids.iter().copied().any(is_forbidden_thinking_stop_id)
+            || close_token_id.is_some_and(is_forbidden_thinking_stop_id)
+            || contains_forbidden_thinking_stop_text(text_before_close)
+            || contains_forbidden_thinking_stop_text(close_piece)
+        {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "unclosed <think> in ThinkingBody: stop token emitted before </think>".to_string(),
+            ));
+        }
+        if let Some(close_tid) = close_token_id {
+            token_ids.push(close_tid);
+        }
+        let span_text = format!("{text_before_close}{close_piece}");
+        let mut candidate = self.state.plan_buf.clone();
+        candidate.push_str(&span_text);
+        let Some(split) =
+            heal_delimiter_crossing(&candidate, "</think>", POST_THINK_MODE_OPEN_FRAMING)?
+        else {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "step_thinking_body_span requires closing </think> delimiter".to_string(),
+            ));
+        };
+
+        let base_bank = self.resolve_bank(CartridgeBank::Base);
+        self.state.plan_buf = split.head_before_delimiter;
+        let record = PenSpanRecord {
+            step_index: self.state.spans.len(),
+            phase: RelayPhase::ThinkingBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(base_bank),
+            consumer_bank: base_bank,
+            text: span_text.clone(),
+            token_ids,
+        };
+        self.state.full_wire_text.push_str(&span_text);
+        self.state.spans.push(record.clone());
+        self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+        self.state.phase = if self.state.pending_harness_prefill.is_empty() {
+            RelayPhase::ModeLabel
+        } else {
+            RelayPhase::PostThinkingPrefill
+        };
+        Ok(record)
+    }
+
     pub(super) fn step_router_mode_token(
         &mut self,
         token_id: u32,
@@ -20,7 +158,44 @@ impl RelayMachine<QwenChatMlProtocol> {
         candidate.push_str(token_piece);
         let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
 
-        if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
+        if self.state.wire_style.is_post_think() {
+            if let Some(bracket_pos) = candidate.find(']') {
+                let mode = heal_mode_label_buffer(&candidate[..bracket_pos])?;
+                if let Some(legal) = self.state.legal_modes.as_ref() {
+                    if !legal.contains(&mode) {
+                        return Err(CoreProtocolError::IllegalModeForState {
+                            mode,
+                            legal: legal.clone(),
+                        });
+                    }
+                }
+                let upcoming_framing = format!("\n{}\n", mode.route_tag().open_tag());
+                let split = heal_delimiter_crossing(&candidate, "]", &upcoming_framing)?
+                    .expect("closing bracket already located in candidate");
+                self.state.selected_mode = Some(mode);
+                self.state.mode_buf = split.head_before_delimiter;
+
+                let record = PenSpanRecord {
+                    step_index: self.state.spans.len(),
+                    phase: RelayPhase::ModeLabel,
+                    pen: PenOwner::RouterPen,
+                    producer_bank: Some(orient_bank),
+                    consumer_bank: orient_bank,
+                    text: token_piece.to_string(),
+                    token_ids: vec![token_id],
+                };
+                self.state.full_wire_text.push_str(token_piece);
+                self.state.spans.push(record.clone());
+
+                self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+                self.state.phase = if self.state.pending_harness_prefill.is_empty() {
+                    RelayPhase::PayloadBody
+                } else {
+                    RelayPhase::PostPlanPrefill
+                };
+                return Ok(record);
+            }
+        } else if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
             let mode = heal_mode_label_buffer(&split.head_before_delimiter)?;
             if let Some(legal) = self.state.legal_modes.as_ref() {
                 if !legal.contains(&mode) {

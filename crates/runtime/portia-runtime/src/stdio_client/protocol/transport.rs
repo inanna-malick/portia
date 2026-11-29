@@ -125,6 +125,10 @@ pub trait WorkerTransport {
     }
     fn reset_session(&mut self) -> Result<()>;
     fn reset_task_state(&mut self) -> Result<()>;
+    /// Active KV/DeltaNet slot identifier bound on this transport (`"default"` unless switched via [`Self::select_kv_slot`]).
+    fn active_kv_slot_id(&self) -> &str {
+        "default"
+    }
     /// Select the active `kv_slot` on workers that support multi-slot KV/DeltaNet multiplexing.
     fn select_kv_slot(&mut self, _kv_slot: &str) {}
     /// Deep-clone `src_slot` into `dst_slot` with isolated KV/DeltaNet tensor storage.

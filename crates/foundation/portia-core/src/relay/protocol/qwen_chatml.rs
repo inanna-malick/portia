@@ -7,8 +7,8 @@ use crate::machine::{
 };
 use crate::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GrammarCartridgeSpec, LegalModeSet,
-    NonEmptyLiterals, PayloadGrammarAutomaton, PenSpanRecord, RelayMachine, RelayPhase,
-    TypedTurnAction, TURN_OPEN_PREFILL,
+    NonEmptyLiterals, PayloadGrammarAutomaton, PenSpanRecord, QwenTurnWireStyle, RelayMachine,
+    RelayPhase, TypedTurnAction,
 };
 use crate::{
     CartridgeBank, CoreProtocolError, KvPrefillDisposition, NormalizedWireChunk, Mode,
@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 pub struct QwenTurnGrammarSpec {
     legal_modes: LegalModeSet,
     payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    #[serde(default, skip_serializing_if = "QwenTurnWireStyle::is_pre_think")]
+    wire_style: QwenTurnWireStyle,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +32,8 @@ struct QwenTurnGrammarWire {
     legal_modes: LegalModeSet,
     #[serde(deserialize_with = "read_payload_grammars")]
     payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    #[serde(default)]
+    wire_style: QwenTurnWireStyle,
 }
 
 fn read_payload_grammars<'de, D: serde::Deserializer<'de>>(
@@ -98,7 +102,19 @@ impl QwenTurnGrammarSpec {
         Ok(Self {
             legal_modes,
             payload_grammars,
+            wire_style: QwenTurnWireStyle::PreThinkWithPlan,
         })
+    }
+
+    #[must_use]
+    pub const fn with_wire_style(mut self, wire_style: QwenTurnWireStyle) -> Self {
+        self.wire_style = wire_style;
+        self
+    }
+
+    #[must_use]
+    pub const fn wire_style(&self) -> QwenTurnWireStyle {
+        self.wire_style
     }
 
     pub fn legal_mode_set(&self) -> &LegalModeSet {
@@ -114,7 +130,7 @@ impl TryFrom<QwenTurnGrammarWire> for QwenTurnGrammarSpec {
     type Error = TurnGrammarError;
 
     fn try_from(wire: QwenTurnGrammarWire) -> Result<Self, Self::Error> {
-        Self::try_new(wire.legal_modes, wire.payload_grammars)
+        Ok(Self::try_new(wire.legal_modes, wire.payload_grammars)?.with_wire_style(wire.wire_style))
     }
 }
 
@@ -142,6 +158,7 @@ impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
 /// Internal turn state owned by `RelayMachine<QwenChatMlProtocol>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QwenRelayState {
+    pub(crate) wire_style: QwenTurnWireStyle,
     pub(crate) phase: RelayPhase,
     pub(crate) selected_mode: Option<Mode>,
     pub(crate) grammar_mounted_for_phase: Option<RelayPhase>,
@@ -158,14 +175,23 @@ pub struct QwenRelayState {
 impl QwenRelayState {
     #[must_use]
     pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
+        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan)
+    }
+
+    #[must_use]
+    pub fn with_wire_style(
+        bank_resolution: BankResolutionPolicy,
+        wire_style: QwenTurnWireStyle,
+    ) -> Self {
         Self {
+            wire_style,
             phase: RelayPhase::TurnOpenPrefill,
             selected_mode: None,
             grammar_mounted_for_phase: None,
             mode_buf: String::new(),
             plan_buf: String::new(),
             payload_buf: String::new(),
-            pending_harness_prefill: TURN_OPEN_PREFILL.to_string(),
+            pending_harness_prefill: wire_style.turn_open_prefill().to_string(),
             full_wire_text: String::new(),
             spans: Vec::new(),
             legal_modes: None,
@@ -216,9 +242,14 @@ fn advance_qwen_coalgebra(
                 return Ok(TurnCoalgebraStep::Complete(completed));
             }
             relay.state.phase = match relay.state.phase {
-                RelayPhase::PostThinkingPrefill | RelayPhase::TurnOpenPrefill => {
-                    RelayPhase::ModeLabel
+                RelayPhase::TurnOpenPrefill => {
+                    if relay.state.wire_style.is_post_think() {
+                        RelayPhase::ThinkingBody
+                    } else {
+                        RelayPhase::ModeLabel
+                    }
                 }
+                RelayPhase::PostThinkingPrefill => RelayPhase::ModeLabel,
                 RelayPhase::PostModePrefill => RelayPhase::PlanBody,
                 RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,
                 RelayPhase::ThinkingBody
@@ -278,7 +309,7 @@ impl WireProtocol for QwenChatMlProtocol {
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
     ) -> TurnCoalgebraStep<Self> {
-        let mut state = QwenRelayState::with_bank_resolution(bank_resolution);
+        let mut state = QwenRelayState::with_wire_style(bank_resolution, spec.wire_style);
         state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
         build_harness_prefill_step(RelayMachine { state }, spec.clone())
     }
@@ -368,11 +399,11 @@ impl WireProtocol for QwenChatMlProtocol {
             return Some(CartridgeBank::Base);
         }
         match last.phase {
+            RelayPhase::ThinkingBody => Some(CartridgeBank::Base),
             RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
             RelayPhase::PlanBody => state.selected_mode.map(CartridgeBank::ModePlan),
             RelayPhase::PayloadBody => state.selected_mode.map(CartridgeBank::ModePayload),
             RelayPhase::TurnOpenPrefill
-            | RelayPhase::ThinkingBody
             | RelayPhase::PostThinkingPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill
