@@ -88,9 +88,8 @@ impl LiveSqlSessionDriver {
                 .with_chat_continuation(true);
             }
             SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
-                self.task.ask_clarified_in_task = true;
-                self.task.unchanged_repeat_read_at_version = None;
-                self.task.nonverify_reads_at_version = None;
+                self.task.ask_latch.record_clarification();
+                self.task.observations.reset_read_saturation();
                 (
                     text.clone(),
                     "CLARIFIED",
@@ -100,9 +99,8 @@ impl LiveSqlSessionDriver {
                 )
             }
             SessionInterruptReply::PrematureAskNudge(text) if !text.trim().is_empty() => {
-                self.task.ask_nudged_since_last_db_step = true;
-                self.task.unchanged_repeat_read_at_version = None;
-                self.task.nonverify_reads_at_version = None;
+                self.task.ask_latch.record_nudge();
+                self.task.observations.reset_read_saturation();
                 (
                     text.clone(),
                     "NUDGED",

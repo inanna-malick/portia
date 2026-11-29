@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use types::{
-    DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SessionDbWriteLedger,
-    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, DEFAULT_MAX_MATERIALIZED_BYTES,
+    DatabaseSnapshot, DriverInterruptHandle, EpochObservationWindow, ReadPreviewSnapshot, SessionDbWriteLedger,
+    SqlExecutionBudget, SqlExecutionLimitHit, TaskAskLatch, TaskEpistemicState, DEFAULT_MAX_MATERIALIZED_BYTES,
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use epoch_state::CachedCatalogMetadata;

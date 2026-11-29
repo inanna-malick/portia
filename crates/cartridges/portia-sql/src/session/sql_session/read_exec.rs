@@ -79,7 +79,7 @@ impl LiveSqlSessionDriver {
             self.backend.query_readonly(sql, budget, Some(cancel_ref))
         };
         let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
-        self.task.ask_nudged_since_last_db_step = false;
+        self.task.ask_latch.on_db_step();
 
         match res {
             Ok(mut outcome) => {
@@ -128,37 +128,18 @@ impl LiveSqlSessionDriver {
                 };
                 let read_operation = Some(ObservationOperation::SqlRead(read_purpose));
                 let limit_hit_obs = limit_hit;
-                let version = self.db_version;
-                let (epoch, seen) = self
-                    .task
-                    .seen_reads_at_version
-                    .get_or_insert_with(|| (version, Default::default()));
-                if *epoch != version {
-                    seen.clear();
-                    *epoch = version;
-                }
                 // Non-deterministic expressions and data on another connection can change
                 // independently of our write epoch. Post-write `Verification` reads never
                 // mark `already_observed_unchanged` or suppress rows even after a no-op write.
-                let was_seen_unchanged = limit_hit_obs.is_none() && {
+                let signature = limit_hit_obs.is_none().then(|| {
                     let mut hash = Sha256::new();
                     serde_json::to_writer(&mut hash, &(&columns, &rows))
                         .expect("serializing JSON cells into a digest cannot fail");
-                    let signature: [u8; 32] = hash.finalize().into();
-                    seen.insert(sql.trim().to_owned(), signature) == Some(signature)
-                };
-                let repeated = read_purpose != ReadPurpose::Verification && was_seen_unchanged;
-                if limit_hit_obs.is_none() && read_purpose != ReadPurpose::Verification {
-                    let (sat_ep, statements) = self
-                        .task
-                        .nonverify_reads_at_version
-                        .get_or_insert_with(|| (version, BTreeSet::new()));
-                    if *sat_ep != version {
-                        *sat_ep = version;
-                        statements.clear();
-                    }
-                    statements.insert(sql.trim().to_owned());
-                }
+                    hash.finalize().into()
+                });
+                let repeated = self.task.observations.record_read(
+                    self.db_version, sql, read_purpose, signature,
+                );
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
@@ -222,13 +203,10 @@ impl LiveSqlSessionDriver {
                         .difference(&self.task.read_tables)
                         .map(ToString::to_string)
                         .collect();
-                    self.task.unchanged_repeat_read_at_version = Some(self.db_version);
                     observation.repeated_read = Some(Box::new(RepeatedRead {
                         prior_row_count: count,
                         unread_probed_tables,
                     }));
-                } else {
-                    self.task.unchanged_repeat_read_at_version = None;
                 }
                 self.with_session_facts(observation)
             }

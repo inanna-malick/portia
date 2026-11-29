@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::{PriorReadState, WriteConfirmState};
+use anyhow::{bail, Result};
+use portia_core::{PriorReadState, ResultPayload, ResultWireCommit, WriteConfirmState};
 
 use crate::schema::TableSchema;
 
@@ -78,7 +79,7 @@ pub struct EpistemicPhaseState {
 }
 
 impl EpistemicPhaseState {
-    pub(crate) fn result_row_bounds(&self) -> (usize, Option<usize>) {
+    fn result_row_bounds(&self) -> (usize, Option<usize>) {
         if self.unverified_committed_write || !self.prior_read.is_last_read_non_empty() {
             (0, Some(0))
         } else {
@@ -105,6 +106,73 @@ pub struct EpistemicSqlGrammarCartridge<'a> {
     pub mutability: SessionMutability,
     pub executed_epoch_reads: &'a [String],
     pub rejected_epoch_writes: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+enum ResultForm<'a> {
+    Explicit(&'a EpistemicPhaseState),
+    Cursor(&'a EpistemicSqlGrammarCartridge<'a>),
+}
+
+impl ResultForm<'_> {
+    fn check(self) -> Result<(), &'static str> {
+        let phase = match self {
+            Self::Explicit(phase) => phase,
+            Self::Cursor(cart) => &cart.phase,
+        };
+        let reason = |explicit, cursor| match self {
+            Self::Explicit(_) => explicit,
+            Self::Cursor(_) => cursor,
+        };
+        const CURSOR_VETO: &str = "operator Veto is latched with zero committed writes";
+        let vetoed = phase.write_confirm.is_vetoed();
+        if vetoed {
+            if !phase.has_committed_write {
+                return Err(reason(
+                    "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed",
+                    CURSOR_VETO,
+                ));
+            }
+            if phase.unverified_committed_write {
+                return Err(reason(
+                    "Unverified committed write requires verification via Mode::Read before Result",
+                    "a committed write must be verified via Mode::Read before submitting partial-commit Result",
+                ));
+            }
+        } else if phase.pending_write != PendingWriteObligation::None {
+            return Err(reason(
+                "Pending write must be resolved before Result",
+                "a rolled-back or revised write remains unresolved",
+            ));
+        }
+
+        let observed = phase.discovery == DiscoveryPhase::DataObserved;
+        match self {
+            Self::Explicit(_) if phase.has_committed_write => return Ok(()),
+            Self::Cursor(cart) if vetoed => {
+                return if cart.probed_schemas().is_empty() {
+                    Err("no table schema is currently probed")
+                } else {
+                    Ok(())
+                };
+            }
+            Self::Cursor(cart) if cart.is_empty_discovered_catalog() => return Ok(()),
+            Self::Cursor(cart) if cart.probed_schemas().is_empty() => {
+                return Err("no table schema has been probed in this session yet");
+            }
+            Self::Explicit(_) | Self::Cursor(_) => {}
+        }
+        if phase.prior_read.is_only_aborted_before_first_row() {
+            return Err(reason(
+                "IncompleteReadBeforeFirstRow: prior Mode::Read aborted before returning row 0; Mode::Result is sealed",
+                "prior SELECT read aborted before materializing row 0",
+            ));
+        }
+        if matches!(self, Self::Cursor(_)) && !observed {
+            return Err("no SELECT read or committed write has observed data in the current task");
+        }
+        Ok(())
+    }
 }
 
 impl EpistemicSqlGrammarCartridge<'_> {
@@ -325,20 +393,46 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// (`!unverified_committed_write`).
     #[must_use]
     pub fn result_legal(&self) -> bool {
-        if self.phase.write_confirm.is_vetoed() {
-            return self.phase.has_committed_write
-                && !self.probed_schemas().is_empty()
-                && !self.phase.unverified_committed_write;
+        ResultForm::Cursor(self).check().is_ok()
+    }
+
+    pub(crate) fn cursor_result_bounds(&self) -> Result<(usize, Option<usize>)> {
+        ResultForm::Cursor(self).check()
+            .map_err(|reason| anyhow::anyhow!("Mode::Result is sealed: {reason}"))?;
+        Ok(self.phase.result_row_bounds())
+    }
+
+    /// Cursor forms follow the generated grammar. Explicit JSON may report before discovery,
+    /// but cannot bypass a write obligation. These guards precede malformed-payload errors too.
+    pub(crate) fn validate_result_commit(
+        phase: EpistemicPhaseState,
+        payload: &str,
+        cursor_bounds: impl FnOnce() -> Result<(usize, Option<usize>)>,
+    ) -> Result<ResultWireCommit> {
+        let commit = ResultPayload::parse_wire_commit(payload);
+        match &commit {
+            Ok(ResultWireCommit::ReturnEmpty { .. }) => {
+                let (min_rows, _) = cursor_bounds()?;
+                if min_rows > 0 {
+                    bail!("Non-empty read requires RETURN rows");
+                }
+            }
+            Ok(ResultWireCommit::ReturnRows { .. }) => {
+                let (_, max_rows) = cursor_bounds()?;
+                if max_rows == Some(0) {
+                    bail!("RETURN rows requires a prior completed non-empty Mode::Read and no unverified write");
+                }
+            }
+            Ok(ResultWireCommit::Explicit(_)) | Err(_) => {
+                ResultForm::Explicit(&phase).check().map_err(anyhow::Error::msg)?;
+                if let Ok(ResultWireCommit::Explicit(result)) = &commit {
+                    if phase.unverified_committed_write && !result.rows.is_empty() {
+                        bail!("Unverified write requires empty Result rows");
+                    }
+                }
+            }
         }
-        if self.phase.pending_write != PendingWriteObligation::None {
-            return false;
-        }
-        if self.is_empty_discovered_catalog() {
-            return true;
-        }
-        !self.probed_schemas().is_empty()
-            && matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
-            && !self.phase.prior_read.is_only_aborted_before_first_row()
+        commit.map_err(Into::into)
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` with zero prior committed writes (`R7b`),

@@ -105,8 +105,7 @@ impl LiveSqlSessionDriver {
                     SessionInterruptReply::ApproveWrite => {}
                     SessionInterruptReply::VetoWrite => {
                         self.task.record_operator_veto();
-                        self.task.unchanged_repeat_read_at_version = None;
-                        self.task.nonverify_reads_at_version = None;
+                        self.task.observations.reset_read_saturation();
                         return DriverObservation::ok_write_vetoed(
                             event_id,
                             self.db_version,
@@ -118,9 +117,8 @@ impl LiveSqlSessionDriver {
                         operator_note: note,
                     } if !note.trim().is_empty() => {
                         self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
-                        self.task.ask_nudged_since_last_db_step = false;
-                        self.task.unchanged_repeat_read_at_version = None;
-                        self.task.nonverify_reads_at_version = None;
+                        self.task.ask_latch.on_db_step();
+                        self.task.observations.reset_read_saturation();
                         return DriverObservation::ok_write_revised(
                             event_id,
                             self.db_version,
@@ -157,7 +155,7 @@ impl LiveSqlSessionDriver {
             )
         };
         let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
-        self.task.ask_nudged_since_last_db_step = false;
+        self.task.ask_latch.on_db_step();
 
         match write_res {
             Ok(outcome) => {
@@ -230,13 +228,7 @@ impl LiveSqlSessionDriver {
                 }
 
                 let commit_receipt = if committed {
-                    if self.db_version == pre_db_version {
-                        // Value-idempotent SQLite write (`affected > 0`, `sqlite_epoch_changed == false`):
-                        // keep `db_version` unchanged so `TurnCycleDetector` keeps prior `Mode::Write`
-                        // entries armed and outcome summaries report zero net DB changes, while clearing
-                        // `seen_reads_at_version` so post-write verification `SELECT *` is unblocked.
-                        self.task.seen_reads_at_version = None;
-                    }
+                    self.task.observations.invalidate_after_committed_write(self.db_version);
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
                     let mut verification_clause = BTreeSet::new();
@@ -262,10 +254,6 @@ impl LiveSqlSessionDriver {
                     self.task.record_rejected_write(self.db_version, sql);
                     None
                 };
-                if committed || self.db_version != pre_db_version {
-                    self.task.unchanged_repeat_read_at_version = None;
-                    self.task.nonverify_reads_at_version = None;
-                }
                 DriverObservation::ok_write(
                     event_id,
                     self.db_version,

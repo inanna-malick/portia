@@ -623,6 +623,19 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 }
 
 #[test]
+fn veto_after_verified_commit_reports_missing_probed_schema() {
+    let tables = [String::from("orders")];
+    let mut cart = cart_probed(&tables, &[]);
+    cart.phase.has_committed_write = true;
+    cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
+    let error = compile_epistemic_span_grammar(&cart, Mode::Result).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Mode::Result is sealed: no table schema is currently probed"
+    );
+}
+
+#[test]
 fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_result_legal() {
     use crate::session::{format_observation_wire_chunk, EpisodeObservation};
     use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
