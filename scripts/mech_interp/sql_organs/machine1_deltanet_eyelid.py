@@ -257,12 +257,12 @@ def compile_machine1_cgs2_and_cardinality_organ(
             lam=48.0, g_pos=4.8, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-7.8,
         )
 
-    wg_d, wu_d = _fit_obs_diode(Xp_desc, [Xp_sel, Xp_zero, Xp_ambig, Xn_int])
-    wg_s, wu_s = _fit_obs_diode(Xp_sel, [Xp_desc, Xp_zero, Xp_ambig, Xn_int])
-    wg_z, wu_z = _fit_obs_diode(Xp_zero, [Xp_desc, Xp_sel, Xp_ambig, Xn_int])
-    wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int])
+    wg_d, wu_d = _fit_obs_diode(Xp_desc, [Xp_sel, Xp_zero, Xp_ambig, Xn_int, catalog])
+    wg_s, wu_s = _fit_obs_diode(Xp_sel, [Xp_desc, Xp_zero, Xp_ambig, Xn_int, catalog])
+    wg_z, wu_z = _fit_obs_diode(Xp_zero, [Xp_desc, Xp_sel, Xp_ambig, Xn_int, catalog])
+    wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int, catalog])
     wg_r, wu_r = solve_fisher_reverse_bias_slot_pair(
-        Xp_recv, [Xn_cold, Xn_int], Xb, [Xp_recv, Xn_int],
+        Xp_recv, [Xn_cold, Xn_int, catalog], Xb, [Xp_recv, Xn_int],
         pos_weight=240.0, neg_weight=300.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
         lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
     )
