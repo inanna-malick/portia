@@ -558,6 +558,7 @@ fn emit_per_table_write_dml_rules(
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
             let any_col = format!("( {tbl} \".\" )? any_name");
             ScopedColumnTyping {
+                strict_pg_operands: false,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
                 text_col_ref_rhs: Some(any_col),
@@ -577,6 +578,7 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
+                strict_pg_operands: false,
                 num_col_ref_rhs: spec
                     .expr_cols
                     .num_term
@@ -793,6 +795,7 @@ pub(super) fn assemble_specialized_portable_lark(
     dialect: SqlDialectKind,
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&BTreeSet<TableName>>,
+    tier: super::ReadGrammarTier,
 ) -> GrammarCartridgeSpec {
     let Some(table_term_def) = compile_schema_ident_terminal(
         schemas.iter().map(|sc| sc.table_name.as_str()),
@@ -874,11 +877,29 @@ pub(super) fn assemble_specialized_portable_lark(
             executed_reads: executed_epoch_reads,
             required_unread_tables,
         },
+        mode == Mode::Read && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
     );
-    emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition, &qual_rules);
+    emit_typed_expr_rules(
+        &mut out,
+        &mut terminal_defs,
+        &partition,
+        &qual_rules,
+        dialect,
+    );
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
+    out.push_str(match dialect {
+        SqlDialectKind::Sqlite => concat!(
+            "temporal_prefix: /(?i-u:date|datetime)\\(/ | /(?i-u:strftime)\\(/ STRING_LITERAL \",\"\n",
+            "json_open: /(?i-u:json_extract)\\(/\njson_key: JSON_FIELD_PATH\n",
+        ),
+        SqlDialectKind::MySql => "temporal_prefix: /(?i-u:date)\\(/\njson_open: /(?i-u:json_extract)\\(/\njson_key: JSON_FIELD_PATH\n",
+        SqlDialectKind::Postgres => concat!(
+            "temporal_prefix: /(?i-u:date)\\(/ | /(?i-u:date_trunc)\\(/ /'(?i-u:year|quarter|month|week|day|hour|minute|second)'/ \",\" | /(?i-u:extract)\\(/ /(?i-u:year|month|day|hour|minute|second)/ K_FROM\n",
+            "json_open: /(?i-u:json_extract_path_text)\\(/\njson_key: STRING_LITERAL\n",
+        ),
+    });
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
-    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal());
+    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal(dialect));
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");
     }

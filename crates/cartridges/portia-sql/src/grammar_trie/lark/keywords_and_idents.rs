@@ -335,15 +335,46 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
     }
 }
 
-/// Emit bounded `IDENTIFIER` (`<= 64` chars) for `SELECT ... AS <column_alias>` and 0-column
+/// Emit bounded ASCII `IDENTIFIER` (63 bytes on PostgreSQL, 64 otherwise) for aliases and 0-column
 /// untyped table fallbacks, excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`]
 /// plus glued clause keywords (`ORDERBY`, `GROUPBY`, `LEFTJOIN`, etc.).
-pub(super) fn compile_non_reserved_identifier_terminal() -> String {
+pub(super) fn compile_non_reserved_identifier_terminal(dialect: SqlDialectKind) -> String {
+    use std::fmt::Write as _;
+    let tail = if dialect == SqlDialectKind::Postgres {
+        62
+    } else {
+        63
+    };
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
     const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
-    format!(
-        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,63}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
-    )
+    let mut terminals = format!(
+        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,{tail}}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
+    );
+    if dialect != SqlDialectKind::Postgres {
+        terminals.push_str("\nQUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/");
+        return terminals;
+    }
+    terminals.push_str(concat!(
+        "\nPG_CHAR1: /[\\x01-\\x09\\x0B-\\x0C\\x0E-\\x21\\x23-\\x7F]|\"\"/\n",
+        "PG_CHAR2: /[\\x{80}-\\x{7FF}]/\n",
+        "PG_CHAR3: /[\\x{800}-\\x{FFFF}]/\n",
+        "PG_CHAR4: /[\\x{10000}-\\x{10FFFF}]/\n",
+    ));
+    for budget in 1usize..=63 {
+        let _ = write!(terminals, "PG_IDENT{budget}: ");
+        for width in 1..=budget.min(4) {
+            if width > 1 {
+                terminals.push_str(" | ");
+            }
+            let _ = write!(terminals, "PG_CHAR{width}");
+            if width < budget {
+                let _ = write!(terminals, " PG_IDENT{}?", budget - width);
+            }
+        }
+        terminals.push('\n');
+    }
+    terminals.push_str(r#"QUOTED_IDENT: /"/ PG_IDENT63 /"/"#);
+    terminals
 }
 
 /// Compile a deduplicated list of schema identifiers into a terminal definition under `dialect`
@@ -463,13 +494,30 @@ pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
 ) -> portia_core::GrammarCartridgeSpec {
-    super::dml_builder::assemble_specialized_portable_lark(
+    specialize_portable_lark_for_schemas_with_tier(
         schemas,
         start_rule,
         empty_fallback_mode,
         dialect,
         executed_epoch_reads,
         required_unread_tables,
+        super::ReadGrammarTier::StrictContextFree,
+    )
+}
+
+/// Specialize a trusted start rule with the same mode, dialect and replay restrictions as
+/// the live cartridge. The analytical tier requires schema binding before execution.
+pub fn specialize_portable_lark_for_schemas_with_tier(
+    schemas: &[TableSchema],
+    start_rule: &str,
+    mode: portia_core::Mode,
+    dialect: SqlDialectKind,
+    executed_epoch_reads: &[String],
+    required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
+    tier: super::ReadGrammarTier,
+) -> portia_core::GrammarCartridgeSpec {
+    super::dml_builder::assemble_specialized_portable_lark(
+        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, tier,
     )
 }
 

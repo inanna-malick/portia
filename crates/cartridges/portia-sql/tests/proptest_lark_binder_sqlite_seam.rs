@@ -65,6 +65,140 @@ fn lark_for(schemas: &[TableSchema], mode: Mode) -> String {
     }
 }
 
+fn analytical_read_verifier(
+    schemas: &[TableSchema], dialect: SqlDialectKind, tier: portia_sql::ReadGrammarTier,
+) -> GrammarVerifier {
+    analytical_verifier_with_harness(
+        schemas,
+        dialect,
+        tier,
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+    )
+}
+
+fn analytical_verifier_with_harness(
+    schemas: &[TableSchema],
+    dialect: SqlDialectKind,
+    tier: portia_sql::ReadGrammarTier,
+    harness: TokenizerHarness,
+) -> GrammarVerifier {
+    let GrammarCartridgeSpec::LarkGrammar(lark) =
+        portia_sql::specialize_portable_lark_for_schemas_with_tier(
+            schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            dialect,
+            &[],
+            None,
+            tier,
+        )
+    else {
+        panic!("expected read grammar");
+    };
+    GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap()
+}
+
+#[path = "proptest_lark_binder_sqlite_seam/analytical.rs"]
+mod analytical;
+
+#[test]
+fn analytical_ctes_cannot_read_beyond_the_probed_snapshot() {
+    use portia_sql::schema::{CanonicalSqlType::Integer, ColumnConstraint::NotNull};
+    let accounts = TableSchema::new(
+        "accounts",
+        vec![ColumnSchema::new("acct_id", Integer, NotNull)],
+    );
+    let sql = "WITH q AS (SELECT ev_id FROM events) SELECT q.ev_id FROM q;";
+    for dialect in SqlDialectKind::ALL {
+        let error =
+            bind_sql_for_dialect(sql, dialect, Some(std::slice::from_ref(&accounts))).unwrap_err();
+        assert!(
+            matches!(error, portia_sql::SqlBindError::Schema(ref detail) if detail.contains("Unknown table `events`")),
+            "{dialect}: {error}"
+        );
+    }
+}
+
+#[test]
+fn using_wildcard_assigns_dialect_ordered_cte_output_types() {
+    use portia_sql::schema::{
+        CanonicalSqlType::{Boolean, Integer, Text},
+        ColumnConstraint::NotNull,
+    };
+    let col = |name, ty| ColumnSchema::new(name, ty, NotNull);
+    let schemas = [
+        TableSchema::new("l", vec![col("active", Boolean), col("id", Integer)]),
+        TableSchema::new("r", vec![col("id", Integer), col("payload", Text)]),
+    ];
+    let prefix = "WITH q(k, flag, payload) AS (SELECT * FROM l JOIN r USING (id))";
+    let sql = |column| format!("{prefix} SELECT SUM(q.{column}) FROM q;");
+    bind_sql_for_dialect(&sql("k"), SqlDialectKind::Postgres, Some(&schemas)).unwrap();
+    let err =
+        bind_sql_for_dialect(&sql("flag"), SqlDialectKind::Postgres, Some(&schemas)).unwrap_err();
+    assert!(
+        matches!(err, portia_sql::SqlBindError::Schema(ref detail) if detail.contains("Boolean") || detail.contains("BOOLEAN")),
+        "{err}"
+    );
+    for dialect in SqlDialectKind::ALL {
+        let mut multi = schemas.clone();
+        for table in &mut multi {
+            table.columns.push(col("batch", Integer));
+        }
+        let projected_refs = |projection: &str, names: &str, position: &str| {
+            let sql = format!("WITH q({names}) AS (SELECT {projection} FROM l JOIN r USING (batch, id)) SELECT q.{position} FROM q;");
+            let BoundSqlStatement::Read(read) =
+                bind_sql_for_dialect(&sql, dialect, Some(&multi)).unwrap()
+            else {
+                panic!("expected read")
+            };
+            read.column_refs
+                .into_iter()
+                .filter_map(|(_, column)| column)
+                .collect::<BTreeSet<_>>()
+        };
+        let flag = if dialect == SqlDialectKind::Sqlite {
+            "one"
+        } else {
+            "three"
+        };
+        let aliases = "one,two,three,four";
+        for position in ["one", "two", "three", "four"] {
+            let refs = projected_refs("*", aliases, position);
+            assert_eq!(
+                refs.contains("active"),
+                position == flag,
+                "{dialect}: {position}"
+            );
+            assert_eq!(
+                refs.contains("payload"),
+                position == "four",
+                "{dialect}: {position}"
+            );
+        }
+        assert!(projected_refs("r.*", "one,two,three", "two").contains("payload"));
+    }
+}
+
+#[test]
+fn sqlite_forward_ctes_validate_resolved_output_names() {
+    let (_, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for dependency in [
+        "SELECT ev_id FROM events",
+        "SELECT * FROM c), c AS (SELECT ev_id FROM events",
+    ] {
+        for (column, valid) in [("ev_id", true), ("missing", false)] {
+            let sql = format!(
+                "WITH a AS (SELECT b.{column} FROM b), b AS ({dependency}) SELECT * FROM a;"
+            );
+            assert_eq!(
+                bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                valid,
+                "{sql}"
+            );
+        }
+    }
+}
+
 fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choice: usize) -> String {
     let s_lit = ["''", "'O''Reilly'", "'OPEN'", "'alpha'"][str_choice % 4];
     match profile {
@@ -282,6 +416,34 @@ proptest! {
                 "BoundSqlStatement accepted SQL `{bad_sql}` that failed SQLite with {err:?}!",
             );
         }
+    }
+
+    #[test]
+    fn analytical_read_straddles_real_window_cte_and_alias_boundaries(
+        merges in arb_adversarial_bpe_merges(vec![], 6),
+        threshold in 1..5i32,
+        dialect in prop::sample::select(SqlDialectKind::ALL.to_vec()),
+    ) {
+        let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+        let crossings = [") OVER (", "),", "a\nJOIN"];
+        let vocab: Vec<_> = crossings.iter().map(|piece| piece.as_bytes().to_vec()).chain(merges).collect();
+        let harness = TokenizerHarness::synthetic_byte_bpe(&vocab, b"<eos>").unwrap();
+        let verifier = analytical_verifier_with_harness(&schemas, dialect, portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases, harness.clone());
+        let sql = format!("WITH ranked AS (SELECT e.acct_id, ROW_NUMBER() OVER (ORDER BY e.ev_id) AS rn FROM events e), chosen AS (SELECT r.acct_id FROM ranked r WHERE r.rn <= {threshold}) SELECT a.acct_id FROM accounts a\nJOIN chosen c ON a.acct_id = c.acct_id;");
+        let mut remainder = sql.as_str();
+        let mut tokens = Vec::new();
+        for crossing in crossings {
+            let (prefix, suffix) = remainder.split_once(crossing).unwrap();
+            tokens.extend(harness.tokenize_str(prefix));
+            let encoded = harness.tokenize_str(crossing);
+            prop_assert_eq!(encoded.len(), 1);
+            tokens.extend(encoded);
+            remainder = suffix;
+        }
+        tokens.extend(harness.tokenize_str(remainder));
+        prop_assert!(verifier.verify_string_under_partition(&sql, &tokens).unwrap().is_accepted(), "{dialect}: {sql}");
+        prop_assert!(bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(), "{sql}");
+        prop_assert!(sqlite.query_readonly(&sql, SqlQueryBudget::default(), None).is_ok());
     }
 }
 

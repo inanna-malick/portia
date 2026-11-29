@@ -13,9 +13,7 @@ use super::super::keywords_and_idents::compile_schema_ident_terminal;
 use super::super::numeric_exprs::{
     column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
 };
-use super::expr_family::{
-    agg_value_nonterminal, emit_agg_expr_rules_dual, emit_scoped_expr_family,
-};
+use super::expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
 use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select};
 use super::using_pairs::emit_shared_using_pair_rules;
 use super::{
@@ -201,6 +199,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
             let joined = parts.join(" | ");
             ScopedColumnTyping {
+                strict_pg_operands: dialect == SqlDialectKind::Postgres,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(joined.clone()),
                 text_col_ref_rhs: Some(joined),
@@ -247,6 +246,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
                 let any_rhs = format!("{self_prefix} any_name");
                 ScopedColumnTyping {
+                    strict_pg_operands: dialect == SqlDialectKind::Postgres,
                     num_col_ref_rhs: None,
                     non_num_col_ref_rhs: Some(any_rhs.clone()),
                     text_col_ref_rhs: Some(any_rhs),
@@ -254,6 +254,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 }
             } else {
                 ScopedColumnTyping {
+                    strict_pg_operands: dialect == SqlDialectKind::Postgres,
                     num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
                     non_num_col_ref_rhs: (!non_num_parts.is_empty())
                         .then(|| non_num_parts.join(" | ")),
@@ -266,9 +267,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     emit_scoped_expr_family(out, "jn_", &join_typing, true, true);
     emit_scoped_expr_family(out, "jn_sc_", &join_typing, true, false);
-    let jn_agg_val_nt = agg_value_nonterminal("jn_", "jn_sc_", &join_typing);
-    let _ = writeln!(out, "jn_agg_val_in\t: {jn_agg_val_nt}");
-    emit_agg_expr_rules_dual(out, "jn_", "jn_sc_expr", "jn_agg_val_in");
+    emit_agg_expr_rules(out, "jn_", "jn_sc_", &join_typing);
 
     let _ = writeln!(
         out,
@@ -417,8 +416,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
         concat!(
             "join_multi_clause\t: {join_branches}\n",
             "jn_join_constraint\t: {jn_constraint}\n",
-            "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_proj_expr col_alias_opt\n",
-            "jn_res_col\t: \"*\" | {wildcard_qual} | jn_proj_expr col_alias_opt\n",
+            "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_select_value col_alias_opt\n",
+            "jn_res_col\t: \"*\" | {wildcard_qual} | ( jn_proj_expr | jn_sc_window ) col_alias_opt\n",
             "jn_having_expr\t: jn_expr\n",
             "jn_sc_ordering_term\t: jn_sc_ord_expr ( K_ASC | K_DESC )?\n",
             "jn_ordering_term\t: jn_ord_expr ( K_ASC | K_DESC )?"

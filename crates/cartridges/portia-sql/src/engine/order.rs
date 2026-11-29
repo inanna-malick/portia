@@ -3,9 +3,13 @@ use super::types::scalar_from_wire_json;
 use super::EngineError;
 use crate::{bind_sql_for_dialect, BoundSqlStatement, SqlxMultiDbBackend};
 use portia_sql_types::SqlScalar;
-use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
+use sqlparser::ast::{
+    visit_expressions, visit_relations, Expr, Ident, OrderByExpr, Query, SelectItem, SetExpr,
+    Statement, Value,
+};
 use sqlparser::parser::Parser;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::ControlFlow;
 
 /// One dense SQL rank per reference row, including LIMIT and OFFSET. Unordered results
 /// share a single rank. Fail if execution is truncated or an output cannot be aligned.
@@ -35,28 +39,17 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
     let all_ordinals = exprs
         .iter()
         .all(|term| matches!(term.expr, Expr::Value(Value::Number(_, _))));
-    let ranked_sql = if all_ordinals {
-        let columns: Vec<_> = (0..baseline.columns.len())
-            .map(|i| format!("rank_column_{i}"))
-            .collect();
-        for term in &mut exprs {
-            let Expr::Value(Value::Number(value, _)) = &term.expr else {
-                unreachable!()
-            };
-            let column = value
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|i| columns.get(i))
-                .ok_or_else(|| EngineError::Backend("unresolved ORDER BY ordinal".into()))?;
-            term.expr = Expr::Identifier(sqlparser::ast::Ident::new(column));
-        }
-        let keys = exprs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("WITH ranked_input({}) AS ({q}) SELECT ranked_input.*, DENSE_RANK() OVER (ORDER BY {keys}) FROM ranked_input ORDER BY {keys}", columns.join(", "))
+    let has_window = matches!(q.body.as_ref(), SetExpr::Select(_))
+        && visit_expressions(q.as_ref(), |expr| {
+            if matches!(expr, Expr::Function(call) if call.over.is_some()) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break();
+    let ranked_sql = if all_ordinals || has_window {
+        rank_returned_page(q, &baseline.columns, &mut exprs, dialect)?
     } else {
         match q.body.as_mut() {
             SetExpr::Select(select) => {
@@ -155,4 +148,145 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
         ));
     }
     Ok(ranks)
+}
+
+fn rank_returned_page(
+    query: &mut Query,
+    labels: &[String],
+    terms: &mut [OrderByExpr],
+    dialect: crate::SqlDialectKind,
+) -> Result<String, EngineError> {
+    let mut columns: Vec<_> = (0..labels.len())
+        .map(|index| format!("rank_column_{index}"))
+        .collect();
+    let projection = columns.join(", ");
+    let mut hidden = Vec::new();
+    for term in &mut *terms {
+        if let Expr::Value(Value::Number(value, _)) = &term.expr {
+            let column = value
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| columns[..labels.len()].get(index))
+                .ok_or_else(|| EngineError::Backend("unresolved ORDER BY ordinal".into()))?;
+            term.expr = Expr::Identifier(Ident::new(column));
+        } else if let SetExpr::Select(select) = query.body.as_ref() {
+            if let Some(key) =
+                projected_sort_key(&term.expr, &select.projection, labels, dialect, true)
+            {
+                term.expr = key;
+            } else if select.distinct.is_some() {
+                return Err(EngineError::Backend(format!("cannot grade SELECT DISTINCT window query: ORDER BY key `{}` is not available from its projected outputs", term.expr)));
+            } else {
+                let name = format!("rank_column_{}", columns.len());
+                hidden.push(SelectItem::UnnamedExpr(std::mem::replace(
+                    &mut term.expr,
+                    Expr::Identifier(Ident::new(&name)),
+                )));
+                columns.push(name);
+            }
+        }
+    }
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        select.projection.extend(hidden);
+    }
+    let mut input = String::from("ranked_input");
+    while visit_relations(query, |relation| {
+        if relation
+            .0
+            .last()
+            .is_some_and(|ident| ident.value.eq_ignore_ascii_case(&input))
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+    {
+        input.push('_');
+    }
+    let keys = terms
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("WITH {input}({}) AS ({query}) SELECT {projection}, DENSE_RANK() OVER (ORDER BY {keys}) FROM {input} ORDER BY {keys}", columns.join(", ")))
+}
+
+fn projected_sort_key(
+    key: &Expr,
+    projection: &[SelectItem],
+    labels: &[String],
+    dialect: crate::SqlDialectKind,
+    allow_output_label: bool,
+) -> Option<Expr> {
+    let reference = |index| Expr::Identifier(Ident::new(format!("rank_column_{index}")));
+    if let (true, Expr::Identifier(ident)) = (allow_output_label, key) {
+        let label = labels.iter().position(|label| match dialect {
+            crate::SqlDialectKind::Postgres if ident.quote_style.is_some() => label == &ident.value,
+            crate::SqlDialectKind::Postgres => label == &ident.value.to_ascii_lowercase(),
+            crate::SqlDialectKind::Sqlite | crate::SqlDialectKind::MySql => {
+                label.eq_ignore_ascii_case(&ident.value)
+            }
+        });
+        if let Some(index) = label {
+            return Some(reference(index));
+        }
+    }
+    let wildcard = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    for (index, item) in projection.iter().enumerate() {
+        if matches!(item, SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias {expr, ..} if expr == key)
+        {
+            if !projection[..index].iter().any(wildcard) {
+                return Some(reference(index));
+            }
+            if !projection[index + 1..].iter().any(wildcard) {
+                return labels
+                    .len()
+                    .checked_sub(projection.len() - index)
+                    .map(reference);
+            }
+        }
+    }
+    if let Expr::Nested(inner) = key {
+        return projected_sort_key(inner, projection, labels, dialect, allow_output_label)
+            .map(|e| Expr::Nested(Box::new(e)));
+    }
+    if let Expr::Collate { expr, collation } = key {
+        return Some(Expr::Collate {
+            expr: Box::new(projected_sort_key(
+                expr,
+                projection,
+                labels,
+                dialect,
+                allow_output_label,
+            )?),
+            collation: collation.clone(),
+        });
+    }
+    let operand =
+        |expr| projected_sort_key(expr, projection, labels, dialect, allow_output_label).map(Box::new);
+    if let Expr::BinaryOp { left, op, right } = key {
+        return Some(Expr::BinaryOp {
+            left: operand(left)?,
+            op: op.clone(),
+            right: operand(right)?,
+        });
+    }
+    if let Expr::UnaryOp { op, expr } = key {
+        return Some(Expr::UnaryOp {
+            op: *op,
+            expr: operand(expr)?,
+        });
+    }
+    if matches!(key, Expr::Value(_)) {
+        return Some(key.clone());
+    }
+    None
 }

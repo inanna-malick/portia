@@ -195,6 +195,7 @@ pub(super) fn emit_typed_expr_rules(
     terminal_defs: &mut Vec<String>,
     partition: &SelectExprColumnPartition,
     qual_rules: &QualifiedColumnRules,
+    dialect: SqlDialectKind,
 ) {
     let top_typing = match partition {
         SelectExprColumnPartition::AllUntyped => {
@@ -205,6 +206,7 @@ pub(super) fn emit_typed_expr_rules(
             };
             out.push_str("non_num_column_name\t: column_name\n");
             ScopedColumnTyping {
+                strict_pg_operands: dialect == SqlDialectKind::Postgres,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(non_num_ref.to_string()),
                 text_col_ref_rhs: Some(non_num_ref.to_string()),
@@ -234,6 +236,7 @@ pub(super) fn emit_typed_expr_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
+                strict_pg_operands: dialect == SqlDialectKind::Postgres,
                 num_col_ref_rhs: compose_top_col_ref_rhs(
                     num_term_def.is_some(),
                     qual_rules.has_qual_num,
@@ -264,7 +267,7 @@ pub(super) fn emit_typed_expr_rules(
 
     emit_scoped_expr_family(out, "", &top_typing, true, true);
     emit_scoped_expr_family(out, "sc_", &top_typing, true, false);
-    emit_agg_expr_rules(out, "", "sc_expr");
+    emit_agg_expr_rules(out, "", "sc_", &top_typing);
 
     let has_arith_col =
         top_typing.num_col_ref_rhs.is_some() || top_typing.non_num_col_ref_rhs.is_some();

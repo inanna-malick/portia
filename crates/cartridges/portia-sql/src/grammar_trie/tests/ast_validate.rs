@@ -20,7 +20,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET x = 1', mitigation_rule = 'FROM other_table WHERE bad_col = 2' WHERE incident_id = 501;",
         "WITH recent_bgp AS (SELECT incident_id, pop_code FROM bgp_incidents WHERE lifecycle_state = 'ACTIVE') SELECT * FROM recent_bgp;",
         "WITH base_pops AS (SELECT facility_id, pop_code FROM pop_facilities), fwd AS (SELECT * FROM base_pops) SELECT * FROM fwd;",
-        "WITH pop_facilities AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM pop_facilities;",
+        "WITH pop_facilities AS (SELECT facility_id, pop_code FROM main.pop_facilities) SELECT * FROM pop_facilities;",
         "SHOW TABLES;",
         "DESCRIBE bgp_incidents;",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
@@ -69,12 +69,16 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
 
     for (invalid_sql, expected_substr) in [
         (
+            "WITH pop_facilities AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM pop_facilities;",
+            "Circular non-recursive CTE reference: pop_facilities",
+        ),
+        (
             "UPDATE bgp_incidents SET hallucinated_col = 'SET WHERE' WHERE incident_id = 501;",
             "Hallucinated column `hallucinated_col` in SET clause",
         ),
         (
             "SELECT * FROM bgp_incidents WHERE pop_code = 'WHERE SET' AND non_existent_col = 42;",
-            "Hallucinated column `non_existent_col` in WHERE clause",
+            "Unknown column `non_existent_col` in WHERE clause",
         ),
         (
             "INSERT INTO bgp_incidents (incident_id, bogus_col) VALUES (501, 'SET WHERE');",
@@ -86,7 +90,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         ),
         (
             "SELECT * FROM bgp_incidents ORDER BY hallucinated_col DESC LIMIT 1;",
-            "Hallucinated column `hallucinated_col` in ORDER BY clause",
+            "Unknown column `hallucinated_col` in ORDER BY clause",
         ),
         (
             "SELECT * FROM bgp_incidents JOIN unknown_table ON bgp_incidents.pop_code = unknown_table.pop_code;",
@@ -94,7 +98,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         ),
         (
             "SELECT * FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.bogus_col;",
-            "Hallucinated column `bogus_col` in JOIN ON clause",
+            "Unknown column `bogus_col` in JOIN ON clause",
         ),
         (
             "SELECT ghost_table.pop_code FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.pop_code;",

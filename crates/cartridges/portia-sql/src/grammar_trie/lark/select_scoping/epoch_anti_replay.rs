@@ -36,7 +36,7 @@ pub(super) struct CompiledReadRelationSpec {
 }
 
 impl CompiledReadRelationSpec {
-    pub(super) fn scoped_typing(&self) -> ScopedColumnTyping {
+    pub(super) fn scoped_typing(&self, dialect: SqlDialectKind) -> ScopedColumnTyping {
         let qual_prefix = format!("( {} \".\" )?", self.tbl_term_name);
         if self.untyped_any
             || (self.num_term_name.is_none()
@@ -45,6 +45,7 @@ impl CompiledReadRelationSpec {
         {
             let rhs = format!("{qual_prefix} any_name");
             return ScopedColumnTyping {
+                strict_pg_operands: dialect == SqlDialectKind::Postgres,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(rhs.clone()),
                 text_col_ref_rhs: Some(rhs),
@@ -52,6 +53,7 @@ impl CompiledReadRelationSpec {
             };
         }
         ScopedColumnTyping {
+            strict_pg_operands: dialect == SqlDialectKind::Postgres,
             num_col_ref_rhs: self
                 .num_term_name
                 .as_ref()
@@ -123,17 +125,20 @@ fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> O
         return None;
     }
     let TableFactor::Table {
-        name, alias: None, ..
+        name, alias, ..
     } = &sel.from[0].relation
     else {
         return None;
     };
     let tbl_name = TableName::from_object_name_leaf(name, dialect);
+    let qual_name = alias
+        .as_ref()
+        .map_or_else(|| tbl_name.clone(), |a| TableName::from_ast_ident(&a.name, dialect));
     if sel.projection.is_empty()
         || !sel.projection.iter().all(|item| match item {
             SelectItem::Wildcard(_) => true,
             SelectItem::QualifiedWildcard(qname, _) => {
-                TableName::from_object_name_leaf(qname, dialect) == tbl_name
+                TableName::from_object_name_leaf(qname, dialect) == qual_name
             }
             SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => false,
         })

@@ -20,6 +20,7 @@ use super::expr_binder::{
     normalize_schema_column_name, schema_has_column_ident, BoundRelationCols, ScopeEnv,
 };
 use super::query_binder::{QueryBinder, QueryScopeAcc};
+use super::scope_cols::ColumnFrame;
 use super::{
     insert_has_destructive_conflict_clause, BoundWriteStatement, QualifiedTableRef, SqlBindError,
     SqlWriteOp, WriteScopeProbe,
@@ -160,6 +161,7 @@ fn bind_returning<'a>(
                     let (_, rel) = env
                         .outer_scope
                         .iter()
+                        .flat_map(|frame| &frame.relations)
                         .find(|(key, _)| key == &qualifier)
                         .ok_or_else(|| {
                             SqlBindError::Schema(format!(
@@ -297,20 +299,21 @@ pub(super) fn bind_insert_ast(
         || target_tbl.clone(),
         |id| TableName::from_ast_ident(id, dialect),
     );
-    let scope = [(
+    let mut scope = ColumnFrame::default();
+    scope.relations.push((
         target_alias,
         target_schema.map_or(
             BoundRelationCols::OpaqueDerived,
             BoundRelationCols::Physical,
         ),
-    )];
+    ));
     bind_returning(
         &mut binder,
         ins.returning.as_deref(),
         &target_tbl,
         ScopeEnv {
             ctes: &ctes,
-            outer_scope: &scope,
+            outer_scope: std::slice::from_ref(&scope),
         },
         &mut acc,
     )?;
@@ -368,20 +371,23 @@ pub(super) fn bind_update_ast(
         outer_scope: &[],
     };
     let mut acc = QueryScopeAcc::default();
-    let mut in_scope = Vec::new();
+    let mut in_scope = ColumnFrame::default();
 
     binder.bind_table_with_joins(table, empty_env, &mut in_scope, &mut acc)?;
-    let target_sc = in_scope.first().and_then(|(_, rel)| rel.physical_schema());
+    let target_sc = in_scope
+        .relations
+        .first()
+        .and_then(|(_, rel)| rel.physical_schema());
     if let Some(from_twj) = from {
         binder.bind_table_with_joins(from_twj, empty_env, &mut in_scope, &mut acc)?;
     }
 
     let upd_env = ScopeEnv {
         ctes: &empty_ctes,
-        outer_scope: &in_scope,
+        outer_scope: std::slice::from_ref(&in_scope),
     };
     let target_tbl = TableName::for_dialect(&target.table, dialect);
-    let target_alias = in_scope.first().map(|(k, _)| k.clone());
+    let target_alias = in_scope.relations.first().map(|(k, _)| k.clone());
     if let Some(sc) = target_sc {
         if assignments.is_empty() {
             return Err(SqlBindError::Schema(format!(
@@ -390,7 +396,7 @@ pub(super) fn bind_update_ast(
             )));
         }
         let mut seen_set_cols = BTreeSet::new();
-        let col_chk = Some((&in_scope[..], None));
+        let col_chk = Some((std::slice::from_ref(&in_scope), None));
         for assign in assignments {
             match &assign.target {
                 AssignmentTarget::ColumnName(obj_name) => {
@@ -527,7 +533,7 @@ pub(super) fn bind_delete_ast(
         outer_scope: &[],
     };
     let mut acc = QueryScopeAcc::default();
-    let mut in_scope = Vec::new();
+    let mut in_scope = ColumnFrame::default();
     for twj in list {
         binder.bind_table_with_joins(twj, empty_env, &mut in_scope, &mut acc)?;
     }
@@ -537,10 +543,13 @@ pub(super) fn bind_delete_ast(
         }
     }
     if let Some(sel) = &del.selection {
-        let check_cols = binder.schemas.is_some().then_some((&in_scope[..], None));
+        let check_cols = binder
+            .schemas
+            .is_some()
+            .then_some((std::slice::from_ref(&in_scope), None));
         let del_env = ScopeEnv {
             ctes: &empty_ctes,
-            outer_scope: &in_scope,
+            outer_scope: std::slice::from_ref(&in_scope),
         };
         binder.bind_expr(sel, "WHERE", check_cols, del_env, &mut acc)?;
     }
@@ -551,7 +560,7 @@ pub(super) fn bind_delete_ast(
         &TableName::for_dialect(&target.table, dialect),
         ScopeEnv {
             ctes: &empty_ctes,
-            outer_scope: &in_scope,
+            outer_scope: std::slice::from_ref(&in_scope),
         },
         &mut acc,
     )?;

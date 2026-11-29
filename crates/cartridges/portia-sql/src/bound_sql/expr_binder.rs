@@ -1,18 +1,18 @@
 //! Expression-level single-pass column-scope validator and immediate subquery provenance binder.
 
-use std::ops::ControlFlow;
+use std::{collections::HashMap, ops::ControlFlow, ptr};
 
 use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, Query, Visit, Visitor};
 
-use crate::TableName;
+use crate::schema::{normalize_sql_type_name, CanonicalSqlType};
+use crate::{SqlDialectKind, TableName};
 
 use super::query_binder::{QueryBinder, QueryScopeAcc};
 pub(super) use super::scope_cols::{
     ast_object_name_leaf_ident, ensure_ident_not_unquoted_reserved,
     ensure_object_name_not_unquoted_reserved, find_table_schema, is_ignored_sqlite_system_table,
     is_reserved_unquoted_for_dialect, normalize_column_ident, normalize_schema_column_name,
-    schema_has_column_ident, validate_column_ref_in_scope, BoundRelationCols, ColScopeCheck,
-    ScopeEnv,
+    resolve_column, schema_has_column_ident, BoundRelationCols, ColScopeCheck, ScopeEnv,
 };
 use super::{QualifiedTableRef, SqlBindError};
 
@@ -23,6 +23,204 @@ struct SinglePassExprBinder<'a, 'b, 'c> {
     env: ScopeEnv<'a, 'b>,
     acc: &'c mut QueryScopeAcc,
     nested_query_depth: usize,
+    scalar_queries: HashMap<*const Query, ExprResultType>,
+}
+
+fn diagnostic_excerpt(expr: &Expr) -> String {
+    let rendered = expr.to_string();
+    if let Some((end, _)) = rendered.char_indices().nth(119) {
+        if rendered[end..].chars().nth(1).is_some() {
+            return format!("{}…", &rendered[..end]);
+        }
+    }
+    rendered
+}
+
+impl SinglePassExprBinder<'_, '_, '_> {
+    fn result_type(&self, expr: &Expr) -> ExprResultType {
+        let Some((scope, _)) = self.col_check else {
+            return ExprResultType::Unknown;
+        };
+        let dialect = self.binder.dialect;
+        infer_result_type(
+            expr,
+            dialect,
+            &|ids| {
+                let Some((column, prefix)) = ids.split_last() else {
+                    return ExprResultType::Unknown;
+                };
+                let qualifier = prefix
+                    .last()
+                    .map(|id| TableName::from_ast_ident(id, dialect));
+                resolve_column(
+                    qualifier.as_ref(),
+                    column,
+                    dialect,
+                    scope,
+                    self.clause_label,
+                )
+                .map_or(ExprResultType::Unknown, |output| output.result_type)
+            },
+            &|query| {
+                self.scalar_queries
+                    .get(&ptr::from_ref(query))
+                    .copied()
+                    .unwrap_or(ExprResultType::Unknown)
+            },
+        )
+    }
+
+    fn check_boolean(
+        &self,
+        expr: &Expr,
+        context: &str,
+        required: bool,
+    ) -> Result<(), SqlBindError> {
+        if let ExprResultType::Known(actual) = self.result_type(expr) {
+            if (actual == CanonicalSqlType::Boolean) != required {
+                return Err(SqlBindError::Schema(format!(
+                    "{context} requires a {} operand; `{}` has type {actual}",
+                    if required { "BOOLEAN" } else { "non-BOOLEAN" },
+                    diagnostic_excerpt(expr)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_compatible_booleans<'e>(
+        &self,
+        operands: impl IntoIterator<Item = &'e Expr>,
+        context: &str,
+    ) -> Result<(), SqlBindError> {
+        let mut boolean = None;
+        for operand in operands {
+            if let ExprResultType::Known(actual) = self.result_type(operand) {
+                let is_boolean = actual == CanonicalSqlType::Boolean;
+                if boolean
+                    .replace(is_boolean)
+                    .is_some_and(|previous| previous != is_boolean)
+                {
+                    return Err(SqlBindError::Schema(format!(
+                        "{context} mixes BOOLEAN and non-BOOLEAN operands at `{}`",
+                        diagnostic_excerpt(operand)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_pg_operands(&self, expr: &Expr) -> Result<(), SqlBindError> {
+        use sqlparser::ast::{BinaryOperator, UnaryOperator};
+        if let Expr::Function(func) = expr {
+            if let Some(filter) = &func.filter {
+                self.check_boolean(filter, "FILTER", true)?;
+            }
+            if let Some(name) = builtin_name(func, SqlDialectKind::Postgres) {
+                let args = function_operands(func);
+                let positions: &[usize] = match name.as_str() {
+                    "LAG" | "LEAD" => &[1],
+                    "ROUND" | "DATE_TRUNC" => &[0, 1],
+                    "SUM"
+                    | "AVG"
+                    | "MIN"
+                    | "MAX"
+                    | "ABS"
+                    | "SIGN"
+                    | "DATE"
+                    | "LENGTH"
+                    | "JSON_EXTRACT_PATH_TEXT" => &[0],
+                    _ => &[],
+                };
+                for index in positions {
+                    if let Some(arg) = args.get(*index) {
+                        self.check_boolean(arg, &name, false)?;
+                    }
+                }
+                if matches!(name.as_str(), "COALESCE" | "NULLIF") {
+                    self.check_compatible_booleans(args.iter().copied(), &name)?;
+                }
+                if matches!(name.as_str(), "LAG" | "LEAD") {
+                    self.check_compatible_booleans(
+                        args.first().into_iter().chain(args.get(2)).copied(),
+                        &name,
+                    )?;
+                }
+            }
+        }
+        if let Expr::Extract { expr, .. } = expr {
+            self.check_boolean(expr, "EXTRACT", false)?;
+        }
+        if let Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } = expr
+        {
+            if let Some(base) = operand {
+                self.check_compatible_booleans(
+                    std::iter::once(base.as_ref()).chain(conditions),
+                    "CASE WHEN",
+                )?;
+            } else {
+                for condition in conditions {
+                    self.check_boolean(condition, "CASE WHEN", true)?;
+                }
+            }
+            self.check_compatible_booleans(
+                results.iter().chain(else_result.as_deref()),
+                "CASE result",
+            )?;
+        }
+        if let Expr::IsTrue(operand)
+        | Expr::IsNotTrue(operand)
+        | Expr::IsFalse(operand)
+        | Expr::IsNotFalse(operand)
+        | Expr::IsUnknown(operand)
+        | Expr::IsNotUnknown(operand) = expr
+        {
+            self.check_boolean(operand, "Boolean test", true)?;
+        }
+        if let Expr::UnaryOp { op, expr } = expr {
+            if matches!(
+                op,
+                UnaryOperator::Not | UnaryOperator::Plus | UnaryOperator::Minus
+            ) {
+                self.check_boolean(expr, &op.to_string(), matches!(op, UnaryOperator::Not))?;
+            }
+        }
+        if let Expr::BinaryOp { left, op, right } = expr {
+            let logical = matches!(op, BinaryOperator::And | BinaryOperator::Or);
+            if matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            ) {
+                self.check_compatible_booleans([left.as_ref(), right.as_ref()], &op.to_string())?;
+            }
+            if logical
+                || matches!(
+                    op,
+                    BinaryOperator::Plus
+                        | BinaryOperator::Minus
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
+                )
+            {
+                for operand in [left, right] {
+                    self.check_boolean(operand, &op.to_string(), logical)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn is_scalar_only_clause(clause_label: &str) -> bool {
@@ -64,7 +262,13 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         if self.nested_query_depth == 0 {
             match self.binder.bind_query_scoped(query, self.env) {
-                Ok(sub_acc) => self.acc.merge(sub_acc),
+                Ok(sub_acc) => {
+                    if let [(_, output)] = sub_acc.output_origins.as_slice() {
+                        self.scalar_queries
+                            .insert(ptr::from_ref(query), output.result_type);
+                    }
+                    self.acc.merge(sub_acc);
+                }
                 Err(err) => return ControlFlow::Break(err),
             }
         }
@@ -81,17 +285,40 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
         if self.nested_query_depth > 0 {
             return ControlFlow::Continue(());
         }
-        if is_scalar_only_clause(self.clause_label) {
-            if let Expr::Function(func) = expr {
-                if is_disallowed_aggregate_or_window_in_scalar_clause(func) {
-                    return ControlFlow::Break(SqlBindError::Schema(format!(
-                        "Aggregate or window function `{}` is not permitted in {}",
-                        func.name, self.clause_label
-                    )));
-                }
+        if let Expr::Function(func) = expr {
+            if let Err(error) = validate_function_call(func, self.binder.dialect) {
+                return ControlFlow::Break(error);
+            }
+            if self.clause_label == "HAVING" && func.over.is_some() {
+                return ControlFlow::Break(SqlBindError::Schema(format!(
+                    "Window function `{}` is not permitted in HAVING",
+                    func.name
+                )));
+            }
+            if is_scalar_only_clause(self.clause_label)
+                && is_disallowed_aggregate_or_window_in_scalar_clause(func)
+            {
+                return ControlFlow::Break(SqlBindError::Schema(format!(
+                    "Aggregate or window function `{}` is not permitted in {}",
+                    func.name, self.clause_label
+                )));
             }
         }
         let Some((scope, select_aliases)) = self.col_check else {
+            let ids = if let Expr::Identifier(ident) = expr {
+                std::slice::from_ref(ident)
+            } else if let Expr::CompoundIdentifier(ids) = expr {
+                ids.as_slice()
+            } else {
+                &[]
+            };
+            if let Err(error) = super::scope_cols::check_identifier_widths(
+                ids,
+                self.binder.dialect,
+                self.clause_label,
+            ) {
+                return ControlFlow::Break(error);
+            }
             return ControlFlow::Continue(());
         };
         let dialect = self.binder.dialect;
@@ -106,12 +333,10 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if select_aliases.is_some_and(|al| al.contains(&norm)) {
                     return ControlFlow::Continue(());
                 }
-                if let Err(e) =
-                    validate_column_ref_in_scope(None, ident, dialect, scope, self.clause_label)
-                {
-                    return ControlFlow::Break(e);
+                match resolve_column(None, ident, dialect, scope, self.clause_label) {
+                    Ok(output) => self.acc.column_refs.extend(output.origins),
+                    Err(err) => return ControlFlow::Break(err),
                 }
-                self.acc.column_refs.extend(super::scope_cols::resolved_column(None, ident, dialect, scope));
             }
             Expr::CompoundIdentifier(idents) => {
                 for ident in idents {
@@ -124,19 +349,31 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if let Some(col_ident) = idents.last() {
                     let qual = (idents.len() >= 2)
                         .then(|| TableName::from_ast_ident(&idents[idents.len() - 2], dialect));
-                    if let Err(e) = validate_column_ref_in_scope(
+                    match resolve_column(
                         qual.as_ref(),
                         col_ident,
                         dialect,
                         scope,
                         self.clause_label,
                     ) {
-                        return ControlFlow::Break(e);
+                        Ok(output) => self.acc.column_refs.extend(output.origins),
+                        Err(err) => return ControlFlow::Break(err),
                     }
-                    self.acc.column_refs.extend(super::scope_cols::resolved_column(qual.as_ref(), col_ident, dialect, scope));
                 }
             }
             _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.nested_query_depth == 0
+            && self.col_check.is_some()
+            && self.binder.dialect == SqlDialectKind::Postgres
+        {
+            if let Err(error) = self.validate_pg_operands(expr) {
+                return ControlFlow::Break(error);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -201,7 +438,7 @@ impl<'a> QueryBinder<'a> {
         col_check: Option<ColScopeCheck<'a, '_>>,
         env: ScopeEnv<'a, '_>,
         acc: &mut QueryScopeAcc,
-    ) -> Result<(), SqlBindError> {
+    ) -> Result<ExprResultType, SqlBindError> {
         let mut v = SinglePassExprBinder {
             binder: self,
             clause_label,
@@ -209,11 +446,17 @@ impl<'a> QueryBinder<'a> {
             env,
             acc,
             nested_query_depth: 0,
+            scalar_queries: HashMap::new(),
         };
-        match expr.visit(&mut v) {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(err) => Err(err),
+        if let ControlFlow::Break(err) = expr.visit(&mut v) {
+            return Err(err);
         }
+        if v.binder.dialect == SqlDialectKind::Postgres
+            && matches!(clause_label, "WHERE" | "HAVING" | "JOIN ON")
+        {
+            v.check_boolean(expr, clause_label, true)?;
+        }
+        Ok(v.result_type(expr))
     }
 
     pub(super) fn bind_aux<V: Visit>(
@@ -232,5 +475,363 @@ impl<'a> QueryBinder<'a> {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(err) => Err(err),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExprResultType {
+    NullLiteral,
+    Known(CanonicalSqlType),
+    Unknown,
+}
+
+fn widen_canonical_pair(a: CanonicalSqlType, b: CanonicalSqlType) -> CanonicalSqlType {
+    if a == b {
+        a
+    } else if a.is_numeric() && b.is_numeric() {
+        CanonicalSqlType::Real
+    } else {
+        CanonicalSqlType::Text
+    }
+}
+
+pub(crate) fn widen_non_null_types(
+    types: impl IntoIterator<Item = ExprResultType>,
+) -> ExprResultType {
+    let mut acc: Option<CanonicalSqlType> = None;
+    let mut saw_null = false;
+    for ty in types {
+        match ty {
+            ExprResultType::Known(c) => {
+                acc = Some(match acc {
+                    Some(prev) => widen_canonical_pair(prev, c),
+                    None => c,
+                });
+            }
+            ExprResultType::NullLiteral => saw_null = true,
+            ExprResultType::Unknown => {}
+        }
+    }
+    match acc {
+        Some(c) => ExprResultType::Known(c),
+        None if saw_null => ExprResultType::NullLiteral,
+        None => ExprResultType::Unknown,
+    }
+}
+
+fn builtin_name(func: &Function, dialect: SqlDialectKind) -> Option<String> {
+    let (name, prefix) = func.name.0.split_last()?;
+    if dialect == SqlDialectKind::Postgres {
+        let system_function = prefix.is_empty()
+            || matches!(prefix, [schema] if normalize_column_ident(schema, dialect) == "pg_catalog");
+        if !system_function
+            || (name.quote_style.is_some() && name.value != name.value.to_ascii_lowercase())
+        {
+            return None;
+        }
+    }
+    Some(name.value.to_ascii_uppercase())
+}
+
+fn validate_function_call(func: &Function, dialect: SqlDialectKind) -> Result<(), SqlBindError> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, Value};
+    super::scope_cols::check_identifier_widths(&func.name.0, dialect, "function name")?;
+    let FunctionArguments::List(list) = &func.args else {
+        return Ok(());
+    };
+    if let Some(offset) = list.args.get(1) {
+        if matches!(builtin_name(func, dialect).as_deref(), Some("LAG" | "LEAD"))
+            && !matches!(offset, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(number, false)))) if number.bytes().all(|byte| byte.is_ascii_digit()) && number.parse::<i32>().is_ok())
+        {
+            return Err(SqlBindError::Schema(format!(
+                "{} offset must be a non-negative integer literal in 0..=2147483647",
+                func.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn function_operands(func: &Function) -> Vec<&Expr> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr};
+    match &func.args {
+        FunctionArguments::List(list) => list
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                | FunctionArg::Named {
+                    arg: FunctionArgExpr::Expr(e),
+                    ..
+                } => Some(e),
+                FunctionArg::Unnamed(
+                    FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
+                )
+                | FunctionArg::Named {
+                    arg: FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
+                    ..
+                } => None,
+            })
+            .collect(),
+        FunctionArguments::None | FunctionArguments::Subquery(_) => Vec::new(),
+    }
+}
+
+pub(crate) fn infer_result_type(
+    expr: &Expr,
+    dialect: SqlDialectKind,
+    column_type: &impl Fn(&[sqlparser::ast::Ident]) -> ExprResultType,
+    subquery_type: &impl Fn(&Query) -> ExprResultType,
+) -> ExprResultType {
+    use sqlparser::ast::{BinaryOperator, UnaryOperator, Value};
+    let infer = |inner: &Expr| infer_result_type(inner, dialect, column_type, subquery_type);
+    match expr {
+        Expr::Identifier(ident) => column_type(std::slice::from_ref(ident)),
+        Expr::CompoundIdentifier(idents) => column_type(idents),
+        Expr::Value(val) => match val {
+            Value::Null => ExprResultType::NullLiteral,
+            Value::SingleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::DollarQuotedString(_)
+            | Value::Placeholder(_)
+                if dialect == SqlDialectKind::Postgres =>
+            {
+                ExprResultType::Unknown
+            }
+            Value::Boolean(_) => ExprResultType::Known(CanonicalSqlType::Boolean),
+            Value::Number(num_str, _) => {
+                if num_str.contains('.') || num_str.contains('e') || num_str.contains('E') {
+                    ExprResultType::Known(CanonicalSqlType::Real)
+                } else {
+                    ExprResultType::Known(CanonicalSqlType::Integer)
+                }
+            }
+            Value::HexStringLiteral(_) => ExprResultType::Known(CanonicalSqlType::Blob),
+            Value::SingleQuotedString(_)
+            | Value::DoubleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::UnicodeStringLiteral(_)
+            | Value::NationalStringLiteral(_)
+            | Value::DollarQuotedString(_)
+            | Value::TripleSingleQuotedString(_)
+            | Value::TripleDoubleQuotedString(_)
+            | Value::SingleQuotedByteStringLiteral(_)
+            | Value::DoubleQuotedByteStringLiteral(_)
+            | Value::TripleSingleQuotedByteStringLiteral(_)
+            | Value::TripleDoubleQuotedByteStringLiteral(_)
+            | Value::SingleQuotedRawStringLiteral(_)
+            | Value::DoubleQuotedRawStringLiteral(_)
+            | Value::TripleSingleQuotedRawStringLiteral(_)
+            | Value::TripleDoubleQuotedRawStringLiteral(_)
+            | Value::Placeholder(_) => ExprResultType::Known(CanonicalSqlType::Text),
+        },
+        Expr::Cast { data_type, .. } | Expr::TypedString { data_type, .. } => {
+            ExprResultType::Known(normalize_sql_type_name(&data_type.to_string()))
+        }
+        Expr::Nested(inner) => infer(inner),
+        Expr::UnaryOp { op, expr: inner } => match op {
+            UnaryOperator::Plus => infer(inner),
+            UnaryOperator::Minus => match infer(inner) {
+                ExprResultType::Known(CanonicalSqlType::Real) => {
+                    ExprResultType::Known(CanonicalSqlType::Real)
+                }
+                ExprResultType::NullLiteral => ExprResultType::NullLiteral,
+                ExprResultType::Known(_) | ExprResultType::Unknown => {
+                    ExprResultType::Known(CanonicalSqlType::Integer)
+                }
+            },
+            UnaryOperator::Not => ExprResultType::Known(CanonicalSqlType::Boolean),
+            UnaryOperator::PGBitwiseNot => ExprResultType::Known(CanonicalSqlType::Integer),
+            UnaryOperator::PGSquareRoot
+            | UnaryOperator::PGCubeRoot
+            | UnaryOperator::PGPostfixFactorial
+            | UnaryOperator::PGPrefixFactorial
+            | UnaryOperator::PGAbs => ExprResultType::Unknown,
+        },
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::StringConcat => ExprResultType::Known(CanonicalSqlType::Text),
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo => {
+                let lt = infer(left);
+                let rt = infer(right);
+                if matches!(lt, ExprResultType::Known(CanonicalSqlType::Real))
+                    || matches!(rt, ExprResultType::Known(CanonicalSqlType::Real))
+                {
+                    ExprResultType::Known(CanonicalSqlType::Real)
+                } else {
+                    ExprResultType::Known(CanonicalSqlType::Integer)
+                }
+            }
+            BinaryOperator::BitwiseOr
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXor
+            | BinaryOperator::PGBitwiseShiftLeft
+            | BinaryOperator::PGBitwiseShiftRight => {
+                ExprResultType::Known(CanonicalSqlType::Integer)
+            }
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Spaceship
+            | BinaryOperator::And
+            | BinaryOperator::Or
+            | BinaryOperator::Xor => ExprResultType::Known(CanonicalSqlType::Boolean),
+            BinaryOperator::DuckIntegerDivide
+            | BinaryOperator::MyIntegerDivide
+            | BinaryOperator::Custom(_)
+            | BinaryOperator::PGBitwiseXor
+            | BinaryOperator::PGExp
+            | BinaryOperator::PGOverlap
+            | BinaryOperator::PGRegexMatch
+            | BinaryOperator::PGRegexIMatch
+            | BinaryOperator::PGRegexNotMatch
+            | BinaryOperator::PGRegexNotIMatch
+            | BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGNotILikeMatch
+            | BinaryOperator::PGStartsWith
+            | BinaryOperator::Arrow
+            | BinaryOperator::LongArrow
+            | BinaryOperator::HashArrow
+            | BinaryOperator::HashLongArrow
+            | BinaryOperator::AtAt
+            | BinaryOperator::AtArrow
+            | BinaryOperator::ArrowAt
+            | BinaryOperator::HashMinus
+            | BinaryOperator::AtQuestion
+            | BinaryOperator::Question
+            | BinaryOperator::QuestionAnd
+            | BinaryOperator::QuestionPipe
+            | BinaryOperator::PGCustomBinaryOperator(_) => ExprResultType::Unknown,
+        },
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(_, _)
+        | Expr::IsNotDistinctFrom(_, _)
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InUnnest { .. }
+        | Expr::Between { .. }
+        | Expr::Exists { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::RLike { .. } => ExprResultType::Known(CanonicalSqlType::Boolean),
+        Expr::Case {
+            results,
+            else_result,
+            ..
+        } => widen_non_null_types(results.iter().chain(else_result.as_deref()).map(infer)),
+        Expr::Subquery(query) => subquery_type(query),
+        Expr::Trim { .. } | Expr::Substring { .. } | Expr::Overlay { .. } => {
+            ExprResultType::Known(CanonicalSqlType::Text)
+        }
+        Expr::Position { .. } | Expr::Extract { .. } => {
+            ExprResultType::Known(CanonicalSqlType::Integer)
+        }
+        Expr::Ceil { .. } | Expr::Floor { .. } => ExprResultType::Known(CanonicalSqlType::Real),
+        Expr::Function(func) => {
+            let Some(fn_upper) = builtin_name(func, dialect) else {
+                return ExprResultType::Unknown;
+            };
+            let arg_exprs = function_operands(func);
+            match fn_upper.as_str() {
+                "COUNT" | "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
+                | "INSTR" | "SIGN" | "UNICODE" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
+                | "RANDOM" => ExprResultType::Known(CanonicalSqlType::Integer),
+                "LAG" | "LEAD" if dialect == SqlDialectKind::Postgres => widen_non_null_types(
+                    arg_exprs
+                        .first()
+                        .into_iter()
+                        .chain(arg_exprs.get(2))
+                        .map(|expr| infer(expr)),
+                ),
+                "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => arg_exprs
+                    .first()
+                    .map(|expr| infer(expr))
+                    .unwrap_or(ExprResultType::Unknown),
+                "BOOL_AND" | "BOOL_OR" | "EVERY" => {
+                    ExprResultType::Known(CanonicalSqlType::Boolean)
+                }
+                "DATE" | "DATE_TRUNC" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP"
+                    if dialect != SqlDialectKind::Sqlite =>
+                {
+                    ExprResultType::Known(CanonicalSqlType::Timestamp)
+                }
+                "DATE"
+                | "DATETIME"
+                | "STRFTIME"
+                | "CURRENT_DATE"
+                | "CURRENT_TIME"
+                | "CURRENT_TIMESTAMP"
+                | "JSON_EXTRACT_PATH_TEXT" => ExprResultType::Known(CanonicalSqlType::Text),
+                "AVG" | "TOTAL" | "ROUND" | "JULIANDAY" => {
+                    ExprResultType::Known(CanonicalSqlType::Real)
+                }
+                "SUM" => {
+                    let arg_ty = arg_exprs
+                        .first()
+                        .map(|e| infer(e))
+                        .unwrap_or(ExprResultType::Unknown);
+                    if matches!(arg_ty, ExprResultType::Known(CanonicalSqlType::Real)) {
+                        ExprResultType::Known(CanonicalSqlType::Real)
+                    } else {
+                        ExprResultType::Known(CanonicalSqlType::Integer)
+                    }
+                }
+                "COALESCE" | "IFNULL" | "NVL" | "NULLIF" | "MIN" | "MAX" | "ABS" => {
+                    widen_non_null_types(arg_exprs.iter().map(|e| infer(e)))
+                }
+                "IIF" => widen_non_null_types(arg_exprs.iter().skip(1).map(|e| infer(e))),
+                "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING"
+                | "REPLACE" | "PRINTF" | "FORMAT" | "HEX" | "QUOTE" | "CHAR" | "GROUP_CONCAT"
+                | "CONCAT" | "CONCAT_WS" | "TYPEOF" => {
+                    ExprResultType::Known(CanonicalSqlType::Text)
+                }
+                "ZEROBLOB" | "RANDOMBLOB" | "UNHEX" => {
+                    ExprResultType::Known(CanonicalSqlType::Blob)
+                }
+                _ => ExprResultType::Unknown,
+            }
+        }
+        Expr::JsonAccess { .. }
+        | Expr::CompositeAccess { .. }
+        | Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::Convert { .. }
+        | Expr::AtTimeZone { .. }
+        | Expr::Collate { .. }
+        | Expr::IntroducedString { .. }
+        | Expr::MapAccess { .. }
+        | Expr::GroupingSets(_)
+        | Expr::Cube(_)
+        | Expr::Rollup(_)
+        | Expr::Tuple(_)
+        | Expr::Struct { .. }
+        | Expr::Named { .. }
+        | Expr::Dictionary(_)
+        | Expr::Map(_)
+        | Expr::Subscript { .. }
+        | Expr::Array(_)
+        | Expr::Interval(_)
+        | Expr::MatchAgainst { .. }
+        | Expr::Wildcard
+        | Expr::QualifiedWildcard(_)
+        | Expr::OuterJoin(_)
+        | Expr::Prior(_)
+        | Expr::Lambda(_) => ExprResultType::Unknown,
     }
 }

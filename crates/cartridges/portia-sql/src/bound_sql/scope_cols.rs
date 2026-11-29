@@ -10,11 +10,17 @@ use crate::backend::SqlDialectKind;
 use crate::grammar_trie::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
 use crate::TableName;
 
-use super::SqlBindError;
+use super::{ExprResultType, SqlBindError};
 
 pub(super) type ColumnOrigin = (TableName, Option<String>);
 /// Ordered output names and their physical origins (multiple arms for a compound query).
-pub(super) type OutputOrigins = Vec<(String, BTreeSet<ColumnOrigin>)>;
+pub(super) type OutputOrigins = Vec<(String, ColumnOutput)>;
+
+#[derive(Debug, Clone)]
+pub(super) struct ColumnOutput {
+    pub(super) origins: BTreeSet<ColumnOrigin>,
+    pub(super) result_type: ExprResultType,
+}
 
 /// Algebraic column provenance of an in-scope relation (`FROM` table, CTE, or derived subquery).
 #[derive(Debug, Clone)]
@@ -28,7 +34,16 @@ pub(super) enum BoundRelationCols<'a> {
 }
 
 impl<'a> BoundRelationCols<'a> {
-    pub(super) fn output_origins(&self, dialect: SqlDialectKind) -> OutputOrigins {
+    pub(super) fn output_origins(
+        &self,
+        dialect: SqlDialectKind,
+    ) -> impl Iterator<Item = (String, BTreeSet<ColumnOrigin>)> {
+        self.outputs(dialect)
+            .into_iter()
+            .map(|(name, output)| (name, output.origins))
+    }
+
+    pub(super) fn outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
         match self {
             Self::Physical(sc) => sc
                 .columns
@@ -37,10 +52,13 @@ impl<'a> BoundRelationCols<'a> {
                     let name = normalize_schema_column_name(&c.name, dialect);
                     (
                         name.clone(),
-                        BTreeSet::from([(
-                            TableName::for_dialect(&sc.table_name, dialect),
-                            Some(name),
-                        )]),
+                        ColumnOutput {
+                            origins: BTreeSet::from([(
+                                TableName::for_dialect(&sc.table_name, dialect),
+                                Some(name),
+                            )]),
+                            result_type: ExprResultType::Known(c.col_type),
+                        },
                     )
                 })
                 .collect(),
@@ -56,10 +74,6 @@ impl<'a> BoundRelationCols<'a> {
             }
             Self::OpaqueDerived => true,
         }
-    }
-
-    pub(super) const fn is_opaque(&self) -> bool {
-        matches!(self, Self::OpaqueDerived)
     }
 
     pub(super) const fn physical_schema(&self) -> Option<&'a TableSchema> {
@@ -103,13 +117,10 @@ impl<'a> BoundRelationCols<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ScopeEnv<'a, 'b> {
     pub(super) ctes: &'b BTreeMap<TableName, usize>,
-    pub(super) outer_scope: &'b [(TableName, BoundRelationCols<'a>)],
+    pub(super) outer_scope: &'b [ColumnFrame<'a>],
 }
 
-pub(super) type ColScopeCheck<'a, 'b> = (
-    &'b [(TableName, BoundRelationCols<'a>)],
-    Option<&'b BTreeSet<String>>,
-);
+pub(super) type ColScopeCheck<'a, 'b> = (&'b [ColumnFrame<'a>], Option<&'b BTreeSet<String>>);
 
 /// Normalize a column [`Ident`] according to `dialect` case semantics:
 /// - `Postgres`: unquoted column identifiers fold to ASCII lowercase; quoted identifiers preserve exact case.
@@ -153,11 +164,25 @@ pub(super) fn is_reserved_unquoted_for_dialect(value: &str, dialect: SqlDialectK
     }
 }
 
+pub(super) fn check_identifier_widths(
+    idents: &[Ident],
+    dialect: SqlDialectKind,
+    ctx: &str,
+) -> Result<(), SqlBindError> {
+    if dialect == SqlDialectKind::Postgres && idents.iter().any(|ident| ident.value.len() > 63) {
+        return Err(SqlBindError::Schema(format!(
+            "PostgreSQL identifier in {ctx} exceeds 63 bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_ident_not_unquoted_reserved(
     ident: &Ident,
     dialect: SqlDialectKind,
     ctx: &str,
 ) -> Result<(), SqlBindError> {
+    check_identifier_widths(std::slice::from_ref(ident), dialect, ctx)?;
     if ident.quote_style.is_none() && is_reserved_unquoted_for_dialect(&ident.value, dialect) {
         return Err(SqlBindError::Schema(format!(
             "Reserved SQL keyword `{}` must be quoted in {ctx}",
@@ -196,100 +221,270 @@ pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind
     dialect == SqlDialectKind::Sqlite && name.to_ascii_lowercase().starts_with("sqlite_")
 }
 
-/// Record a physical reference only when its scope identifies a single source.
-pub(super) fn resolved_column(
+#[derive(Clone, Default)]
+pub(super) struct ColumnFrame<'a> {
+    pub(super) relations: Vec<(TableName, BoundRelationCols<'a>)>,
+    using: UsingProjection,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct UsingProjection {
+    merged: BTreeMap<String, BTreeMap<usize, usize>>,
+    using_order: Vec<(std::ops::Range<usize>, Vec<String>)>,
+}
+
+impl UsingProjection {
+    pub(crate) fn connect(&mut self, name: String, left: usize, right: usize) {
+        let left = self.representative(&name, left);
+        let right = self.representative(&name, right);
+        if left != right {
+            self.merged.entry(name).or_default().insert(right, left);
+        }
+    }
+
+    pub(crate) fn expand<T>(
+        &self,
+        dialect: SqlDialectKind,
+        relations: impl IntoIterator<Item = Vec<(String, T)>>,
+        merge: impl Fn(&mut T, T),
+    ) -> Vec<(String, T)> {
+        if self.merged.is_empty() {
+            return relations.into_iter().flatten().collect();
+        }
+        let mut rows = Vec::<(usize, String, T)>::new();
+        let mut positions = BTreeMap::<(usize, String), usize>::new();
+        for (index, columns) in relations.into_iter().enumerate() {
+            for (name, output) in columns {
+                let key = normalize_schema_column_name(&name, dialect);
+                let root = self.representative(&key, index);
+                if root != index {
+                    if let Some(&slot) = positions.get(&(root, key.clone())) {
+                        merge(&mut rows[slot].2, output);
+                        continue;
+                    }
+                }
+                positions.insert((root, key), rows.len());
+                rows.push((index, name, output));
+            }
+        }
+        if dialect != SqlDialectKind::Sqlite {
+            for (range, keys) in &self.using_order {
+                let start = rows.partition_point(|(index, ..)| *index < range.start);
+                let end = rows.partition_point(|(index, ..)| *index < range.end);
+                rows[start..end].sort_by_key(|(_, name, _)| {
+                    keys.iter()
+                        .position(|key| key == name)
+                        .unwrap_or(keys.len())
+                });
+            }
+        }
+        rows.into_iter()
+            .map(|(_, name, output)| (name, output))
+            .collect()
+    }
+
+    fn representative(&self, name: &str, mut index: usize) -> usize {
+        if let Some(edges) = self.merged.get(name) {
+            while let Some(parent) = edges.get(&index) {
+                index = *parent;
+            }
+        }
+        index
+    }
+
+    fn visible(&self, column: &str, index: usize) -> bool {
+        self.representative(column, index) == index
+    }
+}
+
+impl ColumnFrame<'_> {
+    pub(super) fn wildcard_outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
+        self.using.expand(
+            dialect,
+            self.relations
+                .iter()
+                .map(|(_, relation)| relation.outputs(dialect)),
+            |left, right| left.origins.extend(right.origins),
+        )
+    }
+
+    pub(super) fn visible(&self, column: &str, index: usize) -> bool {
+        self.using.visible(column, index)
+    }
+
+    fn lookup(
+        &self,
+        range: std::ops::Range<usize>,
+        qualifier: Option<&TableName>,
+        column: &Ident,
+        dialect: SqlDialectKind,
+        clause: &str,
+    ) -> Result<Option<(usize, ColumnOutput)>, SqlBindError> {
+        let name = normalize_column_ident(column, dialect);
+        let mut result: Option<(usize, ColumnOutput)> = None;
+        for index in range {
+            let (alias, relation) = &self.relations[index];
+            if qualifier.is_some_and(|qual| alias != qual) {
+                continue;
+            }
+            if !relation.matches_column(column, dialect) {
+                if qualifier.is_some() {
+                    let cols: Vec<_> = match relation {
+                        BoundRelationCols::DerivedCols(cols, _) => {
+                            cols.iter().take(3).map(String::as_str).collect()
+                        }
+                        BoundRelationCols::Physical(schema) => schema
+                            .columns
+                            .iter()
+                            .take(3)
+                            .map(|col| col.name.as_str())
+                            .collect(),
+                        BoundRelationCols::OpaqueDerived => Vec::new(),
+                    };
+                    let mut hint = String::new();
+                    let qualified = SqlDialectKind::Sqlite.quote_ident(alias.as_str());
+                    for column in cols {
+                        let prefix = if hint.is_empty() {
+                            "; available: "
+                        } else {
+                            ", "
+                        };
+                        let quoted = SqlDialectKind::Sqlite.quote_ident(column);
+                        if hint.len() + prefix.len() + qualified.len() + 1 + quoted.len() <= 120 {
+                            hint.push_str(prefix);
+                            hint.push_str(&qualified);
+                            hint.push('.');
+                            hint.push_str(&quoted);
+                        }
+                    }
+                    return Err(SqlBindError::Schema(format!(
+                        "Unknown column `{name}` in {clause} clause for `{alias}`{hint}"
+                    )));
+                }
+                continue;
+            }
+            let representative = if qualifier.is_none() {
+                self.using.representative(&name, index)
+            } else {
+                index
+            };
+            let mut output = relation.column_output(&name, dialect, clause)?;
+            if let Some((first, previous)) = &mut result {
+                if *first != representative {
+                    return Err(SqlBindError::Schema(format!(
+                        "Ambiguous column `{name}` in {clause}"
+                    )));
+                }
+                previous.origins.append(&mut output.origins);
+            } else {
+                result = Some((representative, output));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn merge_using(
+        &mut self,
+        columns: &[Ident],
+        start: usize,
+        right_start: usize,
+        dialect: SqlDialectKind,
+    ) -> Result<BTreeSet<ColumnOrigin>, SqlBindError> {
+        let mut origins = BTreeSet::new();
+        for column in columns {
+            ensure_ident_not_unquoted_reserved(column, dialect, "JOIN USING")?;
+            origins.extend(self.merge_using_key(column, start, right_start, dialect)?);
+        }
+        self.using.using_order.push((
+            start..self.relations.len(),
+            columns
+                .iter()
+                .map(|col| normalize_column_ident(col, dialect))
+                .collect(),
+        ));
+        Ok(origins)
+    }
+
+    fn merge_using_key(
+        &mut self,
+        column: &Ident,
+        start: usize,
+        right_start: usize,
+        dialect: SqlDialectKind,
+    ) -> Result<BTreeSet<ColumnOrigin>, SqlBindError> {
+        let side = |range| {
+            self.lookup(range, None, column, dialect, "JOIN USING")?
+                .ok_or_else(|| {
+                    SqlBindError::Schema(format!(
+                        "Missing column `{column}` on one side of JOIN USING"
+                    ))
+                })
+        };
+        let (left, mut output) = side(start..right_start)?;
+        let (right, other) = side(right_start..self.relations.len())?;
+        self.using
+            .connect(normalize_column_ident(column, dialect), left, right);
+        output.origins.extend(other.origins);
+        Ok(output.origins)
+    }
+}
+
+impl BoundRelationCols<'_> {
+    fn column_output(
+        &self,
+        name: &str,
+        dialect: SqlDialectKind,
+        clause: &str,
+    ) -> Result<ColumnOutput, SqlBindError> {
+        let unknown = ColumnOutput {
+            origins: BTreeSet::new(),
+            result_type: ExprResultType::Unknown,
+        };
+        match self {
+            Self::Physical(schema) => Ok(schema
+                .columns
+                .iter()
+                .find(|col| normalize_schema_column_name(&col.name, dialect) == name)
+                .map_or(unknown, |col| ColumnOutput {
+                    origins: BTreeSet::from([(
+                        TableName::for_dialect(&schema.table_name, dialect),
+                        Some(name.into()),
+                    )]),
+                    result_type: ExprResultType::Known(col.col_type),
+                })),
+            Self::DerivedCols(_, outputs) => {
+                let mut matches = outputs.iter().filter(|(col, _)| col == name);
+                let found = matches.next();
+                if matches.next().is_some() {
+                    return Err(SqlBindError::Schema(format!(
+                        "Ambiguous output column `{name}` in {clause}"
+                    )));
+                }
+                Ok(found.map_or(unknown, |(_, output)| output.clone()))
+            }
+            Self::OpaqueDerived => Ok(unknown),
+        }
+    }
+}
+
+pub(super) fn resolve_column(
     qualifier: Option<&TableName>,
     column: &Ident,
     dialect: SqlDialectKind,
-    scope: &[(TableName, BoundRelationCols<'_>)],
-) -> BTreeSet<ColumnOrigin> {
-    let mut candidates = scope.iter().filter(|(name, rel)| {
-        qualifier.is_none_or(|q| name == q) && rel.matches_column(column, dialect)
-    });
-    let Some((_, rel)) = candidates.next() else {
-        return BTreeSet::new();
-    };
-    if candidates.next().is_some() {
-        return BTreeSet::new();
-    }
-    let name = normalize_column_ident(column, dialect);
-    if let Some(schema) = rel.physical_schema() {
-        return BTreeSet::from([(
-            TableName::for_dialect(&schema.table_name, dialect),
-            Some(name),
-        )]);
-    }
-    rel.output_origins(dialect)
-        .into_iter()
-        .filter(|(n, _)| *n == name)
-        .flat_map(|(_, origins)| origins)
-        .collect()
-}
-
-pub(super) fn validate_column_ref_in_scope(
-    qual: Option<&TableName>,
-    col_ident: &Ident,
-    dialect: SqlDialectKind,
-    in_scope: &[(TableName, BoundRelationCols<'_>)],
-    clause_label: &str,
-) -> Result<(), SqlBindError> {
-    let col_name = &col_ident.value;
-    if in_scope.is_empty() {
-        return Err(SqlBindError::Schema(format!(
-            "Hallucinated or out-of-scope column `{col_name}` in {clause_label} clause without an in-scope FROM table"
-        )));
-    }
-    if let Some(q) = qual {
-        let Some((_, rel_cols)) = in_scope.iter().find(|(scope_key, _)| scope_key == q) else {
-            return Err(SqlBindError::Schema(format!(
-                "Unknown table or alias qualifier `{q}` for column `{col_name}` in {clause_label} clause"
-            )));
-        };
-        if !rel_cols.matches_column(col_ident, dialect) {
-            return match rel_cols {
-                BoundRelationCols::Physical(sc) => {
-                    let valid_cols: BTreeSet<String> = sc
-                        .columns
-                        .iter()
-                        .map(|c| normalize_schema_column_name(&c.name, dialect))
-                        .collect();
-                    Err(SqlBindError::Schema(format!(
-                        "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
-                        sc.table_name, valid_cols
-                    )))
-                }
-                BoundRelationCols::DerivedCols(cols, _) => Err(SqlBindError::Schema(format!(
-                    "Hallucinated column `{col_name}` in {clause_label} clause for relation `{q}` (valid: {:?})",
-                    cols
-                ))),
-                BoundRelationCols::OpaqueDerived => Ok(()),
-            };
+    scope: &[ColumnFrame<'_>],
+    clause: &str,
+) -> Result<ColumnOutput, SqlBindError> {
+    for frame in scope {
+        if let Some((_, output)) =
+            frame.lookup(0..frame.relations.len(), qualifier, column, dialect, clause)?
+        {
+            return Ok(output);
         }
-        return Ok(());
     }
-
-    if in_scope
-        .iter()
-        .any(|(_, rel_cols)| rel_cols.is_opaque() || rel_cols.matches_column(col_ident, dialect))
-    {
-        return Ok(());
-    }
-
-    if let Some((_, BoundRelationCols::Physical(primary_sc))) = in_scope
-        .iter()
-        .find(|(_, rel)| rel.physical_schema().is_some())
-    {
-        let valid_cols: BTreeSet<String> = primary_sc
-            .columns
-            .iter()
-            .map(|c| normalize_schema_column_name(&c.name, dialect))
-            .collect();
-        return Err(SqlBindError::Schema(format!(
-            "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
-            primary_sc.table_name, valid_cols
-        )));
-    }
-    Err(SqlBindError::Schema(format!(
-        "Hallucinated column `{col_name}` in {clause_label} clause"
-    )))
+    Err(SqlBindError::Schema(match qualifier {
+        Some(qual) => {
+            format!("Unknown table or alias qualifier `{qual}` for column `{column}` in {clause}")
+        }
+        None => format!("Unknown column `{column}` in {clause} clause"),
+    }))
 }
