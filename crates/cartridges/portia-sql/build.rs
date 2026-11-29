@@ -82,12 +82,7 @@ fn item_boundaries(line: &str) -> impl Iterator<Item = usize> + '_ {
         match ch {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0
-                && !line[..index].ends_with(':')
-                && !line[index..].starts_with("::") =>
-            {
-                return Some(index)
-            }
+            ':' if depth == 0 => return Some(index),
             '%' if depth == 0 && !line[index..].starts_with("%if") => return Some(index),
             _ => (),
         }
@@ -95,7 +90,7 @@ fn item_boundaries(line: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-fn rooted_name(source: &str) -> Result<Option<&str>, &'static str> {
+fn rooted_name(source: &str) -> Result<Option<String>, &'static str> {
     let line = source.trim();
     if line.contains("%lark") {
         return Err("nested %lark blocks are not allowed in the flat SQL core");
@@ -113,22 +108,41 @@ fn rooted_name(source: &str) -> Result<Option<&str>, &'static str> {
         .or_else(|| line.strip_prefix("%ignore"))
         .or_else(|| line.strip_prefix('|'))
     {
-        return item_boundaries(body)
-            .next()
-            .is_none()
+        return (!body.contains("::") && item_boundaries(body).next().is_none())
             .then_some(None)
             .ok_or("expected one top-level item per line");
     }
-    let mut boundaries = item_boundaries(line);
+    let line = line.trim_start_matches('!').trim_start_matches('?');
+    let end = line
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))
+        .unwrap_or(line.len());
+    let (name, tail) = line.split_at(end);
+    if name.is_empty() {
+        return Err("invalid declaration name");
+    }
+    let (tail, parameterized) = match tail.trim_start().strip_prefix("::") {
+        Some(parameter) => (
+            parameter
+                .trim_start()
+                .strip_prefix('_')
+                .ok_or("expected name::_ parameter header")?,
+            true,
+        ),
+        None => (tail, false),
+    };
+    if tail.contains("::") {
+        return Err("unexpected :: outside a name::_ parameter header");
+    }
+    let mut boundaries = item_boundaries(tail);
     let colon = boundaries
         .next()
-        .filter(|&index| line[index..].starts_with(':'))
+        .filter(|&index| tail[index..].starts_with(':'))
         .ok_or("expected a one-line declaration header")?;
     if boundaries.next().is_some() {
         return Err("expected one top-level item per line");
     }
-    let header = line[..colon].trim_end();
-    let name = if let Some((name, attrs)) = header.split_once('[') {
+    let header = tail[..colon].trim();
+    if let Some(attrs) = header.strip_prefix('[') {
         let attrs = attrs.strip_suffix(']').ok_or("invalid rule attributes")?;
         if attrs
             .split(',')
@@ -139,17 +153,14 @@ fn rooted_name(source: &str) -> Result<Option<&str>, &'static str> {
         {
             return Err("max_tokens=0 elides the rule body");
         }
-        name.trim_end()
+    } else if !header.is_empty() {
+        return Err("invalid declaration header");
+    }
+    Ok(Some(if parameterized {
+        format!("{name}::0")
     } else {
-        header
-    };
-    let name = name.trim_start_matches('!').trim_start_matches('?');
-    (!name.is_empty()
-        && name
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')))
-    .then_some(Some(name))
-    .ok_or("invalid declaration name")
+        name.into()
+    }))
 }
 
 fn verify_core(core: &str) {
@@ -163,7 +174,7 @@ fn verify_core(core: &str) {
             .unwrap_or_else(|err| panic!("{CORE}:{}: {err}: {line}", index + 1));
         if let Some(name) = name {
             full_lark.push_str(" | ");
-            full_lark.push_str(name);
+            full_lark.push_str(&name);
         }
     }
     GrammarInit::Serialized(TopLevelGrammar::from_lark(full_lark))
@@ -184,6 +195,32 @@ fn main() {
     let core = fs::read_to_string(Path::new(&manifest).join(CORE))
         .unwrap_or_else(|err| panic!("cannot read {CORE}: {err}"));
     verify_core(&core);
+}
+
+#[cfg(test)]
+#[test]
+fn parameterized_declarations_are_rooted_at_zero() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    let declaration = r#"perm::_: "X" %if is_ones([0:3])"#;
+    assert_eq!(
+        rooted_name(declaration).unwrap().as_deref(),
+        Some("perm::0")
+    );
+    verify_core(&format!("{core}\n{declaration}"));
+    for invalid in [
+        "other::_: missing_symbol %if is_ones([0:3])",
+        "other::_: /[abc/ %if is_ones([0:3])",
+        r#"perm::0: "X""#,
+        r#"perm::_suffix: "X""#,
+        "caller: (perm::0)",
+        "caller: having_expr\n | (perm::0)",
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| verify_core(&format!("{core}\n{declaration}\n{invalid}")))
+                .is_err(),
+            "accepted {invalid}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -255,7 +292,10 @@ fn nested_lark_is_not_a_flat_core_item() {
     let error = std::panic::catch_unwind(|| verify_core(&source)).unwrap_err();
     assert_eq!(
         error.downcast_ref::<String>().unwrap(),
-        &format!("{CORE}:{}: nested %lark blocks are not allowed in the flat SQL core: {line}", source.lines().count())
+        &format!(
+            "{CORE}:{}: nested %lark blocks are not allowed in the flat SQL core: {line}",
+            source.lines().count()
+        )
     );
 }
 

@@ -70,7 +70,9 @@ SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; r
 
 ## Verification
 
-In `nix-shell`, `"$PORTIA_PYTHON"` selects the lock-matched interpreter. In a borrower worktree `.venv/bin/python` and `.venv/bin/python3` forward to that interpreter without a local package directory. Shell re-entry refreshes the launchers. The first external uv interpreter probe (including `uv sync --locked` outside the shell) converts them to an isolated standalone `.venv` before uv can install or remove packages. Do not pass `--active` to sync a shared `$VIRTUAL_ENV`. Shell re-entry leaves standalones untouched: after a lock change use `uv sync --locked` to bring the local interpreter up to date.
+In `nix-shell`, `"$PORTIA_PYTHON"` selects this worktree’s standalone `.venv` only if its lock stamp and installed packages match. Otherwise it selects a validated `portia-venvs` pool generation keyed by the pinned Python and `uv.lock`. A shell never borrows another worktree’s standalone, and refuses to repair a damaged published generation in place.
+
+In a borrower worktree `.venv/bin/python` and `.venv/bin/python3` forward to the selected generation without a local package directory. Shell re-entry refreshes the launchers. The first external uv interpreter probe (including `uv sync --locked` outside the shell) converts them to an isolated standalone `.venv` before uv can install or remove packages. Do not pass `--active` to sync a shared `$VIRTUAL_ENV`. Shell re-entry leaves standalones untouched: after a lock change use `uv sync --locked` to bring the local interpreter up to date.
 
 ```bash
 nix-shell --run 'OMP_NUM_THREADS=2 "$PORTIA_PYTHON" scripts/portia_inkling_stdio_worker.py --self-test'
