@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -149,6 +150,17 @@ def verify_deployed_bf16_bank_guard(
     bank_receipts: Dict[str, Dict[str, Any]] = {}
     total_cols_checked = 0
     all_entries_flat: List[Dict[str, Any]] = []
+    ceiling = None if max_neg_bf16_write_l2 is None else float(max_neg_bf16_write_l2)
+    if ceiling is not None and not (math.isfinite(ceiling) and ceiling >= 0.0):
+        bank, layer = next(((bank, layer) for bank, layers in (banks_out or {}).items()
+                            for layer in layers), (None, None))
+        raise ValueError(f"Deployed bf16 guard bank={bank!r} layer={layer}: invalid max_neg_bf16_write_l2={ceiling}")
+
+    def check_stats(stats, context):
+        for metric, value in stats.items():
+            if not math.isfinite(value):
+                raise ValueError(f"Deployed bf16 guard {context}: non-finite {metric}={value}")
+
     for bank_name, layer_map in sorted((banks_out or {}).items()):
         bank_receipts[bank_name] = {}
         eff_layer_map = (effective_activations_by_bank or {}).get(bank_name) or {}
@@ -156,6 +168,7 @@ def verify_deployed_bf16_bank_guard(
         for l_str, entries in sorted((layer_map or {}).items()):
             if not entries:
                 continue
+            context = f"bank={bank_name!r} layer={l_str}"
             all_entries_flat.extend(entries)
             if l_str in eff_layer_map:
                 X_layer = eff_layer_map[l_str]
@@ -169,20 +182,24 @@ def verify_deployed_bf16_bank_guard(
                 else None
             )
             all_stats = _pkg.evaluate_slot_entries_on_rows(X_layer, entries, pos0_indices=valid_p0)
+            check_stats(all_stats, context)
             total_cols_checked += int(all_stats["num_columns_checked"])
             cell: Dict[str, Any] = {
                 "all_rows": all_stats,
                 "pos0_checked": bool(valid_p0),
+                "negative_rows_checked": 0,
             }
             if neg_indices_by_bank and bank_name in neg_indices_by_bank:
                 neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
                 if neg_idx:
                     neg_stats = _pkg.evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
+                    check_stats(neg_stats, context)
                     cell["neg_rows"] = neg_stats
-                    if max_neg_bf16_write_l2 is not None and float(neg_stats["bf16_write_l2_max"]) > float(max_neg_bf16_write_l2):
+                    cell["negative_rows_checked"] = int(neg_stats["count"])
+                    if ceiling is not None and neg_stats["bf16_write_l2_max"] > ceiling:
                         raise ValueError(
                             f"Deployed bf16 guard leak on bank={bank_name!r} layer={l_str}: "
-                            f"bf16_write_l2_max={neg_stats['bf16_write_l2_max']:.6f} > {max_neg_bf16_write_l2:.6f}"
+                            f"bf16_write_l2_max={neg_stats['bf16_write_l2_max']:.6f} > {ceiling:.6f}"
                         )
             bank_receipts[bank_name][l_str] = cell
 
@@ -241,6 +258,7 @@ def verify_deployed_bf16_bank_guard(
     return {
         "dtype": "bfloat16",
         "total_columns_checked": int(total_cols_checked),
+        "total_negative_rows_checked": sum(cell["negative_rows_checked"] for layers in bank_receipts.values() for cell in layers.values()),
         "unhooked_forward_verified": unhooked_forward_verified,
         "recursive_hook_count_after": int(hook_count_after),
         "banks": bank_receipts,
@@ -569,23 +587,10 @@ class _SolveManifest:
                 pos0_indices_by_bank_compile["OrientTrunk"] = [orient_bg_fit_all[0]]
             else:
                 pos0_indices_by_bank_compile["OrientTrunk"] = []
-        close_neg_by_bank: Dict[str, set[int]] = {}
-        for ob_cl in self.meta.get("obligations", []):
-            b_cl = ob_cl.get("bank_name", "")
-            rid_cl = ob_cl.get("obligation_id", "")
-            if "_close_0_" in rid_cl and (not b_cl.startswith("ModePlan:") or self.include_mode_plan):
-                c_negs = {
-                    int(i) for i in ob_cl.get("negative_prompt_indices", [])
-                    if self.fit_trajs is None or self.traj_ids[int(i)] in self.fit_trajs
-                }
-                if c_negs:
-                    close_neg_by_bank.setdefault(b_cl, set()).update(c_negs)
         for bname_g in sorted(self.banks_out.keys()):
             if bname_g == "OrientTrunk":
                 continue
             cand_negs_g = self.compiled_neg_rows_by_bank.get(bname_g, set()) - self.compiled_pos_rows_by_bank.get(bname_g, set())
-            if bname_g in close_neg_by_bank:
-                cand_negs_g = cand_negs_g & close_neg_by_bank[bname_g]
             pure_negs_g = sorted(cand_negs_g)
             if pure_negs_g:
                 neg_indices_by_bank_compile[bname_g] = pure_negs_g
@@ -638,6 +643,7 @@ class _SolveManifest:
             "bf16_guard_receipt": {
                 "dtype": bf16_guard_receipt["dtype"],
                 "total_columns_checked": bf16_guard_receipt["total_columns_checked"],
+                "total_negative_rows_checked": bf16_guard_receipt["total_negative_rows_checked"],
                 "unhooked_forward_verified": bf16_guard_receipt["unhooked_forward_verified"],
                 "recursive_hook_count_after": bf16_guard_receipt["recursive_hook_count_after"],
             },

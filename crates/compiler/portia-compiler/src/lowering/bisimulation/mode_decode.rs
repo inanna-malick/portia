@@ -12,13 +12,16 @@ pub(super) fn evaluate_wire_entry_bf16(
     x_bf16: &[f64],
 ) -> Result<(f64, f64, Vec<f64>)> {
     let ev = entry.eval_gates_acts_and_delta_h(x_bf16)?;
-    let g0 = ev.pre_silu_gates[0];
-    let g1_or_g0 = if ev.pre_silu_gates.len() >= 2 {
-        ev.pre_silu_gates[1]
-    } else {
-        g0
-    };
-    Ok((g0, g1_or_g0, ev.delta_h))
+    let mut min_gate = f64::INFINITY;
+    let mut max_gate = f64::NEG_INFINITY;
+    for (offset, gate) in ev.pre_silu_gates.into_iter().enumerate() {
+        if !gate.is_finite() {
+            bail!("non-finite pre-SiLU gate at slot {}: {gate}", entry.slot_lo + offset);
+        }
+        min_gate = min_gate.min(gate);
+        max_gate = max_gate.max(gate);
+    }
+    Ok((min_gate, max_gate, ev.delta_h))
 }
 
 fn project_canonical_mode_tangent(mode: Mode, u_rad: &[f64]) -> Option<Vec<f64>> {
@@ -208,4 +211,28 @@ pub(super) fn verify_positive_row_mode_decode(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_extrema_and_finiteness_cover_every_slot() {
+        let mut entry = WireSlotEntryJson {
+            slot_lo: 8,
+            slot_hi: 12,
+            w_gate: vec![vec![1.0], vec![2.0], vec![-4.0], vec![8.0]],
+            w_up: vec![vec![0.0]; 4],
+            w_down: vec![vec![0.0; 4]],
+            ..Default::default()
+        };
+        let (min_gate, max_gate, _) = evaluate_wire_entry_bf16(&entry, &[1.0]).unwrap();
+        assert_eq!((min_gate, max_gate), (-4.0, 8.0));
+        entry.w_gate[3][0] = f32::MAX;
+        assert!(evaluate_wire_entry_bf16(&entry, &[1.0])
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite pre-SiLU gate at slot 11"));
+    }
 }

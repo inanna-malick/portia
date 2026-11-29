@@ -134,13 +134,14 @@ def resolve_obligation_readout_unit(
 
     rc = ob.get("readout_contrast")
     if rc is not None:
-        pos_vecs = [_eff_vec(str(t)) for t in rc["promote_token_ids"] if str(t) in named]
-        v_pos = _pkg.torch.stack(pos_vecs, dim=0).mean(dim=0)
+        promote = [int(tid) for tid in rc["promote_token_ids"]]
+        if not promote:
+            raise ValueError(f"Obligation {ob.get('obligation_id')!r} has no promote token IDs")
         comp_by_row = ob.get("competitor_by_row")
         if comp_by_row is None:
             comp_by_row = rc.get("competitor_by_row")
         if comp_by_row:
-            counts = _pkg.Counter(
+            negative_counts = _pkg.Counter(
                 int(tok)
                 for row_idx, tok in comp_by_row.items()
                 if (
@@ -152,19 +153,34 @@ def resolve_obligation_readout_unit(
                     )
                 )
             )
-            weighted_neg = [
-                (cnt, _eff_vec(str(tid)))
-                for tid, cnt in counts.items()
-                if str(tid) in named
-            ]
-            if weighted_neg:
-                tot_cnt = float(sum(cnt for cnt, _ in weighted_neg))
-                v_neg = sum((float(cnt) / tot_cnt) * vec for cnt, vec in weighted_neg)
-            else:
-                v_neg = _pkg.torch.zeros_like(v_pos)
         else:
-            neg_vecs = [_eff_vec(str(t)) for t in (rc.get("suppress_token_ids") or []) if str(t) in named]
-            v_neg = _pkg.torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else _pkg.torch.zeros_like(v_pos)
+            negative_counts = _pkg.Counter(int(tid) for tid in (rc.get("suppress_token_ids") or []))
+
+        required = set(promote).union(negative_counts)
+        live_head = None
+        if model is not None:
+            try:
+                live_head, _ = _pkg._get_unembedding_and_final_norm(model)
+            except AttributeError:
+                pass
+        if live_head is not None:
+            vocab_size = live_head.shape[0]
+            invalid = sorted(tid for tid in required if not 0 <= tid < vocab_size)
+            if invalid:
+                raise ValueError(f"Obligation {ob.get('obligation_id')!r}: out-of-bounds token IDs {invalid} (vocab_size={vocab_size})")
+        else:
+            missing = sorted(tid for tid in required if tid < 0 or str(tid) not in named)
+            if missing:
+                raise ValueError(f"Obligation {ob.get('obligation_id')!r}: missing unembedding token IDs {missing}")
+
+        def token_vec(tid):
+            if str(tid) in named:
+                return _eff_vec(str(tid))
+            return live_head[tid].detach().float().cpu() * norm_w
+
+        v_pos = _pkg.torch.stack([token_vec(tid) for tid in promote]).mean(dim=0)
+        total = sum(negative_counts.values())
+        v_neg = sum((cnt / total) * token_vec(tid) for tid, cnt in negative_counts.items()) if total else _pkg.torch.zeros_like(v_pos)
         sw = float(rc.get("suppress_weight", 0.6))
         diff = v_pos - sw * v_neg
         return _pkg.whiten_readout_vector(diff, model, d_dim, conv_ro)

@@ -249,7 +249,7 @@ def _resolve_tensor_vm_weights(engine: Any) -> tuple[torch.Tensor | None, torch.
     return norm_w, lm_head_w
 
 
-def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any) -> TorchTensorVm:
+def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any, batch_size: int = 1) -> TorchTensorVm:
     if not isinstance(raw_bundle_dir, (str, Path)) or not str(raw_bundle_dir).strip():
         raise ValueError("tensor_vm_bundle_dir must be a non-empty directory path")
     resolved_dir = Path(str(raw_bundle_dir).strip()).expanduser().resolve()
@@ -263,7 +263,8 @@ def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any) -> TorchTensorVm:
         raise ValueError(f"tensor_vm_bundle_dir missing tables.safetensors: {st_path}")
 
     tables_safetensors_sha256 = hashlib.sha256(st_path.read_bytes()).hexdigest()
-    mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+    manifest_bytes = mf_path.read_bytes()
+    mf_obj = json.loads(manifest_bytes)
     if not isinstance(mf_obj, dict):
         raise ValueError(f"tensor_vm manifest.json must be a JSON object: {mf_path}")
     exp_st_sha = mf_obj.get("tables_safetensors_sha256")
@@ -276,7 +277,9 @@ def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any) -> TorchTensorVm:
     norm_w, lm_head_w = _resolve_tensor_vm_weights(engine)
     cache_key = (
         str(resolved_dir),
+        hashlib.sha256(manifest_bytes).hexdigest(),
         tables_safetensors_sha256,
+        batch_size,
         str(dev),
         id(norm_w),
         id(lm_head_w),
@@ -286,12 +289,12 @@ def _acquire_tensor_vm(engine: Any, raw_bundle_dir: Any) -> TorchTensorVm:
         cache = {}
         setattr(engine, "_tensor_vm_cache", cache)
     vm = cache.get(cache_key)
-    if vm is None or getattr(vm, "B", 0) != 1:
+    if vm is None:
         if len(cache) >= 16:
             cache.pop(next(iter(cache)))
         vm = TorchTensorVm(
             resolved_dir,
-            batch_size=1,
+            batch_size=batch_size,
             device=dev,
             norm_weight=norm_w,
             lm_head_weight=lm_head_w,

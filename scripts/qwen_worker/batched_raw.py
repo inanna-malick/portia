@@ -4,10 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import contextlib
-import hashlib
-import json
 import math
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -19,9 +16,9 @@ from worker_common.tensor_vm import TorchTensorVm
 
 from .siblings import (
     _Mux,
+    _acquire_tensor_vm,
     _build_mux,
     _resolve_stop_ids,
-    _resolve_tensor_vm_weights,
     _sample_with_generator,
     _strict_nonbool_int,
 )
@@ -83,60 +80,6 @@ _VM_STATE_ATTRS: tuple[str, ...] = (
     "v4_regs",
     "dyn_kw_toks",
 )
-
-
-def _acquire_tensor_vm_batch(engine: Any, raw_bundle_dir: Any, batch_size: int) -> TorchTensorVm:
-    if not isinstance(raw_bundle_dir, (str, Path)) or not str(raw_bundle_dir).strip():
-        raise ValueError("tensor_vm_bundle_dir must be a non-empty directory path")
-    resolved_dir = Path(str(raw_bundle_dir).strip()).expanduser().resolve()
-    if not resolved_dir.is_dir():
-        raise ValueError(f"tensor_vm_bundle_dir does not exist or is not a directory: {resolved_dir}")
-    mf_path = resolved_dir / "manifest.json"
-    st_path = resolved_dir / "tables.safetensors"
-    if not mf_path.is_file():
-        raise ValueError(f"tensor_vm_bundle_dir missing manifest.json: {mf_path}")
-    if not st_path.is_file():
-        raise ValueError(f"tensor_vm_bundle_dir missing tables.safetensors: {st_path}")
-
-    tables_safetensors_sha256 = hashlib.sha256(st_path.read_bytes()).hexdigest()
-    mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
-    if not isinstance(mf_obj, dict):
-        raise ValueError(f"tensor_vm manifest.json must be a JSON object: {mf_path}")
-    exp_st_sha = mf_obj.get("tables_safetensors_sha256")
-    if isinstance(exp_st_sha, str) and exp_st_sha and exp_st_sha.lower() != tables_safetensors_sha256:
-        raise ValueError(
-            f"tensor_vm tables.safetensors SHA-256 mismatch: expected {exp_st_sha}, got {tables_safetensors_sha256}"
-        )
-
-    dev = getattr(engine, "device", torch.device("cpu"))
-    norm_w, lm_head_w = _resolve_tensor_vm_weights(engine)
-    b_int = max(1, int(batch_size))
-    cache_key = (
-        str(resolved_dir),
-        tables_safetensors_sha256,
-        b_int,
-        str(dev),
-        id(norm_w),
-        id(lm_head_w),
-    )
-    cache = getattr(engine, "_tensor_vm_batch_cache", None)
-    if not isinstance(cache, dict):
-        cache = {}
-        setattr(engine, "_tensor_vm_batch_cache", cache)
-    vm = cache.get(cache_key)
-    if vm is None or getattr(vm, "B", 0) != b_int:
-        if len(cache) >= 16:
-            cache.pop(next(iter(cache)))
-        vm = TorchTensorVm(
-            resolved_dir,
-            batch_size=b_int,
-            device=dev,
-            norm_weight=norm_w,
-            lm_head_weight=lm_head_w,
-        )
-        cache[cache_key] = vm
-    vm.reset()
-    return vm
 
 
 def _step_tensor_vm_batch_masked(
@@ -445,7 +388,7 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
     mux: _Mux | None = _build_mux(engine, raw_mux) if raw_mux is not None else None
     raw_vm_dir = req.get("tensor_vm_bundle_dir")
     vm: TorchTensorVm | None = (
-        _acquire_tensor_vm_batch(engine, raw_vm_dir, batch_b) if raw_vm_dir is not None else None
+        _acquire_tensor_vm(engine, raw_vm_dir, batch_b) if raw_vm_dir is not None else None
     )
     vm_constraint_penalty = (
         float((vm.manifest.get("config") or {}).get("constraint_logit_penalty", 1e4))

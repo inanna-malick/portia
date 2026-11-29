@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from safetensors.torch import save_file
 import torch
@@ -18,17 +19,75 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from mech_interp.fisher_compiler import (  # noqa: E402
+    _SolveManifest,
+    _SolveObligations,
     _resolve_final_norm_scale,
     compile_fisher_cartridge_from_captures,
     evaluate_slot_entries_on_rows,
     fit_sibling_pair_g_pair_whitener,
     load_capture_bundle,
     resolve_lowered_circuit_plan,
+    resolve_obligation_readout_unit,
     verify_deployed_bf16_bank_guard,
 )
 
 
 class TestR223SidecarAndBf16Guard(unittest.TestCase):
+    def test_closer_does_not_exempt_other_compiled_negative_rows(self) -> None:
+        bank = "ModePayload:Read"
+        rows = torch.tensor([[-120.0], [1.0]])
+        entry = {"slot_lo": 0, "slot_hi": 1, "w_gate": [[1.0]], "w_up": [[1.0]], "w_down": [[1.0]]}
+        state = SimpleNamespace(
+            orient_obs=[], fit_trajs=None, include_mode_plan=True, layer=4, X_all_eff=rows,
+            banks_out={bank: {"4": [entry]}}, tensors={"activations.4": rows},
+            compiled_neg_rows_by_bank={bank: {0, 1}}, compiled_pos_rows_by_bank={},
+            meta={"obligations": [{"bank_name": bank, "obligation_id": "payload_read_close_0_198",
+                                   "negative_prompt_indices": [0]}]},
+            model=None, probe_token_ids=None, max_neg_bf16_write_l2=0.0,
+        )
+        with self.assertRaisesRegex(ValueError, "guard leak.*ModePayload:Read.*layer=4"):
+            _SolveManifest.export(state)
+
+    def test_enabled_payload_without_positive_fit_rows_fails(self) -> None:
+        obligation = {"bank_name": "ModePayload:Read", "obligation_id": "read_opener",
+                      "positive_prompt_indices": [0], "negative_prompt_indices": [], "background_prompt_indices": []}
+        state = SimpleNamespace(period_plan={"promote_token_id": 198}, meta={"obligations": [obligation]},
+                                fit_trajs={1}, traj_ids=[0], router_only=False, non_orient_obs_by_bank={})
+        with self.assertRaisesRegex(ValueError, "read_opener.*no positive fit rows"):
+            _SolveObligations.solve_payload(state)
+
+    def test_nonfinite_guard_metrics_and_invalid_ceiling(self) -> None:
+        entry = {"slot_lo": 0, "slot_hi": 1, "w_gate": [[1.0]], "w_up": [[1.0]], "w_down": [[0.0]]}
+        def guard(ceiling):
+            return verify_deployed_bf16_bank_guard(
+                {"ModePlan:Probe": {"4": [entry]}}, {"activations.4": torch.ones(2, 1)},
+                neg_indices_by_bank={"ModePlan:Probe": [0, 1]}, max_neg_bf16_write_l2=ceiling,
+            )
+
+        self.assertEqual(guard(0.0)["banks"]["ModePlan:Probe"]["4"]["negative_rows_checked"], 2)
+        for ceiling in (float("nan"), float("inf"), -1.0):
+            with self.subTest(ceiling=ceiling), self.assertRaisesRegex(ValueError, "ModePlan:Probe.*layer=4.*max_neg_bf16_write_l2"):
+                guard(ceiling)
+        for weight, metric in (("w_gate", "gate"), ("w_down", "write_l2")):
+            with self.subTest(weight=weight):
+                original = entry[weight]
+                entry[weight] = [[float("nan")]]
+                with self.assertRaisesRegex(ValueError, f"ModePlan:Probe.*layer=4.*{metric}"):
+                    guard(0.0)
+                entry[weight] = original
+
+    def test_token_contrast_validates_required_live_and_sparse_rows(self) -> None:
+        model = Qwen3ForCausalLM(Qwen3Config(vocab_size=8, hidden_size=8, intermediate_size=16,
+                                  num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2, head_dim=4))
+        geometry = {"norm_weight": [1.0] * 8, "named_token_unembeddings": {"3": [1.0] * 8}}
+        for contrast in ({"promote_token_ids": [-1, 8]},
+                         {"promote_token_ids": [3], "suppress_token_ids": [-1, 8]},
+                         {"promote_token_ids": [3], "competitor_by_row": {"0": -1, "1": 8}}):
+            obligation = {"obligation_id": "read_open", "readout_contrast": contrast}
+            for source, error in ((model, "out-of-bounds"), (None, "missing")):
+                with self.subTest(contrast=contrast, source=error), self.assertRaisesRegex(ValueError, rf"read_open.*{error}.*\[-1, 8\]"):
+                    resolve_obligation_readout_unit(obligation, geometry, {}, model=source)
+
     def test_load_capture_bundle_fails_closed_on_missing_or_corrupt_sidecar_and_binds_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -199,20 +258,19 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
         self.assertFalse(receipt_no_probe["unhooked_forward_verified"])
         self.assertFalse(receipt_no_probe["banks"]["OrientTrunk"]["1"]["pos0_checked"])
 
-        # Mounted check MUST genuinely mount `banks_out` onto `q3` (detecting `NaN` in `w_down` that unmounted `q3` would miss,
-        # and restoring `q3` MLP weights bit-exact on exit!):
+        # Zero captured rows stay finite; opposite gates overflow only on live model activations.
         orig_gate_w = q3.model.layers[1].mlp.gate_proj.weight.detach().clone()
-        entry_nan = {
+        entry_overflow = {
             "slot_lo": 16,
             "slot_hi": 18,
-            "w_gate": [[5.0] * d, [5.0] * d],
-            "w_up": [[2.0] * d, [2.0] * d],
-            "w_down": [[float("nan"), 0.0] for _ in range(d)],
+            "w_gate": [[sign * 1e12] + [0.0] * (d - 1) for sign in (-1, 1)],
+            "w_up": [[1e12] + [0.0] * (d - 1)] * 2,
+            "w_down": [[1e30, 1e30] for _ in range(d)],
         }
         with self.assertRaisesRegex(ValueError, "Non-finite logits"):
             verify_deployed_bf16_bank_guard(
-                {"OrientTrunk": {"1": [entry_nan]}},
-                {"activations.1": X},
+                {"OrientTrunk": {"1": [entry_overflow]}},
+                {"activations.1": torch.zeros_like(X)},
                 model=q3,
                 probe_token_ids=[2, 4, 6],
             )

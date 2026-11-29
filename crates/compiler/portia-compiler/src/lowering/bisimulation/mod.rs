@@ -201,12 +201,8 @@ pub fn verify_wire_cartridge_bisimulation(
 
         let expected_canonical_mode =
             if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
-                spec.expected_mode
-                    .and_then(|m| {
-                        match_synthetic_canonical_mode(&spec.v_target, &u_rad)
-                            .filter(|&matched| matched == m)
-                    })
-                    .or_else(|| match_synthetic_canonical_mode(&spec.v_target, &u_rad))
+                match_synthetic_canonical_mode(&spec.v_target, &u_rad)
+                    .map(|matched| spec.expected_mode.unwrap_or(matched))
             } else {
                 None
             };
@@ -217,8 +213,8 @@ pub fn verify_wire_cartridge_bisimulation(
         for r in 0..pos_pre.nrows() {
             let x_row = pos_pre.row(r);
             let h_row = pos_res.row(r);
-            let (g1, g2, dh_pair) = evaluate_wire_entry_bf16(entry, x_row)?;
-            min_positive_gate_pre_silu = min_positive_gate_pre_silu.min(g1.min(g2));
+            let (min_gate, _, dh_pair) = evaluate_wire_entry_bf16(entry, x_row)?;
+            min_positive_gate_pre_silu = min_positive_gate_pre_silu.min(min_gate);
 
             let dh_pair_norm = l2_norm(&dh_pair);
             let pair_cos = if dh_pair_norm > 1e-12 {
@@ -251,7 +247,7 @@ pub fn verify_wire_cartridge_bisimulation(
             verify_positive_row_mode_decode(
                 &spec.obligation_id,
                 r,
-                g1 > 0.0 && g2 > 0.0 && pair_cos > 0.0 && composed_cos > 0.0,
+                min_gate > 0.0 && pair_cos > 0.0 && composed_cos > 0.0,
                 &delta_comp_tan,
                 &u_rad,
                 expected_canonical_mode,
@@ -285,8 +281,8 @@ pub fn verify_wire_cartridge_bisimulation(
 
         for (r, &prompt_idx) in all_neg_indices.iter().enumerate().take(neg_pre.nrows()) {
             let x_row = neg_pre.row(r);
-            let (g1, g2, dh_neg) = evaluate_wire_entry_bf16(entry, x_row)?;
-            max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(g1.max(g2));
+            let (_, max_gate, dh_neg) = evaluate_wire_entry_bf16(entry, x_row)?;
+            max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
             max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_neg));
 
             for (extra_entries, u_pos) in &co_mounted_configs {
@@ -315,22 +311,22 @@ pub fn verify_wire_cartridge_bisimulation(
             let g_hi_ceil = spec.gate_target + 0.55;
             for (r, &sib_idx) in same_mode_sib_indices.iter().enumerate() {
                 let x_sib = sib_pre.row(r);
-                let (g1, g2, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
-                if g1 <= RAW_NEGATIVE_GATE_CEILING && g2 <= RAW_NEGATIVE_GATE_CEILING {
-                    max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(g1.max(g2));
+                let (min_gate, max_gate, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
+                if max_gate <= RAW_NEGATIVE_GATE_CEILING {
+                    max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
                     max_negative_swiglu_leak_l2 =
                         max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
                     negative_rows_checked += 1;
                 } else {
-                    if g1 < -0.15 || g2 < -0.15 {
+                    if min_gate < -0.15 {
                         bail!(
-                            "Obligation {} co-mounted same-mode sibling row {sib_idx} fell into negative SiLU trough: gates=({g1:.3}, {g2:.3})",
+                            "Obligation {} co-mounted same-mode sibling row {sib_idx} fell into negative SiLU trough: min_gate={min_gate:.3}",
                             spec.obligation_id
                         );
                     }
-                    if g1 > g_hi_ceil || g2 > g_hi_ceil {
+                    if max_gate > g_hi_ceil {
                         bail!(
-                            "Obligation {} co-mounted same-mode sibling row {sib_idx} exceeded gate ceiling {g_hi_ceil:.3}: gates=({g1:.3}, {g2:.3})",
+                            "Obligation {} co-mounted same-mode sibling row {sib_idx} exceeded gate ceiling {g_hi_ceil:.3}: max_gate={max_gate:.3}",
                             spec.obligation_id
                         );
                     }
