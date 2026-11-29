@@ -218,6 +218,7 @@ impl ScenarioBranchNode {
 
 /// Procedural SQL world paired with its `O(b^d)` or counterfactual branching [`ScenarioBranchNode`] tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ScenarioBranchTree {
     pub tree_id: String,
     pub episode_index: usize,
@@ -230,18 +231,26 @@ pub struct ScenarioBranchTree {
     pub world: ProceduralSqlWorld,
     pub branch_factor: usize,
     pub max_depth: usize,
-    #[serde(deserialize_with = "deserialize_nodes")]
     pub nodes: Vec<ScenarioBranchNode>,
 }
 
-fn deserialize_nodes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ScenarioBranchNode>, D::Error> {
-    let nodes = Vec::deserialize(deserializer)?;
-    validate_nodes(&nodes).map_err(serde::de::Error::custom)?;
-    Ok(nodes)
+impl Serialize for ScenarioBranchTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
-fn validate_coord(nodes: &[ScenarioBranchNode], index: usize) -> anyhow::Result<()> {
+impl<'de> Deserialize<'de> for ScenarioBranchTree {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tree = Self::deserialize(deserializer)?;
+        tree.validate_topology().map_err(serde::de::Error::custom)?;
+        Ok(tree)
+    }
+}
+
+fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {
     let coord = nodes[index].coord;
+    anyhow::ensure!(coord.depth < max_depth, "node {index} depth {} outside exclusive max_depth {max_depth}", coord.depth);
     anyhow::ensure!(coord.node_id == index, "node {index} has non-dense id {}", coord.node_id);
     match coord.parent_node_id {
         None => anyhow::ensure!(coord.depth == 0, "root {index} has depth {}", coord.depth),
@@ -254,13 +263,9 @@ fn validate_coord(nodes: &[ScenarioBranchNode], index: usize) -> anyhow::Result<
     Ok(())
 }
 
-fn validate_nodes(nodes: &[ScenarioBranchNode]) -> anyhow::Result<()> {
-    (0..nodes.len()).try_for_each(|index| validate_coord(nodes, index))
-}
-
 impl ScenarioBranchTree {
     pub fn validate_topology(&self) -> anyhow::Result<()> {
-        validate_nodes(&self.nodes)
+        (0..self.nodes.len()).try_for_each(|index| validate_coord(&self.nodes, index, self.max_depth))
     }
 
     /// Materialize named rooms again with blind domain nouns and the discovery history
@@ -340,7 +345,7 @@ impl ScenarioBranchTree {
         let mut chain = Vec::new();
         let mut current = Some(node_id);
         while let Some(index) = current {
-            validate_coord(&self.nodes, index)?;
+            validate_coord(&self.nodes, index, self.max_depth)?;
             let node = &self.nodes[index];
             chain.push(node);
             current = node.parent_node_id();

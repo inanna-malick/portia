@@ -13,6 +13,10 @@ fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {
     assert!(load(&forest).unwrap().validate_topology().is_ok());
     assert_eq!(forest.lineage_to(2).unwrap(), vec![&forest.nodes[1], &forest.nodes[2]]);
     assert!(forest.lineage_to(forest.nodes.len()).is_err());
+    let mut shallow = forest.clone();
+    shallow.max_depth = 1;
+    assert!(load(&shallow).unwrap_err().to_string().contains("exclusive max_depth"));
+    assert!(shallow.lineage_to(2).is_err());
     for (id, parent, depth) in [
         (0, None, 0), (1, Some(1), 1), (1, Some(2), 1), (1, Some(99), 1),
         (1, None, 1), (1, Some(0), 0), (1, Some(0), 2),

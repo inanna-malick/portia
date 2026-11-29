@@ -163,9 +163,11 @@ pub fn regrade_report_with_bank(
             )
             .with_context(coordinate)?;
 
+            let mut visible_node = node.clone();
+            visible_node.user_prompt.clone_from(&rec.user_prompt);
             let raw_verdict = evaluate_node_submission(
                 &tree.world,
-                node,
+                &visible_node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &rec.inherited_history,
                     steps: TraceSteps::Recorded(&ev_turns),
@@ -187,9 +189,6 @@ pub fn regrade_report_with_bank(
             } else {
                 raw_verdict
             };
-
-            let mut visible_node = node.clone();
-            visible_node.user_prompt = rec.user_prompt.clone();
 
             let pending = match prepare_room_rubric(
                 data_verdict.clone(),

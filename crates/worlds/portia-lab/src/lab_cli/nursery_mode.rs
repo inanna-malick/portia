@@ -11,7 +11,13 @@ fn output_destination(path: &std::path::Path) -> Result<PathBuf> {
                 dest.push(component);
                 match dest.canonicalize() {
                     Ok(real) => dest = real,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        match dest.symlink_metadata() {
+                            Ok(meta) => ensure!(!meta.is_symlink(), "dangling destination symlink: {}", dest.display()),
+                            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(other) => return Err(other.into()),
+                        }
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -240,6 +246,12 @@ impl NurseryCommandMode {
         }
         if let Some(path) = &progress_file {
             let destination = output_destination(path)?;
+            if let Some(dir) = &playtest_dir {
+                for file in crate::nursery_cmd::scenario_tree::playtest::SESSION_FILES {
+                    ensure!(destination != output_destination(&dir.join(file))?,
+                        "--progress-file {} conflicts with --playtest-dir file {file}", path.display());
+                }
+            }
             for (flag, other) in [
                 ("--out-json", &out_json),
                 ("--out-md", &out_md),

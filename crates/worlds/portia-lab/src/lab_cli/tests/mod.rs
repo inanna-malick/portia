@@ -288,6 +288,34 @@ fn progress_destination_resolves_symlinked_parent_before_creating_output() {
 }
 
 #[test]
+fn progress_cannot_replace_playtest_state_or_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    for file in ["playtest_state.json", "active_room.sqlite", "active_room_pre.sqlite"] {
+        let progress = session.join(file);
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--playtest-dir", session.to_str().unwrap(),
+            "--progress-file", progress.to_str().unwrap()]).unwrap();
+        let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+        assert!(err.contains("--progress-file") && err.contains(file), "{err}");
+        assert!(!session.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn progress_rejects_dangling_output_alias_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("report.json");
+    let target = dir.path().join("progress.json");
+    std::os::unix::fs::symlink("progress.json", &alias).unwrap();
+    let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--progress-file", target.to_str().unwrap(),
+        "--out-json", alias.to_str().unwrap()]).unwrap();
+    let err = crate::execute_lab_command(cli.command).unwrap_err().to_string();
+    assert!(err.contains("dangling destination symlink"), "{err}");
+    assert!(alias.is_symlink() && !target.exists());
+}
+
+#[test]
 fn nursery_progress_file_completes_without_out_json_or_a_tick() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/watch");

@@ -230,7 +230,7 @@ fn grade(
         match step {
             ObservedTurnStep::Probe { sql } if step.succeeded() => {
                 if let Some(turns) = recorded {
-                    ledger.ingest_turn_metadata(&candidate, &schemas, &turns[index])?;
+                    ledger.ingest_turn_metadata(Some(&candidate), &schemas, &turns[index])?;
                 } else {
                     ledger.record_probe_sql(&candidate, &schemas, sql, None);
                 }
@@ -243,7 +243,7 @@ fn grade(
                     return Err(F::InvalidSql);
                 };
                 let page = if let Some(turns) = recorded {
-                    ledger.verified_current_page(&candidate, &turns[index])?
+                    ledger.verified_current_page(&candidate, &turns[index], node.node_id(), index)?
                 } else {
                     archive::completed_page(&candidate, clean)?
                 };
@@ -545,9 +545,8 @@ fn grade_read_query(
 ) -> Check {
     let session_reads = ledger.all_unmutated_read_relations();
     let session_pages = ledger.unmutated_reads_before(None);
-    let mut witnessed_tables =
+    let witnessed_tables =
         read_tables(db, session_reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
-    witnessed_tables.extend(ledger.session_ideal_read_tables.iter().cloned());
 
     let mut required_physical = resolve_required_physical_tables(db, schemas, required_tables)?;
     let rollup = rollup_spec_for_read_task(world, db, &node.task_kind)?;
@@ -582,6 +581,25 @@ fn grade_read_query(
             *row_source,
             &session_reads,
         ))?;
+    use crate::procedural_sql::{ReadSelectShape as ReadShape, WarmFollowupKind};
+    if is_trace && matches!(node.task_kind,
+        BranchTaskKind::ReadSelect(ReadShape::CompositeJoinMismatch
+            | ReadShape::LeftJoinEmptyChild | ReadShape::IsNull | ReadShape::NegativeRealThresholdOrder
+            | ReadShape::OrderLimit | ReadShape::Distinct | ReadShape::TwoHopLookup
+            | ReadShape::JunctionNoActiveLinks | ReadShape::ActiveGroupMembers)
+        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable))
+        && !payload.rows.is_empty() {
+        let claimed = TypedRelation::try_from(payload.rows.as_slice())?;
+        if !session_reads.iter().any(|(_, _, page)| page.projection_subsumes(&claimed, false).is_some()) {
+            let mut unique = std::collections::BTreeMap::new();
+            for (_, sql, page) in &session_reads {
+                let prior = unique.entry(*sql).or_insert(page);
+                if prior.rows.len() < page.rows.len() { *prior = page; }
+            }
+            let sources = unique.into_values().cloned().collect::<Vec<_>>();
+            OracleCheck::require(evidence::grounded_rows(payload, &sources), F::UngroundedReadRows)?;
+        }
+    }
     if is_trace && payload.rows.is_empty() {
         OracleCheck::require(
             kripke::witness_zero_row_read_query(world, db, reference_sql, &session_pages)?,

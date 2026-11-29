@@ -146,19 +146,78 @@ fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_see
 }
 
 #[test]
+fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE alpha(a_id INTEGER); CREATE TABLE beta(b_id INTEGER);").unwrap();
+    for (action, reply) in [
+        ("SHOW TABLES LIMIT 1;", "SHOW TABLES;"),
+        ("SHOW TABLES LIKE 'alpha';", "SHOW TABLES LIKE 'beta';"),
+        ("SHOW TABLES LIMIT 1 OFFSET 1;", "SHOW TABLES LIMIT 1;"),
+        ("DESCRIBE alpha;", "DESCRIBE beta;"),
+    ] {
+        let obs = driver.execute_turn(Mode::Probe, reply, |_| unreachable!());
+        assert!(obs.ok);
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, action), &wire);
+        let db = driver.backend();
+        let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+        let before = ledger.disclosed_identifiers_lower.clone();
+        ledger.ingest_turn_metadata(Some(db), &db.discover_schemas_metadata().unwrap(), &turn).unwrap();
+        assert_eq!(ledger.disclosed_identifiers_lower, before, "{action} / {reply}");
+        assert!(ledger.session_probed_tables.is_empty());
+    }
+    let legacy = portia_core::ObservationWireChunk::from_tool_response_json(Mode::Probe,
+        r#"{"status":"OK","purpose":"schema_probe","columns":[{"name":"legacy_visible"}]}"#);
+    let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, "DESCRIBE alpha;"), &legacy);
+    for room in [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }, PublicRoomEvidence::LegacyObservation(legacy.into_string())] {
+        let history = [room];
+        let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
+        assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
+    }
+}
+
+#[test]
+fn capped_order_limit_read_cannot_ground_explicit_unseen_top_rows() {
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { unreachable!() };
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let padding = ["printf('%0500d', 0)"; 16].join(", ");
+    let broad = format!("SELECT {}, {}, {padding} FROM {} ORDER BY {} ASC;", qi(&world.handle_col), qi(&world.metric_col), qi(&world.primary_table), qi(&world.metric_col));
+    let answer = query_wire_relation(driver.backend(), reference_sql).unwrap();
+    assert!(!answer.rows.is_empty());
+    let terminal = ObservedTurnStep::Result { row_source: portia_sql::ResultRowSource::ExplicitRows, payload: ResultPayload {
+        verified_sql: None, summary: "Requested records.".into(), rows: answer.rows.into_iter().map(|row|
+            ResultRowObject::try_from(answer.columns.iter().cloned().zip(row).collect::<Vec<_>>()).unwrap()).collect(),
+    } };
+    for sql in [&broad, reference_sql] {
+        let obs = driver.execute_turn(Mode::Read, sql, |_| unreachable!());
+        assert!(obs.ok, "{:?}", obs.error);
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        let page = archive::observed_page(&wire).unwrap().unwrap();
+        if sql == &broad { assert!(page.rows_truncated && !page.relation.rows.is_empty()); }
+        let turns = [EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, sql), &wire),
+            EvidenceTurn::from_recorded(terminal.clone(), "")];
+        let grade = evaluate_node_submission(&world, &node, NodeSubmission::TurnTrace { inherited_history: &[],
+            steps: TraceSteps::Recorded(&turns), pre_sqlite_path: None, post_sqlite_path: None });
+        if sql == &broad { assert_eq!(grade, NodeEvalVerdict::Failed { failure: F::UngroundedReadRows }); }
+        else { assert!(grade.is_pass()); }
+    }
+}
+
+#[test]
 fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
     let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(actions), .. } = reference_submission_from_node(&node) else { unreachable!() };
     let mut driver = world.open_session_driver(false, false, &[]).unwrap();
     let mut turns: Vec<_> = actions.into_iter().map(|action| {
-        let wire = match &action {
-            ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql } => {
-                let obs = driver.execute_turn(action.mode(), sql, |_| unreachable!());
-                format_observation_wire_chunk(&obs).unwrap().into_string()
-            }
-            _ => String::new(),
-        };
+        let wire = if let ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql } = &action {
+            let obs = driver.execute_turn(action.mode(), sql, |_| unreachable!());
+            format_observation_wire_chunk(&obs).unwrap().into_string()
+        } else { String::new() };
         EvidenceTurn::from_recorded(action, &wire)
     }).collect();
     let grade = |turns: &[EvidenceTurn]| evaluate_node_submission(&world, &node, NodeSubmission::TurnTrace {

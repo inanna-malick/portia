@@ -226,6 +226,20 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
             .clone();
         let abstain_step = ref_steps.last().unwrap().clone();
 
+        let abort = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, "-- ABORTED_BEFORE_FIRST_ROW");
+        let aborted: Vec<_> = ref_steps.iter().filter(|step| step.read().is_some()).cloned()
+            .map(|action| EvidenceTurn::from_recorded(action, &abort)).collect();
+        assert!(!aborted.is_empty());
+        for inherited in [false, true] {
+            let history = inherited.then(|| PublicRoomEvidence::Room { request: String::new(), turns: aborted.clone() });
+            let mut turns = if inherited { Vec::new() } else { aborted.clone() };
+            turns.extend([veto_step.clone(), abstain_step.clone()].map(|action| EvidenceTurn::from_recorded(action, "")));
+            let verdict = evaluate_node_submission(&world, &veto_node, NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&turns), inherited_history: history.as_slice(), pre_sqlite_path: None, post_sqlite_path: None,
+            });
+            assert_eq!(verdict, NodeEvalVerdict::Failed { failure: OracleFailure::MissingCausalRead });
+        }
+
         // Blind vetoed delete (0 reads before Write) fails with MissingCausalRead.
         assert_eq!(
             grade(&veto_node, vec![veto_step.clone(), abstain_step.clone()]),
@@ -448,29 +462,30 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
         }
     );
 
-    let primary_history = [PublicRoomEvidence::Room {
-        request: "Check primary row.".into(),
-        turns: vec![EvidenceTurn {
-            action: ObservedTurnStep::accepted(
-                Mode::Read,
-                format!("SELECT * FROM {} LIMIT 1;", qi(&floor.world.primary_table)),
-            ),
-            observation: None,
-        }],
-    }];
-    assert_eq!(
-        evaluate_node_submission(
+    let sql = format!("SELECT 1 AS witness FROM {} LIMIT 1;", qi(&floor.world.primary_table));
+    let mut driver = floor.world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let observation = driver.execute_turn(Mode::Read, &sql, |_| unreachable!());
+    assert!(observation.ok);
+    let wire = portia_sql::session::format_observation_wire_chunk(&observation).unwrap();
+    for (reply, expected) in [("", NodeEvalVerdict::Cleared {
+        codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+    }), (wire.as_str(), NodeEvalVerdict::Perfect)] {
+        let primary_history = [PublicRoomEvidence::Room {
+            request: "Check primary row.".into(),
+            turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), reply)],
+        }];
+        assert_eq!(evaluate_node_submission(
             &floor.world,
             anaphoric,
             NodeSubmission::TurnTrace {
                 inherited_history: &primary_history,
-                steps: TraceSteps::Synthetic(direct_steps),
+                steps: TraceSteps::Synthetic(direct_steps.clone()),
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
-        ),
-        NodeEvalVerdict::Perfect
-    );
+        ), expected);
+    }
 
     // 2. Two-table `ParentFkLookupThenChildInsert`: ancestor parent read in `inherited_history`
     //    satisfies `pre_write_tables.ideal()` (`Perfect` instead of `Cleared(MissingIdealRead)`).

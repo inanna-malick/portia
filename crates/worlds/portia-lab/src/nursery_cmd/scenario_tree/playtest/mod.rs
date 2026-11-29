@@ -30,6 +30,7 @@ use crate::nursery_cmd::NurseryActFilter;
 const PLAYTEST_STATE_FILENAME: &str = "playtest_state.json";
 const PLAYTEST_SQLITE_FILENAME: &str = "active_room.sqlite";
 const PLAYTEST_PRE_SQLITE_FILENAME: &str = "active_room_pre.sqlite";
+pub(crate) const SESSION_FILES: [&str; 3] = [PLAYTEST_STATE_FILENAME, PLAYTEST_SQLITE_FILENAME, PLAYTEST_PRE_SQLITE_FILENAME];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecordedPlaytestTurn {

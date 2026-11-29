@@ -305,6 +305,22 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
 }
 
 #[test]
+fn regrade_checks_prompt_echo_against_the_archived_request() {
+    use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure};
+    let (bank, ..) = build_markov_custom_default_two_room_bank();
+    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(bank.clone()), self_check: true, ..Default::default()
+    }).unwrap();
+    let root = &mut report.episodes[0].nodes[0];
+    assert!(root.verdict.is_pass());
+    let ObservedTurnStep::Result { payload, .. } = &root.turns.last().unwrap().action else { unreachable!() };
+    root.user_prompt.clone_from(&payload.summary);
+    let regraded = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &bank).unwrap();
+    assert_eq!(regraded.episodes[0].nodes[0].verdict,
+        NodeEvalVerdict::Failed { failure: OracleFailure::InvalidCompletion });
+}
+
+#[test]
 fn a_binding_error_preserves_the_next_operator_revision() {
     use portia_nursery::procedural_sql::{
         evaluate_node_submission, reference_submission_from_node, NodeEvalVerdict,

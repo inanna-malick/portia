@@ -414,8 +414,8 @@ async fn eval_savepoint_pages(
             None => None,
         };
         let mut read_pages = Vec::with_capacity(reads.len());
-        for &(sql, _) in reads {
-            read_pages.push(query_wire_page_in_savepoint(&mut sp, sql).await?);
+        for &(sql, observed) in reads {
+            read_pages.push(query_wire_page_in_savepoint(&mut sp, sql).await?.within_observation(observed));
         }
         Ok(Some(SavepointWorldEval {
             ref_page,
@@ -455,8 +455,8 @@ pub(super) fn all_worlds_distinguished_by_reads(
             .map_err(|e| F::Evaluation(e.to_string()))?;
 
             let mut baselines = Vec::with_capacity(reads.len());
-            for &(sql, _) in reads {
-                baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?);
+            for &(sql, observed) in reads {
+                baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?.within_observation(observed));
             }
 
             let mut inhabited_worlds = 0usize;

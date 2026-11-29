@@ -256,8 +256,8 @@ pub(in super::super) fn witness_post_write_verification(
             let ref_baseline =
                 query_wire_page_in_savepoint(&mut outer_tx, verify_read_sql).await?;
             let mut read_baselines = Vec::with_capacity(post_commit_reads.len());
-            for &(sql, _) in post_commit_reads {
-                read_baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?);
+            for &(sql, observed) in post_commit_reads {
+                read_baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?.within_observation(observed));
             }
 
             let mut relevant_worlds = 0usize;
