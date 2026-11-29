@@ -48,6 +48,85 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
 }
 
 #[test]
+fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE entries(id INTEGER PRIMARY KEY, value INT); INSERT INTO entries VALUES(1, 7);
+         CREATE TABLE notes(id INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    let read = "SELECT * FROM entries;";
+    let miss = "UPDATE entries SET value = 1 WHERE id = 2;";
+    for (mode, sql) in [
+        (Mode::Probe, "DESCRIBE entries;"),
+        (Mode::Read, read),
+        (Mode::Read, read),
+        (Mode::Write, miss),
+    ] {
+        let observation = driver.execute_turn(mode, sql, |_| unreachable!());
+        assert!(observation.ok, "{observation:?}");
+    }
+    let epoch = driver.db_version();
+    assert!(driver.task_epistemic_phase().epoch_relations_saturated);
+    assert_eq!(driver.task().rejected_writes_for_version(epoch), [miss]);
+
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!())
+            .ok
+    );
+    assert!(driver.task().rejected_writes_for_version(epoch).is_empty());
+    assert!(!driver.task_epistemic_phase().epoch_relations_saturated);
+    assert!(
+        driver
+            .task_epistemic_phase()
+            .unchanged_repeat_read_exhausted
+    );
+    assert_eq!(driver.task().executed_reads_for_version(epoch), [read]);
+
+    assert!(
+        driver
+            .execute_turn(Mode::Write, miss, |_| unreachable!())
+            .ok
+    );
+    let idempotent = driver.execute_turn(
+        Mode::Write,
+        "UPDATE entries SET value = 7 WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(idempotent.write_commit_receipt.is_some());
+    assert_eq!(driver.db_version(), epoch);
+    assert!(driver.task().executed_reads_for_version(epoch).is_empty());
+    assert!(
+        !driver
+            .task_epistemic_phase()
+            .unchanged_repeat_read_exhausted
+    );
+    assert_eq!(driver.task().rejected_writes_for_version(epoch), [miss]);
+
+    for _ in 0..3 {
+        assert!(driver.execute_turn(Mode::Read, read, |_| unreachable!()).ok);
+    }
+    assert!(driver.task_epistemic_phase().epoch_relations_saturated);
+    let changed = driver.execute_turn(
+        Mode::Write,
+        "UPDATE entries SET value = 8 WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(changed.write_commit_receipt.is_some());
+    assert_ne!(driver.db_version(), epoch);
+    for version in [epoch, driver.db_version()] {
+        assert!(driver.task().executed_reads_for_version(version).is_empty());
+        assert!(driver
+            .task()
+            .rejected_writes_for_version(version)
+            .is_empty());
+        let phase = driver.task().epistemic_phase_at_version(version);
+        assert!(!phase.unchanged_repeat_read_exhausted && !phase.epoch_relations_saturated);
+    }
+}
+
+#[test]
 fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
     let seed_sql = "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT, note TEXT, payload BLOB, ratio REAL, optional TEXT);
                     INSERT INTO entries VALUES (1, 10, 'same', X'0001', 1.25, NULL);";

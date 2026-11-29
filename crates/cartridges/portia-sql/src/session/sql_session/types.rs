@@ -2,7 +2,7 @@
 //! lifetime-partitioned [`TaskEpistemicState`] types for [`super::LiveSqlSessionDriver`].
 
 pub use super::super::observation::SqlExecutionLimitHit;
-use super::super::observation::TableName;
+use super::super::observation::{ReadPurpose, TableName};
 pub use crate::engine::DatabaseSnapshot;
 use crate::SqlQueryBudget;
 use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation};
@@ -116,6 +116,100 @@ impl SessionDbWriteLedger {
     }
 }
 
+/// A nudge lasts one database step; an answered clarification lasts the entire task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskAskLatch {
+    #[default]
+    Open,
+    NudgedUntilNextDbStep,
+    ClarifiedFinal,
+}
+
+impl TaskAskLatch {
+    #[must_use]
+    pub const fn is_sealed_now(self) -> bool {
+        !matches!(self, Self::Open)
+    }
+
+    pub fn on_db_step(&mut self) {
+        if *self == Self::NudgedUntilNextDbStep {
+            *self = Self::Open;
+        }
+    }
+
+    pub fn record_nudge(&mut self) {
+        if *self != Self::ClarifiedFinal {
+            *self = Self::NudgedUntilNextDbStep;
+        }
+    }
+
+    pub fn record_clarification(&mut self) {
+        *self = Self::ClarifiedFinal;
+    }
+}
+
+/// Read and rollback evidence for one database version within one task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpochObservationWindow {
+    db_version: u64,
+    seen_reads: BTreeMap<String, [u8; 32]>,
+    rejected_writes: BTreeSet<String>,
+    unchanged_repeat_read: bool,
+    nonverify_reads: u32,
+}
+
+impl EpochObservationWindow {
+    pub(super) fn roll_to(&mut self, db_version: u64) {
+        if self.db_version != db_version {
+            *self = Self {
+                db_version,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn at_version(&self, version: u64) -> Option<&Self> {
+        (self.db_version == version).then_some(self)
+    }
+
+    pub(super) fn on_new_table_probed(&mut self) {
+        self.rejected_writes.clear();
+        self.nonverify_reads = 0;
+    }
+
+    pub(super) fn reset_read_saturation(&mut self) {
+        self.unchanged_repeat_read = false;
+        self.nonverify_reads = 0;
+    }
+
+    /// Invalidate even a value-idempotent commit; rejections survive only in the same epoch.
+    pub(super) fn invalidate_after_committed_write(&mut self, new_db_version: u64) {
+        self.roll_to(new_db_version);
+        self.seen_reads.clear();
+        self.reset_read_saturation();
+    }
+
+    /// Only complete reads enter history. Verification records the signature but is never a repeat.
+    pub(super) fn record_read(
+        &mut self,
+        version: u64,
+        sql: &str,
+        purpose: ReadPurpose,
+        signature: Option<[u8; 32]>,
+    ) -> bool {
+        self.roll_to(version);
+        self.unchanged_repeat_read = signature.is_some_and(|digest| {
+            let previous = self.seen_reads.insert(sql.trim().to_owned(), digest);
+            if purpose == ReadPurpose::Verification {
+                return false;
+            }
+            self.nonverify_reads = self.nonverify_reads.saturating_add(1);
+            previous == Some(digest)
+        });
+        self.unchanged_repeat_read
+    }
+}
+
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
@@ -127,12 +221,8 @@ pub struct TaskEpistemicState {
     pub prior_read: PriorReadState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
-    pub seen_reads_at_version: Option<(u64, BTreeMap<String, [u8; 32]>)>,
-    pub rejected_writes_at_version: Option<(u64, BTreeSet<String>)>,
-    pub ask_clarified_in_task: bool,
-    pub ask_nudged_since_last_db_step: bool,
-    pub unchanged_repeat_read_at_version: Option<u64>,
-    pub nonverify_reads_at_version: Option<(u64, u32)>,
+    pub observations: EpochObservationWindow,
+    pub ask_latch: TaskAskLatch,
     pub read_tables: BTreeSet<TableName>,
 }
 
@@ -143,34 +233,29 @@ impl TaskEpistemicState {
     }
 
     pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
+        self.observations.roll_to(version);
         let trimmed = sql.trim();
-        if trimmed.is_empty() {
-            return;
+        if !trimmed.is_empty() {
+            self.observations.rejected_writes.insert(trimmed.to_owned());
         }
-        let (epoch, set) = self
-            .rejected_writes_at_version
-            .get_or_insert_with(|| (version, BTreeSet::new()));
-        if *epoch != version {
-            set.clear();
-            *epoch = version;
-        }
-        set.insert(trimmed.to_owned());
     }
 
     #[must_use]
     pub fn executed_reads_for_version(&self, version: u64) -> Vec<String> {
-        match &self.seen_reads_at_version {
-            Some((epoch, seen)) if *epoch == version => seen.keys().cloned().collect(),
-            Some(_) | None => Vec::new(),
-        }
+        self.observations
+            .at_version(version)
+            .map_or_else(Vec::new, |window| {
+                window.seen_reads.keys().cloned().collect()
+            })
     }
 
     #[must_use]
     pub fn rejected_writes_for_version(&self, version: u64) -> Vec<String> {
-        match &self.rejected_writes_at_version {
-            Some((epoch, set)) if *epoch == version => set.iter().cloned().collect(),
-            Some(_) | None => Vec::new(),
-        }
+        self.observations
+            .at_version(version)
+            .map_or_else(Vec::new, |window| {
+                window.rejected_writes.iter().cloned().collect()
+            })
     }
 
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
@@ -181,8 +266,7 @@ impl TaskEpistemicState {
 
     #[must_use]
     pub fn epistemic_phase(&self) -> EpistemicPhaseState {
-        let active_v = self.seen_reads_at_version.as_ref().map(|(v, _)| *v);
-        self.epistemic_phase_with_ledger(active_v, &SessionDbWriteLedger::default())
+        self.epistemic_phase_at_version(self.observations.db_version)
     }
 
     #[must_use]
@@ -201,25 +285,18 @@ impl TaskEpistemicState {
             (false, 0) => DiscoveryPhase::TaskStart,
             (false, _) => DiscoveryPhase::Probing,
         };
-        let unchanged_repeat_read_exhausted = match (self.unchanged_repeat_read_at_version, version) {
-            (Some(rep_v), Some(cur_v)) => rep_v == cur_v,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        let epoch_relations_saturated = match (self.nonverify_reads_at_version, version) {
-            (Some((sat_v, cnt)), Some(cur_v)) => sat_v == cur_v && cnt >= 2,
-            (Some((_, cnt)), None) => cnt >= 2,
-            (None, _) => false,
-        };
+        let window = self
+            .observations
+            .at_version(version.unwrap_or(self.observations.db_version));
         EpistemicPhaseState {
             discovery,
             pending_write: self.pending_write,
             write_confirm: self.write_confirm,
             unverified_committed_write: write_ledger.has_unverified_committed_write(),
             has_committed_write: self.writes_committed > 0,
-            ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
-            unchanged_repeat_read_exhausted,
-            epoch_relations_saturated,
+            ask_answered_in_task: self.ask_latch.is_sealed_now(),
+            unchanged_repeat_read_exhausted: window.is_some_and(|obs| obs.unchanged_repeat_read),
+            epoch_relations_saturated: window.is_some_and(|obs| obs.nonverify_reads >= 2),
             prior_read: match (self.prior_read, &self.last_read) {
                 (PriorReadState::Unread, Some(snap)) => {
                     PriorReadState::Unread.record_read(snap.completeness)

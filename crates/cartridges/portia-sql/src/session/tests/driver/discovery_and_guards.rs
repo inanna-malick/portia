@@ -214,3 +214,90 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
     );
     assert!(write_ledger.ok, "{:?}", write_ledger.error);
 }
+
+#[test]
+fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
+    let mut driver =
+        LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER PRIMARY KEY);")
+            .unwrap();
+    let explicit = r#"{"rows":[],"summary":"Done."}"#;
+    let cursor = "RETURN empty\nDone.";
+    assert!(
+        driver
+            .execute_turn(Mode::Result, explicit, |_| unreachable!())
+            .ok
+    );
+    let sealed = driver
+        .payload_grammar_spec(Mode::Result)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        driver
+            .execute_turn(Mode::Result, cursor, |_| unreachable!())
+            .error,
+        Some(sealed)
+    );
+
+    let veto = driver.execute_turn(Mode::Write, "DELETE FROM items WHERE id = 1;", |_| {
+        Ok(portia_core::SessionInterruptReply::VetoWrite)
+    });
+    assert!(veto.ok && driver.write_confirm_state().is_vetoed());
+    for payload in [explicit, "RETURN empty", "not JSON"] {
+        let denied = driver.execute_turn(Mode::Result, payload, |_| unreachable!());
+        assert_eq!(
+            denied.error.as_deref(),
+            Some("WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed")
+        );
+    }
+    let sealed = driver
+        .payload_grammar_spec(Mode::Result)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        driver
+            .execute_turn(Mode::Result, cursor, |_| unreachable!())
+            .error,
+        Some(sealed)
+    );
+}
+
+#[test]
+fn only_parsed_cursors_consult_the_result_grammar() {
+    let phase = crate::EpistemicPhaseState::default();
+    let validate = crate::EpistemicSqlGrammarCartridge::validate_result_commit;
+    let unavailable = || anyhow::bail!("catalog unavailable");
+    assert!(validate(phase, r#"{"rows":[],"summary":"Done."}"#, unavailable).is_ok());
+    for malformed in ["not JSON", "RETURN rows", "RETURN empty"] {
+        let parse_error = crate::ResultPayload::parse_wire_commit(malformed).unwrap_err();
+        assert_eq!(
+            validate(phase, malformed, unavailable)
+                .unwrap_err()
+                .to_string(),
+            parse_error.to_string()
+        );
+    }
+    for cursor in ["RETURN empty\nDone.", "RETURN rows\nDone."] {
+        assert_eq!(
+            validate(phase, cursor, unavailable)
+                .unwrap_err()
+                .to_string(),
+            "catalog unavailable"
+        );
+    }
+}
+
+#[test]
+fn only_a_nudge_is_reopened_by_a_database_step() {
+    let mut latch = TaskAskLatch::default();
+    assert!(!latch.is_sealed_now());
+    latch.record_nudge();
+    assert!(latch.is_sealed_now());
+    latch.on_db_step();
+    assert_eq!(latch, TaskAskLatch::Open);
+    latch.record_nudge();
+    latch.record_clarification();
+    latch.record_nudge();
+    latch.on_db_step();
+    assert_eq!(latch, TaskAskLatch::ClarifiedFinal);
+    assert!(latch.is_sealed_now());
+}

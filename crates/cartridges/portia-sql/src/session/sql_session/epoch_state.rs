@@ -69,7 +69,7 @@ impl LiveSqlSessionDriver {
         let dv_changed = current_dv != self.last_sqlite_data_version;
         let fc_changed = match (self.last_sqlite_file_change_counter, current_fc) {
             (Some(prev_fc), Some(cur_fc)) => prev_fc != cur_fc,
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         };
         if dv_changed || fc_changed {
             let dv_delta = if current_dv > self.last_sqlite_data_version {
@@ -81,13 +81,14 @@ impl LiveSqlSessionDriver {
             };
             let fc_delta = match (self.last_sqlite_file_change_counter, current_fc) {
                 (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
-                _ if fc_changed => 1,
-                _ => 0,
+                (Some(_), Some(_)) => u64::from(fc_changed),
+                (None, _) | (Some(_), None) => 0,
             };
             let delta = dv_delta.max(fc_delta).max(1);
             self.last_sqlite_data_version = current_dv;
             self.last_sqlite_file_change_counter = current_fc;
             self.db_version += delta;
+            self.task.observations.roll_to(self.db_version);
             if let Ok(schemas) = self.backend.discover_schemas_metadata() {
                 for sc in &schemas {
                     let tbl = self.dialect_table_name(sc.table_name.clone());
@@ -273,7 +274,7 @@ impl LiveSqlSessionDriver {
         ) {
             (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
             (Some(prev_fc), Some(cur_fc)) if cur_fc != prev_fc => 1,
-            _ => 0,
+            (Some(_), Some(_)) | (None, _) | (Some(_), None) => 0,
         };
         self.db_version + dv_pending.max(fc_pending)
     }

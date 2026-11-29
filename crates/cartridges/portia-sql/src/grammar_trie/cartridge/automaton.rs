@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::{PriorReadState, WriteConfirmState};
+use anyhow::{bail, Result};
+use portia_core::{PriorReadState, ResultPayload, ResultWireCommit, WriteConfirmState};
 
 use crate::schema::TableSchema;
 
@@ -335,6 +336,54 @@ impl EpistemicSqlGrammarCartridge<'_> {
         !self.probed_schemas().is_empty()
             && matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
             && !self.phase.prior_read.is_only_aborted_before_first_row()
+    }
+
+    /// Cursor forms follow the generated grammar. Explicit JSON may report before discovery,
+    /// but cannot bypass a write obligation. These guards precede malformed-payload errors too.
+    pub(crate) fn validate_result_commit(
+        phase: EpistemicPhaseState,
+        payload: &str,
+        check_cursor_grammar: impl FnOnce() -> Result<()>,
+    ) -> Result<ResultWireCommit> {
+        let commit = ResultPayload::parse_wire_commit(payload);
+        match &commit {
+            Ok(ResultWireCommit::ReturnEmpty { .. }) => {
+                check_cursor_grammar()?;
+                let (min_rows, _) = phase.result_row_bounds();
+                if min_rows > 0 {
+                    bail!("Non-empty read requires RETURN rows");
+                }
+            }
+            Ok(ResultWireCommit::ReturnRows { .. }) => {
+                check_cursor_grammar()?;
+                let (_, max_rows) = phase.result_row_bounds();
+                if max_rows == Some(0) {
+                    bail!("RETURN rows requires a prior completed non-empty Mode::Read and no unverified write");
+                }
+            }
+            Ok(ResultWireCommit::Explicit(_)) | Err(_) => {
+                if phase.write_confirm.is_vetoed() {
+                    if !phase.has_committed_write {
+                        bail!("WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed");
+                    }
+                    if phase.unverified_committed_write {
+                        bail!("Unverified committed write requires verification via Mode::Read before Result");
+                    }
+                } else if phase.pending_write != PendingWriteObligation::None {
+                    bail!("Pending write must be resolved before Result");
+                } else if !phase.has_committed_write
+                    && phase.prior_read.is_only_aborted_before_first_row()
+                {
+                    bail!("IncompleteReadBeforeFirstRow: prior Mode::Read aborted before returning row 0; Mode::Result is sealed");
+                }
+                if let Ok(ResultWireCommit::Explicit(result)) = &commit {
+                    if phase.unverified_committed_write && !result.rows.is_empty() {
+                        bail!("Unverified write requires empty Result rows");
+                    }
+                }
+            }
+        }
+        commit.map_err(Into::into)
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` with zero prior committed writes (`R7b`),

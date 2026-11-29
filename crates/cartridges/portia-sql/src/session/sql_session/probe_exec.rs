@@ -11,7 +11,7 @@ use crate::session::observation::{
 };
 use crate::{
     format_describe_table_rows, format_show_tables_rows,
-    parse_normalized_probe_command_typed_for_dialect,
+    parse_normalized_probe_command_typed_for_dialect, EpistemicSqlGrammarCartridge,
 };
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
@@ -97,62 +97,18 @@ impl LiveSqlSessionDriver {
             Mode::Write => self.exec_write(event_id, payload, &mut ask_callback),
             Mode::Ask => self.execute_ask_turn(event_id, payload, &mut ask_callback),
             Mode::Result => {
-                let phase = self.task_epistemic_phase();
-                let commit = portia_sql_types::ResultPayload::parse_wire_commit(payload);
-                if matches!(commit, Ok(ResultWireCommit::ReturnEmpty { .. } | ResultWireCommit::ReturnRows { .. })) {
-                    if let Err(error) = self.payload_grammar_spec(mode) {
-                        return self.fail_obs(event_id, mode, error.to_string(), None);
-                    }
-                } else if phase.write_confirm.is_vetoed() {
-                    if !phase.has_committed_write {
-                        return self.fail_obs(
-                            event_id,
-                            Mode::Result,
-                            "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed".to_string(),
-                            None,
-                        );
-                    }
-                    if phase.unverified_committed_write {
-                        return self.fail_obs(
-                            event_id,
-                            Mode::Result,
-                            "Unverified committed write requires verification via Mode::Read before Result".to_string(),
-                            None,
-                        );
-                    }
-                } else if phase.pending_write != crate::PendingWriteObligation::None {
-                    return self.fail_obs(event_id, mode, "Pending write must be resolved before Result".into(), None);
-                } else if !phase.has_committed_write
-                    && phase.prior_read.is_only_aborted_before_first_row()
-                {
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Result,
-                        "IncompleteReadBeforeFirstRow: prior Mode::Read aborted before returning row 0; Mode::Result is sealed".to_string(),
-                        None,
-                    );
-                }
-                let (min_rows, max_rows) = phase.result_row_bounds();
+                let commit = EpistemicSqlGrammarCartridge::validate_result_commit(
+                    self.task_epistemic_phase(),
+                    payload,
+                    || self.payload_grammar_spec(Mode::Result).map(drop),
+                );
                 let result = match commit {
                     Ok(ResultWireCommit::Explicit(res)) => res,
-                    Ok(ResultWireCommit::ReturnEmpty { summary }) => {
-                        if min_rows > 0 {
-                            return self.fail_obs(event_id, mode, "Non-empty read requires RETURN rows".into(), None);
-                        }
-                        portia_sql_types::ResultPayload {
-                            rows: Vec::new(),
-                            summary,
-                        }
-                    }
+                    Ok(ResultWireCommit::ReturnEmpty { summary }) => portia_sql_types::ResultPayload {
+                        rows: Vec::new(),
+                        summary,
+                    },
                     Ok(ResultWireCommit::ReturnRows { summary }) => {
-                        if max_rows == Some(0) {
-                            return self.fail_obs(
-                                event_id,
-                                mode,
-                                "RETURN rows requires a prior completed non-empty Mode::Read and no unverified write".into(),
-                                None,
-                            );
-                        }
                         let Some(snapshot) = self
                             .task
                             .last_read
@@ -200,9 +156,6 @@ impl LiveSqlSessionDriver {
                     }
                     Err(error) => return self.fail_obs(event_id, mode, error.to_string(), None),
                 };
-                if phase.unverified_committed_write && !result.rows.is_empty() {
-                    return self.fail_obs(event_id, mode, "Unverified write requires empty Result rows".into(), None);
-                }
                 DriverObservation::ok_terminal(
                     event_id,
                     Mode::Result,
@@ -254,7 +207,7 @@ impl LiveSqlSessionDriver {
                 };
                 self.catalog_discovered = true;
                 self.task.task_probes_executed += 1;
-                self.task.ask_nudged_since_last_db_step = false;
+                self.task.ask_latch.on_db_step();
                 let catalog_sql = render_show_tables_catalog_sql(&schemas);
                 let (columns, rows) = format_show_tables_rows(&schemas);
                 DriverObservation::ok_probe(
@@ -317,11 +270,10 @@ impl LiveSqlSessionDriver {
                     }
                 }
                 if any_newly_probed {
-                    self.task.rejected_writes_at_version = None;
-                    self.task.nonverify_reads_at_version = None;
+                    self.task.observations.on_new_table_probed();
                 }
                 self.task.task_probes_executed += 1;
-                self.task.ask_nudged_since_last_db_step = false;
+                self.task.ask_latch.on_db_step();
                 if target_schemas.len() == 1 {
                     let schema = target_schemas[0];
                     let (columns, rows) = format_describe_table_rows(schema);

@@ -40,7 +40,7 @@ pub use portia_runtime::{
     MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 pub use sql_session::{
-    DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
-    SessionDbWriteLedger, SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
+    DatabaseSnapshot, DriverInterruptHandle, EpochObservationWindow, LiveSqlSessionDriver, ReadPreviewSnapshot,
+    SessionDbWriteLedger, SqlExecutionBudget, SqlExecutionLimitHit, TaskAskLatch, TaskEpistemicState,
     DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
