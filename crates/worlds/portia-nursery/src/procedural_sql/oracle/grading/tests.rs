@@ -99,7 +99,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
 #[test]
 fn catalog_discloses_only_listed_columns_without_probing_relations() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
-    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
     let long = "unlisted_column".repeat(22);
     let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!(
         "CREATE TABLE supply(supply_id INTEGER PRIMARY KEY, crate_color TEXT, {long} TEXT); CREATE VIEW cargo AS SELECT crate_color AS paint_code FROM supply;"
@@ -129,11 +129,15 @@ fn catalog_discloses_only_listed_columns_without_probing_relations() {
         assert!(!ledger.disclosed_identifiers_lower.contains(&long) && ledger.session_probed_tables.is_empty());
     }
     let bare = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, "-- supply");
+    node.transition.entering.memory.catalog_discovered = true;
+    let warm = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+    assert!(warm.disclosed_identifiers_lower.contains("cargo") && warm.disclosed_identifiers_lower.contains("crate_color"));
     let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &bare);
     for (room, commandless) in [(PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }, false),
         (PublicRoomEvidence::LegacyObservation(bare.into_string()), true)] {
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, std::slice::from_ref(&room), db).unwrap();
         assert_eq!(ledger.disclosed_identifiers_lower.contains("supply"), commandless);
+        assert!(!["cargo", "crate_color", "paint_code"].iter().any(|name| ledger.disclosed_identifiers_lower.contains(*name)));
         assert!(!ledger.disclosed_identifiers_lower.contains("supply_id") && ledger.session_probed_tables.is_empty());
     }
 }

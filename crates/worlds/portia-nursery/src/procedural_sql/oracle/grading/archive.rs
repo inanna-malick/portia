@@ -53,11 +53,7 @@ impl<'a> SessionEpistemicLedger<'a> {
 
         let mut disclosed =
             SqlPromptLexemeScanner::extract_identifier_candidates_lower(&node.user_prompt);
-        if !has_ancestor_probes && node.transition.entering.memory.catalog_discovered {
-            if let Ok((page, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None) {
-                disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&page, &schemas), &mut disclosed);
-            }
-        }
+        let mut synthesize_catalog = !has_ancestor_probes && node.transition.entering.memory.catalog_discovered;
         for probed_tbl in &session_probed_tables {
             disclose_table_schema(&schemas, probed_tbl, &mut disclosed);
         }
@@ -70,10 +66,6 @@ impl<'a> SessionEpistemicLedger<'a> {
             cursor: None,
             current_epoch_start: 0,
         };
-
-        if history.is_empty() {
-            return Ok(ledger);
-        }
 
         let last_barrier = history.iter().enumerate().filter_map(|(room, evidence)| match evidence {
             PublicRoomEvidence::LegacyObservation(_) => Some((room, usize::MAX)),
@@ -91,7 +83,8 @@ impl<'a> SessionEpistemicLedger<'a> {
                             && !ddl_or_catalog.starts_with("-- table:")
                             && !ddl_or_catalog.starts_with("-- view:")
                         {
-                            disclose_catalog_names(portia_sql::session::legacy_catalog_entries(&ddl_or_catalog, &schemas), &mut ledger.disclosed_identifiers_lower);
+                            synthesize_catalog = false;
+                            disclose_catalog_names(portia_sql::session::legacy_catalog_entries(&ddl_or_catalog, &schemas, db.dialect()), &mut ledger.disclosed_identifiers_lower);
                             continue;
                         }
                     }
@@ -125,6 +118,11 @@ impl<'a> SessionEpistemicLedger<'a> {
             }
         }
 
+        if synthesize_catalog {
+            if let Ok((page, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None) {
+                disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&page, &schemas), &mut ledger.disclosed_identifiers_lower);
+            }
+        }
         // Final consistency gate against `db` (handles Markov `pre_sqlite_path` divergence cleanly).
         if past.is_some() { ledger.retain_unmutated_prior_reads(db)?; }
         Ok(ledger)
@@ -270,7 +268,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         match bind_sql_for_dialect(clean, db.dialect(), None) {
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
                 if let Some(recorded) = recorded_body {
-                    if let Some(entries) = portia_sql::session::witnessed_catalog_page(recorded, schemas, like_pattern.as_deref(), limit, offset) {
+                    if let Some(entries) = portia_sql::session::witnessed_catalog_page(recorded, schemas, like_pattern.as_deref(), limit, offset, db.dialect()) {
                         disclose_catalog_names(entries, &mut self.disclosed_identifiers_lower);
                     }
                     return;

@@ -888,6 +888,16 @@ mod ancestor_literal_tests {
         let stale = stale_literals([&ancestor].into_iter(), &child, "Keep region north in group \"42\".");
         assert!(stale.is_empty());
         assert!(reject_ancestor_bleed(&stale, "Keep region 'north' in group 42.").is_ok());
+        let stale = stale_literals([&ancestor].into_iter(), &child, "Count 'Desk 42' in the north.");
+        assert!(reject_ancestor_bleed(&stale, "Count 'Desk 42'.").is_ok());
+        for text in ["Count 'Desk 42' in group 42.", "Use group \"42\"."] {
+            assert!(reject_ancestor_bleed(&stale, text).is_err());
+        }
+        for (stale, forbidden, allowed) in [("0.5", ".5", "-.5"), ("-0.5", "-.5", ".5")] {
+            let stale = BTreeSet::from([SqlLiteralToken::real_str(stale)]);
+            assert!(reject_ancestor_bleed(&stale, &format!("Count entries above {forbidden}. ")).is_err());
+            assert!(reject_ancestor_bleed(&stale, &format!("Count entries between {allowed} and 5.")).is_ok());
+        }
     }
 
     #[test]
@@ -901,7 +911,7 @@ mod ancestor_literal_tests {
                 let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
                 if attempt > 0 { assert!(req.messages.last().unwrap().content.contains("Omit filters from prior turns")); }
                 let utterance = match attempt {
-                    0 => "'north-east'の'O''Brien'について、地域'north'の件数を数えて。".to_owned(),
+                    0 => "Comptez les entrées « nord » pour « north-east », « north » et « O'Brien ».".to_owned(),
                     1 => "Please count 'O''Brien' entries in 'north-east' in group \"93457\".".to_owned(),
                     _ => {
                         let instruction = &req.messages.last().unwrap().content;
