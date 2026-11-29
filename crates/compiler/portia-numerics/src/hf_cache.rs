@@ -1,50 +1,7 @@
-//! HuggingFace Hub cache-root & snapshot directory resolution (`numerics::hf_cache`).
-//!
-//! Resolves RunPod / Linux / macOS HuggingFace caches in canonical Hub precedence order:
-//! `HF_HUB_CACHE` -> `HUGGINGFACE_HUB_CACHE` -> `$HF_HOME/hub` -> `$HOME/.cache/huggingface/hub`,
-//! preferring `refs/main` when it points to a complete snapshot (`config.json` + `.safetensors` / index).
-
-use std::path::{Component, Path, PathBuf};
-
-fn non_empty_trimmed(val: Option<&str>) -> Option<&str> {
-    val.map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// Pure 4-step HuggingFace Hub cache-root precedence resolver (`HF_HUB_CACHE` ->
-/// `HUGGINGFACE_HUB_CACHE` -> `$HF_HOME/hub` -> `$HOME/.cache/huggingface/hub`).
-#[must_use]
-pub fn resolve_hf_hub_cache_root_from_vars(
-    hf_hub_cache: Option<&str>,
-    huggingface_hub_cache: Option<&str>,
-    hf_home: Option<&str>,
-    home: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(hub) = non_empty_trimmed(hf_hub_cache) {
-        return Some(PathBuf::from(hub));
-    }
-    if let Some(hub) = non_empty_trimmed(huggingface_hub_cache) {
-        return Some(PathBuf::from(hub));
-    }
-    if let Some(hf_root) = non_empty_trimmed(hf_home) {
-        return Some(PathBuf::from(hf_root).join("hub"));
-    }
-    non_empty_trimmed(home).map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-}
-
-/// Resolve the active HuggingFace Hub cache root from process environment variables.
-#[must_use]
-pub fn resolve_hf_hub_cache_root() -> Option<PathBuf> {
-    let hf_hub_cache = std::env::var("HF_HUB_CACHE").ok();
-    let huggingface_hub_cache = std::env::var("HUGGINGFACE_HUB_CACHE").ok();
-    let hf_home = std::env::var("HF_HOME").ok();
-    let home = std::env::var("HOME").ok();
-    resolve_hf_hub_cache_root_from_vars(
-        hf_hub_cache.as_deref(),
-        huggingface_hub_cache.as_deref(),
-        hf_home.as_deref(),
-        home.as_deref(),
-    )
-}
+//! Checkpoint-weight artifact policy for the shared HF cache resolver.
+use portia_arch::hf_cache::resolve_snapshot_with;
+pub use portia_arch::hf_cache::{resolve_hf_hub_cache_root, resolve_hf_hub_cache_root_from_vars};
+use std::path::{Path, PathBuf};
 
 /// Return `true` when `dir` contains `config.json` and either `model.safetensors.index.json`
 /// or at least one `.safetensors` weight file (following HF Hub blob symlinks).
@@ -64,43 +21,9 @@ pub fn is_valid_hf_snapshot_dir(dir: &Path) -> bool {
     })
 }
 
-fn is_single_normal_component(rev: &str) -> bool {
-    let mut comps = Path::new(rev).components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
-/// Resolve a HuggingFace repository snapshot inside an explicit `cache_root`.
 #[must_use]
-pub fn resolve_hf_snapshot_in_cache_root(cache_root: &Path, repo_dir_name: &str) -> Option<PathBuf> {
-    let trimmed = repo_dir_name.trim();
-    let hub_dir = if trimmed.starts_with("models--") {
-        trimmed.to_string()
-    } else if let Some((org, repo)) = trimmed.split_once('/') {
-        format!("models--{org}--{repo}")
-    } else {
-        trimmed.to_string()
-    };
-    let repo_dir = cache_root.join(hub_dir);
-    let snaps_dir = repo_dir.join("snapshots");
-    if !snaps_dir.is_dir() {
-        return None;
-    }
-    if let Ok(raw_ref) = std::fs::read_to_string(repo_dir.join("refs/main")) {
-        let rev = raw_ref.trim();
-        if is_single_normal_component(rev) {
-            let preferred = snaps_dir.join(rev);
-            if is_valid_hf_snapshot_dir(&preferred) {
-                return Some(preferred);
-            }
-        }
-    }
-    let mut valid_dirs: Vec<PathBuf> = std::fs::read_dir(snaps_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| is_valid_hf_snapshot_dir(p))
-        .collect();
-    valid_dirs.sort();
-    valid_dirs.pop()
+pub fn resolve_hf_snapshot_in_cache_root(cache_root: &Path, model: &str) -> Option<PathBuf> {
+    resolve_snapshot_with(cache_root, model, is_valid_hf_snapshot_dir)
 }
 
 /// Locate the active cached HuggingFace snapshot directory for `repo_dir_name`

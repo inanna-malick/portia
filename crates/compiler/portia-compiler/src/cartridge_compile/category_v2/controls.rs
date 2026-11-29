@@ -7,7 +7,7 @@ use super::slot_fit::{
     merge_protection_subspaces, stack_state_matrices, CategorySlotSolverOptions,
     CompiledObligationRecord, NativeSlotDeltaNorm,
 };
-use super::spec::{write_json_atomic, CategoryV2CompileInputSpec};
+use super::spec::{write_json_atomic, CategoryCompileOptions};
 use crate::cartridge_compile::MountTarget;
 use crate::concolic::label_permuted::{
     build_stratified_label_permuted_fit_split, certify_label_permuted_control_receipt,
@@ -261,7 +261,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
     manifest: &WireCartridgeManifestJson,
     widened_slots: usize,
     hidden_dim: usize,
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     is_qwen3_vocab: bool,
     q_protected: Option<&OrthonormalSubspace>,
     compiled: &[CompiledObligationRecord],
@@ -411,7 +411,7 @@ pub(super) fn emit_widened_slot_ablations(
 }
 
 pub(super) struct LabelPermutedBundleParams<'a> {
-    pub spec: &'a CategoryV2CompileInputSpec,
+    pub spec: &'a CategoryCompileOptions,
     pub stratum_filter: Option<&'a str>,
     pub hidden_dim: usize,
     pub base_inter: usize,

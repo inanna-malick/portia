@@ -1,7 +1,7 @@
 use super::*;
 
 fn build_obligation_solver_options(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     ob: &CategorySlotObligationSpec,
     d: usize,
     fit_mat: &StateMatrix,
@@ -176,9 +176,9 @@ fn build_obligation_solver_options(
 }
 
 pub(in super::super) fn compile_obligation_records(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     geom: &HydratedTopLevelGeometry,
-    sc_mats: &Option<SidecarRowMatrices>,
+    sc_mats: Option<&SidecarRowMatrices>,
     obligations: &[CategorySlotObligationSpec],
     dom_exact_zero: bool,
 ) -> Result<(Vec<CompiledObligationRecord>, bool)> {

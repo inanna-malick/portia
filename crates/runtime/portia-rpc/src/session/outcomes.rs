@@ -136,37 +136,39 @@ impl ManagedSqlSession {
         if !self.driver.has_unverified_writes() && receipt.writes_committed == 0 {
             self.driver.clear_session_candidate_rows();
         }
-        if receipt.writes_committed > 0 {
-            let turns: Vec<SessionTurnTraceEntry> = events
-                .iter()
-                .enumerate()
-                .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
-                .collect();
-            let err_msg = format!(
-                "task failed after {} committed write(s) (db_version {} -> {}; committed changes remain durable): {err:#}",
-                receipt.writes_committed,
-                task.db_version_before,
-                db_ver_after
-            );
-            let data = json!({
-                "session_id": self.session_id,
-                "status": receipt.status.as_str(),
-                "turns_executed": receipt.turns_executed,
-                "writes_attempted": receipt.writes_attempted,
-                "writes_committed": receipt.writes_committed,
-                "db_version_before": task.db_version_before,
-                "db_version": db_ver_after,
-                "write_confirm_state": self.driver.write_confirm_state().as_wire_str(),
-                "turns": turns,
-                "cartridge_banks_mounted": task.task_mounted_banks,
-            });
-            return Err(RpcDomainErrorWithData {
-                message: err_msg,
-                data,
-            }
-            .into());
+        let turns: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
+            .collect();
+        let message = if receipt.writes_committed == 0 {
+            format!("{err:#}")
+        } else {
+            format!("task failed after {} committed write(s) (db_version {} -> {}; committed changes remain durable): {err:#}",
+                receipt.writes_committed, task.db_version_before, db_ver_after)
+        };
+        receipt.provenance = self.worker.provenance.clone();
+        #[derive(serde::Serialize)]
+        struct FailureData<'a> {
+            #[serde(flatten)]
+            receipt: portia_runtime::SessionSummaryReceipt,
+            session_id: &'a crate::SessionId,
+            db_version_before: u64,
+            db_version: u64,
+            write_confirm_state: &'a str,
+            turns: Vec<SessionTurnTraceEntry>,
+            cartridge_banks_mounted: &'a [String],
         }
-        Err(err)
+        let data = serde_json::to_value(FailureData {
+            receipt,
+            session_id: &self.session_id,
+            db_version_before: task.db_version_before,
+            db_version: db_ver_after,
+            write_confirm_state: self.driver.write_confirm_state().as_wire_str(),
+            turns,
+            cartridge_banks_mounted: &task.task_mounted_banks,
+        })?;
+        Err(RpcDomainErrorWithData { message, data }.into())
     }
 
     pub(super) fn finalize_completed_task(

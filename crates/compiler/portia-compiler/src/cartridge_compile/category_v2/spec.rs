@@ -6,11 +6,10 @@ use crate::concolic::label_permuted::TwinFamilyFitGroup;
 use crate::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
 use crate::error::V2CompilerError;
 use crate::ir::lowered_plan::{
-    bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
-    LoweredCircuitPlan, PlanTopologyWitness, SidecarBindingReceipt, SidecarRowMatrices,
-    CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    bind_and_verify_activation_sidecar, LoweredCircuitPlan, SidecarBindingReceipt,
+    SidecarRowMatrices, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
-use crate::ir::{CaptureStageSpec, Circuit, HostSpan, Organ};
+use crate::ir::{Circuit, HostSpan, Organ};
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{effective_rmsnorm_scale, StateMatrix};
 use crate::wire::{WireCartridgeManifestJson, WireVocabChannelPatchJson};
@@ -168,25 +167,97 @@ impl Default for CategorySlotObligationSpec {
     }
 }
 
-/// Typed `portia-circuit-plan-v2` compilation specification consumed by [`super::compile_category_v2_bundle`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Category-v2 wire input. Compiler options have the same keys for both plan encodings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategoryV2CompileInputSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lowered_circuit_plan_v2: Option<LoweredCircuitPlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placement: Option<CircuitPlacementKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topology: Option<PlanTopologyWitness>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain_spec: Option<CircuitDomainSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub circuit: Option<Circuit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capture_stages: Vec<CaptureStageSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sidecar_bindings: Vec<SidecarBindingReceipt>,
+    #[serde(flatten)]
+    pub options: CategoryCompileOptions,
+    #[serde(flatten)]
+    pub plan: PlanInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum PlanInput {
+    Nested {
+        lowered_circuit_plan_v2: LoweredCircuitPlan,
+    },
+    Inline(LoweredCircuitPlan),
+}
+
+impl PlanInput {
+    pub fn lowered(&self) -> &LoweredCircuitPlan {
+        match self {
+            Self::Nested {
+                lowered_circuit_plan_v2: plan,
+            }
+            | Self::Inline(plan) => plan,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PlanInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use crate::ir::{CaptureStageSpec, CircuitDomainSpec, CircuitPlacementKind, PlanTopologyWitness};
+        use serde::de::Error;
+
+        fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
+            T::deserialize(input).map(Some)
+        }
+
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Fields {
+            #[serde(deserialize_with = "present")]
+            lowered_circuit_plan_v2: Option<LoweredCircuitPlan>,
+            #[serde(deserialize_with = "present")]
+            schema_version: Option<String>,
+            #[serde(deserialize_with = "present")]
+            placement: Option<CircuitPlacementKind>,
+            #[serde(deserialize_with = "present")]
+            topology: Option<Option<PlanTopologyWitness>>,
+            #[serde(deserialize_with = "present")]
+            domain_spec: Option<CircuitDomainSpec>,
+            #[serde(deserialize_with = "present")]
+            circuit: Option<Option<Circuit>>,
+            #[serde(deserialize_with = "present")]
+            capture_stages: Option<Vec<CaptureStageSpec>>,
+            #[serde(deserialize_with = "present")]
+            sidecar_bindings: Option<Vec<SidecarBindingReceipt>>,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        if let Some(lowered_circuit_plan_v2) = fields.lowered_circuit_plan_v2 {
+            for (key, present) in [
+                ("schema_version", fields.schema_version.is_some()),
+                ("placement", fields.placement.is_some()),
+                ("topology", fields.topology.is_some()),
+                ("domain_spec", fields.domain_spec.is_some()),
+                ("circuit", fields.circuit.is_some()),
+                ("capture_stages", fields.capture_stages.is_some()),
+                ("sidecar_bindings", fields.sidecar_bindings.is_some()),
+            ] {
+                if present {
+                    return Err(D::Error::custom(format!("cannot set both `lowered_circuit_plan_v2` and top-level `{key}`")));
+                }
+            }
+            Ok(Self::Nested { lowered_circuit_plan_v2 })
+        } else {
+            Ok(Self::Inline(LoweredCircuitPlan {
+                schema_version: fields.schema_version.ok_or_else(|| D::Error::missing_field("schema_version"))?,
+                placement: fields.placement.ok_or_else(|| D::Error::missing_field("placement"))?,
+                topology: fields.topology.flatten(),
+                domain_spec: fields.domain_spec.ok_or_else(|| D::Error::missing_field("domain_spec"))?,
+                circuit: fields.circuit.flatten(),
+                capture_stages: fields.capture_stages.unwrap_or_default(),
+                sidecar_bindings: fields.sidecar_bindings.unwrap_or_default(),
+            }))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,41 +354,6 @@ pub struct CategoryV2CompileInputSpec {
     pub control_seed: u64,
 }
 
-impl CategoryV2CompileInputSpec {
-    pub fn resolve_lowered_plan(&self) -> Result<LoweredCircuitPlan, V2CompilerError> {
-        const CTX: &str = "CategoryV2CompileInputSpec::resolve_lowered_plan";
-        if let Some(ref nested) = self.lowered_circuit_plan_v2 {
-            if self.placement.is_some() || self.domain_spec.is_some() {
-                return Err(V2CompilerError::InvalidConfig {
-                    context: CTX,
-                    reason: "cannot set both `lowered_circuit_plan_v2` and top-level `placement`/`domain_spec`".into(),
-                });
-            }
-            return Ok(nested.clone());
-        }
-        Ok(LoweredCircuitPlan {
-            schema_version: self.schema_version.clone().ok_or_else(|| {
-                V2CompilerError::InvalidConfig {
-                    context: CTX,
-                    reason: "missing `schema_version` or `lowered_circuit_plan_v2`".into(),
-                }
-            })?,
-            placement: self.placement.clone().ok_or_else(|| V2CompilerError::InvalidConfig {
-                context: CTX,
-                reason: "missing `placement`".into(),
-            })?,
-            topology: self.topology.clone(),
-            domain_spec: self.domain_spec.clone().ok_or_else(|| V2CompilerError::InvalidConfig {
-                context: CTX,
-                reason: "missing `domain_spec`".into(),
-            })?,
-            circuit: self.circuit.clone(),
-            capture_stages: self.capture_stages.clone(),
-            sidecar_bindings: self.sidecar_bindings.clone(),
-        })
-    }
-}
-
 /// Inspect `input_json` without loading `.safetensors` matrices to check whether it carries a
 /// `portia-circuit-plan-v2` category/v2 compile specification.
 pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
@@ -331,7 +367,7 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
 }
 
 pub(super) fn lookup_rows(
-    sc: &Option<SidecarRowMatrices>,
+    sc: Option<&SidecarRowMatrices>,
     inl: &[Vec<f64>],
     keys: &[String],
 ) -> Vec<Vec<f64>> {
@@ -428,13 +464,24 @@ pub(super) fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<
     write_res
 }
 
+pub(super) struct BoundCapture {
+    pub receipt: SidecarBindingReceipt,
+    pub matrices: SidecarRowMatrices,
+}
+
 pub(super) fn bind_sidecar_if_present(
     input_json: &Path,
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
-) -> Result<(Option<SidecarBindingReceipt>, Option<SidecarRowMatrices>)> {
+) -> Result<Option<BoundCapture>> {
     let Some(ref sc_rel) = spec.activations_safetensors else {
-        return Ok((None, None));
+        anyhow::ensure!(
+            plan.sidecar_bindings.is_empty()
+                && spec.activations_safetensors_sha256.is_none()
+                && spec.activations_logical_sha256.is_none(),
+            "orphaned sidecar binding or digest without `activations_safetensors`"
+        );
+        return Ok(None);
     };
     if !spec.pos0_activations.is_empty()
         || !spec.positive_activations.is_empty()
@@ -453,17 +500,41 @@ pub(super) fn bind_sidecar_if_present(
     } else {
         sc_rel.clone()
     };
-    let pb = plan.sidecar_bindings.first();
-    let (r, m) = bind_and_verify_activation_sidecar(
+    let binding = match plan.sidecar_bindings.as_slice() {
+        [] => None,
+        [binding] if Path::new(&binding.sidecar_rel_path) == sc_rel => Some(binding),
+        _ => bail!(
+            "orphaned sidecar binding: expected at most one binding for {}",
+            sc_rel.display()
+        ),
+    };
+    let (receipt, matrices) = bind_and_verify_activation_sidecar(
         &sc_path,
-        spec.activations_safetensors_sha256
-            .as_deref()
-            .or_else(|| pb.map(|b| b.raw_safetensors_sha256.as_str())),
-        spec.activations_logical_sha256
-            .as_deref()
-            .or_else(|| pb.map(|b| b.logical_capture_sha256.as_str())),
+        spec.activations_safetensors_sha256.as_deref(),
+        spec.activations_logical_sha256.as_deref(),
     )?;
-    Ok((Some(r), Some(m)))
+    if let Some(binding) = binding {
+        for (expected, actual) in [
+            (
+                &binding.raw_safetensors_sha256,
+                &receipt.raw_safetensors_sha256,
+            ),
+            (
+                &binding.logical_capture_sha256,
+                &receipt.logical_capture_sha256,
+            ),
+        ] {
+            if !expected.trim().eq_ignore_ascii_case(actual) {
+                return Err(V2CompilerError::SidecarBindingMismatch {
+                    path: sc_path.display().to_string(),
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                }
+                .into());
+            }
+        }
+    }
+    Ok(Some(BoundCapture { receipt, matrices }))
 }
 
 #[inline]
@@ -508,13 +579,13 @@ fn hash_inline_matrix_canonical(
 /// fit rows overriding a bound `.safetensors` sidecar) into `sc_rcpt.logical_capture_sha256` so
 /// changing any actual fit state vector deterministically changes `manifest.header.capture_sha256`.
 pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
-    sc_rcpt: &mut Option<SidecarBindingReceipt>,
+    sc_rcpt: Option<&mut SidecarBindingReceipt>,
     obligations: &[CategorySlotObligationSpec],
     use_strict_pre_divergence_cursors: bool,
     sibling_pairs: &[SiblingPairObservation],
 ) -> Result<()> {
     const CTX: &str = "fold_obligation_inline_fit_vectors_into_sidecar_receipt";
-    let Some(ref mut rcpt) = sc_rcpt else {
+    let Some(rcpt) = sc_rcpt else {
         return Ok(());
     };
     let has_inline_ob = obligations.iter().any(|o| {
@@ -581,7 +652,7 @@ pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
 }
 
 pub(super) fn resolve_filtered_obligations(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     stratum_filter: Option<&str>,
 ) -> Result<Vec<CategorySlotObligationSpec>> {
@@ -672,12 +743,12 @@ fn is_canonical_qwen3_5_family(raw: &str) -> bool {
 }
 
 pub(super) fn hydrate_top_level_geometry(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     model_family: Option<&str>,
     allow_synthetic: bool,
     obligations: &[CategorySlotObligationSpec],
-    sc_mats: &Option<SidecarRowMatrices>,
+    sc_mats: Option<&SidecarRowMatrices>,
 ) -> Result<HydratedTopLevelGeometry> {
     let top_pos = lookup_rows(
         sc_mats,

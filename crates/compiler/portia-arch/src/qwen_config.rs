@@ -15,6 +15,89 @@ pub const QWEN3_VOCAB_SIZE: usize = 151_936;
 /// Natural BPE + ChatML/tool/FIM tokenizer length of `Qwen3` (`151,669` out of `151,936` padded `vocab_size`).
 pub const QWEN3_NATURAL_TOKENIZER_LEN: usize = 151_669;
 
+/// Published dense Qwen checkpoint dimensions (before cartridge widening).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QwenCheckpointGeometry {
+    pub num_hidden_layers: usize,
+    pub hidden_size: usize,
+    pub base_intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub tie_word_embeddings: bool,
+}
+
+impl QwenCheckpointGeometry {
+    pub const QWEN3_B0_6: Self = Self {
+        num_hidden_layers: 28,
+        hidden_size: 1024,
+        base_intermediate_size: 3072,
+        num_attention_heads: 16,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: true,
+    };
+    pub const QWEN3_B1_7: Self = Self {
+        num_hidden_layers: 28,
+        hidden_size: 2048,
+        base_intermediate_size: 6144,
+        num_attention_heads: 16,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: true,
+    };
+    pub const QWEN3_B4: Self = Self {
+        num_hidden_layers: 36,
+        hidden_size: 2560,
+        base_intermediate_size: 9728,
+        num_attention_heads: 32,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: true,
+    };
+    pub const QWEN3_B8: Self = Self {
+        num_hidden_layers: 36,
+        hidden_size: 4096,
+        base_intermediate_size: 12288,
+        num_attention_heads: 32,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: false,
+    };
+    pub const QWEN3_B14: Self = Self {
+        num_hidden_layers: 40,
+        hidden_size: 5120,
+        base_intermediate_size: 17408,
+        num_attention_heads: 40,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: false,
+    };
+    pub const QWEN3_B32: Self = Self {
+        num_hidden_layers: 64,
+        hidden_size: 5120,
+        base_intermediate_size: 25600,
+        num_attention_heads: 64,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        tie_word_embeddings: false,
+    };
+
+    #[must_use]
+    pub const fn qwen3(scale: portia_core::QwenScaleBand) -> Option<Self> {
+        use portia_core::QwenScaleBand::*;
+        match scale {
+            B0_6 => Some(Self::QWEN3_B0_6),
+            B1_7 => Some(Self::QWEN3_B1_7),
+            B4 => Some(Self::QWEN3_B4),
+            B8 => Some(Self::QWEN3_B8),
+            B14 => Some(Self::QWEN3_B14),
+            B32 => Some(Self::QWEN3_B32),
+            B0_8 | B2 | B9 | B27 => None,
+        }
+    }
+}
+
 /// Parsed architectural metadata from a `Qwen3` or `Qwen3.5` `config.json` (nested `text_config` or flat).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35CheckpointConfig {

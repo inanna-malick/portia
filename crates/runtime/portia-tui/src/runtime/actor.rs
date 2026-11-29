@@ -23,6 +23,32 @@ use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDr
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+fn driver_cancelled(outcome: &anyhow::Result<portia_runtime::SessionSummaryReceipt>) -> bool {
+    let reason = match outcome {
+        Ok(receipt) => receipt.termination_reason.as_ref(),
+        Err(error) => error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<SessionRunError>()),
+    };
+    matches!(reason, Some(SessionRunError::Cancelled { .. }))
+}
+
+#[test]
+fn late_escape_does_not_override_the_driver_outcome() {
+    let receipt = summarize_cli_session_outcome(&[], false, 0, 0);
+    let signal = TurnCancelSignal::new();
+    signal.trigger();
+    assert!(signal.is_cancelled());
+    assert!(!driver_cancelled(&Ok(receipt)));
+    let error = portia_runtime::RuntimeError::from(SessionRunError::Cancelled {
+        tokens_generated: 0,
+        phase_at_cancel: "TaskPrefill".into(),
+    });
+    assert!(driver_cancelled(&Err(
+        anyhow::Error::new(error).context("turn failed")
+    )));
+}
+
 fn validate_ask_reply_for_mode(
     mode: &AskInteractionMode,
     raw: &str,
@@ -233,12 +259,7 @@ fn run_actor_task_turn(
     );
 
     tui_state.is_streaming = false;
-    let was_cancelled = res
-        .as_ref()
-        .err()
-        .and_then(|e| e.downcast_ref::<SessionRunError>())
-        .is_some_and(|se| matches!(se, SessionRunError::Cancelled { .. }))
-        || cancel_worker.is_cancelled();
+    let was_cancelled = driver_cancelled(&res);
 
     let db_ver_after = driver.db_version();
     let writes_committed = events

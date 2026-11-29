@@ -1,6 +1,7 @@
 use super::spawn_test_stdio_worker_for_turns;
 use crate::compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
 use crate::*;
+use portia_compiler::wire::canonical_mode_readout_vector;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::SessionMutability;
 
@@ -198,7 +199,7 @@ for line in sys.stdin:
                     positive_prompt_indices: read_pos.clone(),
                     negative_prompt_indices: res_pos.clone(),
                     background_prompt_indices: vec![4, 5],
-                    v_target: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    v_target: canonical_mode_readout_vector(Mode::Read, rows[0].len()).unwrap(),
                     theta_rad: 0.65,
                     gate_target: 3.4,
                     gate_neg_target: -8.0,
@@ -214,7 +215,7 @@ for line in sys.stdin:
                     positive_prompt_indices: res_pos,
                     negative_prompt_indices: read_pos,
                     background_prompt_indices: vec![4, 5],
-                    v_target: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    v_target: canonical_mode_readout_vector(Mode::Result, rows[0].len()).unwrap(),
                     theta_rad: 0.65,
                     gate_target: 3.4,
                     gate_neg_target: -8.0,

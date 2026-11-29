@@ -4,6 +4,7 @@
 use crate::driver::{DriverObservation, EpistemicDomainEnv, LiveSqlSessionDriver};
 use anyhow::Result;
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
+use portia_rpc::inspect::span_ledger::make_turn_trace_json;
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome,
     AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig, EpisodeMachine,
@@ -24,33 +25,6 @@ pub fn summarize_cli_session_outcome(
 ) -> SessionSummaryReceipt {
     let completion = if had_error { RunCompletionState::Errored } else { RunCompletionState::Clean };
     summarize_session_outcome(events, completion, db_version_before, db_version_after)
-}
-
-fn make_turn_trace_json(
-    turn_index: usize,
-    state_before: u64,
-    event: &SessionEvent,
-    gen_turn: CompletedRelayTurn,
-    requested_banks: &[portia_core::CartridgeBank],
-    observation_span: Option<&portia_runtime::EpisodeWireSpan>,
-) -> serde_json::Value {
-    let spans: Vec<_> = gen_turn.spans.iter().zip(requested_banks)
-        .map(|(span, requested)| {
-            let mut record = serde_json::json!(span);
-            record["requested_bank"] = serde_json::json!(requested);
-            record
-        })
-        .collect();
-    serde_json::json!({
-        "event": "turn",
-        "turn_index": turn_index,
-        "state_version_before": state_before,
-        "session_event": event,
-        "full_wire_text": gen_turn.full_wire_text,
-        "spans": spans,
-        "observation_wire": observation_span.map(|s| &s.text),
-        "observation_span": observation_span,
-    })
 }
 
 fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized>(
@@ -177,16 +151,16 @@ where
     let mut partial_turn: Vec<RelayStreamEvent> = Vec::new();
     let mut pending_generated: Option<CompletedRelayTurn> = None;
     let mut requested_banks = Vec::new();
-    let mut pending_turn_traces: Vec<serde_json::Value> = Vec::new();
+    let mut pending_turn_traces = Vec::new();
 
     let inner_res = (|| -> Result<SessionOutcomeStatus> {
         loop {
             let step_res = machine.poll_step_with(env, worker, None, |ev| match ev {
                 EpisodeStreamEvent::UserPromptPrefilled { spans, .. } => {
-                    pending_turn_traces.push(serde_json::json!({
+                    pending_turn_traces.push(Ok(serde_json::json!({
                         "event": "user_prompt_prefilled",
                         "spans": spans,
-                    }));
+                    })));
                 }
                 EpisodeStreamEvent::TurnStarted { turn_index, .. } => {
                     active_turn_idx = turn_index;
@@ -237,7 +211,7 @@ where
             });
 
             for rec in pending_turn_traces.drain(..) {
-                worker.trace_record(rec)?;
+                worker.trace_record(rec?)?;
             }
 
             let yielded = match step_res {
@@ -303,7 +277,7 @@ where
                         })
                         .map_err(crate::worker::runtime_error_into_anyhow)?;
                     for rec in pending_turn_traces.drain(..) {
-                        worker.trace_record(rec)?;
+                        worker.trace_record(rec?)?;
                     }
                 }
                 EpisodeYield::Finished { receipt } => return Ok(receipt.status),

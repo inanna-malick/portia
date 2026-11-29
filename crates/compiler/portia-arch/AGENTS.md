@@ -2,7 +2,7 @@
 
 This crate is shared by compiler and runtime consumers. Never depend on `portia-compiler`, `faer`, or `clarabel` here.
 
-- `src/bpe_encoder.rs`: shared plain-token encoders and local Hugging Face tokenizer/cache resolution. Keep model-visible error policy in the Exo adapter.
+- `src/bpe_encoder.rs`: shared plain-token encoders and tokenizer artifact selection. `src/hf_cache.rs` owns cache-root precedence and artifact-checked snapshot selection. Keep model-visible error policy in the Exo adapter.
 - `src/model_identity/mod.rs`: family resolution, cartridge sentinels, worker launch options and Python executable selection.
 - `src/model_identity/provenance.rs`: model-type checks, runtime provenance and compatibility errors.
 - `src/model_identity/shard_hash.rs`: raw config/tokenizer digests and sampled checkpoint identity using `safetensors-surgeon`.

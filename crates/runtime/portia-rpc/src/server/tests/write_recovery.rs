@@ -46,6 +46,8 @@ for line in sys.stdin:
         fail_next_sample = False
         resp = {{"status": "prefilled", "token_ids": []}}
     elif op == "prefill":
+        if "fail before SQL" in text:
+            fail_next_sample = True
         if "<tool_response>\nUPDATE 1 (APPLIED)\n</tool_response>" in text:
             fail_next_sample = True
         resp = {{"status": "prefilled", "token_ids": [1, 2]}}
@@ -86,6 +88,22 @@ for line in sys.stdin:
     );
     assert!(matches!(open.outcome, JsonRpcOutcome::Result(_)));
 
+    let prewrite = server.dispatch_rpc_request(
+        json!(10),
+        "session.prompt",
+        Some(json!({ "session_id": "s-1", "prompt": "fail before SQL" })),
+    );
+    let JsonRpcOutcome::Error(prewrite) = prewrite.outcome else {
+        panic!("expected worker failure")
+    };
+    let receipt: portia_runtime::SessionSummaryReceipt =
+        serde_json::from_value(prewrite.data.expect("no-write failure receipt")).unwrap();
+    assert_eq!(
+        receipt.status,
+        portia_runtime::SessionOutcomeStatus::FailedNoChanges
+    );
+    assert_eq!(receipt.writes_committed, 0);
+
     let paused = server.dispatch_rpc_request(
         json!(2),
         "session.prompt",
@@ -116,8 +134,16 @@ for line in sys.stdin:
         "error message must highlight committed write: {}",
         err.message
     );
-    let data = err.data.expect("error.data must preserve committed write receipt");
-    assert_eq!(data["writes_committed"], json!(1));
+    let data = err
+        .data
+        .expect("error.data must preserve committed write receipt");
+    let receipt: portia_runtime::SessionSummaryReceipt =
+        serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(
+        receipt.status,
+        portia_runtime::SessionOutcomeStatus::FailedAfterChanges
+    );
+    assert_eq!(receipt.writes_committed, 1);
     assert_eq!(data["db_version_before"], json!(0));
     assert_eq!(data["db_version"], json!(1));
     assert_eq!(data["turns"].as_array().unwrap().len(), 3);

@@ -6,10 +6,11 @@ use crate::state::{InteractionItem, TwoPaneTuiState};
 use anyhow::Result;
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_core::{CartridgeBank, Mode};
+use portia_rpc::inspect::span_ledger::make_turn_trace_json;
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, AskChitchatPolicy, AskWidgetKind,
-    CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan,
-    EpisodeYield, EpistemicDomainEnv, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
+    CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeYield,
+    EpistemicDomainEnv, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
     StdioQwenWorkerClient, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use portia_sql::DriverObservation;
@@ -67,36 +68,6 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
             "state_version": env.state_version(),
         })
     }
-}
-
-fn make_turn_trace_json(
-    turn_index: usize,
-    state_before: u64,
-    event: &SessionEvent,
-    gen_turn: CompletedRelayTurn,
-    requested_banks: &[CartridgeBank],
-    observation_span: Option<&EpisodeWireSpan>,
-) -> serde_json::Value {
-    let spans: Vec<_> = gen_turn
-        .spans
-        .iter()
-        .zip(requested_banks)
-        .map(|(span, requested)| {
-            let mut record = serde_json::json!(span);
-            record["requested_bank"] = serde_json::json!(requested);
-            record
-        })
-        .collect();
-    serde_json::json!({
-        "event": "turn",
-        "turn_index": turn_index,
-        "state_version_before": state_before,
-        "session_event": event,
-        "full_wire_text": gen_turn.full_wire_text,
-        "spans": spans,
-        "observation_wire": observation_span.map(|s| &s.text),
-        "observation_span": observation_span,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,7 +152,7 @@ where
     let mut partial_turn: Vec<RelayStreamEvent> = Vec::new();
     let mut pending_generated: Option<CompletedRelayTurn> = None;
     let mut requested_banks: Vec<CartridgeBank> = Vec::new();
-    let mut pending_turn_traces: Vec<serde_json::Value> = Vec::new();
+    let mut pending_turn_traces = Vec::new();
     let mut synced_events = start_event_idx;
 
     let inner_res = (|| -> Result<SessionSummaryReceipt> {
@@ -199,10 +170,10 @@ where
                     ui_turn_index,
                     spans,
                 } => {
-                    pending_turn_traces.push(serde_json::json!({
+                    pending_turn_traces.push(Ok(serde_json::json!({
                         "event": "user_prompt_prefilled",
                         "spans": spans,
-                    }));
+                    })));
                     if let Some(tui) = tui_state.as_deref_mut() {
                         let segs = spans
                             .iter()
@@ -328,7 +299,7 @@ where
             }
             synced_events = transcript_events.len();
             for rec in pending_turn_traces.drain(..) {
-                worker.trace_record(rec)?;
+                worker.trace_record(rec?)?;
             }
 
             let yielded = match step_res {
@@ -360,8 +331,9 @@ where
                     let reply = match ask_callback(widget, &ask_payload) {
                         Ok(r) => r,
                         Err(ask_err) => {
+                            let cause = ask_err.reallocate_into_boxed_dyn_error_without_backtrace();
                             let surfaced =
-                                machine.abort_suspended_ask_with(env, ask_err, |ev| {
+                                machine.abort_suspended_ask_with(env, cause, |ev| {
                                     if let EpisodeStreamEvent::TurnExecuted {
                                         ui_turn_index,
                                         event,
@@ -429,7 +401,7 @@ where
                     }
                     synced_events = transcript_events.len();
                     for rec in pending_turn_traces.drain(..) {
-                        worker.trace_record(rec)?;
+                        worker.trace_record(rec?)?;
                     }
                 }
                 EpisodeYield::Finished { receipt } => return Ok(*receipt),

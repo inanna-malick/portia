@@ -1,0 +1,280 @@
+use super::*;
+
+#[test]
+fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_purity() {
+    let tmp = tempfile::tempdir().expect("create harvest test tempdir");
+
+    // Temp checkpoint directory name deliberately omits `"qwen"` / `"0.6b"` so resolution relies
+    // on handshake `resolved_model_path` + `ckpt_dir/config.json` and `ckpt_dir/model.safetensors`.
+    let ckpt_dir = tmp.path().join("local_hub_snapshot_7f3a9c");
+    write_synthetic_qwen3_ckpt(&ckpt_dir, true);
+
+    let expected_compat = compute_snapshot_compatibility_key(
+        &ckpt_dir,
+        Some("Qwen/Qwen3-0.6B-Base"),
+        ComputeDtype::Bfloat16,
+        None,
+    )
+    .expect("compute_snapshot_compatibility_key on local snapshot");
+
+    let mock_py = tmp.path().join("mock_harvest_worker.py");
+    write_mock_harvest_worker_py(&mock_py);
+
+    let seed = 20_261_126_u64;
+    let roots = 4_usize;
+    let lookup_path = tmp.path().join("twin_lookup.json");
+    fs::write(
+        &lookup_path,
+        serde_json::to_vec(&build_harvest_twin_prompt_lookup(&ckpt_dir, seed, roots))
+            .expect("serialize twin lookup"),
+    )
+    .expect("write twin_lookup.json");
+
+    // `[witness 1]` Mixed `k_div = 1` (Root 0, `pre_distinct == true`) + `k_div = 0` (Root 2,
+    // `pre_a == pre_b` while `post_divergence_*_mean` has sentinel `dim 7 = ±88.5`), invoked with
+    // Hub ID `--model Qwen/Qwen3-0.6B-Base` and CWD-relative cross-subdir outputs
+    // `sub_a/spec.json` vs `sub_b/sc.safetensors`.
+    let work_mixed = tmp.path().join("cwd_mixed");
+    fs::create_dir_all(&work_mixed).expect("create cwd_mixed");
+
+    let out_mixed = Command::new(portia_lab_bin())
+        .current_dir(&work_mixed)
+        .env("PORTIA_WORKER_SCRIPT", &mock_py)
+        .env("MOCK_RESOLVED_CKPT_DIR", &ckpt_dir)
+        .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
+        .env("MOCK_HARVEST_MODE", "mixed_kdiv1_and_kdiv0")
+        .args([
+
+            "harvest",
+            "--model",
+            "Qwen/Qwen3-0.6B-Base",
+            "--roots",
+            "4",
+            "--lanes",
+            "4",
+            "--inspect-layer",
+            "0",
+            "--seed",
+            &seed.to_string(),
+            "--out-spec-json",
+            "sub_a/spec.json",
+            "--out-sidecar-safetensors",
+            "sub_b/sc.safetensors",
+        ])
+        .output()
+        .expect("spawn portia-lab wsm harvest (mixed)");
+    assert!(
+        out_mixed.status.success(),
+        "Hub-ID wsm harvest failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out_mixed.status,
+        String::from_utf8_lossy(&out_mixed.stdout),
+        String::from_utf8_lossy(&out_mixed.stderr),
+    );
+
+    let spec_path = work_mixed.join("sub_a/spec.json");
+    let sc_path = work_mixed.join("sub_b/sc.safetensors");
+    assert!(spec_path.is_file(), "missing {}", spec_path.display());
+    assert!(sc_path.is_file(), "missing {}", sc_path.display());
+
+    let parsed_spec: CategoryV2CompileInputSpec =
+        serde_json::from_str(&fs::read_to_string(&spec_path).expect("read sub_a/spec.json"))
+            .expect("parse CategoryV2CompileInputSpec");
+    let topo = parsed_spec
+        .plan
+        .lowered()
+        .topology
+        .as_ref()
+        .expect("harvested spec must carry PlanTopologyWitness");
+
+    // 1. `checkpoint_compatibility` must match `compute_snapshot_compatibility_key(&ckpt_dir, ...)`
+    //    (NOT the all-zeros Hub-ID fallback!).
+    assert_eq!(
+        topo.compatibility, expected_compat,
+        "harvest topology compatibility key must match resolved_model_path snapshot key"
+    );
+    assert_eq!(
+        parsed_spec.options.base_intermediate_size,
+        Some(SYNTH_M),
+        "base_intermediate_size must come from resolved_model_path config.json"
+    );
+    assert_eq!(
+        parsed_spec.options.checkpoint_revision.as_deref(),
+        Some("rev-2e4-hub-snap"),
+        "checkpoint_revision must propagate from worker handshake provenance"
+    );
+
+    // 2. `geometry.norm_weight` must match the real checkpoint norm (`NON_UNIT_NORM_WEIGHTS`), NOT `1.0`s!
+    let sc_mats = read_activation_sidecar(&sc_path).expect("read sub_b/sc.safetensors");
+    let norm_rows = sc_mats
+        .get("geometry.norm_weight")
+        .expect("missing geometry.norm_weight in sidecar");
+    assert_eq!(norm_rows.len(), 1);
+    let norm_row = &norm_rows[0];
+    assert_eq!(norm_row.len(), SYNTH_D);
+    assert_ne!(
+        norm_row.as_slice(),
+        &[1.0_f64; SYNTH_D][..],
+        "geometry.norm_weight must NOT fall back to all-1.0s when worker handshake resolved_model_path has real weights"
+    );
+    for (dim, (&obs, &exp)) in norm_row.iter().zip(NON_UNIT_NORM_WEIGHTS.iter()).enumerate() {
+        assert!(
+            (obs - exp).abs() < 1e-6,
+            "geometry.norm_weight[{dim}] mismatch: observed {obs}, expected {exp}"
+        );
+    }
+
+    // 3. `post_divergence_*_mean` (carrying sentinel `|v[7]| >= 42.5`) must stay strictly on
+    //    `sibling_pairs` for covariance and MUST NEVER be copied into `positive_activations` or
+    //    `negative_activations` (`v[7] == 0.0`)!
+    let pos_acts = sc_mats
+        .get("positive_activations")
+        .expect("expected non-empty positive_activations in sidecar");
+    let neg_acts = sc_mats
+        .get("negative_activations")
+        .expect("expected non-empty negative_activations in sidecar");
+    assert_eq!(
+        pos_acts.len(),
+        neg_acts.len(),
+        "positive_activations ({}) and negative_activations ({}) must remain strictly paired",
+        pos_acts.len(),
+        neg_acts.len()
+    );
+    for (label, rows) in [
+        ("positive_activations", pos_acts),
+        ("negative_activations", neg_acts),
+    ] {
+        for (r_idx, row) in rows.iter().enumerate() {
+            assert!(
+                row[7].abs() < 1e-6,
+                "post_divergence_*_mean leaked into {label}[{r_idx}] (dim 7 sentinel = {}, full row = {row:?})",
+                row[7]
+            );
+        }
+    }
+    assert!(
+        parsed_spec.options.sibling_pairs.iter().any(|p| p
+            .post_divergence_pos_mean
+            .as_ref()
+            .is_some_and(|v| v[7].abs() > 40.0)),
+        "post_divergence_*_mean must remain preserved on SiblingPairObservation for covariance"
+    );
+
+    // 4. Cross-subdirectory `compile_category_v2_bundle(&spec_path, false, ...)` from the parent
+    //    process CWD (`!= work_mixed`, and `sub_a != sub_b`) with `allow_synthetic_fixture_targets = false`
+    //    must resolve `activations_safetensors` cleanly without prepending `sub_a/` onto `sub_b/sc.safetensors`!
+    let compiled_mixed = work_mixed.join("sub_c/compiled_cartridge.json");
+    let bundle_mixed = compile_category_v2_bundle(&spec_path, false, &compiled_mixed)
+        .expect("compile_category_v2_bundle must resolve cross-subdir sidecar cleanly");
+    assert!(compiled_mixed.is_file());
+    assert_eq!(
+        bundle_mixed.manifest.checkpoint_compatibility.as_ref(),
+        Some(&expected_compat)
+    );
+    bundle_mixed
+        .manifest
+        .verify_schema_integrity()
+        .expect("compiled cartridge schema integrity");
+
+    // `[witness 2]` Pure `k_div == 0` harvest (`all_kdiv0`, where every same-world pair has
+    // `pre_a == pre_b` while `post_divergence_*_mean` has sentinel `dim 7 = ±99.5`):
+    // `positive_activations` and `negative_activations` must use genuine pre-decision counterfactual
+    // twin `prompt_end` states (`dim 7 == 0.0`), NEVER `post_divergence_*_mean` and NEVER `readout[0] = 1.0`!
+    let work_k0 = tmp.path().join("cwd_all_kdiv0");
+    fs::create_dir_all(&work_k0).expect("create cwd_all_kdiv0");
+    let out_k0 = Command::new(portia_lab_bin())
+        .current_dir(&work_k0)
+        .env("PORTIA_WORKER_SCRIPT", &mock_py)
+        .env("MOCK_RESOLVED_CKPT_DIR", &ckpt_dir)
+        .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
+        .env("MOCK_HARVEST_MODE", "all_kdiv0")
+        .args([
+
+            "harvest",
+            "--model",
+            "Qwen/Qwen3-0.6B-Base",
+            "--roots",
+            "4",
+            "--lanes",
+            "4",
+            "--inspect-layer",
+            "0",
+            "--seed",
+            &seed.to_string(),
+            "--out-spec-json",
+            "sub_a/spec_k0.json",
+            "--out-sidecar-safetensors",
+            "sub_b/sc_k0.safetensors",
+        ])
+        .output()
+        .expect("spawn portia-lab wsm harvest (all_kdiv0)");
+    assert!(
+        out_k0.status.success(),
+        "all_kdiv0 wsm harvest failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out_k0.status,
+        String::from_utf8_lossy(&out_k0.stdout),
+        String::from_utf8_lossy(&out_k0.stderr),
+    );
+    let spec_k0_path = work_k0.join("sub_a/spec_k0.json");
+    let sc_k0_path = work_k0.join("sub_b/sc_k0.safetensors");
+    let spec_k0: CategoryV2CompileInputSpec =
+        serde_json::from_str(&fs::read_to_string(&spec_k0_path).expect("read spec_k0"))
+            .expect("parse spec_k0");
+    let sc_k0_mats = read_activation_sidecar(&sc_k0_path).expect("read sc_k0");
+    let pos_k0 = sc_k0_mats
+        .get("positive_activations")
+        .expect("k_div==0 harvest must populate pre-decision positive_activations");
+    let neg_k0 = sc_k0_mats
+        .get("negative_activations")
+        .expect("k_div==0 harvest must populate pre-decision negative_activations");
+    assert!(!pos_k0.is_empty());
+    assert_eq!(pos_k0.len(), neg_k0.len());
+    for row in pos_k0.iter().chain(neg_k0.iter()) {
+        assert!(
+            row[7].abs() < 1e-6,
+            "k_div==0 harvest leaked post_divergence_*_mean sentinel into pre-decision activations: {row:?}"
+        );
+    }
+    let mut fallback_e0 = vec![0.0_f64; SYNTH_D];
+    fallback_e0[0] = 1.0;
+    assert_ne!(
+        spec_k0.options.target_readout_vector, fallback_e0,
+        "k_div==0 harvest must derive readout from counterfactual twin prompt_end contrast, never e_0 fallback"
+    );
+    let compiled_k0 = work_k0.join("sub_c/compiled_k0.json");
+    compile_category_v2_bundle(&spec_k0_path, false, &compiled_k0)
+        .expect("compile_category_v2_bundle must succeed on k_div==0 twin prompt_end harvest");
+
+    // `[witness 3]` Corrupt sidecar bytes and tampered `sidecar_sha256` MUST fail closed (never `.ok()`).
+    for bad_mode in ["corrupt_sidecar_bytes", "tampered_sidecar_sha"] {
+        let bad_dir = tmp.path().join(bad_mode);
+        fs::create_dir_all(&bad_dir).expect("create bad_dir");
+        let bad_out = Command::new(portia_lab_bin())
+            .current_dir(&bad_dir)
+            .env("PORTIA_WORKER_SCRIPT", &mock_py)
+            .env("MOCK_RESOLVED_CKPT_DIR", &ckpt_dir)
+            .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
+            .env("MOCK_HARVEST_MODE", bad_mode)
+            .args([
+
+                "harvest",
+                "--model",
+                "Qwen/Qwen3-0.6B-Base",
+                "--roots",
+                "2",
+                "--lanes",
+                "2",
+                "--inspect-layer",
+                "0",
+                "--out-spec-json",
+                "sub_a/spec.json",
+                "--out-sidecar-safetensors",
+                "sub_b/sc.safetensors",
+            ])
+            .output()
+            .expect("spawn wsm harvest bad sidecar");
+        assert!(
+            !bad_out.status.success(),
+            "wsm harvest MUST fail closed under {bad_mode}, but exited 0"
+        );
+    }
+}
