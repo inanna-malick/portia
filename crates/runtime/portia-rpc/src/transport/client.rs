@@ -13,6 +13,7 @@ use super::flock::{
 use crate::protocol::{read_jsonl_rpc_message, JsonRpcOutcome, JsonRpcResponse};
 use crate::types::{OpenSessionArgs, RpcServerCliArgs};
 use anyhow::{anyhow, bail, Context, Result};
+use portia_core::{CartridgeRequestSpec, ModelSourceSpec};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -34,7 +35,7 @@ unsafe extern "C" {
 /// Startup configuration forwarded when `session open` auto-spawns a background `rpc --unix-socket` daemon.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonSpawnConfig {
-    pub default_model: Option<String>,
+    pub default_model: Option<ModelSourceSpec>,
     pub default_cartridge: Option<PathBuf>,
     pub worker_cmd: Option<String>,
     pub model_family: Option<String>,
@@ -43,19 +44,34 @@ pub struct DaemonSpawnConfig {
 
 impl DaemonSpawnConfig {
     /// Project the same worker selection onto a session request to an already-running daemon.
-    pub fn to_open_session_args(&self, db: String) -> OpenSessionArgs {
-        OpenSessionArgs {
+    pub fn to_open_session_args(&self, db: String) -> Result<OpenSessionArgs> {
+        let cartridge = self
+            .default_cartridge
+            .as_deref()
+            .map(|path| -> Result<String> {
+                let raw = path
+                    .to_str()
+                    .context("--cartridge must be UTF-8 for session.open")?;
+                let decoded = CartridgeRequestSpec::from_optional_str(Some(raw));
+                if decoded.as_sentinel_or_path().map(Path::as_os_str) != Some(path.as_os_str()) {
+                    bail!("--cartridge {path:?} cannot round-trip through session.open");
+                }
+                decoded.require_wire_canonical()?;
+                Ok(raw.to_owned())
+            })
+            .transpose()?;
+        Ok(OpenSessionArgs {
             db,
-            model: self.default_model.clone(),
-            cartridge: self
-                .default_cartridge
+            model: self
+                .default_model
                 .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
+                .map(ModelSourceSpec::worker_model_id),
+            cartridge,
             worker_cmd: self.worker_cmd.clone(),
             model_family: self.model_family.clone(),
             allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch.then_some(true),
             ..OpenSessionArgs::default()
-        }
+        })
     }
 }
 
@@ -64,6 +80,8 @@ impl From<DaemonSpawnConfig> for RpcServerCliArgs {
         Self {
             default_model: config
                 .default_model
+                .as_ref()
+                .map(ModelSourceSpec::worker_model_id)
                 .unwrap_or_else(|| Self::DEFAULT_MODEL.to_owned()),
             default_cartridge: config.default_cartridge,
             worker_cmd: config.worker_cmd,
@@ -207,26 +225,20 @@ pub fn ensure_daemon_listening_or_spawn(
         return Ok(false);
     }
 
-    let client_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let exe = std::env::current_exe().context("failed resolving current portia-cli executable")?;
     let mut cmd = Command::new(&exe);
     cmd.arg("rpc").arg("--unix-socket").arg(socket_path);
-    if let Some(ref raw_model) = cfg.default_model {
-        let trimmed = raw_model.trim();
-        let anchored_model = portia_core::ModelSourceSpec::parse_with_base_dir(
-            trimmed,
-            &client_cwd,
-            Path::new(trimmed).exists(),
-        )
-        .map_or_else(|_| trimmed.to_string(), |ms| ms.worker_model_id());
-        cmd.arg("--default-model").arg(anchored_model);
+    if let Some(model) = &cfg.default_model {
+        cmd.arg("--resolved-default-model")
+            .arg(model.worker_model_id());
     }
     if let Some(ref cart) = cfg.default_cartridge {
-        let anchored_cart = portia_core::CartridgeRequestSpec::from_optional_cli_path(Some(cart))
-            .anchor_client_path(&client_cwd)
-            .map_err(|e| anyhow!("invalid --cartridge path {:?}: {e}", cart))?;
-        if let Some(p) = anchored_cart.as_sentinel_or_path() {
-            cmd.arg("--default-cartridge").arg(p);
+        let client_cwd =
+            std::env::current_dir().context("failed resolving client working directory")?;
+        let anchored = CartridgeRequestSpec::from_optional_cli_path(Some(cart))
+            .anchor_client_path(&client_cwd)?;
+        if let Some(path) = anchored.as_sentinel_or_path() {
+            cmd.arg("--default-cartridge").arg(path);
         }
     }
     if let Some(ref wcmd) = cfg.worker_cmd {

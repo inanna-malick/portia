@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[test]
 fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
     let defaults = crate::DaemonSpawnConfig::default();
-    let open = defaults.to_open_session_args(":memory:".into());
+    let open = defaults.to_open_session_args(":memory:".into()).unwrap();
     assert_eq!(
         serde_json::to_value(open).unwrap(),
         json!({"db": ":memory:"})
@@ -20,13 +20,15 @@ fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
     );
 
     let overrides = crate::DaemonSpawnConfig {
-        default_model: Some("/client/checkpoint".into()),
+        default_model: Some(
+            portia_core::ModelSourceSpec::parse_wire_strict("/client/checkpoint").unwrap(),
+        ),
         default_cartridge: Some("none".into()),
         worker_cmd: Some("worker --stdio".into()),
         model_family: Some("2b-base".into()),
         allow_cartridge_model_mismatch: true,
     };
-    let open = overrides.to_open_session_args(":memory:".into());
+    let open = overrides.to_open_session_args(":memory:".into()).unwrap();
     let server = RpcServerCliArgs::from(overrides);
     assert_eq!(
         serde_json::to_value(open).unwrap(),

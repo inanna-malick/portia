@@ -133,8 +133,11 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 .context("failed resolving client current working directory")?;
             let canonical_db = portia_rpc::canonicalize_client_db_target_with_base(&db, &cwd)?;
             let write_policy = policy.write_policy()?;
-            let spawn_cfg =
-                worker.into_daemon_spawn_config(model.as_deref(), cartridge.as_deref(), &cwd)?;
+            let model = model
+                .as_deref()
+                .map(|raw| super::session_init::client_model_source(raw, &cwd))
+                .transpose()?;
+            let spawn_cfg = worker.into_daemon_spawn_config(model, cartridge.as_deref(), &cwd)?;
             let open_args = OpenSessionArgs {
                 label,
                 read_only: write_policy.is_read_only().then_some(true),
@@ -142,7 +145,7 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 isolate_db_copy: policy.isolate_copy.then_some(true),
                 max_turns,
                 capture_layer,
-                ..spawn_cfg.to_open_session_args(canonical_db)
+                ..spawn_cfg.to_open_session_args(canonical_db)?
             };
             ensure_daemon_listening_or_spawn(&sock_path, &spawn_cfg)?;
             let params = serde_json::to_value(open_args)?;

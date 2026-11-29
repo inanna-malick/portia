@@ -261,6 +261,8 @@ pub enum Commands {
         unix_socket: Option<PathBuf>,
         #[arg(long, default_value = portia_rpc::RpcServerCliArgs::DEFAULT_MODEL)]
         default_model: String,
+        #[arg(long, hide = true, conflicts_with = "default_model", value_parser = portia_core::ModelSourceSpec::parse_wire_strict)]
+        resolved_default_model: Option<portia_core::ModelSourceSpec>,
         #[arg(long)]
         default_cartridge: Option<PathBuf>,
         #[command(flatten)]

@@ -157,7 +157,7 @@ impl Drop for RpcHarness {
     }
 }
 
-fn tool_responses(raw_ctx: &str) -> Vec<ParsedSqlToolResponse> {
+fn tool_response_wires(raw_ctx: &str) -> Vec<&str> {
     raw_ctx
         .match_indices(ObservationWireChunk::OPEN)
         .map(|(start, _)| {
@@ -166,7 +166,7 @@ fn tool_responses(raw_ctx: &str) -> Vec<ParsedSqlToolResponse> {
                 .find(ObservationWireChunk::CLOSE)
                 .expect("complete tool response")
                 + ObservationWireChunk::CLOSE.len();
-            parse_sql_tool_response_wire(&rest[..end]).expect("valid SQL tool response")
+            &rest[..end]
         })
         .collect()
 }
@@ -225,12 +225,24 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
     let raw_ctx = dump["concatenated_raw_context"].as_str().unwrap();
     assert!(raw_ctx.len() < 48_000, "context window exploded: {} bytes", raw_ctx.len());
 
-    let observations = tool_responses(raw_ctx);
-    let [ParsedSqlToolResponse::ProbeOk { .. }, ParsedSqlToolResponse::ReadOk {
+    let wires = tool_response_wires(raw_ctx);
+    let [probe, read] = wires.as_slice() else {
+        panic!("expected two tool responses")
+    };
+    let probe_body = ObservationWireChunk::extract_tool_response_body(probe).unwrap();
+    assert!(probe_body.starts_with("-- table: big_events "));
+    assert!(probe_body
+        .lines()
+        .any(|line| line == "CREATE TABLE big_events ("));
+    assert!(matches!(
+        parse_sql_tool_response_wire(probe).unwrap(),
+        ParsedSqlToolResponse::ProbeOk { .. }
+    ));
+    let ParsedSqlToolResponse::ReadOk {
         relation,
         rows_truncated: true,
         repeated_unchanged: false,
-    }] = observations.as_slice()
+    } = parse_sql_tool_response_wire(read).unwrap()
     else {
         panic!("expected a probe followed by a truncated read");
     };
@@ -317,17 +329,36 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     assert_eq!(g_res["status"], json!("completed"));
     assert_eq!(g_res["writes_committed"], json!(1));
     let g_dump = rpc.call_ok("session.inspect", json!({ "session_id": g_open["session_id"] }));
-    let observations = tool_responses(g_dump["concatenated_raw_context"].as_str().unwrap());
-    assert!(matches!(&observations[1], ParsedSqlToolResponse::Error { message } if message.starts_with("InvalidProbeSQL:")));
-    let _ = rpc.call_ok("session.close", json!({ "session_id": g_open["session_id"] }));
-    let tx_state = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), true)
-        .unwrap()
-        .query_readonly("SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7", SqlQueryBudget::default(), None)
-        .unwrap()
-        .rows[0][0]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let wires = tool_response_wires(g_dump["concatenated_raw_context"].as_str().unwrap());
+    let error_body = ObservationWireChunk::extract_tool_response_body(wires[1]).unwrap();
+    assert!(
+        error_body.starts_with("ERROR: InvalidProbeSQL:"),
+        "{error_body}"
+    );
+    let observations: Vec<_> = wires
+        .iter()
+        .map(|wire| parse_sql_tool_response_wire(wire).unwrap())
+        .collect();
+    assert!(
+        matches!(&observations[1], ParsedSqlToolResponse::Error { message } if message.starts_with("InvalidProbeSQL:"))
+    );
+    let _ = rpc.call_ok(
+        "session.close",
+        json!({ "session_id": g_open["session_id"] }),
+    );
+    let tx_state =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), true)
+            .unwrap()
+            .query_readonly(
+                "SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7",
+                SqlQueryBudget::default(),
+                None,
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_str()
+            .unwrap()
+            .to_string();
     assert_eq!(tx_state, "settled");
 
     let e_open = rpc.call_ok("session.open", json!({ "db": empty_db.display().to_string() }));

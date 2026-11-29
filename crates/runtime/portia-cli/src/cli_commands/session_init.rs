@@ -12,24 +12,25 @@ use std::path::{Path, PathBuf};
 
 pub use portia_runtime::spawn_configured_worker;
 
-fn client_model_id(model: &str, cwd: &Path) -> Result<String> {
-    Ok(
-        ModelSourceSpec::parse_with_base_dir(model, cwd, cwd.join(model.trim()).exists())?
-            .worker_model_id(),
-    )
+pub(super) fn client_model_source(model: &str, cwd: &Path) -> Result<ModelSourceSpec> {
+    Ok(ModelSourceSpec::parse_with_base_dir(
+        model,
+        cwd,
+        cwd.join(model.trim()).exists(),
+    )?)
 }
 
 impl WorkerOverrideFlags {
     pub(super) fn into_daemon_spawn_config(
         self,
-        model: Option<&str>,
+        model: Option<ModelSourceSpec>,
         cartridge: Option<&Path>,
         cwd: &Path,
     ) -> Result<DaemonSpawnConfig> {
         let cartridge =
             CartridgeRequestSpec::from_optional_cli_path(cartridge).anchor_client_path(cwd)?;
         Ok(DaemonSpawnConfig {
-            default_model: model.map(|raw| client_model_id(raw, cwd)).transpose()?,
+            default_model: model,
             default_cartridge: cartridge.as_sentinel_or_path().map(PathBuf::from),
             worker_cmd: self.worker_cmd,
             model_family: self.model_family,
@@ -50,7 +51,7 @@ impl WorkerRuntimeArgs {
     pub(crate) fn resolve_worker(&self, cwd: &Path) -> Result<LocalWorkerLaunch> {
         let cartridge = CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref());
         let endpoint = WorkerEndpointSpec::try_from_cli(None, self.worker.worker_cmd.as_deref())?;
-        let model = client_model_id(&self.model, cwd)?;
+        let model = client_model_source(&self.model, cwd)?.worker_model_id();
         let cartridge_label =
             resolve_default_cartridge_label_for_model(&model, cartridge.as_sentinel_or_path());
         Ok(LocalWorkerLaunch {

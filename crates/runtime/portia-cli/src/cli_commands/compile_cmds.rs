@@ -484,6 +484,7 @@ pub fn rpc_subcommand(
     stdio: bool,
     unix_socket: Option<PathBuf>,
     default_model: String,
+    resolved_default_model: Option<portia_core::ModelSourceSpec>,
     default_cartridge: Option<PathBuf>,
     worker: super::WorkerOverrideFlags,
 ) -> Result<()> {
@@ -492,8 +493,12 @@ pub fn rpc_subcommand(
     }
     let cwd =
         std::env::current_dir().context("failed resolving current working directory for rpc")?;
+    let model = match resolved_default_model {
+        Some(model) => model,
+        None => super::session_init::client_model_source(&default_model, &cwd)?,
+    };
     let args = worker
-        .into_daemon_spawn_config(Some(&default_model), default_cartridge.as_deref(), &cwd)?
+        .into_daemon_spawn_config(Some(model), default_cartridge.as_deref(), &cwd)?
         .into();
     if let Some(sock_path) = unix_socket {
         serve_unix_socket(&sock_path, args)

@@ -292,18 +292,23 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
 #[cfg(not(feature = "tui"))]
 #[test]
 fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
+    use crate::cli_commands::{SqlSessionPolicyFlags, WorkerOverrideFlags};
     let runtime = WorkerRuntimeArgs {
         model: "0.8b-base".to_string(),
-        isolate_copy: false,
-        read_only: true,
-        yolo: false,
-        model_family: None,
-        allow_cartridge_model_mismatch: false,
+        policy: SqlSessionPolicyFlags {
+            isolate_copy: false,
+            read_only: true,
+            yolo: false,
+        },
+        worker: WorkerOverrideFlags {
+            worker_cmd: None,
+            model_family: None,
+            allow_cartridge_model_mismatch: false,
+        },
         max_turns: 4,
         trace_jsonl: None,
         ask_reply: None,
         cartridge: None,
-        worker_cmd: None,
     };
     let err_tui = crate::cli_commands::tui_subcommand(":memory:", None, runtime.clone(), false, None, None)
         .unwrap_err();

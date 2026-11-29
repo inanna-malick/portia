@@ -90,7 +90,12 @@ for line in sys.stdin:
 "#;
 
 fn run_session_cli(sock: &Path, args: &[&str]) -> Value {
+    run_session_cli_in(Path::new("."), sock, args)
+}
+
+fn run_session_cli_in(cwd: &Path, sock: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+        .current_dir(cwd)
         .arg("session")
         .arg("--socket")
         .arg(sock)
@@ -138,6 +143,49 @@ impl Drop for DaemonGuard {
 }
 
 #[test]
+fn unrepresentable_cartridges_are_rejected_before_daemon_contact_or_spawn() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let warm = dir.path().join("warm.sock");
+    let cold = dir.path().join("cold.sock");
+    let listener = UnixListener::bind(&warm).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for (bad, lookalike, reason) in [
+        (
+            OsStr::from_bytes(b"cart-\xff.json"),
+            "cart-\u{fffd}.json",
+            "UTF-8",
+        ),
+        (OsStr::new("cart.json "), "cart.json", "round-trip"),
+    ] {
+        let path = dir.path().join(bad);
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(dir.path().join(lookalike), b"different").unwrap();
+        for socket in [&warm, &cold] {
+            let output = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+                .args(["session", "--socket"])
+                .arg(socket)
+                .args(["open", "--db", ":memory:", "--cartridge"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!cold.exists());
+    assert!(!dir.path().join("cold.sock.spawn.lock").exists());
+}
+
+#[test]
 fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle() {
     let td = tempfile::tempdir().unwrap();
     let nanos = std::time::SystemTime::now()
@@ -174,7 +222,10 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     assert!(!sock.exists(), "socket must not exist before `session open`");
 
     // 1. `session open` auto-spawns detached `portia-cli rpc --unix-socket <sock>` and opens `s-1`!
-    let opened = run_session_cli(
+    let catalog_id = "Qwen/Qwen3.5-0.8B-Base";
+    std::fs::create_dir_all(td.path().join(catalog_id)).unwrap();
+    let opened = run_session_cli_in(
+        td.path(),
         &sock,
         &[
             "open",
@@ -192,6 +243,7 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     );
     assert!(sock.exists(), "daemon socket must exist after `session open`");
     assert_eq!(opened["session_id"], json!("s-1"));
+    assert_eq!(opened["model"], catalog_id);
     assert_eq!(opened["label"], json!("unix-accounts"));
     assert_eq!(opened["state"], json!("idle"));
 
@@ -263,13 +315,10 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             &db_path.display().to_string(),
             "--isolate-copy",
             "--yolo",
-            "--model",
-            "0.8b-base",
-            "--worker-cmd",
-            &worker_cmd,
         ],
     );
     assert_eq!(s2_open["session_id"], json!("s-2"));
+    assert_eq!(s2_open["model"], catalog_id);
     assert_eq!(s2_open["shared_worker_sessions"], json!(2));
     let s2_yolo_done = run_session_cli(&sock, &["prompt", "s-2", "Run yolo_sandbox_credit"]);
     assert_eq!(s2_yolo_done["status"], json!("completed"));

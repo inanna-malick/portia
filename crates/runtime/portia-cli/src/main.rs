@@ -114,9 +114,17 @@ fn main() -> Result<()> {
             stdio,
             unix_socket,
             default_model,
+            resolved_default_model,
             default_cartridge,
             worker,
-        } => rpc_subcommand(stdio, unix_socket, default_model, default_cartridge, worker),
+        } => rpc_subcommand(
+            stdio,
+            unix_socket,
+            default_model,
+            resolved_default_model,
+            default_cartridge,
+            worker,
+        ),
         Commands::Session { socket, action } => session_subcommand(socket, action),
         Commands::Inkling { action } => inkling_subcommand(action),
     }
