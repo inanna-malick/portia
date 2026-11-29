@@ -438,6 +438,22 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let _ = writeln!(out);
         }
 
+        if !self.by_difficulty_tier.is_empty() {
+            let _ = writeln!(out, "## {next_sec}. By Difficulty Tier (easy / medium / hard / xhard)\n");
+            next_sec += 1;
+            let _ = writeln!(out, "| Tier | Nodes | Passed | Pass % | {happy_col_header} | Unbroken | Ungraded |");
+            let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+            for tier in portia_nursery::EvalDifficultyTier::ALL {
+                if let Some(stats) = self.by_difficulty_tier.get(tier.slug()) {
+                    let _ = writeln!(out, "| {} | {} | {} | {} | {} | {} | {} |", tier.slug(),
+                        stats.nodes, stats.passed, format_rate(stats.graded_nodes(), stats.pass_rate),
+                        format_happy_colleague(stats, colleague_recorded),
+                        format_unbroken_survival(stats, lineage_recorded), stats.ungraded);
+                }
+            }
+            let _ = writeln!(out);
+        }
+
         // Optional: By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)
         if !self.by_archetype.is_empty() {
             let _ = writeln!(

@@ -13,6 +13,9 @@
 
 ## Trunk-Grafting Guidance & Invariants
 
+- `scenario_tree/twinned_bank.rs` checks tree/world, coordinate, task and difficulty parity, rewrites each channel with its own directives, and H=0 verifies **both** banks before replacing either JSON file. Task identity excludes only the channel-specific `Revise.operator_note`; the operation and revision delta must match. Each destination is replaced atomically, not the pair as a transaction. Use `--channel colleague --act three-act --save-bank-json HUMAN --save-subagent-twin-json IPC --bank-only`; single episodes, calibration and canary splices are not valid twin inputs.
+- `--difficulty-tier easy,medium` (also repeatable) selects SQL rooms by the nursery classifier. The scheduler runs their ancestor closure, but counts only selected rooms. `episodes[].lineage_setup` keeps the unscored ancestor turns for snapshot reconstruction on regrade. Both live and regraded reports derive `by_difficulty_tier` from node receipts and include all four tiers, including zero-count rows.
+
 1. **Train vs. Eval Episode Disjointness (`MAX_ORACLE_TRAIN_EPISODES = 26` in `oracle_capture/rule.rs`):** Calibration harvests cap `--episodes` at `26` (`TRAIN_DOMAIN_COUNT = 26`) on `WorldPartition::CalibrationTrain`, and `nursery_cmd/mod.rs` offsets `HeldOutEval` coordinates starting at index `26`; never raise one without maintaining disjointness.
 2. **1-Tree-Per-Unit `CalibrationPrefixSlotCache` & `canonical_room_wires` Determinism (`oracle_capture/procedural.rs`, `parallel.rs`):** Each `ProceduralHarvestWorkUnit` spans 1 full `ScenarioBranchTree` (`0..node_count`) with `harvester.reset_world_prefix_cache()` at tree boundaries so `--jobs 1` and `--jobs N` produce byte-identical activation sidecars and compiled manifests.
 3. **Positional Slot Allocation (`oracle_capture/obligations.rs`):** `OrientTrunk` reserves `[0 .. 2 * EpistemicRuleTag::ALL.len())` (`40` slots), and `ModePayload` / `ModePlan` allocate sequentially from `payload_slot_base = 40` within `widened_slots = 128`.
@@ -21,6 +24,8 @@
 6. **Warm Lineage Continuity, Fail-Closed `Luna` Preflight, `--structural-only`, & `BoundedSemaphore(3)` (`node_runner/`, `scheduler.rs`, `rubric/mod.rs`, `regrade/mod.rs`, `transport_codex.rs`):** Official (`!self_check && !structural_only`) sweeps run `preflight_verify_official_sweep_judge` (`codex login status`) before spawning workers, cap live `codex exec` subprocesses at `3` process-wide permits acquired only after disk-cache misses, and gate warm KV continuation on `final_verdict.is_pass()` (`Friction` preserves live KV across `d + 1`; `Misled` forces `CheckpointRescued`, and live children after an ancestor rescue record `LineageContinuity::LiveAfterAncestorRescue`). Headless GPU sweeps may pass `--structural-only` (`GradingMode::Structural`, `0` Codex credentials on remote GPU hosts) and subsequently upgrade all passing rooms to official `Luna` verdicts locally via `PORTIA_JUDGE_UNGRADED=1 portia-lab nursery --from-report-json <RAW.JSON> --load-bank-json <BANK.JSON>` (re-running `--only-episode` if any non-leaf flips from `Structural` pass to `Misled`).
 
 ## Verification
+
+The trace CLI tests run the real Python Parquet writer and DuckDB query bridge. If they fail with `ModuleNotFoundError` in a fresh worktree, restore the worker environment from the checked-in lockfile (`nix-shell --run 'uv sync --frozen'`) before rerunning Cargo. Do not skip the trace tests.
 
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p portia-lab --all-targets -- -D warnings"
