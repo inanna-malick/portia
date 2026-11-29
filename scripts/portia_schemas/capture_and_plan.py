@@ -24,12 +24,16 @@ def _is_wire_layer_key(key: object) -> bool:
             and (key == "0" or not key.startswith("0")) and int(key) < 1024)
 
 
+def domain_tag(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
 def _digest_sources(plan: Field) -> Iterator[Field]:
     yield plan
     legacy = plan.get("legacy_sql_plan", None)
     for key in ("domain_spec", "domain"):
         domain = plan.get(key, None)
-        if isinstance(domain.value, dict) and domain.get("domain", None).value == "sql":
+        if isinstance(domain.value, dict) and domain_tag(domain.get("domain", None).value) == "sql":
             nested = domain.get("legacy_sql_plan", None)
             if nested.value is not None:
                 yield nested

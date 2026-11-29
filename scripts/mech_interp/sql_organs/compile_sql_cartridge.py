@@ -183,7 +183,7 @@ def _compile_rungs(args, rungs):
             manifest = full['manifest']
             if stage:
                 ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
-                    meta, tensors, manifest, circuit_plan_path=plan_path, model=model, tokenizer=tokenizer,
+                    meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
                     guard_rows=synthetic)
                 add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 add_machine_entries(manifest, 'OrientTrunk', ml, recv)
@@ -193,7 +193,7 @@ def _compile_rungs(args, rungs):
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
             ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
-                circuit_plan_path=plan_path, model=model, tokenizer=tokenizer, guard_rows=synthetic)
+                target_layer=plan['target_layer'], model=model, tokenizer=tokenizer, guard_rows=synthetic)
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
@@ -216,6 +216,8 @@ def _compile_rungs(args, rungs):
         rails = assess_rails(manifest, deployed_guard, coaxial, sil, machines)
         receipt = dict(rails=rails, **machines, provenance=provenance, crossfire=cf, silence=sil, shadowing=shd,
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
+                       sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening'],
+                                                   full_corpus=full['sibling_pair_whitening']),
                        supplemental_guard_layers=sorted(set(synthetic) - set(tensors)),
                        diagnostics_scope=dict(silence='odd worlds, published full-fit weights (not CV)',
                                               crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),

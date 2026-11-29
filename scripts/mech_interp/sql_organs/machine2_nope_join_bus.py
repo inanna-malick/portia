@@ -1,7 +1,6 @@
 """Machine 2: the factored NoPE relational JOIN bus and OV copy-head opener."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,7 +12,7 @@ from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_r
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
 from . import _project_orth
-from .diagnostics_and_rails import _count_grazing, frozen_target_layer
+from .diagnostics_and_rails import _count_grazing
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, at_char, contained_tokens, encoded_offsets, machine2_wire
 
 
@@ -23,7 +22,7 @@ def compile_machine2_nope_relational_join_bus(
     tensors: dict[str, torch.Tensor],
     v5b_manifest: dict[str, Any],
     *,
-    circuit_plan_path: Path,
+    target_layer: int,
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict,
@@ -37,9 +36,8 @@ def compile_machine2_nope_relational_join_bus(
     layers = _get_layers(model)
     n_layers = len(layers)
     gqa_layers = [li for li in range(n_layers) if hasattr(layers[li], "self_attn")]
-    target_l = frozen_target_layer(circuit_plan_path)
     gqa_l = gqa_layers[-2] if len(gqa_layers) >= 2 else gqa_layers[-1]
-    if gqa_l - 1 == target_l and len(gqa_layers) >= 3:
+    if gqa_l - 1 == target_layer and len(gqa_layers) >= 3:
         gqa_l = gqa_layers[-3]
     up_l = gqa_l - 1
     attn = layers[gqa_l].self_attn
@@ -69,10 +67,10 @@ def compile_machine2_nope_relational_join_bus(
 
     wv_scaled = (wv * gamma_in.unsqueeze(0)).double()
     V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model).double()
-    read_dn_ents = (v5b_manifest.get("banks") or {}).get("ModePayload:Read", {}).get(str(target_l), [])
+    read_dn_ents = (v5b_manifest.get("banks") or {}).get("ModePayload:Read", {}).get(str(target_layer), [])
     forb_list = [wv_scaled, V_top] if V_top.shape[0] > 0 else [wv_scaled]
     if read_dn_ents:
-        gamma_post_t = _get_norm_multiplier(layers[target_l].post_attention_layernorm, d, dev, model=model).float().cpu()
+        gamma_post_t = _get_norm_multiplier(layers[target_layer].post_attention_layernorm, d, dev, model=model).float().cpu()
         wg_rd_mat = (torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in read_dn_ents], dim=0) * gamma_post_t.unsqueeze(0)).double()
         forb_list.append(wg_rd_mat)
     forb_mat = torch.cat(forb_list, dim=0)
@@ -181,8 +179,8 @@ def compile_machine2_nope_relational_join_bus(
         lam=52.0, g_pos=4.5, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.2,
     )
     r_t_med = (
-        float(tensors[f"residuals.{target_l}"].float().norm(dim=-1).median().item())
-        if f"residuals.{target_l}" in tensors
+        float(tensors[f"residuals.{target_layer}"].float().norm(dim=-1).median().item())
+        if f"residuals.{target_layer}" in tensors
         else float(Xp_jq.norm(dim=-1).median().item())
     )
     width_scale = max(float((d / 1024.0) ** 0.5), r_t_med / 15.0)

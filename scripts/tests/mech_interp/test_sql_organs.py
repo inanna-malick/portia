@@ -357,17 +357,25 @@ class GateTests(unittest.TestCase):
                 def stub(name, **kwargs):
                     return stack.enter_context(patch.object(compiler, name, **kwargs))
 
-                stub('load_capture_bundle', return_value=(meta, tensors))
+                wrapped = dict(schema_version='portia-circuit-plan-v2', sidecar_bytes_sha256='a' * 64,
+                               domain=dict(domain='sql', legacy_sql_plan=plan), sidecar_bindings=[
+                                   dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256='b' * 64),
+                                   dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='a' * 64)])
+                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped,
+                     _opened_sidecar_bytes_sha256='a' * 64, _opened_sidecar_path=str(output / 'acts.st')), tensors))
                 stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
                 stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
                 stub('evaluate_existing_cartridge_on_split')
-                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={}), dict(
+                cv_pairs = dict(status='fit_only', total_pairs=12, used_pairs=6)
+                all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
+                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={},
+                     sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
                     manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
                 if final_rung == 'v5c':
                     obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
-                    stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
+                    machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
                          dict(upstream_layer=0, final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0)))
-                    stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
+                    machine2 = stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
                          dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0)))
                     stub('_sync_manifest_guard_header', side_effect=[guard | dict(total_columns_checked=n) for n in (5, 7)])
                     def recapture(model, tokenizer, manifest, layer, obs_gates, receiver):
@@ -392,7 +400,10 @@ class GateTests(unittest.TestCase):
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
                 report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
+                self.assertEqual(report['sibling_pair_whitening'], dict(core_cv=cv_pairs, full_corpus=all_pairs))
                 if final_rung == 'v5c':
+                    for machine in (machine1, machine2):
+                        self.assertEqual(machine.call_args.kwargs['target_layer'], plan['target_layer'])
                     self.assertEqual(report['rails']['grazing_by_machine'], dict(machine1=1, machine2=0))
                     self.assertTrue((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').is_file())
                 self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])

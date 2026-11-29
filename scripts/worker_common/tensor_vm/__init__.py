@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 from typing import NamedTuple
 
 from safetensors.torch import load
+from portia_schemas._json import read_json_object
 import torch
 
 from .alu import FRAC_LIMBS, MAX_EMIT, NUM_LIMBS, STACK_DEPTH, STACK_WIDTH, _P6_TUPLE, _borrow1000, _carry1000, _cmp_ge, _norm_zero
@@ -34,7 +34,7 @@ class TorchTensorVm:
         norm_weight: torch.Tensor | None = None, lm_head_weight: torch.Tensor | None = None,
     ) -> None:
         bdir = Path(bundle_dir)
-        self.manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+        self.manifest = read_json_object(bdir / "manifest.json")
         if self.manifest.get("schema_version") != "portia-tensor-vm-v1":
             raise ValueError(f"Unsupported tensor VM schema_version: {self.manifest.get('schema_version')!r}")
         table_bytes = (bdir / "tables.safetensors").read_bytes()

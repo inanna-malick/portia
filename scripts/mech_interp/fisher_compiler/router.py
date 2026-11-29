@@ -68,6 +68,8 @@ class _SolveGeometry:
                 self.fit_trajs = set(self.traj_ids) - self.guard_trajs
             if self.fit_trajs & self.guard_trajs:
                 raise ValueError("Fit and guard worlds overlap")
+        if self.fit_trajs is not None:
+            self.fit_trajs = self.fit_trajs.intersection(self.traj_ids)
         self.ep_ids = _pkg.segment_capture_episodes(self.meta, self.n_rows, world_ids=self.traj_ids)
 
         # Constant-angle geodesic scaling (`rot_sod`): scale residual writes by measured

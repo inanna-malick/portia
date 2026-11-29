@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
+from portia_schemas._json import read_json_object
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
@@ -64,7 +65,7 @@ def freeze_plan(source, capture, meta, path):
             emitted = Path(tmp) / 'plan.json'
             subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--input-json', str(capture),
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
-            raw = json.loads(emitted.read_bytes())
+            raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
         if fresh != original:
             changed = sorted(k for k in fresh.keys() | original.keys() if k not in fresh or k not in original or fresh[k] != original[k])
@@ -79,11 +80,7 @@ def freeze_plan(source, capture, meta, path):
     except FileExistsError:
         if path.read_bytes() != data:
             raise ValueError(f'frozen plan differs: {path}; use a separate output directory')
-    return _unwrap_sql_circuit_plan(raw, **sidecar)
-
-
-def frozen_target_layer(circuit_plan_path):
-    return _unwrap_sql_circuit_plan(json.loads(circuit_plan_path.read_bytes()))['target_layer']
+    return original
 
 
 def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):

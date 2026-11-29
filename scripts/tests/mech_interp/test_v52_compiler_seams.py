@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from safetensors.torch import save_file
 import torch
 
 from mech_interp.fisher_compiler import (
     _solve_two_factor_span_diode, _unwrap_sql_circuit_plan, _verify_preloaded_bundle_provenance,
-    fit_sibling_pair_g_pair_whitener, load_capture_bundle,
+    compile_fisher_cartridge_from_captures, fit_sibling_pair_g_pair_whitener, load_capture_bundle,
+    resolve_lowered_circuit_plan,
 )
+from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
 class CompilerSeams(unittest.TestCase):
@@ -70,6 +73,27 @@ class CompilerSeams(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 _verify_preloaded_bundle_provenance(capture, dict(meta, activations_safetensors_sha256=other), tensors)
 
+    def test_sql_domain_normalization_cannot_hide_inner_digest(self):
+        inner = dict(ribbon_bridge={}, activations_safetensors_sha256='a' * 64)
+        for key in ('domain_spec', 'domain'):
+            plan = dict(schema_version='portia-circuit-plan-v2', sidecar_bytes_sha256='a' * 64,
+                        **{key: dict(domain=' SQL ', legacy_sql_plan=inner)})
+            self.assertEqual(_unwrap_sql_circuit_plan(plan), inner)
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                _unwrap_sql_circuit_plan(dict(plan, sidecar_bytes_sha256='b' * 64))
+
+    def test_duplicate_capture_plan_and_preload_fields_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            save_file({'activations.22': torch.ones(1, 2)}, Path(str(capture) + '.activations.safetensors'))
+            capture.write_text('{}')
+            bundle = load_capture_bundle(capture)
+            capture.write_text('{"lowered_circuit_plan":{"sidecar_bytes_sha256":"a","sidecar_bytes_sha256":"b"}}')
+            for read, args in [(load_capture_bundle, (capture,)), (resolve_lowered_circuit_plan, (capture, {}, capture)),
+                               (_verify_preloaded_bundle_provenance, (capture, *bundle))]:
+                with self.subTest(read=read.__name__), self.assertRaisesRegex(ValueError, 'sidecar_bytes_sha256: duplicate'):
+                    read(*args)
+
     def test_cv_centers_and_weights_only_fit_world_pairs(self):
         rows = torch.tensor([[1., 0.], [800., -800.], [3., 0.], [0., 900.]])
         tensors = {'sibling_pairs.post_pos_mean.22': rows, 'sibling_pairs.post_neg_mean.22': rows.clone(),
@@ -102,3 +126,83 @@ class CompilerSeams(unittest.TestCase):
             meta, tensors = load_capture_bundle(capture)
             _, count = fit_sibling_pair_g_pair_whitener(tensors, 22, 2, fit_trajs={ids[0]}, meta=meta)
             self.assertEqual(count, 1)
+
+    def test_pair_ids_are_nullable_u32_across_metadata_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            pairs = Path(str(capture) + '.activations.safetensors')
+            rows = torch.ones(2, 2)
+            arrays = {'sibling_pairs.post_pos_mean.22': rows, 'sibling_pairs.post_neg_mean.22': rows.clone()}
+            for source in ('capture', 'header', 'tensor'):
+                for invalid in (-1, 2**32, True, 1.0):
+                    ids = [invalid, invalid]
+                    with self.subTest(source=source, invalid=invalid):
+                        capture.write_text(json.dumps({'world_ids': ids} if source == 'capture' else {}))
+                        save_file(arrays | ({'sibling_pairs.world_ids': torch.tensor(ids)} if source == 'tensor' else {}),
+                                  pairs, metadata={'world_ids': json.dumps(ids)} if source == 'header' else {})
+                        with self.assertRaisesRegex(ValueError, 'integer in'):
+                            load_capture_bundle(capture)
+            ids = [None, 2**32 - 1]
+            capture.write_text(json.dumps({'sibling_pairs': {'world_ids': ids}}))
+            save_file(arrays, pairs, metadata={'sibling_pairs.pair_trajectory_ids': json.dumps(ids)})
+            meta, tensors = load_capture_bundle(capture)
+            self.assertEqual(_verify_preloaded_bundle_provenance(capture, meta, tensors), meta['_opened_sidecar_bytes_sha256'])
+            _, used = fit_sibling_pair_g_pair_whitener(tensors, 22, 2, meta=meta, fit_trajs={ids[1]})
+            self.assertEqual(used, 1)
+
+    def test_preload_rejects_relabelled_missing_or_invented_world_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            save_file({'activations.22': torch.ones(1, 2)}, Path(str(capture) + '.activations.safetensors'))
+            capture.write_text(json.dumps({'pair_trajectory_ids': [0, 1]}))
+            meta, tensors = load_capture_bundle(capture)
+            self.assertEqual(_verify_preloaded_bundle_provenance(capture, meta, tensors), meta['_opened_sidecar_bytes_sha256'])
+            for disk, memory in [([0, 1], [0, 0]), ([0, 1], None), (None, [0, 1])]:
+                capture.write_text(json.dumps({'pair_trajectory_ids': disk} if disk is not None else {}))
+                preloaded = dict(meta)
+                preloaded.pop('pair_trajectory_ids')
+                if memory is not None:
+                    preloaded['world_ids'] = memory
+                with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
+                    _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
+
+    def test_shared_world_result_gram_and_unobserved_fit_world(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            width = 32
+            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
+            capture.write_text(json.dumps(meta))
+            plan = resolve_lowered_circuit_plan(capture, meta)
+            diode = plan['payload_diodes']['result_array_open_diode']
+            named = meta['compiler_weight_geometry']['named_token_unembeddings']
+            named[str(diode['promote_token_id'])] = named['Result']
+            named[str(diode['suppress_token_ids'][0])] = named['Ask']
+            meta['lowered_circuit_plan'] = plan
+            rows = torch.tensor(meta.pop('activations')['22'])
+            meta.pop('residuals')
+            generator = torch.Generator().manual_seed(17)
+            for world in (0, 1):
+                for nonempty in (True, False):
+                    start = len(rows)
+                    meta['obligations'][1]['positive_prompt_indices'].append(start)
+                    banks = ['OrientTrunk', 'ModePlan:Result'] + ['ModePayload:Result'] * diode['min_span_tokens']
+                    episode = torch.randn(len(banks), width, generator=generator)
+                    fork = 2 + diode['fork_token_offset']
+                    episode[fork].zero_()
+                    episode[fork, :2] = torch.tensor([4 if nonempty else -4, 3 if world else -3])
+                    label = 'nonempty_result_pos2_indices' if nonempty else 'empty_result_pos2_indices'
+                    meta.setdefault(label, []).append(start + fork)
+                    rows = torch.cat([rows, episode])
+                    meta['capture_row_banks'].extend(banks)
+                    meta['row_trajectory_ids'].extend([world] * len(banks))
+            meta['world_ids'] = [0, 1, 99, None]
+            capture.write_text(json.dumps(meta))
+            save_file({'activations.22': rows, 'residuals.22': rows.clone(), 'sibling_pairs.post_pos_mean.22': rows[:4].clone(),
+                       'sibling_pairs.post_neg_mean.22': rows[:4].clone()}, Path(str(capture) + '.activations.safetensors'))
+            with patch('mech_interp.fisher_compiler._solve_two_factor_span_diode', wraps=_solve_two_factor_span_diode) as solve:
+                result = compile_fisher_cartridge_from_captures(capture, fit_trajs={0, 1, 99}, include_mode_plan=False)
+            self.assertEqual(result['sibling_pair_whitening'], dict(status='fit_only', total_pairs=4, used_pairs=2))
+            result_call, = [call for call in solve.call_args_list if call.kwargs.get('pair_weight') == 450.0]
+            expected = torch.zeros(width, width, dtype=torch.float64)
+            expected[1, 1] = 9.0
+            torch.testing.assert_close(result_call.kwargs['G_pair'], expected)
