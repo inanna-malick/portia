@@ -10,10 +10,13 @@ use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
 fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
     use clap::Parser;
+    use std::ffi::OsStr;
     let cli = Cli::try_parse_from(
-        ["portia-cli", "compile", "--out-json", out.to_str().unwrap()]
+        ["portia-cli", "compile", "--out-json"]
             .into_iter()
-            .chain(flags.iter().copied()),
+            .map(OsStr::new)
+            .chain([out.as_os_str()])
+            .chain(flags.iter().map(OsStr::new)),
     )?;
     let Commands::Compile(args) = cli.command else {
         unreachable!()
@@ -44,6 +47,9 @@ fn compile_standalone_sql_plans_from_catalog() {
             .unwrap();
         assert_eq!(abstain["promote_token_id"], 238998);
         assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
+        let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(plan).unwrap(), json);
     }
 }
 
@@ -68,9 +74,13 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
 fn compile_without_capture_requires_both_flags_and_supported_model() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.json");
-    for flags in [&[][..], &["--emit-circuit-plan"], &["--model", "4b-base"]] {
+    for (flags, missing) in [
+        (&[][..], "--input-json"),
+        (&["--emit-circuit-plan"], "--input-json"),
+        (&["--model", "4b-base"], "--emit-circuit-plan"),
+    ] {
         let err = run_compile(&out, flags).unwrap_err();
-        assert!(err.to_string().contains("--input-json"), "{err}");
+        assert!(err.to_string().contains(missing), "{err}");
     }
     assert!(
         run_compile(&out, &["--emit-circuit-plan", "--model", "Qwen/Qwen3.5-4B"])
@@ -82,7 +92,7 @@ fn compile_without_capture_requires_both_flags_and_supported_model() {
 }
 
 #[test]
-fn compile_plan_from_capture_preserves_geometry_and_checks_only_explicit_model() {
+fn compile_plan_from_capture_preserves_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let capture = dir.path().join("capture.json");
     let out = dir.path().join("out.json");
@@ -99,32 +109,35 @@ fn compile_plan_from_capture_preserves_geometry_and_checks_only_explicit_model()
         let baseline = std::fs::read(&expected).unwrap();
         run_compile(&out, &flags).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), baseline);
-        let result = run_compile(
-            &out,
-            &[
-                "--input-json",
-                capture_path,
-                "--emit-circuit-plan",
-                "--model",
-                "4b-base",
-            ],
-        );
-        if family.is_none() {
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("requires model_family"));
-        } else {
-            result.unwrap();
-            assert!(
-                run_compile(&out, &["--input-json", capture_path, "--model", "9b-base"])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("conflicts with capture model_family")
-            );
-        }
-        assert_eq!(std::fs::read(&out).unwrap(), baseline);
     }
+}
+
+#[test]
+fn compile_rejects_model_with_capture_before_opening_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    let missing = dir.path().join("missing.json");
+    let mut flags = vec!["--model", "4b-base", "--input-json", missing.to_str().unwrap()];
+    for emit in [false, true] {
+        if emit {
+            flags.push("--emit-circuit-plan");
+        }
+        let err = run_compile(&out, &flags).unwrap_err().downcast::<clap::Error>().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+    assert!(!out.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_rejects_non_utf8_out_json_before_writing() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(OsString::from_vec(b"plan-\xff.json".to_vec()));
+    let err = run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"])
+        .unwrap_err().downcast::<clap::Error>().unwrap();
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidUtf8);
+    assert!(!out.exists());
 }
 
 #[test]

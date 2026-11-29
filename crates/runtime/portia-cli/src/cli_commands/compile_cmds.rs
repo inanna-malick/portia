@@ -1,9 +1,6 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
-use crate::compile::{
-    compile_cartridge_for_target, emit_plan_for_model, resolve_compile_model, verify_capture_model,
-    TargetReadoutPolicy,
-};
+use crate::compile::{compile_cartridge_for_target, emit_plan_for_model, TargetReadoutPolicy};
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
     InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
@@ -119,10 +116,10 @@ pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
 #[derive(Debug, clap::Args)]
 pub struct CompileArgs {
     /// Capture JSON. Omit only with both --emit-circuit-plan and --model.
-    #[arg(long, required_unless_present_all = ["emit_circuit_plan", "model"])]
+    #[arg(long, required_unless_present = "model")]
     pub input_json: Option<PathBuf>,
-    /// Model ID, scale alias, or local snapshot; must match model_family if a capture is supplied.
-    #[arg(long)]
+    /// Model ID, scale alias, or local snapshot for a standalone SQL plan.
+    #[arg(long, conflicts_with = "input_json", requires = "emit_circuit_plan")]
     pub model: Option<String>,
     /// Optional local tokenizer.json for starter diagnostics (ID decoding unavailable in this build).
     #[arg(long, value_name = "PATH", requires = "emit_circuit_plan")]
@@ -136,25 +133,21 @@ pub struct CompileArgs {
     /// Write the lowered SQL circuit plan instead of compiling a cartridge.
     #[arg(long)]
     pub emit_circuit_plan: bool,
-    #[arg(long)]
-    pub out_json: PathBuf,
+    /// Output path (UTF-8, also included in the JSON receipt).
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    pub out_json: String,
 }
 
 pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
     let input = args.input_json.as_deref();
-    let out_json = &args.out_json;
-    let model = args
-        .model
-        .as_deref()
-        .map(resolve_compile_model)
-        .transpose()?;
-    if let (Some(path), Some(family)) = (input, &model) {
-        verify_capture_model(path, family)?;
-    }
+    let out_json = Path::new(&args.out_json);
+    let model = args.model.as_deref();
+    anyhow::ensure!(model.is_none() || (args.emit_circuit_plan && input.is_none()),
+        "--model requires --emit-circuit-plan and cannot be combined with --input-json");
     if args.emit_circuit_plan {
         let tokenizer = args.tokenizer.clone().or_else(|| {
-            let path = Path::new(args.model.as_deref()?).join("tokenizer.json");
+            let path = Path::new(model?).join("tokenizer.json");
             path.is_file().then_some(path)
         });
         if let Some(path) = tokenizer {
@@ -173,9 +166,7 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                 portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(path, out_json)?
             }
             None => emit_plan_for_model(
-                model
-                    .as_ref()
-                    .context("--model is required without --input-json")?,
+                model.context("--model is required without --input-json")?,
                 out_json,
             )?,
         };

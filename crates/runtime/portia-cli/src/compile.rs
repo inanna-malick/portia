@@ -9,44 +9,14 @@ use portia_core::{ModelFamily, QwenScaleBand, QwenTuningVariant};
 use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::fs;
-use std::io::BufReader;
 use std::path::Path;
 
-pub(crate) fn resolve_compile_model(raw: &str) -> Result<ModelFamily> {
+pub(crate) fn emit_plan_for_model(raw: &str, out_json: &Path) -> Result<LoweredSqlCircuitPlan> {
     let id = crate::model_identity::resolve_model_family(raw, None)?
         .with_context(|| format!("cannot resolve model family for {raw:?}"))?;
-    Ok(ModelFamily::parse_flexible(&id)?)
-}
-
-pub(crate) fn verify_capture_model(path: &Path, model: &ModelFamily) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Identity {
-        model_family: Option<ModelFamily>,
-    }
-    let file =
-        fs::File::open(path).with_context(|| format!("opening capture {}", path.display()))?;
-    let header: Identity = serde_json::from_reader(BufReader::new(file))
-        .with_context(|| format!("reading model_family in {}", path.display()))?;
-    let captured = header
-        .model_family
-        .context("--model requires model_family in --input-json")?;
-    ensure!(
-        model == &captured,
-        "--model {} conflicts with capture model_family {}",
-        model.canonical_id(),
-        captured.canonical_id()
-    );
-    Ok(())
-}
-
-pub(crate) fn emit_plan_for_model(
-    model: &ModelFamily,
-    out_json: &Path,
-) -> Result<LoweredSqlCircuitPlan> {
-    let id = model.canonical_id();
     ensure!(
         matches!(
-            model,
+            ModelFamily::parse_flexible(&id)?,
             ModelFamily::Qwen3_5 {
                 scale: QwenScaleBand::B0_8
                     | QwenScaleBand::B2

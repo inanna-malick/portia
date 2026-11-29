@@ -29,7 +29,7 @@ for bin in "${bins[@]}"; do
     patchelf --set-interpreter "$interp" --remove-rpath "$copy"
     [[ $(patchelf --print-interpreter "$copy") == "$interp" ]] || { echo "Wrong interpreter: $bin" >&2; exit 1; }
     LC_ALL=C ldd "$copy" | awk -v bin="$bin" -v interp="$interp" '
-        /not found/ { print bin ": " $0 > "/dev/stderr"; bad=1; next }
+        /[[:space:]]+=>[[:space:]]+not found[[:space:]]*$/ { print bin ": " $0 > "/dev/stderr"; bad=1; next }
         /\/nix\/store\// && $1 != interp && $1 !~ /^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2)$/ {
             print bin ": unexpected Nix dependency: " $0 > "/dev/stderr"; bad=1
         }
