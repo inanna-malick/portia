@@ -285,6 +285,21 @@ def _record_forward_calls(model: torch.nn.Module) -> tuple[list[list[int]], Any]
 
 
 class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
+    def test_plain_prompt_continuation_replays_mux_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            engine, _, _ = _build_planted_qwen3_fixture(Path(td))
+            common = {"temperature": 0.0, "max_new_tokens": 1, "consume_final_token": False}
+            prefix = [TOK_IM_START, TOK_ASSISTANT, 3]
+            generate_raw_tokens_qwen(engine, dict(common, slot_id="warm", prompt_token_ids=prefix,
+                                                  register_mux=_chatml_mux_spec()))
+            self.assertIsNotNone(engine._kv_slots["warm"].mux_spec_sha256)
+            generate_raw_tokens_qwen(engine, dict(common, slot_id="warm", prompt_token_ids=[4], reset_kv=False))
+            generate_raw_tokens_qwen(engine, dict(common, slot_id="cold", prompt_token_ids=prefix + [4]))
+            warm, cold = engine._kv_slots["warm"], engine._kv_slots["cold"]
+            self.assertIsNone(warm.mux_spec_sha256)
+            self.assertEqual(warm.session_token_ids, cold.session_token_ids)
+            self.assertTrue(torch.equal(warm.last_logits, cold.last_logits))
+
     def test_control_mux_latch_no_latch_and_prefix_sensitivity_baselines(self) -> None:
         """`[control]` Verify planted mux state transitions, split mux continuity without
         intervening ordinary writes, and 4-token vs 1-token prefix logit separation."""

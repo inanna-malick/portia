@@ -109,16 +109,8 @@ from .subcones import (
 
 class _SolveObligations:
     def solve_payload(self):
-        plan_probe_dot_pos_set: set[int] = set()
-        for ob_scan in self.meta["obligations"]:
-            if ob_scan.get("obligation_id") == "plan_probe_close_0_198":
-                plan_probe_dot_pos_set.update(
-                    i for i in ob_scan.get("positive_prompt_indices", [])
-                    if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs
-                )
-
         newline_family_set = {int(t) for t in self.period_plan.get("newline_family_token_ids", [198, 271, 695])}
-        promote_period_tid = int(self.period_plan.get("promote_token_id", 198))
+        promote_period_tid = int(self.period_plan["promote_token_id"])
         mgr_sub_scale = float(self.period_plan.get("manager_subtract_scale", 0.92))
         period_base_amp = float(self.period_plan.get("base_amp", 3.40))
 
@@ -131,6 +123,19 @@ class _SolveObligations:
             if ob_c.get("bank_name", "").startswith("ModePlan:")
             and ob_c.get("obligation_id", "").endswith(plan_close_suffix)
         ]
+        plan_probe_dot_pos_set = {
+            idx for closer in plan_close_obs if closer["bank_name"] == "ModePlan:Probe"
+            for idx in closer["positive_prompt_indices"]
+            if self.fit_trajs is None or self.traj_ids[idx] in self.fit_trajs
+        }
+
+        def positive_fit_rows(obligation):
+            rows = [idx for idx in obligation["positive_prompt_indices"]
+                    if self.fit_trajs is None or self.traj_ids[idx] in self.fit_trajs]
+            if not rows:
+                raise ValueError(f"Enabled obligation {obligation['obligation_id']!r} has no positive fit rows")
+            return rows
+
         pooled_plan_pos = sorted({
             i for ob_c in plan_close_obs
             for i in ob_c.get("positive_prompt_indices", [])
@@ -221,10 +226,10 @@ class _SolveObligations:
                     processed_by_bank[bank_name] = processed_by_bank.get(bank_name, 0) + 1
                     rem_in_bank = len(self.non_orient_obs_by_bank.get(bank_name, [])) - processed_by_bank[bank_name]
                     sp_cfg = self.step0_ob_specs[rid]
-                    pos_idx = [i for i in ob["positive_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
+                    pos_idx = positive_fit_rows(ob)
                     neg_idx_raw = [i for i in ob["negative_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
                     neg_idx = sorted(set(neg_idx_raw) | (plan_probe_dot_pos_set - set(pos_idx)))
-                    if not pos_idx or not neg_idx:
+                    if not neg_idx:
                         continue
                     rc_pl = ob.get("readout_contrast") or {}
                     prom_pl_vs = [
@@ -312,10 +317,10 @@ class _SolveObligations:
                 if rid.endswith(plan_close_suffix) and self.include_mode_plan:
                     processed_by_bank[bank_name] = processed_by_bank.get(bank_name, 0) + 1
                     rem_in_bank = len(self.non_orient_obs_by_bank.get(bank_name, [])) - processed_by_bank[bank_name]
-                    pos_idx = [i for i in ob["positive_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
+                    pos_idx = positive_fit_rows(ob)
                     neg_idx = [i for i in ob["negative_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
                     v_nl = self._tok_eff(promote_period_tid)
-                    if not pos_idx or not neg_idx or v_nl is None:
+                    if not neg_idx or v_nl is None:
                         continue
                     eff_pos_dot = pooled_plan_pos if len(pooled_plan_pos) >= len(pos_idx) else pos_idx
                     eff_neg_dot = pooled_plan_neg if len(pooled_plan_neg) >= len(neg_idx) else neg_idx
@@ -397,11 +402,9 @@ class _SolveObligations:
 
             processed_by_bank[bank_name] = processed_by_bank.get(bank_name, 0) + 1
             rem_in_bank = len(self.non_orient_obs_by_bank.get(bank_name, [])) - processed_by_bank[bank_name]
-            pos_idx = [i for i in ob["positive_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
+            pos_idx = positive_fit_rows(ob)
             neg_idx = [i for i in ob["negative_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
             bg_idx = [i for i in ob["background_prompt_indices"] if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs]
-            if not pos_idx:
-                continue
 
             d_unit = project_out_downstream_anti_echo(
                 resolve_obligation_readout_unit(

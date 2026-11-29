@@ -25,7 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
-from qwen_worker.siblings import _count_recursive_hooks  # noqa: E402
+from qwen_worker.siblings import _acquire_tensor_vm, _count_recursive_hooks  # noqa: E402
 from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
 from worker_common.tensor_vm import TorchTensorVm  # noqa: E402
 
@@ -611,7 +611,6 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                     label,
                 )
 
-            # Verify engine cache key `(resolved_dir, st_sha256, str(dev), id(norm_w), id(lm_head_w))` & zero-copy:
             vm_cache = getattr(eng, "_tensor_vm_cache", {})
             self.assertEqual(len(vm_cache), 1)
             (cached_key, cached_vm) = next(iter(vm_cache.items()))
@@ -619,7 +618,9 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                 cached_key,
                 (
                     str(idle_bdir.resolve()),
+                    hashlib.sha256((idle_bdir / "manifest.json").read_bytes()).hexdigest(),
                     hashlib.sha256((idle_bdir / "tables.safetensors").read_bytes()).hexdigest(),
+                    1,
                     str(eng.device),
                     id(eng.model.model.norm.weight),
                     id(eng.model.lm_head.weight),
@@ -665,6 +666,18 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             self.assertEqual(tail_vm["emitted_token_ids"], tail_none["emitted_token_ids"])
             self.assertFalse(tail_vm["tensor_vm_any_active"])
             self.assertIs(next(iter(eng._tensor_vm_cache.values())), cached_vm)
+
+            old_batch = _acquire_tensor_vm(eng, idle_bdir, 2)
+            manifest = idle_bdir / "manifest.json"
+            changed = json.loads(manifest.read_bytes())
+            changed["config"]["constraints"]["min_words_before_stop"] = 37
+            manifest.write_text(json.dumps(changed), encoding="utf-8")
+            for size, previous in ((1, cached_vm), (2, old_batch)):
+                with self.subTest(batch_size=size):
+                    current = _acquire_tensor_vm(eng, idle_bdir, size)
+                    self.assertIsNot(current, previous)
+                    self.assertEqual(current.min_w, 37)
+                    self.assertIs(current, _acquire_tensor_vm(eng, idle_bdir, size))
 
     def test_generate_raw_tokens_8shot_corrupt_prompt_isolation_and_exact_161_drain(self) -> None:
         """2. `8`-shot prompt containing `99 + 1 = 888` ignored (`step_prompt=False`); `23 * 7 =` drains `161`."""
