@@ -3,6 +3,39 @@ use super::*;
 use portia_core::{Mode, WriteConfirmState};
 
 #[test]
+fn distinct_read_drilldown_has_a_scaled_threshold_and_one_strike_repeats() {
+    for probed_count in [1usize, 4] {
+        let setup: String = (0..probed_count).map(|index| format!("CREATE TABLE t{index}(id INTEGER);")).collect();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let threshold = 5.max(probed_count + 2);
+        for index in 0..threshold {
+            let sql = format!("SELECT id FROM t0 WHERE id = {index};");
+            assert!(driver.execute_read(index.to_string(), &sql).ok);
+            assert_eq!(driver.task_epistemic_phase().epoch_relations_saturated, index + 1 == threshold);
+            if index == 0 {
+                assert!(driver.execute_read("repeat".into(), &sql).ok);
+                assert!(driver.task_epistemic_phase().unchanged_repeat_read_exhausted);
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_result_attaches_current_task_completed_select() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (1);").unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    for (sql, kind) in [("SELECT id FROM sample;", "rows"), ("SELECT id FROM sample WHERE id = 2;", "empty")] {
+        driver.begin_new_task();
+        assert!(driver.execute_read("read".into(), sql).ok);
+        let obs = driver.execute_turn(Mode::Result, &format!("RETURN {kind}\nSummary: Checked."), |_| unreachable!());
+        assert_eq!(obs.resolved_result.unwrap().verified_sql.as_deref(), Some(sql));
+    }
+    driver.begin_new_task();
+    assert!(driver.task().last_read.is_none());
+}
+
+#[test]
 fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
     let mem_driver =
         LiveSqlSessionDriver::open_target(crate::DbTarget::SqliteMemory, false).unwrap();

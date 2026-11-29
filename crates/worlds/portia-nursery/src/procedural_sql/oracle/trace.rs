@@ -81,6 +81,7 @@ impl ObservedTurnStep {
                 Ok(portia_sql::ResultWireCommit::ReturnEmpty { summary }) => Self::Result {
                     row_source: portia_sql::ResultRowSource::ReturnEmpty,
                     payload: ResultPayload {
+                        verified_sql: None,
                         rows: Vec::new(),
                         summary,
                     },

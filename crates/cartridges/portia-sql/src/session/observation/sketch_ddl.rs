@@ -240,6 +240,7 @@ pub fn render_show_tables_catalog_sql(schemas: &[TableSchema]) -> String {
 }
 
 pub const MAX_SHOW_TABLES_PAGE_ROWS: usize = 40;
+pub const MAX_SHOW_TABLES_OFFSET: usize = 100_000;
 
 fn matches_catalog_like(name: &str, pattern: &str) -> bool {
     let name: Vec<char> = name.chars().collect();
@@ -259,28 +260,62 @@ fn matches_catalog_like(name: &str, pattern: &str) -> bool {
     matches[name.len()]
 }
 
-#[must_use]
 pub fn render_show_tables_catalog_sql_paged(
     schemas: &[TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>,
-) -> (String, Vec<String>, bool) {
+) -> Result<(String, Vec<String>, bool), &'static str> {
     let mut matching: Vec<_> = schemas.iter().filter(|schema| like_pattern.is_none_or(|pat|
         matches_catalog_like(&schema.table_name, pat))).collect();
     matching.sort_by(|left, right| left.table_name.cmp(&right.table_name));
     let total = matching.len();
     let offset = offset.unwrap_or(0);
     let start = offset.min(total);
-    let end = (start + limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)).min(total);
-    let page = &matching[start..end];
-    let names = page.iter().map(|schema| schema.table_name.clone()).collect();
-    let mut body = render_catalog_rows(page);
-    if end < total || offset > 0 || like_pattern.is_some() {
-        if page.is_empty() {
-            body = format!("-- (0 matching tables; {} total tables — use SHOW TABLES; or another LIKE pattern)", schemas.len());
-        } else {
-            body.push_str(&format!("\n-- (showing {}..{end} of {total} tables; use SHOW TABLES LIKE '%pattern%'; or SHOW TABLES OFFSET {end};)", start + 1));
-        }
+    let mut command = String::from("SHOW TABLES");
+    if let Some(pattern) = like_pattern { command.push_str(&format!(" LIKE '{}'", pattern.replace('\'', "''"))); }
+    if let Some(limit) = limit { command.push_str(&format!(" LIMIT {limit}")); }
+    if start == total {
+        let body = if total > 0 {
+            format!("-- (OFFSET {offset} is past the last of {total} matching tables; use {command};)")
+        } else if like_pattern.is_some() || offset > 0 {
+            format!("-- (0 matching tables; {} total tables — use SHOW TABLES; or another LIKE pattern)", schemas.len())
+        } else { "-- (0 tables)".into() };
+        return Ok((body, Vec::new(), false));
     }
-    (body, names, end < total)
+    let mut body = String::new();
+    let mut footer = String::new();
+    let mut names = Vec::new();
+    for schema in matching[start..].iter().take(limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)) {
+        let end = start + names.len() + 1;
+        let mut hint = if end < total && end > MAX_SHOW_TABLES_OFFSET {
+            format!("\n-- (showing {}..{end} of {total} tables; {} remaining; narrow the search with SHOW TABLES LIKE '%pattern%';)", start + 1, total - end)
+        } else if end < total {
+            format!("\n-- (showing {}..{end} of {total} tables; use {command} OFFSET {end};)", start + 1)
+        } else if start > 0 || like_pattern.is_some() {
+            format!("\n-- (showing {}..{end} of {total} tables)", start + 1)
+        } else { String::new() };
+        let mut row = render_catalog_rows(&[schema]);
+        let budget = super::MAX_WIRE_PROBE_BYTES;
+        let fits = |row: &str, hint: &str| super::wire::framed_size(&body)
+            + usize::from(!body.is_empty()) + portia_core::sanitize_tool_response_text_for_wire(row).len()
+            + portia_core::sanitize_tool_response_text_for_wire(hint).len() <= budget;
+        if !fits(&row, &hint) {
+            if !names.is_empty() { break; }
+            row = format!("-- {} ({} rows; fk/pk metadata omitted due to wire budget)",
+                catalog_line(&format_ddl_ident(&schema.table_name)), schema.row_count);
+            if !fits(&row, "") { return Err("SHOW TABLES identifier exceeds the probe wire byte budget"); }
+            if !fits(&row, &hint) { hint.clear(); }
+        }
+        if !body.is_empty() { body.push('\n'); }
+        body.push_str(&row);
+        footer = hint;
+        names.push(schema.table_name.clone());
+    }
+    body.push_str(&footer);
+    let has_more = start + names.len() < total;
+    Ok((body, names, has_more))
+}
+
+fn catalog_line(line: &str) -> String {
+    line.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n")
 }
 
 fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
@@ -290,7 +325,7 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
     for sc in sorted {
         let tname = format_ddl_ident(&sc.table_name);
         if sc.relation_kind == RelationKind::View {
-            lines.push(format!("-- {tname} (view)"));
+            lines.push(catalog_line(&format!("-- {tname} (view)")));
             continue;
         }
         let pk_cols = primary_key_names(sc);
@@ -316,7 +351,7 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
                 .collect();
             format!(", fk: {}", edges.join(", "))
         };
-        lines.push(format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count));
+        lines.push(catalog_line(&format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count)));
     }
     lines.join("\n")
 }

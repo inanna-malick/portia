@@ -56,6 +56,16 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
 }
 
 #[test]
+fn trailer_like_catalog_lines_are_not_lossy() {
+    use crate::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    for suffix in ["-- session_access: OTHER", "-- session_access: READ_ONLY (writes disabled) ", "-- session_tx: committed UPDATE x (1 row(s) affected)"] {
+        let catalog = format!("-- sample (2 rows)\n{suffix}");
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &catalog);
+        assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog });
+    }
+}
+
+#[test]
 fn read_byte_budget_accounts_for_escape_expansion_before_disclosing_a_row() {
     use crate::session::{format_psql_read_body, project_wire_read_cells, MAX_WIRE_OBSERVATION_BYTES};
     let columns = vec!["note".into()];
@@ -346,7 +356,7 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     })).unwrap();
     assert!(receipt.op.is_none() && receipt.target_table.is_none());
     with_trailers.session_read_only = true;
-    with_trailers.task_committed_writes = Some(Box::new(vec![receipt; 40]));
+    with_trailers.task_committed_writes = Some(Box::new(vec![(&receipt).into(); 40]));
     let bounded = format_observation_wire_chunk(&with_trailers).unwrap();
     assert!(bounded.len() <= MAX_WIRE_OBSERVATION_BYTES);
     let tx = bounded.lines().find(|line| line.starts_with("-- session_tx: ")).unwrap();

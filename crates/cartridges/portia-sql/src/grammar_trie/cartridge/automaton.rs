@@ -264,7 +264,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// `Mode::Read` requires at least one probed relation and seals once either an identical
-    /// non-verification `SELECT` was re-observed unchanged or `>= 2` complete non-verification
+    /// non-verification `SELECT` was re-observed unchanged or `max(5, probed_table_count + 2)` distinct complete non-verification
     /// reads have saturated the probed relations (`epoch_relations_saturated`) at the current
     /// `db_version` with zero unread probed relations — provided at least one sibling mode is legal.
     #[must_use]

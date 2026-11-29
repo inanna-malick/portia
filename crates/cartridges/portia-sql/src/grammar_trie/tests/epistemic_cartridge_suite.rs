@@ -24,10 +24,13 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
     verify_lark_suite("partial catalog", grammar,
         payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
-        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001", r"SHOW TABLES LIKE 'log\q'"]));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
     assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
+    assert!(page.probe_wire_sql().unwrap().contains("SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 3;"));
+    let past = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 7;", |_| unreachable!());
+    assert!(past.probe_wire_sql().unwrap().contains("past the last of 5 matching tables"));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
     assert_eq!(page.rows.len(), 5);
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
@@ -40,6 +43,38 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     assert!(!grammar.contains("DESCRIBE"));
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+}
+
+#[test]
+fn catalog_hints_stop_at_the_last_bindable_offset() {
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_SHOW_TABLES_OFFSET};
+    let schemas: Vec<_> = (0..MAX_SHOW_TABLES_OFFSET + 2)
+        .map(|index| TableSchema::new(format!("t{index:06}"), vec![])).collect();
+    let (body, _, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(99_999)).unwrap();
+    assert!(more && body.contains("SHOW TABLES LIMIT 1 OFFSET 100000;"));
+    let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(100_000)).unwrap();
+    assert_eq!(names, ["t100000"]);
+    assert!(more && body.contains("1 remaining") && body.contains("SHOW TABLES LIKE '%pattern%';"));
+    assert!(!body.contains("OFFSET"));
+    let (body, _, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(2), Some(100_000)).unwrap();
+    assert!(!more && !body.contains("remaining"));
+}
+
+#[test]
+fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
+    let schemas = vec![TableSchema::new("a\r\nhub", vec![col_new("<sql>".repeat(MAX_WIRE_PROBE_BYTES / 5), "INTEGER", true)]), TableSchema::new("b", vec![])];
+    let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None).unwrap();
+    assert_eq!(names, ["a\r\nhub"]);
+    assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
+    assert!(body.contains(r"a\r\nhub") && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
+    assert_eq!(body.lines().count(), 2);
+    assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
+    let (_, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(1)).unwrap();
+    assert!(!more);
+    assert_eq!(names, ["b"]);
+    let too_large = TableSchema::new("x".repeat(MAX_WIRE_PROBE_BYTES), vec![]);
+    assert!(render_show_tables_catalog_sql_paged(&[too_large], None, None, None).is_err());
 }
 
 #[test]

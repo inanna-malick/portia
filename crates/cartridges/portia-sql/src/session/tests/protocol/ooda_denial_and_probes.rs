@@ -243,7 +243,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
         "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
         |_| unreachable!(),
     );
-    assert!(post_veto_read.ok);
+    assert!(!post_veto_read.ok);
     assert_eq!(
         driver.write_confirm_state(),
         WriteConfirmState::OperatorVetoed

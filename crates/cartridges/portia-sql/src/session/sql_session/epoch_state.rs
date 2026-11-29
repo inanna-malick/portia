@@ -187,7 +187,7 @@ impl LiveSqlSessionDriver {
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
         self.task
-            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger)
+            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger, self.probed_table_names.len())
     }
 
     #[must_use]
@@ -200,7 +200,7 @@ impl LiveSqlSessionDriver {
         self.task.writes_committed > 0
     }
 
-    fn with_epistemic_cartridge<T>(
+    pub(super) fn with_epistemic_cartridge<T>(
         &self,
         f: impl FnOnce(&EpistemicSqlGrammarCartridge<'_>) -> T,
     ) -> Result<T> {
@@ -215,10 +215,9 @@ impl LiveSqlSessionDriver {
         let active_version = self.db_version();
         let executed_epoch_reads = self.task.executed_reads_for_version(active_version);
         let rejected_epoch_writes = self.task.rejected_writes_for_version(active_version);
-        let small = all_table_names.len() <= crate::session::MAX_SHOW_TABLES_PAGE_ROWS;
         let total = all_table_names.len();
         let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
-            (small && self.catalog_discovered) || self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
+            self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
         let cart = EpistemicSqlGrammarCartridge {
             dialect: self.backend.dialect(),
             surfaced_table_names: &surfaced,
@@ -226,7 +225,7 @@ impl LiveSqlSessionDriver {
             catalog,
             phase: self
                 .task
-                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger),
+                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger, probed_schemas.len()),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {

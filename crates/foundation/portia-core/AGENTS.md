@@ -4,6 +4,8 @@
 
 ---
 
+Result parsing passes the untrimmed relay payload to `ResultPayload::parse_wire_commit`: an empty `Summary: ` line is invalid for both cursor kinds.
+
 ## Module Map (`<= 8` `.rs` Files per Directory)
 
 - `provenance/model_source.rs` owns model identity and source parsing; `attestation.rs` owns compatibility keys and artifact records. Both expose their types through `provenance`.

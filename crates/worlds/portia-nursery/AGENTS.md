@@ -4,7 +4,7 @@
 
 ---
 
-Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. A recorded `SHOW TABLES` discloses only names and constraints on that page.
+Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. A recorded `SHOW TABLES` discloses only identifiers actually visible in that wire body. With no recorded body, reconstruct the byte-bounded page rather than disclosing the entire catalog. SQL provenance is not part of answer matching.
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 

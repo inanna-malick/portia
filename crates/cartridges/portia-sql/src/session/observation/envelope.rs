@@ -73,6 +73,23 @@ pub struct WriteCommitReceipt {
     pub mutated_tables: BTreeSet<TableName>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedWriteSummary {
+    pub op: Option<crate::SqlWriteOp>,
+    pub target_table: Option<TableName>,
+    pub rows_affected: usize,
+}
+
+impl From<&WriteCommitReceipt> for CommittedWriteSummary {
+    fn from(receipt: &WriteCommitReceipt) -> Self {
+        Self {
+            op: receipt.op,
+            target_table: receipt.target_table.as_ref().or_else(|| receipt.mutated_tables.first()).cloned(),
+            rows_affected: receipt.rows_affected,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct DriverObservationWire {
     event_id: String,
@@ -102,7 +119,7 @@ struct DriverObservationWire {
     #[serde(default)]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(default)]
-    task_committed_writes: Option<Vec<WriteCommitReceipt>>,
+    task_committed_writes: Option<Vec<CommittedWriteSummary>>,
     #[serde(default)]
     session_read_only: bool,
     #[serde(default)]
@@ -231,7 +248,7 @@ pub struct DriverObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_committed_writes: Option<Box<Vec<WriteCommitReceipt>>>,
+    pub task_committed_writes: Option<Box<Vec<CommittedWriteSummary>>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_read_only: bool,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]

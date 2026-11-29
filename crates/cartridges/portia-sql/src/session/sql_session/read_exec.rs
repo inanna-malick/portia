@@ -18,6 +18,9 @@ impl LiveSqlSessionDriver {
     /// Execute a read-only SQL `SELECT` / `WITH` query without mutating `probed_table_names`.
     pub fn execute_read(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
+        if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
+            return self.fail_obs(event_id, Mode::Read, "Mode::Read is sealed by operator veto".into(), None);
+        }
         self.task.last_execution_limit_hit = None;
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
@@ -146,15 +149,15 @@ impl LiveSqlSessionDriver {
                 };
                 let repeated = read_purpose != ReadPurpose::Verification && was_seen_unchanged;
                 if limit_hit_obs.is_none() && read_purpose != ReadPurpose::Verification {
-                    let (sat_ep, sat_cnt) = self
+                    let (sat_ep, statements) = self
                         .task
                         .nonverify_reads_at_version
-                        .get_or_insert((version, 0));
+                        .get_or_insert_with(|| (version, BTreeSet::new()));
                     if *sat_ep != version {
                         *sat_ep = version;
-                        *sat_cnt = 0;
+                        statements.clear();
                     }
-                    *sat_cnt = sat_cnt.saturating_add(1);
+                    statements.insert(sql.trim().to_owned());
                 }
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
@@ -162,6 +165,7 @@ impl LiveSqlSessionDriver {
                 self.task.prior_read = self.task.prior_read.record_read(completeness);
 
                 let snapshot = ReadPreviewSnapshot {
+                    sql: completeness.is_complete().then(|| sql.trim().to_owned()),
                     columns: columns.clone(),
                     rows: cursor_rows,
                     referenced_tables: referenced_tables.clone(),

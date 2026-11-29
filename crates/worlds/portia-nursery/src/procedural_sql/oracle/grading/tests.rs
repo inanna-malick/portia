@@ -302,6 +302,7 @@ fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accep
     let empty_res = ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
+            verified_sql: None,
             rows: Vec::new(),
             summary: "No matching rows found.".into(),
         },
@@ -562,6 +563,7 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
     let empty_res = ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
+            verified_sql: None,
             rows: Vec::new(),
             summary: "No matching record found.".into(),
         },

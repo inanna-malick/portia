@@ -70,10 +70,10 @@ fn operator_veto_without_a_commit_leaves_only_abstain() {
         .execute_turn(Mode::Result, "Done.", |_| unreachable!())
         .ok);
 
-    assert!(driver
+    assert!(!driver
         .execute_turn(Mode::Probe, "DESCRIBE bgp_mitigations;", |_| unreachable!())
         .ok);
-    assert!(driver
+    assert!(!driver
         .execute_turn(
             Mode::Read,
             "SELECT pop_code FROM bgp_incidents WHERE incident_id = 103;",

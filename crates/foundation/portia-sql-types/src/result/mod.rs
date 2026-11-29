@@ -136,12 +136,20 @@ impl<'de> Deserialize<'de> for ResultRowObject {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResultPayload {
     #[serde(deserialize_with = "deserialize_rows")]
     pub rows: Vec<ResultRowObject>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_sql: Option<String>,
+}
+
+impl PartialEq for ResultPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows && self.summary == other.summary
+    }
 }
 
 fn deserialize_rows<'de, D: Deserializer<'de>>(
@@ -203,6 +211,10 @@ impl ResultPayload {
         }
         let payload: Self = serde_json::from_str(trimmed)
             .map_err(|err| ResultPayloadError::InvalidJson(err.to_string()))?;
+        if payload.verified_sql.is_some() || serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(trimmed)
+            .is_ok_and(|fields| fields.contains_key("verified_sql")) {
+            return Err(ResultPayloadError::InvalidJson("verified_sql is driver metadata".into()));
+        }
         validate_terminal_prose_wire_safety(&payload.summary)
             .map_err(ResultPayloadError::UnsafeSummary)?;
         Ok(ResultWireCommit::Explicit(payload))
@@ -216,6 +228,7 @@ impl ResultPayload {
             ResultWireCommit::ReturnEmpty { summary } => Ok(Self {
                 rows: Vec::new(),
                 summary,
+                verified_sql: None,
             }),
             ResultWireCommit::ReturnRows { .. } => Err(ResultPayloadError::CursorRowsRequired),
         }

@@ -19,6 +19,19 @@ proptest::proptest! {
 }
 
 #[test]
+fn resolved_provenance_is_not_model_input_or_answer_content() {
+    let plain = ResultPayload::parse_wire(r#"{"rows":[],"summary":"Done."}"#).unwrap();
+    assert!(plain.verified_sql.is_none());
+    let mut resolved = plain.clone();
+    resolved.verified_sql = Some("SELECT id FROM sample;".into());
+    assert_eq!(plain, resolved);
+    let stored = serde_json::to_string(&resolved).unwrap();
+    assert_eq!(serde_json::from_str::<ResultPayload>(&stored).unwrap().verified_sql, resolved.verified_sql);
+    assert!(ResultPayload::parse_wire(&stored).is_err());
+    assert!(ResultPayload::parse_wire(r#"{"rows":[],"summary":"Done.","verified_sql":null}"#).is_err());
+}
+
+#[test]
 fn object_keys_define_columns_across_rows() {
     let actual = relation(r#"[{"z":1,"a":2},{"a":3,"z":4}]"#);
     assert_eq!(actual.columns, ["z", "a"]);

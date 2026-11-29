@@ -153,7 +153,7 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     .unwrap();
 
     let schemas = db.discover_schemas().unwrap();
-    let (_, names, _) = crate::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None);
+    let (_, names, _) = crate::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
     let (show_cols, show_rows) = format_show_tables_rows(names);
     assert_eq!(show_cols, vec!["table_name"]);
     assert_eq!(

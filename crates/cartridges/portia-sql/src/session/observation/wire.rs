@@ -19,7 +19,7 @@ pub const MAX_WIRE_OBSERVATION_BYTES: usize = 16 * 1024;
 pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
 /// Maximum inline rows preserved on a repeated unchanged `Mode::Read` (`<= 16` rows are never wiped).
 pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
-const READ_ONLY_TRAILER: &str = "-- session_access: READ_ONLY (writes disabled)";
+pub(super) const READ_ONLY_TRAILER: &str = "-- session_access: READ_ONLY (writes disabled)";
 
 fn append_if_fits(body: &mut String, line: &str, budget: usize) {
     if framed_size(body) + 1 + portia_core::sanitize_tool_response_text_for_wire(line).len() <= budget {
@@ -28,12 +28,12 @@ fn append_if_fits(body: &mut String, line: &str, budget: usize) {
     }
 }
 
-fn transaction_trailer(receipts: &[super::WriteCommitReceipt]) -> String {
+fn transaction_trailer(receipts: &[super::CommittedWriteSummary]) -> String {
     const MAX_CHARS: usize = 240;
     let mut line = String::from("-- session_tx: committed ");
     for (index, receipt) in receipts.iter().enumerate() {
         let verb = receipt.op.map_or("WRITE", crate::SqlWriteOp::as_str);
-        let target = receipt.target_table.as_ref().or_else(|| receipt.mutated_tables.first());
+        let target = receipt.target_table.as_ref();
         let table = target.map_or_else(String::new, |name| {
             let ident = format_ddl_ident(name.as_str());
             let mut single_line = String::from(" ");
@@ -47,11 +47,14 @@ fn transaction_trailer(receipts: &[super::WriteCommitReceipt]) -> String {
         let count = format!(" ({} row(s) affected)", receipt.rows_affected);
         let entry = format!("{separator}{verb}{table}{count}");
         let has_more = index + 1 < receipts.len();
-        if line.chars().count() + entry.chars().count() + usize::from(has_more) > MAX_CHARS {
+        let wire_chars = |text: &str| portia_core::sanitize_tool_response_text_for_wire(text).chars().count();
+        if wire_chars(&line) + wire_chars(&entry) + usize::from(has_more) > MAX_CHARS {
             if index == 0 {
                 line.push_str(verb);
                 let available = MAX_CHARS - line.chars().count() - count.len() - 1;
-                line.extend(table.chars().take(available));
+                let mut prefix: String = table.chars().take(available).collect();
+                while wire_chars(&prefix) > available { prefix.pop(); }
+                line.push_str(&prefix);
                 line.push('…');
                 line.push_str(&count);
             } else {

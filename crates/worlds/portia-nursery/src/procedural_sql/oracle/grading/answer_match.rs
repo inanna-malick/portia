@@ -424,7 +424,7 @@ mod tests {
             let rows = page.relation.rows.iter().map(|row| {
                 portia_sql::ResultRowObject::try_from(page.relation.columns.iter().cloned().zip(row.iter().cloned()).collect::<Vec<_>>()).unwrap()
             }).collect();
-            let mut answer = ResultPayload { rows, summary: "Observed rows.".into() };
+            let mut answer = ResultPayload { verified_sql: None, rows, summary: "Observed rows.".into() };
             assert!(answer_match(&db, &query, false, &answer, ResultRowSource::LastReadCursor, &[]).is_ok());
             assert!(matches!(answer_match(&db, &query, false, &answer, ResultRowSource::ExplicitRows, &[]), Err(F::ResultMismatch)));
             answer.rows.truncate(16);

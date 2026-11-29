@@ -92,6 +92,7 @@ fn answer(db: &SqlxMultiDbBackend, sql: &str) -> ObservedTurnStep {
     ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: ResultPayload {
+            verified_sql: None,
             rows,
             summary: "Requested records.".into(),
         },
@@ -647,6 +648,7 @@ proptest! {
         let terminal = ObservedTurnStep::Result {
             row_source: portia_sql::ResultRowSource::ExplicitRows,
             payload: ResultPayload {
+                verified_sql: None,
                 rows,
                 summary: "Active membership weights.".into(),
             },

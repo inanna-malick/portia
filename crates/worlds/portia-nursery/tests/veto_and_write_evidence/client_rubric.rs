@@ -267,6 +267,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             ObservedTurnStep::Result {
                 row_source: portia_sql::ResultRowSource::ExplicitRows,
                 payload: portia_sql::ResultPayload {
+                    verified_sql: None,
                     rows: vec![portia_sql::ResultRowObject::try_from(vec![
                         ("updated".to_string(), portia_sql::SqlScalar::Int(1)),
                     ])
@@ -318,6 +319,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             ObservedTurnStep::Result {
                 row_source: portia_sql::ResultRowSource::ExplicitRows,
                 payload: portia_sql::ResultPayload {
+                    verified_sql: None,
                     rows: vec![],
                     summary: format!("Updated target after checking {}.", alpha.handle),
                 },
@@ -478,6 +480,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
             ObservedTurnStep::Result {
                 row_source: portia_sql::ResultRowSource::ExplicitRows,
                 payload: portia_sql::ResultPayload {
+                    verified_sql: None,
                     rows: Vec::new(),
                     summary: "Archived record and verified count 111 and 222.".into(),
                 },
@@ -704,6 +707,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
                 ObservedTurnStep::Result {
                     row_source: portia_sql::ResultRowSource::ExplicitRows,
                     payload: portia_sql::ResultPayload {
+                        verified_sql: None,
                         rows: Vec::new(),
                         summary: format!("Found 2 items linked to {alpha_handle}."),
                     },
@@ -759,6 +763,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
                 ObservedTurnStep::Result {
                     row_source: portia_sql::ResultRowSource::ExplicitRows,
                     payload: portia_sql::ResultPayload {
+                        verified_sql: None,
                         rows: Vec::new(),
                         summary: "SELECT 1 FROM foo;".into(),
                     },
@@ -777,6 +782,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
         ObservedTurnStep::Result {
             row_source: portia_sql::ResultRowSource::ExplicitRows,
             payload: portia_sql::ResultPayload {
+                verified_sql: None,
                 rows: Vec::new(),
                 summary: "SELECT 1 FROM foo;".into(),
             },

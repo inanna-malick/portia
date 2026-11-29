@@ -140,6 +140,7 @@ impl LiveSqlSessionDriver {
                             return self.fail_obs(event_id, mode, "Non-empty read requires RETURN rows".into(), None);
                         }
                         portia_sql_types::ResultPayload {
+                            verified_sql: self.task.last_read.as_ref().and_then(|read| read.sql.clone()),
                             rows: Vec::new(),
                             summary,
                         }
@@ -194,6 +195,7 @@ impl LiveSqlSessionDriver {
                             }
                         }
                         portia_sql_types::ResultPayload {
+                            verified_sql: snapshot.sql.clone(),
                             rows: materialized,
                             summary,
                         }
@@ -227,6 +229,9 @@ impl LiveSqlSessionDriver {
     /// Execute a dialect-agnostic normalized schema discovery command (`SHOW TABLES;` or `DESCRIBE <table>;`).
     pub fn execute_probe(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
+        if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.probe_available()).unwrap_or(false) {
+            return self.fail_obs(event_id, Mode::Probe, "Mode::Probe is sealed by operator veto".into(), None);
+        }
         self.task.last_execution_limit_hit = None;
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
@@ -252,10 +257,13 @@ impl LiveSqlSessionDriver {
                         );
                     }
                 };
+                let (catalog_sql, names, _) = match render_show_tables_catalog_sql_paged(&schemas, like_pattern.as_deref(), limit, offset) {
+                    Ok(page) => page,
+                    Err(message) => return self.fail_obs(event_id, Mode::Probe, message.into(), None),
+                };
                 self.catalog_discovered = true;
                 self.task.task_probes_executed += 1;
                 self.task.ask_nudged_since_last_db_step = false;
-                let (catalog_sql, names, _) = render_show_tables_catalog_sql_paged(&schemas, like_pattern.as_deref(), limit, offset);
                 self.surfaced_table_names.extend(names.iter().map(|name| crate::TableName::for_dialect(name, dialect)));
                 let (columns, rows) = format_show_tables_rows(names);
                 DriverObservation::ok_probe(

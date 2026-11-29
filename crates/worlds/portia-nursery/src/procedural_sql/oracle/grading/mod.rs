@@ -142,6 +142,7 @@ fn grade(
                     ObservedTurnStep::Result {
                         row_source: portia_sql::ResultRowSource::ExplicitRows,
                         payload: ResultPayload {
+                            verified_sql: None,
                             rows,
                             summary: "Completed request.".into(),
                         },
@@ -427,6 +428,7 @@ fn grade(
             Some(ObservedTurnStep::Result {
                 row_source: portia_sql::ResultRowSource::LastReadCursor,
                 payload: ResultPayload {
+                    verified_sql: None,
                     rows,
                     summary: summary.clone(),
                 },
