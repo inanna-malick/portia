@@ -56,9 +56,15 @@ def ddl_sketch(table, rows, declarations):
 
 
 def psql_rows(columns, rows):
-    """Rust psql_header/row/footer for the identifiers and scalar subset used here."""
+    """Rust psql_header/row/footer; REAL fixtures use half-integers in [-1e6, 1e6]."""
     columns = identifiers(columns)
     def cell(value):
+        if value is None:
+            return 'NULL'
+        if type(value) is float:
+            if not (abs(value) <= 1_000_000 and (2 * value).is_integer()):
+                raise ValueError('REAL outside canonical half-integer fixture subset')
+            return format(value or 0.0, '.1f')
         if type(value) is int:
             if not -(1 << 63) <= value < (1 << 63):
                 raise ValueError('expected signed i64 synthetic cells')
@@ -92,26 +98,76 @@ def machine1_wire(idx, schema):
     table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
         raise ValueError('expected nonnegative integer calibration index')
-    ids = [base + idx for base in (10, 20, 30)]
+    count = 2 + idx % 5
+    ids = [10 * (row + 1) + idx for row in range(count + 1)]
     absent = 9999 if 9999 not in ids else 0
-    sketch = ddl_sketch(table, 3, [(f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
-                                   (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", "vals: 'A'"),
-                                   (f"CHECK ({num} >= 0)", None)])
+    labels = [None if row % 2 else "O'Brien" for row in range(count)]
+    key_stats = ('vals: ' + ', '.join(map(str, ids)) if len(ids) <= 6 else
+                 f'range: {ids[0]}..{ids[-1]} ({len(ids)} distinct)')
+    sketch = ddl_sketch(table, len(ids), [
+        (f"{pk} INTEGER PRIMARY KEY", key_stats),
+        (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", None), (f"CHECK ({num} >= 0)", None),
+    ])
     sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
-    desc = (f"<|im_start|>user\nInspect {table} and {other}.<|im_end|>\n" + _catalog_turn(table, other, pk, 3) +
+    request = (f"Update {num} in {table} using {other}." if idx % 2 else f"Inspect {table} and {other}.")
+    desc = (f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, other, pk, len(ids)) +
             sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}") + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
+    if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
+        candidate_sql, key_ref = select + f"{num} = 50", pk
+        candidate_cols, candidates = cols, [(key, 50) for key in ids[1:]]
+    else:
+        candidate_sql = f'SELECT "{pk}", "{num}", "{txt}", "{num}" / 4.0 AS ratio FROM "{table}" WHERE "{num}" = 50'
+        key_ref = f'"{pk}"'
+        candidate_cols = (*cols, txt, 'ratio')
+        candidates = [(key, 50, label, 12.5) for key, label in zip(ids[1:], labels)]
+
+    def candidate_read(key=None):
+        predicate = '' if key is None else f' AND {key_ref} = {key}'
+        rows = candidates if key is None else [row for row in candidates if row[0] == key]
+        return candidate_sql + predicate + f' ORDER BY {key_ref}', psql_rows(candidate_cols, rows)
+
     variants = [
         ("one_read", "READ", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
         ("zero_read", "READ", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
-        ("ambig_cand", "READ", select + f"{num} = 50", psql_int_rows(cols, [(ids[1], 50), (ids[2], 50)])),
+        ("ambig_cand", "READ", *candidate_read()),
         ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
         ("rollback", "WRITE", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
          f"ERROR: SQL write error (rolled back): CHECK constraint failed: {num} >= 0"),
     ]
-    return desc, [(kind, sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql), body)
-                  for kind, mode, sql, body in variants]
+    turns = []
+    for kind, mode, sql, body in variants:
+        turn = sql_turn(mode, f"{'Read' if mode == 'READ' else 'Update'} {table}.", sql)
+        if kind == 'ambig_cand' and idx % 3 == 2:
+            turn = turn + tool_response(body) + turn
+            body = f'-- repeated unchanged read ({count} rows)\n' + body
+        turns.append((kind, turn, body))
+    children = []
+    for kind, key in [('one_read', ids[1]), ('zero_read', ids[0])]:
+        sql, body = candidate_read(key)
+        children.append((kind, sql_turn('READ', f'Read {table}.', sql) + tool_response(body)))
+    return desc, turns, children
+
+
+def machine1_paths(idx, schema, *, audit_eyelid=False):
+    desc, variants, children = machine1_wire(idx, schema)
+    if audit_eyelid and idx == 0:
+        yield '<|im_start|>user\nHello! Are you available for a quick database question?<|im_end|>\n', (), 'R0_chitchat_ask'
+    intent = 'update' if idx % 2 else 'inspect'
+    user = desc.partition('<|im_end|>\n')[0] + '<|im_end|>\n'
+    yield user, (), intent
+    discovery = ('catalog', 'describe')
+    yield desc, discovery, intent
+    parent = None
+    for kind, turn, body in variants:
+        suffix = turn + tool_response(body)
+        if kind == 'ambig_cand':
+            first, close, _ = suffix.partition(OBS_CLOSE)
+            parent = desc + first + close
+        yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN), intent
+    for kind, child in children:
+        yield parent + child, discovery + ('ambig_cand', kind), intent
 
 
 def machine2_wire(schema, *, join=True):

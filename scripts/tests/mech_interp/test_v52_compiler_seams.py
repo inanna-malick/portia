@@ -15,10 +15,47 @@ from mech_interp.fisher_compiler import (
     resolve_lowered_circuit_plan, segment_capture_trajectories,
 )
 from portia_schemas import CaptureMetadata
+from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_revise_carry_rank_loss_keeps_centroid_and_negative_guard(self):
+        carry = torch.eye(2)
+        gate = torch.tensor([1., 2.])
+        def project(basis, negatives=()):
+            return _guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], negatives, basis)
+        torch.testing.assert_close(project(carry), torch.tensor([0., 2.]))
+        eye_dir = torch.tensor([1., -.4])
+        self.assertGreater(gate @ eye_dir, 0.)
+        self.assertLess(project(carry) @ eye_dir, 0.)
+        self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
+                                          eye_dir=eye_dir), gate)
+        torch.testing.assert_close(_guarded_carry_gate('R8b_write_after_operator_revise', gate, carry[1:], [], carry,
+                                                       eye_dir=carry[0]), project(carry))
+        self.assertIs(project(carry[1:]), gate)
+        self.assertIs(project(carry, [-4 * carry[:1]]), gate)
+        gate = torch.tensor([-2., -4., 8.])
+        positive = torch.tensor([[1., 2., 3.]])
+        for aligned in (torch.tensor([[.26726124, .53452248, .80178374]]),
+                        torch.nn.functional.normalize(positive.double(), dim=1)):
+            self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, positive, [], aligned), gate)
+
+    def test_carry_uses_matched_stage_references(self):
+        readonly, write = 'R4_result_readonly_answer', 'R8a_write_target_row'
+        stages = {readonly: torch.tensor([10.]), write: torch.tensor([20.])}
+        abstains = ['R5_abstain_zero_rows', 'R7a_abstain_fk_restrict', 'R7c_abstain_readonly_session']
+        revise = 'R8b_write_after_operator_revise'
+        for stage in [*abstains, revise]:
+            stages[stage] = torch.tensor([22.])
+        shifts = dict(_stage_carry_deltas(stages))
+        self.assertEqual({key: shift.item() for key, shift in shifts.items()},
+                         {**dict.fromkeys(abstains, 12.), revise: 2.})
+        del stages[readonly]
+        self.assertEqual(list(dict(_stage_carry_deltas(stages))), [revise])
+        del stages[write]
+        self.assertEqual(list(_stage_carry_deltas(stages)), [])
+
     def test_rare_interior_outlier_remains_silent_at_08b_width(self):
         positives = torch.zeros(12, 1024)
         positives[:, 0] = 4.0
@@ -470,4 +507,3 @@ class CompilerSeams(unittest.TestCase):
                 manifest, meta, {'activations.22': rows, 'residuals.22': rows}, meta['row_trajectory_ids'], {0, 1}
             )
             self.assertLess(cf['max_cross_mode_bleed_l2'], 5.0)
-

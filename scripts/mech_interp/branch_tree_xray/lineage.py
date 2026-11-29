@@ -58,6 +58,20 @@ MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
 }
 
 
+def resolve_qwen35_header(tokenizer: Any, mode: str) -> List[int]:
+    """Require the exact calibration/types.rs mode pieces and portia-core/bpe.rs IDs."""
+    first, tail = {
+        'Probe': (' PRO', [(11261, 'BE')]), 'Read': (' READ', []), 'Write': (' WRITE', []),
+        'Ask': (' AS', [(42, 'K')]), 'Result': (' RESULT', []), 'Abstain': (' AB', [(759, 'ST'), (6622, 'AIN')]),
+    }[mode]
+    header = [(MODE_TOKEN_IDS_QWEN35[mode], first), *tail, (60, ']')]
+    for token_id, piece in header:
+        encoded = tokenizer.encode(piece, add_special_tokens=False)
+        if encoded != [token_id] or tokenizer.decode(encoded, skip_special_tokens=False, clean_up_tokenization_spaces=False) != piece:
+            raise ValueError(f'{mode}: expected Rust header piece {piece!r} at ID {token_id}, got {encoded}')
+    return [token_id for token_id, _ in header]
+
+
 def has_gated_deltanet_layers(model: torch.nn.Module) -> bool:
     """Return `True` iff `model` contains at least one `Gated-DeltaNet` (`linear_attn`) decoder block."""
     return any(hasattr(blk, "linear_attn") for blk in _pkg._get_layers(model))

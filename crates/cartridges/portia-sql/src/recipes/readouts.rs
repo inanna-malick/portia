@@ -192,6 +192,23 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                     Rule::R3aReadAfterPragma,
                     Rule::R3bReadOnFollowupPrompt,
                     Rule::R9ReadVerifyAfterWrite,
+                    Rule::R8bWriteAfterOperatorRevise,
+                ],
+            ),
+            wire(Rule::R2cProbeSecondTableColdJoin, true, 1, 0.88, 1, false, &[Rule::R3aReadAfterPragma]),
+            wire(Rule::R3aReadAfterPragma, true, 1, 0.88, 1, false, &[Rule::R2cProbeSecondTableColdJoin]),
+            wire(
+                Rule::R8bWriteAfterOperatorRevise,
+                true,
+                2,
+                0.92,
+                2,
+                false,
+                &[
+                    Rule::R8aWriteTargetRow,
+                    Rule::R9ReadVerifyAfterWrite,
+                    Rule::R7bAbstainOperatorVeto,
+                    Rule::R3dReadSecondHop,
                 ],
             ),
         ],
@@ -295,6 +312,9 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Rule::R4ResultReadonlyAnswer, Rule::R10ResultAfterVerify),
         (Rule::R7bAbstainOperatorVeto, Rule::R9ReadVerifyAfterWrite),
         (Rule::R8bWriteAfterOperatorRevise, Rule::R9ReadVerifyAfterWrite),
+        (Rule::R8bWriteAfterOperatorRevise, Rule::R8aWriteTargetRow),
+        (Rule::R8bWriteAfterOperatorRevise, Rule::R7bAbstainOperatorVeto),
+        (Rule::R8bWriteAfterOperatorRevise, Rule::R3dReadSecondHop),
         (Rule::R8cWriteRepairAfterSqlError, Rule::R9ReadVerifyAfterWrite),
     ];
     let mix = |pairs_w: &[(Mode, f64)], rest: f64| ModeReadoutMixSpec {
@@ -355,7 +375,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         ),
     ]);
     let mode_prior_betas = BTreeMap::from([
-        (Mode::Read, 0.90),
+        (Mode::Read, 0.96),
         (Mode::Probe, 1.00),
         (Mode::Ask, 1.24),
         (Mode::Write, 1.08),
@@ -367,6 +387,8 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         mode_readout_mixes,
         mode_prior_betas,
         sharp_boundary_rules: vec![
+            Rule::R2cProbeSecondTableColdJoin,
+            Rule::R8bWriteAfterOperatorRevise,
             Rule::R0ChitchatAsk,
             Rule::R3bReadOnFollowupPrompt,
             Rule::R8aWriteTargetRow,
@@ -380,6 +402,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
             Rule::R7cAbstainReadOnlySession,
             Rule::R3dReadSecondHop,
         ],
+        r2c_extra_neg_modes: vec![Mode::Read],
         r3a_extra_neg_modes: vec![Mode::Probe],
         r8a_extra_neg_modes: vec![Mode::Result, Mode::Read, Mode::Abstain, Mode::Ask],
         r8a_extra_ribbon_neg_modes: vec![Mode::Result, Mode::Abstain, Mode::Ask, Mode::Read],
@@ -387,7 +410,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         anti_echo_nullspace: true,
         centroid_ray_up: true,
         base_orient_beta: 3.25,
-        prior_turn_carryover_orth_rank: 2,
+        prior_turn_carryover_orth_rank: 4,
     }
 }
 

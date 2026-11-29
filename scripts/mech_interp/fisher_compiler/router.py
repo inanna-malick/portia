@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from portia_schemas.capture_and_plan import capture_sidecar_path
+from .ribbon import _guarded_carry_gate, _stage_carry_deltas
 
 
 class _SolveGeometry:
@@ -252,7 +253,7 @@ class _SolveRouter:
             w["rule_id"]: w for w in (self.ribbon_plan.get("wires") or [])
         }
         orth_rank = max(0, int(self.router_plan.get("prior_turn_carryover_orth_rank", 0)))
-        V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float32)
+        V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float64)
         post_mut_delta: Optional[torch.Tensor] = None
         if orth_rank > 0 and self.d >= 128:
             first_ep_by_traj: Dict[int, int] = {}
@@ -263,13 +264,11 @@ class _SolveRouter:
                     first_ep_by_traj[t_id] = e_id
             carry_deltas: List[torch.Tensor] = []
             mut_shifts: List[torch.Tensor] = []
-            for w_id, stages_w in self.traj_means_eff_fit.items():
-                if "R10_result_after_verify" in stages_w and "R4_result_readonly_answer" in stages_w:
-                    d_m = stages_w["R10_result_after_verify"].float() - stages_w["R4_result_readonly_answer"].float()
-                    carry_deltas.append(d_m)
-                    mut_shifts.append(d_m)
-                if "R5_abstain_zero_rows" in stages_w and "R4_result_readonly_answer" in stages_w:
-                    carry_deltas.append(stages_w["R5_abstain_zero_rows"].float() - stages_w["R4_result_readonly_answer"].float())
+            for stages in self.traj_means_eff_fit.values():
+                for stage, delta in _pkg._stage_carry_deltas(stages):
+                    carry_deltas.append(delta)
+                    if stage == "R10_result_after_verify":
+                        mut_shifts.append(delta)
             for ob_c in self.meta["obligations"]:
                 if ob_c.get("bank_name") != "OrientTrunk":
                     continue
@@ -286,9 +285,9 @@ class _SolveRouter:
             if len(carry_deltas) >= 4:
                 D_carry = _pkg.torch.stack(carry_deltas, dim=0).double()
                 _, S_c, Vh_c = _pkg.torch.linalg.svd(D_carry, full_matrices=False)
-                keep_c = min(orth_rank, int((S_c > 1e-4 * float(S_c[0].item())).sum().item()))
+                keep_c = min(orth_rank, int((S_c > 1e-3 * float(S_c[0].item())).sum().item()))
                 if keep_c > 0:
-                    V_carry = Vh_c[:keep_c].float()
+                    V_carry = Vh_c[:keep_c]
             if mut_shifts:
                 post_mut_delta = _pkg.torch.stack(mut_shifts, dim=0).mean(dim=0)
 
@@ -386,7 +385,10 @@ class _SolveRouter:
         mode_prior_betas: Dict[str, float] = self.router_plan.get("mode_prior_betas") or {}
         self.mode_readout_mixes: Dict[str, Any] = self.router_plan.get("mode_readout_mixes") or {}
         sharp_rules = set(self.router_plan.get("sharp_boundary_rules") or [])
-        r3a_extra_modes = set(self.router_plan.get("r3a_extra_neg_modes") or [])
+        probe_read_neg_modes = {
+            "R2c_probe_second_table_cold_join": set(self.router_plan.get("r2c_extra_neg_modes") or []),
+            "R3a_read_after_pragma": set(self.router_plan.get("r3a_extra_neg_modes") or []),
+        }
         r8a_extra_modes = set(self.router_plan.get("r8a_extra_neg_modes") or [])
         r8a_extra_rib_modes = set(self.router_plan.get("r8a_extra_ribbon_neg_modes") or [])
         pure_post_select_rules = set(self.router_plan.get("pure_post_select_ribbon_rules") or [])
@@ -426,6 +428,7 @@ class _SolveRouter:
                 within_blocks.append(self.eff_fit[rid])
 
             my_twins = set((wire_specs_by_rule.get(rid) or {}).get("counterfactual_twin_repel", []))
+            extra_modes = probe_read_neg_modes.get(rid, ())
             negative_indices = set(ob["negative_prompt_indices"])
             for other_ob in self.orient_obs:
                 orid = other_ob["obligation_id"]
@@ -472,7 +475,7 @@ class _SolveRouter:
                             neg_blocks.append(cand_raw)
                             if use_cand_eff:
                                 neg_blocks.append(cand_eff)
-                        if rid == "R3a_read_after_pragma" and other_mode in r3a_extra_modes:
+                        if other_mode in extra_modes:
                             neg_blocks.append(cand_raw)
                             if use_cand_eff:
                                 neg_blocks.append(cand_eff)
@@ -484,7 +487,7 @@ class _SolveRouter:
                         neg_blocks.append(cand_rib_arc)
                         if orid in my_twins:
                             neg_blocks.append(cand_rib_arc)
-                        if rid == "R3a_read_after_pragma" and other_mode in r3a_extra_modes:
+                        if other_mode in extra_modes:
                             neg_blocks.append(cand_rib_arc)
                         if rid == "R8a_write_target_row" and other_mode in r8a_extra_rib_modes:
                             neg_blocks.append(cand_rib_arc)
@@ -541,33 +544,13 @@ class _SolveRouter:
                     min_pos_row_cap=58.0 if boost_exit_speaker else None,
                     centroid_ray_up=self.use_centroid_ray_up,
                 )
+                eye_dir = None
                 if rid in self.coupled_eyelid_rules and self.coupled_eyelid_vec is not None:
                     eye_dir = _pkg.F.normalize(self.gamma_l22_cpu * self.coupled_eyelid_vec.float(), dim=0)
                     dot_eye = float(_pkg.torch.dot(wg, eye_dir).item())
                     if dot_eye < 0.0:
                         wg = wg - dot_eye * eye_dir
-                if V_carry.shape[0] > 0 and rid in (
-                    "R0_chitchat_ask",
-                    "R3b_read_on_followup_prompt",
-                    "R4_result_readonly_answer",
-                    "R6_ask_ambiguous_candidates",
-                ):
-                    mu_sub_u = _pkg.F.normalize(Xp_sub.float().mean(dim=0), dim=0)
-                    V_perp = V_carry - (V_carry @ mu_sub_u).unsqueeze(1) * mu_sub_u.unsqueeze(0)
-                    Q_perp, _ = _pkg.torch.linalg.qr(V_perp.T)
-                    wg_orth = wg - Q_perp @ (Q_perp.T @ wg)
-                    if float(wg_orth.norm().item()) > 0.35 * float(wg.norm().item()):
-                        pos_before = float((Xp_sub.float() @ wg).mean().item())
-                        pos_after = float((Xp_sub.float() @ wg_orth).mean().item())
-                        if pos_before > 0.5 and pos_after > 0.5:
-                            wg_cand = wg_orth * (pos_before / pos_after)
-                            neg_ok = True
-                            if neg_blocks:
-                                Xn_chk = _pkg.torch.cat([b for b in neg_blocks if b.shape[0] > 0], dim=0).float()
-                                if Xn_chk.shape[0] > 0 and float((Xn_chk @ wg_cand).max().item()) > max(-1.8, float((Xn_chk @ wg).max().item()) + 1.2):
-                                    neg_ok = False
-                            if neg_ok:
-                                wg = wg_cand
+                wg = _pkg._guarded_carry_gate(rid, wg, Xp_sub, neg_blocks, V_carry, eye_dir=eye_dir)
                 cur_s = self.orient_slot_cursor
                 self.orient_slot_cursor += 2
                 raw_slots_by_rule[rid].append((cur_s, wg, wu, net_wd))

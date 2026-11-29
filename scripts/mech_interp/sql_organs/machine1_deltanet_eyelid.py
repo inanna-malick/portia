@@ -1,19 +1,73 @@
 """Machine 1: DeltaNet memory, cardinality and the final GQA loop-echo eyelid."""
 from __future__ import annotations
 
-from typing import Any
+from contextlib import ExitStack
+from typing import Any, NamedTuple
 
 import torch
+import duckdb
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.optimize import LinearConstraint, linprog, minimize
 
 from mech_interp import CartridgeBankMounter
+from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL, resolve_qwen35_header
+from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import _extract_top_vocab_basis, solve_fisher_reverse_bias_slot_pair
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unembedding_and_final_norm
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_paths
+
+
+class Machine1ReplayError(ValueError):
+    """A Machine-1 publication check could not be certified."""
+
+
+def _deployed_z_min(rows, entry):
+    columns = torch.tensor(entry['w_down'], dtype=torch.bfloat16).double()
+    drives = rows.double() @ columns
+    open_gates = drives.isfinite() & (drives > 0)
+    if not open_gates.all():
+        row, column = (~open_gates).nonzero()[0].tolist()
+        raise Machine1ReplayError(f'Machine1 bf16 receiver column {column} does not open selected z row {row}: {drives[row, column].item()}')
+    return drives.min().item()
+
+
+def _open_receiver(query, rows, forbidden):
+    """Minimum-norm correction to the projected query subject to all z half-spaces."""
+    rows = F.normalize(rows.double(), dim=1)
+    _, singular, right = torch.linalg.svd(forbidden.double(), full_matrices=False)
+    basis = right[singular > 1e-8 * singular.max()]
+    free = rows - (rows @ basis.T) @ basis
+    seed = query.double() - basis.T @ (basis @ query.double())
+    seed = F.normalize(seed, dim=0)
+    if not len(rows):
+        raise ValueError('Machine1 selected z gate missing or excluded by receiver constraints')
+    _, singular, right = torch.linalg.svd(free, full_matrices=False)
+    axes = right[singular > torch.finfo(free.dtype).eps * max(free.shape) * max(1., singular[0].item())]
+    if not len(axes):
+        raise ValueError('Machine1 z half-spaces excluded by receiver constraints')
+    matrix = (free @ axes.T).numpy()
+    lower = (1.0000001 - rows @ seed).numpy()
+    feasible = linprog([0.] * len(axes), A_ub=-matrix, b_ub=-lower, bounds=(None, None), method='highs')
+    if not feasible.success:
+        raise ValueError(f'Machine1 z half-space feasibility: {feasible.message}')
+    scale = max(1., float(torch.from_numpy(feasible.x).norm()))
+    fit = minimize(lambda fit: .5 * (fit @ fit), feasible.x / scale, jac=lambda fit: fit,
+                   method='SLSQP', constraints=LinearConstraint(matrix * scale, lower, float('inf')),
+                   options=dict(ftol=1e-12, maxiter=1000))
+    if not fit.success:
+        raise ValueError(f'Machine1 z minimum-norm solve: {fit.message}')
+    solution = seed + axes.T @ torch.from_numpy(scale * fit.x)
+    solution -= basis.T @ (basis @ solution)
+    if not (rows @ solution >= 1.).all():
+        raise ValueError('Machine1 receiver missed pre-normalization z margin')
+    vector = F.normalize(solution.float(), dim=0)
+    if not (rows @ vector.double() > 0).all():
+        raise ValueError('Machine1 projected receiver cannot open every selected z gate')
+    return vector
 
 
 @torch.no_grad()
@@ -24,13 +78,15 @@ def build_cgs2_deltanet_nerve_vectors(
     *,
     v_pin_basis: torch.Tensor | None = None,
     forb_basis: torch.Tensor | None = None,
+    extra_recv_forb_basis: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Target native CGS2 deflation (`S_t = S_{t-1}(I - d_j d_j^T)`) in the ideal zero-value limit:
       - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-READ`), `α_t -> 1` (`-w_a`),
       - `u_sel`: removes the retained right singular directions of `[W_V, M_modes, V_pin, V_top]`
         (rank-capped truncated-SVD projection at `d - 32`, not necessarily the full kernel),
         driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-READ` heads!
-      - `u_recv`: queries `q = d_j` + opens `z` gate at `[MODE:`.
+      - `u_ambig_tx` and `u_zero_tx`: write ASK and ABSTAIN on separate key lanes from unread.
+      - `u_recv`: queries all three key lanes and opens their union of value gates at `[MODE:`.
     """
     layers = _get_layers(model)
     dev = next(model.parameters()).device
@@ -38,17 +94,18 @@ def build_cgs2_deltanet_nerve_vectors(
     d = int(layers[dn_l - 1].mlp.down_proj.weight.shape[0])
 
     w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
-    mode_tids = {
-        m: tokenizer.encode(f" {m}", add_special_tokens=False)[0]
-        for m in ("READ", "RESULT", "ABSTAIN", "WRITE", "ASK", "PROBE")
-    }
-    v_read_vs_exit = F.normalize(
-        w_u_eff[mode_tids["READ"]]
-        - (w_u_eff[mode_tids["RESULT"]] + w_u_eff[mode_tids["ABSTAIN"]] + w_u_eff[mode_tids["WRITE"]] + w_u_eff[mode_tids["ASK"]]) / 4.0,
-        dim=0,
-    )
-    M_modes = torch.stack([w_u_eff[tid] for tid in mode_tids.values()], dim=0).double()
+    try:
+        mode_tids = {mode: resolve_qwen35_header(tokenizer, mode.title())[0]
+                     for mode in ('READ', 'RESULT', 'ABSTAIN', 'WRITE', 'ASK', 'PROBE')}
+    except ValueError as error:
+        raise Machine1ReplayError(f'Machine1 mode readouts: {error}') from error
+    mode_rows = {mode: w_u[tid].float().cpu() * gamma_f.float().cpu() for mode, tid in mode_tids.items()}
+    exits = sum(mode_rows[mode] for mode in ('RESULT', 'ABSTAIN', 'WRITE', 'ASK')) / 4.0
+    v_read_vs_exit = F.normalize(mode_rows['READ'] - exits, dim=0)
+    competitors = 0.55 * mode_rows['WRITE'] + 0.45 * mode_rows['READ']
+    v_ask_dir = F.normalize(mode_rows['ASK'] - competitors, dim=0)
+    v_abs_dir = F.normalize(mode_rows['ABSTAIN'] - competitors, dim=0)
+    M_modes = torch.stack(list(mode_rows.values())).double()
 
     base_forb_list = [M_modes]
     if v_pin_basis is not None and v_pin_basis.numel() > 0:
@@ -98,12 +155,19 @@ def build_cgs2_deltanet_nerve_vectors(
     ).double()
     F_sel = torch.cat([F_base, wv_mem_rows], dim=0)
     _, S_s, Vh_s = torch.linalg.svd(F_sel, full_matrices=False)
-    max_sel_rank = min(int((S_s > 1e-6 * float(S_s[0].item())).sum().item()), d - 32)
+    max_sel_rank = min(int((S_s > 1e-6 * float(S_s[0].item())).sum().item()), max(0, d - 32))
     Q_sel = Vh_s[:max_sel_rank]
 
     desc_raw = torch.zeros(d, dtype=torch.float32)
     sel_raw = torch.zeros(d, dtype=torch.float32)
     recv_raw = torch.zeros(d, dtype=torch.float32)
+    ambig_raw, zero_raw = torch.zeros_like(desc_raw), torch.zeros_like(desc_raw)
+    key_lanes = {}
+    z_rows = []
+
+    def signed_pull(offset, channels):
+        rows = F.normalize(in_qkv[offset + channels], dim=1)
+        return F.normalize((w_lag0[offset + channels].sign().unsqueeze(1) * rows).sum(dim=0), dim=0)
 
     for h in mem_heads:
         kh = h // grp_kv
@@ -112,41 +176,88 @@ def build_cgs2_deltanet_nerve_vectors(
         v_off = 2 * k_dim + h * d_v
 
         joint_tap = w_lag0[q_off : q_off + d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
-        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
-        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
-        q_pull = sum(float(torch.sign(w_lag0[q_off + c]).item()) * F.normalize(in_qkv[q_off + c], dim=0) for c in top_c)
+        top_c = torch.topk(joint_tap, k=min(18, d_k)).indices
+        c_unread, c_ambig, c_zero = top_c[0::3], top_c[1::3], top_c[2::3]
+        lanes = torch.zeros(d_k, dtype=torch.long)
+        lanes[c_ambig], lanes[c_zero] = 1, 2
+        key_lanes[k_off] = lanes
+        k_pull = signed_pull(k_off, c_unread)
+        q_pull = signed_pull(q_off, top_c)
 
         eff_wo_h = wo[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
         v_taps = w_lag0[v_off : v_off + d_v]
-        read_sc = (eff_wo_h.T @ v_read_vs_exit) * (v_taps.abs() > 0.04).float()
-        j_read = torch.topk(read_sc, k=min(16, d_v)).indices.tolist()
-        v_unread_pull = sum(
-            float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0)
-            for j in j_read if float(read_sc[j].item()) > 0.0
-        )
-        z_open_pull = sum(F.normalize(in_z[h * d_v + j], dim=0) for j in j_read)
+        def value_channels(target):
+            score = (eff_wo_h.T @ target) * (v_taps.abs() > 0.04)
+            values, indices = torch.topk(score, k=min(16, d_v))
+            return indices[values > 0]
+
+        j_read, j_ask, j_abs = map(value_channels, (v_read_vs_exit, v_ask_dir, v_abs_dir))
+        value_union = torch.cat((j_read, j_ask, j_abs)).unique(sorted=True)
+        z_rows.append(in_z[h * d_v + value_union])
 
         wb_unit = F.normalize(w_b[h], dim=0)
         wa_lock = -F.normalize(w_a[h], dim=0)  # α_t -> 1.0
 
         # DESCRIBE: graded β_desc (~0.42 so 2 DESCRIBEs accumulate) + V_unread write + α_t -> 1:
-        desc_raw = desc_raw + 1.20 * F.normalize(k_pull, dim=0) + 2.50 * F.normalize(v_unread_pull, dim=0) - 0.18 * wb_unit + 0.55 * wa_lock
-        sel_raw = sel_raw + 1.65 * F.normalize(k_pull, dim=0) + 0.85 * wb_unit + 0.55 * wa_lock
-        recv_raw = recv_raw + 1.55 * F.normalize(q_pull, dim=0) + 1.55 * F.normalize(z_open_pull, dim=0)
+        desc_raw += 1.20 * k_pull + 1.25 * signed_pull(v_off, j_read) - 0.18 * wb_unit + 0.55 * wa_lock
+        sel_raw += 1.65 * k_pull + 0.85 * wb_unit + 0.55 * wa_lock
+        recv_raw += q_pull
+        for accum, keys, values in ((ambig_raw, c_ambig, j_ask), (zero_raw, c_zero, j_abs)):
+            if values.numel():
+                accum.add_(1.35 * signed_pull(k_off, keys) + 2.35 * signed_pull(v_off, values) + 0.65 * wb_unit + 0.55 * wa_lock)
 
     flush_heads = [h for h in range(n_h) if h not in mem_heads]
     if flush_heads:
         sel_raw = sel_raw + 0.65 * F.normalize(sum(F.normalize(w_a[h], dim=0) for h in flush_heads), dim=0)
 
-    u_desc = _project_orth(desc_raw, Q_base)
-    u_sel = _project_orth(sel_raw, Q_sel)
-    u_recv = _project_orth(recv_raw, Q_base)
+    keys = torch.cat([in_qkv[offset:offset + d_k] for offset in key_lanes]).double()
+    lanes_by_channel = torch.cat(list(key_lanes.values()))
+
+    def isolated_key(raw, forbidden, lane, name):
+        """Null off-register W_K rows jointly with existing constraints, before depthwise conv/SiLU."""
+        off_rows = keys[lanes_by_channel != lane]
+        if off_rows.numel():
+            residual = off_rows - (off_rows @ forbidden.T) @ forbidden
+            _, singular, right = torch.linalg.svd(residual, full_matrices=False)
+            cutoff = torch.finfo(residual.dtype).eps * max(residual.shape) * off_rows.norm()
+            forbidden = torch.cat((forbidden, right[singular > cutoff]))
+        vector = _project_orth(raw, forbidden, require_direction=f'Machine1 {name}')
+        for offset, lanes in key_lanes.items():
+            rows = in_qkv[offset:offset + d_k].double()
+            impulse = rows @ vector.double()
+            available = lanes == lane
+            if available.any():
+                strength = (impulse * w_lag0[offset:offset + d_k])[available].norm()
+                if not strength > 1e-8 * rows.norm():
+                    raise ValueError(f'Machine1 {name}: inactive key register at {offset}')
+                tolerance = 1e-5 * impulse[available].norm()
+            else:
+                tolerance = 1e-7 * rows.norm()
+            if not impulse[~available].norm() <= tolerance:
+                raise ValueError(f'Machine1 {name}: key register leakage at {offset}')
+        return vector
+
+    u_desc = isolated_key(desc_raw, Q_base, 0, 'describe')
+    u_sel = isolated_key(sel_raw, Q_sel, 0, 'one row')
+    selected_z = torch.cat(z_rows)
+    Q_recv = (
+        torch.cat((Q_base, extra_recv_forb_basis.double()), dim=0)
+        if (extra_recv_forb_basis is not None and extra_recv_forb_basis.numel() > 0)
+        else Q_base
+    )
+    u_recv = _open_receiver(recv_raw, selected_z, Q_recv)
+    Q_tx = Q_base[:max(0, d - 64)]
     vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
     vpin_leak = float((v_pin_basis.float() @ u_sel).norm().item()) if (v_pin_basis is not None and v_pin_basis.numel() > 0) else 0.0
     return {
         "u_desc": u_desc,
         "u_sel": u_sel,
         "u_recv": u_recv,
+        "selected_z": selected_z,
+        "u_ambig_tx": isolated_key(ambig_raw, Q_tx, 1, 'ambiguity'),
+        "u_zero_tx": isolated_key(zero_raw, Q_tx, 2, 'zero rows'),
+        "tx_forbidden_basis": Q_tx,
+        "mode_rows": mode_rows,
         "mem_heads": mem_heads,
         "alphas": [round(float(alpha_idle[h].item()), 4) for h in mem_heads],
         "vt_cgs2_leak_norm": round(vt_cgs2_leak, 7),
@@ -187,68 +298,23 @@ def compile_machine1_cgs2_and_cardinality_organ(
     V_pin = Vh_p[: min(6, int((S_p > 1e-4 * float(S_p[0].item())).sum().item()))].float()
     V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
 
-    nerve = build_cgs2_deltanet_nerve_vectors(model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top)
-    u_desc, u_sel, u_recv_raw = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
-    M_modes, mode_tids = nerve["M_modes"], nerve["mode_tids"]
-
-    # Build orthogonal Cardinality/Write-Spin DeltaNet value vectors (`u_zero_tx` -> `+ABSTAIN - WRITE`, `u_ambig_tx` -> `+ASK - WRITE`):
-    w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
-    v_abs_dir = F.normalize(w_u_eff[mode_tids["ABSTAIN"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
-    v_ask_dir = F.normalize(w_u_eff[mode_tids["ASK"]] - 0.55 * w_u_eff[mode_tids["WRITE"]] - 0.45 * w_u_eff[mode_tids["READ"]], dim=0)
-
-    dn_mod = layers[dn_l].linear_attn
-    gamma_dn = _get_norm_multiplier(layers[dn_l].input_layernorm, d, dev, model=model).float().cpu()
-    w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    in_qkv = dn_mod.in_proj_qkv.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
-    w_lag0 = dn_mod.conv1d.weight.detach().float().cpu()[:, 0, -1]
-    wo_dn = dn_mod.out_proj.weight.detach().float().cpu()
-    n_h = int(w_a.shape[0])
-    d_v = int(wo_dn.shape[1]) // n_h
-    n_k_h = int(dn_mod.num_k_heads)
-    d_k = int(dn_mod.head_k_dim)
-    k_dim = n_k_h * d_k
-    grp_kv = max(1, n_h // max(1, n_k_h))
-    norm_v = _get_norm_multiplier(dn_mod.norm, d_v, dev, model=model).float().cpu()
-
-    F_forb_tx = torch.cat([M_modes, V_pin.double(), V_top.double()], dim=0)
-    _, S_ftx, Vh_ftx = torch.linalg.svd(F_forb_tx, full_matrices=False)
-    Q_ftx = Vh_ftx[: min(int((S_ftx > 1e-6 * float(S_ftx[0].item())).sum().item()), d - 64)]
-
-    zero_raw = torch.zeros(d, dtype=torch.float32)
-    ambig_raw = torch.zeros(d, dtype=torch.float32)
-    for h in nerve["mem_heads"]:
-        kh = h // grp_kv
-        k_off = k_dim + kh * d_k
-        v_off = 2 * k_dim + h * d_v
-        joint_tap = w_lag0[kh * d_k : (kh + 1) * d_k].abs() * w_lag0[k_off : k_off + d_k].abs()
-        top_c = torch.topk(joint_tap, k=min(8, d_k)).indices.tolist()
-        k_pull = sum(float(torch.sign(w_lag0[k_off + c]).item()) * F.normalize(in_qkv[k_off + c], dim=0) for c in top_c)
-        eff_wo_h = wo_dn[:, h * d_v : (h + 1) * d_v] * norm_v.unsqueeze(0)
-        v_taps = w_lag0[v_off : v_off + d_v]
-        for target_v, accum in ((v_abs_dir, zero_raw), (v_ask_dir, ambig_raw)):
-            sc = (eff_wo_h.T @ target_v) * (v_taps.abs() > 0.04).float()
-            j_top = torch.topk(sc, k=min(16, d_v)).indices.tolist()
-            vp = sum(float(torch.sign(v_taps[j]).item()) * F.normalize(in_qkv[v_off + j], dim=0) for j in j_top if float(sc[j].item()) > 0.0)
-            if isinstance(vp, torch.Tensor):
-                accum.add_(1.35 * F.normalize(k_pull, dim=0) + 2.35 * F.normalize(vp, dim=0) + 0.65 * F.normalize(w_b[h], dim=0) - 0.55 * F.normalize(w_a[h], dim=0))
-    if min(zero_raw.norm().item(), ambig_raw.norm().item()) <= 1e-6:
-        raise ValueError('Machine1 cardinality fit has no direction; refusing a duplicate one-row transmitter')
-    u_zero_tx = _project_orth(zero_raw, Q_ftx)
-    u_ambig_tx = _project_orth(ambig_raw, Q_ftx)
-
     gamma_post_dn = _get_norm_multiplier(layers[dn_l].post_attention_layernorm, d, dev, model=model).float().cpu()
     orient_dn_ents = (v5b_base_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(dn_l), [])
+    wg_dn_mat: torch.Tensor | None = None
+    Q_frecv: torch.Tensor | None = None
     if orient_dn_ents:
         wg_dn_mat = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in orient_dn_ents], dim=0) * gamma_post_dn.unsqueeze(0)
-        F_recv = torch.cat([M_modes, V_top.double(), wg_dn_mat.double()], dim=0)
-    else:
-        F_recv = torch.cat([M_modes, V_top.double()], dim=0)
-    _, S_fr, Vh_fr = torch.linalg.svd(F_recv, full_matrices=False)
-    Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
-    u_recv = _project_orth(u_recv_raw, Q_frecv)
-    downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if orient_dn_ents else 0.0
+        _, S_fr, Vh_fr = torch.linalg.svd(wg_dn_mat.double(), full_matrices=False)
+        Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
+
+    nerve = build_cgs2_deltanet_nerve_vectors(
+        model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top, extra_recv_forb_basis=Q_frecv
+    )
+    u_desc, u_sel, u_recv = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
+    M_modes, mode_rows = nerve["M_modes"], nerve["mode_rows"]
+    u_zero_tx, u_ambig_tx = nerve["u_zero_tx"], nerve["u_ambig_tx"]
+    selected_z = nerve["selected_z"]
+    downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if wg_dn_mat is not None else 0.0
 
     def _fit_obs_diode(Xp: torch.Tensor, Xn_list: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         return solve_fisher_reverse_bias_slot_pair(
@@ -262,7 +328,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     wg_z, wu_z = _fit_obs_diode(Xp_zero, [Xp_desc, Xp_sel, Xp_ambig, Xn_int, catalog])
     wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int, catalog])
     wg_r, wu_r = solve_fisher_reverse_bias_slot_pair(
-        Xp_recv, [Xn_cold, Xn_int, catalog], Xb, [Xp_recv, Xn_int],
+        Xp_recv, [Xn_cold], Xb, [Xp_recv, Xn_cold],
         pos_weight=240.0, neg_weight=300.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
         lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
     )
@@ -289,6 +355,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         _mk_entry(wg_a, wu_a, Xp_ambig, u_ambig_tx, 3.1),
     ]
     orient_recv_entries = [_mk_entry(wg_r, wu_r, Xp_recv, u_recv, 2.9)]
+    deployed_z_min = _deployed_z_min(selected_z, orient_recv_entries[0])
 
     # The final GQA eyelid targets query gates without modifying the unembedding weights.
     final_eyelid_entries: list[dict[str, Any]] = []
@@ -305,7 +372,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
             num_qh = int(wo_f.shape[1]) // hd_f
             num_kvh = max(1, int(wv_f.shape[0]) // hd_f)
             grp_f = max(1, num_qh // num_kvh)
-            v_echo = F.normalize(0.55 * w_u_eff[mode_tids["READ"]] + 0.45 * w_u_eff[mode_tids["WRITE"]] - 0.50 * w_u_eff[mode_tids["ABSTAIN"]] - 0.50 * w_u_eff[mode_tids["ASK"]], dim=0)
+            v_echo = F.normalize(0.55 * mode_rows['READ'] + 0.45 * mode_rows['WRITE'] - 0.50 * (mode_rows['ABSTAIN'] + mode_rows['ASK']), dim=0)
             echo_scores = []
             for hh in range(num_qh):
                 kvh = hh // grp_f
@@ -314,7 +381,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
             echo_scores.sort(reverse=True)
             top_echo_h = [hh for _, hh in echo_scores[:2]]
             eye_raw = sum(-F.normalize(wq_f[hh * 2 * hd_f + hd_f : hh * 2 * hd_f + 2 * hd_f].mean(dim=0) * gamma_f_in, dim=0) for hh in top_echo_h)
-            u_final_eye = _project_orth(eye_raw, Q_ftx, require_direction='Machine1 eyelid')
+            u_final_eye = _project_orth(eye_raw, nerve['tx_forbidden_basis'], require_direction='Machine1 eyelid')
             X_dn_all = tensors[f"activations.{dn_l}"].float()
             exit_rows, keep_open_rows, bg_dn_rows = [], [], []
             for ob in meta.get("obligations", []):
@@ -342,7 +409,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 if eye_grazing == 0:
                     final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
 
-    grazing_total = _machine1_grazing(classes, (wg_d, wg_s, wg_z, wg_a), wg_r, Xn_cold, Xn_int, catalog)
     metrics = {
         "upstream_layer": int(up_l),
         "deltanet_layer": int(dn_l),
@@ -350,82 +416,365 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "vt_cgs2_leak_norm": nerve["vt_cgs2_leak_norm"],
         "vpin_leak_norm": nerve["vpin_leak_norm"],
         "downstream_orient_gate_leak_max": round(downstream_gate_leak, 7),
-        "off_target_boundary_grazing_count": int(grazing_total),
-        "grazing_source": "synthetic rows on v5b core before Machine-1 fit",
-        "catalog_negative_tokens": len(catalog),
+        "deployed_bf16_z_drive_min": deployed_z_min,
         "final_gqa_eyelid_active": bool(final_eyelid_entries),
         "final_eyelid_candidate_grazing": eye_grazing,
-        "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
+        "final_eyelid_candidate_source": "keep-open rows from frozen harvest activations",
         "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
-        "interior_neg_max": round(float(max((Xn_int @ wg_d).max().item(), (Xn_int @ wg_s).max().item(), (Xn_int @ wg_z).max().item(), (Xn_int @ wg_a).max().item(), (Xn_int @ wg_r).max().item())), 2),
+        "interior_neg_max": round(float(max((Xn_int @ gate).max().item() for gate in (wg_d, wg_s, wg_z, wg_a))), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
     }
     return str(up_l), toolobs_entries, orient_recv_entries, final_eyelid_entries, metrics
 
 
-def _observation_grazing(classes, gates, interior):
-    """Count each gate on interior tokens and on all other classes' boundaries."""
-    return sum(_count_grazing(interior @ gate) + sum(
-        _count_grazing(rows @ gate) for index, rows in enumerate(classes) if index != own
-    ) for own, (_, gate) in enumerate(zip(classes, gates, strict=True)))
+class _Span(NamedTuple):
+    bank: str
+    role: str
+    start: int
+    stop: int
+    marker: int | None
 
 
-def _machine1_grazing(classes, gates, receiver, cold, interior, catalog):
-    negatives = torch.cat((interior, catalog))
-    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver) + _count_grazing(negatives @ receiver)
+def _validate_sql_close(body, fixture):
+    """Only an unquoted route delimiter may complete a single-line synthetic SQL turn."""
+    candidate = body + '\n</sql>'
+    wire = candidate.encode('utf-8')
+    tags = (b'</sql>', b'</to_database>', b'</tool_call>', b'</to_sql>')
+    starts = [offset for offset, kind in duckdb.tokenize(candidate) if kind == duckdb.token_type.operator]
+    if [offset for offset in starts if wire.startswith(tags, offset)] != [len(wire) - len(tags[0])]:
+        raise Machine1ReplayError(f'{fixture}: SQL close missing outside literals or premature route delimiter')
+
+
+def _token_schedule(tokenizer, chat, *, fixture):
+    """Encode each Rust calibration literal separately; collapse only same-bank steps."""
+    spans = _segment_wire_text_into_spans(chat)
+    if not spans or spans[0].span_role != 'user_prompt':
+        raise Machine1ReplayError(f'{fixture}: calibration history must start with user_prompt')
+    if ''.join(span.text for span in spans) != chat:
+        raise Machine1ReplayError(f'{fixture}: span segmentation changed the wire')
+    ids, schedule = [], []
+    def exact(literal, tokens):
+        if not tokens or tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != literal:
+            raise Machine1ReplayError(f'{fixture}: empty or lossy replay encoding for {literal[:80]!r}')
+        return tokens
+    def encode(literal):
+        return exact(literal, tokenizer.encode(literal, add_special_tokens=False))
+    def append(span, tokens, marker=None):
+        start = len(ids)
+        if not tokens or marker is not None and not 0 <= marker < len(tokens):
+            raise Machine1ReplayError(f'{fixture}: incomplete {span.span_role} at token {start}')
+        ids.extend(tokens)
+        schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker))
+
+    headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
+    sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    cursor_tokens = encode(TURN_OPEN_PREFILL)
+    index = char = 0
+    previous_user = False
+    while index < len(spans):
+        span = spans[index]
+        user_role = span.span_role in ('user_prompt', 'ancestor_room', 'tool_obs')
+        if user_role == previous_user:
+            raise Machine1ReplayError(f'{fixture}: consecutive {"user" if user_role else "assistant"} roles at span {index}')
+        previous_user = user_role
+        if span.span_role == 'orient':
+            mode = headers.get(span.text)
+            if mode is None:
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char}')
+            turn = spans[index:index + 4]
+            if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            _, plan, payload, close = turn
+            plan_body = plan.text.removeprefix('\nPlan:')
+            body = payload.text.removeprefix(sql_open).removesuffix('\n')
+            mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
+            body_up = body.lstrip().upper()
+            if (plan_body == plan.text or not plan_body.startswith(' ') or not plan_body.strip() or
+                    not plan_body.endswith('\n') or '<|im_end|>' in plan_body or '</think>' in plan_body or
+                    not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
+                    '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
+                    close.text != sql_close[1:] + suffix):
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            _validate_sql_close(body, fixture)
+            try:
+                header_ids = resolve_qwen35_header(tokenizer, mode)
+            except ValueError as error:
+                raise Machine1ReplayError(f'{fixture}: {error}') from error
+            append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1)
+            append(plan, encode('\nPlan:') + encode(plan_body))
+            close_ids = encode(sql_close)
+            append(payload, encode(sql_open) + encode(body) + close_ids[:-1])
+            append(close, close_ids[-1:] + encode(suffix))
+            index += len(turn)
+            char += sum(len(part.text) for part in turn)
+            continue
+        if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
+            append(span, cursor_tokens, len(cursor_tokens) - 1)
+        elif span.span_role in ('user_prompt', 'ancestor_room'):
+            append(span, encode(span.text))
+        elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
+            size = len(span.text)
+            if index + 1 < len(spans):
+                joint, edges = encoded_offsets(tokenizer, span.text + TURN_OPEN_PREFILL)
+                hit = next((offset for offset, (_, hi) in enumerate(edges) if hi >= size), None)
+                if hit is None or edges[hit][1] != size or hit + 1 == len(edges) or edges[hit + 1][0] != size:
+                    detail = (f'token_id={joint[hit]} offsets={tuple(char + pos for pos in edges[hit])}'
+                              if hit is not None else f'no token at offsets=({char + size - 1}, {char + size})')
+                    raise Machine1ReplayError(f'{fixture}: {span.requested_bank} tool_obs[{index}] '
+                                              f'observation-to-assistant boundary at {char + size}: {detail}')
+            tokens, edges = encoded_offsets(tokenizer, span.text)
+            try:
+                marker = at_char(edges, size - len(OBS_CLOSE) + 1, f'observation close at tool_obs[{index}]', fixture)
+            except ValueError as error:
+                raise Machine1ReplayError(str(error)) from error
+            append(span, exact(span.text, tokens), marker)
+        else:
+            raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
+        char += len(span.text)
+        index += 1
+    if not previous_user and spans[-1].span_role != 'cursor':
+        raise Machine1ReplayError(f'{fixture}: calibration history must end on a user role before the cursor')
+    return ids, schedule
+
+
+def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=None):
+    schedule = [(span.bank, span.role, ids[span.start:span.stop]) for span in spans]
+    proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
+    pending = iter(spans)
+    def after_span(_, args, output):
+        span = next(pending)
+        cache = getattr(output, 'past_key_values', None)
+        if cache is None:
+            raise Machine1ReplayError(f'{fixture}: {span.bank} {span.role} tokens [{span.start}, {span.stop}) '
+                                      'requires a recurrent cache')
+        if observe is not None:
+            observe(span, cache)
+    with model.register_forward_hook(after_span):
+        proxy(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=True)
+    if next(pending, None) is not None:
+        raise Machine1ReplayError(f'{fixture}: incomplete cached replay')
+
+
+def _eyelid_cursor_negative(intent, observations):
+    """Label from the causal prefix, never from a counterfactually forced next header."""
+    if intent == 'R0_chitchat_ask' and not observations:
+        return 'chitchat_keep_open_cursor'
+    if observations in ((), ('catalog',), ('catalog', 'describe')):
+        return 'keep_open_cursor'
+    if intent == 'update' and observations == ('catalog', 'describe', 'one_read'):
+        return 'keep_open_cursor'
+    return None
 
 
 @torch.no_grad()
-def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv):
-    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer)
-    gates = [torch.tensor(entry['w_gate'][0]) for entry in obs]
-    receiver = torch.tensor(recv[0]['w_gate'][0])
-    return dict(off_target_boundary_grazing_count=_machine1_grazing(classes, gates, receiver, cold, interior, catalog),
-                catalog_negative_tokens=len(catalog), grazing_source='synthetic rows recaptured on assembled v5c manifest')
-
-
-def _capture_machine1_rows(model, tokenizer, manifest, layer):
-    classes = {name: [] for name in ('describe', 'one_read', 'zero', 'ambig_cand')}
-    recv, cold, interior, catalog, pins = [], [], [], [], []
-    captured = []
-    device = next(model.parameters()).device
-    def forward(ids):
-        captured.clear()
-        model(input_ids=torch.tensor([ids], device=device), use_cache=False)
-        seq = captured[0][0]
-        if len(seq) != len(ids):
-            raise ValueError('Machine1 activation/token count mismatch')
-        return seq
-    hook = _get_layers(model)[layer].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach().float().cpu()))
-    try:
-        with CartridgeBankMounter(model, manifest) as mounter:
-            for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-                desc, variants = machine1_wire(idx, schema)
-                user = f'<|im_start|>user\nInspect {schema[0]} and {schema[1]}.'
-                orient = '<|im_start|>assistant\n<think>\n[MODE:'
-                mounter.mount('OrientTrunk')
-                seq = forward(tokenizer.encode(user + '<|im_end|>\n' + orient, add_special_tokens=False))
-                cold.append(seq[-1]); interior.extend(seq[-8:-1])
-                pins.append(F.normalize(seq[3:max(4, len(tokenizer.encode(user, add_special_tokens=False)))].mean(dim=0), dim=0))
-                for kind, turn, body in [('describe', '', None), *variants]:
-                    chat = desc if body is None else desc + turn + tool_response(body)
-                    mounter.mount('Prefill:ToolObs')
-                    ids, offsets = encoded_offsets(tokenizer, chat)
-                    seq = forward(ids)
-                    fixture = f'{schema[0]}/{schema[1]} {kind}'
-                    start = at_char(offsets, chat.rindex(OBS_OPEN), 'observation open', fixture)
-                    close = at_char(offsets, chat.rindex('</tool_response>'), 'observation close', fixture)
-                    classes[kind if kind in classes else 'zero'].append(seq[close])
-                    interior.extend(seq[start:close]); interior.extend(seq[close + 1:])
-                    if kind == 'describe':
-                        lo = at_char(offsets, chat.index(OBS_OPEN), 'catalog open', fixture)
-                        hi = at_char(offsets, chat.index(OBS_CLOSE) + len(OBS_CLOSE) - 1, 'catalog end', fixture)
-                        catalog.extend(seq[lo:hi + 1])
-                    else:
-                        mounter.mount('OrientTrunk')
-                        recv.append(forward(tokenizer.encode(chat + orient, add_special_tokens=False))[-1])
-    finally:
-        hook.remove()
-    if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:
+def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None):
+    names = ('describe', 'one_read', 'zero', 'ambig_cand')
+    groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
+    pins = []
+    captured = {layer: []}
+    if eye_rows is not None:
+        captured[layer + 1] = []
+    with CartridgeBankMounter(model, manifest) as mounter, ExitStack() as hooks:
+        for target, samples in captured.items():
+            hooks.enter_context(_get_layers(model)[target].mlp.register_forward_pre_hook(
+                lambda _, inp, samples=samples: samples.append(inp[0].detach().float().cpu())))
+        for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+            seen, eye_seen = set(), set()
+            for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None):
+                fixture = f'{schema[0]}/{"/".join(labels) or intent}'
+                ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL, fixture=fixture)
+                if locations is not None:
+                    locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))
+                for samples in captured.values():
+                    samples.clear()
+                _cached_replay(model, mounter, manifest, ids, spans, fixture=fixture)
+                for target, samples in captured.items():
+                    if len(samples) != 1 or samples[0].shape[1] != len(ids):
+                        raise Machine1ReplayError(f'{fixture}: L{target} activation/token count mismatch')
+                seq = captured[layer][0][0]
+                if not labels:
+                    pins.append(F.normalize(seq[3:spans[0].stop - 2].mean(dim=0), dim=0))
+                count = 0
+                for span_index, span in enumerate(spans):
+                    if span.role == 'tool_obs':
+                        kind = labels[count]
+                        count += 1
+                    elif span.bank != 'OrientTrunk':
+                        continue
+                    for token in range(span.start, span.stop):
+                        if span.role == 'tool_obs':
+                            label = 'catalog' if kind == 'catalog' else 'interior'
+                            if kind != 'catalog' and token == span.marker:
+                                label = 'zero' if kind in ('zero_read', 'zero_write', 'rollback') else kind
+                        else:
+                            label = 'recv' if count > 2 and token == span.marker else 'cold'
+                        prefix = tuple(ids[:token + 1])
+                        if eye_rows is not None and span.bank == 'OrientTrunk' and prefix not in eye_seen:
+                            eye_label = (_eyelid_cursor_negative(intent, labels[:count]) if token == span.marker
+                                         else 'orient_non_cursor')
+                            if eye_label is not None:
+                                eye_seen.add(prefix)
+                                eye_rows[eye_label].append(captured[layer + 1][0][0, token])
+                                locations.setdefault(eye_label, []).append(f'{fixture} {span.role}[{span_index}] token {token}')
+                        if (span.bank, prefix) in seen:
+                            continue
+                        seen.add((span.bank, prefix))
+                        groups[label].append(seq[token])
+                        if locations is not None:
+                            locations.setdefault(label, []).append(f'{schema[0]} {labels} {span.role}[{span_index}] token {token}')
+                if count != len(labels):
+                    raise ValueError('Machine1 observation labels do not match replay')
+    if any(len(groups[name]) < minimum for name, minimum in zip(names, (4, 4, 6, 4))) or len(groups['recv']) < 8:
         raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
-    return tuple(map(torch.stack, classes.values())), *map(torch.stack, (recv, cold, interior, catalog, pins))
+    return tuple(torch.stack(groups[name]) for name in names), *(torch.stack(groups[name]) for name in ('recv', 'cold', 'interior', 'catalog')), torch.stack(pins)
+
+
+def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype, *, eye_check=None):
+    groups = dict(zip(('describe', 'one_read', 'zero', 'ambig_cand'), classes, strict=True))
+    checks = [(name, entry, groups | dict(interior=interior, catalog=catalog), dtype)
+              for name, entry in zip(groups, obs, strict=True)]
+    receiver, = recv
+    checks.append(('recv', receiver, {'cold': cold}, dtype))
+    if eye_check is not None:
+        checks.append(('eyelid', *eye_check))
+    maximum, grazes = 0., 0
+    eye_report = {}
+    peak_at = graze_at = None
+    for own, entry, negatives, dtype in checks:
+        gates, ups = (torch.tensor(entry[key], dtype=dtype) for key in ('w_gate', 'w_up'))
+        if not torch.equal(gates, gates[:1].expand_as(gates)):
+            raise ValueError(f'Machine1 {own} slot pair has different gates')
+        for label, rows in negatives.items():
+            if label == own:
+                continue
+            inputs = rows.to(dtype)
+            logits = inputs @ gates.T
+            acts = (F.silu(logits) * (inputs @ ups.T)).float().abs().amax(dim=1)
+            if not torch.isfinite(acts).all():
+                raise ValueError(f'Machine1 nonfinite {own} activation: {locations[label][int((~acts.isfinite()).nonzero()[0])]}')
+            label_grazes = _count_grazing(logits[:, 0])
+            grazes += label_grazes
+            if graze_at is None:
+                hits = ((logits[:, 0] >= -3) & (logits[:, 0] <= .5)).nonzero()
+                if len(hits):
+                    graze_at = f'{own} on {locations[label][int(hits[0])]}'
+            peak, index = acts.max(dim=0)
+            if own == 'eyelid':
+                eye_report[label] = dict(tokens=len(rows), grazing=label_grazes, act_max=peak.item(),
+                                         peak_at=locations[label][int(index)])
+            if peak_at is None or peak > maximum:
+                maximum, peak_at = peak.item(), f'{own} on {locations[label][int(index)]}'
+    return dict(off_target_boundary_grazing_count=grazes, off_target_act_max=maximum,
+                off_target_peak_at=peak_at, first_grazing_at=graze_at, final_eyelid_replay=eye_report)
+
+
+class _ParentSlotAblation:
+    """Use the same static banks except during the first ambiguity observation."""
+
+    def __init__(self, mounter, deployed, ablated):
+        self.mounter, self.deployed, self.ablated = mounter, deployed, ablated
+        self.observations = 0
+        self.in_parent = False
+
+    def mount(self, bank):
+        if bank == 'Prefill:ToolObs':
+            self.observations += 1
+        parent = bank == 'Prefill:ToolObs' and self.observations == 3
+        if parent != self.in_parent:
+            self.mounter.mount(self.ablated if parent else self.deployed)
+            self.in_parent = parent
+        self.mounter.mount(bank)
+
+
+def _retained_fraction(parent, child, log_decay):
+    """Signed projection of the surviving causal contrast onto the parent contrast."""
+    energy = parent.square().sum(dim=(-2, -1))
+    reference = energy @ log_decay.exp()
+    if not reference.isfinite() or reference <= 0:
+        raise ValueError('missing parent ambiguity witness or native decay reference')
+    value = (parent * child).sum() / reference
+    if not value.isfinite():
+        raise ValueError('nonfinite child witness projection')
+    return value.item()
+
+
+def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot):
+    """Read actual parent/child recurrent caches in deployed and parent-only slot-ablation arms."""
+    bank = 'Prefill:ToolObs'
+    layers = manifest['banks'][bank]
+    entries = layers[str(layer)]
+    keep = [entry for entry in entries if entry['slot_lo'] != ambiguity_slot]
+    if len(entries) - len(keep) != 1 or not heads:
+        raise ValueError('Machine1 witness needs one placed ambiguity slot and selected memory heads')
+    ablated = dict(manifest, banks=manifest['banks'] | {bank: layers | {str(layer): keep}})
+    dn = _get_layers(model)[layer + 1].linear_attn
+    trials = {}
+    for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+        for path, labels, _ in machine1_paths(idx, schema):
+            if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
+                continue
+            fixture = f'{schema[0]}/{labels[-1]}'
+            ids, spans = _token_schedule(tokenizer, path, fixture=fixture)
+            observations = [span for span in spans if span.role == 'tool_obs']
+            parent, child = observations[-2:]
+            parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0], fixture=fixture + '/parent')
+            if parent_ids != ids[:parent.stop] or parent_spans != spans[:spans.index(parent) + 1]:
+                raise Machine1ReplayError(f'Machine1 {fixture} changed standalone parent token prefix')
+            trials[schema[0], labels[-1]] = ids, spans, parent, child
+    snapshots = {}
+    for arm in ('deployed', 'ablated', 'native'):
+        config = {'banks': {}} if arm == 'native' else manifest
+        with CartridgeBankMounter(model, config) as mounter:
+            for trial, (ids, spans, parent, child) in trials.items():
+                states, decay = [], []
+                mounted = _ParentSlotAblation(mounter, manifest, ablated) if arm == 'ablated' else mounter
+                def observe(span, cache):
+                    if arm != 'native' and span in (parent, child):
+                        state = cache.get_recurrent_state(layer + 1, state_idx=0)
+                        states.append(state[0, heads].detach().cpu().double().clone())
+                def native_decay(_, args, output):
+                    decay.append((-dn.A_log[heads].float().exp() * F.softplus(output[0, :, heads].float() + dn.dt_bias[heads])).detach().cpu().double())
+                with ExitStack() as stack:
+                    if arm == 'native':
+                        stack.enter_context(dn.in_proj_a.register_forward_hook(native_decay))
+                    _cached_replay(model, mounted, config, ids, spans, fixture='/'.join((*trial, arm)), observe=observe)
+                if arm == 'native':
+                    logs = torch.cat(decay)
+                    if len(logs) != len(ids):
+                        raise Machine1ReplayError(f'Machine1 native decay/token mismatch: {trial}')
+                    snapshots[arm, trial] = logs[parent.stop:child.stop].sum(dim=0)
+                else:
+                    if len(states) != 2 or arm == 'ablated' and mounted.observations != 4:
+                        raise Machine1ReplayError(f'Machine1 incomplete witness capture: {trial}')
+                    snapshots[arm, trial] = torch.stack(states)
+    fractions = {}
+    for trial in trials:
+        parent, child = snapshots['deployed', trial] - snapshots['ablated', trial]
+        try:
+            fractions['/'.join(trial)] = _retained_fraction(parent, child, snapshots['native', trial])
+        except ValueError as err:
+            raise Machine1ReplayError(f'Machine1 {"/".join(trial)}: {err}') from err
+    return fractions
+
+
+@torch.no_grad()
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads):
+    if not {'OrientTrunk', 'Prefill:ToolObs'} <= manifest['banks'].keys():
+        raise ValueError('Machine1 recapture requires both deployed banks')
+    placed = manifest['banks']['OrientTrunk'].get(str(layer + 1), [])
+    if len(eye) != 1 or 'slot_lo' not in eye[0] or eye[0] not in placed:
+        raise Machine1ReplayError(f'Machine1 requires the placed final eyelid at OrientTrunk L{layer + 1}')
+    locations, eye_rows = {}, {'keep_open_cursor': [], 'chitchat_keep_open_cursor': [], 'orient_non_cursor': []}
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer,
+                                                                    locations=locations, eye_rows=eye_rows)
+    if not all(eye_rows.values()):
+        raise Machine1ReplayError('Machine1 eyelid replay lacks keep-open cursors or OrientTrunk non-cursors')
+    def dtype(target):
+        mlp = _get_layers(model)[target].mlp
+        return mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
+    eye_check = eye[0], {label: torch.stack(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
+    max_fixture_tokens = int(locations.pop('_max_fixture_tokens', 0))
+    scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
+    return dict(**scores, catalog_negative_tokens=len(catalog), max_fixture_tokens=max_fixture_tokens,
+                grazing_source='cached replay on assembled manifest',
+                witness_retained_fractions=_witness_retention(model, tokenizer, manifest, layer, heads, obs[3]['slot_lo']))

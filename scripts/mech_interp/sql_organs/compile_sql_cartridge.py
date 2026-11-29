@@ -43,7 +43,7 @@ from .diagnostics_and_rails import (
     _sync_manifest_guard_header, assess_rails, calibration_audit, freeze_plan,
     render_v5_card, v5_shadow, v5_silence,
 )
-from .machine1_deltanet_eyelid import compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
+from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
 from .wire_templates import result_contract, result_rows
 
@@ -54,10 +54,13 @@ MODELS = {tag: f"Qwen/Qwen3.5-{size}B-Base" for tag, size in (("9b", "9"), ("4b"
 def add_machine_entries(manifest, bank, layer, additions):
     entries = manifest['banks'].setdefault(bank, {}).setdefault(str(layer), [])
     cursor = max((e['slot_hi'] for e in entries), default=manifest['base_intermediate_size'])
+    placed = []
     for entry in additions:
         width = len(entry['w_gate'])
-        entries.append(dict(entry, slot_lo=cursor, slot_hi=cursor + width))
+        placed.append(dict(entry, slot_lo=cursor, slot_hi=cursor + width))
         cursor += width
+    entries.extend(placed)
+    return placed
 
 
 def write_json(path, obj, *, compact=False):
@@ -78,6 +81,17 @@ def _report_values(value):
     if isinstance(value, (tuple, list)):
         return [_report_values(item) for item in value]
     return value
+
+
+@contextmanager
+def _report_replay_failure(out, rung, provenance):
+    try:
+        yield
+    except Machine1ReplayError as error:
+        message = f'{rung}: {error}'
+        summary = out / 'xray_summary.json'
+        write_json(summary, dict(rails=dict(status='failed', failures=[message]), provenance=provenance))
+        raise RuntimeError(f'{message} (see {summary})') from error
 
 
 @contextmanager
@@ -182,12 +196,13 @@ def _compile_rungs(args, rungs):
             full = compile_fisher_cartridge_from_captures(args.captures, **options)
             manifest = full['manifest']
             if stage:
-                ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
-                    meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
-                    guard_rows=synthetic)
-                add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
-                add_machine_entries(manifest, 'OrientTrunk', ml, recv)
-                add_machine_entries(manifest, 'OrientTrunk', layer, eye)
+                with _report_replay_failure(out, rung, provenance):
+                    ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
+                        meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
+                        guard_rows=synthetic)
+                obs = add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
+                recv = add_machine_entries(manifest, 'OrientTrunk', ml, recv)
+                eye = add_machine_entries(manifest, 'OrientTrunk', layer, eye)
                 machines['machine1'] = metrics
             render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
@@ -199,9 +214,10 @@ def _compile_rungs(args, rungs):
             machines['machine2'] = metrics
         deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids)
                           if stage else full['bf16_guard_receipt'])
-        if rung == 'v5c':
-            machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
-                                        machines['machine1']['upstream_layer'], obs, recv))
+        if stage:
+            with _report_replay_failure(out, rung, provenance):
+                machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
+                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads']))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
         sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
@@ -223,7 +239,7 @@ def _compile_rungs(args, rungs):
                                               crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),
                        legacy_json_control_rendered=legacy_control,
                        limitations=['No upstream min-eyelid cosine metric; not a measured zero.',
-                                    'Machine fits use single-bank whole-prefix forwards, not production bank-switch/KV replay.',
+                                    'Machine-1 retention is a calibration replay measurement, not a guarantee on arbitrary inputs.',
                                     'Machine grazing counts use synthetic calibration wires, not held-out worlds.'])
         write_json(out / 'xray_summary.json', _report_values(receipt))
         if rails['failures']:
