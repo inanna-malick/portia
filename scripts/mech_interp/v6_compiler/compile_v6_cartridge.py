@@ -309,6 +309,10 @@ def fuse_v6_manifest_two_tier(
 ) -> dict[str, Any]:
     """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
     cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
+    fuse_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tensors = {k: (v.to(fuse_dev) if k.startswith("activations.") else v) for k, v in tensors.items()}
+    if extra_layer_rows:
+        extra_layer_rows = {k: (lbs, act.to(fuse_dev)) for k, (lbs, act) in extra_layer_rows.items()}
     first_act = next(v for k, v in tensors.items() if k.startswith("activations."))
     width_scale = max(1.0, (float(first_act.shape[1]) / 1024.0) ** 0.5)
     leak_tol = 0.04 * width_scale
