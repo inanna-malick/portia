@@ -29,6 +29,9 @@ fn resolved_provenance_is_not_model_input_or_answer_content() {
     assert_eq!(serde_json::from_str::<ResultPayload>(&stored).unwrap().verified_sql, resolved.verified_sql);
     assert!(ResultPayload::parse_wire(&stored).is_err());
     assert!(ResultPayload::parse_wire(r#"{"rows":[],"summary":"Done.","verified_sql":null}"#).is_err());
+    for positional in [r#"[[],"Done."]"#, r#"[[],"Done.",null]"#] {
+        assert!(ResultPayload::parse_wire_commit(positional).is_err());
+    }
 }
 
 #[test]

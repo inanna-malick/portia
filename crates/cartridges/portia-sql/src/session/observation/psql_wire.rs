@@ -489,6 +489,9 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         }
     }
 
+    let probe_body = if super::wire::probe_ends_with_reserved_line(probe_body) {
+        probe_body.strip_suffix('\\').unwrap_or(probe_body)
+    } else { probe_body };
     let body_trimmed = probe_body.trim_start();
     if body_trimmed.starts_with("-- ")
         || body_trimmed.starts_with("CREATE TABLE ")

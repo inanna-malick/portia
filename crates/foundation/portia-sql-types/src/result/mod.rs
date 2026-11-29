@@ -209,15 +209,21 @@ impl ResultPayload {
                 summary: summary_body.to_string(),
             });
         }
-        let payload: Self = serde_json::from_str(trimmed)
-            .map_err(|err| ResultPayloadError::InvalidJson(err.to_string()))?;
-        if payload.verified_sql.is_some() || serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(trimmed)
-            .is_ok_and(|fields| fields.contains_key("verified_sql")) {
-            return Err(ResultPayloadError::InvalidJson("verified_sql is driver metadata".into()));
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExplicitAnswer {
+            #[serde(deserialize_with = "deserialize_rows")]
+            rows: Vec<ResultRowObject>,
+            summary: String,
         }
-        validate_terminal_prose_wire_safety(&payload.summary)
+        if !trimmed.starts_with('{') {
+            return Err(ResultPayloadError::InvalidJson("expected an explicit result object".into()));
+        }
+        let ExplicitAnswer { rows, summary } = serde_json::from_str(trimmed)
+            .map_err(|err| ResultPayloadError::InvalidJson(err.to_string()))?;
+        validate_terminal_prose_wire_safety(&summary)
             .map_err(ResultPayloadError::UnsafeSummary)?;
-        Ok(ResultWireCommit::Explicit(payload))
+        Ok(ResultWireCommit::Explicit(Self { rows, summary, verified_sql: None }))
     }
 
     /// Parse a self-contained terminal completion (`RETURN empty\nSummary: <summary>` or explicit JSON).

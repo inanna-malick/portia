@@ -281,29 +281,36 @@ pub fn render_show_tables_catalog_sql_paged(
         return Ok((body, Vec::new(), false));
     }
     let mut body = String::new();
+    let mut used = super::wire::framed_size("");
     let mut footer = String::new();
     let mut names = Vec::new();
     for schema in matching[start..].iter().take(limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)) {
         let end = start + names.len() + 1;
-        let mut hint = if end < total && end > MAX_SHOW_TABLES_OFFSET {
-            format!("\n-- (showing {}..{end} of {total} tables; {} remaining; narrow the search with SHOW TABLES LIKE '%pattern%';)", start + 1, total - end)
-        } else if end < total {
-            format!("\n-- (showing {}..{end} of {total} tables; use {command} OFFSET {end};)", start + 1)
+        let continuation = if end == total { String::new() } else if end > MAX_SHOW_TABLES_OFFSET {
+            format!("{} remaining; SHOW TABLES LIKE '%pattern%';", total - end)
+        } else { format!("{command} OFFSET {end};") };
+        let hint = if !continuation.is_empty() {
+            format!("\n-- (showing {}..{end} of {total} tables; {continuation})", start + 1)
         } else if start > 0 || like_pattern.is_some() {
             format!("\n-- (showing {}..{end} of {total} tables)", start + 1)
         } else { String::new() };
-        let mut row = render_catalog_rows(&[schema]);
-        let budget = super::MAX_WIRE_PROBE_BYTES;
-        let fits = |row: &str, hint: &str| super::wire::framed_size(&body)
-            + usize::from(!body.is_empty()) + portia_core::sanitize_tool_response_text_for_wire(row).len()
-            + portia_core::sanitize_tool_response_text_for_wire(hint).len() <= budget;
-        if !fits(&row, &hint) {
-            if !names.is_empty() { break; }
-            row = format!("-- {} ({} rows; fk/pk metadata omitted due to wire budget)",
-                catalog_line(&format_ddl_ident(&schema.table_name)), schema.row_count);
-            if !fits(&row, "") { return Err("SHOW TABLES identifier exceeds the probe wire byte budget"); }
-            if !fits(&row, &hint) { hint.clear(); }
-        }
+        let short_hint = if continuation.is_empty() { String::new() } else { format!("\n-- {continuation}") };
+        let wire_len = |text: &str| portia_core::sanitize_tool_response_text_for_wire(text).len();
+        let count_reserve = 20 - schema.row_count.to_string().len();
+        let fit = |row: String, counted: bool| {
+            let size = used + usize::from(!names.is_empty()) + wire_len(&row) + if counted { count_reserve } else { 0 };
+            [&hint, &short_hint].into_iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
+                .map(|suffix| (row, size, suffix.clone()))
+        };
+        let full = render_catalog_rows(&[schema]);
+        let (row, size, hint) = match fit(full, schema.relation_kind != RelationKind::View) {
+            Some(entry) => entry,
+            None if !names.is_empty() => break,
+            None => fit(format!("-- {} ({} rows; fk/pk metadata omitted due to wire budget)",
+                catalog_table_ident(&schema.table_name), schema.row_count), true)
+                .ok_or("SHOW TABLES entry exceeds the probe wire budget; narrow LIKE or OFFSET past this table")?,
+        };
+        used = size;
         if !body.is_empty() { body.push('\n'); }
         body.push_str(&row);
         footer = hint;
@@ -315,7 +322,36 @@ pub fn render_show_tables_catalog_sql_paged(
 }
 
 fn catalog_line(line: &str) -> String {
-    line.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n")
+    line.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn catalog_table_ident(name: &str) -> String {
+    crate::TableName::escaped_probe_ident(name).unwrap_or_else(|| format_ddl_ident(name))
+}
+
+/// Match recorded catalog entries against schema identities, ignoring mutable count widths.
+/// The flag indicates whether the full key metadata (rather than a compact entry) was shown.
+pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<(&'a TableSchema, bool)> {
+    let entries: BTreeSet<_> = body.lines().filter_map(|line| line.strip_prefix("-- ")).collect();
+    let mut witnessed = Vec::new();
+    for schema in schemas {
+        let ident = catalog_table_ident(&schema.table_name);
+        if entries.contains(ident.as_str()) {
+            witnessed.push((schema, false));
+            continue;
+        }
+        let prefix = format!("{ident} (");
+        let Some(entry) = entries.range(prefix.as_str()..).next().and_then(|line| line.strip_prefix(&prefix)) else { continue; };
+        let details = entry.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if details != entry && details == " rows; fk/pk metadata omitted due to wire budget)" {
+            witnessed.push((schema, false));
+        } else if (entry == "view)" || details != entry) && render_catalog_rows(&[schema])
+            .strip_prefix("-- ").and_then(|line| line.strip_prefix(&prefix))
+            .is_some_and(|actual| actual.trim_start_matches(|ch: char| ch.is_ascii_digit()) == details) {
+            witnessed.push((schema, true));
+        }
+    }
+    witnessed
 }
 
 fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
@@ -323,7 +359,7 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
 
     let mut lines = Vec::with_capacity(sorted.len());
     for sc in sorted {
-        let tname = format_ddl_ident(&sc.table_name);
+        let tname = catalog_table_ident(&sc.table_name);
         if sc.relation_kind == RelationKind::View {
             lines.push(catalog_line(&format!("-- {tname} (view)")));
             continue;
@@ -344,7 +380,7 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
                     format!(
                         "{} -> {}.{}",
                         format_ddl_ident(&fk.child_fk_column),
-                        format_ddl_ident(&fk.parent_table),
+                        catalog_table_ident(&fk.parent_table),
                         format_ddl_ident(&fk.parent_pk_column)
                     )
                 })
@@ -633,7 +669,7 @@ pub(super) fn synthesize_fallback_probe_sql(
         return rows
             .iter()
             .filter_map(|r| r.first()?.as_str())
-            .map(|name| format!("-- {}", format_ddl_ident(name)))
+            .map(|name| format!("-- {}", catalog_table_ident(name)))
             .collect::<Vec<_>>()
             .join("\n");
     }

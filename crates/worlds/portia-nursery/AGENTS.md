@@ -4,7 +4,7 @@
 
 ---
 
-Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. A recorded `SHOW TABLES` discloses only identifiers actually visible in that wire body. With no recorded body, reconstruct the byte-bounded page rather than disclosing the entire catalog. SQL provenance is not part of answer matching.
+Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. A recorded `SHOW TABLES` discloses only actual entries and their visible key metadata, never identifiers echoed in pagination hints. With no recorded body, reconstruct the same count-width-independent, byte-bounded page.
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 

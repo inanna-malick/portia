@@ -37,8 +37,13 @@ fn show_tables_options_are_ordered_typed_and_bounded() {
     for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         assert_eq!(parse_normalized_probe_command_typed_for_dialect("show tables like 'Bob''s_%' limit 40 offset 100000;", dialect).unwrap(),
             Some(NormalizedProbeCommand::ShowTables { like_pattern: Some("Bob's_%".into()), limit: Some(40), offset: Some(100_000) }));
-        for tail in ["LIKE ''", "LIKE 'x\ny'", r"LIKE 'x\q'", r"LIKE 'x\\y'", "LIMIT 0", "LIMIT 41", "OFFSET -1", "OFFSET 100001", "OFFSET 0 LIMIT 1", "LIMIT 1; SHOW TABLES"] {
+        for tail in ["LIKE ''", "LIKE 'x\ny'", "LIMIT 0", "LIMIT 41", "OFFSET -1", "OFFSET 100001", "OFFSET 0 LIMIT 1", "LIMIT 1; SHOW TABLES"] {
             assert!(parse_normalized_probe_command_typed_for_dialect(&format!("SHOW TABLES {tail};"), dialect).is_err(), "{dialect:?}: {tail}");
+        }
+        for pattern in [r"x\q", r"x\\y", r"Bob's\"] {
+            let sql = format!("SHOW TABLES LIKE '{}';", pattern.replace('\'', "''"));
+            assert_eq!(bind_sql_for_dialect(&sql, dialect, None).unwrap(), BoundSqlStatement::Probe(
+                NormalizedProbeCommand::ShowTables { like_pattern: Some(pattern.into()), limit: None, offset: None }));
         }
         for size in [64, 65] {
             let sql = format!("SHOW TABLES LIKE '{}';", "é".repeat(size));

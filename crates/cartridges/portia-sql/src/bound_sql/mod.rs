@@ -57,7 +57,6 @@ fn is_probe_verb_word(tok: Option<&Token>) -> bool {
 fn parse_probe_tokens(
     non_ws: &[Token],
     dialect: SqlDialectKind,
-    sql: &str,
 ) -> Result<Option<NormalizedProbeCommand>, SqlAstError> {
     let Some(Token::Word(first)) = non_ws.first() else {
         return Ok(None);
@@ -78,12 +77,6 @@ fn parse_probe_tokens(
     }
     let tokens = non_ws.strip_suffix(&[Token::SemiColon]).unwrap_or(non_ws);
     if first.value.eq_ignore_ascii_case("SHOW") {
-        let portable_tokens;
-        let tokens = if sql.contains('\\') {
-            portable_tokens = tokenize_non_ws(SqlDialectKind::Sqlite.sqlparser_dialect(), sql)
-                .map_err(SqlAstError::InvalidProbeSql)?;
-            portable_tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(&portable_tokens)
-        } else { tokens };
         let mut args = tokens[1..].iter().peekable();
         let keyword = |token: &Token, expected: &str| matches!(token, Token::Word(word)
             if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected));
@@ -92,7 +85,7 @@ fn parse_probe_tokens(
         if args.next_if(|token| keyword(token, "TABLES")).is_none() { return Err(invalid()); }
         let like_pattern = if args.next_if(|token| keyword(token, "LIKE")).is_some() {
             let Some(Token::SingleQuotedString(pattern)) = args.next() else { return Err(invalid()); };
-            if pattern.is_empty() || pattern.contains('\\') || pattern.chars().count() > 64 || pattern.chars().any(char::is_control) {
+            if pattern.is_empty() || pattern.chars().count() > 64 || pattern.chars().any(char::is_control) {
                 return Err(invalid());
             }
             Some(pattern.clone())
@@ -120,6 +113,11 @@ fn parse_probe_tokens(
     let mut tables = Vec::new();
     for item in rest.split(|t| matches!(t, Token::Comma)) {
         match item {
+            [Token::Word(prefix), Token::Word(ident)] if prefix.quote_style.is_none()
+                && prefix.value == "E" && ident.quote_style == Some('"') => {
+                tables.push(TableName::decode_escaped_probe_ident(&ident.value).ok_or_else(||
+                    SqlAstError::InvalidProbeSql("invalid escaped multiline DESCRIBE identifier".into()))?);
+            }
             [Token::Word(tbl)] => {
                 if tbl.value.is_empty() {
                     return Err(SqlAstError::InvalidProbeSql(
@@ -173,7 +171,7 @@ pub fn parse_normalized_probe_command_typed_for_dialect(
 ) -> Result<Option<NormalizedProbeCommand>, SqlAstError> {
     let parser_dialect = dialect.sqlparser_dialect();
     match tokenize_non_ws(parser_dialect, sql) {
-        Ok(non_ws) => parse_probe_tokens(&non_ws, dialect, sql),
+        Ok(non_ws) => parse_probe_tokens(&non_ws, dialect),
         Err(lex_err) => {
             let pre_quote = sql.split(['\'', '"', '`']).next().unwrap_or("");
             if tokenize_non_ws(parser_dialect, pre_quote)
@@ -243,7 +241,7 @@ pub fn inspect_sql_for_dialect(
     }
     let active_schemas = schemas.filter(|s| !s.is_empty());
 
-    if let Some(cmd) = parse_probe_tokens(&non_ws, dialect, sql)
+    if let Some(cmd) = parse_probe_tokens(&non_ws, dialect)
         .map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
     {
         if let (NormalizedProbeCommand::DescribeTables(tbls), Some(sc_list)) = (&cmd, active_schemas)

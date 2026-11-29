@@ -58,6 +58,10 @@ impl ObservedTurnStep {
                 row_source: portia_sql::ResultRowSource::LastReadCursor,
                 payload: resolved,
             },
+            Self::Result { row_source: portia_sql::ResultRowSource::ReturnEmpty, .. } => Self::Result {
+                row_source: portia_sql::ResultRowSource::ReturnEmpty,
+                payload: resolved,
+            },
             step => step,
         }
     }

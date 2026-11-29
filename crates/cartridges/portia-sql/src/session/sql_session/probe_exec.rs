@@ -73,7 +73,9 @@ impl LiveSqlSessionDriver {
                 let wire = match row_source {
                     portia_core::ResultRowSource::ReturnEmpty => format!("RETURN empty\nSummary: {}", payload.summary),
                     portia_core::ResultRowSource::LastReadCursor => format!("RETURN rows\nSummary: {}", payload.summary),
-                    portia_core::ResultRowSource::ExplicitRows => serde_json::json!(payload).to_string(),
+                    portia_core::ResultRowSource::ExplicitRows => serde_json::json!({
+                        "rows": payload.rows, "summary": payload.summary,
+                    }).to_string(),
                 };
                 self.execute_turn(Mode::Result, &wire, ask_callback)
             }

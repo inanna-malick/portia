@@ -21,6 +21,11 @@ pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
 pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
 pub(super) const READ_ONLY_TRAILER: &str = "-- session_access: READ_ONLY (writes disabled)";
 
+pub(super) fn probe_ends_with_reserved_line(body: &str) -> bool {
+    body.rsplit('\n').next().and_then(|last| last.strip_prefix(READ_ONLY_TRAILER))
+        .is_some_and(|suffix| suffix.bytes().all(|ch| ch == b'\\'))
+}
+
 fn append_if_fits(body: &mut String, line: &str, budget: usize) {
     if framed_size(body) + 1 + portia_core::sanitize_tool_response_text_for_wire(line).len() <= budget {
         body.push('\n');
@@ -38,7 +43,7 @@ fn transaction_trailer(receipts: &[super::CommittedWriteSummary]) -> String {
             let ident = format_ddl_ident(name.as_str());
             let mut single_line = String::from(" ");
             for ch in ident.chars() {
-                if ch.is_control() { single_line.extend(ch.escape_default()); }
+                if ch == '\\' || ch.is_control() { single_line.extend(ch.escape_default()); }
                 else { single_line.push(ch); }
             }
             single_line
@@ -156,6 +161,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                         &obs.columns, &obs.rows, obs.probe_constraints.as_deref(),
                     ),
                 };
+                if probe_ends_with_reserved_line(&body) { body.push('\\'); }
                 if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_PROBE_BYTES); }
                 body
             }

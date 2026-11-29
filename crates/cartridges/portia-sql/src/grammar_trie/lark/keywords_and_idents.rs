@@ -362,15 +362,30 @@ pub(super) fn compile_schema_ident_terminal<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
+    schema_ident_terminal(idents, terminal_name, dialect, false)
+}
+
+fn schema_ident_terminal<'a>(
+    idents: impl IntoIterator<Item = &'a str>, terminal_name: &str, dialect: SqlDialectKind,
+    probe: bool,
+) -> Option<String>
+{
     let mut seen_exact = BTreeSet::new();
     let mut seen_unquoted = BTreeSet::new();
     let mut unquoted_branches = Vec::new();
     let mut double_quoted_branches = Vec::new();
+    let mut escaped_branches = Vec::new();
 
     for raw in idents {
-        let ident = raw.trim();
+        let ident = if probe { raw } else { raw.trim() };
         if ident.is_empty() || !seen_exact.insert(ident) {
             continue;
+        }
+        if probe {
+            if let Some(escaped) = crate::TableName::escaped_probe_ident(ident) {
+                escaped_branches.push(escape_lark_regex_literal(&escaped));
+                continue;
+            }
         }
         let dq_escaped = escape_lark_regex_literal(&ident.replace('"', "\"\""));
         double_quoted_branches.push(dq_escaped);
@@ -418,6 +433,7 @@ where
     if !double_quoted_branches.is_empty() {
         top_groups.push(format!("\\\"(?:{})\\\"", double_quoted_branches.join("|")));
     }
+    top_groups.extend(escaped_branches);
 
     Some(format!(
         "{terminal_name}: /(?-u:(?:{}))/",
@@ -435,7 +451,7 @@ pub(in crate::grammar_trie) fn compile_schema_ident_lark_rule_and_terminal<'a, I
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let term_def = compile_schema_ident_terminal(idents, terminal_name, dialect)?;
+    let term_def = schema_ident_terminal(idents, terminal_name, dialect, true)?;
     Some((terminal_name.to_string(), Some(term_def)))
 }
 

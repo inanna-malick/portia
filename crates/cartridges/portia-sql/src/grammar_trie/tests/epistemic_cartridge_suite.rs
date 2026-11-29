@@ -23,8 +23,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
     verify_lark_suite("partial catalog", grammar,
-        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
-        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001", r"SHOW TABLES LIKE 'log\q'"]));
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
     assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
@@ -61,6 +61,32 @@ fn catalog_hints_stop_at_the_last_bindable_offset() {
 }
 
 #[test]
+fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
+    use crate::{bind_sql_for_dialect, BoundSqlStatement, NormalizedProbeCommand, SqlDialectKind};
+    use crate::session::LiveSqlSessionDriver;
+    let names = ["a\r\nhub", r"a\r\nhub", "z\"\\\n"];
+    let setup: String = names.iter().map(|name| format!("CREATE TABLE {} (id INTEGER);", SqlDialectKind::quote_ansi_ident(name))).collect();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows)").unwrap()).collect();
+    assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    verify_lark_suite("copy catalog identifiers", grammar,
+        tokens.iter().map(|token| format!("DESCRIBE {token};\n</sql>")).collect(),
+        vec!["DESCRIBE E\"ordinary\";\n</sql>".into()]);
+    for (name, token) in names.iter().zip(tokens) {
+        let sql = format!("DESCRIBE {token};");
+        for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+            assert_eq!(bind_sql_for_dialect(&sql, dialect, None).unwrap(), BoundSqlStatement::Probe(
+                NormalizedProbeCommand::DescribeTables(vec![(*name).into()])));
+        }
+        assert!(driver.execute_turn(Mode::Probe, &sql, |_| unreachable!()).ok);
+    }
+    let filtered = driver.execute_turn(Mode::Probe, r"SHOW TABLES LIKE 'a\r\nhub';", |_| unreachable!());
+    assert_eq!(filtered.rows, vec![vec![serde_json::json!(names[1])]]);
+}
+
+#[test]
 fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
     let schemas = vec![TableSchema::new("a\r\nhub", vec![col_new("<sql>".repeat(MAX_WIRE_PROBE_BYTES / 5), "INTEGER", true)]), TableSchema::new("b", vec![])];
@@ -75,6 +101,20 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     assert_eq!(names, ["b"]);
     let too_large = TableSchema::new("x".repeat(MAX_WIRE_PROBE_BYTES), vec![]);
     assert!(render_show_tables_catalog_sql_paged(&[too_large], None, None, None).is_err());
+    for (size, fits) in [(32_643, true), (32_644, false), (32_648, false)] {
+        let long_name = "a".repeat(size);
+        let schemas = [TableSchema::new(&long_name, vec![]), TableSchema::new("b", vec![])];
+        let page = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None);
+        assert_eq!(page.is_ok(), fits);
+        match page {
+            Ok((body, names, more)) => {
+                assert!(more && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
+                assert_eq!(names, [long_name]);
+                assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
+            }
+            Err(message) => assert!(message.contains("narrow LIKE")),
+        }
+    }
 }
 
 #[test]

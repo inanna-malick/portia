@@ -80,7 +80,7 @@ pub fn compile_epistemic_span_grammar(
             let start_rhs = if paged && start_rhs != catalog_rule { format!("({catalog_rule} | ({start_rhs}))") } else { start_rhs };
             let page_rules = if paged { concat!(
                 "\ncatalog_page: (\"SHOW TABLES\" | \"show tables\") ((\" LIKE \" | \" like \") LIKE_PATTERN)? ((\" LIMIT \" | \" limit \") PAGE_LIMIT)? ((\" OFFSET \" | \" offset \") PAGE_OFFSET)?",
-                "\nLIKE_PATTERN: /'(?:[^'\\x5c\\p{Cc}]|''){1,64}'/",
+                "\nLIKE_PATTERN: /'(?:[^'\\p{Cc}]|''){1,64}'/",
                 "\nPAGE_LIMIT: /[1-9]|[1-3][0-9]|40/",
                 "\nPAGE_OFFSET: /0|[1-9][0-9]{0,4}|100000/"
             ) } else { "" };

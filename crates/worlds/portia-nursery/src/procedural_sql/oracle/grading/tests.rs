@@ -58,6 +58,70 @@ fn make_room(
 }
 
 #[test]
+fn catalog_footers_credit_no_identifiers_in_live_or_archived_grading() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE audit_log(id INTEGER); CREATE TABLE auditXlog(id INTEGER);").unwrap();
+    let sql = "SHOW TABLES LIKE 'audit_log' OFFSET 2;";
+    let obs = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
+    assert!(obs.ok && obs.rows.is_empty() && obs.probe_wire_sql().unwrap().contains("LIKE 'audit_log'"));
+    let wire = portia_sql::session::format_observation_wire_chunk(&obs).unwrap();
+    let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }];
+    let db = driver.backend();
+    let schemas = db.discover_schemas_metadata().unwrap();
+    for rooms in [&history[..], &[]] {
+        let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
+        if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
+        for name in ["audit_log", "auditxlog"] { assert!(!ledger.disclosed_identifiers_lower.contains(name)); }
+    }
+}
+
+#[test]
+fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
+    use portia_sql::session::{format_observation_wire_chunk, MAX_WIRE_PROBE_BYTES};
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let body = "-- a_live (9 rows)\n-- b_hidden (0 rows, pk: )";
+    let sketched = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
+    let key = "x".repeat(MAX_WIRE_PROBE_BYTES - sketched.len());
+    let setup = format!("CREATE TABLE a_live(id INTEGER); CREATE TABLE b_hidden({key} TEXT PRIMARY KEY);");
+    let sql = "SHOW TABLES;";
+    for count in [9, 10] {
+        let inserts = "INSERT INTO a_live VALUES (0);".repeat(count);
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!("{setup}{inserts}")).unwrap();
+        let page = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
+        assert_eq!(page.rows, vec![vec![serde_json::json!("a_live")]]);
+        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows)")));
+        let wire = format_observation_wire_chunk(&page).unwrap();
+        let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }];
+        let db = driver.backend();
+        let schemas = db.discover_schemas_metadata().unwrap();
+        for rooms in [&history[..], &[]] {
+            let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
+            if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
+            assert!(ledger.disclosed_identifiers_lower.contains("a_live"));
+            assert!(!ledger.disclosed_identifiers_lower.contains("b_hidden"));
+        }
+    }
+}
+
+#[test]
+fn empty_cursor_preserves_completed_select_in_serialized_trace_only() {
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER);").unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let sql = "SELECT id FROM sample;";
+    assert!(driver.execute_turn(Mode::Read, sql, |_| unreachable!()).ok);
+    let wire = "RETURN empty\nSummary: No rows.";
+    let resolved = *driver.execute_turn(Mode::Result, wire, |_| unreachable!()).resolved_result.unwrap();
+    let step = ObservedTurnStep::resolved_result(wire, resolved.clone());
+    assert_eq!(serde_json::to_value(step).unwrap()["payload"]["verified_sql"], sql);
+    let explicit = portia_core::relay::TypedTurnAction::SubmitResult { payload: resolved.clone(), row_source: portia_sql::ResultRowSource::ExplicitRows };
+    let answer = driver.execute_typed_action(&explicit, |_| unreachable!()).resolved_result.unwrap();
+    assert_eq!(*answer, resolved);
+    assert!(answer.verified_sql.is_none());
+}
+
+#[test]
 fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_seen() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));

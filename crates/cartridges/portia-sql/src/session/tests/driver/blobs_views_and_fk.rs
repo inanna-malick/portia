@@ -57,11 +57,34 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
 
 #[test]
 fn trailer_like_catalog_lines_are_not_lossy() {
-    use crate::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    let obs = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default());
+    let exact = "-- session_access: READ_ONLY (writes disabled)";
+    let mut wires = std::collections::BTreeSet::new();
+    for catalog in ["-- sample".into(), format!("-- sample\n{exact}"), format!("-- sample\n{exact}\\"), exact.into()] {
+        for read_only in [true, false] {
+            let mut probe = obs.clone().with_probe_wire_sql(Some(catalog.clone()));
+            probe.session_read_only = read_only;
+            let wire = format_observation_wire_chunk(&probe).unwrap();
+            assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog.clone() });
+            assert!(wires.insert(wire.to_string()));
+        }
+    }
     for suffix in ["-- session_access: OTHER", "-- session_access: READ_ONLY (writes disabled) ", "-- session_tx: committed UPDATE x (1 row(s) affected)"] {
         let catalog = format!("-- sample (2 rows)\n{suffix}");
         let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &catalog);
         assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog });
+    }
+}
+
+#[test]
+fn transaction_identifiers_distinguish_newlines_from_literal_backslashes() {
+    use crate::session::observation::CommittedWriteSummary;
+    let mut obs = DriverObservation::ok_read("read", 0, Default::default(), vec![], vec![], None, Default::default());
+    for (target, expected) in [("a\nb", r"a\nb"), (r"a\nb", r"a\\nb")] {
+        obs.task_committed_writes = Some(Box::new(vec![CommittedWriteSummary { op: Some(crate::SqlWriteOp::Update), target_table: Some(TableName::new(target)), rows_affected: 1 }]));
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        assert!(wire.lines().any(|line| line == format!("-- session_tx: committed UPDATE \"{expected}\" (1 row(s) affected)")));
     }
 }
 

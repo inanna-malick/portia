@@ -116,7 +116,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     fn probed_table_set(&self) -> BTreeSet<crate::TableName> {
         self.probed_schemas()
             .iter()
-            .map(|s| crate::TableName::for_dialect(s.table_name.trim(), self.dialect))
+            .map(|s| crate::TableName::for_dialect(&s.table_name, self.dialect))
             .collect()
     }
 
@@ -125,7 +125,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         let probed = self.probed_table_set();
         self.surfaced_table_names
             .iter()
-            .filter(|t| !probed.contains(&crate::TableName::for_dialect(t.trim(), self.dialect)))
+            .filter(|t| !probed.contains(&crate::TableName::for_dialect(t.as_str(), self.dialect)))
             .collect()
     }
 
@@ -180,9 +180,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if !self.probe_available() {
             return false;
         }
-        let target_key = crate::TableName::for_dialect(target_table.trim(), self.dialect);
+        let target_key = crate::TableName::for_dialect(target_table, self.dialect);
         let Some(schema) = self.probed_schemas().iter().find(|s| {
-            crate::TableName::for_dialect(s.table_name.trim(), self.dialect) == target_key
+            crate::TableName::for_dialect(&s.table_name, self.dialect) == target_key
         }) else {
             return false;
         };
@@ -191,11 +191,11 @@ impl EpistemicSqlGrammarCartridge<'_> {
             (self.catalog.is_discovered() && !self.has_unsurfaced_tables).then(|| {
                 self.unprobed_tables()
                     .into_iter()
-                    .map(|t| crate::TableName::for_dialect(t.trim(), self.dialect))
+                    .map(|t| crate::TableName::for_dialect(t, self.dialect))
                     .collect()
             });
         let is_unprobed = |raw: &str| {
-            let nbr = crate::TableName::for_dialect(raw.trim(), self.dialect);
+            let nbr = crate::TableName::for_dialect(raw, self.dialect);
             match &unprobed_catalog_set {
                 Some(unprobed) => unprobed.contains(&nbr),
                 None => !probed.contains(&nbr),
