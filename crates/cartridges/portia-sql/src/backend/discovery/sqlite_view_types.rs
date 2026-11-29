@@ -4,54 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use crate::schema::{normalize_sql_type_name, CanonicalSqlType};
+use crate::bound_sql::{infer_result_type, widen_non_null_types, ExprResultType};
+use crate::schema::CanonicalSqlType;
 use crate::schema::TableSchema;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InferredViewColType {
-    NullLiteral,
-    Known(CanonicalSqlType),
-    Unknown,
-}
 
 #[derive(Debug, Clone)]
 struct ScopedViewRelation {
     qualifier: Option<String>,
-    columns: Vec<(String, InferredViewColType)>,
-}
-
-fn widen_canonical_pair(a: CanonicalSqlType, b: CanonicalSqlType) -> CanonicalSqlType {
-    if a == b {
-        a
-    } else if a.is_numeric() && b.is_numeric() {
-        CanonicalSqlType::Real
-    } else {
-        CanonicalSqlType::Text
-    }
-}
-
-fn widen_non_null_types(
-    types: impl IntoIterator<Item = InferredViewColType>,
-) -> InferredViewColType {
-    let mut acc: Option<CanonicalSqlType> = None;
-    let mut saw_null = false;
-    for ty in types {
-        match ty {
-            InferredViewColType::Known(c) => {
-                acc = Some(match acc {
-                    Some(prev) => widen_canonical_pair(prev, c),
-                    None => c,
-                });
-            }
-            InferredViewColType::NullLiteral => saw_null = true,
-            InferredViewColType::Unknown => {}
-        }
-    }
-    match acc {
-        Some(c) => InferredViewColType::Known(c),
-        None if saw_null => InferredViewColType::NullLiteral,
-        None => InferredViewColType::Unknown,
-    }
+    columns: Vec<(String, ExprResultType)>,
 }
 
 fn lookup_sqlite_schema<'a>(
@@ -236,9 +196,9 @@ pub(super) fn extract_sqlite_view_referenced_relations(ddl: &str) -> BTreeSet<St
 }
 
 fn apply_table_alias_renames(
-    mut cols: Vec<(String, InferredViewColType)>,
+    mut cols: Vec<(String, ExprResultType)>,
     alias: &Option<sqlparser::ast::TableAlias>,
-) -> Vec<(String, InferredViewColType)> {
+) -> Vec<(String, ExprResultType)> {
     if let Some(a) = alias {
         for ((col_name, _), alias_ident) in cols.iter_mut().zip(&a.columns) {
             *col_name = alias_ident.value.clone();
@@ -249,7 +209,7 @@ fn apply_table_alias_renames(
 
 fn bind_table_factor_scope(
     tf: &sqlparser::ast::TableFactor,
-    local_ctes: &BTreeMap<String, Vec<(String, InferredViewColType)>>,
+    local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
     out: &mut Vec<ScopedViewRelation>,
@@ -272,7 +232,7 @@ fn bind_table_factor_scope(
                 } else if let Some(sc) = lookup_sqlite_schema(known_schemas, &leaf.value) {
                     sc.columns
                         .iter()
-                        .map(|c| (c.name.clone(), InferredViewColType::Known(c.col_type)))
+                        .map(|c| (c.name.clone(), ExprResultType::Known(c.col_type)))
                         .collect()
                 } else {
                     Vec::new()
@@ -280,7 +240,7 @@ fn bind_table_factor_scope(
             } else if let Some(sc) = lookup_sqlite_schema(known_schemas, &leaf.value) {
                 sc.columns
                     .iter()
-                    .map(|c| (c.name.clone(), InferredViewColType::Known(c.col_type)))
+                    .map(|c| (c.name.clone(), ExprResultType::Known(c.col_type)))
                     .collect()
             } else {
                 Vec::new()
@@ -332,7 +292,7 @@ fn bind_table_factor_scope(
 
 fn bind_twj_scope(
     twj: &sqlparser::ast::TableWithJoins,
-    local_ctes: &BTreeMap<String, Vec<(String, InferredViewColType)>>,
+    local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
     out: &mut Vec<ScopedViewRelation>,
@@ -345,263 +305,60 @@ fn bind_twj_scope(
 
 fn infer_expr_type(
     expr: &sqlparser::ast::Expr,
-    local_ctes: &BTreeMap<String, Vec<(String, InferredViewColType)>>,
+    local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
-) -> InferredViewColType {
-    use sqlparser::ast::{
-        BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value,
-    };
-    match expr {
-        Expr::Identifier(ident) => {
-            for rel in scope {
-                if let Some((_, ty)) = rel
+) -> ExprResultType {
+    infer_result_type(
+        expr,
+        crate::SqlDialectKind::Sqlite,
+        &|idents| {
+            let Some((column, prefix)) = idents.split_last() else {
+                return ExprResultType::Unknown;
+            };
+            for relation in scope {
+                if prefix.last().is_some_and(|qualifier| {
+                    !relation
+                        .qualifier
+                        .as_ref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&qualifier.value))
+                }) {
+                    continue;
+                }
+                if let Some((_, ty)) = relation
                     .columns
                     .iter()
-                    .find(|(c, _)| c.eq_ignore_ascii_case(&ident.value))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&column.value))
                 {
                     return *ty;
                 }
             }
-            if ident.quote_style.is_none()
+            if prefix.is_empty()
+                && column.quote_style.is_none()
                 && matches!(
-                    ident.value.to_ascii_lowercase().as_str(),
+                    column.value.to_ascii_lowercase().as_str(),
                     "rowid" | "oid" | "_rowid_"
                 )
             {
-                return InferredViewColType::Known(CanonicalSqlType::Integer);
+                ExprResultType::Known(CanonicalSqlType::Integer)
+            } else {
+                ExprResultType::Unknown
             }
-            InferredViewColType::Unknown
-        }
-        Expr::CompoundIdentifier(idents) => {
-            let Some(col_ident) = idents.last() else {
-                return InferredViewColType::Unknown;
-            };
-            if idents.len() >= 2 {
-                let qual = idents[idents.len() - 2].value.to_ascii_lowercase();
-                for rel in scope {
-                    if rel.qualifier.as_deref() == Some(qual.as_str()) {
-                        if let Some((_, ty)) = rel
-                            .columns
-                            .iter()
-                            .find(|(c, _)| c.eq_ignore_ascii_case(&col_ident.value))
-                        {
-                            return *ty;
-                        }
-                    }
-                }
-            }
-            InferredViewColType::Unknown
-        }
-        Expr::Value(val) => match val {
-            Value::Null => InferredViewColType::NullLiteral,
-            Value::Boolean(_) => InferredViewColType::Known(normalize_sql_type_name("BOOLEAN")),
-            Value::Number(num_str, _) => {
-                if num_str.contains('.') || num_str.contains('e') || num_str.contains('E') {
-                    InferredViewColType::Known(normalize_sql_type_name("REAL"))
-                } else {
-                    InferredViewColType::Known(normalize_sql_type_name("INTEGER"))
-                }
-            }
-            Value::HexStringLiteral(_) => {
-                InferredViewColType::Known(normalize_sql_type_name("BLOB"))
-            }
-            Value::SingleQuotedString(_)
-            | Value::DoubleQuotedString(_)
-            | Value::EscapedStringLiteral(_)
-            | Value::UnicodeStringLiteral(_)
-            | Value::NationalStringLiteral(_)
-            | Value::DollarQuotedString(_)
-            | Value::TripleSingleQuotedString(_)
-            | Value::TripleDoubleQuotedString(_)
-            | Value::SingleQuotedByteStringLiteral(_)
-            | Value::DoubleQuotedByteStringLiteral(_)
-            | Value::TripleSingleQuotedByteStringLiteral(_)
-            | Value::TripleDoubleQuotedByteStringLiteral(_)
-            | Value::SingleQuotedRawStringLiteral(_)
-            | Value::DoubleQuotedRawStringLiteral(_)
-            | Value::TripleSingleQuotedRawStringLiteral(_)
-            | Value::TripleDoubleQuotedRawStringLiteral(_)
-            | Value::Placeholder(_) => InferredViewColType::Known(normalize_sql_type_name("TEXT")),
         },
-        Expr::Cast { data_type, .. } => {
-            InferredViewColType::Known(normalize_sql_type_name(&data_type.to_string()))
-        }
-        Expr::Nested(inner) => infer_expr_type(inner, local_ctes, scope, known_schemas),
-        Expr::UnaryOp { op, expr: inner } => match op {
-            UnaryOperator::Plus => infer_expr_type(inner, local_ctes, scope, known_schemas),
-            UnaryOperator::Minus => {
-                match infer_expr_type(inner, local_ctes, scope, known_schemas) {
-                    InferredViewColType::Known(CanonicalSqlType::Real) => {
-                        InferredViewColType::Known(CanonicalSqlType::Real)
-                    }
-                    InferredViewColType::NullLiteral => InferredViewColType::NullLiteral,
-                    InferredViewColType::Known(_) | InferredViewColType::Unknown => {
-                        InferredViewColType::Known(CanonicalSqlType::Integer)
-                    }
-                }
-            }
-            UnaryOperator::Not => InferredViewColType::Known(CanonicalSqlType::Boolean),
-            UnaryOperator::PGBitwiseNot => InferredViewColType::Known(CanonicalSqlType::Integer),
-            _ => InferredViewColType::Unknown,
-        },
-        Expr::BinaryOp { left, op, right } => match op {
-            BinaryOperator::StringConcat => InferredViewColType::Known(CanonicalSqlType::Text),
-            BinaryOperator::Plus
-            | BinaryOperator::Minus
-            | BinaryOperator::Multiply
-            | BinaryOperator::Divide
-            | BinaryOperator::Modulo => {
-                let lt = infer_expr_type(left, local_ctes, scope, known_schemas);
-                let rt = infer_expr_type(right, local_ctes, scope, known_schemas);
-                if matches!(lt, InferredViewColType::Known(CanonicalSqlType::Real))
-                    || matches!(rt, InferredViewColType::Known(CanonicalSqlType::Real))
-                {
-                    InferredViewColType::Known(CanonicalSqlType::Real)
-                } else {
-                    InferredViewColType::Known(CanonicalSqlType::Integer)
-                }
-            }
-            BinaryOperator::BitwiseOr
-            | BinaryOperator::BitwiseAnd
-            | BinaryOperator::BitwiseXor
-            | BinaryOperator::PGBitwiseShiftLeft
-            | BinaryOperator::PGBitwiseShiftRight => {
-                InferredViewColType::Known(CanonicalSqlType::Integer)
-            }
-            BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-            | BinaryOperator::Spaceship
-            | BinaryOperator::And
-            | BinaryOperator::Or
-            | BinaryOperator::Xor => InferredViewColType::Known(CanonicalSqlType::Boolean),
-            _ => InferredViewColType::Unknown,
-        },
-        Expr::IsNull(_)
-        | Expr::IsNotNull(_)
-        | Expr::IsTrue(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsNotFalse(_)
-        | Expr::IsUnknown(_)
-        | Expr::IsNotUnknown(_)
-        | Expr::IsDistinctFrom(_, _)
-        | Expr::IsNotDistinctFrom(_, _)
-        | Expr::InList { .. }
-        | Expr::InSubquery { .. }
-        | Expr::InUnnest { .. }
-        | Expr::Between { .. }
-        | Expr::Exists { .. }
-        | Expr::Like { .. }
-        | Expr::ILike { .. }
-        | Expr::SimilarTo { .. }
-        | Expr::RLike { .. } => InferredViewColType::Known(CanonicalSqlType::Boolean),
-        Expr::Case {
-            results,
-            else_result,
-            ..
-        } => widen_non_null_types(
-            results
-                .iter()
-                .chain(else_result.as_deref())
-                .map(|arm| infer_expr_type(arm, local_ctes, scope, known_schemas)),
-        ),
-        Expr::Subquery(subquery) => {
-            infer_query_projection(subquery, local_ctes, scope, known_schemas)
+        &|query| {
+            infer_query_projection(query, local_ctes, scope, known_schemas)
                 .and_then(|cols| cols.first().map(|(_, ty)| *ty))
-                .unwrap_or(InferredViewColType::Unknown)
-        }
-        Expr::Trim { .. } | Expr::Substring { .. } | Expr::Overlay { .. } => {
-            InferredViewColType::Known(CanonicalSqlType::Text)
-        }
-        Expr::Position { .. } | Expr::Extract { .. } => {
-            InferredViewColType::Known(CanonicalSqlType::Integer)
-        }
-        Expr::Ceil { .. } | Expr::Floor { .. } => {
-            InferredViewColType::Known(CanonicalSqlType::Real)
-        }
-        Expr::Function(func) => {
-            let Some(fn_ident) = func.name.0.last() else {
-                return InferredViewColType::Unknown;
-            };
-            let fn_upper = fn_ident.value.to_ascii_uppercase();
-            let arg_exprs: Vec<&Expr> = match &func.args {
-                FunctionArguments::List(list) => list
-                    .args
-                    .iter()
-                    .filter_map(|arg| match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(e),
-                            ..
-                        } => Some(e),
-                        FunctionArg::Unnamed(
-                            FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
-                        )
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
-                            ..
-                        } => None,
-                    })
-                    .collect(),
-                FunctionArguments::None | FunctionArguments::Subquery(_) => Vec::new(),
-            };
-            match fn_upper.as_str() {
-                "COUNT" | "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
-                | "INSTR" | "SIGN" | "UNICODE" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
-                | "RANDOM" => InferredViewColType::Known(CanonicalSqlType::Integer),
-                "AVG" | "TOTAL" | "ROUND" | "JULIANDAY" => {
-                    InferredViewColType::Known(CanonicalSqlType::Real)
-                }
-                "SUM" => {
-                    let arg_ty = arg_exprs
-                        .first()
-                        .map(|e| infer_expr_type(e, local_ctes, scope, known_schemas))
-                        .unwrap_or(InferredViewColType::Unknown);
-                    if matches!(arg_ty, InferredViewColType::Known(CanonicalSqlType::Real)) {
-                        InferredViewColType::Known(CanonicalSqlType::Real)
-                    } else {
-                        InferredViewColType::Known(CanonicalSqlType::Integer)
-                    }
-                }
-                "COALESCE" | "IFNULL" | "NVL" | "NULLIF" | "MIN" | "MAX" | "ABS" => {
-                    widen_non_null_types(
-                        arg_exprs
-                            .iter()
-                            .map(|e| infer_expr_type(e, local_ctes, scope, known_schemas)),
-                    )
-                }
-                "IIF" => widen_non_null_types(
-                    arg_exprs
-                        .iter()
-                        .skip(1)
-                        .map(|e| infer_expr_type(e, local_ctes, scope, known_schemas)),
-                ),
-                "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING"
-                | "REPLACE" | "PRINTF" | "FORMAT" | "HEX" | "QUOTE" | "CHAR" | "GROUP_CONCAT"
-                | "CONCAT" | "CONCAT_WS" | "TYPEOF" => {
-                    InferredViewColType::Known(CanonicalSqlType::Text)
-                }
-                "ZEROBLOB" | "RANDOMBLOB" | "UNHEX" => {
-                    InferredViewColType::Known(CanonicalSqlType::Blob)
-                }
-                _ => InferredViewColType::Unknown,
-            }
-        }
-        _ => InferredViewColType::Unknown,
-    }
+                .unwrap_or(ExprResultType::Unknown)
+        },
+    )
 }
 
 fn infer_set_expr_projection(
     set_expr: &sqlparser::ast::SetExpr,
-    local_ctes: &BTreeMap<String, Vec<(String, InferredViewColType)>>,
+    local_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
-) -> Option<Vec<(String, InferredViewColType)>> {
+) -> Option<Vec<(String, ExprResultType)>> {
     use sqlparser::ast::{Expr, SelectItem, SetExpr};
     match set_expr {
         SetExpr::Select(sel) => {
@@ -675,7 +432,7 @@ fn infer_set_expr_projection(
         SetExpr::Values(values) => {
             let first = values.rows.first()?;
             let arity = first.len();
-            let mut cols: Vec<Vec<InferredViewColType>> = vec![Vec::new(); arity];
+            let mut cols: Vec<Vec<ExprResultType>> = vec![Vec::new(); arity];
             for row in &values.rows {
                 if row.len() != arity {
                     return None;
@@ -708,7 +465,7 @@ fn infer_set_expr_projection(
             Some(
                 sc.columns
                     .iter()
-                    .map(|c| (c.name.clone(), InferredViewColType::Known(c.col_type)))
+                    .map(|c| (c.name.clone(), ExprResultType::Known(c.col_type)))
                     .collect(),
             )
         }
@@ -718,10 +475,10 @@ fn infer_set_expr_projection(
 
 fn infer_query_projection(
     query: &sqlparser::ast::Query,
-    outer_ctes: &BTreeMap<String, Vec<(String, InferredViewColType)>>,
+    outer_ctes: &BTreeMap<String, Vec<(String, ExprResultType)>>,
     outer_scope: &[ScopedViewRelation],
     known_schemas: &BTreeMap<String, TableSchema>,
-) -> Option<Vec<(String, InferredViewColType)>> {
+) -> Option<Vec<(String, ExprResultType)>> {
     let mut local_ctes = outer_ctes.clone();
     if let Some(with) = &query.with {
         for _pass in 0..2 {
@@ -754,8 +511,8 @@ pub(super) fn infer_sqlite_view_column_types_from_ddl(
                 projected
                     .into_iter()
                     .map(|(_, ty)| match ty {
-                        InferredViewColType::Known(c) => Some(c),
-                        InferredViewColType::NullLiteral | InferredViewColType::Unknown => None,
+                        ExprResultType::Known(c) => Some(c),
+                        ExprResultType::NullLiteral | ExprResultType::Unknown => None,
                     })
                     .collect(),
             );

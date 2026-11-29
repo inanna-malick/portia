@@ -22,6 +22,7 @@ use crate::backend::SqlDialectKind;
 use crate::TableName;
 
 pub use dml_binder::extract_dml_literal_write_relations;
+pub(crate) use expr_binder::{infer_result_type, widen_non_null_types, ExprResultType};
 pub use query_binder::bind_query_ast;
 pub use types::{
     BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck,

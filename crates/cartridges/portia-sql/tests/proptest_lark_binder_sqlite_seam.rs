@@ -160,6 +160,100 @@ fn analytical_read_dialect_functions() {
     }
 }
 
+#[test]
+fn analytical_read_postgres_checks_resolved_alias_and_window_types() {
+    use portia_sql::ReadGrammarTier::{AnalyticalWithCteAndAliases, StrictContextFree};
+    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    let pg = SqlDialectKind::Postgres;
+    let analytical = analytical_read_verifier(&schemas, pg, AnalyticalWithCteAndAliases);
+    let strict = analytical_read_verifier(&schemas, pg, StrictContextFree);
+    for sql in [
+        "SELECT DATE(accounts.is_active) FROM accounts;",
+        "SELECT DATE_TRUNC('day', is_active) FROM accounts;",
+        "SELECT EXTRACT(YEAR FROM is_active) FROM accounts;",
+    ] {
+        assert!(
+            !strict.verify_string_greedy(sql).unwrap().is_accepted(),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(a.is_active) OVER () FROM accounts a WHERE a.is_active;",
+        "WITH q AS (SELECT a.is_active AS flag, a.acct_id FROM accounts AS a) SELECT SUM(q.acct_id) OVER () FROM q WHERE q.flag;",
+        "WITH q AS (SELECT CASE WHEN a.is_active THEN 1 ELSE 0 END AS n FROM accounts a), r AS (SELECT q.n FROM q) SELECT AVG(r.n) OVER () FROM r;",
+        "WITH q AS (SELECT CURRENT_TIMESTAMP AS observed FROM accounts) SELECT DATE_TRUNC('day', q.observed) FROM q;",
+    ] {
+        assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
+        assert!(matches!(bind_sql_for_dialect(sql, pg, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
+    }
+    for (sql, context) in [
+        ("SELECT SUM(a.is_active) OVER () FROM accounts a;", "SUM"),
+        ("SELECT DATE_TRUNC('day', a.is_active) FROM accounts a;", "DATE_TRUNC"),
+        ("SELECT a.acct_id FROM accounts a WHERE a.acct_id;", "WHERE"),
+        ("WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;", "AVG"),
+        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN TRUE ELSE FALSE END AS flag FROM accounts a) SELECT SUM(q.flag) OVER () FROM q;", "SUM"),
+        ("WITH q AS (SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS flag FROM accounts a) SELECT DATE(q.flag) FROM q;", "DATE"),
+        ("WITH q AS (SELECT COUNT(*) AS n FROM accounts) SELECT q.n FROM q WHERE q.n;", "WHERE"),
+        ("SELECT a.acct_id FROM accounts a WHERE a.is_active = a.acct_id;", "="),
+        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN a.is_active ELSE 0 END AS flag FROM accounts a) SELECT q.flag FROM q;", "CASE result"),
+    ] {
+        assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
+        let err = bind_sql_for_dialect(sql, pg, Some(&schemas)).unwrap_err();
+        assert!(matches!(err, portia_sql::SqlBindError::Schema(ref msg) if msg.contains(context) && msg.contains("BOOLEAN")), "{sql}: {err}");
+    }
+    for sql in [
+        "SELECT SUM(a.is_active) OVER () FROM accounts a;",
+        "WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;",
+    ] {
+        bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+        sqlite
+            .query_readonly(sql, SqlQueryBudget::default(), None)
+            .unwrap();
+    }
+}
+
+#[test]
+fn analytical_read_sqlite_reachable_ctes_and_lexical_names() {
+    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    let bind = |sql| bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
+    for sql in [
+        "WITH a AS (WITH unused AS (SELECT b.acct_id FROM b) SELECT acct_id FROM accounts), b AS (SELECT acct_id FROM a) SELECT acct_id FROM b ORDER BY acct_id;",
+        "WITH a AS (WITH used AS (SELECT b.acct_id FROM b) SELECT used.acct_id FROM used), b AS (SELECT acct_id FROM accounts) SELECT a.acct_id FROM a ORDER BY a.acct_id;",
+        "WITH q AS (SELECT ev_id FROM events), r AS (WITH q AS (SELECT acct_id FROM accounts) SELECT acct_id FROM q) SELECT acct_id FROM r ORDER BY acct_id;",
+    ] {
+        bind(sql).unwrap();
+        let rows = sqlite.query_readonly(sql, SqlQueryBudget::default(), None).unwrap().rows;
+        assert_eq!(serde_json::json!(rows), serde_json::json!([[1], [2]]), "{sql}");
+    }
+    for (sql, detail) in [
+        ("WITH q AS (SELECT acct_id FROM accounts), \"Q\" AS (SELECT ev_id FROM events) SELECT * FROM q;", "Duplicate CTE"),
+        ("WITH a AS (WITH used AS (SELECT b.missing FROM b) SELECT * FROM used), b AS (SELECT acct_id FROM accounts) SELECT * FROM a;", "missing"),
+    ] {
+        assert!(matches!(bind(sql), Err(portia_sql::SqlBindError::Schema(msg)) if msg.contains(detail)), "{sql}");
+        assert!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn analytical_read_sqlite_view_result_types() {
+    let (sqlite, _) = setup_fixture(SchemaProfile::GuardedMixed);
+    sqlite.execute_raw_setup("CREATE VIEW flags AS SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS previous_flag, CASE WHEN a.acct_id > 0 THEN a.is_active END AS flag, DATE('2025-01-01') AS day_text FROM accounts a;").unwrap();
+    let schemas = sqlite.discover_schemas().unwrap();
+    let view = schemas
+        .iter()
+        .find(|table| table.table_name == "flags")
+        .unwrap();
+    let types: Vec<_> = view.columns.iter().map(|col| col.col_type).collect();
+    assert_eq!(
+        types,
+        [
+            CanonicalSqlType::Boolean,
+            CanonicalSqlType::Boolean,
+            CanonicalSqlType::Text
+        ]
+    );
+}
+
 fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choice: usize) -> String {
     let s_lit = ["''", "'O''Reilly'", "'OPEN'", "'alpha'"][str_choice % 4];
     match profile {

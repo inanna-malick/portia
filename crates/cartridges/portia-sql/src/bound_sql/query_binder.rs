@@ -95,7 +95,9 @@ impl<'a> QueryBinder<'a> {
                 let (_, (_, right_arity)) = self.bind_set_expr(right, env, acc)?;
                 for ((_, origins), (_, other)) in output_origins.iter_mut().zip(&acc.output_origins)
                 {
-                    origins.extend(other.iter().cloned());
+                    origins.origins.extend(other.origins.iter().cloned());
+                    origins.result_type =
+                        super::widen_non_null_types([origins.result_type, other.result_type]);
                 }
                 acc.output_origins = output_origins;
                 if let (true, Some(l_n), Some(r_n)) =
@@ -160,6 +162,7 @@ impl<'a> QueryBinder<'a> {
                 if tbl.schema_name.is_none() {
                     if let Some(&cte_id) = env.ctes.get(&resolved) {
                         acc.referenced_cte_ids.insert(cte_id);
+                        acc.output_origins = self.cte_defs[cte_id].output_origins.clone();
                         return Ok((
                             None,
                             (self.cte_output_cols.get(cte_id).cloned().flatten(), None),
@@ -176,6 +179,8 @@ impl<'a> QueryBinder<'a> {
                             "Unknown table `{tbl_name}` in TABLE query"
                         )));
                     };
+                    acc.output_origins =
+                        super::scope_cols::BoundRelationCols::Physical(sc).outputs(self.dialect);
                     out_cols = Some(
                         sc.columns
                             .iter()
@@ -220,7 +225,14 @@ impl<'a> QueryBinder<'a> {
         if let Some(with) = with {
             let base_id = self.cte_defs.len();
             let mut cte_meta = Vec::with_capacity(with.cte_tables.len());
+            let mut local_names = BTreeSet::new();
             for (offset, cte) in with.cte_tables.iter().enumerate() {
+                let name = TableName::from_ast_ident(&cte.alias.name, self.dialect);
+                if !local_names.insert(name.clone()) {
+                    return Err(SqlBindError::Schema(format!(
+                        "Duplicate CTE name `{name}` in WITH list"
+                    )));
+                }
                 if self.schemas.is_some() {
                     ensure_ident_not_unquoted_reserved(&cte.alias.name, self.dialect, "WITH CTE")?;
                     for col in &cte.alias.columns {
@@ -240,7 +252,7 @@ impl<'a> QueryBinder<'a> {
                 });
                 cte_meta.push((
                     base_id + offset,
-                    TableName::from_ast_ident(&cte.alias.name, self.dialect),
+                    name,
                     cte.query.as_ref(),
                     explicit_cols,
                     &cte.alias.columns,
@@ -289,12 +301,22 @@ impl<'a> QueryBinder<'a> {
                 let nested_start = self.cte_defs.len();
                 self.bind_cte_body(cte_id, cte_query, cte_env, names)?;
                 if self.dialect == SqlDialectKind::Sqlite && self.schemas.is_some() {
-                    let dependencies: BTreeSet<_> = std::iter::once(&self.cte_defs[cte_id])
-                        .chain(&self.cte_defs[nested_start..])
-                        .flat_map(|scope| scope.referenced_cte_ids.range(base_id..sibling_end))
+                    let mut dependencies = BTreeSet::new();
+                    let mut stack: Vec<_> = self.cte_defs[cte_id]
+                        .referenced_cte_ids
+                        .iter()
                         .copied()
-                        .filter(|id| *id > cte_id || pending.contains_key(id))
                         .collect();
+                    let mut visited = BTreeSet::new();
+                    while let Some(id) = stack.pop() {
+                        if id >= nested_start && visited.insert(id) {
+                            stack.extend(&self.cte_defs[id].referenced_cte_ids);
+                        } else if (base_id..sibling_end).contains(&id)
+                            && (id > cte_id || pending.contains_key(&id))
+                        {
+                            dependencies.insert(id);
+                        }
+                    }
                     if !dependencies.is_empty() {
                         pending.insert(cte_id, (dependencies, inner_ctes));
                     }

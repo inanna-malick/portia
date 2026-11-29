@@ -166,17 +166,17 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     let has_text = typing.text_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
+    let measure = match (has_bool, has_arith_col) {
+        (true, true) => format!("( {p}non_num_add | {p}col_ref )"),
+        (true, false) => format!("{p}non_num_add"),
+        (false, _) => format!("{p}expr"),
+    };
     let date_funcs = if include_proj {
-        format!(" | temporal_prefix {p}expr \")\" | json_open {p}expr \",\" json_key \")\"")
+        format!(" | temporal_prefix {measure} \")\" | json_open {p}expr \",\" json_key \")\"")
     } else {
         String::new()
     };
     if include_proj && !allow_agg {
-        let measure = match (has_bool, has_arith_col) {
-            (true, true) => format!("( {p}non_num_add | {p}col_ref )"),
-            (true, false) => format!("{p}non_num_add"),
-            (false, _) => format!("{p}expr"),
-        };
         let _ = writeln!(out, concat!(
             "{p}select_value: {p}proj_expr | {p}window\n",
             "{p}window: RANKING_CALL K_OVER {p}win_rank_order \")\" | {p}win_call K_OVER ( {p}win_rank_order | {p}win_part )? \")\"\n",

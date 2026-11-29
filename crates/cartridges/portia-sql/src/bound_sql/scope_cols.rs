@@ -10,11 +10,17 @@ use crate::backend::SqlDialectKind;
 use crate::grammar_trie::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
 use crate::TableName;
 
-use super::SqlBindError;
+use super::{ExprResultType, SqlBindError};
 
 pub(super) type ColumnOrigin = (TableName, Option<String>);
 /// Ordered output names and their physical origins (multiple arms for a compound query).
-pub(super) type OutputOrigins = Vec<(String, BTreeSet<ColumnOrigin>)>;
+pub(super) type OutputOrigins = Vec<(String, ColumnOutput)>;
+
+#[derive(Debug, Clone)]
+pub(super) struct ColumnOutput {
+    pub(super) origins: BTreeSet<ColumnOrigin>,
+    pub(super) result_type: ExprResultType,
+}
 
 /// Algebraic column provenance of an in-scope relation (`FROM` table, CTE, or derived subquery).
 #[derive(Debug, Clone)]
@@ -28,7 +34,16 @@ pub(super) enum BoundRelationCols<'a> {
 }
 
 impl<'a> BoundRelationCols<'a> {
-    pub(super) fn output_origins(&self, dialect: SqlDialectKind) -> OutputOrigins {
+    pub(super) fn output_origins(
+        &self,
+        dialect: SqlDialectKind,
+    ) -> impl Iterator<Item = (String, BTreeSet<ColumnOrigin>)> {
+        self.outputs(dialect)
+            .into_iter()
+            .map(|(name, output)| (name, output.origins))
+    }
+
+    pub(super) fn outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
         match self {
             Self::Physical(sc) => sc
                 .columns
@@ -37,10 +52,13 @@ impl<'a> BoundRelationCols<'a> {
                     let name = normalize_schema_column_name(&c.name, dialect);
                     (
                         name.clone(),
-                        BTreeSet::from([(
-                            TableName::for_dialect(&sc.table_name, dialect),
-                            Some(name),
-                        )]),
+                        ColumnOutput {
+                            origins: BTreeSet::from([(
+                                TableName::for_dialect(&sc.table_name, dialect),
+                                Some(name),
+                            )]),
+                            result_type: ExprResultType::Known(c.col_type),
+                        },
                     )
                 })
                 .collect(),
@@ -220,10 +238,44 @@ pub(super) fn resolved_column(
         )]);
     }
     rel.output_origins(dialect)
-        .into_iter()
         .filter(|(n, _)| *n == name)
         .flat_map(|(_, origins)| origins)
         .collect()
+}
+
+pub(super) fn scoped_column_type(
+    idents: &[Ident],
+    dialect: SqlDialectKind,
+    scope: &[(TableName, BoundRelationCols<'_>)],
+) -> ExprResultType {
+    let Some((column, prefix)) = idents.split_last() else {
+        return ExprResultType::Unknown;
+    };
+    let qualifier = prefix
+        .last()
+        .map(|ident| TableName::from_ast_ident(ident, dialect));
+    let name = normalize_column_ident(column, dialect);
+    let Some((_, relation)) = scope.iter().find(|(alias, rel)| {
+        qualifier
+            .as_ref()
+            .map_or_else(|| rel.matches_column(column, dialect), |qual| qual == alias)
+    }) else {
+        return ExprResultType::Unknown;
+    };
+    match relation {
+        BoundRelationCols::Physical(schema) => schema
+            .columns
+            .iter()
+            .find(|col| normalize_schema_column_name(&col.name, dialect) == name)
+            .map_or(ExprResultType::Unknown, |col| {
+                ExprResultType::Known(col.col_type)
+            }),
+        BoundRelationCols::DerivedCols(_, outputs) => outputs
+            .iter()
+            .find(|(col, _)| col == &name)
+            .map_or(ExprResultType::Unknown, |(_, output)| output.result_type),
+        BoundRelationCols::OpaqueDerived => ExprResultType::Unknown,
+    }
 }
 
 pub(super) fn validate_column_ref_in_scope(

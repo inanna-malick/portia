@@ -204,12 +204,7 @@ impl<'a> QueryBinder<'a> {
                     };
                     let physical = BoundRelationCols::Physical(sc);
                     let rel_cols = if explicit_cols.is_some() {
-                        derived_columns(
-                            explicit_cols,
-                            physical.output_origins(dialect),
-                            alias,
-                            dialect,
-                        )
+                        derived_columns(explicit_cols, physical.outputs(dialect), alias, dialect)
                     } else {
                         physical
                     };
@@ -345,7 +340,14 @@ impl<'a> QueryBinder<'a> {
                             )
                         }
                     });
-                    output_origins.push((name, origins));
+                    let result_type = self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
+                    output_origins.push((
+                        name,
+                        super::scope_cols::ColumnOutput {
+                            origins,
+                            result_type,
+                        },
+                    ));
                 }
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
                     let qualifier = match item {
@@ -356,7 +358,7 @@ impl<'a> QueryBinder<'a> {
                     };
                     for (name, rel) in &combined_scope[..local_from_len] {
                         if qualifier.as_ref().is_none_or(|q| q == name) {
-                            output_origins.extend(rel.output_origins(self.dialect));
+                            output_origins.extend(rel.outputs(self.dialect));
                         }
                     }
                 }
@@ -378,9 +380,8 @@ impl<'a> QueryBinder<'a> {
                         }
                         _ => derived_out_cols = None,
                     }
-                    self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
-                SelectItem::ExprWithAlias { expr, alias } => {
+                SelectItem::ExprWithAlias { alias, .. } => {
                     out_arity = out_arity.and_then(|n| n.checked_add(1));
                     if check_cols {
                         ensure_ident_not_unquoted_reserved(alias, self.dialect, "SELECT alias")?;
@@ -390,7 +391,6 @@ impl<'a> QueryBinder<'a> {
                     if let Some(cols) = &mut derived_out_cols {
                         cols.insert(norm_alias);
                     }
-                    self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
                 SelectItem::QualifiedWildcard(obj_name, _) => {
                     if check_cols {
