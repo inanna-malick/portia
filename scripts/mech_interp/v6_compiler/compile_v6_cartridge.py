@@ -449,30 +449,9 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     manifest = full["manifest"]
     core_tgt_count = len((manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(target_layer), []))
 
-    synthetic: dict[str, torch.Tensor] = {}
-    ml1, obs, recv, eye, m1_metrics = compile_machine1_cgs2_and_cardinality_organ(
-        meta, tensors, manifest, target_layer=target_layer, model=model, tokenizer=tokenizer, guard_rows=synthetic
-    )
-    obs = add_machine_entries(manifest, "Prefill:ToolObs", ml1, obs)
-    recv = add_machine_entries(manifest, "OrientTrunk", ml1, recv)
-    eye = add_machine_entries(manifest, "OrientTrunk", target_layer, eye)
-
-    bridge_cfg = plan.get("relational_epistemic_bridge") or {}
-    rank_r = int(bridge_cfg.get("rank_r", 4))
-    full_from_pos0 = bool(bridge_cfg.get("full_select_span_from_pos0", True))
-    ml2, s2_key, s2_qry, s2_metrics, _s2_rec = harvest_and_compile_full_select_relational_bridge(
-        meta, tensors, manifest, target_layer=target_layer, rank_r=rank_r, full_select_from_pos0=full_from_pos0,
-        model=model, tokenizer=tokenizer, guard_rows=synthetic,
-    )
-    add_machine_entries(manifest, "Prefill:ToolObs", ml2, s2_key)
-    add_machine_entries(manifest, "ModePayload:Read", ml2, s2_qry)
-    print(
-        f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
-        f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",
-        flush=True,
-    )
-
-    # Station S3: Leave-one-organ-out ablation on auxiliary `OrientTrunk` organs
+    # Causal Stage A (`aux_layer` L15/L19/L23): Run Station S3 leave-one-organ-out ablation BEFORE fitting
+    # downstream `Station S2` (`L18/L26`) or `Machine-1` (`L21/L29` + `L22/L30`) so downstream organs see
+    # the exact final pruned upstream activations (`f_aux >=> f_S2 >=> f_M1`).
     orient_slices = build_orient_ablation_slices(manifest, aux_layer, target_layer, core_tgt_count)
     ablation_rep: OrganAblationReport = evaluate_and_prune_organ_slices(
         manifest, meta, tensors, traj_ids, guard, orient_slices, model=model
@@ -484,6 +463,31 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         f"bleed {ablation_rep.baseline_max_bleed_l2:.3f} -> {ablation_rep.pruned_max_bleed_l2:.3f}",
         flush=True,
     )
+
+    # Causal Stage B (`ml2 = gqa_l - 1` = L18/L26 < `ml1` = L21/L29): Fit Station S2 full-`SELECT` NoPE bridge
+    synthetic: dict[str, torch.Tensor] = {}
+    bridge_cfg = plan.get("relational_epistemic_bridge") or {}
+    rank_r = int(bridge_cfg.get("rank_r", 4))
+    full_from_pos0 = bool(bridge_cfg.get("full_select_span_from_pos0", True))
+    ml2, s2_key, s2_qry, s2_metrics, _s2_rec = harvest_and_compile_full_select_relational_bridge(
+        meta, tensors, pruned_manifest, target_layer=target_layer, rank_r=rank_r, full_select_from_pos0=full_from_pos0,
+        model=model, tokenizer=tokenizer, guard_rows=synthetic,
+    )
+    add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml2, s2_key)
+    add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry)
+    print(
+        f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
+        f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",
+        flush=True,
+    )
+
+    # Causal Stage C (`ml1` = L21/L29 + `target_layer` = L22/L30): Fit Machine-1 with pruned `aux_layer` & `S2` mounted!
+    ml1, obs, recv, eye, m1_metrics = compile_machine1_cgs2_and_cardinality_organ(
+        meta, tensors, pruned_manifest, target_layer=target_layer, model=model, tokenizer=tokenizer, guard_rows=synthetic
+    )
+    obs = add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml1, obs)
+    recv = add_machine_entries(pruned_manifest, "OrientTrunk", ml1, recv)
+    eye = add_machine_entries(pruned_manifest, "OrientTrunk", target_layer, eye)
 
     deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
     m1_metrics.update(
