@@ -1,7 +1,8 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 use crate::compile::{
-    compile_cartridge_for_target, compile_model_source, emit_plan_for_model, TargetReadoutPolicy,
+    check_plan_destination, compile_cartridge_for_target, compile_model_source,
+    emit_plan_for_model, TargetReadoutPolicy,
 };
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
@@ -172,6 +173,9 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
         }
         let plan = match input {
             Some(path) => {
+                if tokenizer.is_some() {
+                    check_plan_destination(out_json, None, tokenizer.as_deref())?;
+                }
                 portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(path, out_json)?
             }
             None => emit_plan_for_model(

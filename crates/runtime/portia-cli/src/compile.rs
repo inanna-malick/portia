@@ -115,9 +115,20 @@ pub(crate) fn emit_plan_for_model(
             .with_context(|| {
             format!("invalid snapshot for compile --model {id}; {COMPILE_MODEL_HELP}")
         })?;
-        let model_type = config.model_type.as_deref().unwrap_or_default();
-        ensure!(["qwen3_5", "qwen3_5_text"].iter().any(|kind| model_type.eq_ignore_ascii_case(kind)),
-            "snapshot model_type {model_type:?} is not a supported dense Qwen3.5 architecture; {COMPILE_MODEL_HELP}");
+        let config_path = path.as_path().join("config.json");
+        let raw: serde_json::Value = serde_json::from_reader(fs::File::open(&config_path)?)
+            .with_context(|| format!("reading model types from {}", config_path.display()))?;
+        if let Some(tag) = raw.pointer("/text_config/model_type") {
+            ensure!(
+                tag.as_str().is_some_and(|kind| !kind.trim().is_empty()),
+                "text_config.model_type must be a nonempty string; {COMPILE_MODEL_HELP}"
+            );
+        }
+        let declarations = crate::model_identity::provenance::extract_raw_config_model_types(&raw);
+        for model_type in declarations.iter().chain(&config.model_type) {
+            ensure!(["qwen3_5", "qwen3_5_text"].iter().any(|kind| model_type.eq_ignore_ascii_case(kind)),
+                "snapshot model_type {model_type:?} is not a supported dense Qwen3.5 architecture; {COMPILE_MODEL_HELP}");
+        }
         let geometry = (
             config.num_hidden_layers,
             config.d_model,
@@ -137,7 +148,7 @@ pub(crate) fn emit_plan_for_model(
     Ok(plan)
 }
 
-fn check_plan_destination(
+pub(crate) fn check_plan_destination(
     out: &Path,
     snapshot: Option<&Path>,
     tokenizer: Option<&Path>,

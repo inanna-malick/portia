@@ -60,7 +60,9 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().to_str().unwrap();
     let out = dir.path().join("plan.json");
-    std::fs::write(dir.path().join("config.json"), DENSE_4B).unwrap();
+    let mut dense: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
+    dense["text_config"]["model_type"] = "qwen3_5_text".into();
+    std::fs::write(dir.path().join("config.json"), dense.to_string()).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
     run_compile(&out, &["--emit-circuit-plan", "--model", snapshot]).unwrap();
     let local = std::fs::read(&out).unwrap();
@@ -79,11 +81,17 @@ fn standalone_invalid_snapshot_does_not_replace_plan() {
     mismatch["text_config"] =
         serde_json::json!({"hidden_size":2048,"num_hidden_layers":24,"intermediate_size":6144});
     let moe = |kind: &str| serde_json::from_str(&DENSE_4B.replace("qwen3_5", kind)).unwrap();
+    let mut contradictory: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
+    contradictory["text_config"]["model_type"] = "qwen3_5_moe_text".into();
+    let mut malformed = contradictory.clone();
+    malformed["text_config"]["model_type"] = serde_json::Value::Null;
     for (config, reason) in [
         (label, "model_type"),
         (mismatch, "geometry"),
         (moe("qwen3_5_moe"), "qwen3_5_moe"),
         (moe("qwen3_5_moe_text"), "qwen3_5_moe_text"),
+        (contradictory, "qwen3_5_moe_text"),
+        (malformed, "text_config.model_type"),
     ] {
         std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         let err = run_compile(
@@ -215,6 +223,35 @@ fn compile_plan_from_capture_preserves_geometry() {
         let baseline = std::fs::read(&expected).unwrap();
         run_compile(&out, &flags).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    fs::write(&capture, r#"{"activations":{"6":[[0.25,0.5]]}}"#).unwrap();
+    let tokenizer = dir.path().join("tokenizer.json");
+    let original = br#"{"model":{"type":"BPE"}}"#;
+    fs::write(&tokenizer, original).unwrap();
+    let hard = dir.path().join("hard.json");
+    let link = dir.path().join("link.json");
+    fs::hard_link(&tokenizer, &hard).unwrap();
+    symlink(&tokenizer, &link).unwrap();
+    let flags = [
+        "--emit-circuit-plan",
+        "--input-json",
+        capture.to_str().unwrap(),
+        "--tokenizer",
+        tokenizer.to_str().unwrap(),
+    ];
+    run_compile(&dir.path().join("plan.json"), &flags).unwrap();
+    for out in [&tokenizer, &hard, &link] {
+        let err = run_compile(out, &flags).unwrap_err();
+        assert!(err.to_string().contains("different --out-json"), "{err:#}");
+        assert_eq!(fs::read(&tokenizer).unwrap(), original);
+        assert_eq!(fs::read(out).unwrap(), original);
     }
 }
 

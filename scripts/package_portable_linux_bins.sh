@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 src=target/release out=target/portable-linux-x86_64 interp=/lib64/ld-linux-x86-64.so.2
-bins=(portia-cli portia-lab)
+bins=(portia-cli portia-lab) exchange=() entries=()
 die() { echo "$*" >&2; exit 1; }
 usage() { echo "Usage: ${0##*/} [--src-dir DIR] [--out-dir DIR]"; }
 while (($#)); do
@@ -14,21 +14,22 @@ while (($#)); do
 done
 [[ $out == /* ]] || out=$PWD/$out
 while [[ $out != / && ( $out == */ || $out == */. ) ]]; do out=${out%/}; out=${out%/.}; done
-IFS= read -rd '' parent < <(realpath -zm -- "${out%/*}/")
+parent=${out%/*}/; mkdir -p -- "$parent" || die "Invalid output parent: $parent"
+IFS= read -rd '' parent < <(realpath -ze -- "$parent") || die "Invalid output parent: $parent"
 out=${parent%/}/${out##*/}
 [[ $out != / && ! $out -ef / && ! $src -ef $out ]] || die 'Output must be a dedicated package directory'
-mkdir -p -- "$parent"; exec 9<"$parent"; flock -x 9
+exec 9<"$parent"; flock -x 9
 shopt -s dotglob nullglob
 preflight() {
     [[ -d $out && ! -L $out && -r $out && -w $out && -x $out ]] || die "Not a writable package directory: $out"
-    for dest in "$out"/*; do
+    entries=("$out"/*); for dest in "${entries[@]}"; do
         case ${dest##*/} in portia-cli|portia-lab|SHA256SUMS) ;; *) die "Unrelated package entry: $dest" ;; esac
         [[ -f $dest && ! -L $dest ]] || die "Not a regular package destination: $dest"
     done
 }
-exchange=()
-if [[ -e $out || -L $out ]]; then
-    preflight; exchange=(--exchange --no-copy)
+if [[ -e $out || -L $out ]]; then preflight; fi
+if ((${#entries[@]})); then
+    exchange=(--exchange --no-copy)
     probe=$(mktemp -d -- "$parent/.exchange.XXXXXXXX"); trap 'rmdir -- "$probe"/{a,b} "$probe"' EXIT
     mkdir -- "$probe"/{a,b}; mv -T "${exchange[@]}" -- "$probe/a" "$probe/b" 2>/dev/null || die 'Atomic replacement unavailable; choose a fresh --out-dir'
     rmdir -- "$probe"/{a,b} "$probe"; trap - EXIT
@@ -37,9 +38,9 @@ stage=$(mktemp -d -- "$parent/.package.XXXXXXXX")
 cleanup() {
     [[ -d $stage && ! -L $stage ]] || return 0
     for entry in "$stage"/{portia-cli,portia-lab,SHA256SUMS}; do if [[ -f $entry && ! -L $entry ]]; then rm -- "$entry"; fi; done
-    rmdir -- "$stage" || die "Unexpected contents preserved in $stage"
+    rmdir -- "$stage" 2>/dev/null || echo "Warning: leftover files preserved in $stage" >&2
 }
-trap cleanup EXIT
+trap 'cleanup || :' EXIT
 allowed='^(libc[.]so[.]6|libm[.]so[.]6|libgcc_s[.]so[.]1|libpthread[.]so[.]0|libdl[.]so[.]2)$'
 for bin in "${bins[@]}"; do
     [[ -f $src/$bin && -x $src/$bin ]] || die "Missing executable: $src/$bin"
@@ -54,6 +55,5 @@ for bin in "${bins[@]}"; do
     '
 done
 (cd -- "$stage" && sha256sum "${bins[@]}" > SHA256SUMS)
-if ((${#exchange[@]})); then preflight; chmod --reference="$out" "$stage"; fi
-if ((! ${#exchange[@]})); then [[ ! -e $out && ! -L $out ]] || die "Destination appeared during staging: $out"; fi
+if [[ -e $out || -L $out ]]; then preflight; chmod --reference="$out" "$stage"; fi
 mv -T "${exchange[@]}" -- "$stage" "$out"

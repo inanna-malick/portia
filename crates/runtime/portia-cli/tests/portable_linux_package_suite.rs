@@ -91,6 +91,25 @@ fn elf_tools_available() -> bool {
     true
 }
 
+#[test]
+fn invalid_parent_cannot_redirect_publication_to_an_existing_package() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join(OUT);
+    fs::create_dir(&out).unwrap();
+    for name in FILES {
+        fs::write(out.join(name), name).unwrap();
+    }
+    let before = generation(&out);
+    fs::write(root.path().join("Cargo.toml"), b"regular file").unwrap();
+    let output = Command::new(SCRIPT)
+        .current_dir(root.path())
+        .args(["--out-dir", &format!("Cargo.toml/../{OUT}")])
+        .output()
+        .unwrap();
+    rejected(output, "Invalid output parent");
+    assert_eq!(generation(&out), before);
+}
+
 fn exchange_available() -> bool {
     let help = success(Command::new("mv").arg("--help").output().unwrap());
     if !help.contains("--exchange") || !help.contains("--no-copy") {
@@ -153,6 +172,12 @@ fn fresh_package_does_not_need_exchange_and_replacement_checks_support_first() {
     success(package_with_mv(cwd, "src", old_mv).output().unwrap());
     let out = cwd.join(OUT);
     let before = generation(&out);
+    fs::rename(&out, cwd.join("first-package")).unwrap();
+    fs::create_dir(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o750)).unwrap();
+    success(package_with_mv(cwd, "src", old_mv).output().unwrap());
+    assert_eq!(generation(&out), before);
+    assert_eq!(fs::metadata(&out).unwrap().mode() & 0o777, 0o750);
     rejected(
         package_with_mv(cwd, "absent-source", old_mv)
             .output()
@@ -225,9 +250,14 @@ fn real_elf_generations_survive_competing_publishers_and_a_failed_exchange() {
         .map(|entry| entry.unwrap().path())
         .find(|entry| entry.join(".notes").exists())
         .expect("late file must survive exchange");
-    rejected(
-        output,
-        &format!("Unexpected contents preserved in {}", displaced.display()),
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Warning: leftover files preserved in {}",
+            displaced.display()
+        )),
+        "{stderr}"
     );
     assert_eq!(fs::read(displaced.join(".notes")).unwrap(), b"keep me\n");
     assert_eq!(
