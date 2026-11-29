@@ -1,0 +1,177 @@
+"""CPU-only SQL v5 calibration, provenance, and deployment contract tests."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from mech_interp.sql_organs import diagnostics_and_rails as rails
+from mech_interp.sql_organs import wire_templates as wire
+
+
+def fixture_tokenizer():
+    pieces = ['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK']
+    tokenizer = Tokenizer(models.WordLevel(dict(zip(pieces, range(len(pieces)))), unk_token='[UNK]'))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex(r' ?[A-Za-z]+|\n|:'), behavior='isolated')
+    return PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token='[UNK]')
+
+
+class WireTests(unittest.TestCase):
+    def test_psql_scalar_and_integer_rows(self):
+        self.assertEqual(wire.psql_rows(('id', 'name'), [(3, "O'Brien")]),
+                         " id | name \n----+------\n 3 | 'O''Brien' \n(1 rows)")
+        self.assertEqual(wire.psql_int_rows(('id',), [(-3,), (42,)]), ' id \n----\n -3 \n 42 \n(2 rows)')
+        self.assertEqual(wire.psql_int_rows(('id',), []), ' id \n----\n(0 rows)')
+        self.assertEqual(wire.psql_int_rows((), []), '-- (0 rows)')
+        for columns, rows in [((), [(1,)]), (('id',), [(1, 2)]), (('id',), [(True,)]), (('id',), [('1',)])]:
+            with self.subTest(columns=columns, rows=rows), self.assertRaises(ValueError):
+                wire.psql_int_rows(columns, rows)
+        with self.assertRaises(ValueError):
+            wire.psql_rows(('name',), [('two\nlines',)])
+
+    def test_machine1_read_rows_and_write_outcomes(self):
+        for index, schema in enumerate(wire.CAL_JOIN_SYNTH_SCHEMAS):
+            table, _, key, number, _ = schema
+            desc, variants = wire.machine1_wire(index, schema)
+            ddl = desc.split(wire.OBS_OPEN)[1].removesuffix(wire.OBS_CLOSE)
+            self.assertEqual([kind for kind, _, _ in variants],
+                             ['one_read', 'zero_read', 'ambig_cand', 'zero_write', 'rollback'])
+            with self.subTest(table=table), closing(sqlite3.connect(':memory:')) as database:
+                database.executescript(ddl)
+                database.executemany(f'INSERT INTO {table} VALUES (?, ?, ?)',
+                                     [(10 + index, 42, 'A'), (20 + index, 50, 'A'), (30 + index, 50, 'A')])
+                for kind, turn, observation in variants:
+                    query = turn.split('<sql>\n')[1].split('\n</sql>')[0]
+                    if kind == 'rollback':
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            database.execute(query)
+                        self.assertIn('rolled back', observation)
+                    elif kind == 'zero_write':
+                        self.assertEqual(database.execute(query).rowcount, 0)
+                        self.assertEqual(observation, 'UPDATE 0 (ZERO_ROWS_AFFECTED)')
+                    else:
+                        rows = database.execute(query).fetchall()
+                        columns = (key, number) if rows or index % 2 else ()
+                        self.assertEqual(observation, wire.psql_int_rows(columns, rows))
+
+    def test_machine2_ddl_and_join_boundaries(self):
+        tokenizer = fixture_tokenizer()
+        for schema in wire.CAL_JOIN_SYNTH_SCHEMAS:
+            parent, child, key, _, text = schema
+            chat, span = wire.machine2_wire(schema)
+            ids, offsets = wire.encoded_offsets(tokenizer, chat)
+            self.assertEqual(ids, tokenizer.encode(chat, add_special_tokens=False))
+            begin, end = wire.contained_tokens(offsets, *span)
+            body = chat[offsets[begin][0]:offsets[end - 1][1]]
+            self.assertIn('seq_no INTEGER PRIMARY KEY', body)
+            self.assertIn(f'FOREIGN KEY ({key}) REFERENCES {parent}({key})', body)
+            self.assertNotIn('CREATE TABLE', body)
+            self.assertNotIn('\n);', body)
+            with self.subTest(child=child), closing(sqlite3.connect(':memory:')) as database:
+                for observation in chat.split(wire.OBS_OPEN)[1:]:
+                    database.executescript(observation.split(wire.OBS_CLOSE)[0])
+                self.assertEqual(database.execute(f'PRAGMA foreign_key_list({child})').fetchone()[2:5],
+                                 (parent, key, key))
+                database.execute(f'INSERT INTO {parent} VALUES (1,42)')
+                database.execute(f"INSERT INTO {child}(seq_no,{key},{text}) VALUES (2,1,'A')")
+                query = chat.rsplit('<sql>\n', 1)[1].split('\n</sql>')[0]
+                self.assertEqual(database.execute(query).fetchall(), [(1, 'A')])
+
+    def test_contained_tokens_excludes_straddling_and_empty_offsets(self):
+        offsets = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 8)]
+        self.assertEqual(wire.contained_tokens(offsets, 1, 7), (1, 5))
+        for bad in (offsets[:4], offsets[:3] + [(4, 4)] + offsets[3:]):
+            with self.assertRaisesRegex(ValueError, 'insufficient contiguous tokens'):
+                wire.contained_tokens(bad, 1, 7)
+
+    def test_result_fork_and_interior_alignment(self):
+        tokenizer = fixture_tokenizer()
+        for summary in ('OK', 'Summary: OK'):
+            with self.subTest(summary=summary):
+                rows, empty = (tokenizer.encode(f'RETURN {branch}\n{summary}', add_special_tokens=False)
+                               for branch in ('rows', 'empty'))
+                span = len(rows)
+                self.assertEqual(span, 4 if summary == 'OK' else 6)
+                fork = dict(promote_token_id=rows[1], suppress_token_ids=[empty[1]],
+                            fork_token_offset=1, min_span_tokens=span)
+                plan = {'payload_diodes': {'result_array_open_diode': fork}}
+                self.assertEqual(wire.result_contract(plan, tokenizer), fork)
+                tokens = rows + empty
+                meta = dict(capture_row_token_ids=tokens, capture_row_banks=['ModePayload:Result'] * len(tokens),
+                            nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[span + 1])
+                worlds = [12] * span + [13] * len(empty)
+                labels, interior = wire.result_rows(meta, worlds, fork)
+                self.assertEqual(labels, {rows[1]: {1}, empty[1]: {span + 1}})
+                self.assertEqual(interior, [index for index in range(len(tokens)) if index not in (1, span + 1)])
+                for change in (dict(fork_token_offset=2), dict(min_span_tokens=2), dict(promote_token_id=0)):
+                    with self.assertRaises(ValueError):
+                        wire.result_contract({'payload_diodes': {'result_array_open_diode': fork | change}}, tokenizer)
+                for changes, world_ids, spec in [({}, worlds[1:], fork), ({}, worlds, fork | dict(min_span_tokens=span + 1)),
+                        (dict(empty_result_pos2_indices=[1, span + 1]), worlds, fork),
+                        (dict(capture_row_token_ids=empty + rows), worlds, fork)]:
+                    with self.assertRaises(ValueError):
+                        wire.result_rows(meta | changes, world_ids, spec)
+
+
+class GateTests(unittest.TestCase):
+    def test_deployment_rails(self):
+        manifest = {'banks': {'OrientTrunk': {'22': [dict(slot_lo=10, slot_hi=12)]}}}
+        guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
+        machines = dict(machine1=dict(final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0))
+        def assess(*, interior=0.019, aux=0.019, receipt=guard, metrics=machines):
+            return rails.assess_rails(manifest, receipt, {} if aux is None else {'R0': {'bg_max_act': aux}},
+                                      dict(max_compiled_interior_act=interior), metrics)
+
+        self.assertEqual(assess()['status'], 'passed')
+        self.assertEqual(assess(metrics={})['status'], 'passed')  # v5a has no eyelid
+        for changes in [dict(aux=None), *(args for value in (float('nan'), 0.02, 1.0) for args in
+                        (dict(aux=value), dict(interior=value))),
+                        *(dict(receipt=guard | change) for change in (dict(total_columns_checked=1), dict(dtype='float32'),
+                          dict(unhooked_forward_verified=False), dict(recursive_hook_count_after=1))),
+                        dict(metrics=dict(machine2=dict(off_target_boundary_grazing_count=1))),
+                        dict(metrics=dict(machine1=dict(off_target_boundary_grazing_count=0))),
+                        dict(metrics=dict(machine1=dict(off_target_boundary_grazing_count=0, final_gqa_eyelid_active=False)))]:
+            with self.subTest(changes=changes):
+                report = assess(**changes)
+                self.assertEqual(report['status'], 'failed')
+                self.assertTrue(report['failures'])
+
+    def test_grazing_includes_both_boundaries(self):
+        self.assertEqual(rails._count_grazing(torch.tensor([-3.01, -3.0, 0.5, 0.51])), 2)
+        for values in ([], [float('nan')]):
+            with self.assertRaises(ValueError):
+                rails._count_grazing(torch.tensor(values))
+
+    def test_embedded_plan_never_silently_replaced(self):
+        original = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=22)
+        with tempfile.TemporaryDirectory() as directory, patch.object(rails, 'resolve_portia_cli_binary') as binary:
+            output = Path(directory) / 'frozen.json'
+            for _ in range(2):
+                plan = rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original), output)
+                self.assertEqual(plan, original)
+            with self.assertRaisesRegex(ValueError, 'frozen plan differs'):
+                rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original | dict(target_layer=30)), output)
+            self.assertEqual(json.loads(output.read_bytes()), original)
+            binary.assert_not_called()
+
+    def test_module_help_from_repository_scripts(self):
+        env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
+        env.pop('PORTIA_SCRIPTS', None)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, '-m', 'mech_interp.sql_organs.compile_sql_cartridge', '--help'],
+                                    cwd=directory, env=env, capture_output=True, text=True, check=True)
+        for option in ('--captures', '--only-rungs', '--tag', '--out-root', '--plan-source'):
+            self.assertIn(option, result.stdout)
