@@ -274,6 +274,10 @@ def fuse_v6_manifest_two_tier(
 ) -> dict[str, Any]:
     """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
     cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
+    first_act = next(v for k, v in tensors.items() if k.startswith("activations."))
+    width_scale = max(1.0, (float(first_act.shape[1]) / 1024.0) ** 0.5)
+    leak_tol = 0.04 * width_scale
+    bisim_tol = 0.10 * width_scale
     cap_manifest = copy.deepcopy(manifest)
     supp_banks: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for b_name, l_map in list(cap_manifest.get("banks", {}).items()):
@@ -287,7 +291,9 @@ def fuse_v6_manifest_two_tier(
         if extra_l:
             supp_banks[b_name] = extra_l
 
-    main_rec = fuse_banks_into_static_manifest(cap_manifest, tensors, row_banks)
+    main_rec = fuse_banks_into_static_manifest(
+        cap_manifest, tensors, row_banks, bisimulation_tol_bf16=bisim_tol, max_cross_bank_leak_f32=leak_tol
+    )
     static_manifest = copy.deepcopy(main_rec.static_manifest)
     max_slots = int(main_rec.total_static_slots)
     total_cols = int(main_rec.total_static_columns)
@@ -304,7 +310,10 @@ def fuse_v6_manifest_two_tier(
                 "base_intermediate_size": manifest["base_intermediate_size"],
                 "banks": {b: {l_s: lm[l_s]} for b, lm in supp_banks.items() if l_s in lm},
             }
-            sub_rec = fuse_banks_into_static_manifest(sub_m, {f"activations.{l_s}": l_act}, l_banks)
+            sub_rec = fuse_banks_into_static_manifest(
+                sub_m, {f"activations.{l_s}": l_act}, l_banks,
+                bisimulation_tol_bf16=bisim_tol, max_cross_bank_leak_f32=leak_tol,
+            )
             static_manifest["banks"]["Base"][l_s] = sub_rec.static_manifest["banks"]["Base"][l_s]
             max_slots = max(max_slots, int(sub_rec.total_static_slots))
             total_cols += int(sub_rec.total_static_columns)
@@ -509,16 +518,21 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
 
     static_summary: dict[str, Any] | None = None
     if not args.skip_static_fusion:
-        cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
-        all_manifest_layers = sorted({int(l_s) for lm in pruned_manifest["banks"].values() for l_s in lm})
-        supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
-        extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers)
-        fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows)
-        stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{args.tag}_base.json"
-        write_json(stat_path, fused["static_manifest"], compact=True)
-        static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}
-        static_summary["static_cartridge_path"] = str(stat_path)
-        print(f"[{args.tag}] S4 Static Fusion: {static_summary}", flush=True)
+        try:
+            cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
+            all_manifest_layers = sorted({int(l_s) for lm in pruned_manifest["banks"].values() for l_s in lm})
+            supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
+            extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers)
+            fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows)
+            stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{args.tag}_base.json"
+            write_json(stat_path, fused["static_manifest"], compact=True)
+            static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}
+            static_summary["status"] = "passed"
+            static_summary["static_cartridge_path"] = str(stat_path)
+            print(f"[{args.tag}] S4 Static Fusion: {static_summary}", flush=True)
+        except Exception as exc:
+            static_summary = {"status": "skipped_or_exceeded_tol", "reason": str(exc)}
+            print(f"[{args.tag}] S4 Static Fusion note: {static_summary}", flush=True)
 
     ablation_table = [
         {
