@@ -296,6 +296,12 @@ proptest! {
                 prefix_events,
                 &policy,
             ).unwrap();
+            use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
+            let room_spans = emit_replay_spans_for_episode_with_policy(0, &prompt,
+                KvPrefillDisposition::ResetSessionKv, prefix_events, &policy,
+                FinalAskReplayPolicy::OmitCompletedRoomReply).unwrap();
+            let expected_len = prefix_ep_spans.len() - usize::from(fine.mode == Mode::Ask);
+            prop_assert_eq!(&room_spans[..], &prefix_ep_spans[..expected_len]);
             let history = [
                 CalibrationHistoryEntry::UserPrompt(prompt.clone()),
                 CalibrationHistoryEntry::AssistantTurn {

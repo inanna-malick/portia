@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn long_analytical_join_chains_complete_under_default_row_limit() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use std::fmt::Write;
+
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &fermentation_schema(),
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    let mut from = String::from(" FROM t AS root");
+    for index in 0..2050 {
+        write!(from, " JOIN t AS j{index} ON 1 = 1").unwrap();
+    }
+    for projection in ["root.record_id", "COUNT(*)"] {
+        let sql = format!("SELECT {projection}{from};");
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert!(verdict.is_accepted(), "{projection}: {verdict:?}");
+    }
+}
+
+#[test]
 fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     let schemas = vec![
         TableSchema::new(

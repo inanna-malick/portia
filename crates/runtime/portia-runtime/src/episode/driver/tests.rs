@@ -6,6 +6,34 @@ use portia_core::exo::{
 use portia_core::{ExoRoleStance, PenOwner};
 
 #[test]
+fn legacy_and_witnessed_action_replies_decode_numeric_map_keys_directly() {
+    type Tape = EpisodeReplayTape<BTreeMap<u32, String>, BTreeMap<u32, String>>;
+    let legacy = r#"[{"effect":"exec_action","reply":{"env_state":{"7":"state"},"observation":{"9":"obs"}}}]"#;
+    let mut tape: Tape = serde_json::from_str(legacy).unwrap();
+    let [RecordedEffectReply::ExecAction {
+        witness,
+        env_state,
+        observation,
+    }] = tape.0.as_mut_slice()
+    else {
+        panic!("expected an action reply");
+    };
+    assert_eq!(env_state[&7], "state");
+    assert_eq!(observation[&9], "obs");
+    assert!(witness.is_none());
+    *witness = Some(ActionWitness {
+        ui_turn_index: 3,
+        mode: "read".into(),
+        action: "SELECT 1".into(),
+        interrupt_reply: None,
+    });
+    assert_eq!(
+        serde_json::from_str::<Tape>(&serde_json::to_string(&tape).unwrap()).unwrap(),
+        tape
+    );
+}
+
+#[test]
 fn reconstruct_span_reply_uses_sampled_tokens_and_executed_plan_budget() {
     let role_bank = CartridgeBank::ExoRole(ExoRoleStance::Implementer);
     let mut req = GenerateSpanDemand {

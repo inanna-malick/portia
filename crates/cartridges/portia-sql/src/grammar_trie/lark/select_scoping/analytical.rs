@@ -35,13 +35,9 @@ pub(super) fn emit_analytical_select(out: &mut String) {
         "anal_body_rel: (table_name | IDENTIFIER) anal_alias?\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_def_aggregate: anal_agg_proj_expr K_AS any_name\n",
-        "anal_groups: K_GROUP K_BY anal_sc_proj_expr ( \",\" anal_sc_proj_expr )* ( K_HAVING anal_expr )?\n",
-        "anal_end: ( K_ORDER K_BY anal_ordering_term ( \",\" anal_ordering_term )* )? limit_tail?\n",
         "physical_group_key: physical_sc_proj_expr | any_name\n",
-        "physical_groups: K_GROUP K_BY physical_group_key ( \",\" physical_group_key )* ( K_HAVING physical_expr )?\n",
         "output_name: any_name ( \".\" column_name )?\n",
         "physical_order_key: output_ord_expr ( K_ASC | K_DESC )?\n",
-        "physical_end: ( K_ORDER K_BY physical_order_key ( \",\" physical_order_key )* )? limit_tail?\n",
     ));
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
         .iter()
@@ -61,8 +57,25 @@ pub(super) fn emit_analytical_select(out: &mut String) {
         let prefix = format!("anal_{scope}_");
         let family = if scope == "base" { "physical" } else { "anal" };
         let predicate = format!("{family}_sc_expr");
-        let _ = writeln!(out, "{prefix}from: K_FROM {relation} ( JOIN_OP {relation} K_ON {predicate} )* ( K_WHERE {predicate} )?");
-        let _ = writeln!(out, "{prefix}any: {prefix}from {family}_groups? {family}_end\n{prefix}grouped: {prefix}from {family}_groups {family}_end");
+        let join = format!("JOIN_OP {relation} K_ON {predicate}");
+        let filter = format!("K_WHERE {predicate}");
+        let (group_key, order_key) = if scope == "base" {
+            ("physical_group_key", "physical_order_key")
+        } else {
+            ("anal_sc_proj_expr", "anal_ordering_term")
+        };
+        let group =
+            format!("K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {family}_expr )?");
+        let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
+        let _ = writeln!(out, "{prefix}end: ({order} limit_tail? | limit_tail)?");
+        let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
+        let _ = writeln!(out, "{prefix}joins: {relation} K_ON {predicate} | {prefix}joins {join}");
+        let _ = writeln!(out, "{prefix}any: K_FROM {relation} {prefix}tail");
+        let _ = writeln!(out, "{prefix}tail: (JOIN_OP {prefix}joins ({post_join})? | {post_join})?");
+        let _ = writeln!(
+            out,
+            "{prefix}grouped: K_FROM {relation} (JOIN_OP {prefix}joins)? ({filter})? {group} {prefix}end"
+        );
         let (scalar, aggregate, mixed) = if matches!(scope, "first" | "def") {
             (
                 "anal_def_scalar",

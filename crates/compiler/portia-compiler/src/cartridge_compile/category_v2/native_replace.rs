@@ -3,7 +3,7 @@
 //! (`cartridge_compile::category_v2::native_replace`).
 
 use super::slot_fit::{merge_protection_subspaces, CompiledObligationRecord, NativeSlotDeltaNorm};
-use super::spec::{lookup_rows, write_json_atomic, CategoryV2CompileInputSpec};
+use super::spec::{lookup_rows, write_json_atomic, CategoryCompileOptions};
 use crate::concolic::sham_c1::{
     compile_native_slot_sham_replace_spec, compile_vocab_patches_sham_c1,
     verify_deployed_bf16_native_sham_spec,
@@ -37,8 +37,8 @@ pub(super) struct HydratedNativeLayerBlock {
 }
 
 pub(super) fn hydrate_native_blocks_and_base_inter(
-    spec: &CategoryV2CompileInputSpec,
-    sc_mats: &Option<SidecarRowMatrices>,
+    spec: &CategoryCompileOptions,
+    sc_mats: Option<&SidecarRowMatrices>,
     hidden_dim: usize,
     convention: RmsNormWeightConvention,
 ) -> Result<(BTreeMap<usize, HydratedNativeLayerBlock>, usize)> {
@@ -272,10 +272,10 @@ pub(super) fn resolve_exact_native_slot_ablation(
 }
 
 pub(super) struct NativeEmitParams<'a> {
-    pub spec: &'a CategoryV2CompileInputSpec,
+    pub spec: &'a CategoryCompileOptions,
     pub plan: &'a LoweredCircuitPlan,
     pub model_family: &'a Option<String>,
-    pub sc_rcpt: &'a Option<SidecarBindingReceipt>,
+    pub sc_rcpt: Option<&'a SidecarBindingReceipt>,
     pub hidden_dim: usize,
     pub base_inter: usize,
     pub is_qwen3_vocab: bool,

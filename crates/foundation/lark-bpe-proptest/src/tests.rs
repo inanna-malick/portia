@@ -26,12 +26,39 @@ fn assert_accepted(verdict: TraceVerdict, expected_steps: usize) {
             steps,
             max_step_micros,
             total_micros,
+            ..
         } => {
             assert_eq!(steps, expected_steps);
             assert!(max_step_micros <= total_micros);
         }
         other => panic!("expected acceptance, got {other:?}"),
     }
+}
+
+#[test]
+fn earley_item_ceiling_is_inclusive() {
+    let verifier = verifier(GrammarUnderTest::Lark(
+        "start: pair+\npair: (\"a\" | \"b\") (\"c\" | \"d\")".into(),
+    ));
+    let text = "acbd";
+    let TraceVerdict::Accepted {
+        max_step_items,
+        peak_item_locus: Some(peak),
+        ..
+    } = verifier.verify_string_greedy(text).unwrap()
+    else {
+        panic!("expected accepted trace");
+    };
+    assert!(max_step_items > 0);
+    assert!(verifier
+        .verify_str_with_item_ceiling(text, max_step_items)
+        .unwrap()
+        .is_accepted());
+    assert!(
+        matches!(verifier.verify_str_with_item_ceiling(text, max_step_items - 1),
+        Err(GrammarHarnessError::StepItemCeilingExceeded { actual_items, max_allowed_items, step_index, token_id, .. })
+            if actual_items == max_step_items && max_allowed_items == max_step_items - 1 && (step_index, token_id) == peak)
+    );
 }
 
 fn object_schema() -> GrammarUnderTest {
@@ -96,13 +123,15 @@ fn terminal_eos_is_allowed_once_including_after_automatic_stop() {
         let eos = verifier.harness().tok_env().eos_token();
         let mut tokens = bytes(text);
         tokens.push(eos);
-        assert_accepted(
-            verifier.verify_token_sequence(&tokens).unwrap(),
-            tokens.len(),
-        );
+        let steps = if pattern == "ok" {
+            text.len()
+        } else {
+            tokens.len()
+        };
+        assert_accepted(verifier.verify_token_sequence(&tokens).unwrap(), steps);
         assert_accepted(
             verifier.verify_token_sequence_canonical(&tokens).unwrap(),
-            tokens.len(),
+            steps,
         );
         tokens.push(eos);
         assert!(matches!(
@@ -117,6 +146,45 @@ fn terminal_eos_is_allowed_once_including_after_automatic_stop() {
                 if step_index == text.len() + 1 && token_id == u32::from(b'a')
         ));
     }
+}
+
+#[test]
+fn eos_in_token_range_does_not_imply_grammar_completion() {
+    for (suffix, complete) in [("", true), (" \"x\"", false)] {
+        let verifier = verifier(GrammarUnderTest::Lark(format!("start: <[256]>{suffix}")));
+        let eos = verifier.harness().tok_env().eos_token();
+        assert_eq!(eos, 256);
+        for verdict in [
+            verifier.verify_token_sequence(&[eos]),
+            verifier.verify_token_sequence_canonical(&[eos]),
+        ] {
+            assert_eq!(verdict.unwrap().is_accepted(), complete);
+        }
+        for replay in [
+            verifier.classify_unforced_trace(&[eos]).map(|_| ()),
+            verifier
+                .first_unforced_divergence(&[eos, 97], &[eos, 98])
+                .map(|_| ()),
+        ] {
+            if complete {
+                replay.unwrap();
+            } else {
+                assert!(matches!(
+                    replay,
+                    Err(GrammarHarnessError::UnexpectedRejection {
+                        verdict: TraceVerdict::IncompleteAtEnd { steps: 1 },
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+    let verifier = verifier(GrammarUnderTest::Regex("ab".into()));
+    assert!(verifier.classify_unforced_trace(&bytes("a")).is_ok());
+    assert!(verifier
+        .first_unforced_divergence(&bytes("ab"), &bytes("ac"))
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -330,7 +398,7 @@ fn suite_counts_inspected_masks_across_accepted_and_rejected_traces() {
     assert_eq!(receipt.name, "contract");
     assert_eq!(receipt.accepted_verified, 1);
     assert_eq!(receipt.rejected_verified, 3);
-    assert_eq!(receipt.total_mask_steps, 2 + 1 + 3 + 1);
+    assert_eq!(receipt.total_mask_steps, 2 + 1 + 2 + 1);
 }
 
 #[test]
@@ -386,8 +454,7 @@ fn repeated_calls_start_from_fresh_parser_state() {
 fn matcher_failure_cannot_satisfy_a_negative_suite_case() {
     let grammar = GrammarUnderTest::Regex("ok".into());
     let mut verifier = verifier(grammar.clone());
-    verifier.canonical = verifier.canonical.clone().into_cancellable();
-    verifier.canonical.cancellation_handle().unwrap().cancel();
+    verifier.canonical.enable_cancellation().cancel();
     assert!(matches!(
         verifier.verify_batch_suite(&suite(grammar, &[], &["x"])),
         Err(GrammarHarnessError::InvalidGrammar(_))

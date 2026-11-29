@@ -169,19 +169,22 @@ pub(super) fn make_test_session_event(
                     "ev-test",
                     0,
                     tv,
-                    Vec::new(),
-                    Vec::new(),
+                    vec!["id".into()],
+                    (0..rows_affected)
+                        .map(|id| vec![serde_json::json!(id)])
+                        .collect(),
                     None,
                     wc,
-                )
-                .with_rows_affected(rows_affected),
-                Mode::Write => DriverObservation::ok_write(
+                ),
+                Mode::Write => DriverObservation::ok_committed_write(
                     "ev-test",
-                    0,
                     tv,
-                    rows_affected,
                     None,
                     wc,
+                    portia_sql::WriteCommitReceipt {
+                        op: None, target_table: None, db_version_before: 0, db_version_after: u64::from(rows_affected > 0),
+                        rows_affected, mutated_tables: Default::default(),
+                    },
                 ),
                 Mode::Ask => DriverObservation::ok_ask(
                     "ev-test",
@@ -191,7 +194,7 @@ pub(super) fn make_test_session_event(
                     Vec::new(),
                     rows_affected,
                     None,
-                    None,
+                    portia_sql::AskUserReply::YieldedToUser,
                     wc,
                 ),
                 Mode::Result | Mode::Abstain => {

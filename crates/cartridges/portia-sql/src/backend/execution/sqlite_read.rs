@@ -1,7 +1,7 @@
 //! Bounded SQLite statement execution shared by live reads and rolled-back row witnesses.
 use super::row_decode::decode_sqlite_row_cells;
 use crate::backend::{
-    collect_bounded_stream, ReadonlyQueryError, SqlQueryBudget, SqlStreamLimitHit,
+    collect_bounded_stream, ReadonlyQueryError, SqlCancellation, SqlQueryBudget, SqlStreamLimitHit,
 };
 use sqlx::{Column, Executor, SqliteConnection, Statement};
 use std::{
@@ -16,7 +16,7 @@ pub(crate) async fn read_in_transaction(
     conn: &mut SqliteConnection,
     sql: &str,
     budget: SqlQueryBudget,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_flag: Option<&dyn SqlCancellation>,
 ) -> Result<
     (
         Vec<String>,
@@ -27,7 +27,7 @@ pub(crate) async fn read_in_transaction(
 > {
     let started = Instant::now();
     let cancel_vm = Arc::new(AtomicBool::new(
-        cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)),
+        cancel_flag.is_some_and(SqlCancellation::is_cancelled),
     ));
     let deadline_vm = Arc::new(AtomicBool::new(false));
     if let Ok(mut h) = conn.lock_handle().await {
@@ -68,7 +68,7 @@ pub(crate) async fn read_in_transaction(
             {
                 Err(_)
                     if cancel_vm.load(Ordering::Relaxed)
-                        || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) =>
+                        || cancel_flag.is_some_and(SqlCancellation::is_cancelled) =>
                 {
                     Err(ReadonlyQueryError::QueryCancelled)
                 }
@@ -77,7 +77,7 @@ pub(crate) async fn read_in_transaction(
         }
         Err(_)
             if cancel_vm.load(Ordering::Relaxed)
-                || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) =>
+                || cancel_flag.is_some_and(SqlCancellation::is_cancelled) =>
         {
             Err(ReadonlyQueryError::QueryCancelled)
         }

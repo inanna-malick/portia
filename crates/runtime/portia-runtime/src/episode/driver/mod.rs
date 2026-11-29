@@ -18,7 +18,7 @@ use portia_core::machine::{
     PrefillReply, SampleTokenReply,
 };
 use portia_core::relay::protocol::{ExoIsaTurnOutput, WireProtocol};
-use portia_core::relay::{PenSpanRecord, RelayPhase};
+use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, ExoChannel, GrammarCartridgeSpec, SessionInterruptReply, TOK_END_MESSAGE,
 };
@@ -37,8 +37,68 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     GenerateSpan(GenerateSpanReply),
     ReplayFromSnapshot(ReplayFromSnapshotReply),
     SpliceKvSlot(SpliceKvSlotReply),
-    ExecAction(ExecActionReply<Obs, EnvState>),
+    ExecAction {
+        #[serde(default, deserialize_with = "ActionWitness::read_present", skip_serializing_if = "Option::is_none")]
+        witness: Option<ActionWitness>,
+        env_state: EnvState,
+        observation: Obs,
+    },
+    SuspendedAsk {
+        ui_turn_index: usize,
+        widget: AskWidgetKind,
+        prompt: String,
+        reply: SessionInterruptReply,
+    },
+    /// Historical tapes stored only the operator's reply.
     Interrupt(SessionInterruptReply),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionWitness {
+    ui_turn_index: usize,
+    mode: serde_json::Value,
+    #[serde(deserialize_with = "portia_core::exo::tml_v0::deserialize_strict_json_value")]
+    action: serde_json::Value,
+    interrupt_reply: Option<SessionInterruptReply>,
+}
+
+impl ActionWitness {
+    fn read_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Self>, D::Error> {
+        Self::deserialize(deserializer).map(Some)
+    }
+
+    fn new<P: WireProtocol>(
+        ui_turn_index: usize,
+        turn: &CompletedRelayTurn<P>,
+        interrupt: Option<&SessionInterruptReply>,
+    ) -> Result<Self> {
+        Ok(Self {
+            ui_turn_index,
+            mode: serde_json::to_value(turn.mode)?,
+            action: serde_json::to_value(&turn.action)?,
+            interrupt_reply: interrupt.cloned(),
+        })
+    }
+
+    fn mismatched_field<P: WireProtocol>(
+        &self,
+        req: &ExecActionDemand<P>,
+    ) -> Result<Option<&'static str>> {
+        Ok(if self.ui_turn_index != req.ui_turn_index {
+            Some("ui_turn_index")
+        } else if self.mode != serde_json::to_value(req.completed_turn.mode)? {
+            Some("mode")
+        } else if self.action != serde_json::to_value(&req.completed_turn.action)?
+            || P::Action::deserialize(&self.action).as_ref().ok()
+                != Some(&req.completed_turn.action)
+        {
+            Some("action")
+        } else if self.interrupt_reply != req.interrupt_reply {
+            Some("interrupt_reply")
+        } else {
+            None
+        })
+    }
 }
 
 /// Serializable effect-reply tape allowing any live GPU + Docker episode to replay deterministically
@@ -48,6 +108,25 @@ pub enum RecordedEffectReply<Obs, EnvState> {
 pub struct EpisodeReplayTape<Obs, EnvState>(pub Vec<RecordedEffectReply<Obs, EnvState>>);
 
 impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
+    pub fn record_exec_action<P: WireProtocol>(
+        &mut self,
+        ui_turn_index: usize,
+        turn: &CompletedRelayTurn<P>,
+        interrupt: Option<&SessionInterruptReply>,
+        reply: ExecActionReply<Obs, EnvState>,
+    ) -> Result<()>
+    where
+        Obs: EpisodeObservation<P>,
+    {
+        super::validate_action_observation(turn, &reply.observation, interrupt, ui_turn_index)?;
+        self.0.push(RecordedEffectReply::ExecAction {
+            witness: Some(ActionWitness::new(ui_turn_index, turn, interrupt)?),
+            env_state: reply.env_state,
+            observation: reply.observation,
+        });
+        Ok(())
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self(Vec::new())

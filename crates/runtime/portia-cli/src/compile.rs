@@ -109,7 +109,11 @@ pub(crate) fn emit_plan_for_model(
     );
     let band =
         portia_rpc::resolve_qwen_scale_band(&id).context("missing Qwen architecture geometry")?;
-    let (layers, hidden_dim, intermediate, _, _, router_layer) = band.architecture_tuple();
+    let geometry = band.geometry();
+    let layers = geometry.num_layers;
+    let hidden_dim = geometry.hidden_dim;
+    let intermediate = geometry.base_intermediate_size;
+    let router_layer = geometry.router_layer();
     if let Some(path) = source.local_checkpoint_dir() {
         let config = portia_compiler::Qwen35CheckpointConfig::from_checkpoint_dir(path.as_path())
             .with_context(|| {

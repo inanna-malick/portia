@@ -610,12 +610,12 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
         model_family: Some("Qwen/Qwen3.5-2B-Base".to_string()),
         ..defaults.clone()
     };
-    let key_alias = WorkerPoolKey::resolve_from_spec(
+    let key_alias = resolve_test_pool_key(
         "2b-base",
         &CartridgeRequestSpec::AutoDefaultForModel,
         &defaults,
     );
-    let key_canon = WorkerPoolKey::resolve_from_spec(
+    let key_canon = resolve_test_pool_key(
         "Qwen/Qwen3.5-2B-Base",
         &CartridgeRequestSpec::AutoDefaultForModel,
         &defaults_canon,
@@ -755,14 +755,14 @@ for line in sys.stdin:
     };
     let rev_a_str = rev_a.display().to_string();
     let rev_b_str = rev_b.display().to_string();
-    let key_a = WorkerPoolKey::resolve_from_spec(
+    let key_a = resolve_test_pool_key(
         &rev_a_str,
-        &CartridgeRequestSpec::AutoDefaultForModel,
+        &CartridgeRequestSpec::UnpatchedBase,
         &defaults,
     );
-    let key_b = WorkerPoolKey::resolve_from_spec(
+    let key_b = resolve_test_pool_key(
         &rev_b_str,
-        &CartridgeRequestSpec::AutoDefaultForModel,
+        &CartridgeRequestSpec::UnpatchedBase,
         &defaults,
     );
     assert_ne!(
@@ -847,7 +847,7 @@ fn qwen3_dense_scale_profiles_and_worker_pool_digest_invalidation() {
     // In-place cartridge file mutation at an identical path must alter `WorkerPoolKey` (`cartridge_sha256`):
     let dir = tempfile::tempdir().unwrap();
     let cart_path = dir.path().join("mutable_cartridge.json");
-    std::fs::write(&cart_path, r#"{"model_id":"Qwen/Qwen3-0.6B-Base","banks":{}}"#).unwrap();
+    std::fs::write(&cart_path, r#"{"model_id":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":3072,"widened_slots":1,"banks":{}}"#).unwrap();
     let defaults = RpcServerCliArgs {
         default_model: "Qwen/Qwen3-0.6B-Base".to_string(),
         default_cartridge: None,
@@ -856,17 +856,36 @@ fn qwen3_dense_scale_profiles_and_worker_pool_digest_invalidation() {
         allow_cartridge_model_mismatch: false,
     };
     let spec_file = CartridgeRequestSpec::ExplicitFile(cart_path.clone());
-    let key_v1 = WorkerPoolKey::resolve_from_spec("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
+    let key_v1 = resolve_test_pool_key("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
     assert!(key_v1.cartridge_sha256.is_some());
 
     std::fs::write(
         &cart_path,
-        r#"{"model_id":"Qwen/Qwen3-0.6B-Base","widened_slots":4,"banks":{}}"#,
+        r#"{"model_id":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":3072,"widened_slots":4,"banks":{}}"#,
     )
     .unwrap();
-    let key_v2 = WorkerPoolKey::resolve_from_spec("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
+    let key_v2 = resolve_test_pool_key("Qwen/Qwen3-0.6B-Base", &spec_file, &defaults);
     assert_ne!(
         key_v1, key_v2,
         "in-place cartridge rewrite must invalidate stale WorkerPoolKey via cartridge_sha256"
     );
+}
+
+fn resolve_test_pool_key(
+    model: &str,
+    spec: &crate::CartridgeRequestSpec,
+    defaults: &crate::RpcServerCliArgs,
+) -> WorkerPoolKey {
+    let source = portia_core::ModelSourceSpec::parse_wire_strict(model).unwrap();
+    let resolved = portia_runtime::resolve_and_inspect_worker_cartridge(
+        &source.worker_model_id(),
+        spec,
+        &portia_arch::model_identity::WorkerLaunchOptions {
+            model_family: defaults.model_family.clone(),
+            allow_cartridge_model_mismatch: defaults.allow_cartridge_model_mismatch,
+            trace_jsonl: None,
+        },
+    )
+    .unwrap();
+    WorkerPoolKey::from_resolved(&source, &resolved, defaults)
 }

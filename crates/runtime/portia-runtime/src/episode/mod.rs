@@ -42,6 +42,44 @@ use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
+pub(crate) fn checked_ui_turn_index(base: usize, offset: usize) -> Result<usize> {
+    base.checked_add(offset)
+        .ok_or_else(|| crate::WireFormatError::TurnIndexOverflow { base, offset }.into())
+}
+
+fn validate_ask_yield(observed: bool, expected: bool, ui_turn_index: usize) -> Result<()> {
+    if observed != expected {
+        return Err(RuntimeError::invalid_transition(format!(
+            "interactive Ask observation disagrees with operator yield at UI turn {ui_turn_index}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_action_observation<P: WireProtocol>(
+    turn: &CompletedRelayTurn<P>, observation: &impl EpisodeObservation<P>,
+    interrupt: Option<&SessionInterruptReply>, ui_turn_index: usize,
+) -> Result<()> {
+    if observation.mode() != turn.mode {
+        return Err(RuntimeError::invalid_transition(format!(
+            "exec_action observation mode mismatch at UI turn {ui_turn_index}"
+        )));
+    }
+    if let Some(reply) = interrupt {
+        if P::mode_as_qwen_mode(turn.mode) == Some(Mode::Write)
+            && !matches!(reply, SessionInterruptReply::ApproveWrite) && observation.write_committed()
+        {
+            return Err(RuntimeError::invalid_transition(format!(
+                "Write committed without operator approval at UI turn {ui_turn_index}"
+            )));
+        }
+        if P::mode_as_qwen_mode(turn.mode) == Some(Mode::Ask) && observation.is_ok() {
+            validate_ask_yield(observation.is_chat_continuation(), matches!(reply, SessionInterruptReply::YieldTerminalAsk), ui_turn_index)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
     NeedsInitialPrefill { user_prompt: String },
@@ -260,7 +298,16 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             }
         }
         let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.clone()));
+        if let Err(err) = validate_action_observation(&completed, &obs, Some(reply), ui_turn_idx) {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
+            return Err(err);
+        }
         if completed.mode == Mode::Ask && !obs.is_ok() {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(RuntimeError::action_rejected(
                 obs.error_message()
                     .unwrap_or("Interactive [MODE: ASK] reply rejected"),
@@ -387,19 +434,18 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         receipt
     }
 
-    #[must_use]
-    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Vec<[EpisodeWireSpan; 4]> {
+    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Result<Vec<[EpisodeWireSpan; 4]>> {
         self.events
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
-                emit_replay_spans_for_turn(
-                    self.config.base_ui_turn_index + idx,
+                Ok(emit_replay_spans_for_turn(
+                    checked_ui_turn_index(self.config.base_ui_turn_index, idx)?,
                     ev.mode,
                     &ev.plan,
                     &ev.payload,
                     bank_policy,
-                )
+                ))
             })
             .collect()
     }

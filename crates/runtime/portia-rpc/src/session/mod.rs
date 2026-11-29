@@ -21,7 +21,6 @@ use crate::types::{
 };
 use anyhow::Result;
 use portia_core::{ModelSourceSpec, SessionWritePolicy};
-use portia_runtime::resolve_default_cartridge_label_for_model;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
 use serde_json::{json, Value};
@@ -109,15 +108,10 @@ impl ManagedSqlSession {
                 spec
             }
         };
-        let cart_label = resolve_default_cartridge_label_for_model(
-            &worker_model_id,
-            cartridge_spec.as_sentinel_or_path(),
-        );
         let tables = driver.inspect_schema()?;
         let source_db_display = driver.backend().source_db_display().clone();
         let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
-        let ledger = SessionContextLedger::new(&worker_model_id, cart_label.clone());
 
         let effective_defaults = RpcServerCliArgs {
             default_model: defaults.default_model.clone(),
@@ -136,14 +130,14 @@ impl ManagedSqlSession {
                 .allow_cartridge_model_mismatch
                 .unwrap_or(defaults.allow_cartridge_model_mismatch),
         };
-        let mut worker = worker_pool.acquire_session_worker(
+        let (mut worker, cart_label) = worker_pool.acquire_session_worker(
             &session_id,
             &model_source,
             &cartridge_spec,
-            &ledger.cartridge_label,
             read_only,
             &effective_defaults,
         )?;
+        let ledger = SessionContextLedger::new(&worker_model_id, cart_label.clone());
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer.get()));
         }

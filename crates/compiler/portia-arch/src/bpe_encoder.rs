@@ -8,7 +8,7 @@ pub struct PlainBpeError {
     pub detail: String,
 }
 use portia_core::exo::{PlainBpeTokens, INKLING_NATURAL_VOCAB_LIMIT};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 
 /// Natural-vocabulary BPE encoder producing sealed [`PlainBpeTokens`] (`< 199_998`) with zero
@@ -191,67 +191,13 @@ impl PlainBpeEncoder for HfPlainBpeEncoder {
     }
 }
 
-fn non_empty_trimmed(val: Option<&str>) -> Option<&str> {
-    val.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn resolve_hf_hub_cache_root_env() -> Option<PathBuf> {
-    let hf_hub_cache = std::env::var("HF_HUB_CACHE").ok();
-    let huggingface_hub_cache = std::env::var("HUGGINGFACE_HUB_CACHE").ok();
-    let hf_home = std::env::var("HF_HOME").ok();
-    let home = std::env::var("HOME").ok();
-    if let Some(hub) = non_empty_trimmed(hf_hub_cache.as_deref()) {
-        return Some(PathBuf::from(hub));
-    }
-    if let Some(hub) = non_empty_trimmed(huggingface_hub_cache.as_deref()) {
-        return Some(PathBuf::from(hub));
-    }
-    if let Some(hf_root) = non_empty_trimmed(hf_home.as_deref()) {
-        return Some(PathBuf::from(hf_root).join("hub"));
-    }
-    non_empty_trimmed(home.as_deref()).map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-}
-
-fn is_single_normal_component(rev: &str) -> bool {
-    let mut comps = Path::new(rev).components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
-/// Resolve `tokenizer.json` for `model` inside an explicit HuggingFace Hub `cache_root`.
+/// Resolve `tokenizer.json` in an explicit HF Hub cache.
 #[must_use]
 pub fn resolve_tokenizer_json_in_cache_root(cache_root: &Path, model: &str) -> Option<PathBuf> {
-    let trimmed = model.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let hub_dir = if trimmed.starts_with("models--") {
-        trimmed.to_string()
-    } else if let Some((org, repo)) = trimmed.split_once('/') {
-        format!("models--{org}--{repo}")
-    } else {
-        trimmed.to_string()
-    };
-    let repo_dir = cache_root.join(hub_dir);
-    let snaps_dir = repo_dir.join("snapshots");
-    if !snaps_dir.is_dir() {
-        return None;
-    }
-    if let Ok(raw_ref) = std::fs::read_to_string(repo_dir.join("refs/main")) {
-        let rev = raw_ref.trim();
-        if is_single_normal_component(rev) {
-            let candidate = snaps_dir.join(rev).join("tokenizer.json");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let mut valid: Vec<PathBuf> = std::fs::read_dir(snaps_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|x| x.path().join("tokenizer.json")))
-        .filter(|p| p.is_file())
-        .collect();
-    valid.sort();
-    valid.pop()
+    crate::hf_cache::resolve_snapshot_with(cache_root, model, |dir| {
+        dir.join("tokenizer.json").is_file()
+    })
+    .map(|dir| dir.join("tokenizer.json"))
 }
 
 /// Resolve `tokenizer.json` for `model` from a direct file path, local checkpoint directory, or
@@ -271,6 +217,8 @@ pub fn resolve_tokenizer_json_for_model(model: &str) -> Option<PathBuf> {
     if in_dir.is_file() {
         return Some(in_dir);
     }
-    let cache_root = resolve_hf_hub_cache_root_env()?;
-    resolve_tokenizer_json_in_cache_root(&cache_root, trimmed)
+    crate::hf_cache::resolve_cached_snapshot_with(trimmed, |dir| {
+        dir.join("tokenizer.json").is_file()
+    })
+    .map(|dir| dir.join("tokenizer.json"))
 }

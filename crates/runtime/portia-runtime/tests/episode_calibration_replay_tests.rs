@@ -31,6 +31,387 @@ use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlProtocol>
+    for MockDomainEnv
+{
+    type Observation = common::MockObs;
+
+    fn state_version(&self) -> u64 {
+        self.version
+    }
+
+    fn open_turn_spec(
+        &self,
+        _: usize,
+    ) -> Result<portia_core::relay::protocol::QwenTurnGrammarSpec, portia_runtime::BoxedEnvError>
+    {
+        use portia_runtime::EpistemicDomainEnv;
+        let (legal_modes, payload_grammars) = self.prepare_turn_legal_grammars()?;
+        Ok(portia_core::relay::protocol::QwenTurnGrammarSpec::try_new(
+            legal_modes,
+            payload_grammars,
+        )?)
+    }
+
+    fn classify_turn(
+        &self,
+        turn: &portia_core::relay::CompletedRelayTurn,
+        _: usize,
+    ) -> portia_core::TurnStepDisposition {
+        portia_runtime::EpistemicDomainEnv::classify_step_disposition(
+            self,
+            turn.mode,
+            &turn.payload,
+        )
+    }
+}
+
+#[test]
+fn nonapproved_write_witness_cannot_publish_a_commit() {
+    use portia_core::relay::{CompletedRelayTurn, TypedTurnAction};
+    use portia_runtime::episode::coalgebra::{EpisodeLedger, EpisodeSuspendedAskCont};
+    use portia_runtime::{replay_episode_from_tape, EpisodeReplayTape, EpisodeStep, EpistemicDomainEnv, ExecActionReply, RecordedEffectReply};
+
+    let sql = "UPDATE accounts SET v = 1;";
+    let widget = AskWidgetKind::WriteSqlConfirm { sql: sql.into() };
+    let turn: CompletedRelayTurn = CompletedRelayTurn {
+        mode: Mode::Write, route: Mode::Write.route_tag(), plan: "Update.".into(), payload: sql.into(),
+        action: TypedTurnAction::parse_for_mode(Mode::Write, sql).unwrap(), full_wire_text: String::new(), spans: vec![],
+    };
+    let env = MockDomainEnv::default();
+    for decision in [SessionInterruptReply::VetoWrite, SessionInterruptReply::ReviseWrite { operator_note: "Use 2".into() }] {
+        let mut after_commit = env.clone();
+        let committed = after_commit.execute_action(&turn.action, &mut |_| Ok(SessionInterruptReply::ApproveWrite));
+        let mut tape = EpisodeReplayTape(vec![RecordedEffectReply::SuspendedAsk {
+            ui_turn_index: 0, widget: widget.clone(), prompt: sql.into(), reply: decision.clone(),
+        }]);
+        let refused_commit = ExecActionReply { env_state: after_commit, observation: committed.clone() };
+        let err = tape.record_exec_action(0, &turn, Some(&decision), refused_commit).unwrap_err();
+        assert!(err.to_string().contains("without operator approval"));
+        assert_eq!(tape.0.len(), 1);
+
+        let mut after_refusal = env.clone();
+        let refused = after_refusal.execute_action(&turn.action, &mut |_| Ok(decision.clone()));
+        tape.record_exec_action(0, &turn, Some(&decision), ExecActionReply { env_state: after_refusal, observation: refused }).unwrap();
+        let RecordedEffectReply::ExecAction { observation, .. } = &mut tape.0[1] else { panic!("expected action") };
+        *observation = committed;
+        let initial = EpisodeStep::SuspendedAsk {
+            widget: widget.clone(), ask_payload: sql.into(), cont: EpisodeSuspendedAskCont {
+                turn_index: 0, ui_turn_index: 0, widget: widget.clone(), env_state: env.clone(),
+                ledger: EpisodeLedger::new(EpisodeConfig::default()), completed_turn: turn.clone(),
+            },
+        };
+        let err = replay_episode_from_tape(initial, &tape).unwrap_err();
+        assert!(err.to_string().contains("without operator approval at UI turn 0"), "{err}");
+    }
+}
+
+#[test]
+fn live_write_mode_mismatch_is_rejected_before_prefill_or_publication() {
+    for yolo in [true, false] {
+        let mut env = MockDomainEnv { catalog_probed: true, row_read: true, yolo, return_read_for_write: true, ..Default::default() };
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.push_turn(Mode::Write, "Update.", "UPDATE accounts SET v = 1;", false);
+        let mut machine = EpisodeMachine::new("Update.", EpisodeConfig {
+            reset_policy: SessionResetPolicy::PreserveWarmSessionKv, ..Default::default()
+        });
+        let result = machine.poll_step(&mut env, &mut worker);
+        let err = if yolo { result.unwrap_err() } else {
+            assert!(matches!(result.unwrap(), EpisodeYield::AwaitingAsk { .. }));
+            machine.resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ApproveWrite).unwrap_err()
+        };
+        assert!(err.to_string().contains("observation mode mismatch"), "{err}");
+        assert!(machine.events().is_empty());
+        assert!(!machine.spans().iter().any(|span| matches!(span.kind, EpisodeSpanKind::ToolObservation { .. })));
+    }
+}
+
+#[test]
+fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
+    use portia_runtime::{
+        drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
+        EpistemicDomainEnv, RecordedEffectReply,
+    };
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    let mut worker = ScriptedWorker::new(policy.clone());
+    for (mode, payload) in [
+        (Mode::Read, "SELECT id FROM accounts;"),
+        (Mode::Ask, "Which account?"),
+        (Mode::Write, "UPDATE accounts SET v = 1;"),
+        (Mode::Read, "SELECT id FROM accounts;"),
+        (Mode::Ask, "Which account?"),
+        (Mode::Result, r#"{"rows":[{"a":1,"b":2}],"summary":"done"}"#),
+    ] {
+        worker.push_turn(mode, "Check.", payload, false);
+    }
+    let env = MockDomainEnv {
+        catalog_probed: true,
+        yolo: true,
+        ..Default::default()
+    };
+    let cfg = EpisodeConfig {
+        base_ui_turn_index: 10,
+        max_turns: 6,
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+        ..Default::default()
+    };
+    let prompt = partition_user_prompt_prefill_spans(
+        "Update.",
+        cfg.reset_policy.initial_kv_disposition(),
+        &policy,
+    )
+    .remove(0);
+    let initial = EpisodeStep::begin_with_bank_resolution(
+        env,
+        portia_core::machine::PrefillDemand {
+            requested_bank: prompt.requested_bank,
+            resolved_bank: prompt.resolved_bank,
+            pen: PenOwner::HarnessPen,
+            chunk: prompt.chunk,
+            token_batches: vec![],
+            kv_disposition: prompt.kv_disposition,
+        },
+        cfg,
+        policy,
+    )
+    .unwrap();
+    let mut tape = EpisodeReplayTape::new();
+    drive_episode_sync(
+        initial.clone(),
+        &mut worker,
+        |mut env, req| {
+            let observation = env.execute_action(&req.completed_turn.action, &mut |_| {
+                Ok(req.interrupt_reply.clone().unwrap())
+            });
+            Ok((env, observation))
+        },
+        |_, _| Ok(SessionInterruptReply::ClarifyAnswer("one".into())),
+        Some(&mut tape),
+    )
+    .unwrap();
+    replay_episode_from_tape(initial.clone(), &tape).unwrap();
+    let reads: Vec<_> = tape.0.iter().enumerate().filter_map(|(index, effect)| {
+        matches!(effect, RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Read).then_some(index)
+    }).collect();
+    let asks: Vec<_> = tape
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(index, effect)| {
+            matches!(effect, RecordedEffectReply::SuspendedAsk { .. }).then_some(index)
+        })
+        .collect();
+    let wire = serde_json::to_value(&tape).unwrap();
+    let mut boundary = initial.clone();
+    let EpisodeStep::Prefill { cont, .. } = &mut boundary else { panic!("initial prefill") };
+    cont.ledger.config.base_ui_turn_index = usize::MAX;
+    let mut unwitnessed = tape.clone();
+    let RecordedEffectReply::ExecAction { witness, .. } = &mut unwitnessed.0[reads[0]] else { panic!("read demand") };
+    *witness = None;
+    assert!(matches!(replay_episode_from_tape(boundary, &unwitnessed), Err(portia_runtime::RuntimeError::WireFormat(
+        portia_runtime::WireFormatError::TurnIndexOverflow { base: usize::MAX, offset: 1 }))));
+
+    let mut short_worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    for (mode, payload) in [(Mode::Read, "SELECT id FROM accounts;"), (Mode::Ask, "Which account?")] {
+        short_worker.push_turn(mode, "Check.", payload, false);
+    }
+    let mut yielded = EpisodeReplayTape::new();
+    drive_episode_sync(initial.clone(), &mut short_worker, |mut env, req| {
+        let obs = if req.interrupt_reply == Some(SessionInterruptReply::YieldTerminalAsk) {
+            env.chitchat_ask_observation(req.ui_turn_index)
+        } else {
+            env.execute_action(&req.completed_turn.action, &mut |_| unreachable!())
+        };
+        Ok((env, obs))
+    }, |_, _| Ok(SessionInterruptReply::YieldTerminalAsk), Some(&mut yielded)).unwrap();
+    replay_episode_from_tape(initial.clone(), &yielded).unwrap();
+    let mut clarified = tape.clone();
+    let first_ask = |candidate: &EpisodeReplayTape<common::MockObs, MockDomainEnv>| candidate.0.iter().position(|entry|
+        matches!(entry, RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Ask)).unwrap();
+    let (terminal_index, clarification_index) = (first_ask(&yielded), first_ask(&clarified));
+    let (RecordedEffectReply::ExecAction { observation: terminal, .. }, RecordedEffectReply::ExecAction { observation: answer, .. }) =
+        (&mut yielded.0[terminal_index], &mut clarified.0[clarification_index]) else { unreachable!() };
+    std::mem::swap(terminal, answer);
+    for swapped in [yielded, clarified] {
+        assert!(replay_episode_from_tape(initial.clone(), &swapped).unwrap_err().to_string()
+            .contains("interactive Ask observation disagrees with operator yield at UI turn 11"));
+    }
+    let entry = serde_json::to_string(&tape.0[reads[0]]).unwrap();
+    let duplicate = entry.replacen(r#""sql":"#, r#""sql":"discarded","sql":"#, 1);
+    assert_ne!(entry, duplicate);
+    let error = serde_json::from_str::<RecordedEffectReply<common::MockObs, MockDomainEnv>>(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate JSON object key \"sql\""));
+    for (indices, message, witness_path) in [
+        (
+            &reads,
+            "exec_action demand mismatch: ui_turn_index at UI turn 10",
+            "/reply/witness",
+        ),
+        (
+            &asks,
+            "suspended_ask demand mismatch: ui_turn_index at UI turn 11",
+            "/reply",
+        ),
+    ] {
+        assert_eq!(indices.len(), 2);
+        let mut swapped = tape.clone();
+        swapped.0.swap(indices[0], indices[1]);
+        assert!(replay_episode_from_tape(initial.clone(), &swapped)
+            .unwrap_err()
+            .to_string()
+            .contains(message));
+        for remove in [false, true] {
+            let mut stripped = wire.clone();
+            for &index in indices {
+                let witness = stripped[index].pointer_mut(witness_path).unwrap();
+                if remove {
+                    witness.as_object_mut().unwrap().remove("ui_turn_index");
+                } else {
+                    witness["ui_turn_index"] = serde_json::Value::Null;
+                }
+            }
+            stripped
+                .as_array_mut()
+                .unwrap()
+                .swap(indices[0], indices[1]);
+            assert!(
+                serde_json::from_value::<EpisodeReplayTape<common::MockObs, MockDomainEnv>>(
+                    stripped
+                )
+                .is_err()
+            );
+        }
+    }
+    let mut null_witness = wire.clone();
+    for &index in &reads {
+        null_witness[index]["reply"]["witness"] = serde_json::Value::Null;
+    }
+    null_witness.as_array_mut().unwrap().swap(reads[0], reads[1]);
+    assert!(serde_json::from_value::<EpisodeReplayTape<common::MockObs, MockDomainEnv>>(null_witness).is_err());
+
+    let result_index = tape
+        .0
+        .iter()
+        .position(|entry| {
+            matches!(entry,
+        RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Result)
+        })
+        .unwrap();
+    let mut reordered = wire.clone();
+    let row = reordered[result_index]
+        .pointer_mut("/reply/witness/action/SubmitResult/payload/rows/0")
+        .unwrap();
+    assert_eq!(
+        row.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    *row = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
+    let replay_wire =
+        |wire| replay_episode_from_tape(initial.clone(), &serde_json::from_value(wire).unwrap());
+    assert!(replay_wire(reordered)
+        .unwrap_err()
+        .to_string()
+        .contains("action at UI turn 15"));
+
+    for (index, path, value, expected) in [
+        (
+            reads[0],
+            "/reply/witness/mode",
+            serde_json::json!("private-input"),
+            "mode at UI turn 10",
+        ),
+        (
+            reads[0],
+            "/reply/witness/interrupt_reply",
+            serde_json::to_value(SessionInterruptReply::ClarifyAnswer("private-input".into()))
+                .unwrap(),
+            "interrupt_reply at UI turn 10",
+        ),
+        (
+            asks[0],
+            "/reply/widget",
+            serde_json::to_value(AskWidgetKind::WriteSqlConfirm {
+                sql: "private-input".into(),
+            })
+            .unwrap(),
+            "widget at UI turn 11",
+        ),
+        (
+            asks[0],
+            "/reply/prompt",
+            serde_json::json!("private-input"),
+            "prompt at UI turn 11",
+        ),
+    ] {
+        let mut changed = wire.clone();
+        *changed[index].pointer_mut(path).unwrap() = value;
+        let error = replay_wire(changed).unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && !error.contains("private-input"),
+            "{error}"
+        );
+    }
+
+    let mut legacy = tape.clone();
+    for entry in &mut legacy.0 {
+        if let RecordedEffectReply::ExecAction { witness, .. } = entry {
+            *witness = None;
+        } else if let RecordedEffectReply::SuspendedAsk { reply, .. } = entry {
+            *entry = RecordedEffectReply::Interrupt(reply.clone());
+        }
+    }
+    replay_wire(serde_json::to_value(legacy).unwrap()).unwrap();
+    let result = tape
+        .0
+        .iter()
+        .find_map(|entry| {
+            if let RecordedEffectReply::ExecAction { observation, .. } = entry {
+                (observation.mode == Mode::Result).then(|| observation.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let RecordedEffectReply::ExecAction { observation, .. } = &mut tape.0[reads[0]] else {
+        unreachable!()
+    };
+    *observation = result.clone();
+    assert!(replay_episode_from_tape(initial.clone(), &tape)
+        .unwrap_err()
+        .to_string()
+        .contains("observation mode mismatch"));
+    for asynchronous in [false, true] {
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.push_turn(Mode::Read, "Check.", "SELECT id FROM accounts;", false);
+        let mut rejected_tape = EpisodeReplayTape::new();
+        let error = if asynchronous {
+            futures::executor::block_on(portia_runtime::drive_episode_async(
+                initial.clone(),
+                &mut worker,
+                |env, _| std::future::ready(Ok((env, result.clone()))),
+                |_, _| async { unreachable!() },
+                Some(&mut rejected_tape),
+            ))
+        } else {
+            drive_episode_sync(
+                initial.clone(),
+                &mut worker,
+                |env, _| Ok((env, result.clone())),
+                |_, _| unreachable!(),
+                Some(&mut rejected_tape),
+            )
+        }
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("observation mode mismatch at UI turn 10"));
+        assert!(!rejected_tape
+            .0
+            .iter()
+            .any(|entry| matches!(entry, RecordedEffectReply::ExecAction { .. })));
+    }
+}
+
 fn arb_mode() -> impl Strategy<Value = Mode> {
     prop_oneof![
         Just(Mode::Probe),

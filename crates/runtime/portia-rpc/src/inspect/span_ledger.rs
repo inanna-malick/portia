@@ -221,3 +221,67 @@ impl ManagedSqlSession {
         task.recorded_span_cursor = spans.len();
     }
 }
+
+/// Build a shell trace without discarding unmatched spans or requested banks.
+pub fn make_turn_trace_json(
+    turn_index: usize,
+    state_before: u64,
+    event: &portia_runtime::SessionEvent<portia_sql::DriverObservation>,
+    gen_turn: portia_core::relay::CompletedRelayTurn,
+    requested_banks: &[portia_core::CartridgeBank],
+    observation_span: Option<&portia_runtime::EpisodeWireSpan>,
+) -> anyhow::Result<serde_json::Value> {
+    let spans = trace_spans(&gen_turn.spans, requested_banks)?;
+    Ok(serde_json::json!({
+        "event": "turn",
+        "turn_index": turn_index,
+        "state_version_before": state_before,
+        "session_event": event,
+        "full_wire_text": gen_turn.full_wire_text,
+        "spans": spans,
+        "observation_wire": observation_span.map(|s| &s.text),
+        "observation_span": observation_span,
+    }))
+}
+
+fn trace_spans(
+    spans: &[portia_core::relay::PenSpanRecord],
+    requested_banks: &[CartridgeBank],
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    anyhow::ensure!(
+        spans.len() == requested_banks.len(),
+        "turn trace has {} spans but {} requested banks",
+        spans.len(),
+        requested_banks.len()
+    );
+    Ok(spans
+        .iter()
+        .zip(requested_banks)
+        .map(|(span, requested)| {
+            let mut record = serde_json::json!(span);
+            record["requested_bank"] = serde_json::json!(requested);
+            record
+        })
+        .collect())
+}
+
+#[test]
+fn trace_spans_rejects_mismatch_in_either_direction() {
+    let span = portia_core::relay::PenSpanRecord {
+        step_index: 0,
+        phase: RelayPhase::TurnOpenPrefill,
+        pen: PenOwner::HarnessPen,
+        producer_bank: None,
+        consumer_bank: CartridgeBank::Base,
+        text: String::new(),
+        token_ids: vec![],
+    };
+    let span = std::slice::from_ref(&span);
+    let banks = [CartridgeBank::Base];
+    assert!(trace_spans(&[], &banks).is_err());
+    assert!(trace_spans(span, &[]).is_err());
+    assert_eq!(
+        trace_spans(span, &banks).unwrap()[0]["requested_bank"],
+        serde_json::json!(banks[0])
+    );
+}

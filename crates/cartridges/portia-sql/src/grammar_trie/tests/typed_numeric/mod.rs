@@ -71,15 +71,14 @@ fn discover_qwen35_tokenizer_path() -> Option<PathBuf> {
         .min()
 }
 
-fn cached_qwen35_tokenizer() -> Option<TokenizerHarness> {
-    static QWEN_TOK: OnceLock<Option<TokenizerHarness>> = OnceLock::new();
+fn cached_qwen35_tokenizer() -> Option<(PathBuf, TokenizerHarness)> {
+    static QWEN_TOK: OnceLock<Option<(PathBuf, TokenizerHarness)>> = OnceLock::new();
     QWEN_TOK
         .get_or_init(|| {
             let path = discover_qwen35_tokenizer_path()?;
-            Some(
-                TokenizerHarness::from_hf_tokenizer_json(&path)
-                    .expect("load cached Qwen3.5 tokenizer.json into TokTrie"),
-            )
+            let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&path)
+                .unwrap_or_else(|err| panic!("cannot load {}: {err}", path.display()));
+            Some((path, tokenizer))
         })
         .clone()
 }
@@ -105,7 +104,7 @@ fn verify_suite_on_synthetic_and_qwen35(suite: &GrammarAuditSuite) {
         .verify_batch_suite(suite)
         .expect("suite must pass under synthetic BPE");
 
-    if let Some(qwen_tok) = cached_qwen35_tokenizer() {
+    if let Some((_, qwen_tok)) = cached_qwen35_tokenizer() {
         let mut qwen_suite = suite.clone();
         qwen_suite.max_step_micros_budget = 500_000;
         GrammarVerifier::new(qwen_tok, suite.grammar.clone())
@@ -130,11 +129,32 @@ fn fermentation_schema() -> Vec<TableSchema> {
 
 #[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
+    if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
+        eprintln!("Qwen headroom tokenizer: {}", path.display());
+        check_wide_projections(tokenizer, &[(16, 12, false), (20, 15, false), (16, 12, true)]);
+    } else {
+        assert!(
+            !std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER")
+                .is_some_and(|value| !value.is_empty() && value != "0"),
+            "Qwen headroom gate requires tokenizer.json: run `hf download Qwen/Qwen3.5-0.8B-Base tokenizer.json` or set HF_HUB_CACHE to the populated hub cache"
+        );
+    }
+}
+
+#[test]
+fn projection_aliases_under_synthetic_masks() {
+    check_wide_projections(
+        synthetic_sql_tokenizer(),
+        &[(2, 3, false), (16, 12, false), (20, 15, false), (16, 12, true)],
+    );
+}
+
+fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, bool)]) {
+    const ITEM_CEILING: usize = 35_000;
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
-    let tokenizer = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
     let alias_token = tokenizer.tokenize_str(" AS");
     assert_eq!(alias_token.len(), 1);
-    for (tables, columns, shared) in [(16, 12, false), (20, 15, false), (16, 12, true)] {
+    for &(tables, columns, shared) in shapes {
         let schemas: Vec<_> = (0..tables)
             .map(|table| {
                 TableSchema::new(
@@ -153,6 +173,7 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
             ReadGrammarTier::StrictContextFree,
             ReadGrammarTier::AnalyticalWithCteAndAliases,
         ] {
+            let case = format!("{tables}x{columns} shared={shared} {tier:?}");
             let grammar = specialize_portable_lark_for_schemas_with_tier(
                 &schemas,
                 "start: select_stmt \";\"",
@@ -166,7 +187,13 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 tokenizer.clone(),
                 GrammarUnderTest::Lark(extract_lark(grammar)),
             )
-            .unwrap();
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+            let check = |sql: &str, accepted| {
+                let verdict = verifier
+                    .verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                    .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
+                assert_eq!(verdict.is_accepted(), accepted, "{case}: {sql}: canonical-forcing and forcing-disabled: {verdict:?}");
+            };
             if shared {
                 for sql in [
                     "SELECT tab_0.id AS source_id FROM tab_0;",
@@ -175,8 +202,7 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                     "SELECT tab_1.tab_0 AS collision FROM tab_1;",
                 ] {
                     assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
-                    let verdict = verifier.verify_string_greedy(sql).unwrap();
-                    assert!(verdict.is_accepted(), "{tier:?}: {sql}: {verdict:?}");
+                    check(sql, true);
                 }
                 continue;
             }
@@ -197,20 +223,9 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 ("tab_0.invented", false),
             ] {
                 let sql = format!("SELECT {projection} FROM tab_0;");
-                let verdict = verifier.verify_string_greedy(&sql).unwrap();
-                assert_eq!(
-                    verdict.is_accepted(),
-                    accepted,
-                    "{tables}x{columns} {tier:?}: {sql}: {verdict:?}"
-                );
+                check(&sql, accepted);
             }
-            let glued = verifier
-                .verify_string_greedy("SELECTx.val_0_0 FROM tab_0;")
-                .unwrap();
-            assert!(
-                !glued.is_accepted(),
-                "{tables}x{columns} {tier:?}: {glued:?}"
-            );
+            check("SELECTx.val_0_0 FROM tab_0;", false);
         }
     }
 }
@@ -528,7 +543,7 @@ proptest! {
             "summary": "Résumé \"ok\". 检查完毕。"
         });
         let text = format!("{body}\n</result>");
-        let harness = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
+        let harness = cached_qwen35_tokenizer().map(|(_, tokenizer)| tokenizer).unwrap_or_else(synthetic_sql_tokenizer);
         let mut runner = proptest::test_runner::TestRunner::new_with_rng(
             ProptestConfig::default(), proptest::test_runner::TestRng::from_seed(
                 proptest::test_runner::RngAlgorithm::ChaCha, &seed.to_le_bytes().repeat(4)));
@@ -614,7 +629,7 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
         .unwrap()
         .is_accepted());
 
-    if let Some(qwen_tok) = cached_qwen35_tokenizer() {
+    if let Some((_, qwen_tok)) = cached_qwen35_tokenizer() {
         let non_empty_ids = qwen_tok.tokenize_str(non_empty);
         let empty_ids = qwen_tok.tokenize_str(empty);
         // Pos 0..=2 on Qwen3.5 (vocab = 248,320):

@@ -12,7 +12,6 @@ use crate::{GuardedWriteError, PendingWriteObligation, SqlDialectKind};
 use anyhow::Result;
 use portia_core::{Mode, SessionInterruptReply, SessionWritePolicy};
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
     pub(super) fn exec_write(
@@ -21,6 +20,7 @@ impl LiveSqlSessionDriver {
         raw_sql: &str,
         ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
+        let cancellation = self.operation_cancellation();
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
@@ -146,17 +146,13 @@ impl LiveSqlSessionDriver {
         }
 
         let pre_db_version = self.db_version;
-        let write_res = {
-            let cancel_ref = self.active_cancel_flag();
-            self.backend.execute_guarded_write_qualified(
-                sql,
-                &target_ref,
-                sql_write_op,
-                self.task.write_confirm,
-                Some(cancel_ref),
-            )
-        };
-        let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
+        let write_res = self.backend.execute_guarded_write_qualified(
+            sql,
+            &target_ref,
+            sql_write_op,
+            self.task.write_confirm,
+            Some(&cancellation),
+        );
         self.task.ask_latch.on_db_step();
 
         match write_res {
@@ -228,7 +224,7 @@ impl LiveSqlSessionDriver {
                     }
                 }
 
-                let commit_receipt = if committed {
+                if committed {
                     self.task.observations.invalidate_after_committed_write(self.db_version);
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
@@ -249,21 +245,14 @@ impl LiveSqlSessionDriver {
                         mutated_tables: verification_clause,
                     };
                     self.task.committed_writes.push(receipt.clone());
-                    Some(receipt)
+                    DriverObservation::ok_committed_write(event_id, self.table_versions.clone(),
+                        Some(write_op), self.task.write_confirm, receipt)
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                     self.task.record_rejected_write(self.db_version, sql);
-                    None
-                };
-                DriverObservation::ok_write(
-                    event_id,
-                    self.db_version,
-                    self.table_versions.clone(),
-                    affected,
-                    Some(write_op),
-                    self.task.write_confirm,
-                )
-                .with_write_commit_receipt(commit_receipt)
+                    DriverObservation::ok_write(event_id, self.db_version, self.table_versions.clone(),
+                        Some(write_op), self.task.write_confirm)
+                }
             }
             Err(e) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;

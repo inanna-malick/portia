@@ -70,11 +70,11 @@ fn csv_cell_text(val: &Value) -> String {
     }
 }
 
-fn resolved_column_names(obs: &DriverObservation) -> Vec<String> {
-    if !obs.columns.is_empty() {
-        obs.columns.clone()
+fn resolved_column_names(columns: &[String], rows: &[Vec<Value>]) -> Vec<String> {
+    if !columns.is_empty() {
+        columns.to_vec()
     } else {
-        let width = obs.rows.first().map_or(0, Vec::len);
+        let width = rows.first().map_or(0, Vec::len);
         (1..=width).map(|i| format!("col_{i}")).collect()
     }
 }
@@ -82,7 +82,11 @@ fn resolved_column_names(obs: &DriverObservation) -> Vec<String> {
 /// Serialize `obs` as RFC-4180 CSV bytes (header row + data rows) via [`csv::WriterBuilder`].
 #[must_use]
 pub fn format_observation_csv(obs: &DriverObservation) -> String {
-    let cols = resolved_column_names(obs);
+    format_csv(&obs.columns, &obs.rows)
+}
+
+fn format_csv(columns: &[String], rows: &[Vec<Value>]) -> String {
+    let cols = resolved_column_names(columns, rows);
     if cols.is_empty() {
         return String::new();
     }
@@ -91,7 +95,7 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
         .from_writer(Vec::new());
     wtr.write_record(&cols).expect("in-memory CSV header write");
 
-    for row in &obs.rows {
+    for row in rows {
         let record = (0..cols.len()).map(|i| csv_cell_text(row.get(i).unwrap_or(&Value::Null)));
         wtr.write_record(record).expect("in-memory CSV row write");
     }
@@ -102,7 +106,7 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
 /// Serialize `obs` as a pretty JSON array of `{column: value}` row objects, disambiguating
 /// duplicate column names (`SELECT 1 AS x, 2 AS x` -> `"x"`, `"x#2"`) so zero cells are lost.
 pub fn format_observation_json(obs: &DriverObservation) -> Result<String> {
-    let cols = resolved_column_names(obs);
+    let cols = resolved_column_names(&obs.columns, &obs.rows);
     let unique_keys = allocate_unique_json_column_keys(&cols);
     let mut objects = Vec::with_capacity(obs.rows.len());
     for row in &obs.rows {
@@ -122,7 +126,7 @@ pub fn export_observation_to_path(
     path: &Path,
 ) -> Result<(ExportFormat, usize, usize)> {
     let format = ExportFormat::from_path(path)?;
-    let cols = resolved_column_names(obs);
+    let cols = resolved_column_names(&obs.columns, &obs.rows);
     if cols.is_empty() && obs.rows.is_empty() {
         bail!("Latest observation contains 0 tabular columns/rows to export");
     }
@@ -152,6 +156,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn csv_formats_anonymous_columns_and_quoted_newlines() {
+        assert_eq!(
+            format_csv(&[], &[vec![Value::Null, json!("a\nb")]]),
+            "col_1,col_2\n,\"a\nb\"\n"
+        );
+    }
+
+    #[test]
     fn format_observation_json_disambiguates_duplicate_column_names_without_cell_loss() {
         let obs = DriverObservation::ok_read(
             "evt_1",
@@ -161,8 +173,7 @@ mod tests {
             vec![vec![json!(1), json!(2), json!(3)]],
             None,
             WriteConfirmState::Ready,
-        )
-        .with_rows_affected(0);
+        );
         let rendered = format_observation_json(&obs).unwrap();
         let parsed: Vec<Value> = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed, vec![json!({ "x": 1, "x#2": 2, "x#3": 3 })]);

@@ -31,6 +31,73 @@ pub use types::{
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use epoch_state::CachedCatalogMetadata;
+use crate::backend::SqlCancellation;
+
+pub(super) struct OperationCancellation {
+    oneshot: Arc<AtomicBool>,
+    external: Option<Arc<AtomicBool>>,
+}
+
+impl SqlCancellation for OperationCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.oneshot.is_cancelled() || self.external.as_deref().is_some_and(SqlCancellation::is_cancelled)
+    }
+}
+
+impl Drop for OperationCancellation {
+    fn drop(&mut self) {
+        self.oneshot.store(false, Ordering::Release);
+    }
+}
+
+#[test]
+fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
+    use crate::backend::{collect_bounded_stream, ReadonlyQueryError, SqlQueryBudget};
+    use std::task::Poll;
+
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("SELECT 1;").unwrap();
+    let external = Arc::new(AtomicBool::new(false));
+    driver.set_cancel_flag(Some(Arc::clone(&external)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for eof in [true, false] {
+        let interrupt = driver.interrupt_handle();
+        let mut polls = 0;
+        let stream = futures::stream::poll_fn(|cx| {
+            polls += 1;
+            match polls {
+                1 => Poll::Ready(Some(Ok(()))),
+                2 => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                3 => {
+                    interrupt.interrupt();
+                    Poll::Ready((!eof).then_some(Ok(())))
+                }
+                _ => panic!("unexpected extra stream poll"),
+            }
+        });
+        let budget = SqlQueryBudget {
+            max_materialized_rows: 1,
+            ..Default::default()
+        };
+        let result = runtime.block_on(collect_bounded_stream(
+            vec!["id".into()],
+            stream,
+            budget,
+            Some(&driver.operation_cancellation()),
+            None,
+            |_| false,
+            |()| Ok((vec![serde_json::json!(1)], 1)),
+        ));
+        assert!(matches!(result, Err(ReadonlyQueryError::QueryCancelled)));
+        assert_eq!(polls, 3);
+        assert!(!external.load(Ordering::Acquire));
+    }
+}
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
@@ -356,10 +423,13 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn interrupt_handle(&self) -> DriverInterruptHandle {
-        self.oneshot_interrupt.store(false, Ordering::SeqCst);
         DriverInterruptHandle {
             armed: Arc::clone(&self.oneshot_interrupt),
         }
+    }
+
+    pub(super) fn operation_cancellation(&self) -> OperationCancellation {
+        OperationCancellation { oneshot: Arc::clone(&self.oneshot_interrupt), external: self.cancel_flag.clone() }
     }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
@@ -424,10 +494,9 @@ impl LiveSqlSessionDriver {
             Vec::new(),
             0,
             None,
-            Some(AskUserReply::YieldedToUser),
+            AskUserReply::YieldedToUser,
             self.write_confirm_state(),
         )
-        .with_chat_continuation(true)
     }
 }
 

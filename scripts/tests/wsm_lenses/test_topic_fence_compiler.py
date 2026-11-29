@@ -451,6 +451,7 @@ class TestTopicFenceCompiler(unittest.TestCase):
                 out_sidecar_safetensors=sidecar_st,
             )
             self.assertEqual(spec_doc["lowered_circuit_plan_v2"]["schema_version"], CIRCUIT_PLAN_V2_SCHEMA_VERSION)
+            self.assertNotIn("sidecar_bindings", spec_doc)
             self.assertTrue(spec_doc["pair_midpoint_gate_deflation"])
             self.assertTrue(spec_doc["exact_bf16_zero_background"])
             self.assertNotIn("positive_activations", spec_doc)
@@ -470,7 +471,7 @@ class TestTopicFenceCompiler(unittest.TestCase):
                 bad_doc = dict(spec_doc, activations_logical_sha256="0" * 64)
                 bad_doc["lowered_circuit_plan_v2"] = dict(
                     spec_doc["lowered_circuit_plan_v2"],
-                    sidecar_bindings=[dict(spec_doc["sidecar_bindings"][0], logical_capture_sha256="0" * 64)],
+                    sidecar_bindings=[dict(spec_doc["lowered_circuit_plan_v2"]["sidecar_bindings"][0], logical_capture_sha256="0" * 64)],
                 )
                 bad_spec_json.write_text(json.dumps(bad_doc), encoding="utf-8")
                 bad_proc = subprocess.run(

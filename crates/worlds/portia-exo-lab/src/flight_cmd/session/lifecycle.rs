@@ -336,7 +336,7 @@ impl<P: GuestExecPort> FlightSession<P> {
                             .replay_tape
                             .0
                             .iter()
-                            .any(|e| matches!(e, RecordedEffectReply::ExecAction(_)));
+                            .any(|e| matches!(e, RecordedEffectReply::ExecAction { .. }));
                         if !has_turn_exec {
                             ps.initial_root_episode_state
                                 .context_tree
@@ -355,17 +355,27 @@ impl<P: GuestExecPort> FlightSession<P> {
                                 ));
                             }
                         } else {
-                            if let Some(last_exec) = root_pn
-                                .replay_tape
-                                .0
-                                .iter_mut()
-                                .rev()
-                                .find_map(|e| match e {
-                                    RecordedEffectReply::ExecAction(ex) => Some(ex),
-                                    _ => None,
-                                })
+                            if let Some(last_env) =
+                                root_pn
+                                    .replay_tape
+                                    .0
+                                    .iter_mut()
+                                    .rev()
+                                    .find_map(|e| match e {
+                                        RecordedEffectReply::ExecAction { env_state, .. } => {
+                                            Some(env_state)
+                                        }
+                                        RecordedEffectReply::Prefill(_)
+                                        | RecordedEffectReply::SampleToken(_)
+                                        | RecordedEffectReply::ConsumeToken(_)
+                                        | RecordedEffectReply::GenerateSpan(_)
+                                        | RecordedEffectReply::ReplayFromSnapshot(_)
+                                        | RecordedEffectReply::SpliceKvSlot(_)
+                                        | RecordedEffectReply::SuspendedAsk { .. }
+                                        | RecordedEffectReply::Interrupt(_) => None,
+                                    })
                             {
-                                last_exec.env_state.context_tree.children.push(goal_node);
+                                last_env.context_tree.children.push(goal_node);
                             }
                             if let Some(RecordedEffectReply::Prefill(tail_pf)) =
                                 root_pn.replay_tape.0.last_mut()

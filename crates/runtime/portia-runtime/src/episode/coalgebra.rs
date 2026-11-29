@@ -141,6 +141,10 @@ pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
 }
 
 impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
+    pub(super) fn ui_turn_index(&self) -> Result<usize, RuntimeError> {
+        super::checked_ui_turn_index(self.config.base_ui_turn_index, self.turn_index)
+    }
+
     #[must_use]
     pub fn new(config: EpisodeConfig) -> Self {
         Self::with_bank_resolution(config, BankResolutionPolicy::UnpatchedBaseTrunk)
@@ -243,6 +247,7 @@ pub struct EpisodeExecCont<P: WireProtocol, Obs, EnvState> {
     pub completed_turn: CompletedRelayTurn<P>,
     pub ask_widget: Option<AskWidgetKind>,
     pub yield_policy: PostExecYieldPolicy,
+    interrupt_reply: Option<SessionInterruptReply>,
     _env_marker: std::marker::PhantomData<EnvState>,
 }
 
@@ -253,12 +258,14 @@ impl<P: WireProtocol, Obs: PartialEq, EnvState> PartialEq for EpisodeExecCont<P,
             completed_turn,
             ask_widget,
             yield_policy,
+            interrupt_reply,
             _env_marker: _,
         } = self;
         *ledger == other.ledger
             && *completed_turn == other.completed_turn
             && *ask_widget == other.ask_widget
             && *yield_policy == other.yield_policy
+            && *interrupt_reply == other.interrupt_reply
     }
 }
 
@@ -289,6 +296,7 @@ impl<P: WireProtocol, Obs, EnvState> EpisodeExecCont<P, Obs, EnvState> {
             completed_turn,
             ask_widget,
             yield_policy,
+            interrupt_reply: None,
             _env_marker: std::marker::PhantomData,
         }
     }

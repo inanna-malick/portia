@@ -27,7 +27,7 @@ use proptest::prelude::*;
 fn assert_turn_grammar_matches_independent_mode_queries(driver: &LiveSqlSessionDriver) {
     let prepared = CachedTurnGrammar::new(driver).unwrap();
     let expected_modes = driver.legal_modes().unwrap();
-    assert_eq!(prepared.legal_modes, expected_modes);
+    assert_eq!(prepared.legal_mode_set(), &expected_modes);
     for &mode in expected_modes.as_slice() {
         assert_eq!(
             prepared.grammar_cartridge_spec(mode),

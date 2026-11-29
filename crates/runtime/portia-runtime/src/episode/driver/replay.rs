@@ -53,8 +53,54 @@ where
             (EpisodeStep::SpliceKvSlot { cont, .. }, RecordedEffectReply::SpliceKvSlot(r)) => {
                 cont.resume(r.clone())?
             }
-            (EpisodeStep::ExecAction { cont, .. }, RecordedEffectReply::ExecAction(r)) => {
-                cont.resume(r.clone())?
+            (
+                EpisodeStep::ExecAction { req, cont, .. },
+                RecordedEffectReply::ExecAction {
+                    witness,
+                    env_state,
+                    observation,
+                },
+            ) => {
+                if let Some(expected) = witness {
+                    if let Some(field) = expected.mismatched_field(&req)? {
+                        return Err(demand_mismatch(
+                            "exec_action", field, req.ui_turn_index, idx - 1,
+                        ));
+                    }
+                }
+                cont.resume(ExecActionReply {
+                    env_state: env_state.clone(),
+                    observation: observation.clone(),
+                })?
+            }
+            (
+                EpisodeStep::SuspendedAsk {
+                    widget,
+                    ask_payload,
+                    cont,
+                },
+                RecordedEffectReply::SuspendedAsk {
+                    ui_turn_index,
+                    widget: expected,
+                    prompt,
+                    reply,
+                },
+            ) => {
+                let mismatch = if *ui_turn_index != cont.ui_turn_index {
+                    Some("ui_turn_index")
+                } else if widget != *expected {
+                    Some("widget")
+                } else if ask_payload != *prompt {
+                    Some("prompt")
+                } else {
+                    None
+                };
+                if let Some(field) = mismatch {
+                    return Err(demand_mismatch(
+                        "suspended_ask", field, cont.ui_turn_index, idx - 1,
+                    ));
+                }
+                cont.resume(reply.clone())?
             }
             (EpisodeStep::SuspendedAsk { cont, .. }, RecordedEffectReply::Interrupt(r)) => {
                 cont.resume(r.clone())?
@@ -67,7 +113,8 @@ where
                     RecordedEffectReply::GenerateSpan(_) => "generate_span",
                     RecordedEffectReply::ReplayFromSnapshot(_) => "replay_from_snapshot",
                     RecordedEffectReply::SpliceKvSlot(_) => "splice_kv_slot",
-                    RecordedEffectReply::ExecAction(_) => "exec_action",
+                    RecordedEffectReply::ExecAction { .. } => "exec_action",
+                    RecordedEffectReply::SuspendedAsk { .. } => "suspended_ask",
                     RecordedEffectReply::Interrupt(_) => "interrupt",
                 };
                 return Err(RuntimeError::invalid_transition(format!(
@@ -77,6 +124,12 @@ where
             }
         };
     }
+}
+
+fn demand_mismatch(kind: &str, field: &str, turn: usize, index: usize) -> RuntimeError {
+    RuntimeError::invalid_transition(format!(
+        "{kind} demand mismatch: {field} at UI turn {turn} (effect index {index})"
+    ))
 }
 
 /// Deterministically step a live domain environment against a recorded [`EpisodeWireSpan`] trace
@@ -212,7 +265,7 @@ where
                 })?;
             }
             EpisodeStep::GenerateSpan { req, cont } => {
-                let ui_turn_idx = cont.ledger.config.base_ui_turn_index + cont.ledger.turn_index;
+                let ui_turn_idx = cont.ledger.ui_turn_index()?;
                 let count = recorded_spans[span_cursor..]
                     .iter()
                     .take_while(|s| {

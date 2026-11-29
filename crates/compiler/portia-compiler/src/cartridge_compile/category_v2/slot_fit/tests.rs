@@ -1,5 +1,5 @@
 use super::*;
-use crate::cartridge_compile::category_v2::compile_category_v2_bundle;
+use crate::cartridge_compile::category_v2::{compile_category_v2_bundle, CategoryV2CompileInputSpec, PlanInput};
 use crate::ir::lowered_plan::{
     CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
     CIRCUIT_PLAN_V2_SCHEMA_VERSION,
@@ -63,32 +63,36 @@ fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_templ
         let mut neg_all = lk_rows.clone();
         neg_all.extend(bg_rows.clone());
         CategoryV2CompileInputSpec {
-            lowered_circuit_plan_v2: Some(base_plan.clone()),
-            model_family: Some("Qwen/Qwen3-0.6B".to_string()),
-            base_intermediate_size: Some(3072),
-            widened_slots: Some(1),
-            allow_synthetic_fixture_targets: true,
-            norm_weight: norm_weight.clone(),
-            guard_activations: vec![w4b_guard.clone()],
-            slot_obligations: vec![CategorySlotObligationSpec {
-                obligation_id: "test_ob".to_string(),
-                layer_idx: 25,
-                positive_activations: pos_rows.clone(),
-                negative_activations: neg_all,
-                paired_lookalike_activations: if deflate {
-                    lk_rows.clone()
-                } else {
-                    Vec::new()
-                },
-                target_readout_vector: readout.clone(),
-                write_scale: 0.25,
-                unnormalized_residual_norm: unnorm,
-                min_positive_gate_margin: g_min,
-                pair_midpoint_gate_deflation: Some(deflate),
-                require_exact_bf16_zero: Some(true),
+            plan: PlanInput::Nested {
+                lowered_circuit_plan_v2: base_plan.clone(),
+            },
+            options: CategoryCompileOptions {
+                model_family: Some("Qwen/Qwen3-0.6B".to_string()),
+                base_intermediate_size: Some(3072),
+                widened_slots: Some(1),
+                allow_synthetic_fixture_targets: true,
+                norm_weight: norm_weight.clone(),
+                guard_activations: vec![w4b_guard.clone()],
+                slot_obligations: vec![CategorySlotObligationSpec {
+                    obligation_id: "test_ob".to_string(),
+                    layer_idx: 25,
+                    positive_activations: pos_rows.clone(),
+                    negative_activations: neg_all,
+                    paired_lookalike_activations: if deflate {
+                        lk_rows.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    target_readout_vector: readout.clone(),
+                    write_scale: 0.25,
+                    unnormalized_residual_norm: unnorm,
+                    min_positive_gate_margin: g_min,
+                    pair_midpoint_gate_deflation: Some(deflate),
+                    require_exact_bf16_zero: Some(true),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
+            },
         }
     };
 
@@ -218,26 +222,30 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     // 2. `[B9 — widened sham_c1 honors per-obligation midpoint protection basis]`:
     let sham_out = tmp.path().join("b9_sham.json");
     let b9_spec = CategoryV2CompileInputSpec {
-        lowered_circuit_plan_v2: Some(base_plan.clone()),
-        model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
-        base_intermediate_size: Some(64),
-        widened_slots: Some(1),
-        allow_synthetic_fixture_targets: true,
-        norm_weight: norm_w.clone(),
-        emit_sham_c1_out: Some(sham_out.clone()),
-        slot_obligations: vec![CategorySlotObligationSpec {
-            obligation_id: "b9_ob".into(),
-            layer_idx: 2,
-            positive_activations: pos_rows.clone(),
-            negative_activations: lk_rows.clone(),
-            paired_lookalike_activations: lk_rows.clone(),
-            target_readout_vector: readout.clone(),
-            min_positive_gate_margin: Some(25.0),
-            pair_midpoint_gate_deflation: Some(true),
-            require_exact_bf16_zero: Some(true),
+        plan: PlanInput::Nested {
+            lowered_circuit_plan_v2: base_plan.clone(),
+        },
+        options: CategoryCompileOptions {
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            norm_weight: norm_w.clone(),
+            emit_sham_c1_out: Some(sham_out.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b9_ob".into(),
+                layer_idx: 2,
+                positive_activations: pos_rows.clone(),
+                negative_activations: lk_rows.clone(),
+                paired_lookalike_activations: lk_rows.clone(),
+                target_readout_vector: readout.clone(),
+                min_positive_gate_margin: Some(25.0),
+                pair_midpoint_gate_deflation: Some(true),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
+        },
     };
     let b9_in = tmp.path().join("b9_in.json");
     std::fs::write(&b9_in, serde_json::to_vec_pretty(&b9_spec).unwrap()).unwrap();
@@ -293,25 +301,29 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
         .map(|g| g.lookalike_arm_states.row(0).to_vec())
         .collect();
     let b10_spec = CategoryV2CompileInputSpec {
-        lowered_circuit_plan_v2: Some(base_plan.clone()),
-        model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
-        base_intermediate_size: Some(64),
-        widened_slots: Some(1),
-        allow_synthetic_fixture_targets: true,
-        norm_weight: norm_w.clone(),
-        twin_family_groups: groups,
-        vocab_patches: vec![vp.clone()],
-        emit_label_permuted_out: Some(lp_out.clone()),
-        slot_obligations: vec![CategorySlotObligationSpec {
-            obligation_id: "b10_ob".into(),
-            layer_idx: 2,
-            positive_activations: pos_lp,
-            negative_activations: neg_lp,
-            target_readout_vector: readout.clone(),
-            require_exact_bf16_zero: Some(true),
+        plan: PlanInput::Nested {
+            lowered_circuit_plan_v2: base_plan.clone(),
+        },
+        options: CategoryCompileOptions {
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            norm_weight: norm_w.clone(),
+            twin_family_groups: groups,
+            vocab_patches: vec![vp.clone()],
+            emit_label_permuted_out: Some(lp_out.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b10_ob".into(),
+                layer_idx: 2,
+                positive_activations: pos_lp,
+                negative_activations: neg_lp,
+                target_readout_vector: readout.clone(),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
+        },
     };
     let b10_in = tmp.path().join("b10_in.json");
     std::fs::write(&b10_in, serde_json::to_vec_pretty(&b10_spec).unwrap()).unwrap();
@@ -333,8 +345,8 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
 
     // 4. `[B15 — dev_guard negative rows audited in bf16 & recorded in receipt]`:
     let mut b15_ok_spec = b9_spec.clone();
-    b15_ok_spec.emit_sham_c1_out = None;
-    b15_ok_spec.guard_negative_activations = vec![lk_rows[0].clone()];
+    b15_ok_spec.options.emit_sham_c1_out = None;
+    b15_ok_spec.options.guard_negative_activations = vec![lk_rows[0].clone()];
     let b15_ok_in = tmp.path().join("b15_ok_in.json");
     let b15_ok_out = tmp.path().join("b15_ok_out.json");
     std::fs::write(&b15_ok_in, serde_json::to_vec_pretty(&b15_ok_spec).unwrap()).unwrap();
@@ -347,7 +359,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     assert_eq!(b15_json["dev_neg_exact_zero_fraction"].as_f64(), Some(1.0));
 
     let mut b15_bad_spec = b15_ok_spec;
-    b15_bad_spec.guard_negative_activations = vec![pos_rows[0].clone()]; // Known firing positive!
+    b15_bad_spec.options.guard_negative_activations = vec![pos_rows[0].clone()]; // Known firing positive!
     let b15_bad_in = tmp.path().join("b15_bad_in.json");
     std::fs::write(&b15_bad_in, serde_json::to_vec_pretty(&b15_bad_spec).unwrap()).unwrap();
     assert!(
@@ -379,23 +391,27 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     .unwrap();
     let (sc_rcpt, _) = bind_and_verify_activation_sidecar(&sc_path, None, None).unwrap();
     let mk_b16 = |ob_pos: Vec<Vec<f64>>| CategoryV2CompileInputSpec {
-        lowered_circuit_plan_v2: Some(base_plan.clone()),
-        model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
-        base_intermediate_size: Some(64),
-        widened_slots: Some(1),
-        allow_synthetic_fixture_targets: true,
-        activations_safetensors: Some(PathBuf::from("b16.safetensors")),
-        activations_safetensors_sha256: Some(sc_rcpt.raw_safetensors_sha256.clone()),
-        activations_logical_sha256: Some(sc_rcpt.logical_capture_sha256.clone()),
-        slot_obligations: vec![CategorySlotObligationSpec {
-            obligation_id: "b16_ob".into(),
-            layer_idx: 2,
-            positive_activations: ob_pos,
-            target_readout_vector: readout.clone(),
-            require_exact_bf16_zero: Some(true),
+        plan: PlanInput::Nested {
+            lowered_circuit_plan_v2: base_plan.clone(),
+        },
+        options: CategoryCompileOptions {
+            model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            allow_synthetic_fixture_targets: true,
+            activations_safetensors: Some(PathBuf::from("b16.safetensors")),
+            activations_safetensors_sha256: Some(sc_rcpt.raw_safetensors_sha256.clone()),
+            activations_logical_sha256: Some(sc_rcpt.logical_capture_sha256.clone()),
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "b16_ob".into(),
+                layer_idx: 2,
+                positive_activations: ob_pos,
+                target_readout_vector: readout.clone(),
+                require_exact_bf16_zero: Some(true),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
+        },
     };
     let b16_pure_in = tmp.path().join("b16_pure.json");
     std::fs::write(
@@ -462,8 +478,8 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
 
     // 6. `[C7 — topology-free canonical Qwen3 rejects explicit OnePlusOffset]`:
     let mut c7_bad = b9_spec;
-    c7_bad.emit_sham_c1_out = None;
-    c7_bad.rmsnorm_convention = Some(RmsNormWeightConvention::OnePlusOffset);
+    c7_bad.options.emit_sham_c1_out = None;
+    c7_bad.options.rmsnorm_convention = Some(RmsNormWeightConvention::OnePlusOffset);
     let c7_bad_in = tmp.path().join("c7_bad_in.json");
     std::fs::write(&c7_bad_in, serde_json::to_vec_pretty(&c7_bad).unwrap()).unwrap();
     assert!(
@@ -473,8 +489,8 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     );
 
     let mut c7_q35_bad = c7_bad;
-    c7_q35_bad.model_family = Some("Qwen/Qwen3.5-0.8B-Base".into());
-    c7_q35_bad.rmsnorm_convention = Some(RmsNormWeightConvention::DirectWeight);
+    c7_q35_bad.options.model_family = Some("Qwen/Qwen3.5-0.8B-Base".into());
+    c7_q35_bad.options.rmsnorm_convention = Some(RmsNormWeightConvention::DirectWeight);
     let c7_q35_bad_in = tmp.path().join("c7_q35_bad_in.json");
     std::fs::write(
         &c7_q35_bad_in,
@@ -531,38 +547,46 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
         vec![-12.0, 25.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
     ];
     let spec = CategoryV2CompileInputSpec {
-        schema_version: Some("portia-circuit-plan-v2".into()),
-        placement: Some(CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+        plan: PlanInput::Inline(LoweredCircuitPlan {
+            schema_version: "portia-circuit-plan-v2".into(),
+            placement: CircuitPlacementKind::StaticHfSafetensors {
+                static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+            },
+            domain_spec: CircuitDomainSpec::Custom {
+                domain_name: "wave_b_test".into(),
+                metadata: std::collections::BTreeMap::new(),
+            },
+            topology: None,
+            circuit: None,
+            capture_stages: Vec::new(),
+            sidecar_bindings: Vec::new(),
         }),
-        domain_spec: Some(CircuitDomainSpec::Custom {
-            domain_name: "wave_b_test".into(),
-            metadata: std::collections::BTreeMap::new(),
-        }),
-        model_family: Some("Qwen/Qwen3-1.7B-Base".into()),
-        rmsnorm_convention: Some(RmsNormWeightConvention::DirectWeight),
-        base_intermediate_size: Some(64),
-        widened_slots: Some(1),
-        positive_activations: vec![
-            vec![15.0, 25.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            vec![15.0, 25.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-        ],
-        negative_activations: vec![vec![-20.0, 25.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
-        stock_pass_off_activations: stock_pass_rows.clone(),
-        protect_stock_pass_stems: true,
-        universal_positive_w_up_carrier: Some(true),
-        norm_gram_whiten_lambda: Some(0.10),
-        norm_weight: norm_scale,
-        target_layer: Some(2),
-        target_readout_vector: unscaled,
-        slot_obligations: vec![CategorySlotObligationSpec {
-            obligation_id: "wave_b_slot".into(),
-            layer_idx: 2,
-            require_exact_bf16_zero: Some(true),
-            min_positive_gate_margin: Some(10.0),
+        options: CategoryCompileOptions {
+            model_family: Some("Qwen/Qwen3-1.7B-Base".into()),
+            rmsnorm_convention: Some(RmsNormWeightConvention::DirectWeight),
+            base_intermediate_size: Some(64),
+            widened_slots: Some(1),
+            positive_activations: vec![
+                vec![15.0, 25.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![15.0, 25.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            negative_activations: vec![vec![-20.0, 25.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            stock_pass_off_activations: stock_pass_rows.clone(),
+            protect_stock_pass_stems: true,
+            universal_positive_w_up_carrier: Some(true),
+            norm_gram_whiten_lambda: Some(0.10),
+            norm_weight: norm_scale,
+            target_layer: Some(2),
+            target_readout_vector: unscaled,
+            slot_obligations: vec![CategorySlotObligationSpec {
+                obligation_id: "wave_b_slot".into(),
+                layer_idx: 2,
+                require_exact_bf16_zero: Some(true),
+                min_positive_gate_margin: Some(10.0),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
+        },
     };
     let in_path = tmp.path().join("wave_b_in.json");
     let out_path = tmp.path().join("wave_b_out.json");

@@ -99,6 +99,12 @@ pub fn emit_replay_spans_for_completed_turn(
     emit_replay_spans_for_turn(turn_index, turn.mode, &turn.plan, &turn.payload, bank_policy)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAskReplayPolicy {
+    FollowObservation,
+    OmitCompletedRoomReply,
+}
+
 /// Emit the full multi-turn replay span sequence (user prompt segments + 4 assistant spans per
 /// turn + `<tool_response>` spans on non-yielding turns) for `beam_tree` or warm-session replay.
 pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
@@ -107,6 +113,24 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
     initial_disposition: KvPrefillDisposition,
     events: &[SessionEvent<Obs>],
     bank_policy: &BankResolutionPolicy,
+) -> Result<Vec<EpisodeWireSpan>> {
+    emit_replay_spans_for_episode_with_policy(
+        base_turn_index,
+        user_prompt,
+        initial_disposition,
+        events,
+        bank_policy,
+        FinalAskReplayPolicy::FollowObservation,
+    )
+}
+
+pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
+    base_turn_index: usize,
+    user_prompt: &str,
+    initial_disposition: KvPrefillDisposition,
+    events: &[SessionEvent<Obs>],
+    bank_policy: &BankResolutionPolicy,
+    final_ask: FinalAskReplayPolicy,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =
         partition_user_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy);
@@ -130,7 +154,27 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
     }
 
     for (idx, ev) in events.iter().enumerate() {
-        let turn_idx = base_turn_index + idx;
+        let turn_idx = crate::episode::checked_ui_turn_index(base_turn_index, idx)?;
+        if ev.observation.mode() != ev.mode {
+            return Err(RuntimeError::invalid_transition(format!(
+                "observation mode mismatch at UI turn {turn_idx}: event {:?}, observation {:?}",
+                ev.mode, ev.observation.mode()
+            )));
+        }
+        if ev.route != ev.mode.route_tag() {
+            return Err(RuntimeError::invalid_transition(format!("route mismatch at UI turn {turn_idx}")));
+        }
+        let obs_chunk = ev.observation.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
+        let is_last = idx + 1 == events.len();
+        let chat_continuation = ev.observation.is_chat_continuation();
+        if ev.mode == Mode::Ask && chat_continuation && !is_last {
+            return Err(RuntimeError::invalid_transition(format!(
+                "trailing event after yielded Ask at UI turn {turn_idx}"
+            )));
+        }
+        if matches!(ev.mode, Mode::Result | Mode::Abstain) && !is_last {
+            return Err(RuntimeError::invalid_transition(format!("trailing event after {:?} at UI turn {turn_idx}", ev.mode)));
+        }
         out.extend(emit_replay_spans_for_turn(
             turn_idx,
             ev.mode,
@@ -138,15 +182,12 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
             &ev.payload,
             bank_policy,
         ));
-        let is_last = idx + 1 == events.len();
         let yielded_without_obs = is_last
             && (matches!(ev.mode, Mode::Result | Mode::Abstain)
-                || ev.observation.is_chat_continuation());
+                || chat_continuation
+                || (ev.mode == Mode::Ask
+                    && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {
-            let obs_chunk = ev
-                .observation
-                .format_wire_chunk()
-                .map_err(RuntimeError::DomainEnv)?;
             let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
             let res = bank_policy.resolve(raw_req);
             let req = if res == raw_req {

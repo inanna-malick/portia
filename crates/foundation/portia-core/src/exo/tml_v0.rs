@@ -402,6 +402,11 @@ pub struct ExoIsaBranchSpec {
 
 struct StrictJsonValue(Value);
 
+/// Deserialize a JSON value without losing object order or accepting duplicate keys.
+pub fn deserialize_strict_json_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    StrictJsonValue::deserialize(deserializer).map(|value| value.0)
+}
+
 impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct StrictVisitor;

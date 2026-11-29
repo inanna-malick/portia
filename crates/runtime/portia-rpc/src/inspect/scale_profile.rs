@@ -51,29 +51,91 @@ pub enum QwenScaleBand {
     B32,
 }
 
-impl QwenScaleBand {
-    /// `(num_layers, hidden_dim, base_intermediate_size, deltanet_layers, gqa_layers, router_layer)`.
-    #[must_use]
-    pub const fn architecture_tuple(self) -> (usize, usize, usize, usize, usize, usize) {
-        match self {
-            Self::B32 => (64, 5120, 25600, 0, 64, 62),
-            Self::B27 => (64, 5120, 17408, 48, 16, 62),
-            Self::B14 => (40, 5120, 17408, 0, 40, 38),
-            Self::B9 => (32, 4096, 12288, 24, 8, 30),
-            Self::B8 => (36, 4096, 12288, 0, 36, 34),
-            Self::Qwen3B4 => (36, 2560, 9728, 0, 36, 34),
-            Self::B4 => (32, 2560, 9216, 24, 8, 30),
-            Self::B2 | Self::B1_9 => (24, 2048, 6144, 18, 6, 22),
-            Self::B1_7 => (28, 2048, 6144, 0, 28, 26),
-            Self::B0_8 => (24, 1024, 3584, 18, 6, 22),
-            Self::B0_6 => (28, 1024, 3072, 0, 28, 26),
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+pub struct QwenScaleGeometry {
+    pub num_layers: usize,
+    pub hidden_dim: usize,
+    pub base_intermediate_size: usize,
+    pub deltanet_layers: usize,
+}
 
+impl QwenScaleGeometry {
+    pub const fn router_layer(self) -> usize {
+        self.num_layers.saturating_sub(2)
+    }
+    pub const fn gqa_layers(self) -> usize {
+        self.num_layers.saturating_sub(self.deltanet_layers)
+    }
+}
+
+#[test]
+fn undersized_geometry_does_not_wrap_layer_counts() {
+    let small = QwenScaleGeometry {
+        num_layers: 1,
+        deltanet_layers: 2,
+        ..QwenScaleBand::B2.geometry()
+    };
+    assert_eq!((small.router_layer(), small.gqa_layers()), (0, 0));
+}
+
+impl QwenScaleBand {
     #[must_use]
-    pub const fn base_inter_and_router(self) -> (usize, usize) {
-        let (_, _, base_inter, _, _, router_layer) = self.architecture_tuple();
-        (base_inter, router_layer)
+    pub const fn geometry(self) -> QwenScaleGeometry {
+        use portia_arch::qwen_config::QwenCheckpointGeometry;
+        let reference = match self {
+            Self::Qwen3B4 => QwenCheckpointGeometry::QWEN3_B4,
+            Self::B0_6 => QwenCheckpointGeometry::QWEN3_B0_6,
+            Self::B1_7 => QwenCheckpointGeometry::QWEN3_B1_7,
+            Self::B8 => QwenCheckpointGeometry::QWEN3_B8,
+            Self::B14 => QwenCheckpointGeometry::QWEN3_B14,
+            Self::B32 => QwenCheckpointGeometry::QWEN3_B32,
+            Self::B27 => {
+                return QwenScaleGeometry {
+                    num_layers: 64,
+                    hidden_dim: 5120,
+                    base_intermediate_size: 17408,
+                    deltanet_layers: 48,
+                }
+            }
+            Self::B9 => {
+                return QwenScaleGeometry {
+                    num_layers: 32,
+                    hidden_dim: 4096,
+                    base_intermediate_size: 12288,
+                    deltanet_layers: 24,
+                }
+            }
+            Self::B4 => {
+                return QwenScaleGeometry {
+                    num_layers: 32,
+                    hidden_dim: 2560,
+                    base_intermediate_size: 9216,
+                    deltanet_layers: 24,
+                }
+            }
+            Self::B2 | Self::B1_9 => {
+                return QwenScaleGeometry {
+                    num_layers: 24,
+                    hidden_dim: 2048,
+                    base_intermediate_size: 6144,
+                    deltanet_layers: 18,
+                }
+            }
+            Self::B0_8 => {
+                return QwenScaleGeometry {
+                    num_layers: 24,
+                    hidden_dim: 1024,
+                    base_intermediate_size: 3584,
+                    deltanet_layers: 18,
+                }
+            }
+        };
+        QwenScaleGeometry {
+            num_layers: reference.num_hidden_layers,
+            hidden_dim: reference.hidden_size,
+            base_intermediate_size: reference.base_intermediate_size,
+            deltanet_layers: 0,
+        }
     }
 }
 
@@ -274,8 +336,15 @@ impl ModelScaleSpec {
             | QwenScaleBand::B9
             | QwenScaleBand::B27 => ArchitectureProfileKind::Qwen35Hybrid,
         };
-        let (num_layers, hidden_dim, base_inter, dn_layers, gqa_layers, router_layer) =
-            band.architecture_tuple();
+        let geometry = band.geometry();
+        let QwenScaleGeometry {
+            num_layers,
+            hidden_dim,
+            base_intermediate_size: base_inter,
+            deltanet_layers: dn_layers,
+        } = geometry;
+        let router_layer = geometry.router_layer();
+        let gqa_layers = geometry.gqa_layers();
         let router_site = LoopSiteCoord::from_layer(LayerIndex::new(router_layer));
 
         Self {

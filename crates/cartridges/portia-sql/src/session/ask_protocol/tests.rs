@@ -206,7 +206,7 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
     assert!(parse_clarification_reply("   ").is_err());
 
     // Outbound ParseOnceAtDoor: YieldTerminalAsk records AskUserReply::YieldedToUser,
-    // emits TerminalOk {"status":"OK"}, and never reparses `obs.message` when `ask_reply` is None:
+    // emits TerminalOk {"status":"OK"}, and never reparses `obs.message` as a reply:
     let mut drv = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE t (id INTEGER PRIMARY KEY);"
     )
@@ -227,27 +227,6 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
         "{yield_wire}"
     );
 
-    let untyped_ask_obs = crate::session::observation::DriverObservation::ok_ask(
-        "obs-untyped",
-        0,
-        std::collections::BTreeMap::new(),
-        vec![],
-        vec![],
-        0,
-        Some(r#"{"selected":["101","102"]}"#.to_string()),
-        None,
-        WriteConfirmState::Ready,
-    );
-    assert_eq!(
-        extract_clarification_from_ask_observation(&untyped_ask_obs),
-        None
-    );
-    let untyped_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&untyped_ask_obs)
-        .unwrap()
-        .as_str()
-        .to_string();
-    assert!(
-        untyped_wire.contains("<tool_response>\nERROR:"),
-        "{untyped_wire}"
-    );
+    let untyped = yield_obs.with_message(Some(r#"{"selected":["101","102"]}"#.into()));
+    assert!(std::panic::catch_unwind(|| untyped.with_ask_reply(None)).is_err());
 }

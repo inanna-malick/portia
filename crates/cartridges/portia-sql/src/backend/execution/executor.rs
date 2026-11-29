@@ -2,7 +2,7 @@
 //! canonical schema discovery delegation, and bounded transactional write execution (`SqlxMultiDbBackend`).
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::backend::connection::target::{
 use crate::backend::discovery::{discover_all_table_schemas, discover_single_table_schema};
 use crate::backend::{
     collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryError,
-    ReadonlyQueryOutcome, SqlQueryBudget, SqlStreamLimitHit,
+    ReadonlyQueryOutcome, SqlCancellation, SqlQueryBudget, SqlStreamLimitHit,
 };
 use crate::engine::{QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
 
@@ -244,9 +244,9 @@ impl SqlxMultiDbBackend {
         &self,
         sql: &str,
         budget: SqlQueryBudget,
-        cancel_flag: Option<&AtomicBool>,
+        cancel_flag: Option<&dyn SqlCancellation>,
     ) -> std::result::Result<ReadonlyQueryOutcome, ReadonlyQueryError> {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
             return Err(ReadonlyQueryError::QueryCancelled);
         }
         let referenced_tables = validate_readonly_sql(self.dialect(), sql)?;
@@ -296,7 +296,7 @@ impl SqlxMultiDbBackend {
                             )
                             .await
                         }
-                        Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => {
+                        Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
                             Err(ReadonlyQueryError::QueryCancelled)
                         }
                         Err(e) if is_pg_statement_timeout(&e) => Ok((
@@ -356,7 +356,7 @@ impl SqlxMultiDbBackend {
                             )
                             .await
                         }
-                        Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => {
+                        Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
                             Err(ReadonlyQueryError::QueryCancelled)
                         }
                         Err(e) if is_mysql_statement_timeout(&e) => Ok((
@@ -413,7 +413,7 @@ impl SqlxMultiDbBackend {
         target_table: &str,
         write_op: SqlWriteOp,
         write_confirm: WriteConfirmState,
-        cancel_flag: Option<&AtomicBool>,
+        cancel_flag: Option<&dyn SqlCancellation>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         let expected_ref = QualifiedTableRef::parse_expected(target_table, self.dialect())?;
         self.execute_guarded_write_qualified(
@@ -431,7 +431,7 @@ impl SqlxMultiDbBackend {
         expected_ref: &QualifiedTableRef,
         write_op: SqlWriteOp,
         write_confirm: WriteConfirmState,
-        cancel_flag: Option<&AtomicBool>,
+        cancel_flag: Option<&dyn SqlCancellation>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         if self.is_read_only() {
             return Err(GuardedWriteError::ReadOnlyBackend);
@@ -439,7 +439,7 @@ impl SqlxMultiDbBackend {
         if write_confirm.is_vetoed() {
             return Err(GuardedWriteError::OperatorVetoed);
         }
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
             return Err(GuardedWriteError::QueryCancelled);
         }
         let (stmt_ref, parsed_op, _scope_probe) =
@@ -511,10 +511,10 @@ impl SqlxMultiDbBackend {
 /// Sample cancellation after DML and receipt collection, while rollback is still possible.
 fn ensure_write_can_commit<T>(
     outcome: Result<T, GuardedWriteError>,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_flag: Option<&dyn SqlCancellation>,
 ) -> Result<T, GuardedWriteError> {
     let value = outcome?;
-    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
         Err(GuardedWriteError::QueryCancelled)
     } else {
         Ok(value)

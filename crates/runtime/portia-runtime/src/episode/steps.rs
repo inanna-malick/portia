@@ -107,7 +107,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             }
             .into());
         }
-        let ui_turn_idx = self.config.base_ui_turn_index + turn_idx;
+        let ui_turn_idx = super::checked_ui_turn_index(self.config.base_ui_turn_index, turn_idx)?;
         on_event(EpisodeStreamEvent::TurnStarted {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,
@@ -210,6 +210,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 false,
             ),
         };
+        if let Err(err) = super::validate_action_observation(&completed, &obs, None, ui_turn_idx) {
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
+            return Err(err);
+        }
         if completed.mode == Mode::Write && obs.write_committed() {
             self.cycles.allow_post_write_verification_reads();
         }
@@ -220,9 +226,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         };
         let obs_span_recorded = matches!(prefill_res, Some(Ok(())));
         let resolved_action = if let Some(resolved_payload) = obs.resolved_result_payload() {
+            use portia_core::relay::TypedTurnAction;
             let preserved_source = match &completed.action {
-                portia_core::relay::TypedTurnAction::SubmitResult { row_source, .. } => *row_source,
-                _ => portia_core::ResultRowSource::ExplicitRows,
+                TypedTurnAction::SubmitResult { row_source, .. } => *row_source,
+                TypedTurnAction::ProbeSchema { .. } | TypedTurnAction::ReadQuery { .. }
+                | TypedTurnAction::AskUser { .. } | TypedTurnAction::WriteMutation { .. }
+                | TypedTurnAction::AbstainTask { .. } => portia_core::ResultRowSource::ExplicitRows,
             };
             portia_core::relay::TypedTurnAction::SubmitResult {
                 payload: resolved_payload,

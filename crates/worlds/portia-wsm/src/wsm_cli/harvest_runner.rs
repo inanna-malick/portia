@@ -17,7 +17,7 @@ use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
 use anyhow::{bail, ensure, Context, Result};
 use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
 use portia_compiler::cartridge_compile::category_v2::{
-    CategorySlotObligationSpec, CategoryV2CompileInputSpec,
+    CategoryCompileOptions, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 use portia_compiler::cartridge_compile::MountTarget;
 use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
@@ -491,26 +491,29 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
     };
 
     let spec = CategoryV2CompileInputSpec {
-        lowered_circuit_plan_v2: Some(plan),
-        sidecar_bindings: vec![binding_rcpt.clone()],
-        model_family: Some(resolved_family),
-        checkpoint_revision,
-        base_intermediate_size: base_inter,
-        widened_slots: Some(1),
-        activations_safetensors: Some(sidecar_ref_path),
-        activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
-        activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
-        use_strict_pre_divergence_cursors: all_pre_distinct,
-        sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
-        sibling_pairs: sibling_pairs.clone(),
-        target_layer: Some(inspect_layer),
-        target_readout_vector: readout,
-        norm_weight: inline_norm_weight,
-        write_scale: 0.25,
-        protect_stock_pass_stems: protect_stems,
-        slot_obligations,
-        rmsnorm_convention: Some(topo.rmsnorm_convention),
-        ..Default::default()
+        plan: PlanInput::Nested {
+            lowered_circuit_plan_v2: plan,
+        },
+        options: CategoryCompileOptions {
+            model_family: Some(resolved_family),
+            checkpoint_revision,
+            base_intermediate_size: base_inter,
+            widened_slots: Some(1),
+            activations_safetensors: Some(sidecar_ref_path),
+            activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
+            activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
+            use_strict_pre_divergence_cursors: all_pre_distinct,
+            sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
+            sibling_pairs: sibling_pairs.clone(),
+            target_layer: Some(inspect_layer),
+            target_readout_vector: readout,
+            norm_weight: inline_norm_weight,
+            write_scale: 0.25,
+            protect_stock_pass_stems: protect_stems,
+            slot_obligations,
+            rmsnorm_convention: Some(topo.rmsnorm_convention),
+            ..Default::default()
+        },
     };
 
     let harvest_meta = WsmHarvestMetadata {

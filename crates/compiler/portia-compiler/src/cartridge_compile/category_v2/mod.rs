@@ -18,8 +18,8 @@ pub use crate::phase_mmu::dc_slots::{
 pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
 pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
-    is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryNativeMlpBlockSpec,
-    CategorySlotObligationSpec, CategoryV2CompileInputSpec,
+    is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryCompileOptions,
+    CategoryNativeMlpBlockSpec, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 
 use crate::cartridge_compile::MountTarget;
@@ -54,10 +54,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn emit_zero_widen_identity_bundle(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     model_family: Option<String>,
-    sc_rcpt: &Option<SidecarBindingReceipt>,
+    sc_rcpt: Option<&SidecarBindingReceipt>,
     widened_slots: usize,
     out_json: &Path,
 ) -> Result<CategoryCompileBundleOutput> {
@@ -106,6 +106,107 @@ fn emit_zero_widen_identity_bundle(
     })
 }
 
+#[test]
+fn wire_plan_requires_exactly_one_plan_form() {
+    use serde_json::{json, Value};
+    let plan = json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement": {"placement_kind":"dynamic_runtime_span"}, "domain_spec": {"domain":"custom", "domain_name":"fixture", "metadata":{}}});
+    let nested = json!({"lowered_circuit_plan_v2":plan, "harvest_metadata": {"roots": 1}});
+    let inline: CategoryV2CompileInputSpec = serde_json::from_value(plan.clone()).unwrap();
+    let wrapped: CategoryV2CompileInputSpec = serde_json::from_value(nested.clone()).unwrap();
+    assert!(matches!(inline.plan, PlanInput::Inline(_)));
+    assert!(matches!(wrapped.plan, PlanInput::Nested { .. }));
+    assert_eq!(inline.plan.lowered(), wrapped.plan.lowered());
+    for mut spec in [inline, wrapped] {
+        spec.options.base_vocab_rows.insert(17, vec![1.5]);
+        spec.options.base_unembed_rows.insert(u32::MAX, vec![-2.0]);
+        let wire = serde_json::to_string(&spec).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CategoryV2CompileInputSpec>(&wire).unwrap(),
+            spec
+        );
+    }
+    let duplicate =
+        format!(r#"{{"lowered_circuit_plan_v2":{plan},"lowered_circuit_plan_v2":{plan}}}"#);
+    assert!(serde_json::from_str::<CategoryV2CompileInputSpec>(&duplicate).is_err());
+    for (key, value) in [
+        ("schema_version", plan["schema_version"].clone()),
+        ("placement", plan["placement"].clone()),
+        ("domain_spec", plan["domain_spec"].clone()),
+        ("circuit", Value::Null),
+        ("topology", Value::Null),
+        ("capture_stages", json!([])),
+        ("sidecar_bindings", json!([])),
+    ] {
+        let mut mixed = nested.clone();
+        mixed[key] = value;
+        let err = serde_json::from_value::<CategoryV2CompileInputSpec>(mixed).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+    }
+}
+
+#[test]
+fn bindings_require_one_matching_capture_and_agree_with_outer_digests() {
+    use crate::ir::lowered_plan::bind_and_verify_activation_sidecar;
+    use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("plan.json");
+    let sidecar = temp.path().join("capture.st");
+    let rows = [vec![1.0]];
+    write_f64_row_matrices_sidecar(
+        &sidecar,
+        &BTreeMap::from([("activations".into(), rows.as_slice())]),
+    )
+    .unwrap();
+    let (binding, _) = bind_and_verify_activation_sidecar(&sidecar, None, None).unwrap();
+    let mut plan: LoweredCircuitPlan = serde_json::from_value(serde_json::json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION,"placement":{"placement_kind":"dynamic_runtime_span"},"domain_spec":{"domain":"custom","domain_name":"test","metadata":{}}})).unwrap();
+    let mut options = CategoryCompileOptions::default();
+    assert!(bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .is_none());
+    options.activations_safetensors_sha256 = Some(binding.raw_safetensors_sha256.clone());
+    assert!(bind_sidecar_if_present(&input, &options, &plan).is_err());
+    plan.sidecar_bindings.push(binding.clone());
+    options.activations_safetensors_sha256 = None;
+    assert!(bind_sidecar_if_present(&input, &options, &plan).is_err());
+    options.activations_safetensors = Some("capture.st".into());
+    options.activations_safetensors_sha256 = Some(binding.raw_safetensors_sha256.clone());
+    options.activations_logical_sha256 = Some(binding.logical_capture_sha256.clone());
+    let bound = bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.receipt, binding);
+    assert_eq!(bound.matrices["activations"], rows);
+    options.activations_safetensors = Some(sidecar.clone());
+    assert!(bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .is_some());
+    options.activations_safetensors = Some("capture.st".into());
+    plan.sidecar_bindings[0].sidecar_rel_path = sidecar.display().to_string();
+    assert!(bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .is_some());
+    std::fs::copy(&sidecar, temp.path().join("elsewhere.st")).unwrap();
+    plan.sidecar_bindings.push(binding.clone());
+    assert!(bind_sidecar_if_present(&input, &options, &plan).is_err());
+    for bad in [
+        SidecarBindingReceipt {
+            raw_safetensors_sha256: "0".repeat(64),
+            ..binding.clone()
+        },
+        SidecarBindingReceipt {
+            logical_capture_sha256: "0".repeat(64),
+            ..binding.clone()
+        },
+        SidecarBindingReceipt {
+            sidecar_rel_path: "elsewhere.st".into(),
+            ..binding
+        },
+    ] {
+        plan.sidecar_bindings = vec![bad];
+        assert!(bind_sidecar_if_present(&input, &options, &plan).is_err());
+    }
+}
+
 struct WidenedEmitOutcome {
     manifest: WireCartridgeManifestJson,
     widened_slots: usize,
@@ -115,10 +216,10 @@ struct WidenedEmitOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_widened_or_dynamic_bundle(
-    spec: &CategoryV2CompileInputSpec,
+    spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     model_family: &Option<String>,
-    sc_rcpt: &Option<SidecarBindingReceipt>,
+    sc_rcpt: Option<&SidecarBindingReceipt>,
     geom: &HydratedTopLevelGeometry,
     base_inter: usize,
     is_qwen3_vocab: bool,
@@ -131,7 +232,16 @@ fn emit_widened_or_dynamic_bundle(
         CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
         } => *widened_slots,
-        _ => spec.widened_slots.unwrap_or_else(|| compiled.len().max(1)),
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode:
+                StaticPlacementMode::ZeroWidenIdentity { .. }
+                | StaticPlacementMode::NativeSlotReplace
+                | StaticPlacementMode::ProjectedDenseAndVocab,
+        }
+        | CircuitPlacementKind::FixedTensorExecutor { .. }
+        | CircuitPlacementKind::DynamicRuntimeSpan => {
+            spec.widened_slots.unwrap_or_else(|| compiled.len().max(1))
+        }
     };
     let mut perm_st: BTreeMap<LayerIndex, Vec<WireSlotEntryJson>> = BTreeMap::new();
     let mut banks: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> =
@@ -250,10 +360,13 @@ pub fn compile_category_v2_bundle(
 ) -> Result<CategoryCompileBundleOutput> {
     let raw = std::fs::read_to_string(input_json)
         .with_context(|| format!("failed reading {}", input_json.display()))?;
-    let spec: CategoryV2CompileInputSpec = serde_json::from_str(&raw)
+    let CategoryV2CompileInputSpec {
+        options: spec,
+        plan,
+    }: CategoryV2CompileInputSpec = serde_json::from_str(&raw)
         .with_context(|| format!("failed parsing {}", input_json.display()))?;
     let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
-    let plan = spec.resolve_lowered_plan()?;
+    let plan = plan.lowered();
     let has_obs = !spec.slot_obligations.is_empty()
         || !spec.positive_activations.is_empty()
         || !spec.sibling_pairs.is_empty()
@@ -266,7 +379,7 @@ pub fn compile_category_v2_bundle(
             .map(|t| t.compatibility.canonical_model_family().to_string())
     });
 
-    let (mut sc_rcpt, sc_mats) = bind_sidecar_if_present(input_json, &spec, &plan)?;
+    let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
 
     if let CircuitPlacementKind::StaticHfSafetensors {
         static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
@@ -274,9 +387,9 @@ pub fn compile_category_v2_bundle(
     {
         return emit_zero_widen_identity_bundle(
             &spec,
-            &plan,
+            plan,
             model_family,
-            &sc_rcpt,
+            capture.as_ref().map(|capture| &capture.receipt),
             *widened_slots,
             out_json,
         );
@@ -291,26 +404,28 @@ pub fn compile_category_v2_bundle(
             stratum_filter,
             require_exact_bf16_zero,
         } => (stratum_filter.as_deref(), *require_exact_bf16_zero),
-        _ => (None, false),
+        CircuitDomainSpec::Custom { .. } => (None, false),
     };
 
-    let obligations = resolve_filtered_obligations(&spec, &plan, stratum_filter)?;
+    let obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
     fold_obligation_inline_fit_vectors_into_sidecar_receipt(
-        &mut sc_rcpt,
+        capture.as_mut().map(|capture| &mut capture.receipt),
         &obligations,
         spec.use_strict_pre_divergence_cursors,
         &spec.sibling_pairs,
     )?;
+    let sc_mats = capture.as_ref().map(|capture| &capture.matrices);
+    let sc_rcpt = capture.as_ref().map(|capture| &capture.receipt);
     let geom = hydrate_top_level_geometry(
         &spec,
-        &plan,
+        plan,
         model_family.as_deref(),
         allow_synthetic,
         &obligations,
-        &sc_mats,
+        sc_mats,
     )?;
     let (compiled, exact_zero_all) =
-        compile_obligation_records(&spec, &geom, &sc_mats, &obligations, dom_exact_zero)?;
+        compile_obligation_records(&spec, &geom, sc_mats, &obligations, dom_exact_zero)?;
 
     let is_native = matches!(
         plan.placement,
@@ -318,12 +433,8 @@ pub fn compile_category_v2_bundle(
             static_mode: StaticPlacementMode::NativeSlotReplace
         }
     );
-    let (blocks, base_inter) = hydrate_native_blocks_and_base_inter(
-        &spec,
-        &sc_mats,
-        geom.hidden_dim,
-        geom.convention,
-    )?;
+    let (blocks, base_inter) =
+        hydrate_native_blocks_and_base_inter(&spec, sc_mats, geom.hidden_dim, geom.convention)?;
     let is_qwen3_vocab = model_family
         .as_deref()
         .and_then(|f| portia_core::ModelFamily::parse_flexible(f).ok())
@@ -365,9 +476,9 @@ pub fn compile_category_v2_bundle(
     ) = if is_native {
         let out = emit_native_slot_replacement_bundle(&NativeEmitParams {
             spec: &spec,
-            plan: &plan,
+            plan,
             model_family: &model_family,
-            sc_rcpt: &sc_rcpt,
+            sc_rcpt,
             hidden_dim: geom.hidden_dim,
             base_inter,
             is_qwen3_vocab,
@@ -390,9 +501,9 @@ pub fn compile_category_v2_bundle(
     } else {
         let out = emit_widened_or_dynamic_bundle(
             &spec,
-            &plan,
+            plan,
             &model_family,
-            &sc_rcpt,
+            sc_rcpt,
             &geom,
             base_inter,
             is_qwen3_vocab,

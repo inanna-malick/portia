@@ -51,6 +51,11 @@ pub enum TraceVerdict {
         steps: usize,
         max_step_micros: u64,
         total_micros: u64,
+        max_step_items: usize,
+        /// Zero-based mask step and token ID of the first item peak, if any mask ran.
+        #[serde(default)]
+        peak_item_locus: Option<(usize, u32)>,
+        max_lexer_cost: u64,
     },
     /// A token at `step_index` was disallowed by the grammar's token bitmask (or matcher already stopped).
     MaskRejectedAtStep {
@@ -117,6 +122,16 @@ pub enum GrammarHarnessError {
         actual_micros: u64,
         budget_micros: u64,
     },
+
+    #[error("{mode} step {step_index}, token {token_id} used {actual_items} Earley items, exceeding ceiling {max_allowed_items} on {input:?}")]
+    StepItemCeilingExceeded {
+        mode: &'static str,
+        input: String,
+        step_index: usize,
+        token_id: u32,
+        actual_items: usize,
+        max_allowed_items: usize,
+    },
 }
 
 /// Wrapper around `toktrie::TokEnv` supporting both real HuggingFace `tokenizer.json` files
@@ -130,6 +145,9 @@ pub struct TokenizerHarness {
 pub struct GrammarVerifier {
     harness: TokenizerHarness,
     grammar: GrammarUnderTest,
-    canonical: llguidance::Matcher,
-    unforced: llguidance::Matcher,
+    factory: llguidance::ParserFactory,
+    grammar_ir: llguidance::earley::Grammar,
+    lexer: llguidance::earley::lexerspec::LexerSpec,
+    canonical: llguidance::TokenParser,
+    unforced: llguidance::TokenParser,
 }

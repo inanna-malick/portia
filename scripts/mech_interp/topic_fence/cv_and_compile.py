@@ -131,7 +131,6 @@ def emit_topic_fence_compile_spec(
 
     spec_doc: dict[str, Any] = {
         "lowered_circuit_plan_v2": plan_doc,
-        "sidecar_bindings": [binding_rcpt],
         "model_family": bundle.resolved_model_family,
         "base_intermediate_size": bundle.base_intermediate_size,
         "widened_slots": widened_slots,
@@ -361,7 +360,6 @@ def run_leave_wrapper_out_cv(
                         },
                         "sidecar_bindings": [sc_rcpt],
                     },
-                    "sidecar_bindings": [sc_rcpt],
                     "model_family": bundle.resolved_model_family,
                     "base_intermediate_size": bundle.base_intermediate_size,
                     "widened_slots": 1,

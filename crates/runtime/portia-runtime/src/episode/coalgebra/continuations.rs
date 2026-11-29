@@ -87,7 +87,7 @@ impl<
     type Error = RuntimeError;
 
     fn resume(mut self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
-        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
         if let Some(span) = P::last_recorded_span(&self.turn_cont.state).cloned() {
             let requested_bank =
                 P::last_requested_consume_bank(&self.turn_cont.state).unwrap_or(span.consumer_bank);
@@ -141,7 +141,7 @@ impl<
         }
         self.ledger.turn_tokens_generated = total_generated;
 
-        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
         let selected_channel = reply.channel;
         let captured_sites = reply.captured_sites.clone();
         let exo_spec = (&self.turn_cont.spec as &dyn Any)
@@ -278,6 +278,8 @@ impl<
     type Error = RuntimeError;
 
     fn resume(self, reply: ExecActionReply<Obs, EnvState>) -> Result<Self::Step, Self::Error> {
+        let ui_turn_idx = self.ledger.ui_turn_index()?;
+        crate::episode::validate_action_observation(&self.completed_turn, &reply.observation, self.interrupt_reply.as_ref(), ui_turn_idx)?;
         let ExecActionReply {
             mut env_state,
             observation: obs,
@@ -285,7 +287,6 @@ impl<
         let mut ledger = self.ledger;
         let completed = self.completed_turn;
         let turn_idx = ledger.turn_index;
-        let ui_turn_idx = ledger.config.base_ui_turn_index + turn_idx;
         let qwen_mode = P::mode_as_qwen_mode(completed.mode);
 
         if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) && !obs.is_ok() {
@@ -295,6 +296,16 @@ impl<
             ));
         }
 
+        if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) {
+            let expected = match self.yield_policy {
+                PostExecYieldPolicy::ForceYield => Some(true),
+                PostExecYieldPolicy::ForceContinue => Some(false),
+                PostExecYieldPolicy::ClassifyFromEnv => None,
+            };
+            if let Some(expected) = expected {
+                crate::episode::validate_ask_yield(obs.is_chat_continuation(), expected, ui_turn_idx)?;
+            }
+        }
         if qwen_mode == Some(Mode::Write) && obs.write_committed() {
             ledger.cycles.allow_post_write_verification_reads();
         }
@@ -318,11 +329,12 @@ impl<
             if let Some(qwen_act) =
                 action_any.downcast_mut::<portia_core::relay::TypedTurnAction>()
             {
+                use portia_core::relay::TypedTurnAction;
                 let preserved_source = match &*qwen_act {
-                    portia_core::relay::TypedTurnAction::SubmitResult { row_source, .. } => {
-                        *row_source
-                    }
-                    _ => portia_core::ResultRowSource::ExplicitRows,
+                    TypedTurnAction::SubmitResult { row_source, .. } => *row_source,
+                    TypedTurnAction::ProbeSchema { .. } | TypedTurnAction::ReadQuery { .. }
+                    | TypedTurnAction::AskUser { .. } | TypedTurnAction::WriteMutation { .. }
+                    | TypedTurnAction::AbstainTask { .. } => portia_core::ResultRowSource::ExplicitRows,
                 };
                 *qwen_act = portia_core::relay::TypedTurnAction::SubmitResult {
                     payload: resolved_payload,
@@ -467,20 +479,19 @@ impl<
         } else {
             PostExecYieldPolicy::ForceContinue
         };
+        let mut cont = EpisodeExecCont::with_yield_policy(
+            self.ledger, self.completed_turn.clone(), Some(self.widget), yield_policy,
+        );
+        cont.interrupt_reply = Some(reply.clone());
         Ok(EpisodeStep::ExecAction {
             req: ExecActionDemand {
                 turn_index: self.turn_index,
                 ui_turn_index: self.ui_turn_index,
-                completed_turn: self.completed_turn.clone(),
+                completed_turn: self.completed_turn,
                 interrupt_reply: Some(reply),
             },
             env_state: self.env_state,
-            cont: EpisodeExecCont::with_yield_policy(
-                self.ledger,
-                self.completed_turn,
-                Some(self.widget),
-                yield_policy,
-            ),
+            cont,
         })
     }
 }

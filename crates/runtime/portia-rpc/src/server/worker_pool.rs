@@ -14,24 +14,13 @@ use portia_core::provenance::{CheckpointCompatibilityKey, ComputeDtype};
 use portia_core::{ModelFamily, ModelSourceSpec};
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
-    hash_local_file_sha256, resolve_and_inspect_worker_cartridge,
-    resolve_explicit_cartridge_against_roots, spawn_configured_worker_with_resolved,
-    StdioQwenWorkerClient,
+    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
+    ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-
-fn canonicalize_cartridge_key_path_and_sha(raw: &Path) -> (String, Option<String>) {
-    let resolved = resolve_explicit_cartridge_against_roots(raw);
-    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let sha = canon
-        .is_file()
-        .then(|| hash_local_file_sha256(&canon).ok().map(|(s, _)| s))
-        .flatten();
-    (format!("manifest:{}", canon.display()), sha)
-}
 
 fn canonicalize_optional_family(raw_family: &str) -> String {
     ModelFamily::parse_flexible(raw_family).map_or_else(
@@ -40,138 +29,11 @@ fn canonicalize_optional_family(raw_family: &str) -> String {
     )
 }
 
-fn resolve_cartridge_key_and_sha(
-    model_source: &ModelSourceSpec,
-    explicit_family: Option<&str>,
-    spec: &CartridgeRequestSpec,
-) -> (String, Option<String>) {
-    match spec {
-        CartridgeRequestSpec::UnpatchedBase => ("none".to_string(), None),
-        CartridgeRequestSpec::ExplicitFile(path) => canonicalize_cartridge_key_path_and_sha(path),
-        CartridgeRequestSpec::AutoDefaultForModel => {
-            let env_cart = std::env::var("PORTIA_CARTRIDGE_JSON")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(raw) = env_cart {
-                return match CartridgeRequestSpec::from_optional_cli_path(Some(Path::new(&raw))) {
-                    CartridgeRequestSpec::UnpatchedBase => ("none".to_string(), None),
-                    CartridgeRequestSpec::ExplicitFile(path) => {
-                        canonicalize_cartridge_key_path_and_sha(&path)
-                    }
-                    CartridgeRequestSpec::AutoDefaultForModel => ("default".to_string(), None),
-                };
-            }
-            let worker_model_id = model_source.worker_model_id();
-            let resolved_fam = model_source.family().cloned().or_else(|| {
-                resolve_model_family(&worker_model_id, explicit_family)
-                    .ok()
-                    .flatten()
-                    .and_then(|f| ModelFamily::parse_flexible(&f).ok())
-            });
-            if let Some(fam) = resolved_fam {
-                if let Some(default_fname) = fam.default_sql_cartridge_filename() {
-                    let rel = PathBuf::from("artifacts").join(default_fname);
-                    let resolved = resolve_explicit_cartridge_against_roots(&rel);
-                    if resolved.is_file() {
-                        return canonicalize_cartridge_key_path_and_sha(&rel);
-                    }
-                    return (format!("default:{default_fname}"), None);
-                }
-            }
-            ("default".to_string(), None)
-        }
-    }
-}
-
-fn hf_hub_cache_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for env_key in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                roots.push(PathBuf::from(trimmed));
-            }
-        }
-    }
-    if let Ok(hf_home) = std::env::var("HF_HOME") {
-        let trimmed = hf_home.trim();
-        if !trimmed.is_empty() {
-            roots.push(PathBuf::from(trimmed).join("hub"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            roots.push(PathBuf::from(trimmed).join(".cache/huggingface/hub"));
-        }
-    }
-    roots
-}
-
-fn is_valid_hf_snapshot_dir(dir: &Path) -> bool {
-    if !dir.is_dir() || !dir.join("config.json").is_file() {
-        return false;
-    }
-    if dir.join("model.safetensors.index.json").is_file() || dir.join("model.safetensors").is_file()
-    {
-        return true;
-    }
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|e| {
-            let p = e.path();
-            p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext == "safetensors" || ext == "bin")
-        })
-    })
-}
-
 fn try_resolve_local_hf_snapshot_dir(repo_id: &str) -> Option<PathBuf> {
-    let trimmed = repo_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let repo_folder = if trimmed.starts_with("models--") {
-        trimmed.to_string()
-    } else {
-        format!("models--{}", trimmed.replace('/', "--"))
-    };
-    for root in hf_hub_cache_roots() {
-        let repo_dir = root.join(&repo_folder);
-        let snaps_dir = repo_dir.join("snapshots");
-        if !snaps_dir.is_dir() {
-            continue;
-        }
-        let ref_main = repo_dir.join("refs/main");
-        if let Ok(rev_raw) = std::fs::read_to_string(&ref_main) {
-            let rev = rev_raw.trim();
-            if !rev.is_empty()
-                && !rev.contains('/')
-                && !rev.contains('\\')
-                && rev != "."
-                && rev != ".."
-            {
-                let cand = snaps_dir.join(rev);
-                if is_valid_hf_snapshot_dir(&cand) {
-                    return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
-                }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(&snaps_dir) {
-            let mut valid: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| is_valid_hf_snapshot_dir(p))
-                .collect();
-            valid.sort();
-            if let Some(last) = valid.pop() {
-                return Some(std::fs::canonicalize(&last).unwrap_or(last));
-            }
-        }
-    }
-    None
+    let snapshot = portia_arch::hf_cache::resolve_cached_snapshot_with(repo_id, |dir| {
+        portia_arch::hf_cache::has_checkpoint_weights(dir, true)
+    })?;
+    Some(std::fs::canonicalize(&snapshot).unwrap_or(snapshot))
 }
 
 fn is_remote_worker_cmd(worker_cmd: Option<&str>) -> bool {
@@ -230,9 +92,9 @@ pub struct WorkerPoolKey {
 
 impl WorkerPoolKey {
     #[must_use]
-    pub fn resolve_from_model_source(
+    pub fn from_resolved(
         model_source: &ModelSourceSpec,
-        request_spec: &CartridgeRequestSpec,
+        resolved: &ResolvedWorkerCartridge,
         effective_defaults: &RpcServerCliArgs,
     ) -> Self {
         let normalized_model = model_source.worker_model_id();
@@ -240,13 +102,24 @@ impl WorkerPoolKey {
             .model_family
             .as_deref()
             .map(canonicalize_optional_family);
-        let (cartridge_key, cartridge_sha256) =
-            resolve_cartridge_key_and_sha(model_source, model_family.as_deref(), request_spec);
+        let cartridge_key = match &resolved.inspected {
+            portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. } => {
+                "none".to_owned()
+            }
+            portia_arch::model_identity::InspectedCartridge::Layer { .. }
+            | portia_arch::model_identity::InspectedCartridge::Site { .. } => {
+                let path = std::fs::canonicalize(&resolved.resolved_path)
+                    .unwrap_or_else(|_| resolved.resolved_path.clone());
+                format!("manifest:{}", path.display())
+            }
+        };
+        let cartridge_sha256 = resolved.expected_sha256.clone();
         let checkpoint_compat_key = try_compute_local_checkpoint_key(
             model_source,
             model_family.as_deref(),
             effective_defaults.worker_cmd.as_deref(),
-        );
+        )
+        .or_else(|| resolved.provenance().compatibility_key.as_deref().cloned());
         Self {
             normalized_model,
             cartridge_key,
@@ -256,77 +129,6 @@ impl WorkerPoolKey {
             model_family,
             allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
         }
-    }
-
-    pub fn try_resolve_from_spec(
-        raw_model: &str,
-        request_spec: &CartridgeRequestSpec,
-        effective_defaults: &RpcServerCliArgs,
-    ) -> std::result::Result<Self, portia_core::ProvenanceError> {
-        let model_source = ModelSourceSpec::parse_wire_strict(raw_model)?;
-        Ok(Self::resolve_from_model_source(
-            &model_source,
-            request_spec,
-            effective_defaults,
-        ))
-    }
-
-    #[must_use]
-    pub fn resolve_from_spec(
-        raw_model: &str,
-        request_spec: &CartridgeRequestSpec,
-        effective_defaults: &RpcServerCliArgs,
-    ) -> Self {
-        match ModelSourceSpec::parse_wire_strict(raw_model) {
-            Ok(ms) => Self::resolve_from_model_source(&ms, request_spec, effective_defaults),
-            Err(_) => {
-                let normalized_model =
-                    portia_arch::model_identity::normalize_model_identifier(raw_model);
-                let model_family = effective_defaults
-                    .model_family
-                    .as_deref()
-                    .map(canonicalize_optional_family);
-                let (cartridge_key, cartridge_sha256) = match request_spec {
-                    CartridgeRequestSpec::UnpatchedBase => ("none".to_string(), None),
-                    CartridgeRequestSpec::ExplicitFile(p) => {
-                        canonicalize_cartridge_key_path_and_sha(p)
-                    }
-                    CartridgeRequestSpec::AutoDefaultForModel => ("default".to_string(), None),
-                };
-                let checkpoint_compat_key = Path::new(&normalized_model).is_dir().then(|| {
-                    let fam_str =
-                        resolve_model_family(&normalized_model, model_family.as_deref())
-                            .ok()
-                            .flatten();
-                    compute_snapshot_compatibility_key(
-                        Path::new(&normalized_model),
-                        fam_str.as_deref(),
-                        ComputeDtype::Bfloat16,
-                        None,
-                    )
-                    .ok()
-                }).flatten();
-                Self {
-                    normalized_model,
-                    cartridge_key,
-                    cartridge_sha256,
-                    checkpoint_compat_key,
-                    worker_cmd: effective_defaults.worker_cmd.clone(),
-                    model_family,
-                    allow_cartridge_model_mismatch: effective_defaults
-                        .allow_cartridge_model_mismatch,
-                }
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn resolve(
-        raw_model: &str,
-        request_spec: &CartridgeRequestSpec,
-        effective_defaults: &RpcServerCliArgs,
-    ) -> Self {
-        Self::resolve_from_spec(raw_model, request_spec, effective_defaults)
     }
 }
 
@@ -385,33 +187,21 @@ impl SharedWorkerPool {
         session_id: &SessionId,
         model_source: &ModelSourceSpec,
         cartridge_spec: &CartridgeRequestSpec,
-        cartridge_label: &str,
         read_only: bool,
         effective_defaults: &RpcServerCliArgs,
-    ) -> Result<SharedStdioWorkerHandle> {
+    ) -> Result<(SharedStdioWorkerHandle, String)> {
         let launch_opts = WorkerLaunchOptions {
             model_family: effective_defaults.model_family.clone(),
             allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
             trace_jsonl: None,
         };
-        let mut key = WorkerPoolKey::resolve_from_model_source(
-            model_source,
-            cartridge_spec,
-            effective_defaults,
-        );
         let resolved_cartridge = resolve_and_inspect_worker_cartridge(
-            &key.normalized_model,
+            &model_source.worker_model_id(),
             cartridge_spec,
             &launch_opts,
         )?;
-        key.cartridge_sha256 = resolved_cartridge.expected_sha256.clone();
-        if key.checkpoint_compat_key.is_none() {
-            key.checkpoint_compat_key = resolved_cartridge
-                .provenance()
-                .compatibility_key
-                .as_deref()
-                .cloned();
-        }
+        let key =
+            WorkerPoolKey::from_resolved(model_source, &resolved_cartridge, effective_defaults);
 
         let key_slot = {
             let mut map = self
@@ -459,9 +249,9 @@ impl SharedWorkerPool {
                     ok
                 };
                 if reusable {
-                    return Ok(SharedStdioWorkerHandle::new(
-                        existing_arc,
-                        session_id.as_str(),
+                    return Ok((
+                        SharedStdioWorkerHandle::new(existing_arc, session_id.as_str()),
+                        resolved_cartridge.display_label,
                     ));
                 }
             }
@@ -472,7 +262,7 @@ impl SharedWorkerPool {
             &key.normalized_model,
             &resolved_cartridge,
             effective_defaults.worker_cmd.as_deref(),
-            cartridge_label,
+            &resolved_cartridge.display_label,
             read_only,
             &launch_opts,
         )?;
@@ -492,7 +282,10 @@ impl SharedWorkerPool {
 
         let worker_arc = Arc::new(Mutex::new(worker));
         *slot_guard = Some(Arc::downgrade(&worker_arc));
-        Ok(SharedStdioWorkerHandle::new(worker_arc, session_id.as_str()))
+        Ok((
+            SharedStdioWorkerHandle::new(worker_arc, session_id.as_str()),
+            resolved_cartridge.display_label,
+        ))
     }
 }
 
@@ -542,7 +335,30 @@ mod tests {
         std::fs::write(repo_dir.join("refs/main"), "rev_b\n").unwrap();
         let ck_b = try_compute_local_checkpoint_key(&cat_spec, None, None)
             .expect("CatalogFamily should resolve updated refs/main compatibility_key");
-        assert_ne!(ck_a, ck_b, "updating refs/main must rotate checkpoint_compat_key");
+        assert_ne!(
+            ck_a, ck_b,
+            "updating refs/main must rotate checkpoint_compat_key"
+        );
+        std::fs::write(repo_dir.join("refs/main"), "rev_a").unwrap();
+        std::fs::write(
+            rev_a.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"missing":"missing.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            try_compute_local_checkpoint_key(&cat_spec, None, None),
+            Some(ck_b)
+        );
+        std::fs::remove_file(rev_a.join("model.safetensors.index.json")).unwrap();
+        std::fs::rename(
+            rev_a.join("tokenizer.json"),
+            rev_a.join("tokenizer_config.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            try_resolve_local_hf_snapshot_dir("Qwen/Qwen3-0.6B-Base").as_ref(),
+            Some(&rev_a)
+        );
         if let Some(old) = prev_hf {
             std::env::set_var("HF_HUB_CACHE", old);
         } else {
@@ -619,7 +435,6 @@ mod tests {
                 &s1,
                 &cat_spec,
                 &CartridgeRequestSpec::UnpatchedBase,
-                "none",
                 true,
                 &defaults,
             )
@@ -632,7 +447,6 @@ mod tests {
                 &s2,
                 &cat_spec,
                 &CartridgeRequestSpec::UnpatchedBase,
-                "none",
                 true,
                 &defaults,
             )
@@ -646,7 +460,6 @@ mod tests {
                 &s3,
                 &cat_spec,
                 &CartridgeRequestSpec::UnpatchedBase,
-                "none",
                 true,
                 &defaults,
             )

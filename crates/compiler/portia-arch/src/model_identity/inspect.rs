@@ -4,15 +4,11 @@ use super::{
     is_unpatched_base_cartridge_sentinel, normalize_model_identifier, resolve_model_family,
     ModelIdentityError,
 };
-use crate::qwen_config::{
-    Qwen35CheckpointConfig,
-    QWEN3_VOCAB_SIZE,
-};
+use crate::qwen_config::{Qwen35CheckpointConfig, QwenCheckpointGeometry, QWEN3_VOCAB_SIZE};
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use anyhow::{bail, Context, Result};
 use portia_core::{
-    ArtifactKind, ComputeDtype,
-    MeasuredWorkerHello, ModelFamily, QueryLayout, QwenScaleBand,
+    ArtifactKind, ComputeDtype, MeasuredWorkerHello, ModelFamily, QueryLayout,
     RmsNormWeightConvention,
 };
 use sha2::{Digest, Sha256};
@@ -260,22 +256,6 @@ pub fn inspect_runtime_provenance_and_manifest(
     }
 }
 
-/// Reference `(num_layers, hidden_size, base_intermediate_size, num_q_heads, num_kv_heads, head_dim, tie_word_embeddings)`
-/// for published `Qwen3` (`0.6B..32B`) checkpoints (`ASTRA_QWEN_WSM_ARCHITECTURE_REPORT.md` §1).
-const fn expected_qwen3_reference_geometry(
-    scale: QwenScaleBand,
-) -> Option<(usize, usize, usize, usize, usize, usize, bool)> {
-    match scale {
-        QwenScaleBand::B0_6 => Some((28, 1024, 3072, 16, 8, 128, true)),
-        QwenScaleBand::B1_7 => Some((28, 2048, 6144, 16, 8, 128, true)),
-        QwenScaleBand::B4 => Some((36, 2560, 9728, 32, 8, 128, true)),
-        QwenScaleBand::B8 => Some((36, 4096, 12288, 32, 8, 128, false)),
-        QwenScaleBand::B14 => Some((40, 5120, 17408, 40, 8, 128, false)),
-        QwenScaleBand::B32 => Some((64, 5120, 25600, 64, 8, 128, false)),
-        QwenScaleBand::B0_8 | QwenScaleBand::B2 | QwenScaleBand::B9 | QwenScaleBand::B27 => None,
-    }
-}
-
 /// Fail-closed `R2-19` verification of a worker's measured loaded-checkpoint witness (`MeasuredWorkerHello`)
 /// against expected `RuntimeProvenance` and (when local on disk) `config.json` + tokenizer digests.
 pub fn verify_measured_worker_hello(
@@ -323,20 +303,18 @@ pub fn verify_measured_worker_hello(
                 );
             }
             if !expected.model_mismatch_override {
-                if let Some((exp_l, exp_d, exp_ff, exp_hq, exp_hkv, exp_hd, exp_tie)) =
-                    expected_qwen3_reference_geometry(*scale)
-                {
-                    if hello.num_hidden_layers != exp_l
-                        || hello.hidden_size != exp_d
-                        || hello.intermediate_size < exp_ff
-                        || hello.num_attention_heads != exp_hq
-                        || hello.num_key_value_heads != exp_hkv
-                        || hello.head_dim != exp_hd
-                        || hello.tie_word_embeddings != exp_tie
+                if let Some(expected) = QwenCheckpointGeometry::qwen3(*scale) {
+                    if hello.num_hidden_layers != expected.num_hidden_layers
+                        || hello.hidden_size != expected.hidden_size
+                        || hello.intermediate_size < expected.base_intermediate_size
+                        || hello.num_attention_heads != expected.num_attention_heads
+                        || hello.num_key_value_heads != expected.num_key_value_heads
+                        || hello.head_dim != expected.head_dim
+                        || hello.tie_word_embeddings != expected.tie_word_embeddings
                         || hello.vocab_size != QWEN3_VOCAB_SIZE
                     {
                         bail!(
-                            "R2-19 Qwen3-{} measured_hello geometry mismatch: got (L={}, d={}, ff={}, hq={}, hkv={}, hd={}, V={}, tied={}), expected (L={exp_l}, d={exp_d}, ff>={exp_ff}, hq={exp_hq}, hkv={exp_hkv}, hd={exp_hd}, V={QWEN3_VOCAB_SIZE}, tied={exp_tie})",
+                            "R2-19 Qwen3-{} measured_hello geometry mismatch: got (L={}, d={}, ff={}, hq={}, hkv={}, hd={}, V={}, tied={}), expected base geometry {expected:?} (V={QWEN3_VOCAB_SIZE}; intermediate size may be widened)",
                             scale.as_str(),
                             hello.num_hidden_layers,
                             hello.hidden_size,

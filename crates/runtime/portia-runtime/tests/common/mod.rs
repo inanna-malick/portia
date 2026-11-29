@@ -14,7 +14,7 @@ use portia_runtime::{
     RuntimeError, TurnStepDisposition,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MockObs {
     pub id: String,
     pub mode: Mode,
@@ -87,7 +87,7 @@ impl EpisodeObservation for MockObs {
 /// Deterministic epistemic domain environment modelling catalog discovery, row reads,
 /// out-of-context `[MODE: WRITE]` confirmation (`Approve | Veto | Revise(note)` + `yolo`),
 /// conversational `[MODE: ASK]` clarification, and post-write verification.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockDomainEnv {
     pub version: u64,
     pub catalog_probed: bool,
@@ -98,6 +98,8 @@ pub struct MockDomainEnv {
     pub verified_after_write: bool,
     pub next_seq: usize,
     pub fail_result_before_verify: bool,
+    #[serde(default)]
+    pub return_read_for_write: bool,
 }
 
 impl Default for MockDomainEnv {
@@ -112,6 +114,7 @@ impl Default for MockDomainEnv {
             verified_after_write: false,
             next_seq: 0,
             fail_result_before_verify: false,
+            return_read_for_write: false,
         }
     }
 }
@@ -130,6 +133,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
         *self = Self {
             yolo: self.yolo,
             fail_result_before_verify: self.fail_result_before_verify,
+            return_read_for_write: self.return_read_for_write,
             ..Self::default()
         };
     }
@@ -214,7 +218,12 @@ impl EpistemicDomainEnv for MockDomainEnv {
             }
             TypedTurnAction::AskUser { question } => match ask_callback(question) {
                 Ok(raw_reply) => {
-                    let trimmed = match &raw_reply { portia_core::SessionInterruptReply::ClarifyAnswer(text) | portia_core::SessionInterruptReply::PrematureAskNudge(text) => text.trim(), _ => "" };
+                    use portia_core::SessionInterruptReply;
+                    let trimmed = match &raw_reply {
+                        SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text) => text.trim(),
+                        SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite
+                        | SessionInterruptReply::ReviseWrite { .. } | SessionInterruptReply::YieldTerminalAsk => "",
+                    };
                     if trimmed.is_empty() {
                         MockObs::err_msg(
                             id,
@@ -240,6 +249,9 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 ),
             },
             TypedTurnAction::WriteMutation { sql } => {
+                if self.return_read_for_write {
+                    return MockObs::ok_json(id, Mode::Read, serde_json::json!({"rows": []}));
+                }
                 if !self.yolo {
                     let reply = match ask_callback(sql) {
                         Ok(parsed) => parsed,
@@ -277,7 +289,9 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             obs.ask_reply = Some(note);
                             return obs;
                         }
-                        _ => panic!("unexpected mock write reply"),
+                        portia_core::SessionInterruptReply::ClarifyAnswer(_)
+                        | portia_core::SessionInterruptReply::PrematureAskNudge(_)
+                        | portia_core::SessionInterruptReply::YieldTerminalAsk => panic!("unexpected mock write reply"),
                     }
                 }
                 if sql.contains("FK_ERROR") {

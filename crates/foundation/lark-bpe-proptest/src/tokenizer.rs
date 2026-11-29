@@ -409,6 +409,31 @@ mod tests {
     }
 
     #[test]
+    fn replay_offsets_follow_decoded_non_eos_special_tokens() {
+        use crate::{GrammarUnderTest, GrammarVerifier};
+        let mut json = hf_fixture();
+        let mut special = json["added_tokens"][0].clone();
+        special["id"] = json!(4);
+        special["content"] = json!("<|im_start|>");
+        json["added_tokens"].as_array_mut().unwrap().push(special);
+        json["model"]["vocab"]["<|im_start|>"] = json!(4);
+        let harness = load_json(&json).unwrap();
+        assert_eq!(harness.tok_env().tok_trie().decode(&[4]), b"<|im_start|>");
+        let verifier = GrammarVerifier::new(
+            harness,
+            GrammarUnderTest::Lark(r#"start: <|im_start|> ("a" | "b")"#.into()),
+        )
+        .unwrap();
+        let partition = verifier.classify_unforced_trace(&[4, 0]).unwrap();
+        assert_eq!(partition.steps[1].byte_offset, 12);
+        let fork = verifier
+            .first_unforced_divergence(&[4, 0], &[4, 1])
+            .unwrap()
+            .unwrap();
+        assert_eq!((fork.locus_index, fork.byte_offset), (1, 12));
+    }
+
+    #[test]
     fn hf_verification_rejects_normalized_bytes_and_literal_eos() {
         let mut json = hf_fixture();
         json["normalizer"] = json!({"type": "Lowercase"});

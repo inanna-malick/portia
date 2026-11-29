@@ -35,7 +35,12 @@ sqlparser.workspace = true
 proptest.workspace = true
 recursion.workspace = true
 
+[build-dependencies]
+llguidance = { workspace = true }
+serde_json.workspace = true
+
 [dev-dependencies]
+llguidance.workspace = true
 half.workspace = true
 safetensors.workspace = true
 lark-bpe-proptest.workspace = true

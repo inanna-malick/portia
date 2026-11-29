@@ -118,29 +118,7 @@ pub fn compute_snapshot_compatibility_key(
     let mut required_shards = BTreeSet::new();
     if index_path.is_file() {
         let index_bytes = std::fs::read(&index_path)?;
-        let discovered = safetensors_surgeon::discover_checkpoint_shards(snapshot_dir).map_err(
-            |e| SnapshotProvenanceError::InvalidWeightIndex {
-                path: index_path.clone(),
-                detail: e.to_string(),
-            },
-        )?;
-        if discovered.weight_map.is_empty() {
-            return Err(SnapshotProvenanceError::InvalidWeightIndex {
-                path: index_path.clone(),
-                detail: "missing or empty weight_map object".into(),
-            }
-            .into());
-        }
-        for shard_str in &discovered.shard_filenames {
-            if !snapshot_dir.join(shard_str).is_file() {
-                return Err(SnapshotProvenanceError::MissingWeightShard {
-                    index_path: index_path.clone(),
-                    shard: shard_str.clone(),
-                }
-                .into());
-            }
-            required_shards.insert(shard_str.clone());
-        }
+        required_shards = crate::hf_cache::validated_index_shards(snapshot_dir)?;
         cfg_hasher.update(b"\0model.safetensors.index.json\0");
         cfg_hasher.update(index_bytes);
     } else if single_shard.is_file() {

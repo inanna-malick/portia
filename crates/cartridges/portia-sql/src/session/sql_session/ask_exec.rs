@@ -6,7 +6,6 @@ use crate::session::ask_protocol::AskUserReply;
 use crate::session::observation::{DriverObservation, ObservationOperation};
 use anyhow::Result;
 use portia_core::{Mode, SessionInterruptReply};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 impl LiveSqlSessionDriver {
     pub(super) fn next_event_id(&mut self) -> String {
@@ -39,16 +38,9 @@ impl LiveSqlSessionDriver {
     pub(super) fn with_session_facts(&self, mut obs: DriverObservation) -> DriverObservation {
         obs.session_read_only = matches!(obs.mode, Mode::Probe | Mode::Read) && self.is_read_only();
         if obs.mode == Mode::Read && !self.task.committed_writes.is_empty() {
-            obs.task_committed_writes = Some(Box::new(self.task.committed_writes.iter().map(Into::into).collect()));
+            obs = obs.with_task_committed_writes(self.task.committed_writes.iter().map(Into::into).collect());
         }
         obs
-    }
-
-    pub(super) fn active_cancel_flag(&self) -> &AtomicBool {
-        match &self.cancel_flag {
-            Some(cf) if !self.oneshot_interrupt.load(Ordering::Relaxed) => cf.as_ref(),
-            Some(_) | None => self.oneshot_interrupt.as_ref(),
-        }
     }
 
     pub(super) fn execute_ask_turn(
@@ -76,16 +68,15 @@ impl LiveSqlSessionDriver {
         };
         let (clarification, status, outcome) = match reply {
             SessionInterruptReply::YieldTerminalAsk => {
-                return DriverObservation::ok_terminal(
+                return DriverObservation::ok_ask(
                     event_id,
-                    Mode::Ask,
                     self.db_version,
                     self.table_versions.clone(),
+                    vec![], vec![], 0,
                     None,
+                    AskUserReply::YieldedToUser,
                     self.task.write_confirm,
-                )
-                .with_ask_reply(Some(AskUserReply::YieldedToUser))
-                .with_chat_continuation(true);
+                );
             }
             SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
                 self.task.ask_latch.record_clarification();
@@ -129,7 +120,7 @@ impl LiveSqlSessionDriver {
             ask_rows,
             1,
             Some(clarification),
-            Some(outcome),
+            outcome,
             self.task.write_confirm,
         )
     }

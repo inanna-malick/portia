@@ -3,6 +3,71 @@ use super::*;
 use portia_core::Mode;
 
 #[test]
+fn interrupt_at_write_precommit_rolls_back_the_update() {
+    use crate::backend::{GuardedWriteError, SqlCancellation};
+    use crate::session::tests::InterruptOnSecondPoll;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let external = Arc::new(AtomicBool::new(false));
+    let driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
+    ).unwrap().with_cancel_flag(Some(external.clone()));
+    let view = driver.operation_cancellation();
+    let cancel = InterruptOnSecondPoll::new(&view, driver.interrupt_handle());
+    assert!(!view.is_cancelled());
+    let result = driver.backend.execute_guarded_write("UPDATE seeds SET id = 2 WHERE id = 1;", "seeds",
+        crate::SqlWriteOp::Update, portia_core::WriteConfirmState::Ready, Some(&cancel));
+    assert!(matches!(result, Err(GuardedWriteError::QueryCancelled)));
+    assert_eq!(cancel.poll_count(), 2);
+    assert!(!external.is_cancelled());
+    let observed = driver.backend.query_readonly("SELECT id FROM seeds;", Default::default(), None).unwrap();
+    assert_eq!(observed.rows, vec![vec![serde_json::json!(1)]]);
+}
+
+#[test]
+fn rejected_read_clears_the_prior_limit_unless_cancelled() {
+    use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1), (2);",
+    ).unwrap().with_execution_budget(SqlExecutionBudget { max_materialized_rows: 1, ..Default::default() });
+    let read = driver.execute_turn(Mode::Read, "SELECT id FROM items ORDER BY id;", |_| unreachable!());
+    assert!(read.ok, "{read:?}");
+    let limit = SqlExecutionLimitHit::MaxRows { limit: 1 };
+    assert_eq!(driver.last_execution_limit_hit(), Some(&limit));
+    driver.interrupt_handle().interrupt();
+    let reject = |driver: &mut LiveSqlSessionDriver| driver.execute_turn(Mode::Read, "DELETE FROM items;", |_| unreachable!());
+    assert!(reject(&mut driver).error.unwrap().contains("SQLITE_INTERRUPT"));
+    assert_eq!(driver.last_execution_limit_hit(), Some(&limit));
+    assert!(reject(&mut driver).error.unwrap().contains("DML requires Mode::Write"));
+    assert_eq!(driver.last_execution_limit_hit(), None);
+}
+
+#[test]
+fn revised_write_and_rejected_read_consume_only_their_own_interrupt() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    let external = Arc::new(AtomicBool::new(false));
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap().with_cancel_flag(Some(Arc::clone(&external)));
+    driver.mark_all_tables_probed().unwrap();
+    let interrupt = driver.interrupt_handle();
+    let revised = driver.execute_turn(Mode::Write, "UPDATE seeds SET id = 2 WHERE id = 1;", |_| {
+        interrupt.interrupt();
+        Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "Use 3 instead".into() })
+    });
+    assert!(matches!(revised.ask_reply, Some(AskUserReply::WriteRevised { .. })), "{revised:?}");
+    let read = |driver: &mut LiveSqlSessionDriver| driver.execute_turn(Mode::Read, "SELECT id FROM seeds;", |_| unreachable!());
+    assert_eq!(read(&mut driver).rows, vec![vec![serde_json::json!(1)]]);
+    interrupt.interrupt();
+    assert!(!driver.execute_turn(Mode::Read, "DELETE FROM seeds;", |_| unreachable!()).ok);
+    assert!(read(&mut driver).ok);
+    external.store(true, Ordering::Release);
+    assert!(!read(&mut driver).ok);
+    assert!(external.load(Ordering::Acquire));
+}
+
+#[test]
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
     use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
 
@@ -75,6 +140,7 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
     );
     assert!(w1.ok);
 
+    driver.set_cancel_flag(Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
     let interrupt = driver.interrupt_handle();
     let canceller = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -100,6 +166,11 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
             .contains("SQLITE_INTERRUPT"),
         "unexpected interrupt error: {interrupted_obs:?}"
     );
+
+    driver.interrupt_handle().interrupt();
+    let _second_handle = driver.interrupt_handle();
+    let pending_interrupt = driver.execute_turn(Mode::Read, "SELECT id FROM seeds;", |_| unreachable!());
+    assert!(pending_interrupt.error.as_deref().is_some_and(|err| err.contains("SQLITE_INTERRUPT")));
 
     let next_read = driver.execute_turn(
         Mode::Read,
