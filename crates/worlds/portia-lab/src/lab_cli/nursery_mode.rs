@@ -34,12 +34,14 @@ pub enum PlaytestCommand {
 #[derive(Debug, Clone)]
 pub enum NurseryCommandMode {
     RenderReport {
+        progress_file: Option<PathBuf>,
         from_report_json: PathBuf,
         load_bank_json: Option<PathBuf>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
     },
     BuildBankOnly {
+        progress_file: Option<PathBuf>,
         save_bank_json: PathBuf,
         build_calibration_bank: bool,
         channel: InteractionChannel,
@@ -61,6 +63,7 @@ pub enum NurseryCommandMode {
         out_json: Option<PathBuf>,
     },
     HarvestOracleCapture {
+        progress_file: Option<PathBuf>,
         oracle_capture_out: PathBuf,
         save_bank_json: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
@@ -80,8 +83,12 @@ pub enum NurseryCommandMode {
         jobs: usize,
         out_json: Option<PathBuf>,
     },
-    Playtest(PlaytestCommand),
+    Playtest {
+        command: PlaytestCommand,
+        progress_file: Option<PathBuf>,
+    },
     EvalSweep {
+        progress_file: Option<PathBuf>,
         app_filter: NurseryAppFilter,
         channel: InteractionChannel,
         act_filter: Option<NurseryActFilter>,
@@ -160,6 +167,7 @@ impl NurseryCommandMode {
             coroner,
             out_json,
             out_md,
+            progress_file,
             from_report_json,
             oracle_capture_out,
             target_layer,
@@ -173,6 +181,30 @@ impl NurseryCommandMode {
         else {
             bail!("expected `portia-lab nursery` command");
         };
+
+        if let Some(path) = &progress_file {
+            let destination = std::path::absolute(path)?;
+            for (flag, other) in [
+                ("--out-json", &out_json),
+                ("--out-md", &out_md),
+                ("--failures-jsonl", &failures_jsonl),
+                ("--load-bank-json", &load_bank_json),
+                ("--save-bank-json", &save_bank_json),
+                ("--oracle-capture-out", &oracle_capture_out),
+                ("--from-report-json", &from_report_json),
+                ("--canary-bank-json", &canary_bank_json),
+                ("--trace-jsonl", &trace_jsonl),
+                ("--cartridge", &cartridge),
+            ] {
+                if let Some(other) = other {
+                    ensure!(
+                        destination != std::path::absolute(other)?,
+                        "--progress-file {} conflicts with {flag}",
+                        path.display()
+                    );
+                }
+            }
+        }
 
         if playtest_dir.is_none()
             && (playtest_mode.is_some() || playtest_payload.is_some() || playtest_copy_last_read)
@@ -195,6 +227,7 @@ impl NurseryCommandMode {
                 );
             }
             return Ok(Self::RenderReport {
+                progress_file,
                 from_report_json: src_report_path,
                 load_bank_json,
                 out_json,
@@ -270,7 +303,10 @@ impl NurseryCommandMode {
                     luna_concurrency: luna_concurrency.max(1),
                 },
             };
-            return Ok(Self::Playtest(pt_cmd));
+            return Ok(Self::Playtest {
+                command: pt_cmd,
+                progress_file,
+            });
         }
 
         let eff_branch_factor = branch_factor.unwrap_or(3).clamp(1, 4);
@@ -293,6 +329,7 @@ impl NurseryCommandMode {
 
         if let Some(capture_out_path) = oracle_capture_out {
             return Ok(Self::HarvestOracleCapture {
+                progress_file,
                 oracle_capture_out: capture_out_path,
                 save_bank_json,
                 load_bank_json,
@@ -325,6 +362,7 @@ impl NurseryCommandMode {
                 );
             }
             return Ok(Self::BuildBankOnly {
+                progress_file,
                 save_bank_json: save_path,
                 build_calibration_bank,
                 channel: parsed_channel,
@@ -359,6 +397,7 @@ impl NurseryCommandMode {
         }
 
         Ok(Self::EvalSweep {
+            progress_file,
             app_filter,
             channel: parsed_channel,
             act_filter,

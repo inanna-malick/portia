@@ -49,8 +49,9 @@ fn load_verified_channel_bank(
 }
 
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
-    match mode {
+    let progress_file = match mode {
         NurseryCommandMode::RenderReport {
+            progress_file,
             from_report_json,
             load_bank_json,
             out_json,
@@ -101,9 +102,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             } else if out_json.is_none() {
                 print!("{md}");
             }
-            Ok(())
+            progress_file
         }
         NurseryCommandMode::BuildBankOnly {
+            progress_file,
             save_bank_json,
             build_calibration_bank,
             channel,
@@ -173,9 +175,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 )?
             };
             save_verified_scenario_bank_json(&bank, &save_bank_json)?;
-            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())
+            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())?;
+            progress_file
         }
         NurseryCommandMode::HarvestOracleCapture {
+            progress_file,
             oracle_capture_out,
             save_bank_json,
             load_bank_json,
@@ -291,10 +295,13 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
-            Ok(())
+            progress_file
         }
-        NurseryCommandMode::Playtest(pt_cmd) => {
-            let pt_out = match pt_cmd {
+        NurseryCommandMode::Playtest {
+            command,
+            progress_file,
+        } => {
+            let pt_out = match command {
                 PlaytestCommand::Init {
                     dir,
                     load_bank_json,
@@ -351,9 +358,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 }
             };
             println!("{pt_out}");
-            Ok(())
+            progress_file
         }
         NurseryCommandMode::EvalSweep {
+            progress_file,
             app_filter,
             channel,
             act_filter,
@@ -472,6 +480,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 luna_concurrency,
                 run_coroner: coroner,
                 failures_jsonl: failures_jsonl.clone(),
+                progress_file: progress_file.clone(),
             };
 
             let write_md_if_requested =
@@ -545,10 +554,17 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             if let Some(ref path) = out_json {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
-            Ok(())
+            progress_file
         }
+    };
+    if let Some(path) = progress_file {
+        write_json_atomic_persist(&path, &serde_json::json!({"status": "completed"}))?;
     }
+    Ok(())
 }

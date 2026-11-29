@@ -607,7 +607,10 @@ fn nursery_and_gym_command_modes_reject_conflicting_cli_flags_fail_closed() {
     .unwrap();
     assert!(matches!(
         NurseryCommandMode::try_from_cli(step_cli.command).unwrap(),
-        NurseryCommandMode::Playtest(PlaytestCommand::Step { .. })
+        NurseryCommandMode::Playtest {
+            command: PlaytestCommand::Step { .. },
+            ..
+        }
     ));
 
     // 2. GymCommandMode & WorkerEndpointSpec fail-closed door rejections:

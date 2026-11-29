@@ -21,6 +21,7 @@ use portia_runtime::{
     ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -254,7 +255,7 @@ pub fn run_procedural_nursery_tree_sweep(
     let exec_cfg = Arc::new(config.clone());
     let async_trees = scheduled_trees.clone();
 
-    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
+    let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
             let mut workers = prewarm_workers(jobs, move |slot, total| {
                 spawn_tree_worker_slot(&spawn_cfg, spawn_resolved.as_deref(), slot, total)
@@ -314,10 +315,12 @@ pub fn run_procedural_nursery_tree_sweep(
 
                 let snap_dir = snapshot_root.clone();
                 let cfg_ref = Arc::clone(&exec_cfg);
+                let slots = progress.wave(depth, depth_work.len());
                 let (level_outcomes, returned_workers) = run_with_prewarmed_workers(
                     workers,
                     depth_work,
                     move |worker_opt, slot, (t_pos, tree, node, canonical, parent_state)| {
+                        slots.started(slot, tree.episode_index, node.node_id());
                         let out = execute_single_scenario_node(
                             &tree,
                             &node,
@@ -327,11 +330,11 @@ pub fn run_procedural_nursery_tree_sweep(
                             &cfg_ref,
                             worker_opt.as_mut(),
                             slot,
-                        )?;
-                        Ok((t_pos, out))
+                        );
+                        slots.finished(slot, out.as_ref().ok().map(|out| &out.receipt.verdict));
+                        out.map(|out| (t_pos, out))
                     },
-                )
-                .await?;
+                ).await?;
                 workers = returned_workers;
 
                 let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =
@@ -362,11 +365,11 @@ pub fn run_procedural_nursery_tree_sweep(
                 } else {
                     "fully_happy_colleague"
                 };
-                eprintln!(
+                progress.line(format!(
                     "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} {happy_key}={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
                     depth_total.saturating_sub(depth_pass + depth_ungraded),
                     all_failures.len()
-                );
+                ));
 
                 for (t_pos, candidates) in next_by_tree.into_iter().enumerate() {
                     let kept = if let Some(cap_k) = exec_cfg.beam_width.filter(|&k| k > 0) {
@@ -393,7 +396,10 @@ pub fn run_procedural_nursery_tree_sweep(
             }
 
             Ok((node_receipts_by_tree, all_failures, provenance))
-        })?;
+        })
+    };
+    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
+        super::progress::observe(config.progress_file.as_deref(), run_sweep)?;
 
     let mut coroner_diagnoses = Vec::new();
     if config.run_coroner {
@@ -447,7 +453,7 @@ pub fn run_procedural_nursery_tree_sweep(
     } else {
         "Fully Happy Colleague %"
     };
-    eprintln!(
+    let _ = writeln!(io::stderr().lock(),
         "[nursery] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
         buckets.overall.passed,
         buckets.overall.graded_nodes(),
