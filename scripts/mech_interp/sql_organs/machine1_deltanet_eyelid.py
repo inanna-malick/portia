@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.optimize import LinearConstraint, linprog, minimize
 
 from mech_interp import CartridgeBankMounter
 from mech_interp.branch_tree_xray.lineage import TURN_OPEN_PREFILL
@@ -25,20 +26,30 @@ def _open_receiver(query, rows, forbidden):
     _, singular, right = torch.linalg.svd(forbidden.double(), full_matrices=False)
     basis = right[singular > 1e-8 * singular.max()]
     free = rows - (rows @ basis.T) @ basis
-    seed = _project_orth(query, basis).double()
-    gram = free @ free.T
-    if not len(rows) or not (gram.diag() > 1e-12).all():
+    seed = query.double() - basis.T @ (basis @ query.double())
+    seed = F.normalize(seed, dim=0)
+    if not len(rows):
         raise ValueError('Machine1 selected z gate missing or excluded by receiver constraints')
-    slack = rows @ seed - 1
-    dual = torch.zeros_like(slack)
-    for _ in range(512):
-        for index in range(len(rows)):
-            step = torch.maximum(-dual[index], -slack[index] / gram[index, index])
-            dual[index] += step
-            slack += step * gram[index]
-        if slack.min() >= -1e-6 and not ((dual > 0) & (slack > 1e-6)).any():
-            break
-    vector = _project_orth(seed + free.T @ dual, basis, require_direction='Machine1 receiver')
+    _, singular, right = torch.linalg.svd(free, full_matrices=False)
+    axes = right[singular > torch.finfo(free.dtype).eps * max(free.shape) * max(1., singular[0].item())]
+    if not len(axes):
+        raise ValueError('Machine1 z half-spaces excluded by receiver constraints')
+    matrix = (free @ axes.T).numpy()
+    lower = (1.0000001 - rows @ seed).numpy()
+    feasible = linprog([0.] * len(axes), A_ub=-matrix, b_ub=-lower, bounds=(None, None), method='highs')
+    if not feasible.success:
+        raise ValueError(f'Machine1 z half-space feasibility: {feasible.message}')
+    scale = max(1., float(torch.from_numpy(feasible.x).norm()))
+    fit = minimize(lambda fit: .5 * (fit @ fit), feasible.x / scale, jac=lambda fit: fit,
+                   method='SLSQP', constraints=LinearConstraint(matrix * scale, lower, float('inf')),
+                   options=dict(ftol=1e-12, maxiter=1000))
+    if not fit.success:
+        raise ValueError(f'Machine1 z minimum-norm solve: {fit.message}')
+    solution = seed + axes.T @ torch.from_numpy(scale * fit.x)
+    solution -= basis.T @ (basis @ solution)
+    if not (rows @ solution >= 1.).all():
+        raise ValueError('Machine1 receiver missed pre-normalization z margin')
+    vector = F.normalize(solution.float(), dim=0)
     if not (rows @ vector.double() > 0).all():
         raise ValueError('Machine1 projected receiver cannot open every selected z gate')
     return vector
@@ -375,7 +386,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 if eye_grazing == 0:
                     final_eyelid_entries.append(_mk_entry(wg_ey, wu_ey, Xp_ex, u_final_eye, 1.85))
 
-    grazing_total = _machine1_grazing(classes, (wg_d, wg_s, wg_z, wg_a), wg_r, Xn_cold, Xn_int, catalog)
     metrics = {
         "upstream_layer": int(up_l),
         "deltanet_layer": int(dn_l),
@@ -383,9 +393,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "vt_cgs2_leak_norm": nerve["vt_cgs2_leak_norm"],
         "vpin_leak_norm": nerve["vpin_leak_norm"],
         "downstream_orient_gate_leak_max": round(downstream_gate_leak, 7),
-        "off_target_boundary_grazing_count": int(grazing_total),
-        "grazing_source": "synthetic rows on v5b core before Machine-1 fit",
-        "catalog_negative_tokens": len(catalog),
         "final_gqa_eyelid_active": bool(final_eyelid_entries),
         "final_eyelid_candidate_grazing": eye_grazing,
         "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
@@ -394,18 +401,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
     }
     return str(up_l), toolobs_entries, orient_recv_entries, final_eyelid_entries, metrics
-
-
-def _observation_grazing(classes, gates, interior):
-    """Count each gate on interior tokens and on all other classes' boundaries."""
-    return sum(_count_grazing(interior @ gate) + sum(
-        _count_grazing(rows @ gate) for index, rows in enumerate(classes) if index != own
-    ) for own, (_, gate) in enumerate(zip(classes, gates, strict=True)))
-
-
-def _machine1_grazing(classes, gates, receiver, cold, interior, catalog):
-    negatives = torch.cat((interior, catalog))
-    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver)
 
 
 class _Span(NamedTuple):
@@ -420,19 +415,43 @@ def _token_schedule(tokenizer, chat):
     spans = _segment_wire_text_into_spans(chat)
     if ''.join(span.text for span in spans) != chat:
         raise ValueError('Machine1 span segmentation changed the wire')
-    ids, offsets = encoded_offsets(tokenizer, chat)
+    cuts = [0]
+    end = 0
+    for index, span in enumerate(spans):
+        end += len(span.text)
+        following = spans[index + 1] if index + 1 < len(spans) else None
+        if span.span_role == 'payload':
+            if (not span.text.startswith('</think>\n<sql>\n') or following is None or
+                    following.span_role != 'close' or following.text != '</sql><|im_end|>\n'):
+                raise ValueError('Machine1 requires a single-line SQL payload followed by its matching close')
+        elif span.span_role == 'close' and (not index or spans[index - 1].span_role != 'payload'):
+            raise ValueError('Machine1 close without payload')
+        elif span.span_role == 'other_framing' or span.span_role == 'cursor' and span.text != TURN_OPEN_PREFILL:
+            raise ValueError('Machine1 unsupported or truncated wire layout')
+        elif span.span_role == 'orient':
+            if not span.text.endswith(']') or following is None or not following.text.startswith('\nPlan:'):
+                raise ValueError('Machine1 incomplete mode-to-plan handoff')
+            cuts.extend((end - 1, end, end + len('\nPlan:')))
+    cuts.append(len(chat))
+    ids, offsets = [], []
+    for begin, end in zip(cuts, cuts[1:]):
+        block_ids, block_offsets = encoded_offsets(tokenizer, chat[begin:end])
+        ids.extend(block_ids)
+        offsets.extend((begin + lo, begin + hi) for lo, hi in block_offsets)
     schedule = []
     start = char = 0
     for index, span in enumerate(spans):
         end = char + len(span.text)
         stop = at_char(offsets, end - 1, 'span end', span.span_role) + 1
-        if span.span_role == 'payload' and spans[index + 1].span_role == 'close':
+        if span.span_role == 'payload':
             tag_completion = chat.index('>', end)
             stop = at_char(offsets, tag_completion, 'tag completion', 'payload')
         marker = None
         if span.span_role == 'tool_obs':
             if not span.text.startswith(OBS_OPEN) or not span.text.endswith(OBS_CLOSE):
                 raise ValueError('Machine1 incomplete observation span')
+            if offsets[stop - 1][1] != end or stop < len(ids) and offsets[stop][0] != end:
+                raise ValueError(f'Machine1 observation-to-assistant handoff is not a token boundary at {end}')
             marker = at_char(offsets, end - len(OBS_CLOSE) + 1, 'observation close', 'tool_obs')
         elif span.requested_bank == 'OrientTrunk':
             if not span.text.startswith(TURN_OPEN_PREFILL):
@@ -447,15 +466,20 @@ def _token_schedule(tokenizer, chat):
     return ids, schedule
 
 
-def _cached_replay(model, mounter, manifest, ids, spans, observe=None):
+class Machine1ReplayError(ValueError):
+    """A mandatory cached observation could not be measured."""
+
+
+def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=None):
     schedule = [(span.bank, span.role, ids[span.start:span.stop]) for span in spans]
     proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
     pending = iter(spans)
     def after_span(_, args, output):
+        span = next(pending)
         cache = getattr(output, 'past_key_values', None)
         if cache is None:
-            raise ValueError('Machine1 span replay requires a recurrent cache at every bank transition')
-        span = next(pending)
+            raise Machine1ReplayError(f'{fixture}: {span.bank} {span.role} tokens [{span.start}, {span.stop}) '
+                                      'requires a recurrent cache')
         if observe is not None:
             observe(span, cache)
     with model.register_forward_hook(after_span):
@@ -477,7 +501,7 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None)
             for path, labels in machine1_paths(idx, schema):
                 ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL)
                 captured.clear()
-                _cached_replay(model, mounter, manifest, ids, spans)
+                _cached_replay(model, mounter, manifest, ids, spans, fixture=f'{schema[0]}/{"/".join(labels) or "user"}')
                 if len(captured) != 1 or captured[0].shape[1] != len(ids):
                     raise ValueError('Machine1 activation/token count mismatch')
                 seq = captured[0][0]
@@ -588,6 +612,9 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
             ids, spans = _token_schedule(tokenizer, path)
             observations = [span for span in spans if span.role == 'tool_obs']
             parent, child = observations[-2:]
+            parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0])
+            if parent_ids != ids[:parent.stop] or parent_spans != spans[:spans.index(parent) + 1]:
+                raise ValueError(f'Machine1 {schema[0]}/{labels[-1]} changed standalone parent token prefix')
             trials[schema[0], labels[-1]] = ids, spans, parent, child
     snapshots = {}
     for arm in ('deployed', 'ablated', 'native'):
@@ -605,7 +632,7 @@ def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot)
                 with ExitStack() as stack:
                     if arm == 'native':
                         stack.enter_context(dn.in_proj_a.register_forward_hook(native_decay))
-                    _cached_replay(model, mounted, config, ids, spans, observe)
+                    _cached_replay(model, mounted, config, ids, spans, fixture='/'.join((*trial, arm)), observe=observe)
                 if arm == 'native':
                     logs = torch.cat(decay)
                     if len(logs) != len(ids):

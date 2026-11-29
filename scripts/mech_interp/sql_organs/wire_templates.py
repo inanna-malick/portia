@@ -113,15 +113,23 @@ def machine1_wire(idx, schema):
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
     if idx % len(CAL_JOIN_SYNTH_SCHEMAS) == 0:
-        ambig_sql = select + f"{num} = 50 ORDER BY {pk}"
-        ambig_rows = psql_int_rows(cols, [(key, 50) for key in ids[1:]])
+        candidate_sql, key_ref = select + f"{num} = 50", pk
+        candidate_cols, candidates = cols, [(key, 50) for key in ids[1:]]
     else:
-        ambig_sql = f'SELECT "{pk}", "{num}", "{txt}", "{num}" / 4.0 AS ratio FROM "{table}" WHERE "{num}" = 50 ORDER BY "{pk}"'
-        ambig_rows = psql_rows((*cols, txt, 'ratio'), [(key, 50, label, 12.5) for key, label in zip(ids[1:], labels)])
+        candidate_sql = f'SELECT "{pk}", "{num}", "{txt}", "{num}" / 4.0 AS ratio FROM "{table}" WHERE "{num}" = 50'
+        key_ref = f'"{pk}"'
+        candidate_cols = (*cols, txt, 'ratio')
+        candidates = [(key, 50, label, 12.5) for key, label in zip(ids[1:], labels)]
+
+    def candidate_read(key=None):
+        predicate = '' if key is None else f' AND {key_ref} = {key}'
+        rows = candidates if key is None else [row for row in candidates if row[0] == key]
+        return candidate_sql + predicate + f' ORDER BY {key_ref}', psql_rows(candidate_cols, rows)
+
     variants = [
         ("one_read", "READ", select + f"{pk} = {ids[0]}", psql_int_rows(cols, [(ids[0], 42)])),
         ("zero_read", "READ", select + f"{pk} = {absent}", psql_int_rows(cols, [])),
-        ("ambig_cand", "READ", ambig_sql, ambig_rows),
+        ("ambig_cand", "READ", *candidate_read()),
         ("zero_write", "WRITE", f"UPDATE {table} SET {num} = 0 WHERE {pk} = {absent}", "UPDATE 0 (ZERO_ROWS_AFFECTED)"),
         ("rollback", "WRITE", f"UPDATE {table} SET {num} = -1 WHERE {pk} = {ids[0]}",
          f"ERROR: SQL write error (rolled back): CHECK constraint failed: {num} >= 0"),
@@ -133,23 +141,28 @@ def machine1_wire(idx, schema):
             turn = turn + tool_response(body) + turn
             body = f'-- repeated unchanged read ({count} rows)\n' + body
         turns.append((kind, turn, body))
-    return desc, turns
+    children = []
+    for kind, key in [('one_read', ids[1]), ('zero_read', ids[0])]:
+        sql, body = candidate_read(key)
+        children.append((kind, sql_turn('READ', f'Read {table}.', sql) + tool_response(body)))
+    return desc, turns, children
 
 
 def machine1_paths(idx, schema):
-    desc, variants = machine1_wire(idx, schema)
+    desc, variants, children = machine1_wire(idx, schema)
     user = desc.partition('<|im_end|>\n')[0] + '<|im_end|>\n'
     yield user, ()
     discovery = ('catalog', 'describe')
     yield desc, discovery
-    branches = {}
+    parent = None
     for kind, turn, body in variants:
         suffix = turn + tool_response(body)
-        branches[kind] = suffix
+        if kind == 'ambig_cand':
+            first, close, _ = suffix.partition(OBS_CLOSE)
+            parent = desc + first + close
         yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN)
-    first, close, _ = branches['ambig_cand'].partition(OBS_CLOSE)
-    for child in ('one_read', 'zero_read'):
-        yield desc + first + close + branches[child], discovery + ('ambig_cand', child)
+    for kind, child in children:
+        yield parent + child, discovery + ('ambig_cand', kind)
 
 
 def machine2_wire(schema, *, join=True):
