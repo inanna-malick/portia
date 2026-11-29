@@ -169,7 +169,8 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
     for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         let cart = EpistemicSqlGrammarCartridge {
             dialect,
-            all_table_names: &all_names,
+            has_unsurfaced_tables: false,
+            surfaced_table_names: &all_names,
             catalog: CatalogDiscovery::Discovered {
                 probed: &only_lower_probed,
             },

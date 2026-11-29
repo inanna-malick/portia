@@ -27,6 +27,7 @@ pub use observation::{
     format_observation_wire_chunk, format_psql_cell, format_psql_read_body, format_psql_row_line,
     parse_sql_tool_response_wire, project_wire_read_cells, render_describe_table_ddl_sketch,
     render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, strip_markdown_code_fence,
+    render_show_tables_catalog_sql_paged, MAX_SHOW_TABLES_PAGE_ROWS,
     wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
     EpisodeObservation, ObservationOperation, ParsedSqlToolResponse, ReadPurpose, TableSchemaInfo,
     WriteCommitReceipt, MAX_REPEATED_READ_INLINE_ROWS,

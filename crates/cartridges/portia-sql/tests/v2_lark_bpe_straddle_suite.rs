@@ -350,7 +350,8 @@ fn verify_tree_slice(
                             };
                             let cart = EpistemicSqlGrammarCartridge {
                                 dialect: SqlDialectKind::Sqlite,
-                                all_table_names: &all_table_names,
+                                has_unsurfaced_tables: false,
+                                surfaced_table_names: &all_table_names,
                                 catalog,
                                 phase: EpistemicPhaseState::default(),
                                 mutability: SessionMutability::ReadWrite,
@@ -389,7 +390,8 @@ fn verify_tree_slice(
                         let verifier = span_cache.entry(key).or_insert_with(|| {
                             let cart = EpistemicSqlGrammarCartridge {
                                 dialect: SqlDialectKind::Sqlite,
-                                all_table_names: &all_table_names,
+                                has_unsurfaced_tables: false,
+                                surfaced_table_names: &all_table_names,
                                 catalog: CatalogDiscovery::Discovered {
                                     probed: &probed_vec,
                                 },

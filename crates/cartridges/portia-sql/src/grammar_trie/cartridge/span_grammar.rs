@@ -45,6 +45,7 @@ pub fn compile_epistemic_span_grammar(
     match mode {
         Mode::Probe => {
             if !cart.probe_available() {
+                if cart.phase.write_confirm.is_vetoed() { bail!("Mode::Probe is sealed: operator Veto is latched for the current task"); }
                 bail!("Mode::Probe is sealed: catalog is already fully probed");
             }
             let unprobed = cart.unprobed_tables();
@@ -53,7 +54,8 @@ pub fn compile_epistemic_span_grammar(
                 "PROBE_TABLE_IDENT",
                 cart.dialect,
             );
-            let catalog_rule = "(\"SHOW TABLES\" | \"show tables\")";
+            let paged = cart.has_unsurfaced_tables || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS;
+            let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
             let (start_rhs, term_suffix) =
                 match (cart.catalog.is_discovered(), compiled_probe_tables) {
                     (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
@@ -65,7 +67,7 @@ pub fn compile_epistemic_span_grammar(
                                 def_suffix,
                             )
                         } else {
-                            let max_extra = (unprobed.len() - 1).min(15);
+                            let max_extra = (unprobed.len() - 1).min(3);
                             (
                                 format!(
                                     "(\"DESCRIBE \" | \"describe \") probe_tbl ((\", \" | \",\") probe_tbl){{0,{max_extra}}}"
@@ -75,11 +77,21 @@ pub fn compile_epistemic_span_grammar(
                         }
                     }
                 };
+            let start_rhs = if paged && start_rhs != catalog_rule { format!("({catalog_rule} | ({start_rhs}))") } else { start_rhs };
+            let page_rules = if paged { concat!(
+                "\ncatalog_page: (\"SHOW TABLES\" | \"show tables\") ((\" LIKE \" | \" like \") LIKE_PATTERN)? ((\" LIMIT \" | \" limit \") PAGE_LIMIT)? ((\" OFFSET \" | \" offset \") PAGE_OFFSET)?",
+                "\nLIKE_PATTERN: /'(?:[^'\\p{Cc}]|''){1,64}'/",
+                "\nPAGE_LIMIT: /[1-9]|[1-3][0-9]|40/",
+                "\nPAGE_OFFSET: /0|[1-9][0-9]{0,4}|100000/"
+            ) } else { "" };
             Ok(GrammarCartridgeSpec::LarkGrammar(format!(
-                "start: {start_rhs} \";\\n</sql>\"{term_suffix}"
+                "start: {start_rhs} \";\\n</sql>\"{term_suffix}{page_rules}"
             )))
         }
         Mode::Read | Mode::Write => {
+            if mode == Mode::Read && cart.phase.write_confirm.is_vetoed() && !cart.read_legal() {
+                bail!("Mode::Read is sealed: operator Veto is latched without an outstanding committed write to verify");
+            }
             if cart.probed_schemas().is_empty() {
                 bail!("{mode:?} is sealed: no table schema has been probed in this session yet");
             }
@@ -120,8 +132,8 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if cart.phase.unchanged_repeat_read_exhausted
-                    || cart.phase.epoch_relations_saturated
+                let unread = if !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
+                    || cart.phase.epoch_relations_saturated)
                 {
                     let set = cart.unread_probed_tables_after_epoch_reads();
                     (!set.is_empty()).then_some(set)

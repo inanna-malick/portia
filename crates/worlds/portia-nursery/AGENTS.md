@@ -4,6 +4,8 @@
 
 ---
 
+Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. A recorded `SHOW TABLES` discloses only names and constraints on that page.
+
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 
 All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.

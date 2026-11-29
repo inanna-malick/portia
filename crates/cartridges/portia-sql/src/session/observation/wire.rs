@@ -3,7 +3,7 @@
 
 use super::envelope::{DriverObservation, ObservationOperation};
 use super::psql_wire::{format_psql_read_body, format_psql_row_line, psql_header, psql_footer};
-use super::sketch_ddl::synthesize_fallback_probe_sql;
+use super::sketch_ddl::{format_ddl_ident, synthesize_fallback_probe_sql};
 use crate::session::ask_protocol::AskUserReply;
 use crate::session::sql_session::LiveSqlSessionDriver;
 use anyhow::Result;
@@ -19,6 +19,50 @@ pub const MAX_WIRE_OBSERVATION_BYTES: usize = 16 * 1024;
 pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
 /// Maximum inline rows preserved on a repeated unchanged `Mode::Read` (`<= 16` rows are never wiped).
 pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
+const READ_ONLY_TRAILER: &str = "-- session_access: READ_ONLY (writes disabled)";
+
+fn append_if_fits(body: &mut String, line: &str, budget: usize) {
+    if framed_size(body) + 1 + portia_core::sanitize_tool_response_text_for_wire(line).len() <= budget {
+        body.push('\n');
+        body.push_str(line);
+    }
+}
+
+fn transaction_trailer(receipts: &[super::WriteCommitReceipt]) -> String {
+    const MAX_CHARS: usize = 240;
+    let mut line = String::from("-- session_tx: committed ");
+    for (index, receipt) in receipts.iter().enumerate() {
+        let verb = receipt.op.map_or("WRITE", crate::SqlWriteOp::as_str);
+        let target = receipt.target_table.as_ref().or_else(|| receipt.mutated_tables.first());
+        let table = target.map_or_else(String::new, |name| {
+            let ident = format_ddl_ident(name.as_str());
+            let mut single_line = String::from(" ");
+            for ch in ident.chars() {
+                if ch.is_control() { single_line.extend(ch.escape_default()); }
+                else { single_line.push(ch); }
+            }
+            single_line
+        });
+        let separator = if index == 0 { "" } else { "; " };
+        let count = format!(" ({} row(s) affected)", receipt.rows_affected);
+        let entry = format!("{separator}{verb}{table}{count}");
+        let has_more = index + 1 < receipts.len();
+        if line.chars().count() + entry.chars().count() + usize::from(has_more) > MAX_CHARS {
+            if index == 0 {
+                line.push_str(verb);
+                let available = MAX_CHARS - line.chars().count() - count.len() - 1;
+                line.extend(table.chars().take(available));
+                line.push('…');
+                line.push_str(&count);
+            } else {
+                line.push('…');
+            }
+            break;
+        }
+        line.push_str(&entry);
+    }
+    line
+}
 pub(super) fn framed_size(body: &str) -> usize {
     ObservationWireChunk::OPEN.len() + portia_core::sanitize_tool_response_text_for_wire(body).len() + ObservationWireChunk::CLOSE.len()
 }
@@ -102,14 +146,16 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
         format!("ERROR: {err_msg}")
     } else {
         match obs.mode {
-            Mode::Probe => match obs.probe_wire_sql() {
-                Some(sql) => sql.to_string(),
-                None => synthesize_fallback_probe_sql(
-                    &obs.columns,
-                    &obs.rows,
-                    obs.probe_constraints.as_deref(),
-                ),
-            },
+            Mode::Probe => {
+                let mut body = match obs.probe_wire_sql() {
+                    Some(sql) => sql.to_string(),
+                    None => synthesize_fallback_probe_sql(
+                        &obs.columns, &obs.rows, obs.probe_constraints.as_deref(),
+                    ),
+                };
+                if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_PROBE_BYTES); }
+                body
+            }
             Mode::Read => {
                 let total_rows = obs
                     .repeated_read
@@ -138,7 +184,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     && rows_truncated
                     && kept_rows == 0
                     && total_rows == 0);
-                format_psql_read_body(
+                let mut body = format_psql_read_body(
                     &obs.columns,
                     &kept_cells,
                     total_rows,
@@ -146,7 +192,14 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     aborted_before_first_row,
                     obs.repeated_read.as_deref(),
                     obs.message.as_deref(),
-                )
+                );
+                if !aborted_before_first_row {
+                    if let Some(receipts) = obs.task_committed_writes.as_deref().filter(|receipts| !receipts.is_empty()) {
+                        append_if_fits(&mut body, &transaction_trailer(receipts), MAX_WIRE_OBSERVATION_BYTES);
+                    }
+                    if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_OBSERVATION_BYTES); }
+                }
+                body
             }
             Mode::Write => match &obs.ask_reply {
                 Some(AskUserReply::WriteVetoed) => "WRITE 0 (REJECTED_BY_OPERATOR)".to_string(),

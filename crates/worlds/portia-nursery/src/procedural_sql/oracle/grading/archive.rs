@@ -249,8 +249,9 @@ impl<'a> SessionEpistemicLedger<'a> {
     ) {
         let clean = strip_markdown_code_fence(raw_sql);
         match bind_sql_for_dialect(clean, db.dialect(), None) {
-            Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => {
-                disclose_catalog_names(schemas, &mut self.disclosed_identifiers_lower);
+            Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
+                let (_, names, _) = portia_sql::session::render_show_tables_catalog_sql_paged(schemas, like_pattern.as_deref(), limit, offset);
+                disclose_catalog_names(schemas.iter().filter(|schema| names.binary_search(&schema.table_name).is_ok()), &mut self.disclosed_identifiers_lower);
             }
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => {
                 let mut seen = BTreeSet::new();
@@ -429,7 +430,7 @@ fn disclose_ident_or_expr(raw: &str, out: &mut BTreeSet<String>) {
     out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(raw));
 }
 
-fn disclose_catalog_names(schemas: &[TableSchema], out: &mut BTreeSet<String>) {
+fn disclose_catalog_names<'a>(schemas: impl IntoIterator<Item = &'a TableSchema>, out: &mut BTreeSet<String>) {
     for schema in schemas {
         disclose_ident_or_expr(&schema.table_name, out);
         if schema.relation_kind == portia_sql::schema::RelationKind::BaseTable {

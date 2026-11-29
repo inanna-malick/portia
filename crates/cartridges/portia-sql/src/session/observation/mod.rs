@@ -17,6 +17,7 @@ pub use psql_wire::{
     ParsedSqlToolResponse,
 };
 pub use sketch_ddl::{
+    render_show_tables_catalog_sql_paged, MAX_SHOW_TABLES_PAGE_ROWS,
     format_ddl_ident, format_fk_violation_hint, render_describe_table_ddl_sketch,
     render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, witnessed_describe_prefix, DESCRIBE_BODY_BYTES,
 };

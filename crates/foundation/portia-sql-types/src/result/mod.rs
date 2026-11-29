@@ -42,7 +42,7 @@ pub enum ResultRowSource {
     ExplicitRows,
     /// An explicit SQL `RETURN empty` acknowledgment, checked against the session state.
     ReturnEmpty,
-    /// cursor-based SQL `RETURN rows\n<summary>` referencing the verified `last_read` cursor.
+    /// cursor-based SQL `RETURN rows\nSummary: <summary>` referencing the verified `last_read` cursor.
     LastReadCursor,
 }
 
@@ -63,9 +63,9 @@ impl ResultRowSource {
 /// Parsed wire commit from a `<result>...</result>` body before session-cursor attachment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultWireCommit {
-    /// cursor-based `RETURN rows\n<summary>`: driver attaches verified `last_read` rows at `H = 0`.
+    /// cursor-based `RETURN rows\nSummary: <summary>`: driver attaches verified `last_read` rows at `H = 0`.
     ReturnRows { summary: String },
-    /// cursor-based `RETURN empty\n<summary>`: zero rows (`rows: []`) + prose summary.
+    /// cursor-based `RETURN empty\nSummary: <summary>`: zero rows (`rows: []`) + prose summary.
     ReturnEmpty { summary: String },
     /// Explicit JSON `{"rows":[...],"summary":"..."}` (used by `rust_ast` and explicit fixtures).
     Explicit(ResultPayload),
@@ -165,10 +165,10 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError>
 }
 
 impl ResultPayload {
-    /// Parse either a cursor-based SQL commit (`RETURN rows\n<summary>` / `RETURN empty\n<summary>`)
+    /// Parse either a cursor-based SQL commit (`RETURN rows\nSummary: <summary>` / `RETURN empty\nSummary: <summary>`)
     /// or an explicit JSON `{"rows":[...],"summary":"..."}` terminal completion.
     pub fn parse_wire_commit(raw: &str) -> Result<ResultWireCommit, ResultPayloadError> {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim_start();
         if let Some(rest) = trimmed.strip_prefix("RETURN rows") {
             let summary_raw = rest
                 .strip_prefix('\n')
@@ -178,10 +178,11 @@ impl ResultPayload {
                         "expected newline after `RETURN rows`".to_string(),
                     )
                 })?;
-            validate_terminal_prose_wire_safety(summary_raw)
+            let summary_body = summary_raw.strip_prefix("Summary: ").unwrap_or(summary_raw).trim_end();
+            validate_terminal_prose_wire_safety(summary_body)
                 .map_err(ResultPayloadError::UnsafeSummary)?;
             return Ok(ResultWireCommit::ReturnRows {
-                summary: summary_raw.to_string(),
+                summary: summary_body.to_string(),
             });
         }
         if let Some(rest) = trimmed.strip_prefix("RETURN empty") {
@@ -193,10 +194,11 @@ impl ResultPayload {
                         "expected newline after `RETURN empty`".to_string(),
                     )
                 })?;
-            validate_terminal_prose_wire_safety(summary_raw)
+            let summary_body = summary_raw.strip_prefix("Summary: ").unwrap_or(summary_raw).trim_end();
+            validate_terminal_prose_wire_safety(summary_body)
                 .map_err(ResultPayloadError::UnsafeSummary)?;
             return Ok(ResultWireCommit::ReturnEmpty {
-                summary: summary_raw.to_string(),
+                summary: summary_body.to_string(),
             });
         }
         let payload: Self = serde_json::from_str(trimmed)
@@ -206,8 +208,8 @@ impl ResultPayload {
         Ok(ResultWireCommit::Explicit(payload))
     }
 
-    /// Parse a self-contained terminal completion (`RETURN empty\n<summary>` or explicit JSON).
-    /// Returns [`ResultPayloadError::CursorRowsRequired`] on `RETURN rows\n<summary>`.
+    /// Parse a self-contained terminal completion (`RETURN empty\nSummary: <summary>` or explicit JSON).
+    /// Returns [`ResultPayloadError::CursorRowsRequired`] on `RETURN rows\nSummary: <summary>`.
     pub fn parse_wire(raw: &str) -> Result<Self, ResultPayloadError> {
         match Self::parse_wire_commit(raw)? {
             ResultWireCommit::Explicit(payload) => Ok(payload),
@@ -225,17 +227,17 @@ impl ResultPayload {
     }
 
     /// cursor-based SQL `Mode::Result` grammar gated by epistemic `(min_items, max_items)` bounds:
-    /// - `(0, Some(0))` -> forces `"RETURN empty\n"`,
-    /// - `(min >= 1, _)` -> forces `"RETURN rows\n"`,
-    /// - `(0, None | Some(>=1))` -> allows `("RETURN empty" | "RETURN rows") "\n"`.
+    /// - `(0, Some(0))` -> forces `"RETURN empty\nSummary: "`,
+    /// - `(min >= 1, _)` -> forces `"RETURN rows\nSummary: "`,
+    /// - `(0, None | Some(>=1))` -> allows `("RETURN empty" | "RETURN rows") "\nSummary: "`.
     pub fn sql_commit_lark_grammar_with_row_bounds(
         min_items: usize,
         max_items: Option<usize>,
     ) -> String {
         let commit_head = match (min_items, max_items) {
-            (0, Some(0)) => "\"RETURN empty\\n\"",
-            (min, _) if min >= 1 => "\"RETURN rows\\n\"",
-            _ => "(\"RETURN empty\" | \"RETURN rows\") \"\\n\"",
+            (0, Some(0)) => "\"RETURN empty\\nSummary: \"",
+            (min, _) if min >= 1 => "\"RETURN rows\\nSummary: \"",
+            _ => "(\"RETURN empty\" | \"RETURN rows\") \"\\nSummary: \"",
         };
         format!(
             concat!(

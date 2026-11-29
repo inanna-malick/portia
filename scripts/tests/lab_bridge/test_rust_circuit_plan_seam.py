@@ -404,7 +404,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             ))
             result = plan_08["payload_diodes"]["result_array_open_diode"]
             plan = plan_08["payload_diodes"]["readonly_plan_step0_diode"]
-            self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 4))
+            self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 6))
             self.assertEqual((plan["fork_token_offset"], plan["min_span_tokens"]), (0, 3))
             for token, expected_id, text in [
                 (result["promote_token_id"], 6761, " rows"),

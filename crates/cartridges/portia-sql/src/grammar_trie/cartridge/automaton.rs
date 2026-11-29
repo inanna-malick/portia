@@ -89,10 +89,8 @@ impl EpistemicPhaseState {
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
 ///
-/// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write` and `Mode::Ask`
-///   are sealed. If zero writes committed in the task, `Mode::Result` is sealed and `Mode::Abstain`
-///   is legal; if a prior write already committed (`has_committed_write`), `Mode::Abstain` is
-///   sealed and `Mode::Result` stays legal once `!unverified_committed_write`.
+/// - An operator veto leaves exactly one mode: `Abstain` without both a task commit and a probed
+///   schema, `Read` while that commit awaits verification, or `Result` once it is verified.
 /// - During [`DiscoveryPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
 ///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
 ///   sealed until a `Mode::Read` (`SELECT`), committed `Mode::Write`, or rolled-back `Mode::Write`
@@ -100,7 +98,8 @@ impl EpistemicPhaseState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
-    pub all_table_names: &'a [String],
+    pub surfaced_table_names: &'a [String],
+    pub has_unsurfaced_tables: bool,
     pub catalog: CatalogDiscovery<'a>,
     pub phase: EpistemicPhaseState,
     pub mutability: SessionMutability,
@@ -124,7 +123,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// Catalog tables whose `DESCRIBE` / schema layout has not been inspected yet under `self.dialect`.
     pub(super) fn unprobed_tables(&self) -> Vec<&String> {
         let probed = self.probed_table_set();
-        self.all_table_names
+        self.surfaced_table_names
             .iter()
             .filter(|t| !probed.contains(&crate::TableName::for_dialect(t.trim(), self.dialect)))
             .collect()
@@ -134,17 +133,19 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub fn is_empty_discovered_catalog(&self) -> bool {
         self.catalog.is_discovered()
+            && !self.has_unsurfaced_tables
             && self.probed_schemas().is_empty()
             && self.unprobed_tables().is_empty()
     }
 
     /// `Mode::Probe` is legal whenever a causal discovery step remains (unknown catalog or
-    /// unprobed table), even after `WriteConfirmState::OperatorVetoed`.
+    /// unprobed table), unless the operator vetoed the task.
     #[must_use]
     pub fn probe_available(&self) -> bool {
+        if self.phase.write_confirm.is_vetoed() { return false; }
         match self.catalog {
             CatalogDiscovery::Undiscovered => true,
-            CatalogDiscovery::Discovered { .. } => !self.unprobed_tables().is_empty(),
+            CatalogDiscovery::Discovered { .. } => self.has_unsurfaced_tables || !self.unprobed_tables().is_empty(),
         }
     }
 
@@ -187,7 +188,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         };
         let probed = self.probed_table_set();
         let unprobed_catalog_set: Option<BTreeSet<crate::TableName>> =
-            self.catalog.is_discovered().then(|| {
+            (self.catalog.is_discovered() && !self.has_unsurfaced_tables).then(|| {
                 self.unprobed_tables()
                     .into_iter()
                     .map(|t| crate::TableName::for_dialect(t.trim(), self.dialect))
@@ -268,6 +269,10 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// `db_version` with zero unread probed relations — provided at least one sibling mode is legal.
     #[must_use]
     pub fn read_legal(&self) -> bool {
+        if self.phase.write_confirm.is_vetoed() {
+            return self.phase.has_committed_write && self.phase.unverified_committed_write
+                && !self.probed_schemas().is_empty();
+        }
         if self.probed_schemas().is_empty() {
             return false;
         }
@@ -323,8 +328,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if self.phase.write_confirm.is_vetoed() {
             return self.phase.has_committed_write
                 && !self.probed_schemas().is_empty()
-                && !self.phase.unverified_committed_write
-                && matches!(self.phase.discovery, DiscoveryPhase::DataObserved);
+                && !self.phase.unverified_committed_write;
         }
         if self.phase.pending_write != PendingWriteObligation::None {
             return false;

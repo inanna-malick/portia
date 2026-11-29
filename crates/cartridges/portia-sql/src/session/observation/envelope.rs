@@ -63,6 +63,10 @@ pub struct RepeatedRead {
 /// `Mode::Write` transaction durably committed (`tx.commit()` succeeded with `committed == true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCommitReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<crate::SqlWriteOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_table: Option<TableName>,
     pub db_version_before: u64,
     pub db_version_after: u64,
     pub rows_affected: usize,
@@ -97,6 +101,10 @@ struct DriverObservationWire {
     repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default)]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
+    #[serde(default)]
+    task_committed_writes: Option<Vec<WriteCommitReceipt>>,
+    #[serde(default)]
+    session_read_only: bool,
     #[serde(default)]
     foreign_keys: Vec<crate::schema::ForeignKeyEdge>,
     #[serde(default)]
@@ -162,6 +170,8 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             read_completeness: wire.read_completeness,
             repeated_read: wire.repeated_read,
             write_commit_receipt: wire.write_commit_receipt,
+            task_committed_writes: wire.task_committed_writes.filter(|writes| !writes.is_empty()).map(Box::new),
+            session_read_only: wire.session_read_only,
             probe_constraints: (wire.relation_kind.is_some()
                 || !wire.foreign_keys.is_empty()
                 || !wire.referenced_by.is_empty()
@@ -220,6 +230,10 @@ pub struct DriverObservation {
     pub repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_committed_writes: Option<Box<Vec<WriteCommitReceipt>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_read_only: bool,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +267,8 @@ impl DriverObservation {
             read_completeness: None,
             repeated_read: None,
             write_commit_receipt: None,
+            task_committed_writes: None,
+            session_read_only: false,
             probe_constraints: None,
             resolved_result: None,
         }
@@ -300,6 +316,8 @@ impl DriverObservation {
         write_confirm: WriteConfirmState,
     ) -> Self {
         let default_receipt = (rows_affected > 0).then(|| WriteCommitReceipt {
+            op: None,
+            target_table: None,
             db_version_before: db_version.saturating_sub(1),
             db_version_after: db_version.max(1),
             rows_affected,

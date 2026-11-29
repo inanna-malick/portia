@@ -102,7 +102,7 @@ pub(super) fn write_result(lang: ScenarioLanguage) -> String {
         "Modification enregistrée et vérifiée.",
         "Perubahan disimpan dan diverifikasi.",
     ][lang.index()];
-    format!("RETURN empty\n{summary}")
+    format!("RETURN empty\nSummary: {summary}")
 }
 
 pub(super) fn write_result_with_parent(
@@ -125,7 +125,7 @@ pub(super) fn write_result_with_parent(
         format!("Dihapus; induk: {parent_lbl}."),
     ][lang.index()]
     .clone();
-    format!("RETURN empty\n{}", sanitize_terminal_line(raw))
+    format!("RETURN empty\nSummary: {}", sanitize_terminal_line(raw))
 }
 
 pub(super) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {

@@ -226,7 +226,7 @@ impl LiveSqlSessionDriver {
                 } else {
                     self.task.unchanged_repeat_read_at_version = None;
                 }
-                observation
+                self.with_session_facts(observation)
             }
             Err(e) => {
                 let interrupt_code = match dialect {

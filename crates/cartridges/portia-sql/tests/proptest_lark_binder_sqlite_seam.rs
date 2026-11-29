@@ -423,7 +423,8 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
     let all_names: Vec<String> = schemas.iter().map(|s| s.table_name.clone()).collect();
     let cart = EpistemicSqlGrammarCartridge {
         dialect: SqlDialectKind::Sqlite,
-        all_table_names: &all_names,
+        has_unsurfaced_tables: false,
+        surfaced_table_names: &all_names,
         catalog: CatalogDiscovery::Discovered { probed: &schemas },
         phase: EpistemicPhaseState {
             discovery: DiscoveryPhase::DataObserved,
@@ -522,7 +523,8 @@ proptest! {
         let names = vec!["t".to_string()];
         let cart = EpistemicSqlGrammarCartridge {
             dialect: SqlDialectKind::Sqlite,
-            all_table_names: &names,
+            has_unsurfaced_tables: false,
+            surfaced_table_names: &names,
             catalog: CatalogDiscovery::Discovered { probed: &schemas },
             phase: EpistemicPhaseState {
                 discovery: DiscoveryPhase::DataObserved,

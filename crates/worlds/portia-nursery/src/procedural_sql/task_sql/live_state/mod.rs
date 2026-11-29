@@ -521,9 +521,9 @@ impl LiveWorldState {
             "Baris yang diminta telah diambil.",
         ][lang.index()];
         if outcome.rows.is_empty() {
-            format!("RETURN empty\n{summary}")
+            format!("RETURN empty\nSummary: {summary}")
         } else {
-            format!("RETURN rows\n{summary}")
+            format!("RETURN rows\nSummary: {summary}")
         }
     }
 }

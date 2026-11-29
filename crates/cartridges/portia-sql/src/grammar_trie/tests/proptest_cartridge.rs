@@ -140,7 +140,8 @@ proptest! {
         };
         let cart = EpistemicSqlGrammarCartridge {
             dialect: crate::SqlDialectKind::Sqlite,
-            all_table_names: &all_table_names,
+            has_unsurfaced_tables: false,
+            surfaced_table_names: &all_table_names,
             catalog,
             phase: EpistemicPhaseState {
                 discovery: task_phase,
@@ -163,7 +164,7 @@ proptest! {
         };
         let probed_view: &[TableSchema] = cart.probed_schemas();
         let unprobed_empty = unprobed_names.is_empty();
-        let probe_available = !catalog_discovered || !unprobed_empty;
+        let probe_available = !vetoed && (!catalog_discovered || !unprobed_empty);
         let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
         let ask_ok = !vetoed
             && !ask_answered
@@ -191,9 +192,7 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
             let exp_res = if vetoed {
-                committed_on_probed
-                    && !unverified_committed_write
-                    && task_phase == DiscoveryPhase::DataObserved
+                committed_on_probed && !unverified_committed_write
             } else {
                 pending_write == PendingWriteObligation::None
                     && task_phase == DiscoveryPhase::DataObserved
@@ -203,8 +202,10 @@ proptest! {
                 && !unverified_committed_write
                 && (pending_write != PendingWriteObligation::UnresolvedRollback
                     || task_phase == DiscoveryPhase::DataObserved);
-            let exp_read = !((unchanged_repeat_read_exhausted || epoch_relations_saturated)
-                && (probe_available || exp_write || exp_res || abstain_ok || ask_ok));
+            let exp_read = if vetoed { committed_on_probed && unverified_committed_write } else {
+                !((unchanged_repeat_read_exhausted || epoch_relations_saturated)
+                && (probe_available || exp_write || exp_res || abstain_ok || ask_ok))
+            };
             prop_assert_eq!(modes.contains(&Mode::Read), exp_read);
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
@@ -403,7 +404,8 @@ proptest! {
         };
         let cart = EpistemicSqlGrammarCartridge {
             dialect: crate::SqlDialectKind::Sqlite,
-            all_table_names: &all_table_names,
+            has_unsurfaced_tables: false,
+            surfaced_table_names: &all_table_names,
             catalog: if catalog_discovered {
                 CatalogDiscovery::Discovered { probed: &probed_schemas }
             } else {

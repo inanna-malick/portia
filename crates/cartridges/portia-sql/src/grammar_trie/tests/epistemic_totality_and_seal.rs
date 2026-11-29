@@ -60,7 +60,8 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     };
                                     let cart = EpistemicSqlGrammarCartridge {
                                         dialect: crate::SqlDialectKind::Sqlite,
-                                        all_table_names: all_tables,
+                                        has_unsurfaced_tables: false,
+                                        surfaced_table_names: all_tables,
                                         catalog,
                                         phase: EpistemicPhaseState {
                                             discovery: task_phase,
@@ -129,9 +130,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         "Write mismatch: {context}"
                                     );
                                     let expected_result = if write_confirm.is_vetoed() {
-                                        committed_on_probed
-                                            && !unverified_committed_write
-                                            && task_phase == DiscoveryPhase::DataObserved
+                                        committed_on_probed && !unverified_committed_write
                                     } else {
                                         pending_write == PendingWriteObligation::None
                                             && (empty_cat
@@ -143,16 +142,17 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         expected_result,
                                         "Result mismatch: {context}"
                                     );
-                                    let probe_available = matches!(discovery, 0 | 1);
+                                    let probe_available = !write_confirm.is_vetoed() && matches!(discovery, 0 | 1);
                                     let any_sibling = probe_available
                                         || expected_write
                                         || expected_result
                                         || expected_abstain
                                         || expected_ask;
-                                    let expected_read = has_probed
-                                        && !((unchanged_repeat_read_exhausted
-                                            || epoch_relations_saturated)
-                                            && any_sibling);
+                                    let expected_read = if write_confirm.is_vetoed() {
+                                        committed_on_probed && unverified_committed_write
+                                    } else {
+                                        has_probed && !((unchanged_repeat_read_exhausted || epoch_relations_saturated) && any_sibling)
+                                    };
                                     assert_eq!(
                                         modes.contains(&Mode::Read),
                                         expected_read,
@@ -179,6 +179,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     }
                                     if write_confirm.is_vetoed() {
                                         vetoed_count += 1;
+                                        assert_eq!(modes.len(), 1, "veto must select exactly one mode: {context}");
                                         assert!(
                                             !modes.contains(&Mode::Ask),
                                             "Ask after Veto: {context}"
@@ -212,7 +213,6 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             "grammar availability disagrees with legal_modes() for {mode:?}: {context}"
                                         );
                                     }
-                                    let probe_available = matches!(discovery, 0 | 1);
                                     assert_eq!(
                                         modes.contains(&Mode::Probe),
                                         probe_available,

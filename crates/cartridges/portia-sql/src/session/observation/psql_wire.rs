@@ -408,7 +408,15 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: msg });
     }
 
-    let lines: Vec<&str> = body.lines().collect();
+    let mut data_body = body.as_ref();
+    while let Some((prefix, last)) = data_body.rsplit_once('\n') {
+        if !(last.starts_with("-- session_tx: ") || last.starts_with("-- session_access: ")) {
+            break;
+        }
+        data_body = prefix;
+    }
+    let body_trimmed = data_body.trim();
+    let lines: Vec<&str> = data_body.lines().collect();
     let mut idx = 0usize;
     let mut repeated_unchanged = false;
     if lines

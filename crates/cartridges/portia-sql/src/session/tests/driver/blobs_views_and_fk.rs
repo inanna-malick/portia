@@ -340,6 +340,18 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     assert!(obs.ok && obs.rows.len() == 30);
 
     let wire = format_observation_wire_chunk(&obs).unwrap();
+    let mut with_trailers = obs.clone();
+    let receipt: crate::WriteCommitReceipt = serde_json::from_value(serde_json::json!({
+        "db_version_before": 0, "db_version_after": 1, "rows_affected": 1, "mutated_tables": ["wide_notes"]
+    })).unwrap();
+    assert!(receipt.op.is_none() && receipt.target_table.is_none());
+    with_trailers.session_read_only = true;
+    with_trailers.task_committed_writes = Some(Box::new(vec![receipt; 40]));
+    let bounded = format_observation_wire_chunk(&with_trailers).unwrap();
+    assert!(bounded.len() <= MAX_WIRE_OBSERVATION_BYTES);
+    let tx = bounded.lines().find(|line| line.starts_with("-- session_tx: ")).unwrap();
+    assert!(tx.contains("WRITE wide_notes (1 row(s) affected)") && tx.chars().count() <= 240);
+    assert_eq!(crate::session::parse_sql_tool_response_wire(&bounded), crate::session::parse_sql_tool_response_wire(&wire));
     assert!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES);
     let crate::session::ParsedSqlToolResponse::ReadOk {
         relation: wide_rel,

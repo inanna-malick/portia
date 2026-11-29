@@ -293,6 +293,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     );
     assert!(noop_verify.repeated_read.is_none());
     let noop_verify_wire = format_observation_wire_chunk(&noop_verify).unwrap();
+    assert!(noop_verify_wire.contains("-- session_tx: committed UPDATE sites (1 row(s) affected)"));
     let ParsedSqlToolResponse::ReadOk {
         relation: nv_rel,
         repeated_unchanged: nv_rep,
@@ -323,6 +324,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert_eq!(verification.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
     let ver_wire = format_observation_wire_chunk(&verification).unwrap();
+    assert!(ver_wire.contains("-- session_tx: committed UPDATE sites (1 row(s) affected); UPDATE sites (1 row(s) affected)"));
     let ParsedSqlToolResponse::ReadOk {
         relation: ver_rel, ..
     } = parse_sql_tool_response_wire(&ver_wire).unwrap()
@@ -337,6 +339,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     let fresh_wire =
         format_observation_wire_chunk(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))
             .unwrap();
+    assert!(!fresh_wire.contains("-- session_tx:"));
     let ParsedSqlToolResponse::ReadOk {
         relation: fresh_rel,
         ..

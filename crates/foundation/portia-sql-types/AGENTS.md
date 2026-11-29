@@ -2,7 +2,7 @@
 
 This is the shared tabular result wire contract, not a database driver. Keep it independent of `portia-core`, `portia-sql`, and the compiler.
 
-- `src/result/mod.rs`: ordered rows, duplicate-key rejection, result JSON schema, bounded Lark grammar, and terminal payload parsing.
+- `src/result/mod.rs`: ordered rows, duplicate-key rejection, result JSON schema, bounded Lark grammar, and terminal payload parsing. Generated SQL commits use `RETURN rows` or `RETURN empty` followed by `\nSummary: ` and validated prose. Parsing accepts legacy unanchored prose and returns only the summary body.
 - `scalar.rs` and `relation.rs`: canonical SQL scalars, blob display, and typed projection comparison.
 - `prose.rs`: terminal prose validation shared with the relay; `tests.rs` checks grammar/parser agreement.
 - Keep table catalog and foreign-key definitions in `portia-sql/src/schema/`.

@@ -7,6 +7,42 @@ use portia_core::{CartridgeBank, Mode, WriteConfirmState};
 use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
 #[test]
+fn large_catalog_pages_only_expose_witnessed_describe_targets() {
+    use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
+    let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
+    let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert_eq!(show.rows.len(), 40);
+    let wire = format_observation_wire_chunk(&show).unwrap();
+    assert!(wire.contains("showing 1..40 of 45 tables"));
+    assert!(wire.contains("-- session_access: READ_ONLY (writes disabled)"));
+    assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk {
+        ddl_or_catalog: show.probe_wire_sql().unwrap().to_owned(),
+    });
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
+    verify_lark_suite("partial catalog", grammar,
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
+    assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
+    assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
+    assert_eq!(page.rows.len(), 5);
+    let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
+    let wire = format_observation_wire_chunk(&read).unwrap();
+    assert!(wire.contains("(0 rows)\n-- session_access: READ_ONLY (writes disabled)"));
+    assert!(matches!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ReadOk { relation, .. } if relation.rows.is_empty()));
+    driver.reset_epistemic_session();
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'nonexistent';", |_| unreachable!());
+    assert!(page.rows.is_empty());
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    assert!(!grammar.contains("DESCRIBE"));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+}
+
+#[test]
 fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let bgp_schema = TableSchema::new(
         "bgp_incidents",
@@ -275,7 +311,6 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
 
-    // OperatorVetoed seals Write, Ask, and Result while keeping Probe, Read, and Abstain legal!
     let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
         phase: EpistemicPhaseState {
             write_confirm: WriteConfirmState::OperatorVetoed,
@@ -285,12 +320,10 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     };
     assert_eq!(
         vetoed_partial_cart.legal_modes(),
-        vec![Mode::Probe, Mode::Read, Mode::Abstain]
+        vec![Mode::Abstain]
     );
-    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Probe).is_ok());
-    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Read).is_ok());
     assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Abstain).is_ok());
-    for sealed in [Mode::Write, Mode::Ask, Mode::Result] {
+    for sealed in [Mode::Probe, Mode::Read, Mode::Write, Mode::Ask, Mode::Result] {
         assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, sealed).is_err());
     }
 
@@ -303,7 +336,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     };
     assert_eq!(
         vetoed_all_probed_cart.legal_modes(),
-        vec![Mode::Read, Mode::Abstain]
+        vec![Mode::Abstain]
     );
 
     for user_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
@@ -312,7 +345,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
-        let body = if user_mode == Mode::Result { "RETURN empty\nNo matching rows." } else { "No matching rows." };
+        let body = if user_mode == Mode::Result { "RETURN empty\nSummary: No matching rows." } else { "No matching rows." };
         let suffix = user_mode.route_tag().close_tag();
         verify_lark_suite(format!("{user_mode:?} closing tag"), prose_lark,
             vec![format!("{body}\n{suffix}")], vec![body.to_owned(), format!("{body}\n</sql>")]);

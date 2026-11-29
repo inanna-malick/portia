@@ -236,7 +236,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
     );
     assert_eq!(
         driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Read, Mode::Abstain]
+        &[Mode::Abstain]
     );
     let post_veto_read = driver.execute_turn(
         Mode::Read,

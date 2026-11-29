@@ -119,6 +119,7 @@ impl SessionDbWriteLedger {
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
+    pub committed_writes: Vec<super::super::observation::WriteCommitReceipt>,
     pub writes_committed: u64,
     pub pending_write: PendingWriteObligation,
     pub task_probes_executed: u64,

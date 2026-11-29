@@ -2,6 +2,8 @@
 
 `portia-rpc` provides Portia's newline-delimited `JSON-RPC 2.0` session daemon (`--stdio` and `tokio` Unix domain sockets) and client. It multiplexes stateful SQL coroutine sessions (`ManagedSqlSession`) over a shared `kv_slot`-aware worker pool (`SharedWorkerPool`).
 
+SQL write receipts are the shared `portia_sql::WriteCommitReceipt`; `op` and `target_table` are optional on older serialized turns.
+
 ---
 
 ## Module Map

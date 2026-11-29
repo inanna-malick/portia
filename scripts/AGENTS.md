@@ -4,6 +4,8 @@
 
 ---
 
+SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; result payloads fork at token 1, before the line-two `Summary: ` anchor.
+
 ## Directory Map
 
 - `hf_release/export_hf_eval_dataset.py` — From the repository root, run `python3 -m scripts.hf_release.export_hf_eval_dataset --reports-dir REPORTS --out-dir eval_dataset`. Defaults to the nine pinned scoreboard winners; pass `--vault-runs-dir RUNS` or `--manifest-json receipts.json` (a JSON array of ledger receipts) to select from a supplied release ledger. Output is a standard HF dataset card and flat JSONL splits. `tests/reproduction/` checks joins, official totals and `notebooks/reproduce_evals.ipynb` offline.

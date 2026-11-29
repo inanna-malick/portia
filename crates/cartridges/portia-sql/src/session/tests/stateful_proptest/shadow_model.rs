@@ -272,8 +272,7 @@ impl ShadowSqliteEpistemicModel {
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
         let unverified_write = !self.pending_write_verifications.is_empty();
-        // Even after OperatorVetoed, Probe and Read remain legal!
-        let probe_ok = !self.catalog_discovered || !all_probed;
+        let probe_ok = !self.operator_vetoed && (!self.catalog_discovered || !all_probed);
         let ask_ok = !self.operator_vetoed
             && !self.ask_answered_in_task
             && (task_start || data_observed || pending);
@@ -320,7 +319,7 @@ impl ShadowSqliteEpistemicModel {
             && !unprobed_rollback_seal
             && !blind_rollback;
         let result_ok = if self.operator_vetoed {
-            any_probed && self.task_write_executed && !unverified_write && data_observed
+            any_probed && self.task_write_executed && !unverified_write
         } else {
             any_probed && data_observed && !pending
         };
@@ -331,10 +330,10 @@ impl ShadowSqliteEpistemicModel {
                 || self.write_policy.is_read_only()
                 || ((self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
-        let read_ok = any_probed
+        let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
             && !((repeat_exhausted || relations_saturated)
                 && !unread_probed_nonempty
-                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok));
+                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok)) };
 
         let mut modes = Vec::with_capacity(6);
         if probe_ok {

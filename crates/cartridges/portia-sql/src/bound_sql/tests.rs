@@ -9,7 +9,7 @@ use crate::backend::SqlDialectKind;
 use crate::TableName;
 
 use super::{
-    bind_sql_for_dialect, BoundSqlStatement, NormalizedProbeCommand, QualifiedTableRef,
+    bind_sql_for_dialect, parse_normalized_probe_command_typed_for_dialect, BoundSqlStatement, NormalizedProbeCommand, QualifiedTableRef,
     SqlBindError, SqlObjectNameError, SqlWriteOp, WriteScopeProbe,
 };
 
@@ -33,6 +33,21 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
+fn show_tables_options_are_ordered_typed_and_bounded() {
+    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        assert_eq!(parse_normalized_probe_command_typed_for_dialect("show tables like 'Bob''s_%' limit 40 offset 100000;", dialect).unwrap(),
+            Some(NormalizedProbeCommand::ShowTables { like_pattern: Some("Bob's_%".into()), limit: Some(40), offset: Some(100_000) }));
+        for tail in ["LIKE ''", "LIKE 'x\ny'", "LIMIT 0", "LIMIT 41", "OFFSET -1", "OFFSET 100001", "OFFSET 0 LIMIT 1", "LIMIT 1; SHOW TABLES"] {
+            assert!(parse_normalized_probe_command_typed_for_dialect(&format!("SHOW TABLES {tail};"), dialect).is_err(), "{dialect:?}: {tail}");
+        }
+        for size in [64, 65] {
+            let sql = format!("SHOW TABLES LIKE '{}';", "é".repeat(size));
+            assert_eq!(parse_normalized_probe_command_typed_for_dialect(&sql, dialect).is_ok(), size == 64);
+        }
+    }
+}
+
+#[test]
 fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     let sc = sample_schemas();
 
@@ -43,7 +58,7 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
             Some(&sc)
         )
         .unwrap(),
-        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
+        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern: None, limit: None, offset: None })
     );
     assert_eq!(
         bind_sql_for_dialect(
@@ -52,7 +67,7 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
             Some(&sc)
         )
         .unwrap(),
-        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
+        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern: None, limit: None, offset: None })
     );
     assert_eq!(
         bind_sql_for_dialect(

@@ -12,7 +12,7 @@ pub use crate::bound_sql::{
 
 pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String> {
     match bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, None) {
-        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => Ok(BTreeSet::new()),
+        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { .. })) => Ok(BTreeSet::new()),
         Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => {
             Ok(tbls.into_iter().map(|t| t.to_lowercase()).collect())
         }

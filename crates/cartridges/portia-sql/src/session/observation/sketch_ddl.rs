@@ -234,11 +234,57 @@ fn primary_key_names(schema: &TableSchema) -> Vec<String> {
 /// Render Turn-0 `SHOW TABLES;` as a compact `.sql` catalog comment block (`1` line per relation).
 #[must_use]
 pub fn render_show_tables_catalog_sql(schemas: &[TableSchema]) -> String {
-    if schemas.is_empty() {
-        return "-- (0 tables)".to_string();
-    }
     let mut sorted: Vec<&TableSchema> = schemas.iter().collect();
     sorted.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+    render_catalog_rows(&sorted)
+}
+
+pub const MAX_SHOW_TABLES_PAGE_ROWS: usize = 40;
+
+fn matches_catalog_like(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let mut matches = vec![false; name.len() + 1];
+    matches[0] = true;
+    for symbol in pattern.chars() {
+        if symbol == '%' {
+            for index in 1..matches.len() { matches[index] |= matches[index - 1]; }
+        } else {
+            for index in (1..matches.len()).rev() {
+                matches[index] = matches[index - 1] && (symbol == '_' ||
+                    symbol.to_lowercase().eq(name[index - 1].to_lowercase()));
+            }
+            matches[0] = false;
+        }
+    }
+    matches[name.len()]
+}
+
+#[must_use]
+pub fn render_show_tables_catalog_sql_paged(
+    schemas: &[TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>,
+) -> (String, Vec<String>, bool) {
+    let mut matching: Vec<_> = schemas.iter().filter(|schema| like_pattern.is_none_or(|pat|
+        matches_catalog_like(&schema.table_name, pat))).collect();
+    matching.sort_by(|left, right| left.table_name.cmp(&right.table_name));
+    let total = matching.len();
+    let offset = offset.unwrap_or(0);
+    let start = offset.min(total);
+    let end = (start + limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)).min(total);
+    let page = &matching[start..end];
+    let names = page.iter().map(|schema| schema.table_name.clone()).collect();
+    let mut body = render_catalog_rows(page);
+    if end < total || offset > 0 || like_pattern.is_some() {
+        if page.is_empty() {
+            body = format!("-- (0 matching tables; {} total tables — use SHOW TABLES; or another LIKE pattern)", schemas.len());
+        } else {
+            body.push_str(&format!("\n-- (showing {}..{end} of {total} tables; use SHOW TABLES LIKE '%pattern%'; or SHOW TABLES OFFSET {end};)", start + 1));
+        }
+    }
+    (body, names, end < total)
+}
+
+fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
+    if sorted.is_empty() { return "-- (0 tables)".into(); }
 
     let mut lines = Vec::with_capacity(sorted.len());
     for sc in sorted {

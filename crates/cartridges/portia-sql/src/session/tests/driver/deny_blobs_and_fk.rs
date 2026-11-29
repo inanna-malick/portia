@@ -26,7 +26,7 @@ fn open_incident_fixture_driver() -> LiveSqlSessionDriver {
 }
 
 #[test]
-fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abstain() {
+fn operator_veto_without_a_commit_leaves_only_abstain() {
     let mut driver = open_incident_fixture_driver();
     assert!(driver
         .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| unreachable!())
@@ -52,10 +52,8 @@ fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abst
         WriteConfirmState::OperatorVetoed
     );
 
-    // Legal modes after OperatorVetoed: Probe (bgp_mitigations still unprobed!), Read, Abstain.
-    // Write, Ask, and Result are all sealed!
     let legal = driver.legal_modes().unwrap();
-    assert_eq!(legal.as_slice(), &[Mode::Probe, Mode::Read, Mode::Abstain]);
+    assert_eq!(legal.as_slice(), &[Mode::Abstain]);
 
     // Direct execution of Write, Ask, or Result fails closed while OperatorVetoed is latched:
     assert!(!driver
@@ -72,7 +70,6 @@ fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abst
         .execute_turn(Mode::Result, "Done.", |_| unreachable!())
         .ok);
 
-    // Probe, Read, and Abstain continue to succeed cleanly:
     assert!(driver
         .execute_turn(Mode::Probe, "DESCRIBE bgp_mitigations;", |_| unreachable!())
         .ok);
