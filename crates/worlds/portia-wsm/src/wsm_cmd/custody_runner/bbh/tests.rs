@@ -13,12 +13,12 @@ fn bbh_row_finish_contract() {
     let compose = repo.path().join("bbh_generic/integrate/data");
     fs::create_dir_all(&compose).unwrap();
     fs::write(compose.join("compose.jsonl"), "{\"id\":\"first\",\"answer\":\"42\",\"atype\":\"num\"}\n{\"id\":\"second\",\"answer\":\"42\",\"atype\":\"num\"}\n").unwrap();
-    for (is_bbh27, item_id, completion) in [
-        (true, "navigate:0", "The answer is (A)."),
-        (false, "compose:first", "The answer is 42."),
+    for (is_bbh27, completion) in [
+        (true, "The answer is (A)."),
+        (false, "The answer is 42."),
     ] {
         super::super::tests::assert_optional_finish_contract(
-            item_id,
+            "rows[0]",
             completion,
             |path| {
                 let (rows, _) = parse_and_hash_bbh_rows(Some(repo.path()), path, is_bbh27)?;
@@ -31,6 +31,20 @@ fn bbh_row_finish_contract() {
             },
         );
     }
+}
+
+#[test]
+fn malformed_finish_never_discloses_an_untrusted_bbh_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bbh.json");
+    fs::write(&path, r#"{"rows":[{"task":"navigate","out":"answer","ok":true},{"task":"SEALED_CANARY","idx":0,"out":"answer","ok":true,"finish":null}]}"#).unwrap();
+    let err = parse_and_hash_bbh_rows(None, &path, true).unwrap_err();
+    let diagnostic = format!("{err:#}");
+    for required in ["finish", "rows[1]", path.to_str().unwrap()] {
+        assert!(diagnostic.contains(required));
+    }
+    assert!(!diagnostic.contains("SEALED_CANARY"));
+    assert!(err.chain().all(|cause| !cause.to_string().contains("SEALED_CANARY")));
 }
 
 #[test]

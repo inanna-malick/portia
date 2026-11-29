@@ -256,8 +256,22 @@ fn format_ifeval_doc_with_style(
 
 #[derive(Deserialize)]
 struct IfEvalInstructionHeader {
+    #[serde(deserialize_with = "deserialize_ifeval_key")]
     key: i64,
+    #[serde(deserialize_with = "deserialize_instruction_ids")]
     instruction_id_list: Vec<String>,
+}
+
+fn deserialize_ifeval_key<'de, Reader: serde::Deserializer<'de>>(reader: Reader) -> Result<i64, Reader::Error> {
+    i64::deserialize(reader).map_err(|_| serde::de::Error::custom("expected integer `key`"))
+}
+
+fn deserialize_instruction_ids<'de, Reader: serde::Deserializer<'de>>(
+    reader: Reader,
+) -> Result<Vec<String>, Reader::Error> {
+    Vec::<String>::deserialize(reader).map_err(|_| {
+        serde::de::Error::custom("expected `instruction_id_list` to be an array of strings")
+    })
 }
 
 pub(super) fn visit_ifeval_dataset(
@@ -299,6 +313,13 @@ pub(super) fn visit_ifeval_dataset(
             data_jsonl.display()
         );
         if !odd_only || hdr.key.rem_euclid(2) == 1 {
+            ensure!(
+                !hdr.instruction_id_list.is_empty(),
+                "empty `instruction_id_list` for selected IFEval key={} at {}:{}",
+                hdr.key,
+                data_jsonl.display(),
+                line_no + 1
+            );
             visit_selected(hdr.key, trimmed)?;
         }
     }
@@ -319,10 +340,10 @@ pub(super) fn visit_ifeval_dataset(
     Ok(counts)
 }
 
-#[derive(Deserialize)]
-struct IfEvalGenHeaderOnly {
-    key: i64,
-    response: serde::de::IgnoredAny,
+fn generation_key(row: &serde_json::Value) -> Result<i64> {
+    row.get("key")
+        .and_then(serde_json::Value::as_i64)
+        .context("expected integer `key` in IFEval generation")
 }
 
 fn stage_ifeval_mux_generations(
@@ -331,36 +352,44 @@ fn stage_ifeval_mux_generations(
     odd_filter: Option<&BTreeMap<i64, usize>>,
     expected_count: usize,
 ) -> Result<()> {
-    let mut kept_lines = Vec::with_capacity(expected_count);
+    let mut staged = String::new();
+    let mut kept = 0;
     let mut seen_keys = BTreeSet::new();
 
     super::audited_rows::visit_generation_jsonl(mux_path, |trimmed, row| {
-        let hdr: IfEvalGenHeaderOnly = serde_json::from_value(row)?;
-        let _ = &hdr.response;
+        let key = generation_key(&row)?;
+        ensure!(row.get("response").is_some(), "missing `response` for key={key}");
         ensure!(
-            seen_keys.insert(hdr.key),
-            "duplicate key {} in RowA2 IFEval mux file {}",
-            hdr.key,
+            seen_keys.insert(key),
+            "duplicate key {key} in RowA2 IFEval mux file {}",
             mux_path.display()
         );
-        if odd_filter.is_none_or(|counts| counts.contains_key(&hdr.key)) {
-            kept_lines.push(trimmed.to_string());
+        let selected = odd_filter.is_none_or(|counts| counts.contains_key(&key));
+        if selected || row.get("finish").is_some() {
+            ifeval_finish(&row, key, mux_path)?;
+        }
+        if selected {
+            for ch in trimmed.chars() {
+                match ch {
+                    '\r' => staged.push(' '),
+                    '\u{0085}' => staged.push_str(r"\u0085"),
+                    '\u{2028}' => staged.push_str(r"\u2028"),
+                    '\u{2029}' => staged.push_str(r"\u2029"),
+                    other => staged.push(other),
+                }
+            }
+            staged.push('\n');
+            kept += 1;
         }
         Ok(())
     })?;
 
     ensure!(
-        kept_lines.len() == expected_count,
-        "RowA2 IFEval mux file {} yielded {} target rows, expected {expected_count}",
-        mux_path.display(),
-        kept_lines.len()
+        kept == expected_count,
+        "RowA2 IFEval mux file {} yielded {kept} target rows, expected {expected_count}",
+        mux_path.display()
     );
-    let mut out = String::new();
-    for l in kept_lines {
-        out.push_str(&l);
-        out.push('\n');
-    }
-    fs::write(dst_run_jsonl, out.as_bytes())
+    fs::write(dst_run_jsonl, staged)
         .with_context(|| format!("failed writing {}", dst_run_jsonl.display()))?;
     Ok(())
 }
@@ -409,10 +438,7 @@ fn audit_ifeval_generations(
 ) -> Result<BTreeMap<i64, ExpectedIfEvalRow>> {
     let mut expected = BTreeMap::new();
     super::audited_rows::visit_generation_jsonl(path, |_, row| {
-        let key = row
-            .get("key")
-            .and_then(serde_json::Value::as_i64)
-            .context("missing integer `key` in IFEval generation")?;
+        let key = generation_key(&row)?;
         let instruction_count = counts
             .remove(&key)
             .with_context(|| format!("unknown or repeated IFEval generation key={key}"))?;
@@ -600,6 +626,26 @@ mod tests {
     }
 
     #[test]
+    fn dataset_field_errors_identify_the_field_without_the_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.jsonl");
+        for (row, required) in [
+            (r#"{"key":"SEALED_CANARY","instruction_id_list":["a"]}"#, "expected integer `key`"),
+            (r#"{"key":11,"instruction_id_list":"SEALED_CANARY"}"#, "`instruction_id_list` to be an array of strings"),
+            (r#"{"key":11,"instruction_id_list":[{"SEALED_CANARY":1}]}"#, "`instruction_id_list` to be an array of strings"),
+            (r#"{"key":11,"instruction_id_list":[]}"#, "empty `instruction_id_list` for selected IFEval key=11"),
+        ] {
+            fs::write(&path, format!("\n{row}\n")).unwrap();
+            for odd_only in [true, false] {
+                let err = visit_ifeval_dataset(&path, odd_only, |_, _| panic!("invalid row selected")).unwrap_err();
+                let diagnostic = format!("{err:#}");
+                assert!(diagnostic.contains("headers.jsonl:2") && diagnostic.contains(required));
+                assert!(err.chain().all(|cause| !cause.to_string().contains("SEALED_CANARY")));
+            }
+        }
+    }
+
+    #[test]
     fn dataset_requires_exact_selected_key_count() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ifeval.jsonl");
@@ -630,7 +676,7 @@ mod tests {
         let input = dir.path().join("import.jsonl");
         let output = dir.path().join("staged.jsonl");
         let odd = BTreeMap::from([(11, 1)]);
-        let selected = r#"{"response": "r", "key":11}"#;
+        let selected = r#"{"response": "r", "key":11, "finish":" EOS "}"#;
         let unselected = r#"{"key":12,"response":"r","finish":"stop","finish":"length"}"#;
         fs::write(&input, format!("{selected}\n\n{unselected}\n")).unwrap();
         let err = stage_ifeval_mux_generations(&input, &output, Some(&odd), 1).unwrap_err();
@@ -639,7 +685,22 @@ mod tests {
         assert!(diagnostic.contains("duplicate audited field `finish`"), "{diagnostic}");
         assert!(!output.exists());
 
-        fs::write(&input, format!("\u{2003}{selected}\u{a0}\n{{\"key\":12,\"response\":\"r\"}}\n")).unwrap();
+        let discarded = r#"{"key":12,"response":"r"}"#;
+        for (first, invalid, reason) in [
+            (selected, r#"{"key":12,"response":"r","finish":null}"#, "invalid `finish`"),
+            (selected, r#"{"key":12,"response":"r","finish":"SEALED_CANARY"}"#, "invalid `finish`"),
+            (discarded, r#"{"key":11,"response":"r"}"#, "invalid `finish`"),
+            (selected, r#"{"key":"SEALED_CANARY","response":"r"}"#, "expected integer `key`"),
+        ] {
+            fs::write(&input, format!("{first}\n\n{invalid}\n")).unwrap();
+            let err = stage_ifeval_mux_generations(&input, &output, Some(&odd), 1).unwrap_err();
+            let diagnostic = format!("{err:#}");
+            assert!(diagnostic.contains("import.jsonl:3") && diagnostic.contains(reason));
+            assert!(err.chain().all(|cause| !cause.to_string().contains("SEALED_CANARY")));
+            assert!(!output.exists());
+        }
+
+        fs::write(&input, format!("\u{2003}{selected}\u{a0}\n{discarded}\n")).unwrap();
         stage_ifeval_mux_generations(&input, &output, Some(&odd), 1).unwrap();
         assert_eq!(fs::read_to_string(output).unwrap(), format!("{selected}\n"));
     }

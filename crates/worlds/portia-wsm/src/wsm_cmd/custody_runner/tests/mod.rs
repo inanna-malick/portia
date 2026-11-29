@@ -1,7 +1,53 @@
 use super::*;
 
+#[test]
+fn ifeval_staged_responses_round_trip_through_splitlines_reducer() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let data = repo.join("ifeval/data");
+    let transfer = repo.join("ifeval/transfer");
+    let arm = repo.join("arm");
+    for path in [&data, &transfer, &arm] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let input = repo.join("attested.jsonl");
+    let response = "line\u{2028}paragraph\u{2029}next\u{0085}literal \\u2028";
+    let mut headers = String::new();
+    let mut source = String::new();
+    for index in 0..299 {
+        let key = 2 * index + 1;
+        headers.push_str(&json!({"key": key, "instruction_id_list": ["p:x"]}).to_string());
+        headers.push('\n');
+        let row = json!({"key": key, "response": response, "finish": "stop", "ntok": 1});
+        source.push_str(&row.to_string().replacen('{', "{\r", 1));
+        source.push_str("\r\n");
+    }
+    for separator in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        assert!(source.contains(separator));
+    }
+    fs::write(data.join("ifeval.jsonl"), headers).unwrap();
+    fs::write(&input, &source).unwrap();
+    fs::write(transfer.join("reduce_seeded.py"), r#"import hashlib, json, pathlib, sys
+rows = []
+for line in pathlib.Path(sys.argv[2]).read_bytes().decode('utf-8').splitlines():
+    row = json.loads(line)
+    rows.append(dict(key=row['key'], finish=row['finish'], ntok=row['ntok'], strict=[True],
+                     resp_sha256=hashlib.sha256(row['response'].encode()).hexdigest()))
+pathlib.Path(sys.argv[3]).write_text(json.dumps({'rows': rows}))
+"#).unwrap();
+    let python = portia_compiler::model_identity::resolve_default_worker_python(None);
+    let (verdicts, _) = ifeval::run_ifeval_custody_suite(
+        repo, repo, python.as_ref(), &arm, WsmSuiteKind::IfEvalOdd299, Some(&input),
+    ).unwrap();
+    let expected_hash = sha256_hex_str(response);
+    assert_eq!(verdicts.len(), 299);
+    assert!(verdicts.iter().all(|row| row.response_sha256 == expected_hash));
+    assert_eq!(fs::read(input).unwrap(), source.as_bytes());
+}
+
 pub(super) fn assert_optional_finish_contract(
-    item_id: &str,
+    row_location: &str,
     completion: &str,
     scorer: impl Fn(&Path) -> Result<String>,
     mux: impl Fn(&Path) -> Result<String>,
@@ -44,7 +90,7 @@ pub(super) fn assert_optional_finish_contract(
             let err = format!("{:#}", read(Some(invalid)).unwrap_err());
             for required in [
                 "finish",
-                item_id,
+                row_location,
                 path.to_str().unwrap(),
                 "stop/eos",
                 "length/max_tokens",

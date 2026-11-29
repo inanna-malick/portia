@@ -46,6 +46,8 @@ fn build_bbh_verdicts_from_rows(
     let mut compose_has_needed_tools = false;
 
     for (row_pos, row) in rows.iter().enumerate() {
+        let finish_kind = super::super::optional_scorer_finish_kind(row.get("finish"))
+            .with_context(|| format!("invalid `finish` for BBH rows[{row_pos}] in {}", src_path.display()))?;
         let raw_task = row
             .get("task")
             .and_then(serde_json::Value::as_str)
@@ -215,13 +217,6 @@ fn build_bbh_verdicts_from_rows(
             .or_else(|| row.get("ntok"))
             .and_then(serde_json::Value::as_u64)
             .map_or_else(|| out_txt.split_whitespace().count(), |n| n as usize);
-        let finish_kind = super::super::optional_scorer_finish_kind(row.get("finish"))
-            .with_context(|| {
-                format!(
-                    "invalid `finish` for BBH item {item_id} in {}",
-                    src_path.display()
-                )
-            })?;
 
         verdicts.push(HashedCustodyItemVerdict {
             item_id_sha256: sha256_hex_str(&item_id),
