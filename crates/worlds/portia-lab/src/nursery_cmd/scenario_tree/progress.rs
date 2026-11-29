@@ -1,11 +1,10 @@
 //! Completion-driven telemetry. The sweep sends ordered wave boundaries but never waits for I/O between waves.
 
-mod sidecar;
-pub use sidecar::ProgressSidecar;
-
 use portia_nursery::procedural_sql::NodeEvalVerdict;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,12 +30,17 @@ enum Message {
         at: Instant,
     },
     Slot(Event),
+    Line(String),
     Stop,
 }
 
 pub(super) struct SweepProgress(Sender<Message>);
 
 impl SweepProgress {
+    pub(super) fn line(&self, text: String) {
+        let _ = self.0.send(Message::Line(text));
+    }
+
     pub(super) fn wave(&self, depth: usize, total: usize) -> SlotEvents {
         SlotEvents((total > 1).then(|| {
             let _ = self.0.send(Message::Begin {
@@ -81,6 +85,7 @@ impl SlotEvents {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "status", rename = "running")]
 struct Tick {
     depth: usize,
     done: usize,
@@ -92,8 +97,8 @@ struct Tick {
 }
 
 impl Tick {
-    fn emit(&self) {
-        eprintln!(
+    fn line(&self) -> String {
+        format!(
             "[nursery] depth={} progress={}/{} passed={} failed={} elapsed={}s active={}",
             self.depth,
             self.done,
@@ -102,7 +107,7 @@ impl Tick {
             self.failed,
             self.elapsed_s,
             self.active
-        );
+        )
     }
 }
 
@@ -182,22 +187,38 @@ impl Wave {
     }
 }
 
-pub(super) fn observe<T>(
-    sidecar: Option<&ProgressSidecar>,
-    run: impl FnOnce(&SweepProgress) -> T,
-) -> T {
-    with_sinks(Tick::emit, sidecar.map(ProgressSidecar::writer), run)
+pub(super) fn observe<T>(progress_file: Option<&Path>, run: impl FnOnce(&SweepProgress) -> T) -> T {
+    let write = progress_file.map(|path| {
+        move |tick: Tick| {
+            crate::write_json_atomic_persist(path, &tick)
+                .map_err(|err| format!("[nursery] could not publish {}: {err:#}", path.display()))
+        }
+    });
+    with_sinks(|line| writeln!(io::stderr().lock(), "{line}"), write, run)
 }
 
 fn with_sinks<T>(
-    mut emit: impl FnMut(&Tick) + Send,
-    write: Option<impl FnMut(Tick) + Send>,
+    mut emit: impl FnMut(String) -> io::Result<()> + Send,
+    write: Option<impl FnMut(Tick) -> Result<(), String> + Send>,
     run: impl FnOnce(&SweepProgress) -> T,
 ) -> T {
     thread::scope(|scope| {
-        let writer = write.map(|write| {
+        let (stderr, lines) = mpsc::channel();
+        scope.spawn(move || {
+            for line in lines {
+                let _ = emit(line);
+            }
+        });
+        let writer = write.map(|mut write| {
             let (send, ticks) = mpsc::channel();
-            scope.spawn(move || ticks.into_iter().for_each(write));
+            let warnings = stderr.clone();
+            scope.spawn(move || {
+                for tick in ticks {
+                    if let Err(warning) = write(tick) {
+                        let _ = warnings.send(warning);
+                    }
+                }
+            });
             send
         });
         let (send, messages) = mpsc::channel();
@@ -211,12 +232,15 @@ fn with_sinks<T>(
                     Message::Slot(event) => {
                         if let Some((depth, total, wave)) = &mut current {
                             if let Some(tick) = wave.record(*depth, *total, event) {
-                                emit(&tick);
+                                let _ = stderr.send(tick.line());
                                 if let Some(send) = &writer {
                                     let _ = send.send(tick);
                                 }
                             }
                         }
+                    }
+                    Message::Line(text) => {
+                        let _ = stderr.send(text);
                     }
                     Message::Stop => break,
                 }
@@ -330,12 +354,16 @@ mod tests {
         let (emitted, stderr) = mpsc::channel();
         let timeout = Duration::from_secs(5);
         with_sinks(
-            move |tick| emitted.send((tick.depth, tick.done)).unwrap(),
+            move |line| {
+                emitted.send(line).unwrap();
+                Ok(())
+            },
             Some(move |tick: Tick| {
                 if (tick.depth, tick.done) == (1, 10) {
                     entered.send(()).unwrap();
                     gate.recv().unwrap();
                 }
+                Ok(())
             }),
             move |sweep| {
                 let slots = sweep.wave(1, 20);
@@ -350,16 +378,18 @@ mod tests {
                 for _ in 0..10 {
                     slots.finished(0, Some(&NodeEvalVerdict::Perfect));
                 }
-                for expected in [(1, 10), (1, 20), (2, 10)] {
-                    assert_eq!(stderr.recv_timeout(timeout).unwrap(), expected);
+                for (depth, done, total) in [(1, 10, 20), (1, 20, 20), (2, 10, 10)] {
+                    let line = stderr.recv_timeout(timeout).unwrap();
+                    assert!(line
+                        .starts_with(&format!("[nursery] depth={depth} progress={done}/{total} ")));
                 }
                 resume.send(()).unwrap();
             },
         );
     }
 
-    fn run_wave(sidecar: &ProgressSidecar, total: usize) {
-        observe(Some(sidecar), |sweep| {
+    fn run_wave(path: &Path, total: usize) {
+        observe(Some(path), |sweep| {
             let events = sweep.wave(1, total);
             for node in 0..total {
                 events.started(0, 2, node);
@@ -374,67 +404,70 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_is_written_only_on_multi_node_ticks() {
+    fn progress_ticks_create_missing_parents_and_replace_prior_snapshots() {
         let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("missing/parent/report.json");
-        let path = report.with_added_extension("progress");
-        let sidecar = ProgressSidecar::prepare(
-            &report,
-            [("--out-md", None), ("--failures-jsonl", None)],
-            [],
-        )
-        .unwrap()
-        .unwrap();
+        let path = dir.path().join("missing/parent/watch");
         for total in [1, 9, 10] {
-            run_wave(&sidecar, total);
+            run_wave(&path, total);
             assert_eq!(path.exists(), total == 10);
         }
-        let tick: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let prior_snapshot = std::fs::File::open(&path).unwrap();
+        run_wave(&path, 20);
+        let tick: serde_json::Value = serde_json::from_reader(prior_snapshot).unwrap();
+        assert_eq!(tick["status"], "running");
         assert_eq!(tick["done"], 10);
         assert_eq!(tick["total_in_depth"], 10);
         assert_eq!(tick["passed"], 0);
         assert_eq!(tick["failed"], 0);
-        run_wave(&sidecar, 20);
         let tick: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(tick["done"], 20);
-        sidecar.cleanup();
         assert_eq!(
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
-            0
+            1
         );
     }
 
     #[test]
-    fn only_the_inode_published_by_this_run_may_be_overwritten_or_removed() {
+    fn stalled_then_broken_stderr_does_not_stop_progress_file() {
         let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.json");
-        let path = report.with_added_extension("progress");
-        let sidecar = ProgressSidecar::prepare(
-            &report,
-            [("--out-md", None), ("--failures-jsonl", None)],
-            [],
-        )
-        .unwrap()
-        .unwrap();
-        std::fs::write(&path, "pre-existing").unwrap();
-        run_wave(&sidecar, 10);
-        sidecar.cleanup();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pre-existing");
-        std::fs::remove_file(&path).unwrap();
-        run_wave(&sidecar, 10);
-        std::fs::rename(&path, dir.path().join("old")).unwrap();
-        std::fs::write(&path, "replacement").unwrap();
-        run_wave(&sidecar, 20);
-        sidecar.cleanup();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
-        assert!(ProgressSidecar::prepare(
-            &report,
-            [("--out-md", None), ("--failures-jsonl", None)],
-            [path.as_path()]
-        )
-        .unwrap()
-        .is_none());
+        let path = dir.path().join("progress");
+        let (entered, stalled) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let (published, snapshots) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        with_sinks(
+            move |line| {
+                if line.contains("progress=10/20") {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(timeout).unwrap();
+                }
+                Err(io::ErrorKind::BrokenPipe.into())
+            },
+            Some(|tick: Tick| {
+                crate::write_json_atomic_persist(&path, &tick).unwrap();
+                published.send((tick.depth, tick.done)).unwrap();
+                Ok(())
+            }),
+            |sweep| {
+                let slots = sweep.wave(1, 20);
+                for _ in 0..10 {
+                    slots.finished(0, Some(&NodeEvalVerdict::Perfect));
+                }
+                stalled.recv_timeout(timeout).unwrap();
+                for _ in 10..20 {
+                    slots.finished(0, Some(&NodeEvalVerdict::Perfect));
+                }
+                for done in [10, 20] {
+                    assert_eq!(snapshots.recv_timeout(timeout).unwrap(), (1, done));
+                }
+                resume.send(()).unwrap();
+                let slots = sweep.wave(2, 10);
+                for _ in 0..10 {
+                    slots.finished(0, Some(&NodeEvalVerdict::Perfect));
+                }
+                assert_eq!(snapshots.recv_timeout(timeout).unwrap(), (2, 10));
+            },
+        );
     }
 }

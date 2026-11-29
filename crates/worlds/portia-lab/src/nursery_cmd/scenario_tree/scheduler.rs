@@ -21,6 +21,7 @@ use portia_runtime::{
     ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -225,15 +226,6 @@ pub fn run_procedural_nursery_tree_sweep(
         .unwrap_or(1);
     let total_upper_bound: usize = scheduled_trees.iter().map(|e| e.tree.nodes.len()).sum();
     let jobs = config.jobs.max(1).min(total_upper_bound.max(1));
-    let mut sidecar = config.progress_sidecar.as_ref();
-    if let (Some(candidate), Some(trace)) = (sidecar, config.launch_options.trace_jsonl.as_deref()) {
-        for path in (0..jobs).filter_map(|slot| worker_slot_trace_jsonl(Some(trace), slot, jobs)) {
-            if candidate.aliases(&path)? {
-                sidecar = None;
-                break;
-            }
-        }
-    }
 
     let temp_dir = tempfile::Builder::new()
         .prefix("portia_nursery_tree_")
@@ -373,11 +365,11 @@ pub fn run_procedural_nursery_tree_sweep(
                 } else {
                     "fully_happy_colleague"
                 };
-                eprintln!(
+                progress.line(format!(
                     "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} {happy_key}={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
                     depth_total.saturating_sub(depth_pass + depth_ungraded),
                     all_failures.len()
-                );
+                ));
 
                 for (t_pos, candidates) in next_by_tree.into_iter().enumerate() {
                     let kept = if let Some(cap_k) = exec_cfg.beam_width.filter(|&k| k > 0) {
@@ -407,7 +399,7 @@ pub fn run_procedural_nursery_tree_sweep(
         })
     };
     let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
-        super::progress::observe(sidecar, run_sweep)?;
+        super::progress::observe(config.progress_file.as_deref(), run_sweep)?;
 
     let mut coroner_diagnoses = Vec::new();
     if config.run_coroner {
@@ -461,7 +453,7 @@ pub fn run_procedural_nursery_tree_sweep(
     } else {
         "Fully Happy Colleague %"
     };
-    eprintln!(
+    let _ = writeln!(io::stderr().lock(),
         "[nursery] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
         buckets.overall.passed,
         buckets.overall.graded_nodes(),

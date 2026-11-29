@@ -238,33 +238,91 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
 }
 
 #[test]
-fn nursery_rejects_progress_output_collisions_before_touching_either_report() {
+fn nursery_rejects_explicit_progress_path_collisions_before_any_io() {
     let dir = tempfile::tempdir().unwrap();
-    let report = dir.path().join("report.json");
-    let explicit = dir.path().join("report.json.progress");
-    let link = dir.path().join("alias");
-    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-    let alias = link.join("./report.json.progress");
-    for (flag, output) in [("--out-md", &explicit), ("--failures-jsonl", &alias)] {
-        std::fs::write(&report, "previous report").unwrap();
-        std::fs::write(&explicit, "explicit artifact").unwrap();
-        let cli = LabCli::try_parse_from(["portia-lab", "nursery", "--self-check", "--out-json",
-            report.to_str().unwrap(), flag, output.to_str().unwrap()]).unwrap();
-        let error = crate::execute_lab_command(cli.command).unwrap_err().to_string();
-        assert!(error.contains(flag) && error.contains("conflicts with progress sidecar"), "{error}");
-        assert_eq!(std::fs::read_to_string(&report).unwrap(), "previous report");
-        assert_eq!(std::fs::read_to_string(&explicit).unwrap(), "explicit artifact");
+    let path = dir.path().join("missing/shared");
+    for flag in [
+        "--out-json",
+        "--out-md",
+        "--failures-jsonl",
+        "--load-bank-json",
+        "--save-bank-json",
+        "--oracle-capture-out",
+    ] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab",
+            "nursery",
+            "--self-check",
+            "--progress-file",
+            path.to_str().unwrap(),
+            flag,
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = crate::execute_lab_command(cli.command)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--progress-file") && err.contains(flag),
+            "{err}"
+        );
+        assert!(!path.parent().unwrap().exists());
     }
+}
+
+#[test]
+fn nursery_progress_file_completes_without_out_json_or_a_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/watch");
+    let cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--self-check",
+        "--episodes",
+        "1",
+        "--max-nodes",
+        "1",
+        "--progress-file",
+        path.to_str().unwrap(),
+    ])
+    .unwrap();
+    crate::execute_lab_command(cli.command).unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(snapshot["status"], "completed");
+}
+
+#[test]
+fn default_progress_does_not_probe_derived_or_unused_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("r".repeat(255));
+    let trace = dir.path().join("unused-trace");
+    std::os::unix::fs::symlink(&trace, &trace).unwrap();
+    let cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--self-check",
+        "--episodes",
+        "1",
+        "--max-nodes",
+        "1",
+        "--out-json",
+        report.to_str().unwrap(),
+        "--trace-jsonl",
+        trace.to_str().unwrap(),
+    ])
+    .unwrap();
+    crate::execute_lab_command(cli.command).unwrap();
+    assert!(report.is_file());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
 fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_json() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let json_path = tmp.path().join("report.json");
-    let md_live_path = tmp.path().join("live_data.md");
+    let md_live_path = tmp.path().join("report.json.progress");
     let md_reemit_path = tmp.path().join("reemit_data.md");
-    let sidecar = tmp.path().join("report.json.progress");
-    std::fs::write(&sidecar, "stale progress").unwrap();
 
     let run_cli = LabCli::try_parse_from([
         "portia-lab",
@@ -284,7 +342,6 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     .expect("parse --out-md");
     crate::execute_lab_command(run_cli.command).expect("execute self-check with --out-md");
     assert!(json_path.is_file());
-    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "stale progress");
 
     let reemit_cli = LabCli::try_parse_from([
         "portia-lab",

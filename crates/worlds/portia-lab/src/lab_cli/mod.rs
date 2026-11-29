@@ -143,6 +143,9 @@ pub enum LabCommands {
         coroner: bool,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// Atomically write SQL wave progress and a final completed status to this file.
+        #[arg(long, value_name = "PATH")]
+        progress_file: Option<PathBuf>,
         /// Optional path to emit a machine-generated Markdown evaluation data appendix (`{model}_data.md`).
         #[arg(long)]
         out_md: Option<PathBuf>,

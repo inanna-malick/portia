@@ -49,8 +49,9 @@ fn load_verified_channel_bank(
 }
 
 pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
-    match mode {
+    let progress_file = match mode {
         NurseryCommandMode::RenderReport {
+            progress_file,
             from_report_json,
             load_bank_json,
             out_json,
@@ -101,9 +102,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             } else if out_json.is_none() {
                 print!("{md}");
             }
-            Ok(())
+            progress_file
         }
         NurseryCommandMode::BuildBankOnly {
+            progress_file,
             save_bank_json,
             build_calibration_bank,
             channel,
@@ -173,9 +175,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 )?
             };
             save_verified_scenario_bank_json(&bank, &save_bank_json)?;
-            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())
+            emit_saved_bank_receipt(&bank, &save_bank_json, out_json.as_deref())?;
+            progress_file
         }
         NurseryCommandMode::HarvestOracleCapture {
+            progress_file,
             oracle_capture_out,
             save_bank_json,
             load_bank_json,
@@ -291,10 +295,13 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
-            Ok(())
+            progress_file
         }
-        NurseryCommandMode::Playtest(pt_cmd) => {
-            let pt_out = match pt_cmd {
+        NurseryCommandMode::Playtest {
+            command,
+            progress_file,
+        } => {
+            let pt_out = match command {
                 PlaytestCommand::Init {
                     dir,
                     load_bank_json,
@@ -351,9 +358,10 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 }
             };
             println!("{pt_out}");
-            Ok(())
+            progress_file
         }
         NurseryCommandMode::EvalSweep {
+            progress_file,
             app_filter,
             channel,
             act_filter,
@@ -390,15 +398,6 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             out_md,
             rust_isolation,
         } => {
-            let progress_sidecar = out_json.as_deref()
-                .filter(|_| matches!(app_filter, NurseryAppFilter::Sql | NurseryAppFilter::All))
-                .map(|report| crate::nursery_cmd::scenario_tree::ProgressSidecar::prepare(
-                    report,
-                    [("--out-md", out_md.as_deref()), ("--failures-jsonl", failures_jsonl.as_deref())],
-                    [Some(report), load_bank_json.as_deref(), save_bank_json.as_deref(),
-                     canary_bank_json.as_deref(), launch_options.trace_jsonl.as_deref(),
-                     cartridge.as_sentinel_or_path(), Some(std::path::Path::new(&model))].into_iter().flatten(),
-                )).transpose()?.flatten();
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
@@ -481,7 +480,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 luna_concurrency,
                 run_coroner: coroner,
                 failures_jsonl: failures_jsonl.clone(),
-                progress_sidecar: progress_sidecar.clone(),
+                progress_file: progress_file.clone(),
             };
 
             let write_md_if_requested =
@@ -555,13 +554,17 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             if let Some(ref path) = out_json {
-                std::fs::write(path, &json_txt)?;
-                if let Some(sidecar) = progress_sidecar {
-                    sidecar.cleanup();
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
                 }
+                std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
-            Ok(())
+            progress_file
         }
+    };
+    if let Some(path) = progress_file {
+        write_json_atomic_persist(&path, &serde_json::json!({"status": "completed"}))?;
     }
+    Ok(())
 }
