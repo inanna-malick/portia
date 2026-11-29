@@ -9,17 +9,41 @@ use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant
 use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 const COMPILE_MODEL_HELP: &str = "pass a supported --model ID/alias (0.8b-base, 2b-base, 4b-base, or 9b-base), or fix the snapshot config.json";
 
 pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
+    ensure!(!raw.is_empty(), "empty --model; {COMPILE_MODEL_HELP}");
+    ensure!(
+        raw == raw.trim(),
+        "--model has leading or trailing whitespace: {raw:?}"
+    );
     let cwd = std::env::current_dir().context("resolving the working directory for --model")?;
-    let exists = cwd
-        .join(raw.trim())
-        .try_exists()
-        .with_context(|| format!("checking --model {raw:?}"))?;
-    ModelSourceSpec::parse_with_base_dir(raw, &cwd, exists)
+    let candidate = cwd.join(raw);
+    let is_dir = match fs::metadata(&candidate) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => false,
+        Err(err) => return Err(err).with_context(|| format!("checking --model {raw:?}")),
+    };
+    if is_dir {
+        let path =
+            fs::canonicalize(candidate).with_context(|| format!("resolving --model {raw:?}"))?;
+        let snapshot = path
+            .to_str()
+            .context("--model snapshot path is not UTF-8")?;
+        ensure!(
+            snapshot == snapshot.trim_end(),
+            "resolved --model path has trailing whitespace: {snapshot:?}"
+        );
+        return ModelSourceSpec::parse_wire_strict(snapshot).map_err(Into::into);
+    }
+    ensure!(
+        !ModelSourceSpec::looks_like_filesystem_path(raw),
+        "not a snapshot directory: {raw}; {COMPILE_MODEL_HELP}"
+    );
+    ModelSourceSpec::parse_with_base_dir(raw, &cwd, false)
         .with_context(|| format!("invalid compile --model {raw:?}; {COMPILE_MODEL_HELP}"))
 }
 
@@ -46,10 +70,6 @@ pub(crate) fn emit_plan_for_model(
             let snapshot = path
                 .to_str()
                 .context("--model snapshot path is not UTF-8")?;
-            ensure!(
-                path.is_dir(),
-                "not a snapshot directory: {snapshot}; {COMPILE_MODEL_HELP}"
-            );
             let id = resolve_model_family(snapshot, None)
                 .map_err(|err| {
                     if let Some(ModelIdentityError::ModelFamilyConflict {
@@ -83,7 +103,20 @@ pub(crate) fn emit_plan_for_model(
     );
     let band =
         portia_rpc::resolve_qwen_scale_band(&id).context("missing Qwen architecture geometry")?;
-    let (_, hidden_dim, _, _, _, router_layer) = band.architecture_tuple();
+    let (layers, hidden_dim, intermediate, _, _, router_layer) = band.architecture_tuple();
+    if let Some(path) = source.local_checkpoint_dir() {
+        let config = portia_compiler::Qwen35CheckpointConfig::from_checkpoint_dir(path.as_path())
+            .with_context(|| {
+            format!("invalid snapshot for compile --model {id}; {COMPILE_MODEL_HELP}")
+        })?;
+        let geometry = (
+            config.num_hidden_layers,
+            config.d_model,
+            config.base_intermediate_size,
+        );
+        ensure!(geometry == (layers, hidden_dim, intermediate),
+            "snapshot geometry (layers, hidden_size, intermediate_size) {geometry:?} does not match {id}: expected ({layers}, {hidden_dim}, {intermediate}); {COMPILE_MODEL_HELP}");
+    }
     let plan = elaborate_sql_scale_circuit_plan(Some(&id), hidden_dim, None, router_layer, None)?;
     if let Some(parent) = out_json.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;

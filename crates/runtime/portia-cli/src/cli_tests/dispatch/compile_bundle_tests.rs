@@ -60,7 +60,7 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let out = dir.path().join("plan.json");
     std::fs::write(
         dir.path().join("config.json"),
-        r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base"}"#,
+        r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#,
     )
     .unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
@@ -68,6 +68,32 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let local = std::fs::read(&out).unwrap();
     run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"]).unwrap();
     assert_eq!(local, std::fs::read(&out).unwrap());
+}
+
+#[test]
+fn standalone_invalid_snapshot_does_not_replace_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    std::fs::write(&out, b"keep").unwrap();
+    let label = serde_json::json!({"_name_or_path":"Qwen/Qwen3.5-4B-Base"});
+    let mut mismatch = label.clone();
+    mismatch["model_type"] = "qwen3_5".into();
+    mismatch["text_config"] =
+        serde_json::json!({"hidden_size":2048,"num_hidden_layers":24,"intermediate_size":6144});
+    for (config, reason) in [(label, "model_type"), (mismatch, "geometry")] {
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let err = run_compile(
+            &out,
+            &[
+                "--emit-circuit-plan",
+                "--model",
+                dir.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    }
 }
 
 #[test]

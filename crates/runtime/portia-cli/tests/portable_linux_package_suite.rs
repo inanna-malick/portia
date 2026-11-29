@@ -1,0 +1,217 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+const SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/package_portable_linux_bins.sh"
+);
+const OUT: &str = "-portable";
+const FILES: [&str; 3] = ["portia-cli", "portia-lab", "SHA256SUMS"];
+
+fn package(cwd: &Path, src: &str) -> Command {
+    let mut command = Command::new(SCRIPT);
+    command
+        .current_dir(cwd)
+        .args(["--src-dir", src, "--out-dir", OUT]);
+    command
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn rejected(output: Output, reason: &str) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(reason), "expected {reason:?} in {stderr}");
+}
+
+#[test]
+fn preflight_protects_existing_files_without_building_any_elfs() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join(OUT);
+    fs::create_dir(&out).unwrap();
+    let cli = out.join("portia-cli");
+    let lab = out.join("portia-lab");
+    fs::write(&cli, b"old CLI").unwrap();
+    fs::write(&lab, b"old lab").unwrap();
+    let check = |path: &Path| {
+        rejected(
+            package(root.path(), "missing-source").output().unwrap(),
+            path.to_str().unwrap(),
+        );
+        assert_eq!(fs::read(&cli).unwrap(), b"old CLI");
+        assert_eq!(fs::read(&lab).unwrap(), b"old lab");
+    };
+    let sums = out.join("SHA256SUMS");
+    fs::create_dir(&sums).unwrap();
+    check(&sums);
+    fs::remove_dir(&sums).unwrap();
+    symlink("missing", &sums).unwrap();
+    check(&sums);
+    assert!(sums.is_symlink());
+    fs::remove_file(&sums).unwrap();
+    let unrelated = out.join(".notes");
+    fs::write(&unrelated, b"private notes").unwrap();
+    check(&unrelated);
+    assert_eq!(fs::read(unrelated).unwrap(), b"private notes");
+}
+
+fn elf_tools_available() -> bool {
+    for tool in ["cc", "patchelf", "ldd", "sha256sum"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("real ELF packaging test requires {tool}");
+            return false;
+        }
+    }
+    let help = success(Command::new("mv").arg("--help").output().unwrap());
+    if !help.contains("--exchange") || !help.contains("--no-copy") {
+        eprintln!("real ELF packaging test requires GNU mv with atomic exchange support");
+        return false;
+    }
+    true
+}
+
+fn build_pair(dir: &Path, code: &str, link: &[&str]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("main.c"), code).unwrap();
+    success(
+        Command::new("cc")
+            .current_dir(dir)
+            .arg("main.c")
+            .args(link)
+            .args(["-o", FILES[0]])
+            .output()
+            .unwrap(),
+    );
+    fs::copy(dir.join(FILES[0]), dir.join(FILES[1])).unwrap();
+}
+
+fn generation(out: &Path) -> [Vec<u8>; 3] {
+    FILES.map(|name| fs::read(out.join(name)).unwrap())
+}
+
+#[test]
+fn real_elf_generations_survive_competing_publishers_and_a_failed_exchange() {
+    if !elf_tools_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    let out = cwd.join(OUT);
+    build_pair(&cwd.join("first"), "int main(void) { return 1; }", &[]);
+    build_pair(&cwd.join("second"), "int main(void) { return 2; }", &[]);
+    success(package(cwd, "first").output().unwrap());
+    let first = generation(&out);
+    let inode = fs::metadata(&out).unwrap().ino();
+    success(package(cwd, "second").output().unwrap());
+    let second = generation(&out);
+    assert_ne!(first[0], second[0]);
+    assert_ne!(inode, fs::metadata(&out).unwrap().ino());
+
+    let writers =
+        ["first", "second"].map(|src| package(cwd, src).stderr(Stdio::piped()).spawn().unwrap());
+    for writer in writers {
+        success(writer.wait_with_output().unwrap());
+    }
+    let before = generation(&out);
+    assert!(before == first || before == second);
+    for bin in &FILES[..2] {
+        let interp = success(
+            Command::new("patchelf")
+                .arg("--print-interpreter")
+                .arg(out.join(bin))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(interp.trim_end(), "/lib64/ld-linux-x86-64.so.2");
+    }
+    success(
+        Command::new("sha256sum")
+            .current_dir(&out)
+            .args(["--check", FILES[2]])
+            .output()
+            .unwrap(),
+    );
+
+    let failing_mv = cwd.join("mv");
+    fs::write(
+        &failing_mv,
+        "#!/bin/sh\necho 'injected publication failure' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(failing_mv, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![cwd.to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let other = if before == first { "second" } else { "first" };
+    rejected(
+        package(cwd, other)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .output()
+            .unwrap(),
+        "injected publication failure",
+    );
+    assert_eq!(generation(&out), before);
+}
+
+#[test]
+fn host_library_path_cannot_make_a_nonstandard_dependency_portable() {
+    if !elf_tools_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    let src = cwd.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("fixture.c"), "int fixture(void) { return 0; }").unwrap();
+    success(
+        Command::new("cc")
+            .current_dir(&src)
+            .args([
+                "-shared",
+                "-fPIC",
+                "fixture.c",
+                "-Wl,-soname,libfixture.so.1",
+                "-o",
+                "libfixture.so.1",
+            ])
+            .output()
+            .unwrap(),
+    );
+    build_pair(
+        &src,
+        "int fixture(void); int main(void) { return fixture(); }",
+        &["-L.", "-l:libfixture.so.1"],
+    );
+    let resolved = success(
+        Command::new("ldd")
+            .env("LD_LIBRARY_PATH", &src)
+            .arg(src.join(FILES[0]))
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        resolved.contains(&format!(
+            "libfixture.so.1 => {}",
+            src.join("libfixture.so.1").display()
+        )),
+        "{resolved}"
+    );
+    rejected(
+        package(cwd, "src")
+            .env("LD_LIBRARY_PATH", src)
+            .output()
+            .unwrap(),
+        "libfixture.so.1",
+    );
+    assert!(!cwd.join(OUT).exists());
+}
