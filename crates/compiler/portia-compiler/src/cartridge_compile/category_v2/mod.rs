@@ -116,7 +116,17 @@ fn wire_plan_requires_exactly_one_plan_form() {
     assert!(matches!(inline.plan, PlanInput::Inline(_)));
     assert!(matches!(wrapped.plan, PlanInput::Nested { .. }));
     assert_eq!(inline.plan.lowered(), wrapped.plan.lowered());
-    let duplicate = format!(r#"{{"lowered_circuit_plan_v2":{plan},"lowered_circuit_plan_v2":{plan}}}"#);
+    for mut spec in [inline, wrapped] {
+        spec.options.base_vocab_rows.insert(17, vec![1.5]);
+        spec.options.base_unembed_rows.insert(u32::MAX, vec![-2.0]);
+        let wire = serde_json::to_string(&spec).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CategoryV2CompileInputSpec>(&wire).unwrap(),
+            spec
+        );
+    }
+    let duplicate =
+        format!(r#"{{"lowered_circuit_plan_v2":{plan},"lowered_circuit_plan_v2":{plan}}}"#);
     assert!(serde_json::from_str::<CategoryV2CompileInputSpec>(&duplicate).is_err());
     for (key, value) in [
         ("schema_version", plan["schema_version"].clone()),
@@ -166,6 +176,16 @@ fn bindings_require_one_matching_capture_and_agree_with_outer_digests() {
         .unwrap();
     assert_eq!(bound.receipt, binding);
     assert_eq!(bound.matrices["activations"], rows);
+    options.activations_safetensors = Some(sidecar.clone());
+    assert!(bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .is_some());
+    options.activations_safetensors = Some("capture.st".into());
+    plan.sidecar_bindings[0].sidecar_rel_path = sidecar.display().to_string();
+    assert!(bind_sidecar_if_present(&input, &options, &plan)
+        .unwrap()
+        .is_some());
+    std::fs::copy(&sidecar, temp.path().join("elsewhere.st")).unwrap();
     plan.sidecar_bindings.push(binding.clone());
     assert!(bind_sidecar_if_present(&input, &options, &plan).is_err());
     for bad in [
@@ -212,7 +232,16 @@ fn emit_widened_or_dynamic_bundle(
         CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
         } => *widened_slots,
-        _ => spec.widened_slots.unwrap_or_else(|| compiled.len().max(1)),
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode:
+                StaticPlacementMode::ZeroWidenIdentity { .. }
+                | StaticPlacementMode::NativeSlotReplace
+                | StaticPlacementMode::ProjectedDenseAndVocab,
+        }
+        | CircuitPlacementKind::FixedTensorExecutor { .. }
+        | CircuitPlacementKind::DynamicRuntimeSpan => {
+            spec.widened_slots.unwrap_or_else(|| compiled.len().max(1))
+        }
     };
     let mut perm_st: BTreeMap<LayerIndex, Vec<WireSlotEntryJson>> = BTreeMap::new();
     let mut banks: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> =
@@ -375,7 +404,7 @@ pub fn compile_category_v2_bundle(
             stratum_filter,
             require_exact_bf16_zero,
         } => (stratum_filter.as_deref(), *require_exact_bf16_zero),
-        _ => (None, false),
+        CircuitDomainSpec::Custom { .. } => (None, false),
     };
 
     let obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;

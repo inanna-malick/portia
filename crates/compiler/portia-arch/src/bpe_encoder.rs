@@ -217,6 +217,8 @@ pub fn resolve_tokenizer_json_for_model(model: &str) -> Option<PathBuf> {
     if in_dir.is_file() {
         return Some(in_dir);
     }
-    let cache_root = crate::hf_cache::resolve_hf_hub_cache_root()?;
-    resolve_tokenizer_json_in_cache_root(&cache_root, trimmed)
+    crate::hf_cache::resolve_cached_snapshot_with(trimmed, |dir| {
+        dir.join("tokenizer.json").is_file()
+    })
+    .map(|dir| dir.join("tokenizer.json"))
 }

@@ -256,6 +256,23 @@ impl<'de> Deserialize<'de> for PlanInput {
     }
 }
 
+fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<u32, Vec<f64>>, D::Error> {
+    BTreeMap::<String, Vec<f64>>::deserialize(input)?
+        .into_iter()
+        .map(|(key, row)| {
+            if key.trim() != key {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid token ID: {key:?}"
+                )));
+            }
+            let token = serde_json::from_str::<u32>(&key).map_err(serde::de::Error::custom)?;
+            Ok((token, row))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,9 +357,17 @@ pub struct CategoryCompileOptions {
     pub native_mlp_blocks: Vec<CategoryNativeMlpBlockSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_token_rows",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub base_vocab_rows: BTreeMap<u32, Vec<f64>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_token_rows",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub base_unembed_rows: BTreeMap<u32, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emit_sham_c1_out: Option<PathBuf>,
@@ -492,18 +517,23 @@ pub(super) fn bind_sidecar_if_present(
     {
         bail!("mixed inline activations and `activations_safetensors` sidecar are forbidden (R2-23)");
     }
-    let sc_path = if sc_rel.is_relative() {
-        input_json
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| sc_rel.clone(), |d| d.join(sc_rel))
-    } else {
-        sc_rel.clone()
-    };
+    let base = input_json.parent().unwrap_or_else(|| Path::new("."));
+    let sc_path = base.join(sc_rel);
     let binding = match plan.sidecar_bindings.as_slice() {
         [] => None,
-        [binding] if Path::new(&binding.sidecar_rel_path) == sc_rel => Some(binding),
-        _ => bail!(
+        [binding] => {
+            let path = base.join(&binding.sidecar_rel_path);
+            anyhow::ensure!(
+                path.canonicalize()
+                    .with_context(|| format!("orphaned sidecar binding: {}", path.display()))?
+                    == sc_path.canonicalize()?,
+                "orphaned sidecar binding: {} does not target {}",
+                path.display(),
+                sc_path.display()
+            );
+            Some(binding)
+        }
+        [_, _, ..] => bail!(
             "orphaned sidecar binding: expected at most one binding for {}",
             sc_rel.display()
         ),

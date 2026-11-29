@@ -7,18 +7,7 @@ use std::path::{Path, PathBuf};
 /// or at least one `.safetensors` weight file (following HF Hub blob symlinks).
 #[must_use]
 pub fn is_valid_hf_snapshot_dir(dir: &Path) -> bool {
-    if !dir.is_dir() || !dir.join("config.json").is_file() {
-        return false;
-    }
-    if dir.join("model.safetensors.index.json").is_file() {
-        return true;
-    }
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|entry| {
-            let p = entry.path();
-            p.extension().is_some_and(|ext| ext == "safetensors") && p.is_file()
-        })
-    })
+    portia_arch::hf_cache::has_checkpoint_weights(dir, false)
 }
 
 #[must_use]
@@ -30,8 +19,7 @@ pub fn resolve_hf_snapshot_in_cache_root(cache_root: &Path, model: &str) -> Opti
 /// (`"models--Qwen--Qwen3.5-0.8B-Base"` or `"Qwen/Qwen3.5-0.8B-Base"`).
 #[must_use]
 pub fn find_latest_hf_snapshot(repo_dir_name: &str) -> Option<PathBuf> {
-    let cache_root = resolve_hf_hub_cache_root()?;
-    resolve_hf_snapshot_in_cache_root(&cache_root, repo_dir_name)
+    portia_arch::hf_cache::resolve_cached_snapshot_with(repo_dir_name, is_valid_hf_snapshot_dir)
 }
 
 #[cfg(test)]
@@ -80,7 +68,12 @@ mod tests {
         let snap_ref = snaps.join("1111aaaa");
         std::fs::create_dir_all(&snap_ref).unwrap();
         std::fs::write(snap_ref.join("config.json"), b"{}").unwrap();
-        std::fs::write(snap_ref.join("model.safetensors.index.json"), b"{}").unwrap();
+        std::fs::write(
+            snap_ref.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"x":"weights.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(snap_ref.join("weights.safetensors"), b"stub").unwrap();
 
         let snap_other_valid = snaps.join("8888bbbb");
         std::fs::create_dir_all(&snap_other_valid).unwrap();
@@ -94,7 +87,13 @@ mod tests {
         std::fs::write(refs.join("main"), "1111aaaa\n").unwrap();
         assert_eq!(
             resolve_hf_snapshot_in_cache_root(tmp.path(), "Qwen/Qwen3.5-9B-Base"),
-            Some(snap_ref)
+            Some(snap_ref.clone())
+        );
+        std::fs::remove_file(snap_ref.join("weights.safetensors")).unwrap();
+        std::fs::write(snap_ref.join("stray.safetensors"), b"stub").unwrap();
+        assert_eq!(
+            resolve_hf_snapshot_in_cache_root(tmp.path(), "Qwen/Qwen3.5-9B-Base"),
+            Some(snap_other_valid.clone())
         );
 
         // Stale or path-traversal `refs/main` falls back to latest valid snapshot, skipping `zzzz9999`:

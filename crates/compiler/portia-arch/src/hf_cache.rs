@@ -4,6 +4,8 @@
 //! `HF_HUB_CACHE` -> `HUGGINGFACE_HUB_CACHE` -> `$HF_HOME/hub` -> `$HOME/.cache/huggingface/hub`,
 //! preferring `refs/main` when it points to a complete snapshot for the requested artifacts.
 
+use crate::model_identity::SnapshotProvenanceError;
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<&str> {
@@ -19,31 +21,122 @@ pub fn resolve_hf_hub_cache_root_from_vars(
     hf_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(hub) = non_empty_trimmed(hf_hub_cache) {
-        return Some(PathBuf::from(hub));
+    cache_roots_from_vars(hf_hub_cache, huggingface_hub_cache, hf_home, home)
+        .into_iter()
+        .next()
+}
+
+fn cache_roots_from_vars(
+    hub: Option<&str>,
+    legacy: Option<&str>,
+    hf_home: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
+    let home = non_empty_trimmed(home).map(Path::new);
+    let mut roots = Vec::new();
+    for path in [
+        non_empty_trimmed(hub).map(PathBuf::from),
+        non_empty_trimmed(legacy).map(PathBuf::from),
+        non_empty_trimmed(hf_home).map(|root| Path::new(root).join("hub")),
+        home.map(|root| root.join(".cache/huggingface/hub")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = match (path.strip_prefix("~"), home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            (Err(_), _) | (Ok(_), None) => path,
+        };
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
     }
-    if let Some(hub) = non_empty_trimmed(huggingface_hub_cache) {
-        return Some(PathBuf::from(hub));
-    }
-    if let Some(hf_root) = non_empty_trimmed(hf_home) {
-        return Some(PathBuf::from(hf_root).join("hub"));
-    }
-    non_empty_trimmed(home).map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+    roots
 }
 
 /// Resolve the active HuggingFace Hub cache root from process environment variables.
 #[must_use]
 pub fn resolve_hf_hub_cache_root() -> Option<PathBuf> {
+    cache_roots().into_iter().next()
+}
+
+fn cache_roots() -> Vec<PathBuf> {
     let hf_hub_cache = std::env::var("HF_HUB_CACHE").ok();
     let huggingface_hub_cache = std::env::var("HUGGINGFACE_HUB_CACHE").ok();
     let hf_home = std::env::var("HF_HOME").ok();
     let home = std::env::var("HOME").ok();
-    resolve_hf_hub_cache_root_from_vars(
+    cache_roots_from_vars(
         hf_hub_cache.as_deref(),
         huggingface_hub_cache.as_deref(),
         hf_home.as_deref(),
         home.as_deref(),
     )
+}
+
+pub(super) fn validated_index_shards(
+    dir: &Path,
+) -> Result<BTreeSet<String>, SnapshotProvenanceError> {
+    let path = dir.join("model.safetensors.index.json");
+    let invalid = |detail| SnapshotProvenanceError::InvalidWeightIndex {
+        path: path.clone(),
+        detail,
+    };
+    let shards = safetensors_surgeon::discover_checkpoint_shards(dir)
+        .map_err(|err| invalid(err.to_string()))?;
+    if shards.weight_map.is_empty() {
+        return Err(invalid("missing or empty weight_map object".into()));
+    }
+    for name in &shards.shard_filenames {
+        if !name.ends_with(".safetensors") {
+            return Err(invalid(format!("not a safetensors shard: {name}")));
+        }
+        if !dir.join(name).is_file() {
+            return Err(SnapshotProvenanceError::MissingWeightShard {
+                index_path: path,
+                shard: name.clone(),
+            });
+        }
+    }
+    Ok(shards.shard_filenames)
+}
+
+/// An index is authoritative: a stray weight file cannot mask a missing indexed shard.
+#[must_use]
+pub fn has_checkpoint_weights(dir: &Path, allow_pytorch_bin: bool) -> bool {
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    let index = dir.join("model.safetensors.index.json");
+    if index.symlink_metadata().is_ok() {
+        return index.is_file() && validated_index_shards(dir).is_ok();
+    }
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext == "safetensors" || (allow_pytorch_bin && ext == "bin"))
+                && path.is_file()
+        })
+    })
+}
+
+/// Search each configured cache in order, including when an earlier root contains only partial snapshots.
+#[must_use]
+pub fn resolve_cached_snapshot_with(
+    model: &str,
+    has_artifacts: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    resolve_in_roots(&cache_roots(), model, has_artifacts)
+}
+
+fn resolve_in_roots(
+    roots: &[PathBuf],
+    model: &str,
+    has_artifacts: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    roots
+        .iter()
+        .find_map(|root| resolve_snapshot_with(root, model, &has_artifacts))
 }
 
 fn single_component(value: &str) -> bool {
@@ -67,8 +160,9 @@ pub fn resolve_snapshot_with(
         Some((org, repo)) if single_component(org) && single_component(repo) => {
             format!("models--{org}--{repo}")
         }
-        None if single_component(model) => model.to_owned(),
-        _ => return None,
+        None if single_component(model) && model.starts_with("models--") => model.to_owned(),
+        None if single_component(model) => format!("models--{model}"),
+        Some(_) | None => return None,
     };
     let repository = cache_root.join(folder);
     let snapshots = repository.join("snapshots");
@@ -88,6 +182,45 @@ pub fn resolve_snapshot_with(
         .map(|entry| entry.path())
         .filter(|dir| valid(dir))
         .max()
+}
+
+#[test]
+fn partial_higher_priority_cache_does_not_mask_complete_lower_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = cache_roots_from_vars(
+        Some("~/explicit"),
+        Some("~/explicit"),
+        Some("~/hf"),
+        home.path().to_str(),
+    );
+    assert_eq!(
+        roots,
+        [
+            home.path().join("explicit"),
+            home.path().join("hf/hub"),
+            home.path().join(".cache/huggingface/hub")
+        ]
+    );
+    let revisions = roots
+        .iter()
+        .map(|root| root.join("models--org--model/snapshots/revision"))
+        .collect::<Vec<_>>();
+    for revision in &revisions {
+        std::fs::create_dir_all(revision).unwrap();
+        std::fs::write(revision.join("config.json"), "{}").unwrap();
+        std::fs::write(
+            revision.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"part.safetensors"}}"#,
+        )
+        .unwrap();
+    }
+    for revision in &revisions[1..] {
+        std::fs::write(revision.join("part.safetensors"), []).unwrap();
+    }
+    let resolve = || resolve_in_roots(&roots, "org/model", |dir| has_checkpoint_weights(dir, true));
+    assert_eq!(resolve().as_ref(), Some(&revisions[1]));
+    std::fs::remove_file(revisions[1].join("part.safetensors")).unwrap();
+    assert_eq!(resolve().as_ref(), Some(&revisions[2]));
 }
 
 #[test]

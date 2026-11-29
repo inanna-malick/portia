@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import checkpoint as _pkg
+from .digests import indexed_shards
 
 
 _EXPECTED_VLM_AUX_PREFIXES = ("mtp.", "model.mtp.", "visual.", "model.visual.", "vision_tower.", "model.vision_tower.")
@@ -71,11 +72,18 @@ def _resolve_hf_hub_cache_root() -> Path:
 
 
 def _is_valid_checkpoint_snapshot_dir(d: Path) -> bool:
-    return d.is_dir() and (d / "config.json").is_file() and (
-        any(p.is_file() for p in d.glob("*.safetensors"))
-        or any(p.is_file() for p in d.glob("*.bin"))
-        or (d / "model.safetensors.index.json").is_file()
-    )
+    if not (d / "config.json").is_file():
+        return False
+    index = d / "model.safetensors.index.json"
+    if index.exists() or index.is_symlink():
+        if not index.is_file():
+            return False
+        try:
+            indexed_shards(index, index.read_bytes())
+        except (ValueError, OSError):
+            return False
+        return True
+    return any(p.is_file() for pattern in ("*.safetensors", "*.bin") for p in d.glob(pattern))
 
 
 def _resolve_hf_repo_cache(repo_dir: Path) -> str | None:

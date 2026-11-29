@@ -77,6 +77,24 @@ def compute_framed_tokenizer_sha256(snapshot_dir: Path | str | None) -> str:
     return tok_hasher.hexdigest() if found_tok else ""
 
 
+def indexed_shards(index_path: Path, index_bytes: bytes) -> set[str]:
+    index = _pkg.json.loads(index_bytes.decode("utf-8"))
+    weights = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weights, dict) or not weights or not isinstance(index.get("metadata", {}), dict):
+        raise ValueError(f"Invalid weight index in {index_path}")
+    names = set()
+    for name in weights.values():
+        if not isinstance(name, str) or not name.endswith(".safetensors") or any(
+            char in name for char in ("/", "\\", "\0", ":", "..")
+        ):
+            raise ValueError(f"Invalid safetensors shard filename {name!r} in {index_path}")
+        names.add(name)
+    for name in names:
+        if not (index_path.parent / name).is_file():
+            raise FileNotFoundError(f"Missing safetensors weight shard {name!r} referenced by {index_path}")
+    return names
+
+
 def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None) -> str:
     """Exact byte-for-byte parity with Rust `shard_hash.rs::compute_snapshot_compatibility_key`."""
     if snapshot_dir is None:
@@ -94,14 +112,7 @@ def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None
     required_shards: set[str] = set()
     if index_path.is_file():
         index_bytes = index_path.read_bytes()
-        parsed_idx = _pkg.json.loads(index_bytes.decode("utf-8"))
-        weight_map = parsed_idx.get("weight_map") if isinstance(parsed_idx, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError(f"Invalid or empty weight_map in {index_path}")
-        for shard_str in sorted(set(str(v) for v in weight_map.values())):
-            if not (sdir / shard_str).is_file():
-                raise FileNotFoundError(f"Missing safetensors weight shard {shard_str!r} referenced by {index_path}")
-            required_shards.add(shard_str)
+        required_shards = indexed_shards(index_path, index_bytes)
         cfg_hasher.update(b"\0model.safetensors.index.json\0")
         cfg_hasher.update(index_bytes)
     elif single_shard.is_file():

@@ -61,11 +61,21 @@ pub struct QwenScaleGeometry {
 
 impl QwenScaleGeometry {
     pub const fn router_layer(self) -> usize {
-        self.num_layers - 2
+        self.num_layers.saturating_sub(2)
     }
     pub const fn gqa_layers(self) -> usize {
-        self.num_layers - self.deltanet_layers
+        self.num_layers.saturating_sub(self.deltanet_layers)
     }
+}
+
+#[test]
+fn undersized_geometry_does_not_wrap_layer_counts() {
+    let small = QwenScaleGeometry {
+        num_layers: 1,
+        deltanet_layers: 2,
+        ..QwenScaleBand::B2.geometry()
+    };
+    assert_eq!((small.router_layer(), small.gqa_layers()), (0, 0));
 }
 
 impl QwenScaleBand {

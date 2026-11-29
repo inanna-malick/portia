@@ -13,6 +13,57 @@ use portia_runtime::{attach_session_error, summarize_session_outcome, RunComplet
 use portia_sql::AskInteractionMode;
 use serde_json::{json, Value};
 
+fn add_failure_turns<T: serde::Serialize>(
+    data: &mut Value,
+    message: &str,
+    turns: impl Iterator<Item = T>,
+) -> Result<()> {
+    struct ByteBudget(usize);
+    impl std::io::Write for ByteBudget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = ByteBudget(crate::protocol::MAX_RPC_FRAME_BYTES / 2);
+    let summary_fits = serde_json::to_writer(&mut budget, &(message, &*data)).is_ok();
+    let mut kept = Vec::new();
+    for turn in turns {
+        if !summary_fits || budget.0 == 0 {
+            data["turns_truncated"] = true.into();
+            break;
+        }
+        budget.0 -= 1;
+        if serde_json::to_writer(&mut budget, &turn).is_err() {
+            data["turns_truncated"] = true.into();
+            break;
+        }
+        kept.push(serde_json::to_value(turn)?);
+    }
+    data["turns"] = Value::Array(kept);
+    Ok(())
+}
+
+#[test]
+fn oversized_failure_trace_keeps_receipt_and_reports_omission() {
+    let mut data = json!({"status":"failed_no_changes", "termination_reason":{"kind":"cancelled"}});
+    let small = json!({"rows":[[1]]});
+    let large = json!({"rows":[["\"".repeat(crate::protocol::MAX_RPC_FRAME_BYTES)]]});
+    add_failure_turns(&mut data, "failed", [small.clone(), large].into_iter()).unwrap();
+    assert_eq!(data["turns"], json!([small]));
+    assert_eq!(data["turns_truncated"], true);
+    assert_eq!(data["termination_reason"]["kind"], "cancelled");
+    let reply = crate::protocol::JsonRpcResponse::err_with_data(json!(1), -32000, "failed", data);
+    assert!(serde_json::to_vec(&reply).unwrap().len() < crate::protocol::MAX_RPC_FRAME_BYTES);
+}
+
 impl ManagedSqlSession {
     pub(super) fn suspend_on_ask_turn(
         &mut self,
@@ -136,11 +187,10 @@ impl ManagedSqlSession {
         if !self.driver.has_unverified_writes() && receipt.writes_committed == 0 {
             self.driver.clear_session_candidate_rows();
         }
-        let turns: Vec<_> = events
+        let turns = events
             .iter()
             .enumerate()
-            .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
-            .collect();
+            .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev));
         let message = if receipt.writes_committed == 0 {
             format!("{err:#}")
         } else {
@@ -156,18 +206,17 @@ impl ManagedSqlSession {
             db_version_before: u64,
             db_version: u64,
             write_confirm_state: &'a str,
-            turns: Vec<SessionTurnTraceEntry>,
             cartridge_banks_mounted: &'a [String],
         }
-        let data = serde_json::to_value(FailureData {
+        let mut data = serde_json::to_value(FailureData {
             receipt,
             session_id: &self.session_id,
             db_version_before: task.db_version_before,
             db_version: db_ver_after,
             write_confirm_state: self.driver.write_confirm_state().as_wire_str(),
-            turns,
             cartridge_banks_mounted: &task.task_mounted_banks,
         })?;
+        add_failure_turns(&mut data, &message, turns)?;
         Err(RpcDomainErrorWithData { message, data }.into())
     }
 

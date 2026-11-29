@@ -18,7 +18,7 @@ use portia_runtime::{
     ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -29,29 +29,9 @@ fn canonicalize_optional_family(raw_family: &str) -> String {
     )
 }
 
-fn is_valid_hf_snapshot_dir(dir: &Path) -> bool {
-    if !dir.is_dir() || !dir.join("config.json").is_file() {
-        return false;
-    }
-    if dir.join("model.safetensors.index.json").is_file() || dir.join("model.safetensors").is_file()
-    {
-        return true;
-    }
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|e| {
-            let p = e.path();
-            p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext == "safetensors" || ext == "bin")
-        })
-    })
-}
-
 fn try_resolve_local_hf_snapshot_dir(repo_id: &str) -> Option<PathBuf> {
-    let root = portia_arch::hf_cache::resolve_hf_hub_cache_root()?;
-    let snapshot = portia_arch::hf_cache::resolve_snapshot_with(&root, repo_id, |dir| {
-        dir.join("tokenizer.json").is_file() && is_valid_hf_snapshot_dir(dir)
+    let snapshot = portia_arch::hf_cache::resolve_cached_snapshot_with(repo_id, |dir| {
+        portia_arch::hf_cache::has_checkpoint_weights(dir, true)
     })?;
     Some(std::fs::canonicalize(&snapshot).unwrap_or(snapshot))
 }
@@ -355,7 +335,30 @@ mod tests {
         std::fs::write(repo_dir.join("refs/main"), "rev_b\n").unwrap();
         let ck_b = try_compute_local_checkpoint_key(&cat_spec, None, None)
             .expect("CatalogFamily should resolve updated refs/main compatibility_key");
-        assert_ne!(ck_a, ck_b, "updating refs/main must rotate checkpoint_compat_key");
+        assert_ne!(
+            ck_a, ck_b,
+            "updating refs/main must rotate checkpoint_compat_key"
+        );
+        std::fs::write(repo_dir.join("refs/main"), "rev_a").unwrap();
+        std::fs::write(
+            rev_a.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"missing":"missing.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            try_compute_local_checkpoint_key(&cat_spec, None, None),
+            Some(ck_b)
+        );
+        std::fs::remove_file(rev_a.join("model.safetensors.index.json")).unwrap();
+        std::fs::rename(
+            rev_a.join("tokenizer.json"),
+            rev_a.join("tokenizer_config.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            try_resolve_local_hf_snapshot_dir("Qwen/Qwen3-0.6B-Base").as_ref(),
+            Some(&rev_a)
+        );
         if let Some(old) = prev_hf {
             std::env::set_var("HF_HUB_CACHE", old);
         } else {

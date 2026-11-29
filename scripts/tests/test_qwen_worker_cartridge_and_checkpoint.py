@@ -175,9 +175,13 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
             repo = hf_home / "hub" / "models--Qwen--Qwen3.5-9B-Base"
             (repo / "snapshots" / "1111aaaa").mkdir(parents=True)
             (repo / "snapshots" / "1111aaaa" / "config.json").write_text("{}", encoding="utf-8")
-            (repo / "snapshots" / "1111aaaa" / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
+            preferred = repo / "snapshots" / "1111aaaa"
+            index = preferred / "model.safetensors.index.json"
+            index.write_text('{"weight_map":{"first":"part1.safetensors","last":"part2.safetensors"}}', encoding="utf-8")
+            (preferred / "part1.safetensors").touch()
             (repo / "snapshots" / "9999zzzz").mkdir(parents=True)
             (repo / "snapshots" / "9999zzzz" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / "snapshots" / "9999zzzz" / "model.safetensors").touch()
             (repo / "refs").mkdir(parents=True)
             (repo / "refs" / "main").write_text("1111aaaa\n", encoding="utf-8")
 
@@ -187,6 +191,10 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
                 clear=False,
             ):
                 self.assertEqual(worker_mod._resolve_hf_hub_cache_root(), hub1)
+                resolve = worker_mod.LiveQwen35Engine._resolve_model_path
+                self.assertEqual(resolve("Qwen/Qwen3.5-9B-Base"), str(repo / "snapshots" / "9999zzzz"))
+                (preferred / "part2.safetensors").touch()
+                self.assertEqual(resolve("Qwen/Qwen3.5-9B-Base"), str(preferred))
             with patch.dict(
                 os.environ,
                 {"HF_HUB_CACHE": "  ", "HUGGINGFACE_HUB_CACHE": str(hub2), "HF_HOME": str(hf_home), "HOME": str(home)},
