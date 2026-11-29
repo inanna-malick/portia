@@ -149,6 +149,21 @@ fn terminal_eos_is_allowed_once_including_after_automatic_stop() {
 }
 
 #[test]
+fn eos_in_token_range_does_not_imply_grammar_completion() {
+    for (suffix, complete) in [("", true), (" \"x\"", false)] {
+        let verifier = verifier(GrammarUnderTest::Lark(format!("start: <[256]>{suffix}")));
+        let eos = verifier.harness().tok_env().eos_token();
+        assert_eq!(eos, 256);
+        for verdict in [
+            verifier.verify_token_sequence(&[eos]),
+            verifier.verify_token_sequence_canonical(&[eos]),
+        ] {
+            assert_eq!(verdict.unwrap().is_accepted(), complete);
+        }
+    }
+}
+
+#[test]
 fn premature_eos_is_rejected_at_its_position() {
     let verifier = verifier(GrammarUnderTest::Regex("ok".into()));
     let eos = verifier.harness().tok_env().eos_token();

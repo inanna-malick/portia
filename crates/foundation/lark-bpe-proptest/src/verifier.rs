@@ -13,6 +13,9 @@ type Result<T> = std::result::Result<T, GrammarHarnessError>;
 fn invalid(error: impl std::fmt::Display) -> GrammarHarnessError {
     GrammarHarnessError::InvalidGrammar(error.to_string())
 }
+fn lexer_fuel_delta(before: usize, after: usize) -> u64 {
+    after.wrapping_sub(before) as u64
+}
 fn strict_schema(schema_value: &serde_json::Value) -> Result<()> {
     match schema_value {
         serde_json::Value::Object(map) => {
@@ -155,12 +158,16 @@ impl GrammarVerifier {
         ceiling: Option<(&str, usize)>,
         duration: &mut impl FnMut(u64) -> u64,
     ) -> Result<Trace> {
+        let mut phase = "start_without_prompt";
+        let mut locus = None;
         catch_unwind(AssertUnwindSafe(|| {
             parser.start_without_prompt();
             let trie = self.harness.tok_env().tok_trie();
             let mut stats = Stats::default();
             let mut ended = false;
             for (step_index, &token_id) in tokens.iter().enumerate() {
+                locus = Some((step_index, token_id));
+                phase = "check stopped state";
                 let rejected = || TraceVerdict::MaskRejectedAtStep {
                     step_index,
                     token_id,
@@ -180,6 +187,7 @@ impl GrammarVerifier {
                         stats,
                     });
                 }
+                phase = "compute_mask";
                 let before = parser.parser_stats().clone();
                 let fuel_before = parser.parser.lexer_stats().total_fuel_spent;
                 let start = Instant::now();
@@ -194,7 +202,9 @@ impl GrammarVerifier {
                     stats.peak_item_locus = Some((step_index, token_id));
                     stats.max_step_items = items;
                 }
-                stats.max_lexer_cost = stats.max_lexer_cost.max((fuel_after - fuel_before) as u64);
+                stats.max_lexer_cost = stats
+                    .max_lexer_cost
+                    .max(lexer_fuel_delta(fuel_before, fuel_after));
                 if let Some((input, max_allowed_items)) = ceiling {
                     if items > max_allowed_items {
                         return Err(GrammarHarnessError::StepItemCeilingExceeded {
@@ -221,25 +231,25 @@ impl GrammarVerifier {
                         stats,
                     });
                 }
-                if is_eos_token(trie, token_id) {
-                    ended = true;
-                } else {
-                    if parser
-                        .consume_token(token_id)
-                        .map_err(|err| step_error(err.to_string()))?
-                        != 0
-                    {
-                        return Err(step_error("unexpected backtracking".into()));
-                    }
-                    parser
-                        .check_stop()
-                        .map_err(|err| step_error(err.to_string()))?;
-                    if !parser.stop_reason().is_ok() {
-                        return Err(step_error(parser.stop_reason().to_string()));
-                    }
+                phase = "consume_token";
+                if parser
+                    .consume_token(token_id)
+                    .map_err(|err| step_error(err.to_string()))?
+                    != 0
+                {
+                    return Err(step_error("unexpected backtracking".into()));
                 }
+                phase = "check_stop";
+                parser
+                    .check_stop()
+                    .map_err(|err| step_error(err.to_string()))?;
+                if !parser.stop_reason().is_ok() {
+                    return Err(step_error(parser.stop_reason().to_string()));
+                }
+                ended = is_eos_token(trie, token_id);
             }
-            let accepted = ended || parser.is_accepting();
+            phase = "is_accepting";
+            let accepted = parser.is_accepting();
             if let Some(err) = parser.parser.get_error() {
                 return Err(invalid(err.message()));
             }
@@ -259,7 +269,13 @@ impl GrammarVerifier {
             };
             Ok(Trace { verdict, stats })
         }))
-        .map_err(|_| invalid("grammar trace panicked"))?
+        .map_err(|panic| {
+            let location = locus.map_or_else(String::new, |(step, token)| {
+                format!(", step {step}, token {token}")
+            });
+            let cause = llguidance::panic_utils::mk_panic_error(&panic);
+            invalid(format!("grammar trace {phase}{location}: {cause}"))
+        })?
     }
     fn check_partition(&self, text: &str, tokens: &[u32]) -> Result<()> {
         let trie = self.harness.tok_env().tok_trie();
@@ -397,6 +413,30 @@ impl GrammarVerifier {
 
 #[cfg(test)]
 #[test]
+fn trace_panic_reports_phase_cause_and_current_token() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
+    let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Regex("ab".into())).unwrap();
+    let mut started = verifier.canonical.deep_clone();
+    started.start_without_prompt();
+    let result = verifier.trace_parser(started, &[], None, &mut |_| 0);
+    assert!(
+        matches!(result, Err(GrammarHarnessError::InvalidGrammar(message))
+        if message.contains("start_without_prompt: panic:") && message.contains("self.is_fresh"))
+    );
+    let mut step = 0;
+    let result = verifier.trace(&[97, 98], false, &mut |_| {
+        step += 1;
+        assert_ne!(step, 2, "mask timing probe");
+        0
+    });
+    assert!(
+        matches!(result, Err(GrammarHarnessError::InvalidGrammar(message))
+        if message.contains("compute_mask, step 1, token 98") && message.contains("mask timing probe"))
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn post_eos_token_rejection_does_not_measure_another_mask() {
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
     let eos = tokenizer.tok_env().eos_token();
@@ -431,6 +471,12 @@ fn automatic_stop_does_not_time_a_synthetic_eos_mask() {
 
 #[cfg(test)]
 #[test]
+fn single_mask_fuel_delta_survives_counter_rollover() {
+    assert_eq!(lexer_fuel_delta(usize::MAX - 1, 1), 3);
+}
+
+#[cfg(test)]
+#[test]
 fn singleton_forced_mask_reports_live_lexer_fuel() {
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"EOS").unwrap();
     let verifier = GrammarVerifier::new(
@@ -445,7 +491,11 @@ fn singleton_forced_mask_reports_live_lexer_fuel() {
     assert!(mask.is_allowed(u32::from(b'a')));
     assert_eq!(mask.num_set(), 1);
     assert_eq!(parser.last_step_stats().lexer_cost, 0);
-    let fuel = parser.parser.lexer_stats().total_fuel_spent - before;
+    let fuel = parser
+        .parser
+        .lexer_stats()
+        .total_fuel_spent
+        .wrapping_sub(before);
     assert!(fuel > 0);
     let trace = verifier
         .trace(&[u32::from(b'a')], true, &mut |_| 0)
