@@ -102,8 +102,8 @@ fn arb_capture_spec_item() -> BoxedStrategy<CaptureSpecItem> {
         .boxed()
 }
 
-/// Strategy generating Ticket-1 `CaptureSpecManifest` instances (`items` non-empty,
-/// `NamedTokenSpan` `start <= end`, `site_steps` in `0..48`).
+/// Generates capture manifests with one to three items and site steps drawn from `0..48`.
+/// Each named token span starts at or before its end.
 pub fn arb_capture_spec_manifest() -> BoxedStrategy<CaptureSpecManifest> {
     let site_steps = proptest::collection::btree_set(0usize..48, 0..=6)
         .prop_map(|s| s.into_iter().map(VisitStepIndex).collect::<Vec<_>>());
@@ -179,9 +179,8 @@ fn arb_patch_eval_prompt_item() -> BoxedStrategy<PatchEvalPromptItem> {
         .boxed()
 }
 
-/// Strategy generating Ticket-2 `PatchEvalSpecManifest` instances covering all 3
-/// `PatchEvalArmWeights` variants (`UnpatchedStock`, `SafetensorsOverlay`, `CartridgeManifest`)
-/// and both `PatchEvalTargetSpec` variants (`Prompts` and `GymTasks`).
+/// Generates patch-evaluation manifests targeting either prompts or gym tasks.
+/// Each experiment arm uses stock weights, a safetensors overlay, or a cartridge manifest.
 pub fn arb_patch_eval_spec_manifest() -> BoxedStrategy<PatchEvalSpecManifest> {
     let arm_spec = (
         arb_patch_eval_arm_weights(),

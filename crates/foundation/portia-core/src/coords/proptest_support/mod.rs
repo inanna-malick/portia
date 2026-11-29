@@ -194,14 +194,13 @@ pub fn arb_d1_experiment_arm() -> BoxedStrategy<D1ExperimentArm> {
     prop::sample::select(&D1ExperimentArm::ALL).boxed()
 }
 
-/// Strategy covering all `5` biological `ExoAnchorKind` hinges (`TurnOpenThink`,
-/// `CotMidRealization`, `CotEndHandoff`, `CodeFenceHinge`, `PostProbeDigest`).
+/// Samples the Exo turn anchors listed in [`ExoAnchorKind::ALL`].
 pub fn arb_exo_anchor_kind() -> BoxedStrategy<ExoAnchorKind> {
     prop::sample::select(&ExoAnchorKind::ALL).boxed()
 }
 
-/// Strategy covering all `7` `D1AnchorKind` bundle & Phenomenon Vault discriminants (`5` hinges +
-/// `OpcodeCursor` + `KDiv`).
+/// Samples every anchor in [`D1AnchorKind::ALL`]: the Exo turn anchors,
+/// `OpcodeCursor`, `KDivPreCursor`, and `KDiv`.
 pub fn arb_d1_anchor_kind() -> BoxedStrategy<D1AnchorKind> {
     prop::sample::select(&D1AnchorKind::ALL).boxed()
 }
