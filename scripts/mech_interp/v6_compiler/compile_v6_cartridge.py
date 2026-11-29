@@ -445,7 +445,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile Portia v6 dynamic & static SQL cartridges (`S1 + S2 + S3 + S4`).")
     ap.add_argument("--captures", required=True, type=Path)
     ap.add_argument("--plan-source", choices=("fresh", "embedded"), default="fresh")
-    ap.add_argument("--tag", required=True, choices=MODELS)
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--model", default=None, help="Canonical HF model ID (defaults to MODELS[tag])")
     ap.add_argument("--out-root", required=True, type=Path)
     ap.add_argument("--pair-weight", type=float, default=350.0)
     ap.add_argument("--skip-static-fusion", action="store_true")
@@ -456,13 +457,15 @@ def main() -> None:
 
 
 def _run_v6_pipeline(args: argparse.Namespace) -> None:
-    model_id = MODELS[args.tag]
+    model_id = args.model or MODELS[args.tag]
     meta, tensors = load_capture_bundle(args.captures)
     if meta["model_family"] != model_id or not meta.get("_opened_sidecar_bytes_sha256"):
-        raise ValueError(f"Expected {model_id} capture with verified safetensors")
+        raise ValueError(f"Expected {model_id} capture with verified safetensors, got {meta.get('model_family')!r}")
     target_layer = int(meta["obligations"][0]["layer"])
     traj_ids = meta["row_trajectory_ids"]
     worlds = set(traj_ids)
+    if len(worlds) < 2:
+        raise ValueError(f"{args.tag}: expected >= 2 CalibrationTrain worlds, got {len(worlds)}")
     fit = {i for i in worlds if i % 2 == 0}
     guard = worlds - fit
 
