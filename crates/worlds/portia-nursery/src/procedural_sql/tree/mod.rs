@@ -341,8 +341,9 @@ impl ScenarioBranchTree {
         for node in &self.nodes {
             let entering = node
                 .parent_node_id()
+                .and_then(|parent| rebuilt.get(parent))
                 .map_or(&node.transition.entering, |parent| {
-                    &rebuilt[parent].transition.exiting
+                    &parent.transition.exiting
                 });
             if !channel.is_subagent()
                 && !node.task_kind.is_chitchat()
@@ -366,12 +367,18 @@ impl ScenarioBranchTree {
             } else {
                 node.session.clone()
             };
-            let turn = TurnIntentSpec {
-                task: if node.task_kind.is_chitchat() {
-                    BranchTaskKind::ReadSelect(ReadSelectShape::Point)
+            let replaced_task = if node.task_kind.is_chitchat() {
+                let point = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
+                if point.is_inhabited(&self.world, session.access_mode, &entering) {
+                    point
                 } else {
-                    node.task_kind.clone()
-                },
+                    BranchTaskKind::ReadSelect(ReadSelectShape::Distinct)
+                }
+            } else {
+                node.task_kind.clone()
+            };
+            let turn = TurnIntentSpec {
+                task: replaced_task,
                 opening_hint: node.opening_hint,
                 diagnostic_style: node.diagnostic_style,
                 turn_hazards: if channel.is_subagent() {
@@ -402,8 +409,11 @@ impl ScenarioBranchTree {
                 &entering,
                 &turn,
             );
-            if channel.is_subagent() {
-                rebuilt[node_id].task_kind = turn.task;
+            if node.task_kind.is_chitchat() && entering.focused_primary().is_some() {
+                rebuilt[node_id].transition.exiting.memory = entering.memory.clone();
+            }
+            if channel.is_subagent() && !node.task_kind.is_chitchat() {
+                rebuilt[node_id].task_kind = node.task_kind.clone();
             }
         }
         rebuilt
