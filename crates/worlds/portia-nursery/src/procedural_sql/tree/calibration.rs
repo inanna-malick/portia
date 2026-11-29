@@ -208,7 +208,7 @@ pub fn build_calibration_fanout_on_world_for_channel(
         diagnostic_style: diag,
     };
 
-    // 1. Counterfactual sibling ReadSelect branches (`18/18` shapes; `R4`):
+    // 1. Counterfactual sibling ReadSelect branches (every inhabited shape; `R4`):
     let read_shapes = ReadSelectShape::ALL;
 
     let mut point_root_out: Option<(usize, NodeWorldState)> = None;

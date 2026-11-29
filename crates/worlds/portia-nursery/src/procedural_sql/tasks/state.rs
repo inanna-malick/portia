@@ -279,7 +279,7 @@ impl BranchTaskKind {
                 }
                 ReadSelectShape::GroupByHaving => live.cluster_candidates(world).len() >= 2,
                 ReadSelectShape::Point => live.has_active_primary(),
-                ReadSelectShape::OrderLimit | ReadSelectShape::Distinct => true,
+                ReadSelectShape::OrderLimit | ReadSelectShape::Distinct | ReadSelectShape::CohortCaseRollup => true,
             },
             Self::CommitDml { op, approval } => {
                 writable

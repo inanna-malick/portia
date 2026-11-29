@@ -37,7 +37,7 @@ use super::roguelite_deck::{
 use super::schema::ProceduralSqlWorld;
 use super::task_sql::{synthesize_node_plan, TurnIntentSpec};
 use super::tasks::{
-    BranchTaskKind, NodeOracleSpec, NodeStateTransition, NodeWorldState, ReferenceTurnStep,
+    BranchTaskKind, NodeOracleSpec, NodeStateTransition, NodeWorldState, ReadSelectShape, ReferenceTurnStep,
     WriteApprovalPolicy,
 };
 
@@ -160,14 +160,9 @@ impl ScenarioBranchNode {
     }
 
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
-    /// (`@scaffold` rail coupler — full task/world/hazard mapping implemented in `gen1-nursery`.)
     #[must_use]
     pub fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
-        match world.spec.act {
-            NurseryAct::EarlyGame => EvalDifficultyTier::Easy,
-            NurseryAct::MainGame => EvalDifficultyTier::Medium,
-            NurseryAct::XHard(_) => EvalDifficultyTier::XHard,
-        }
+        self.task_kind.difficulty_tier(world)
     }
 
     /// Ordered union of active `FloorRelic`s, session `ActorChannelCard`s, and turn `TurnHazardCard`s
@@ -328,27 +323,62 @@ impl ScenarioBranchTree {
     /// (`0` human actor traits, `0` turn hazards, English `DirectEngineer` `BlindDomainConcepts`).
     #[must_use]
     pub fn project_subagent_twin(&self) -> Self {
+        Self {
+            tree_id: self.tree_id.clone(),
+            episode_index: self.episode_index,
+            channel: InteractionChannel::SubagentIpc,
+            act: self.act,
+            schema_archetype: self.schema_archetype,
+            world: self.world.clone(),
+            branch_factor: self.branch_factor,
+            max_depth: self.max_depth,
+            nodes: self.twin_nodes(InteractionChannel::SubagentIpc),
+        }
+    }
+
+    fn twin_nodes(&self, channel: InteractionChannel) -> Vec<ScenarioBranchNode> {
         let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let session = SessionEnvelope {
-                channel: InteractionChannel::SubagentIpc,
-                actor: UserActorProfile {
-                    language: ScenarioLanguage::English,
-                    persona: PersonaCard::DirectEngineer,
-                    schema_visibility: SchemaVisibility::BlindDomainConcepts,
-                    actor_traits: Vec::new(),
-                },
-                access_mode: node.session.access_mode,
+            let entering = node
+                .parent_node_id()
+                .map_or(&node.transition.entering, |parent| {
+                    &rebuilt[parent].transition.exiting
+                });
+            if !channel.is_subagent()
+                && !node.task_kind.is_chitchat()
+                && entering == &node.transition.entering
+            {
+                rebuilt.push(node.clone());
+                continue;
+            }
+            let entering = entering.clone();
+            let session = if channel.is_subagent() {
+                SessionEnvelope {
+                    channel,
+                    actor: UserActorProfile {
+                        language: ScenarioLanguage::English,
+                        persona: PersonaCard::DirectEngineer,
+                        schema_visibility: SchemaVisibility::BlindDomainConcepts,
+                        actor_traits: Vec::new(),
+                    },
+                    access_mode: node.session.access_mode,
+                }
+            } else {
+                node.session.clone()
             };
-            let entering = node.parent_node_id().map_or_else(
-                || node.transition.entering.clone(),
-                |parent| rebuilt[parent].transition.exiting.clone(),
-            );
             let turn = TurnIntentSpec {
-                task: node.task_kind.clone(),
+                task: if node.task_kind.is_chitchat() {
+                    BranchTaskKind::ReadSelect(ReadSelectShape::Point)
+                } else {
+                    node.task_kind.clone()
+                },
                 opening_hint: node.opening_hint,
                 diagnostic_style: node.diagnostic_style,
-                turn_hazards: Vec::new(),
+                turn_hazards: if channel.is_subagent() {
+                    Vec::new()
+                } else {
+                    node.turn_hazards.clone()
+                },
             };
             let relics = node
                 .floor_relics
@@ -359,11 +389,11 @@ impl ScenarioBranchTree {
                         node.depth(),
                         &turn.task,
                         &self.world,
-                        SchemaVisibility::BlindDomainConcepts,
+                        session.actor.schema_visibility,
                     )
                 })
                 .collect();
-            push_synthesized_node(
+            let (node_id, _) = push_synthesized_node(
                 &self.world,
                 &mut rebuilt,
                 node.coord,
@@ -372,18 +402,11 @@ impl ScenarioBranchTree {
                 &entering,
                 &turn,
             );
+            if channel.is_subagent() {
+                rebuilt[node_id].task_kind = turn.task;
+            }
         }
-        Self {
-            tree_id: self.tree_id.clone(),
-            episode_index: self.episode_index,
-            channel: InteractionChannel::SubagentIpc,
-            act: self.act,
-            schema_archetype: self.schema_archetype,
-            world: self.world.clone(),
-            branch_factor: self.branch_factor,
-            max_depth: self.max_depth,
-            nodes: rebuilt,
-        }
+        rebuilt
     }
 }
 

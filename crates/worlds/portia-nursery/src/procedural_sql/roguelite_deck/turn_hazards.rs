@@ -5,7 +5,7 @@
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::acts::{NurseryAct, XHardFlavor};
+use super::acts::{EvalDifficultyTier, NurseryAct, XHardFlavor};
 use super::modifiers::{ActorChannelCard, DiagnosticReadStyle, FloorRelic, SessionEnvelope};
 use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::mix64;
@@ -179,9 +179,27 @@ impl TurnHazardCard {
     /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat` or `SubagentIpc`, `0` cross-category clashes).
     #[must_use]
     pub fn is_compatible_with(self, ctx: &TurnHazardContext<'_>) -> bool {
+        let min_tier = match self {
+            Self::FriendlyNotFoundCheck
+            | Self::DomainBackstoryContext
+            | Self::ConciseBulletsRequested
+            | Self::ExecOneLiner => EvalDifficultyTier::Easy,
+            Self::CopyPastedCsvSnippet
+            | Self::VagueAnaphoraFollowup
+            | Self::SpreadsheetFormulaAnalogy => EvalDifficultyTier::Medium,
+            Self::ExplicitSortRequest
+            | Self::SimplePronounFollowup
+            | Self::WrongUserHunch
+            | Self::StaleDashboardMarkdownTable
+            | Self::MidTurnMindChange
+            | Self::DoubleNegationSpec
+            | Self::OffByOneIdRumor
+            | Self::BuriedPostscriptOverride => EvalDifficultyTier::Hard,
+        };
         if ctx.session.channel.is_subagent()
             || !self.is_eligible_in(ctx.act)
             || ctx.task.is_chitchat()
+            || ctx.task.difficulty_tier(ctx.world) < min_tier
         {
             return false;
         }

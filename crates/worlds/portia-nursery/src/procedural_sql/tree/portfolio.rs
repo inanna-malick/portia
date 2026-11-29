@@ -231,11 +231,16 @@ pub fn build_twinned_eval_portfolio(
     blind_schema: bool,
 ) -> (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>) {
     let vis = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
-    let human = build_three_act_eval_portfolio_for_channel(
+    let mut human = build_three_act_eval_portfolio_for_channel(
         InteractionChannel::HumanColleague,
         seed,
         vis,
     );
+    for tree in &mut human {
+        if tree.nodes.iter().any(|node| node.task_kind.is_chitchat()) {
+            tree.nodes = tree.twin_nodes(InteractionChannel::HumanColleague);
+        }
+    }
     let subagent = human
         .iter()
         .map(ScenarioBranchTree::project_subagent_twin)

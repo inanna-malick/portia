@@ -206,7 +206,7 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
                 | R::JunctionNoActiveLinks
                 | R::JunctionWeightRollup
                 | R::SummaryViewRollup
-                | R::ActiveGroupMembers => 20,
+                | R::ActiveGroupMembers | R::CohortCaseRollup => 20,
             },
             T::CommitDml { op, .. } => match op {
                 Op::Insert | Op::SingleKeyUpdate => 28,
@@ -256,7 +256,7 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
                 | R::NullableCoalesce
                 | R::EmptySubgroupCoalesce
                 | R::NegativeRealThresholdOrder
-                | R::QuotedSpacedExpr => 36,
+                | R::QuotedSpacedExpr | R::CohortCaseRollup => 36,
                 R::Point
                 | R::GroupByHaving
                 | R::Distinct
@@ -524,7 +524,11 @@ pub(super) fn arb_rose_from_blueprint(
                             | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
                     )
                 );
-            (role, causal)
+            let verify_after_write = act == NurseryAct::EarlyGame
+                && matches!(blueprint.lane, Some(CounterfactualLane::ReadOrCrossTableJoin))
+                && matches!(parent_task, Some(BranchTaskKind::CommitDml { .. }))
+                && matches!(task, BranchTaskKind::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead));
+            (role, causal || verify_after_write)
         };
         let best = moves
             .iter()

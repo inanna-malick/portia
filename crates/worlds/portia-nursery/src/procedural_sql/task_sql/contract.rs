@@ -244,6 +244,7 @@ pub(super) fn finalize_node_contract(
             | ReadSelectShape::LeftJoinZeroCount
             | ReadSelectShape::LeftJoinEmptyChild
             | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::CohortCaseRollup
             | ReadSelectShape::NullableCoalesce
             | ReadSelectShape::IsNull
             | ReadSelectShape::EmptySubgroupCoalesce

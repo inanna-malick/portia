@@ -434,6 +434,7 @@ fn required_tables_for_task(
         BranchTaskKind::ReadSelect(
             ReadSelectShape::Point
             | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::CohortCaseRollup
             | ReadSelectShape::NullableCoalesce
             | ReadSelectShape::IsNull
             | ReadSelectShape::EmptySubgroupCoalesce

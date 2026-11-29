@@ -143,11 +143,10 @@ pub(super) fn arb_session_envelope_with_overrides(
             .boxed();
     }
 
-    let lang_strat = language_override.map_or_else(arb_eval_language, |l| Just(l).boxed());
     if act == NurseryAct::EarlyGame {
         let schema_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
         let access_mode = access_override.unwrap_or(SessionAccessMode::ReadWrite);
-        return lang_strat
+        return Just(ScenarioLanguage::English)
             .prop_flat_map(move |language| {
                 let traits_strat = actor_traits_override
                     .clone()
@@ -173,7 +172,7 @@ pub(super) fn arb_session_envelope_with_overrides(
 
     let ro_prob = 0.08;
     (
-        lang_strat,
+        language_override.map_or_else(arb_eval_language, |lang| Just(lang).boxed()),
         prop::bool::weighted(blind_prob.clamp(0.0, 1.0)),
         prop::bool::weighted(ro_prob),
     )

@@ -1,6 +1,5 @@
 //! Stratified 3-Act evaluation suite builder (`build_act_eval_suite_impl`):
-//! - Stratified 8-language non-English decks covering all 7 non-English languages in `EarlyGame`,
-//!   `MainGame`, AND `XHard` (`~70% English / ~30% non-English`).
+//! - English-only `EarlyGame`; stratified 8-language decks for `MainGame` and `XHard`.
 //! - Stratified `SessionAccessMode::ReadOnly` sessions (`R7c`) in `MainGame` & `XHard`.
 //! - Stratified `BlindDomainConcepts` (`~26.7%` on `CursedEnterprise`, `0%` on `MechanicalDungeon`).
 
@@ -162,23 +161,7 @@ fn assign_stratified_languages(
     );
 
     match act {
-        NurseryAct::EarlyGame if full_worlds >= 12 => {
-            // Node-weighted assignment on `[4, 1]` floors (`56/80 = 70.0%` EN, `2..=4` nodes/non-EN):
-            // 5 primary `4`-node sessions (`L0..L4`) + 4 secondary `1`-node sessions (`L5, L5, L6, L6`).
-            let prim_worlds =
-                draw_strategy(&mut runner, Just((0..full_worlds).collect::<Vec<_>>()).prop_shuffle());
-            let sec_worlds =
-                draw_strategy(&mut runner, Just((0..full_worlds).collect::<Vec<_>>()).prop_shuffle());
-            for (i, &w) in prim_worlds.iter().take(5).enumerate() {
-                floor_overrides[w][0].language = Some(local_perm[i]);
-            }
-            let sec_langs = [local_perm[5], local_perm[5], local_perm[6], local_perm[6]];
-            for (&w, lang) in sec_worlds.iter().take(4).zip(sec_langs) {
-                if floor_overrides[w].len() >= 2 {
-                    floor_overrides[w][1].language = Some(lang);
-                }
-            }
-        }
+        NurseryAct::EarlyGame => {}
         NurseryAct::MainGame if full_worlds >= 8 => {
             // Node-weighted assignment on `[5, 3]` non-paired floors (`55/80 = 68.75%` EN, `3..=5` nodes/non-EN):
             // 2 primary `5`-node sessions + 5 secondary `3`-node sessions.
@@ -223,7 +206,7 @@ fn assign_stratified_languages(
                 }
             }
         }
-        _ => {
+        NurseryAct::MainGame | NurseryAct::XHard(_) => {
             let total_sessions: usize = floor_overrides.iter().map(Vec::len).sum();
             let want = ((total_sessions * 30 + 50) / 100).min(total_sessions);
             let mut deck: Vec<ScenarioLanguage> = (0..want)

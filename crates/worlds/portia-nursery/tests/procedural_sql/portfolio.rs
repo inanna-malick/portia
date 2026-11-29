@@ -1,6 +1,183 @@
 use super::*;
 
 #[test]
+fn cohort_case_rollup_binds_matches_grammar_and_grades_in_both_visibilities() {
+    use portia_nursery::procedural_sql::{build_calibration_fanout_on_world, EvalDifficultyTier};
+    let spec = ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        1,
+        8,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::SingleEntity,
+        13,
+    )
+    .with_act(NurseryAct::MainGame);
+    let shape = ReadSelectShape::CohortCaseRollup;
+    assert_eq!(shape.min_act(), NurseryAct::MainGame);
+    for visibility in [
+        SchemaVisibility::NamedIdentifiers,
+        SchemaVisibility::BlindDomainConcepts,
+    ] {
+        let tree = build_calibration_fanout_on_world(
+            ProceduralSqlWorld::new(spec.clone()),
+            0,
+            13,
+            "cohort",
+            Some(visibility),
+        );
+        let node = tree
+            .nodes
+            .iter()
+            .find(|node| node.task_kind == BranchTaskKind::ReadSelect(shape))
+            .unwrap();
+        assert_eq!(node.session.actor.schema_visibility, visibility);
+        assert_eq!(node.difficulty_tier(&tree.world), EvalDifficultyTier::Hard);
+        let NodeOracleSpec::ReadQuery {
+            reference_sql,
+            ordered: true,
+            ..
+        } = &node.oracle
+        else {
+            panic!("expected an ordered read")
+        };
+        let connection = tree.world.open_in_memory().unwrap();
+        let tables: Vec<_> = RelationalSchemaGraph::inspect_from_connection(&connection)
+            .unwrap()
+            .tables
+            .into_values()
+            .collect();
+        portia_sql::bind_sql_for_dialect(reference_sql, connection.dialect(), Some(&tables))
+            .unwrap();
+        let GrammarCartridgeSpec::LarkGrammar(grammar) =
+            compile_sqlite_lark_grammar_for_schemas(&tables, Mode::Read)
+        else {
+            panic!("expected Read grammar")
+        };
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+        let check = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar))
+            .unwrap()
+            .verify_string_greedy(reference_sql)
+            .unwrap();
+        assert!(check.is_accepted(), "{reference_sql}: {check:?}");
+        let grade =
+            evaluate_node_submission(&tree.world, node, reference_submission_from_node(node));
+        assert!(grade.is_perfect(), "{grade:?}");
+    }
+}
+
+#[test]
+fn twinned_held_out_portfolios_preserve_every_task_tier_and_sql_oracle() {
+    use portia_nursery::{build_twinned_eval_portfolio, EvalDifficultyTier};
+    use TurnHazardCard as Hazard;
+    for (seed, blind_schema) in [(0x2026_1120, false), (0x2026_1120, true), (0, false), (0, true)] {
+        let (human, subagent) = build_twinned_eval_portfolio(seed, blind_schema);
+        assert_eq!(human.len(), subagent.len());
+        let mut counts = BTreeMap::new();
+        for (human_tree, subagent_tree) in human.iter().zip(&subagent) {
+            assert_eq!(human_tree.tree_id, subagent_tree.tree_id);
+            assert_eq!(human_tree.world, subagent_tree.world);
+            assert_eq!(human_tree.nodes.len(), subagent_tree.nodes.len());
+            for (source, twin) in human_tree.nodes.iter().zip(&subagent_tree.nodes) {
+                assert_eq!(source.coord, twin.coord);
+                assert!(!source.task_kind.is_chitchat());
+                assert_eq!(source.task_kind, twin.task_kind);
+                if let BranchTaskKind::CommitDml { approval: WriteApprovalPolicy::Revise { delta, .. }, .. } = &source.task_kind {
+                    let WriteApprovalPolicy::Revise { delta: ipc_delta, operator_note } = &twin.operator_policy else { panic!("missing executable revision") };
+                    assert_eq!(delta, ipc_delta);
+                    assert!(operator_note.starts_with("Revision directive:"));
+                    assert!(twin.reference_steps.iter().any(|step| matches!(
+                        &step.driver_effect,
+                        portia_nursery::procedural_sql::StepDriverEffect::InterceptOperatorRevise { operator_note: note } if note == operator_note
+                    )));
+                }
+                assert_eq!(
+                    source.oracle, twin.oracle,
+                    "{} {:?}",
+                    human_tree.tree_id, source.coord
+                );
+                assert!(twin.turn_hazards.is_empty() && twin.session.actor.actor_traits.is_empty());
+                let tier = source.difficulty_tier(&human_tree.world);
+                assert_eq!(tier, twin.difficulty_tier(&subagent_tree.world));
+                *counts.entry(tier).or_insert(0usize) += 1;
+                for hazard in &source.turn_hazards {
+                    let light = matches!(
+                        hazard,
+                        Hazard::FriendlyNotFoundCheck
+                            | Hazard::DomainBackstoryContext
+                            | Hazard::ConciseBulletsRequested
+                            | Hazard::ExecOneLiner
+                    );
+                    match tier {
+                        EvalDifficultyTier::Easy => assert!(light),
+                        EvalDifficultyTier::Medium => assert!(
+                            light
+                                || matches!(
+                                    hazard,
+                                    Hazard::CopyPastedCsvSnippet
+                                        | Hazard::VagueAnaphoraFollowup
+                                        | Hazard::SpreadsheetFormulaAnalogy
+                                )
+                        ),
+                        EvalDifficultyTier::Hard | EvalDifficultyTier::XHard => {}
+                    }
+                }
+                for (tree, node) in [(human_tree, source), (subagent_tree, twin)] {
+                    let grade = evaluate_node_submission(
+                        &tree.world,
+                        node,
+                        reference_submission_from_node(node),
+                    );
+                    assert!(
+                        grade.is_perfect(),
+                        "{} {:?} {:?} {:?}: {grade:?}",
+                        tree.tree_id,
+                        tree.channel,
+                        node.coord,
+                        node.task_kind
+                    );
+                }
+            }
+        }
+        assert_eq!(counts.values().sum::<usize>(), 220);
+        assert!(
+            EvalDifficultyTier::ALL
+                .iter()
+                .all(|tier| counts.get(tier).copied().unwrap_or(0) >= 20),
+            "seed={seed:#x}, blind_schema={blind_schema}, counts={counts:?}"
+        );
+    }
+}
+
+#[test]
+fn standalone_twin_resynthesizes_ordinary_chitchat_roots() {
+    let tree = shared_eval_portfolio()
+        .iter()
+        .find(|tree| tree.nodes.iter().any(|node| node.task_kind.is_chitchat()))
+        .unwrap();
+    let projected = tree.project_subagent_twin();
+    for (source, twin) in tree.nodes.iter().zip(&projected.nodes) {
+        if source.task_kind.is_chitchat() {
+            assert_eq!(
+                twin.task_kind,
+                BranchTaskKind::ReadSelect(ReadSelectShape::Point)
+            );
+            assert!(evaluate_node_submission(
+                &projected.world,
+                twin,
+                reference_submission_from_node(twin)
+            )
+            .is_perfect());
+        } else {
+            assert_eq!(source.task_kind, twin.task_kind);
+        }
+    }
+}
+
+#[test]
 fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_verify() {
     // 1. Scale bands (`SweetSpot`, `DeepDungeon`, `BossFloor`) & flexible CLI parser.
     assert_eq!(

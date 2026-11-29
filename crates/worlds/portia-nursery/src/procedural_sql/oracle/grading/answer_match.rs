@@ -107,6 +107,7 @@ pub(super) fn rollup_spec_for_read_task<'a>(
             | ReadSelectShape::LeftJoinZeroCount
             | ReadSelectShape::LeftJoinEmptyChild
             | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::CohortCaseRollup
             | ReadSelectShape::NullableCoalesce
             | ReadSelectShape::IsNull
             | ReadSelectShape::EmptySubgroupCoalesce
