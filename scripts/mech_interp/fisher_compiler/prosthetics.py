@@ -422,3 +422,115 @@ def compile_toolobs_decay_scrub(
     r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
     wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
     return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
+
+
+def build_world_midpoint_pair_gram(
+    X_all: torch.Tensor,
+    traj_ids: Sequence[int],
+    pos_indices: Sequence[int],
+    neg_indices: Sequence[int],
+) -> Optional[torch.Tensor]:
+    """Compute orthogonalized across-world midpoint covariance for matched `(pos, neg)` stems."""
+    if not pos_indices or not neg_indices:
+        return None
+    m_pos = X_all[list(pos_indices)].double().mean(dim=0)
+    m_neg = X_all[list(neg_indices)].double().mean(dim=0)
+    diff = m_pos - m_neg
+    q_dir = (diff / diff.norm().clamp_min(1e-8)).unsqueeze(1)
+    fit_worlds = sorted({traj_ids[i] for i in pos_indices} & {traj_ids[i] for i in neg_indices})
+    if len(fit_worlds) < 2:
+        return None
+    sh_mids = [
+        0.5 * (
+            X_all[[i for i in pos_indices if traj_ids[i] == w_r]].double().mean(dim=0)
+            + X_all[[i for i in neg_indices if traj_ids[i] == w_r]].double().mean(dim=0)
+        )
+        for w_r in fit_worlds
+    ]
+    M_mat = torch.stack(sh_mids, dim=0)
+    Mc = M_mat - M_mat.mean(dim=0, keepdim=True)
+    Mc = Mc - (Mc @ q_dir) @ q_dir.T
+    return (Mc.T @ Mc) / float(len(sh_mids))
+
+
+def record_bank_diode_row_partition(
+    compiler: Any,
+    bank_name: str,
+    pos_rows: Sequence[int],
+    neg_rows: Sequence[int],
+) -> None:
+    """Record positive and pure-interior negative row sets for a bank diode, excluding span-end closers."""
+    has_closer = any("_close_0_" in r_id for r_id in compiler.non_orient_obs_by_bank.get(bank_name, []))
+    if has_closer:
+        closer_rows = [
+            i for i in neg_rows
+            if i + 1 >= compiler.n_rows
+            or compiler.ep_ids[i + 1] != compiler.ep_ids[i]
+            or compiler.row_banks[i + 1] != bank_name
+        ]
+        closer_set = set(closer_rows)
+        pure_neg = [i for i in neg_rows if i not in closer_set]
+        compiler.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(list(pos_rows) + closer_rows)
+        compiler.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(pure_neg)
+        compiler.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(pure_neg))
+    else:
+        compiler.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_rows)
+        compiler.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_rows)
+        compiler.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(neg_rows))
+
+
+def collect_pure_bank_guard_negatives(
+    compiler: Any,
+    orient_bg_fit_all: Sequence[int],
+) -> Tuple[Dict[str, List[int]], Dict[str, List[int]]]:
+    """Intersect multi-diode negative row sets by De Morgan and exclude cross-world positive/closer cursors."""
+    neg_indices_by_bank: Dict[str, List[int]] = {}
+    pos0_indices_by_bank: Dict[str, List[int]] = {}
+    if "OrientTrunk" in compiler.banks_out:
+        if orient_bg_fit_all:
+            neg_indices_by_bank["OrientTrunk"] = list(orient_bg_fit_all)
+            pos0_indices_by_bank["OrientTrunk"] = [int(orient_bg_fit_all[0])]
+        else:
+            pos0_indices_by_bank["OrientTrunk"] = []
+    has_row_banks = len(getattr(compiler, "row_banks", ())) == compiler.n_rows
+    for bname_g in sorted(compiler.banks_out.keys()):
+        if bname_g == "OrientTrunk":
+            continue
+        enabled_obs_g = set(compiler.non_orient_obs_by_bank.get(bname_g, []))
+        pos_rows_g = set(compiler.compiled_pos_rows_by_bank.get(bname_g, set()))
+        for ob_g in compiler.meta.get("obligations", ()):
+            if ob_g.get("bank_name") == bname_g and ob_g.get("obligation_id") in enabled_obs_g:
+                pos_rows_g.update(int(p) for p in ob_g.get("positive_prompt_indices", ()))
+        has_closer_g = any("_close_0_" in r_id for r_id in enabled_obs_g)
+        pos_keys_g = {
+            compiler.X_all[int(p)].numpy().tobytes()
+            for p in pos_rows_g
+            if 0 <= int(p) < compiler.n_rows
+        }
+        neg_sets_g = getattr(compiler, "compiled_neg_sets_by_bank", {}).get(bname_g, [])
+        joint_negs_g = (
+            set.intersection(*neg_sets_g)
+            if neg_sets_g
+            else set(compiler.compiled_neg_rows_by_bank.get(bname_g, set()))
+        )
+        pure_negs_g = [
+            int(i)
+            for i in sorted(joint_negs_g - pos_rows_g)
+            if 0 <= int(i) < compiler.n_rows
+            and compiler.X_all[int(i)].numpy().tobytes() not in pos_keys_g
+            and not (
+                has_closer_g
+                and has_row_banks
+                and compiler.row_banks[int(i)] == bname_g
+                and (
+                    int(i) + 1 >= compiler.n_rows
+                    or compiler.ep_ids[int(i) + 1] != compiler.ep_ids[int(i)]
+                    or compiler.row_banks[int(i) + 1] != bname_g
+                )
+            )
+        ]
+        if pure_negs_g:
+            neg_indices_by_bank[bname_g] = pure_negs_g
+        pos0_indices_by_bank[bname_g] = [int(orient_bg_fit_all[0])] if orient_bg_fit_all else []
+    return neg_indices_by_bank, pos0_indices_by_bank
+

@@ -64,9 +64,12 @@ from .capture import (
     segment_capture_trajectories,
 )
 from .prosthetics import (
+    build_world_midpoint_pair_gram,
+    collect_pure_bank_guard_negatives,
     compile_orient_unblending_clutches,
     compile_toolobs_decay_scrub,
     partition_stock_pass_plan_rows,
+    record_bank_diode_row_partition,
     resolve_vocab_gram_cholesky,
     whiten_readout_vector,
 )

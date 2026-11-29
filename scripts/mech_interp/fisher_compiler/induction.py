@@ -346,25 +346,7 @@ class _SolveInduction:
                     rms_norm_eps=self.rms_norm_eps,
                 )
                 wd_l = float(ledge["base_amp"]) * self.wd_pou_gain * self.eff_scale * d_l
-                has_bank_closer_l = any(
-                    "_close_0_" in r_id for r_id in self.non_orient_obs_by_bank.get(bname_l, [])
-                )
-                if has_bank_closer_l:
-                    closer_pos_l = [
-                        i for i in neg_l
-                        if i + 1 >= self.n_rows
-                        or self.ep_ids[i + 1] != self.ep_ids[i]
-                        or self.row_banks[i + 1] != bname_l
-                    ]
-                    closer_set_l = set(closer_pos_l)
-                    pure_int_neg_l = [i for i in neg_l if i not in closer_set_l]
-                    self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l + closer_pos_l)
-                    self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(pure_int_neg_l)
-                    self.compiled_neg_sets_by_bank.setdefault(bname_l, []).append(set(pure_int_neg_l))
-                else:
-                    self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l)
-                    self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(neg_l)
-                    self.compiled_neg_sets_by_bank.setdefault(bname_l, []).append(set(neg_l))
+                _pkg.record_bank_diode_row_partition(self, bname_l, pos_l, neg_l)
                 for wg_l, wu_l in ledge_pairs:
                     cur_lo = self._alloc_payload_slot_pair(bname_l)
                     self.banks_out.setdefault(bname_l, {}).setdefault(str(self.layer), []).append({
@@ -511,25 +493,7 @@ class _SolveInduction:
             has_any_res_neg = bool(neg_r10_pos2 or neg_res_pos0 or neg_res_pos1 or neg_res_int3)
             if pos_res and has_any_res_neg and v_prom_res is not None and supp_vs_res:
                 Xp_res = self.X_all[pos_res]
-                G_res: Optional[torch.Tensor] = None
-                if neg_r10_pos2:
-                    m_r4_g = Xp_res.double().mean(dim=0)
-                    m_r10_g = self.X_all[neg_r10_pos2].double().mean(dim=0)
-                    diff_r = m_r4_g - m_r10_g
-                    q_res = (diff_r / diff_r.norm().clamp_min(1e-8)).unsqueeze(1)
-                    fit_worlds_r = sorted({self.traj_ids[i] for i in pos_res} & {self.traj_ids[i] for i in neg_r10_pos2})
-                    if len(fit_worlds_r) >= 2:
-                        sh_mids = [
-                            0.5 * (
-                                self.X_all[[i for i in pos_res if self.traj_ids[i] == w_r]].double().mean(dim=0)
-                                + self.X_all[[i for i in neg_r10_pos2 if self.traj_ids[i] == w_r]].double().mean(dim=0)
-                            )
-                            for w_r in fit_worlds_r
-                        ]
-                        M_r = _pkg.torch.stack(sh_mids, dim=0)
-                        Mc_r = M_r - M_r.mean(dim=0, keepdim=True)
-                        Mc_r = Mc_r - (Mc_r @ q_res) @ q_res.T
-                        G_res = (Mc_r.T @ Mc_r) / float(len(sh_mids))
+                G_res = _pkg.build_world_midpoint_pair_gram(self.X_all, self.traj_ids, pos_res, neg_r10_pos2)
 
                 Xp_res_cursor = Xp_res
                 gate_neg_res = [
@@ -647,27 +611,9 @@ class _SolveInduction:
                     )
                     Xp_pr4_clean = self.X_all[active_pr4]
                     Xp_pr4_cursor = self.X_all[pos_plan_r4 + neg_plan_r10_pos0]
-                    G_pr4: Optional[torch.Tensor] = None
-                    if neg_plan_r10_pos0:
-                        m_pr4_g = self.X_all[pos_plan_r4].double().mean(dim=0)
-                        m_pr10_g = self.X_all[neg_plan_r10_pos0].double().mean(dim=0)
-                        diff_pr = m_pr4_g - m_pr10_g
-                        q_pr = (diff_pr / diff_pr.norm().clamp_min(1e-8)).unsqueeze(1)
-                        fit_worlds_pr = sorted(
-                            {self.traj_ids[i] for i in pos_plan_r4} & {self.traj_ids[i] for i in neg_plan_r10_pos0}
-                        )
-                        if len(fit_worlds_pr) >= 2:
-                            sh_mids_pr = [
-                                0.5 * (
-                                    self.X_all[[i for i in pos_plan_r4 if self.traj_ids[i] == w_r]].double().mean(dim=0)
-                                    + self.X_all[[i for i in neg_plan_r10_pos0 if self.traj_ids[i] == w_r]].double().mean(dim=0)
-                                )
-                                for w_r in fit_worlds_pr
-                            ]
-                            M_pr = _pkg.torch.stack(sh_mids_pr, dim=0)
-                            Mc_pr = M_pr - M_pr.mean(dim=0, keepdim=True)
-                            Mc_pr = Mc_pr - (Mc_pr @ q_pr) @ q_pr.T
-                            G_pr4 = (Mc_pr.T @ Mc_pr) / float(len(sh_mids_pr))
+                    G_pr4 = _pkg.build_world_midpoint_pair_gram(
+                        self.X_all, self.traj_ids, pos_plan_r4, neg_plan_r10_pos0
+                    )
 
                     gate_neg_pr4 = [self.X_all[neg_plan_int]]
                     g_negs_pr4 = [-9.6]
@@ -708,27 +654,9 @@ class _SolveInduction:
                         rms_norm_eps=self.rms_norm_eps,
                     )
                     wd_pr4 = float(plan_r4_spec.get("base_amp", 2.35)) * self.wd_pou_gain * self.eff_scale * d_pr4
-                    has_plan_res_closer = any(
-                        "_close_0_" in r_id for r_id in self.non_orient_obs_by_bank.get("ModePlan:Result", [])
+                    _pkg.record_bank_diode_row_partition(
+                        self, "ModePlan:Result", pos_plan_r4 + neg_plan_r10_pos0, neg_plan_int
                     )
-                    if has_plan_res_closer:
-                        closer_pr4 = [
-                            i for i in neg_plan_int
-                            if i + 1 >= self.n_rows
-                            or self.ep_ids[i + 1] != self.ep_ids[i]
-                            or self.row_banks[i + 1] != "ModePlan:Result"
-                        ]
-                        closer_pr4_set = set(closer_pr4)
-                        pure_neg_pr4 = [i for i in neg_plan_int if i not in closer_pr4_set]
-                        self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(
-                            pos_plan_r4 + neg_plan_r10_pos0 + closer_pr4
-                        )
-                        self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(pure_neg_pr4)
-                        self.compiled_neg_sets_by_bank.setdefault("ModePlan:Result", []).append(set(pure_neg_pr4))
-                    else:
-                        self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4 + neg_plan_r10_pos0)
-                        self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(neg_plan_int)
-                        self.compiled_neg_sets_by_bank.setdefault("ModePlan:Result", []).append(set(neg_plan_int))
                     for wg_pr4, wu_pr4 in pr4_pairs:
                         cur_lo_pr4 = self._alloc_payload_slot_pair("ModePlan:Result")
                         self.banks_out.setdefault("ModePlan:Result", {}).setdefault(str(self.layer), []).append({
