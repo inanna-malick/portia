@@ -497,7 +497,6 @@ impl LiveSqlSessionDriver {
             Some(AskUserReply::YieldedToUser),
             self.write_confirm_state(),
         )
-        .with_chat_continuation(true)
     }
 }
 

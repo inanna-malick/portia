@@ -38,7 +38,7 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     ReplayFromSnapshot(ReplayFromSnapshotReply),
     SpliceKvSlot(SpliceKvSlotReply),
     ExecAction {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "ActionWitness::read_present", skip_serializing_if = "Option::is_none")]
         witness: Option<ActionWitness>,
         env_state: EnvState,
         observation: Obs,
@@ -62,6 +62,10 @@ pub struct ActionWitness {
 }
 
 impl ActionWitness {
+    fn read_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Self>, D::Error> {
+        Self::deserialize(deserializer).map(Some)
+    }
+
     fn new<P: WireProtocol>(
         ui_turn_index: usize,
         turn: &CompletedRelayTurn<P>,

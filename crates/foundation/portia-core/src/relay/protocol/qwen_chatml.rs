@@ -18,10 +18,80 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Per-turn admissible modes and payload grammars for a `QwenChatMlProtocol` turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "QwenTurnGrammarWire")]
 pub struct QwenTurnGrammarSpec {
-    pub legal_modes: LegalModeSet,
-    pub payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    legal_modes: LegalModeSet,
+    payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+#[derive(Deserialize)]
+struct QwenTurnGrammarWire {
+    legal_modes: LegalModeSet,
+    payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TurnGrammarError {
+    #[error("turn preparation requires at least one legal mode")]
+    NoLegalModes,
+    #[error("turn preparation repeated legal mode {0:?}")]
+    DuplicateMode(Mode),
+    #[error("turn preparation omitted the payload grammar for legal mode {0:?}")]
+    MissingPayloadGrammar(Mode),
+    #[error("turn preparation supplied a payload grammar for sealed mode {0:?}")]
+    SealedModeGrammar(Mode),
+}
+
+impl QwenTurnGrammarSpec {
+    pub fn try_new(
+        legal_modes: LegalModeSet,
+        payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    ) -> Result<Self, TurnGrammarError> {
+        let modes = legal_modes.as_slice();
+        if modes.is_empty() {
+            return Err(TurnGrammarError::NoLegalModes);
+        }
+        for (index, &mode) in modes.iter().enumerate() {
+            if modes[..index].contains(&mode) {
+                return Err(TurnGrammarError::DuplicateMode(mode));
+            }
+            if !payload_grammars.contains_key(&mode) {
+                return Err(TurnGrammarError::MissingPayloadGrammar(mode));
+            }
+        }
+        if let Some(&sealed) = payload_grammars.keys().find(|mode| !modes.contains(mode)) {
+            return Err(TurnGrammarError::SealedModeGrammar(sealed));
+        }
+        Ok(Self {
+            legal_modes,
+            payload_grammars,
+        })
+    }
+
+    pub fn legal_mode_set(&self) -> &LegalModeSet {
+        &self.legal_modes
+    }
+
+    pub fn specs_by_mode(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> {
+        &self.payload_grammars
+    }
+}
+
+impl TryFrom<QwenTurnGrammarWire> for QwenTurnGrammarSpec {
+    type Error = TurnGrammarError;
+
+    fn try_from(wire: QwenTurnGrammarWire) -> Result<Self, Self::Error> {
+        Self::try_new(wire.legal_modes, wire.payload_grammars)
+    }
+}
+
+#[must_use]
+pub fn sealed_mode_empty_payload_spec(mode: Mode) -> GrammarCartridgeSpec {
+    GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
+        format!("\n{}", mode.route_tag().close_tag()),
+        std::iter::empty(),
+    ))
 }
 
 impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
@@ -30,21 +100,10 @@ impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
     }
 
     fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
-        if !self.legal_modes.as_slice().contains(&mode) {
-            return GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
-                format!("\n{}", mode.route_tag().close_tag()),
-                std::iter::empty(),
-            ));
-        }
-        if let Some(spec) = self.payload_grammars.get(&mode) {
-            return spec.clone();
-        }
-        match mode {
-            Mode::Result => crate::GrammarCartridgeSpec::result_payload(),
-            Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain => {
-                GrammarCartridgeSpec::Unconstrained
-            }
-        }
+        self.payload_grammars
+            .get(&mode)
+            .cloned()
+            .unwrap_or_else(|| sealed_mode_empty_payload_spec(mode))
     }
 }
 

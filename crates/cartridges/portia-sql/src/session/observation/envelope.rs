@@ -136,6 +136,10 @@ fn read_probe_metadata<'de, D: serde::Deserializer<'de>>(
     }))
 }
 
+fn no_task_writes(writes: &Option<impl AsRef<Vec<CommittedWriteSummary>>>) -> bool {
+    writes.as_ref().is_none_or(|writes| writes.as_ref().is_empty())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "DriverObservation")]
 struct DriverObservationWire {
@@ -165,7 +169,7 @@ struct DriverObservationWire {
     repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "no_task_writes")]
     #[expect(clippy::box_collection, reason = "remote field must match DriverObservation")]
     task_committed_writes: Option<Box<Vec<CommittedWriteSummary>>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -214,10 +218,10 @@ impl Serialize for DriverObservation {
 impl<'de> Deserialize<'de> for DriverObservation {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut obs = DriverObservationWire::deserialize(deserializer)?;
+        obs.validate().map_err(serde::de::Error::custom)?;
         obs.task_committed_writes = obs
             .task_committed_writes
             .filter(|writes| !writes.is_empty());
-        obs.validate().map_err(serde::de::Error::custom)?;
         Ok(obs)
     }
 }
@@ -230,8 +234,16 @@ impl DriverObservation {
         if self.resolved_result.is_some() && !(self.ok && self.mode == Mode::Result) {
             return Err("resolved_result requires a successful Result");
         }
-        if self.write_commit_receipt.is_some() && !(self.ok && self.mode == Mode::Write && self.ask_reply.is_none()) {
-            return Err("write_commit_receipt requires a committed Write");
+        if let Some(receipt) = &self.write_commit_receipt {
+            if !(self.ok && self.mode == Mode::Write && self.ask_reply.is_none()) {
+                return Err("write_commit_receipt requires a committed Write");
+            }
+            if receipt.rows_affected != self.rows_affected
+                || receipt.db_version_after != self.db_version
+                || receipt.db_version_before > receipt.db_version_after
+            {
+                return Err("write_commit_receipt contradicts the observed row count or database epoch");
+            }
         }
         if self.ok && self.mode == Mode::Write {
             let vetoed = matches!(self.ask_reply, Some(AskUserReply::WriteVetoed));
@@ -244,6 +256,11 @@ impl DriverObservation {
             }
         }
         if let Some(reply) = &self.ask_reply {
+            if let AskUserReply::WriteRevised { operator_note } = reply {
+                if self.rows_affected != 0 || operator_note.trim().is_empty() {
+                    return Err("a revised Write requires zero affected rows and a nonblank note");
+                }
+            }
             let mode = match reply {
                 AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. } => Mode::Write,
                 AskUserReply::YieldedToUser | AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. } => Mode::Ask,
@@ -252,10 +269,7 @@ impl DriverObservation {
                 return Err("ask_reply does not match observation mode or status");
             }
         }
-        if self.is_chat_continuation
-            && !(self.ok
-                && self.mode == Mode::Ask
-                && matches!(self.ask_reply, Some(AskUserReply::YieldedToUser)))
+        if self.is_chat_continuation != matches!(self.ask_reply, Some(AskUserReply::YieldedToUser))
         {
             return Err("chat continuation requires a successful Ask yielded to the user");
         }
@@ -403,7 +417,7 @@ impl DriverObservation {
             op: None,
             target_table: None,
             db_version_before: db_version.saturating_sub(1),
-            db_version_after: db_version.max(1),
+            db_version_after: db_version,
             rows_affected,
             mutated_tables: BTreeSet::new(),
         });
@@ -439,7 +453,7 @@ impl DriverObservation {
         operation: Option<ObservationOperation>,
         operator_note: String,
     ) -> Self {
-        let mut obs = Self::base_ok(
+        Self::base_ok(
             event_id,
             Mode::Write,
             db_version,
@@ -447,9 +461,8 @@ impl DriverObservation {
             WriteConfirmState::Ready,
         )
         .with_operation(operation)
-        .with_message(Some(operator_note.clone()));
-        obs.ask_reply = Some(AskUserReply::WriteRevised { operator_note });
-        obs
+        .with_message(Some(operator_note.clone()))
+        .with_ask_reply(Some(AskUserReply::WriteRevised { operator_note }))
     }
 
     #[must_use]
@@ -551,13 +564,8 @@ impl DriverObservation {
 
     #[must_use]
     pub fn with_ask_reply(mut self, ask_reply: Option<AskUserReply>) -> Self {
+        self.is_chat_continuation = matches!(ask_reply, Some(AskUserReply::YieldedToUser));
         self.ask_reply = ask_reply;
-        self.checked()
-    }
-
-    #[must_use]
-    pub fn with_chat_continuation(mut self, is_chat_continuation: bool) -> Self {
-        self.is_chat_continuation = is_chat_continuation;
         self.checked()
     }
 

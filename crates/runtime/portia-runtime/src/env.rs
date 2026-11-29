@@ -3,9 +3,10 @@
 
 use crate::error::{BoxedEnvError, Result, RuntimeError};
 pub use portia_core::{AskWidgetKind, EpisodeObservation, TurnStepDisposition};
-use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
+pub use portia_core::relay::protocol::qwen_chatml::sealed_mode_empty_payload_spec;
+use portia_core::relay::protocol::{QwenChatMlProtocol, QwenTurnGrammarSpec, WireProtocol};
 use portia_core::{
-    GrammarCartridgeSpec, LegalModeSet, Mode, NonEmptyLiterals, PayloadGrammarAutomaton,
+    GrammarCartridgeSpec, LegalModeSet, Mode, PayloadGrammarAutomaton,
     WriteConfirmState,
 };
 use serde::{Deserialize, Serialize};
@@ -78,30 +79,10 @@ pub trait EpistemicDomainEnv<P: WireProtocol = QwenChatMlProtocol> {
     fn chitchat_ask_observation(&self, ui_turn_index: usize) -> Self::Observation;
 }
 
-/// Route-correct empty-payload grammar returned if a sealed mode's grammar is ever queried
-/// directly: emits only `"\n</sql>"` or `"\n</to_user>"`, which `RelayMachine` rejects as a
-/// typed `BoundaryViolation` (never `Unconstrained`).
-#[must_use]
-pub fn sealed_mode_empty_payload_spec(mode: Mode) -> GrammarCartridgeSpec {
-    GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
-        format!("\n{}", mode.route_tag().close_tag()),
-        std::iter::empty(),
-    ))
-}
-
 /// Prompt-blind (`∀prompt`) per-turn grammar cache pre-validated before any token of the turn
 /// is sampled, guaranteeing an environment error never falls open to `Unconstrained`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedTurnGrammar {
-    legal_modes: LegalModeSet,
-    specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("turn preparation omitted the payload grammar for legal mode {mode:?}")]
-pub struct MissingPayloadGrammar {
-    pub mode: Mode,
-}
+pub struct CachedTurnGrammar(QwenTurnGrammarSpec);
 
 impl CachedTurnGrammar {
     /// Pre-compute and validate all legal mode payload grammars upfront (`∀prompt`-parametric,
@@ -119,38 +100,29 @@ impl CachedTurnGrammar {
         legal_modes: LegalModeSet,
         specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
     ) -> Result<Self> {
-        for mode in legal_modes.as_slice() {
-            if !specs_by_mode.contains_key(mode) {
-                return Err(RuntimeError::from_env_error(MissingPayloadGrammar { mode: *mode }));
-            }
-        }
-        Ok(Self {
-            legal_modes,
-            specs_by_mode,
-        })
+        QwenTurnGrammarSpec::try_new(legal_modes, specs_by_mode)
+            .map(Self)
+            .map_err(RuntimeError::from_env_error)
     }
 
     #[must_use]
     pub fn legal_mode_set(&self) -> &LegalModeSet {
-        &self.legal_modes
+        self.0.legal_mode_set()
     }
 
     #[must_use]
     pub fn specs_by_mode(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> {
-        &self.specs_by_mode
+        self.0.specs_by_mode()
     }
 }
 
 impl PayloadGrammarAutomaton for CachedTurnGrammar {
     fn legal_modes(&self) -> Vec<Mode> {
-        self.legal_modes.as_slice().to_vec()
+        self.0.legal_modes()
     }
 
     fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
-        self.specs_by_mode
-            .get(&mode)
-            .cloned()
-            .unwrap_or_else(|| sealed_mode_empty_payload_spec(mode))
+        self.0.grammar_cartridge_spec(mode)
     }
 }
 
@@ -162,7 +134,8 @@ mod tests {
     fn a_legal_mode_requires_an_explicit_grammar_even_when_unconstrained() {
         let modes = LegalModeSet::new([Mode::Ask]);
         let err = CachedTurnGrammar::from_parts(modes.clone(), BTreeMap::new()).unwrap_err();
-        assert_eq!(err.downcast_ref::<MissingPayloadGrammar>(), Some(&MissingPayloadGrammar { mode: Mode::Ask }));
+        use portia_core::relay::protocol::qwen_chatml::TurnGrammarError;
+        assert_eq!(err.downcast_ref::<TurnGrammarError>(), Some(&TurnGrammarError::MissingPayloadGrammar(Mode::Ask)));
         let grammar = CachedTurnGrammar::from_parts(modes, BTreeMap::from([
             (Mode::Ask, GrammarCartridgeSpec::Unconstrained),
         ])).unwrap();

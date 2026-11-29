@@ -47,10 +47,10 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
     {
         use portia_runtime::EpistemicDomainEnv;
         let (legal_modes, payload_grammars) = self.prepare_turn_legal_grammars()?;
-        Ok(portia_core::relay::protocol::QwenTurnGrammarSpec {
+        Ok(portia_core::relay::protocol::QwenTurnGrammarSpec::try_new(
             legal_modes,
             payload_grammars,
-        })
+        )?)
     }
 
     fn classify_turn(
@@ -183,6 +183,13 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
             );
         }
     }
+    let mut null_witness = wire.clone();
+    for &index in &reads {
+        null_witness[index]["reply"]["witness"] = serde_json::Value::Null;
+    }
+    null_witness.as_array_mut().unwrap().swap(reads[0], reads[1]);
+    assert!(serde_json::from_value::<EpisodeReplayTape<common::MockObs, MockDomainEnv>>(null_witness).is_err());
+
     let result_index = tape
         .0
         .iter()

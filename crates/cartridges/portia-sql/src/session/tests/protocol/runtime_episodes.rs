@@ -399,7 +399,11 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         None,
         WriteConfirmState::Ready,
     );
-    for invalid in [
+    assert!(std::panic::catch_unwind(|| failed
+        .clone()
+        .with_ask_reply(Some(AskUserReply::YieldedToUser)))
+    .is_err());
+    for mut invalid in [
         failed,
         ask.clone()
             .with_ask_reply(Some(AskUserReply::Clarification {
@@ -409,16 +413,133 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         let mut wire = serde_json::to_value(&invalid).unwrap();
         wire["is_chat_continuation"] = true.into();
         assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
-        assert!(std::panic::catch_unwind(|| invalid.with_chat_continuation(true)).is_err());
+        invalid.is_chat_continuation = true;
+        assert!(serde_json::to_value(&invalid).is_err());
     }
-    let yielded = ask
-        .with_ask_reply(Some(AskUserReply::YieldedToUser))
-        .with_chat_continuation(true);
+    let yielded = ask.with_ask_reply(Some(AskUserReply::YieldedToUser));
+    assert!(yielded.is_chat_continuation);
+    let mut contradictory = serde_json::to_value(&yielded).unwrap();
+    contradictory["is_chat_continuation"] = false.into();
+    assert!(serde_json::from_value::<DriverObservation>(contradictory).is_err());
     assert_eq!(
         serde_json::from_value::<DriverObservation>(serde_json::to_value(&yielded).unwrap())
             .unwrap(),
         yielded
     );
+    let event = portia_runtime::SessionEvent::<DriverObservation> {
+        mode: Mode::Ask,
+        route: Mode::Ask.route_tag(),
+        plan: "Clarify.".into(),
+        payload: "Which account?".into(),
+        action: portia_core::relay::TypedTurnAction::AskUser {
+            question: "Which account?".into(),
+        },
+        observation: yielded,
+        ask_widget: None,
+    };
+    let serialized = serde_json::to_string(&event).unwrap();
+    let replayed: portia_runtime::SessionEvent<DriverObservation> =
+        serde_json::from_str(&serialized).unwrap();
+    let spans = emit_replay_spans_for_episode(
+        0,
+        "Help",
+        KvPrefillDisposition::ResetSessionKv,
+        &[replayed],
+        &BankResolutionPolicy::UnpatchedBaseTrunk,
+    )
+    .unwrap();
+    assert!(!spans.iter().any(|span| matches!(
+        span.kind,
+        portia_runtime::EpisodeSpanKind::ToolObservation { .. }
+    )));
+}
+
+#[test]
+fn revisions_and_commit_receipts_agree_with_write_outcomes() {
+    let revision = |note: &str| {
+        DriverObservation::ok_write_revised("op", 3, Default::default(), None, note.into())
+    };
+    assert!(std::panic::catch_unwind(|| revision("  \n")).is_err());
+    assert!(std::panic::catch_unwind(|| revision("retry").with_rows_affected(1)).is_err());
+    let wire = serde_json::to_value(revision("retry")).unwrap();
+    for (path, value) in [
+        ("/ask_reply/operator_note", "  ".into()),
+        ("/rows_affected", 1.into()),
+    ] {
+        let mut invalid = wire.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(serde_json::from_value::<DriverObservation>(invalid).is_err());
+    }
+    for (affected, before, after, receipt_rows, valid) in [
+        (0, 3, 3, 0, true),
+        (1, 3, 3, 1, true),
+        (1, 2, 3, 1, true),
+        (0, 3, 3, 1, false),
+        (1, 2, 2, 1, false),
+        (1, 4, 3, 1, false),
+        (1, 1, 3, 1, true),
+    ] {
+        let obs = DriverObservation::ok_write(
+            "write",
+            3,
+            Default::default(),
+            affected,
+            None,
+            Default::default(),
+        );
+        let receipt = WriteCommitReceipt {
+            op: None,
+            target_table: None,
+            db_version_before: before,
+            db_version_after: after,
+            rows_affected: receipt_rows,
+            mutated_tables: Default::default(),
+        };
+        let mut wire = serde_json::to_value(&obs).unwrap();
+        wire["write_commit_receipt"] = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DriverObservation>(wire).is_ok(),
+            valid
+        );
+        assert_eq!(
+            std::panic::catch_unwind(|| obs.with_write_commit_receipt(Some(receipt))).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn empty_task_writes_are_canonical_only_on_reads() {
+    let other = DriverObservation::ok_terminal(
+        "ask",
+        Mode::Ask,
+        3,
+        Default::default(),
+        None,
+        Default::default(),
+    );
+    let mut invalid = serde_json::to_value(other).unwrap();
+    invalid["task_committed_writes"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<DriverObservation>(invalid).is_err());
+
+    let mut read = DriverObservation::ok_read(
+        "read",
+        3,
+        Default::default(),
+        vec![],
+        vec![],
+        None,
+        Default::default(),
+    );
+    let canonical = serde_json::to_value(&read).unwrap();
+    let mut legacy = canonical.clone();
+    legacy["task_committed_writes"] = serde_json::json!([]);
+    assert_eq!(
+        serde_json::from_value::<DriverObservation>(legacy).unwrap(),
+        read
+    );
+    read.task_committed_writes = Some(Box::default());
+    assert_eq!(serde_json::to_value(&read).unwrap(), canonical);
 }
 
 #[test]

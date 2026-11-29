@@ -76,8 +76,7 @@ impl LiveSqlSessionDriver {
                     None,
                     self.task.write_confirm,
                 )
-                .with_ask_reply(Some(AskUserReply::YieldedToUser))
-                .with_chat_continuation(true);
+                .with_ask_reply(Some(AskUserReply::YieldedToUser));
             }
             SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
                 self.task.ask_latch.record_clarification();

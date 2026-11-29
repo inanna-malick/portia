@@ -178,7 +178,7 @@ pub(super) fn make_test_session_event(
                 ),
                 Mode::Write => DriverObservation::ok_write(
                     "ev-test",
-                    0,
+                    u64::from(rows_affected > 0),
                     tv,
                     rows_affected,
                     None,
