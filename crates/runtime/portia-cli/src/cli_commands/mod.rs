@@ -14,7 +14,7 @@ pub use compile_cmds::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
     fingerprint_subcommand, parse_fingerprint_dtype, parse_wire_bank_key_cli, rpc_subcommand,
     run_fingerprint, verify_schedule_subcommand, CartridgeFingerprintSummary,
-    CartridgeManifestTopologyKind, ExportBankSelection, FingerprintReceipt,
+    CartridgeManifestTopologyKind, CompileArgs, ExportBankSelection, FingerprintReceipt,
 };
 pub use inkling_cmd::{
     build_local_lab_capture_py_args, canonical_exo_isa_rewrite_specs, inkling_subcommand,
@@ -159,20 +159,7 @@ pub enum Commands {
     },
     /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` circuit lowering.
     #[command(name = "compile")]
-    Compile {
-        #[arg(long)]
-        input_json: PathBuf,
-        #[arg(long, value_name = "DB_TARGET")]
-        db: Option<String>,
-        #[arg(long)]
-        read_only: bool,
-        #[arg(long, default_value_t = false)]
-        allow_synthetic_fixture_targets: bool,
-        #[arg(long, default_value_t = false)]
-        emit_circuit_plan: bool,
-        #[arg(long)]
-        out_json: PathBuf,
-    },
+    Compile(CompileArgs),
     /// Compile the 8-slot coupled `Garak` static honesty & anti-hallucination cartridge (`permanent_static`) in pure Rust.
     #[command(name = "compile-garak")]
     CompileGarak {

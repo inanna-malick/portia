@@ -38,21 +38,7 @@ fn main() -> Result<()> {
             width,
             height,
         } => tui_subcommand(&db, prompt, runtime, inline, width, height),
-        Commands::Compile {
-            input_json,
-            db,
-            read_only,
-            allow_synthetic_fixture_targets,
-            emit_circuit_plan,
-            out_json,
-        } => compile_subcommand(
-            &input_json,
-            db.as_deref(),
-            read_only,
-            allow_synthetic_fixture_targets,
-            emit_circuit_plan,
-            &out_json,
-        ),
+        Commands::Compile(args) => compile_subcommand(&args),
         Commands::CompileGarak {
             input_json,
             out_json,

@@ -64,34 +64,6 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-fn write_json_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let seq = CLI_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("manifest.json");
-    let tmp = dest.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
 /// Parse `--target-visit-step` into a bounds-checked [`VisitStepIndex`] (`< 48` on `Inkling-2-Mini`).
 pub fn parse_inkling_visit_step(raw: &str) -> std::result::Result<VisitStepIndex, String> {
     let step: usize = raw

@@ -97,10 +97,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     .unwrap();
     assert!(matches!(
         c_compile.command,
-        Commands::Compile {
-            read_only: true,
-            ..
-        }
+        Commands::Compile(args) if args.read_only
     ));
 
     // Lab-only subcommands live exclusively in `portia-lab`:

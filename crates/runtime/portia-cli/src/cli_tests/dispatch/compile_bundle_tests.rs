@@ -8,6 +8,281 @@ use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RES
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
+const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#;
+
+fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
+    use clap::Parser;
+    use std::ffi::OsStr;
+    let cli = Cli::try_parse_from(
+        ["portia-cli", "compile", "--out-json"]
+            .into_iter()
+            .map(OsStr::new)
+            .chain([out.as_os_str()])
+            .chain(flags.iter().map(OsStr::new)),
+    )?;
+    let Commands::Compile(args) = cli.command else {
+        unreachable!()
+    };
+    crate::cli_commands::compile_subcommand(&args)
+}
+
+#[test]
+fn compile_standalone_sql_plans_from_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plans/out.json");
+    for (model, dim, layer) in [
+        ("0.8b-base", 1024, 22),
+        ("2b-base", 2048, 22),
+        ("Qwen/Qwen3.5-4B-Base", 2560, 30),
+        ("9b-base", 4096, 30),
+    ] {
+        run_compile(&out, &["--emit-circuit-plan", "--model", model]).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(json["d_model"], dim);
+        assert_eq!(json["target_layer"], layer);
+        let abstain = json["shared_induction_ledges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
+            .unwrap();
+        assert_eq!(abstain["promote_token_id"], 238998);
+        assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
+        let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(plan).unwrap(), json);
+    }
+}
+
+#[test]
+fn standalone_local_snapshot_and_catalog_plans_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().to_str().unwrap();
+    let out = dir.path().join("plan.json");
+    let mut dense: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
+    dense["text_config"]["model_type"] = "qwen3_5_text".into();
+    std::fs::write(dir.path().join("config.json"), dense.to_string()).unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    run_compile(&out, &["--emit-circuit-plan", "--model", snapshot]).unwrap();
+    let local = std::fs::read(&out).unwrap();
+    run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"]).unwrap();
+    assert_eq!(local, std::fs::read(&out).unwrap());
+}
+
+#[test]
+fn standalone_invalid_snapshot_does_not_replace_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    std::fs::write(&out, b"keep").unwrap();
+    let label = serde_json::json!({"_name_or_path":"Qwen/Qwen3.5-4B-Base"});
+    let mut mismatch = label.clone();
+    mismatch["model_type"] = "qwen3_5".into();
+    mismatch["text_config"] =
+        serde_json::json!({"hidden_size":2048,"num_hidden_layers":24,"intermediate_size":6144});
+    let moe = |kind: &str| serde_json::from_str(&DENSE_4B.replace("qwen3_5", kind)).unwrap();
+    let mut contradictory: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
+    contradictory["text_config"]["model_type"] = "qwen3_5_moe_text".into();
+    let mut malformed = contradictory.clone();
+    malformed["text_config"]["model_type"] = serde_json::Value::Null;
+    for (config, reason) in [
+        (label, "model_type"),
+        (mismatch, "geometry"),
+        (moe("qwen3_5_moe"), "qwen3_5_moe"),
+        (moe("qwen3_5_moe_text"), "qwen3_5_moe_text"),
+        (contradictory, "qwen3_5_moe_text"),
+        (malformed, "text_config.model_type"),
+    ] {
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let err = run_compile(
+            &out,
+            &[
+                "--emit-circuit-plan",
+                "--model",
+                dir.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn standalone_plan_never_replaces_a_snapshot_input_or_an_alias() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let snapshot = root.join("snapshot");
+    fs::create_dir(&snapshot).unwrap();
+    fs::write(
+        root.join("config-blob"),
+        DENSE_4B.replace("qwen3_5", "qwen3_5_text"),
+    )
+    .unwrap();
+    symlink("../config-blob", snapshot.join("config.json")).unwrap();
+    let flags = ["--emit-circuit-plan", "--model", snapshot.to_str().unwrap()];
+    run_compile(&root.join("plan.json"), &flags).unwrap();
+    let provenance = snapshot.join("portia_model_provenance.json");
+    assert!(run_compile(&provenance, &flags)
+        .unwrap_err()
+        .to_string()
+        .contains("different --out-json"));
+    assert!(!provenance.exists());
+    fs::write(&provenance, r#"{"model_family":"Qwen/Qwen3.5-4B-Base"}"#).unwrap();
+    fs::write(snapshot.join("tokenizer.json"), b"{}").unwrap();
+    for name in [
+        "config.json",
+        "portia_model_provenance.json",
+        "tokenizer.json",
+    ] {
+        let input = snapshot.join(name);
+        let bytes = fs::read(&input).unwrap();
+        let hard = root.join(format!("hard-{name}"));
+        let link = root.join(format!("link-{name}"));
+        fs::hard_link(input.canonicalize().unwrap(), &hard).unwrap();
+        symlink(&input, &link).unwrap();
+        for dest in [&input, &hard, &link] {
+            let err = run_compile(dest, &flags).unwrap_err();
+            assert!(err.to_string().contains("different --out-json"), "{err:#}");
+            assert_eq!(fs::read(dest).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        assert!(link.is_symlink());
+    }
+    let explicit = root.join("external-tokenizer");
+    fs::write(&explicit, b"{}").unwrap();
+    let mut explicit_flags = flags.to_vec();
+    explicit_flags.extend(["--tokenizer", explicit.to_str().unwrap()]);
+    assert!(run_compile(&explicit, &explicit_flags)
+        .unwrap_err()
+        .to_string()
+        .contains("different --out-json"));
+    assert_eq!(fs::read(explicit).unwrap(), b"{}");
+}
+
+#[test]
+fn standalone_plan_replacement_keeps_old_readers_and_exact_json_bytes() {
+    use std::{fs, io::Read};
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    let flags = ["--emit-circuit-plan", "--model", "4b-base"];
+    fs::write(&out, b"previous plan").unwrap();
+    let mut reader = fs::File::open(&out).unwrap();
+    run_compile(&out, &flags).unwrap();
+    let mut previous = Vec::new();
+    reader.read_to_end(&mut previous).unwrap();
+    assert_eq!(previous, b"previous plan");
+    let published = fs::read(&out).unwrap();
+    let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+        serde_json::from_slice(&published).unwrap();
+    assert_eq!(published, serde_json::to_vec_pretty(&plan).unwrap());
+    let not_a_file = dir.path().join("directory");
+    fs::create_dir(&not_a_file).unwrap();
+    assert!(crate::write_json_bytes_atomic(&not_a_file, b"new").is_err());
+    assert!(not_a_file.is_dir());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn compile_without_capture_requires_both_flags_and_supported_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    for (flags, missing) in [
+        (&[][..], "--input-json"),
+        (&["--emit-circuit-plan"], "--input-json"),
+        (&["--model", "4b-base"], "--emit-circuit-plan"),
+    ] {
+        let err = run_compile(&out, flags).unwrap_err();
+        assert!(err.to_string().contains(missing), "{err}");
+    }
+    assert!(
+        run_compile(&out, &["--emit-circuit-plan", "--model", "Qwen/Qwen3.5-4B"])
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported --model")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn compile_plan_from_capture_preserves_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    let out = dir.path().join("out.json");
+    let expected = dir.path().join("expected.json");
+    let capture_path = capture.to_str().unwrap();
+    let flags = ["--input-json", capture_path, "--emit-circuit-plan"];
+    let mut header = serde_json::json!({"activations":{"6":[[0.25, 0.5]]}});
+    for family in [None, Some("Qwen/Qwen3.5-4B-Base")] {
+        if let Some(family) = family {
+            header["model_family"] = family.into();
+        }
+        std::fs::write(&capture, header.to_string()).unwrap();
+        portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(&capture, &expected).unwrap();
+        let baseline = std::fs::read(&expected).unwrap();
+        run_compile(&out, &flags).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    fs::write(&capture, r#"{"activations":{"6":[[0.25,0.5]]}}"#).unwrap();
+    let tokenizer = dir.path().join("tokenizer.json");
+    let original = br#"{"model":{"type":"BPE"}}"#;
+    fs::write(&tokenizer, original).unwrap();
+    let hard = dir.path().join("hard.json");
+    let link = dir.path().join("link.json");
+    fs::hard_link(&tokenizer, &hard).unwrap();
+    symlink(&tokenizer, &link).unwrap();
+    let flags = [
+        "--emit-circuit-plan",
+        "--input-json",
+        capture.to_str().unwrap(),
+        "--tokenizer",
+        tokenizer.to_str().unwrap(),
+    ];
+    run_compile(&dir.path().join("plan.json"), &flags).unwrap();
+    for out in [&tokenizer, &hard, &link] {
+        let err = run_compile(out, &flags).unwrap_err();
+        assert!(err.to_string().contains("different --out-json"), "{err:#}");
+        assert_eq!(fs::read(&tokenizer).unwrap(), original);
+        assert_eq!(fs::read(out).unwrap(), original);
+    }
+}
+
+#[test]
+fn compile_rejects_model_with_capture_before_opening_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    let missing = dir.path().join("missing.json");
+    let mut flags = vec!["--model", "4b-base", "--input-json", missing.to_str().unwrap()];
+    for emit in [false, true] {
+        if emit {
+            flags.push("--emit-circuit-plan");
+        }
+        let err = run_compile(&out, &flags).unwrap_err().downcast::<clap::Error>().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+    assert!(!out.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_rejects_non_utf8_out_json_before_writing() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(OsString::from_vec(b"plan-\xff.json".to_vec()));
+    let err = run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"])
+        .unwrap_err().downcast::<clap::Error>().unwrap();
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidUtf8);
+    assert!(!out.exists());
+}
+
 #[test]
 fn compile_cartridge_preserves_original_plan_capture_sha256() {
     use crate::compile::{

@@ -80,6 +80,159 @@ fn write_executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, perms).unwrap();
 }
 
+fn write_snapshot(snapshot: &Path, family: &str, width: usize, layers: usize, intermediate: usize) {
+    std::fs::create_dir_all(snapshot).unwrap();
+    std::fs::write(
+        snapshot.join("config.json"),
+        json!({"_name_or_path": family, "model_type": "qwen3_5", "hidden_size": width,
+            "num_hidden_layers": layers, "intermediate_size": intermediate})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn compile_plan(cwd: &Path, model: &str, out: &str) -> Command {
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
+    compile.current_dir(cwd).args([
+        "compile",
+        "--model",
+        model,
+        "--emit-circuit-plan",
+        "--out-json",
+        out,
+    ]);
+    compile
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_rejects_fifo_config_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(
+        cwd.join("portia_model_provenance.json"),
+        r#"{"model_family":"Qwen/Qwen3.5-4B-Base"}"#,
+    )
+    .unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(cwd.join("config.json"))
+        .status()
+        .unwrap()
+        .success());
+    let cli = compile_plan(cwd, ".", "plan.json");
+    let output = Command::new("timeout")
+        .current_dir(cwd)
+        .arg("5")
+        .arg(cli.get_program())
+        .args(cli.get_args())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular config.json"),
+        "{output:?}"
+    );
+    assert!(!cwd.join("plan.json").exists());
+}
+
+#[test]
+fn compile_prefers_relative_snapshot_over_catalog_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("4b-base");
+    write_snapshot(&snapshot, "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
+    std::fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+    let mut compile = compile_plan(dir.path(), "4b-base", "plan.json");
+    let output = compile.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            snapshot
+                .canonicalize()
+                .unwrap()
+                .join("tokenizer.json")
+                .to_str()
+                .unwrap()
+        ),
+        "{stderr}"
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["d_model"], 2048);
+
+    std::fs::write(
+        snapshot.join("portia_model_provenance.json"),
+        r#"{"model_family":"Qwen/Qwen3.5-4B-Base"}"#,
+    )
+    .unwrap();
+    let output = compile.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("supported --model") && stderr.contains("config.json"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--model-family"), "{stderr}");
+}
+
+#[test]
+fn compile_resolves_symlinks_before_parent_components_and_rejects_outer_whitespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    write_snapshot(&cwd.join("snap"), "Qwen/Qwen3.5-4B-Base", 2560, 32, 9216);
+    let two_b = "Qwen/Qwen3.5-2B-Base";
+    write_snapshot(&cwd.join("snap "), two_b, 2048, 24, 6144);
+    write_snapshot(&cwd.join("nested/snap"), two_b, 2048, 24, 6144);
+    std::fs::create_dir(cwd.join("nested/child")).unwrap();
+    std::os::unix::fs::symlink("nested/child", cwd.join("link")).unwrap();
+    let output = compile_plan(cwd, "./link/../snap", "plan")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan = std::fs::read(cwd.join("plan")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plan).unwrap()["d_model"],
+        2048
+    );
+    std::os::unix::fs::symlink("snap ", cwd.join("link-to-space")).unwrap();
+    for path in ["./snap ", "./link-to-space"] {
+        let output = compile_plan(cwd, path, "plan").output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("whitespace"));
+        assert_eq!(std::fs::read(cwd.join("plan")).unwrap(), plan);
+    }
+}
+
+#[test]
+fn regular_file_does_not_shadow_catalog_alias_but_is_not_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut compile = compile_plan(dir.path(), "4b-base", "4b-base");
+    for _ in 0..2 {
+        let output = compile.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["d_model"],
+            2560
+        );
+    }
+    let output = compile_plan(dir.path(), "./4b-base", "not-written")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a snapshot directory"));
+    assert!(!dir.path().join("not-written").exists());
+    std::fs::write(dir.path().join("Qwen"), b"not a directory").unwrap();
+    let output = compile_plan(dir.path(), "Qwen/Qwen3.5-4B-Base", "4b-base").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 fn create_items_db(path: &Path) {
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), false)
         .unwrap()
