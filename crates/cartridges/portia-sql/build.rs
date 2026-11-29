@@ -28,92 +28,145 @@ subq_sc_cmp: subq_sc_add
 subq_sc_flat_atom: column_name
 "#;
 
-fn declaration_name(line: &str) -> Option<&str> {
-    let line = line.trim_start_matches('!').trim_start_matches('?');
-    let end = line.find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))?;
-    let (name, tail) = line.split_at(end);
-    let tail = tail.trim_start();
-    let has_attributes = tail.starts_with('[')
-        && tail
-            .match_indices(']')
-            .any(|(end, _)| tail[end + 1..].trim_start().starts_with(':'));
-    (!name.is_empty() && (tail.starts_with(':') || has_attributes)).then_some(name)
-}
-
 fn after_json(source: &str) -> Option<&str> {
     let mut values = serde_json::Deserializer::from_str(source).into_iter::<serde_json::Value>();
     values.next()?.ok()?;
     Some(&source[values.byte_offset()..])
 }
 
-fn single_directive(line: &str) -> bool {
-    if let Some(options) = line.strip_prefix("%llguidance") {
-        return after_json(options).is_some_and(|tail| {
-            let tail = tail.trim_start();
-            tail.is_empty() || tail.starts_with('#') || tail.starts_with("//")
-        });
-    }
-    let Some(mut body) = line
-        .strip_prefix("%import")
-        .or_else(|| line.strip_prefix("%ignore"))
-    else {
-        return false;
-    };
-    while let Some(index) = body.find([':', '%', '/', '"', '#']) {
-        let tail = &body[index..];
+fn line_structure(mut source: &str) -> Option<String> {
+    let mut structure = String::new();
+    while let Some(index) = source.find(['%', '/', '"', '<', '#']) {
+        let (plain, tail) = source.split_at(index);
+        structure.push_str(plain);
         if tail.starts_with('#') || tail.starts_with("//") {
-            return true;
+            return Some(structure);
         }
-        if let Some(regex) = tail.strip_prefix("%regex") {
-            let Some(rest) = after_json(regex) else {
-                return false;
-            };
-            body = rest;
-        } else if tail.starts_with(['"', '/']) {
-            let mut chars = tail.char_indices();
-            let delimiter = chars.next().unwrap().1;
+        if let Some(keyword) = ["%llguidance", "%regex", "%json"]
+            .into_iter()
+            .find(|keyword| tail.starts_with(keyword))
+        {
+            if keyword == "%llguidance" {
+                structure.push_str(keyword);
+            }
+            source = after_json(&tail[keyword.len()..])?;
+        } else if let Some(rest) = tail.strip_prefix('%') {
+            structure.push('%');
+            source = rest;
+            continue;
+        } else if tail.starts_with('<') {
+            source = tail.split_once('>')?.1;
+        } else {
+            let mut chars = tail.chars();
+            let delimiter = chars.next()?;
             loop {
-                match chars.next() {
-                    Some((end, ch)) if ch == delimiter => {
-                        body = &tail[end + 1..];
-                        break;
+                match chars.next()? {
+                    ch if ch == delimiter => break,
+                    '\\' => {
+                        chars.next()?;
                     }
-                    Some((_, '\\')) => {
-                        chars.next();
-                    }
-                    Some(_) => (),
-                    None => return false,
+                    _ => (),
                 }
             }
-        } else {
-            return false;
+            source = chars.as_str();
         }
+        structure.push('@');
     }
-    true
+    structure.push_str(source);
+    Some(structure)
+}
+
+fn item_boundaries(line: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut depth = 0_usize;
+    line.char_indices().filter_map(move |(index, ch)| {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0
+                && !line[..index].ends_with(':')
+                && !line[index..].starts_with("::") =>
+            {
+                return Some(index)
+            }
+            '%' if depth == 0
+                && !line[index..].starts_with("%if")
+                && !line[index..].starts_with("%lark") =>
+            {
+                return Some(index)
+            }
+            _ => (),
+        }
+        None
+    })
+}
+
+fn rooted_name(source: &str) -> Result<Option<&str>, &'static str> {
+    let line = source.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if let Some(options) = line.strip_prefix("%llguidance") {
+        return (options == "@")
+            .then_some(None)
+            .ok_or("expected a single directive");
+    }
+    if let Some(body) = line
+        .strip_prefix("%import")
+        .or_else(|| line.strip_prefix("%ignore"))
+        .or_else(|| line.strip_prefix('|'))
+    {
+        return item_boundaries(body)
+            .next()
+            .is_none()
+            .then_some(None)
+            .ok_or("expected one top-level item per line");
+    }
+    let mut boundaries = item_boundaries(line);
+    let colon = boundaries
+        .next()
+        .filter(|&index| line[index..].starts_with(':'))
+        .ok_or("expected a one-line declaration header")?;
+    if boundaries.next().is_some() {
+        return Err("expected one top-level item per line");
+    }
+    let header = line[..colon].trim_end();
+    let name = if let Some((name, attrs)) = header.split_once('[') {
+        let attrs = attrs.strip_suffix(']').ok_or("invalid rule attributes")?;
+        if attrs
+            .split(',')
+            .filter_map(|attr| attr.split_once('='))
+            .any(|(key, value)| {
+                key.trim() == "max_tokens" && value.trim().parse::<usize>() == Ok(0)
+            })
+        {
+            return Err("max_tokens=0 elides the rule body");
+        }
+        name.trim_end()
+    } else {
+        header
+    };
+    let name = name.trim_start_matches('!').trim_start_matches('?');
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')))
+    .then_some(Some(name))
+    .ok_or("invalid declaration name")
 }
 
 fn verify_core(core: &str) {
     let mut full_lark = format!("{core}\n{SCHEMA_STUBS}\nstart: select_stmt");
-    for (index, line) in core.lines().map(str::trim).enumerate() {
-        if line.is_empty() || line.starts_with(['|', '#']) || line.starts_with("//") {
-            continue;
+    for (index, line) in core.lines().enumerate() {
+        let structure = line_structure(line);
+        let name = structure
+            .as_deref()
+            .ok_or("invalid one-line literal")
+            .and_then(rooted_name)
+            .unwrap_or_else(|err| panic!("{CORE}:{}: {err}: {line}", index + 1));
+        if let Some(name) = name {
+            full_lark.push_str(" | ");
+            full_lark.push_str(name);
         }
-        if line.starts_with('%') {
-            assert!(
-                single_directive(line),
-                "{CORE}:{}: expected a single directive",
-                index + 1
-            );
-            continue;
-        }
-        let name = declaration_name(line).unwrap_or_else(|| {
-            panic!(
-                "{CORE}:{}: expected a one-line declaration header",
-                index + 1
-            )
-        });
-        full_lark.push_str(" | ");
-        full_lark.push_str(name);
     }
     GrammarInit::Serialized(TopLevelGrammar::from_lark(full_lark))
         .to_cgrammar(
@@ -166,5 +219,51 @@ fn directive_must_end_before_another_top_level_item() {
             std::panic::catch_unwind(|| verify_core(&format!("{core}\n{combined}"))).is_err(),
             "accepted {combined}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rules_and_continuations_must_end_before_another_item() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    verify_core(&format!(
+        "{core}\nmarker[capture=\"x]: y\"]: \"x: y\" -> label\n | /[a:]/ -> other // ignored: here"
+    ));
+    for probe in [
+        "marker: \"x\" -> label orphan: missing_symbol",
+        "marker: \"x\"\n | \"y\" -> label orphan: missing_symbol",
+        "marker: \"x\" -> label %import common.DIGIT",
+    ] {
+        let source = format!("{core}\n{probe}");
+        let error = std::panic::catch_unwind(|| verify_core(&source)).unwrap_err();
+        let line = source.lines().last().unwrap();
+        assert_eq!(
+            error.downcast_ref::<String>().unwrap(),
+            &format!(
+                "{CORE}:{}: expected one top-level item per line: {line}",
+                source.lines().count()
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn zero_token_rules_must_not_hide_invalid_bodies() {
+    let core = include_str!("../../../grammars/portable_sql_expr_core.lark");
+    verify_core(&format!(
+        "{core}\norphan[capture=\"max_tokens=0\", max_tokens=1]: \"x\""
+    ));
+    for declaration in [
+        "orphan[max_tokens=0]: missing_symbol",
+        "orphan[max_tokens=0]: /[abc/",
+        "orphan[capture, max_tokens = +00]: \"x\"",
+    ] {
+        let error = std::panic::catch_unwind(|| verify_core(&format!("{core}\n{declaration}")))
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("max_tokens=0 elides the rule body"));
     }
 }

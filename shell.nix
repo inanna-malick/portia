@@ -17,7 +17,7 @@ let
     ]
   );
 in
-pkgs.mkShell {
+pkgs.mkShell rec {
   name = "portia-dev-shell";
 
   buildInputs = [
@@ -48,6 +48,62 @@ pkgs.mkShell {
 
   LIBCLANG_PATH = "${pkgs.lib.getLib pkgs.libclang}/lib";
   EXO_STATIC_TOOLS_DIR = "${exoStaticTools}/bin";
+
+  passthru.tests.worktreeVenv = pkgs.runCommandLocal "portia-worktree-venv-test" {
+    nativeBuildInputs = [ pkgs.git pkgs.uv ];
+    activation = shellHook;
+    passAsFile = [ "activation" ];
+  } ''
+    export HOME="$TMPDIR/home" UV_OFFLINE=1
+    mkdir -p "$HOME"
+    git init -q "main tree"
+    cd "main tree"
+    printf '%s\n' '[project]' 'name="donor-test"' 'version="1"' 'requires-python=">=3.11"' 'dependencies=[]' > pyproject.toml
+    uv lock --python "${pkgs.python3}/bin/python3"
+    git add pyproject.toml uv.lock
+    git -c user.name=fixture -c user.email=fixture@localhost commit -qm fixture
+    git worktree add -q --detach ../borrow
+
+    donor="$PWD/.venv"
+    pool="$PWD/.git/portia-venvs"
+    mkdir -p "$donor/bin"
+    hash=$(sha256sum < uv.lock | cut -d' ' -f1)
+    cd ../borrow
+    for fixture in valid mismatched directory; do
+      rm -rf "$pool" "$donor/bin/python"
+      stamp="$hash"
+      if [ "$fixture" = directory ]; then
+        mkdir "$donor/bin/python"
+      else
+        ln -s "${pkgs.python3}/bin/python3" "$donor/bin/python"
+        if [ "$fixture" = mismatched ]; then stamp=wrong; fi
+      fi
+      printf '%s\n' "$stamp" > "$donor/.portia_uv_lock_stamp"
+      (
+        source "$activationPath"
+        if [ "$fixture" = valid ]; then
+          test "$VIRTUAL_ENV" = "$donor"
+        else
+          [[ "$VIRTUAL_ENV" == "$pool/"* ]]
+          test "$(cat "$VIRTUAL_ENV/.portia_uv_lock_stamp")" = "$hash"
+        fi
+        test "$(command -v python)" = "$PORTIA_PYTHON"
+        "$PORTIA_PYTHON" -V
+      )
+    done
+    rm -rf "$donor" "$pool"
+    if (
+      uv() {
+        if [ "$1" = sync ]; then mkdir -p "$UV_PROJECT_ENVIRONMENT/bin/python"; else command uv "$@"; fi
+      }
+      source "$activationPath"
+    ); then
+      echo 'Shell accepted a sync that produced a directory instead of Python' >&2; exit 1
+    fi
+    test -d "$pool"/*/bin/python
+    test -z "$(find "$pool" -name .portia_uv_lock_stamp -print)"
+    touch "$out"
+  '';
 
   shellHook = ''
     ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
@@ -88,9 +144,9 @@ pkgs.mkShell {
       pool="$(realpath "$pool")" || exit 1
       [[ "$pool" != *:* ]] || { echo "PORTIA: venv cache path cannot contain ':' ($pool)" >&2; exit 1; }
       venv="$pool/$generation"
+      has_python() { [ -f "$1/bin/python" ] && [ -x "$1/bin/python" ]; }
       valid_venv() {
-        [[ "$1" != *:* ]] &&
-          [ -x "$1/bin/python" ] && [ -f "$1/.portia_uv_lock_stamp" ] &&
+        [[ "$1" != *:* ]] && has_python "$1" && [ -f "$1/.portia_uv_lock_stamp" ] &&
           [ "$(cat "$1/.portia_uv_lock_stamp")" = "$LOCK_HASH" ]
       }
       if ! valid_venv "$venv"; then
@@ -111,7 +167,7 @@ pkgs.mkShell {
             fi
             echo "[portia nix-shell] Creating pinned Python environment: $venv"
             UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python "${pkgs.python3}/bin/python3" || exit 1
-            [ "$(lock_hash)" = "$LOCK_HASH" ] && [ -x "$venv/bin/python" ] &&
+            [ "$(lock_hash)" = "$LOCK_HASH" ] && has_python "$venv" &&
               printf '%s\n' "$LOCK_HASH" > "$venv/.stamp.tmp" &&
               mv "$venv/.stamp.tmp" "$venv/.portia_uv_lock_stamp"
           ) 9>"$venv.lock" || exit 1
