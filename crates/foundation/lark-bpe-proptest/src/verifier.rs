@@ -2,7 +2,7 @@ use crate::tokenizer::{is_eos_token, is_ordinary_payload_token};
 use crate::*;
 use llguidance::{
     api::{GrammarInit, TopLevelGrammar},
-    Logger, Matcher, ParserFactory, TokenParser,
+    Logger, ParserFactory, TokenParser,
 };
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -43,15 +43,43 @@ fn strict_schema(schema_value: &serde_json::Value) -> Result<()> {
     }
     Ok(())
 }
-fn healthy(matcher: &Matcher) -> Result<()> {
-    if matcher.is_error() || !matcher.stop_reason().is_ok() {
-        return Err(invalid(
-            matcher
-                .get_error()
-                .unwrap_or_else(|| matcher.stop_reason().to_string()),
-        ));
+pub(super) fn check_parser(parser: &TokenParser) -> Result<()> {
+    if let Some(err) = parser.parser.get_error() {
+        return Err(invalid(err.message()));
+    }
+    if !parser.stop_reason().is_ok() {
+        return Err(invalid(parser.stop_reason()));
     }
     Ok(())
+}
+
+pub(super) fn consume_allowed(
+    parser: &mut TokenParser,
+    token_id: u32,
+    step_index: usize,
+    phase: &mut &'static str,
+) -> Result<Option<TraceVerdict>> {
+    let context = |err| invalid(format!("step {step_index}, token {token_id}: {err}"));
+    if !parser.stopped() {
+        *phase = "consume_token";
+        if parser
+            .consume_token(token_id)
+            .map_err(|err| context(err.to_string()))?
+            != 0
+        {
+            return Err(context("unexpected backtracking".into()));
+        }
+        *phase = "check_stop";
+        parser
+            .check_stop()
+            .map_err(|err| context(err.to_string()))?;
+    }
+    *phase = "check completion";
+    let incomplete = is_eos_token(parser.token_env.tok_trie(), token_id) && !parser.is_accepting();
+    check_parser(parser).map_err(|err| context(err.to_string()))?;
+    Ok(incomplete.then_some(TraceVerdict::IncompleteAtEnd {
+        steps: step_index + 1,
+    }))
 }
 #[derive(Default)]
 struct Stats {
@@ -125,12 +153,10 @@ impl GrammarVerifier {
         &self.grammar
     }
 
-    pub(crate) fn clone_canonical_matcher(&self) -> Matcher {
-        Matcher::new(Ok(self.canonical.deep_clone()))
-    }
-
-    pub(crate) fn check_matcher_healthy(matcher: &Matcher) -> Result<()> {
-        healthy(matcher)
+    pub(super) fn started_canonical_parser(&self) -> TokenParser {
+        let mut parser = self.canonical.deep_clone();
+        parser.start_without_prompt();
+        parser
     }
 
     pub(crate) fn greedy_tokens_checked(&self, text: &str) -> Result<Vec<u32>> {
@@ -179,6 +205,11 @@ impl GrammarVerifier {
                 };
                 if ended || parser.stopped() {
                     if !ended && is_eos_token(trie, token_id) {
+                        if let Some(verdict) =
+                            consume_allowed(&mut parser, token_id, step_index, &mut phase)?
+                        {
+                            return Ok(Trace { verdict, stats });
+                        }
                         ended = true;
                         continue;
                     }
@@ -231,20 +262,10 @@ impl GrammarVerifier {
                         stats,
                     });
                 }
-                phase = "consume_token";
-                if parser
-                    .consume_token(token_id)
-                    .map_err(|err| step_error(err.to_string()))?
-                    != 0
+                if let Some(verdict) =
+                    consume_allowed(&mut parser, token_id, step_index, &mut phase)?
                 {
-                    return Err(step_error("unexpected backtracking".into()));
-                }
-                phase = "check_stop";
-                parser
-                    .check_stop()
-                    .map_err(|err| step_error(err.to_string()))?;
-                if !parser.stop_reason().is_ok() {
-                    return Err(step_error(parser.stop_reason().to_string()));
+                    return Ok(Trace { verdict, stats });
                 }
                 ended = is_eos_token(trie, token_id);
             }
@@ -514,10 +535,10 @@ fn forced_multi_lexeme_prefix_counts_even_on_a_rejected_token() {
         ),
     )
     .unwrap();
-    let mut matcher = verifier.clone_canonical_matcher();
-    let mask = matcher.compute_mask().unwrap();
+    let mut parser = verifier.started_canonical_parser();
+    let mask = parser.compute_mask().unwrap();
     assert!(mask.is_allowed(u32::from(b'a')));
-    assert_eq!(matcher.last_step_stats().unwrap().all_items, 0);
+    assert_eq!(parser.last_step_stats().all_items, 0);
     for (input, token) in [("ababababx", b'a'), ("z", b'z')] {
         assert!(matches!(verifier.verify_str_with_item_ceiling(input, 1),
             Err(GrammarHarnessError::StepItemCeilingExceeded {step_index: 0, token_id, actual_items, ..})

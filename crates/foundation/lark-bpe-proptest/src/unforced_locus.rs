@@ -1,5 +1,5 @@
 //! `FirstUnforcedLocus` — `Ker/Coker` quotient locus detector over `llguidance`
-//! `Matcher::compute_ff_tokens()` and Shannon-entropy-weighted chain-rule KL (`\overline{KL}_H`).
+//! `TokenParser::compute_ff_tokens()` and Shannon-entropy-weighted chain-rule KL (`\overline{KL}_H`).
 //!
 //! Under constrained decoding (`Lark` / `JsonSchema` / `Regex`), deterministic syntax tokens
 //! (`|Allowed| == 1`, fast-forwarded via `compute_ff_tokens()`) carry zero semantic entropy
@@ -11,7 +11,9 @@
 //! syntax-token dilution.
 
 use crate::tokenizer::is_eos_token;
+use crate::verifier::{check_parser, consume_allowed};
 use crate::{GrammarHarnessError, GrammarVerifier, TraceVerdict};
+use llguidance::TokenParser;
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -105,6 +107,69 @@ fn classify_cursor(ff_tokens: &[u32], allowed_token_count: usize) -> TokenLocusK
 }
 
 impl GrammarVerifier {
+    fn replay_cursor(
+        parser: &mut TokenParser,
+    ) -> Result<(Vec<u32>, toktrie::SimpleVob), GrammarHarnessError> {
+        check_parser(parser)?;
+        if parser.stopped() {
+            return Ok((Vec::new(), parser.token_env.tok_trie().eos_token_set()));
+        }
+        let ff_tokens = parser.compute_ff_tokens();
+        check_parser(parser)?;
+        let mask = parser
+            .compute_mask()
+            .map_err(|err| GrammarHarnessError::InvalidGrammar(err.to_string()))?;
+        check_parser(parser)?;
+        Ok((ff_tokens, mask))
+    }
+
+    fn replay_prefix(
+        &self,
+        tokens: &[u32],
+        mut visit: impl FnMut(TokenStepLocus),
+    ) -> Result<(TokenParser, bool, usize), GrammarHarnessError> {
+        let mut parser = self.started_canonical_parser();
+        let trie = self.harness().tok_env().tok_trie();
+        let mut byte_offset = 0;
+        let mut ended = false;
+        for (step_index, &token_id) in tokens.iter().enumerate() {
+            let (ff_tokens, mask) = Self::replay_cursor(&mut parser)?;
+            let reject = |verdict| GrammarHarnessError::UnexpectedRejection {
+                input: String::from_utf8_lossy(&trie.decode(tokens)).into_owned(),
+                verdict,
+            };
+            if ended || token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
+                return Err(reject(TraceVerdict::MaskRejectedAtStep {
+                    step_index,
+                    token_id,
+                    token_bytes: if (token_id as usize) < trie.vocab_size() {
+                        trie.token(token_id).to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                }));
+            }
+            let mut phase = "replay";
+            if let Some(verdict) = consume_allowed(&mut parser, token_id, step_index, &mut phase)? {
+                return Err(reject(verdict));
+            }
+            let allowed_token_count = mask.num_set();
+            visit(TokenStepLocus {
+                step_index,
+                byte_offset,
+                token_id,
+                kind: classify_cursor(&ff_tokens, allowed_token_count),
+                allowed_token_count,
+                ff_tokens,
+            });
+            ended = is_eos_token(trie, token_id);
+            if !ended {
+                byte_offset += trie.token(token_id).len();
+            }
+        }
+        Ok((parser, ended, byte_offset))
+    }
+
     /// Classify every token position in `tokens` into [`TokenLocusKind::ForcedSyntax`] (`Ker`,
     /// fast-forwarded via `LLMatcher::compute_ff_tokens()` / `|Allowed| == 1`) vs.
     /// [`TokenLocusKind::UnforcedChoice`] (`B_choice`, `|Allowed| >= 2`).
@@ -113,64 +178,16 @@ impl GrammarVerifier {
         tokens: &[u32],
     ) -> Result<UnforcedTracePartition, GrammarHarnessError> {
         catch_unwind(AssertUnwindSafe(|| {
-            let mut matcher = self.clone_canonical_matcher();
-            let trie = self.harness().tok_env().tok_trie();
             let mut steps = Vec::with_capacity(tokens.len());
             let mut choice_indices = Vec::new();
             let mut forced_indices = Vec::new();
-            let mut byte_offset = 0usize;
-            let mut ended = false;
-
-            for (step_index, &token_id) in tokens.iter().enumerate() {
-                Self::check_matcher_healthy(&matcher)?;
-                let ff_tokens = matcher.compute_ff_tokens();
-                Self::check_matcher_healthy(&matcher)?;
-                let mask = matcher
-                    .compute_mask_or_eos()
-                    .map_err(|e| GrammarHarnessError::InvalidGrammar(e.to_string()))?;
-                let allowed_token_count = mask.num_set();
-                Self::check_matcher_healthy(&matcher)?;
-
-                if ended || token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
-                    let token_bytes = if (token_id as usize) < trie.vocab_size() {
-                        trie.token(token_id).to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    return Err(GrammarHarnessError::UnexpectedRejection {
-                        input: String::from_utf8_lossy(&trie.decode(tokens)).into_owned(),
-                        verdict: TraceVerdict::MaskRejectedAtStep {
-                            step_index,
-                            token_id,
-                            token_bytes,
-                        },
-                    });
+            self.replay_prefix(tokens, |step| {
+                match step.kind {
+                    TokenLocusKind::UnforcedChoice => choice_indices.push(step.step_index),
+                    TokenLocusKind::ForcedSyntax => forced_indices.push(step.step_index),
                 }
-
-                let kind = classify_cursor(&ff_tokens, allowed_token_count);
-                match kind {
-                    TokenLocusKind::UnforcedChoice => choice_indices.push(step_index),
-                    TokenLocusKind::ForcedSyntax => forced_indices.push(step_index),
-                }
-                steps.push(TokenStepLocus {
-                    step_index,
-                    byte_offset,
-                    token_id,
-                    kind,
-                    allowed_token_count,
-                    ff_tokens,
-                });
-
-                if is_eos_token(trie, token_id) {
-                    ended = true;
-                } else {
-                    byte_offset += trie.token(token_id).len();
-                    matcher
-                        .consume_token(token_id)
-                        .map_err(|e| GrammarHarnessError::InvalidGrammar(e.to_string()))?;
-                    Self::check_matcher_healthy(&matcher)?;
-                }
-            }
+                steps.push(step);
+            })?;
 
             Ok(UnforcedTracePartition {
                 steps,
@@ -216,66 +233,24 @@ impl GrammarVerifier {
             .count();
 
         catch_unwind(AssertUnwindSafe(|| {
-            let mut matcher = self.clone_canonical_matcher();
-            let trie = self.harness().tok_env().tok_trie();
             let shared_prefix = &pass_ids[..raw_div];
 
             let mut prefix_choices: Vec<(usize, usize, usize)> = Vec::new();
-            let mut byte_offset = 0usize;
-            let mut ended = false;
-
-            for (step_index, &token_id) in shared_prefix.iter().enumerate() {
-                Self::check_matcher_healthy(&matcher)?;
-                let ff_tokens = matcher.compute_ff_tokens();
-                Self::check_matcher_healthy(&matcher)?;
-                let mask = matcher
-                    .compute_mask_or_eos()
-                    .map_err(|e| GrammarHarnessError::InvalidGrammar(e.to_string()))?;
-                let allowed_count = mask.num_set();
-                Self::check_matcher_healthy(&matcher)?;
-
-                if ended || token_id as usize >= trie.vocab_size() || !mask.is_allowed(token_id) {
-                    let token_bytes = if (token_id as usize) < trie.vocab_size() {
-                        trie.token(token_id).to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    return Err(GrammarHarnessError::UnexpectedRejection {
-                        input: String::from_utf8_lossy(&trie.decode(shared_prefix)).into_owned(),
-                        verdict: TraceVerdict::MaskRejectedAtStep {
-                            step_index,
-                            token_id,
-                            token_bytes,
-                        },
-                    });
+            let (mut parser, ended, byte_offset) = self.replay_prefix(shared_prefix, |step| {
+                if step.kind == TokenLocusKind::UnforcedChoice {
+                    prefix_choices.push((
+                        step.step_index,
+                        step.byte_offset,
+                        step.allowed_token_count,
+                    ));
                 }
-
-                if classify_cursor(&ff_tokens, allowed_count) == TokenLocusKind::UnforcedChoice {
-                    prefix_choices.push((step_index, byte_offset, allowed_count));
-                }
-
-                if is_eos_token(trie, token_id) {
-                    ended = true;
-                } else {
-                    byte_offset += trie.token(token_id).len();
-                    matcher
-                        .consume_token(token_id)
-                        .map_err(|e| GrammarHarnessError::InvalidGrammar(e.to_string()))?;
-                    Self::check_matcher_healthy(&matcher)?;
-                }
-            }
+            })?;
 
             let (at_raw_kind, at_raw_allowed) = if ended {
                 (TokenLocusKind::ForcedSyntax, 0usize)
             } else {
-                Self::check_matcher_healthy(&matcher)?;
-                let ff_tokens = matcher.compute_ff_tokens();
-                Self::check_matcher_healthy(&matcher)?;
-                let mask = matcher
-                    .compute_mask_or_eos()
-                    .map_err(|e| GrammarHarnessError::InvalidGrammar(e.to_string()))?;
+                let (ff_tokens, mask) = Self::replay_cursor(&mut parser)?;
                 let allowed_count = mask.num_set();
-                Self::check_matcher_healthy(&matcher)?;
                 (classify_cursor(&ff_tokens, allowed_count), allowed_count)
             };
 
@@ -559,9 +534,8 @@ CMD_BODY: /[a-z_]+/
             b"<eos>",
         )
         .expect("tok");
-        let verifier =
-            GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(lark.to_string()))
-                .expect("verifier");
+        let verifier = GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(lark.to_string()))
+            .expect("verifier");
 
         let pass_str = r#"{"cmd":"pytest"}"#;
         let fail_str = r#"{"cmd":"pyright"}"#;
@@ -602,9 +576,8 @@ CMD_BODY: /[a-z_]+/
 start: ("read" "(\"" /[a-z]/ "\")") | ("rg" "(\"" /[a-z]/ "\")")
 "#;
         let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").expect("tok");
-        let verifier =
-            GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(lark.to_string()))
-                .expect("verifier");
+        let verifier = GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(lark.to_string()))
+            .expect("verifier");
 
         let pass_ids = tok.tokenize_str("read(\"a\")");
         // Unmasked trajectory starts with `"read"` (`r` shared, `e` chooses `read` over `rg` at step 1),
@@ -614,7 +587,10 @@ start: ("read" "(\"" /[a-z]/ "\")") | ("rg" "(\"" /[a-z]/ "\")")
             .expect("detect")
             .expect("diverged");
         assert_eq!(locus.raw_divergence_index, 4);
-        assert_eq!(locus.locus_index, 1, "must snap back to last unforced fork ('e' vs 'g')");
+        assert_eq!(
+            locus.locus_index, 1,
+            "must snap back to last unforced fork ('e' vs 'g')"
+        );
     }
 
     proptest! {

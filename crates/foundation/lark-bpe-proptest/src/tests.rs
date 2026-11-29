@@ -160,7 +160,31 @@ fn eos_in_token_range_does_not_imply_grammar_completion() {
         ] {
             assert_eq!(verdict.unwrap().is_accepted(), complete);
         }
+        for replay in [
+            verifier.classify_unforced_trace(&[eos]).map(|_| ()),
+            verifier
+                .first_unforced_divergence(&[eos, 97], &[eos, 98])
+                .map(|_| ()),
+        ] {
+            if complete {
+                replay.unwrap();
+            } else {
+                assert!(matches!(
+                    replay,
+                    Err(GrammarHarnessError::UnexpectedRejection {
+                        verdict: TraceVerdict::IncompleteAtEnd { steps: 1 },
+                        ..
+                    })
+                ));
+            }
+        }
     }
+    let verifier = verifier(GrammarUnderTest::Regex("ab".into()));
+    assert!(verifier.classify_unforced_trace(&bytes("a")).is_ok());
+    assert!(verifier
+        .first_unforced_divergence(&bytes("ab"), &bytes("ac"))
+        .unwrap()
+        .is_some());
 }
 
 #[test]
