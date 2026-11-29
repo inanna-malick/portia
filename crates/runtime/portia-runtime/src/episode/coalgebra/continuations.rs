@@ -278,6 +278,8 @@ impl<
     type Error = RuntimeError;
 
     fn resume(self, reply: ExecActionReply<Obs, EnvState>) -> Result<Self::Step, Self::Error> {
+        let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
+        reply.validate_mode(&self.completed_turn, ui_turn_idx)?;
         let ExecActionReply {
             mut env_state,
             observation: obs,
@@ -285,7 +287,6 @@ impl<
         let mut ledger = self.ledger;
         let completed = self.completed_turn;
         let turn_idx = ledger.turn_index;
-        let ui_turn_idx = ledger.config.base_ui_turn_index + turn_idx;
         let qwen_mode = P::mode_as_qwen_mode(completed.mode);
 
         if self.ask_widget.is_some() && qwen_mode == Some(Mode::Ask) && !obs.is_ok() {

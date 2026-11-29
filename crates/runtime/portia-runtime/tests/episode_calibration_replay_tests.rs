@@ -80,7 +80,7 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
         (Mode::Write, "UPDATE accounts SET v = 1;"),
         (Mode::Read, "SELECT id FROM accounts;"),
         (Mode::Ask, "Which account?"),
-        (Mode::Result, r#"{"rows":[],"summary":"done"}"#),
+        (Mode::Result, r#"{"rows":[{"a":1,"b":2}],"summary":"done"}"#),
     ] {
         worker.push_turn(mode, "Check.", payload, false);
     }
@@ -141,9 +141,18 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
             matches!(effect, RecordedEffectReply::SuspendedAsk { .. }).then_some(index)
         })
         .collect();
-    for (indices, message) in [
-        (&reads, "exec_action demand mismatch"),
-        (&asks, "suspended_ask demand mismatch"),
+    let wire = serde_json::to_value(&tape).unwrap();
+    for (indices, message, witness_path) in [
+        (
+            &reads,
+            "exec_action demand mismatch: ui_turn_index at UI turn 10",
+            "/reply/witness",
+        ),
+        (
+            &asks,
+            "suspended_ask demand mismatch: ui_turn_index at UI turn 11",
+            "/reply",
+        ),
     ] {
         assert_eq!(indices.len(), 2);
         let mut swapped = tape.clone();
@@ -152,7 +161,100 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
             .unwrap_err()
             .to_string()
             .contains(message));
+        for remove in [false, true] {
+            let mut stripped = wire.clone();
+            for &index in indices {
+                let witness = stripped[index].pointer_mut(witness_path).unwrap();
+                if remove {
+                    witness.as_object_mut().unwrap().remove("ui_turn_index");
+                } else {
+                    witness["ui_turn_index"] = serde_json::Value::Null;
+                }
+            }
+            stripped
+                .as_array_mut()
+                .unwrap()
+                .swap(indices[0], indices[1]);
+            assert!(
+                serde_json::from_value::<EpisodeReplayTape<common::MockObs, MockDomainEnv>>(
+                    stripped
+                )
+                .is_err()
+            );
+        }
     }
+    let result_index = tape
+        .0
+        .iter()
+        .position(|entry| {
+            matches!(entry,
+        RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Result)
+        })
+        .unwrap();
+    let mut reordered = wire.clone();
+    let row = reordered[result_index]
+        .pointer_mut("/reply/witness/action/SubmitResult/payload/rows/0")
+        .unwrap();
+    assert_eq!(
+        row.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    *row = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
+    let replay_wire =
+        |wire| replay_episode_from_tape(initial.clone(), &serde_json::from_value(wire).unwrap());
+    assert!(replay_wire(reordered)
+        .unwrap_err()
+        .to_string()
+        .contains("action at UI turn 15"));
+
+    for (index, path, value, expected) in [
+        (
+            reads[0],
+            "/reply/witness/mode",
+            serde_json::json!("private-input"),
+            "mode at UI turn 10",
+        ),
+        (
+            reads[0],
+            "/reply/witness/interrupt_reply",
+            serde_json::to_value(SessionInterruptReply::ClarifyAnswer("private-input".into()))
+                .unwrap(),
+            "interrupt_reply at UI turn 10",
+        ),
+        (
+            asks[0],
+            "/reply/widget",
+            serde_json::to_value(AskWidgetKind::WriteSqlConfirm {
+                sql: "private-input".into(),
+            })
+            .unwrap(),
+            "widget at UI turn 11",
+        ),
+        (
+            asks[0],
+            "/reply/prompt",
+            serde_json::json!("private-input"),
+            "prompt at UI turn 11",
+        ),
+    ] {
+        let mut changed = wire.clone();
+        *changed[index].pointer_mut(path).unwrap() = value;
+        let error = replay_wire(changed).unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && !error.contains("private-input"),
+            "{error}"
+        );
+    }
+
+    let mut legacy = tape.clone();
+    for entry in &mut legacy.0 {
+        if let RecordedEffectReply::ExecAction { witness, .. } = entry {
+            *witness = None;
+        } else if let RecordedEffectReply::SuspendedAsk { reply, .. } = entry {
+            *entry = RecordedEffectReply::Interrupt(reply.clone());
+        }
+    }
+    replay_wire(serde_json::to_value(legacy).unwrap()).unwrap();
     let result = tape
         .0
         .iter()
@@ -167,11 +269,41 @@ fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
     let RecordedEffectReply::ExecAction { observation, .. } = &mut tape.0[reads[0]] else {
         unreachable!()
     };
-    *observation = result;
-    assert!(replay_episode_from_tape(initial, &tape)
+    *observation = result.clone();
+    assert!(replay_episode_from_tape(initial.clone(), &tape)
         .unwrap_err()
         .to_string()
         .contains("observation mode mismatch"));
+    for asynchronous in [false, true] {
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.push_turn(Mode::Read, "Check.", "SELECT id FROM accounts;", false);
+        let mut rejected_tape = EpisodeReplayTape::new();
+        let error = if asynchronous {
+            futures::executor::block_on(portia_runtime::drive_episode_async(
+                initial.clone(),
+                &mut worker,
+                |env, _| std::future::ready(Ok((env, result.clone()))),
+                |_, _| async { unreachable!() },
+                Some(&mut rejected_tape),
+            ))
+        } else {
+            drive_episode_sync(
+                initial.clone(),
+                &mut worker,
+                |env, _| Ok((env, result.clone())),
+                |_, _| unreachable!(),
+                Some(&mut rejected_tape),
+            )
+        }
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("observation mode mismatch at UI turn 10"));
+        assert!(!rejected_tape
+            .0
+            .iter()
+            .any(|entry| matches!(entry, RecordedEffectReply::ExecAction { .. })));
+    }
 }
 
 fn arb_mode() -> impl Strategy<Value = Mode> {

@@ -147,7 +147,7 @@ where
                 let reply = ask_handler(&widget, &ask_payload)?;
                 if let Some(t) = tape.as_deref_mut() {
                     t.0.push(RecordedEffectReply::SuspendedAsk {
-                        ui_turn_index: Some(cont.ui_turn_index),
+                        ui_turn_index: cont.ui_turn_index,
                         widget,
                         prompt: ask_payload,
                         reply: reply.clone(),
@@ -316,7 +316,7 @@ where
                 let reply = if let Some(t) = tape.as_deref_mut() {
                     let reply = ask_fn(widget.clone(), ask_payload.clone()).await?;
                     t.0.push(RecordedEffectReply::SuspendedAsk {
-                        ui_turn_index: Some(cont.ui_turn_index),
+                        ui_turn_index: cont.ui_turn_index,
                         widget,
                         prompt: ask_payload,
                         reply: reply.clone(),

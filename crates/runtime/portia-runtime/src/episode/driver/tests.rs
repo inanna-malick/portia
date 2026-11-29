@@ -22,7 +22,7 @@ fn legacy_and_witnessed_action_replies_decode_numeric_map_keys_directly() {
     assert_eq!(observation[&9], "obs");
     assert!(witness.is_none());
     *witness = Some(ActionWitness {
-        ui_turn_index: Some(3),
+        ui_turn_index: 3,
         mode: "read".into(),
         action: "SELECT 1".into(),
         interrupt_reply: None,

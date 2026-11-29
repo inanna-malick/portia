@@ -194,6 +194,24 @@ pub struct ExecActionReply<Obs, EnvState> {
     pub observation: Obs,
 }
 
+impl<Obs, EnvState> ExecActionReply<Obs, EnvState> {
+    pub(super) fn validate_mode<P: WireProtocol>(
+        &self,
+        turn: &CompletedRelayTurn<P>,
+        ui_turn_index: usize,
+    ) -> Result<(), RuntimeError>
+    where
+        Obs: EpisodeObservation<P>,
+    {
+        if self.observation.mode() != turn.mode {
+            return Err(RuntimeError::invalid_transition(format!(
+                "exec_action observation mode mismatch at UI turn {ui_turn_index}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpisodePrefillCont<P: WireProtocol, Obs, EnvState> {
     pub env_state: EnvState,

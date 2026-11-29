@@ -260,6 +260,127 @@ fn read_shape_counts_and_caps_hold_without_completeness() {
 }
 
 #[test]
+fn byte_limits_must_actually_exceed_the_cap_even_on_legacy_reads() {
+    use crate::backend::SqlStreamLimitHit;
+    let read = DriverObservation::ok_read(
+        "read",
+        0,
+        Default::default(),
+        vec!["id".into()],
+        vec![],
+        None,
+        Default::default(),
+    );
+    for attempted in [1, 64, 65] {
+        let hit = SqlStreamLimitHit::MaxBytes {
+            limit_bytes: 64,
+            materialized_bytes: attempted,
+        };
+        let valid = attempted > 64;
+        assert_eq!(
+            std::panic::catch_unwind(|| read.clone().with_read_outcome(Some(hit.clone()), None))
+                .is_ok(),
+            valid
+        );
+        let mut wire = serde_json::to_value(&read).unwrap();
+        wire["execution_limit_hit"] = serde_json::to_value(&hit).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DriverObservation>(wire.clone()).is_ok(),
+            valid
+        );
+        wire["read_completeness"] = serde_json::to_value(
+            crate::ReadonlyQueryOutcome::classify_completion(0, Some(&hit)),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<DriverObservation>(wire).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn read_replacement_and_repeated_previews_agree_at_both_serde_boundaries() {
+    use crate::session::observation::{RepeatedRead, MAX_REPEATED_READ_INLINE_ROWS as CAP};
+    use serde_json::json;
+    let read = DriverObservation::ok_read(
+        "read",
+        0,
+        Default::default(),
+        vec!["id".into()],
+        vec![vec![json!(1)]],
+        None,
+        Default::default(),
+    );
+    let complete = read
+        .with_read_outcome(None, None)
+        .with_columns_and_rows(vec!["id".into()], vec![vec![json!(1)], vec![json!(2)]]);
+    assert_eq!(complete.rows_affected, 2);
+    assert_eq!(
+        complete.read_completeness,
+        Some(crate::ReadonlyQueryOutcome::classify_completion(2, None))
+    );
+    assert_eq!(
+        serde_json::from_str::<DriverObservation>(&serde_json::to_string(&complete).unwrap())
+            .unwrap(),
+        complete
+    );
+
+    for (prior, preview, valid) in [
+        (0, 0, true),
+        (1, 0, false),
+        (CAP + 2, CAP - 1, false),
+        (CAP + 2, CAP, true),
+        (CAP + 2, CAP + 2, true),
+    ] {
+        let preview = complete
+            .clone()
+            .with_columns_and_rows(vec!["id".into()], vec![vec![json!(1)]; preview]);
+        let repeat = Box::new(RepeatedRead {
+            prior_row_count: prior,
+            unread_probed_tables: vec![],
+        });
+        let mut wire = serde_json::to_value(&preview).unwrap();
+        wire["rows_affected"] = json!(prior);
+        wire["read_completeness"] = serde_json::to_value(
+            crate::ReadonlyQueryOutcome::classify_completion(prior, None),
+        )
+        .unwrap();
+        wire["repeated_read"] = serde_json::to_value(&repeat).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DriverObservation>(wire).is_ok(),
+            valid
+        );
+        assert_eq!(
+            std::panic::catch_unwind(|| preview.with_read_outcome(None, Some(repeat))).is_ok(),
+            valid
+        );
+    }
+    let mut invalid = complete;
+    invalid.resolved_result =
+        Some(serde_json::from_value(json!({"rows":[], "summary":"done"})).unwrap());
+    assert!(serde_json::to_string(&invalid)
+        .unwrap_err()
+        .to_string()
+        .contains("resolved_result"));
+}
+
+#[test]
+fn a_veto_cannot_also_claim_a_commit() {
+    let write = |state| DriverObservation::ok_write("write", 1, Default::default(), 1, None, state);
+    assert!(std::panic::catch_unwind(|| write(WriteConfirmState::OperatorVetoed)).is_err());
+    let vetoed = DriverObservation::ok_write_vetoed("veto", 1, Default::default(), None);
+    assert_eq!(
+        serde_json::from_value::<DriverObservation>(serde_json::to_value(&vetoed).unwrap())
+            .unwrap(),
+        vetoed
+    );
+    let mut wire = serde_json::to_value(write(WriteConfirmState::Ready)).unwrap();
+    wire["write_confirm"] = serde_json::to_value(WriteConfirmState::OperatorVetoed).unwrap();
+    assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
+}
+
+#[test]
 fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
     let ask = DriverObservation::ok_terminal(
         "ask",

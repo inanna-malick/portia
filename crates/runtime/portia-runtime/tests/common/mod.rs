@@ -14,7 +14,7 @@ use portia_runtime::{
     RuntimeError, TurnStepDisposition,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MockObs {
     pub id: String,
     pub mode: Mode,
@@ -87,7 +87,7 @@ impl EpisodeObservation for MockObs {
 /// Deterministic epistemic domain environment modelling catalog discovery, row reads,
 /// out-of-context `[MODE: WRITE]` confirmation (`Approve | Veto | Revise(note)` + `yolo`),
 /// conversational `[MODE: ASK]` clarification, and post-write verification.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockDomainEnv {
     pub version: u64,
     pub catalog_probed: bool,

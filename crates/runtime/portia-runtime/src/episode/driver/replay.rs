@@ -62,15 +62,11 @@ where
                 },
             ) => {
                 if let Some(expected) = witness {
-                    if !expected.matches(&req)? {
-                        return Err(RuntimeError::invalid_transition(format!("exec_action demand mismatch at effect index {}", idx - 1)));
+                    if let Some(field) = expected.mismatched_field(&req)? {
+                        return Err(demand_mismatch(
+                            "exec_action", field, req.ui_turn_index, idx - 1,
+                        ));
                     }
-                }
-                if observation.mode() != req.completed_turn.mode {
-                    return Err(RuntimeError::invalid_transition(format!(
-                        "exec_action observation mode mismatch at effect index {}",
-                        idx - 1
-                    )));
                 }
                 cont.resume(ExecActionReply {
                     env_state: env_state.clone(),
@@ -90,14 +86,19 @@ where
                     reply,
                 },
             ) => {
-                if ui_turn_index.is_some_and(|index| index != cont.ui_turn_index)
-                    || widget != *expected
-                    || ask_payload != *prompt
-                {
-                    return Err(RuntimeError::invalid_transition(format!(
-                        "suspended_ask demand mismatch at effect index {}",
-                        idx - 1
-                    )));
+                let mismatch = if *ui_turn_index != cont.ui_turn_index {
+                    Some("ui_turn_index")
+                } else if widget != *expected {
+                    Some("widget")
+                } else if ask_payload != *prompt {
+                    Some("prompt")
+                } else {
+                    None
+                };
+                if let Some(field) = mismatch {
+                    return Err(demand_mismatch(
+                        "suspended_ask", field, cont.ui_turn_index, idx - 1,
+                    ));
                 }
                 cont.resume(reply.clone())?
             }
@@ -123,6 +124,12 @@ where
             }
         };
     }
+}
+
+fn demand_mismatch(kind: &str, field: &str, turn: usize, index: usize) -> RuntimeError {
+    RuntimeError::invalid_transition(format!(
+        "{kind} demand mismatch: {field} at UI turn {turn} (effect index {index})"
+    ))
 }
 
 /// Deterministically step a live domain environment against a recorded [`EpisodeWireSpan`] trace

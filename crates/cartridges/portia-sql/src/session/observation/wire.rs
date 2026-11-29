@@ -137,7 +137,6 @@ fn format_ask_wire_text(obs: &DriverObservation) -> String {
         }
         Some(AskUserReply::YieldedToUser) => "OK".to_string(),
         Some(AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => unreachable!("validated Ask reply"),
-        None if obs.is_chat_continuation => "OK".to_string(),
         None => "ERROR: Missing structured AskUserReply on [MODE: ASK] observation".to_string(),
     }
 }

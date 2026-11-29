@@ -44,8 +44,7 @@ pub enum RecordedEffectReply<Obs, EnvState> {
         observation: Obs,
     },
     SuspendedAsk {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ui_turn_index: Option<usize>,
+        ui_turn_index: usize,
         widget: AskWidgetKind,
         prompt: String,
         reply: SessionInterruptReply,
@@ -56,8 +55,7 @@ pub enum RecordedEffectReply<Obs, EnvState> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionWitness {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ui_turn_index: Option<usize>,
+    ui_turn_index: usize,
     mode: serde_json::Value,
     action: serde_json::Value,
     interrupt_reply: Option<SessionInterruptReply>,
@@ -70,20 +68,31 @@ impl ActionWitness {
         interrupt: Option<&SessionInterruptReply>,
     ) -> Result<Self> {
         Ok(Self {
-            ui_turn_index: Some(ui_turn_index),
+            ui_turn_index,
             mode: serde_json::to_value(turn.mode)?,
             action: serde_json::to_value(&turn.action)?,
             interrupt_reply: interrupt.cloned(),
         })
     }
 
-    fn matches<P: WireProtocol>(&self, req: &ExecActionDemand<P>) -> Result<bool> {
-        Ok(self
-            .ui_turn_index
-            .is_none_or(|index| index == req.ui_turn_index)
-            && self.mode == serde_json::to_value(req.completed_turn.mode)?
-            && self.action == serde_json::to_value(&req.completed_turn.action)?
-            && self.interrupt_reply == req.interrupt_reply)
+    fn mismatched_field<P: WireProtocol>(
+        &self,
+        req: &ExecActionDemand<P>,
+    ) -> Result<Option<&'static str>> {
+        Ok(if self.ui_turn_index != req.ui_turn_index {
+            Some("ui_turn_index")
+        } else if self.mode != serde_json::to_value(req.completed_turn.mode)? {
+            Some("mode")
+        } else if self.action != serde_json::to_value(&req.completed_turn.action)?
+            || P::Action::deserialize(&self.action).as_ref().ok()
+                != Some(&req.completed_turn.action)
+        {
+            Some("action")
+        } else if self.interrupt_reply != req.interrupt_reply {
+            Some("interrupt_reply")
+        } else {
+            None
+        })
     }
 }
 
@@ -100,7 +109,11 @@ impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
         turn: &CompletedRelayTurn<P>,
         interrupt: Option<&SessionInterruptReply>,
         reply: ExecActionReply<Obs, EnvState>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        Obs: EpisodeObservation<P>,
+    {
+        reply.validate_mode(turn, ui_turn_index)?;
         self.0.push(RecordedEffectReply::ExecAction {
             witness: Some(ActionWitness::new(ui_turn_index, turn, interrupt)?),
             env_state: reply.env_state,
