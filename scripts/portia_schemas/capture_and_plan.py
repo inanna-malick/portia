@@ -24,35 +24,62 @@ def _is_wire_layer_key(key: object) -> bool:
             and (key == "0" or not key.startswith("0")) and int(key) < 1024)
 
 
-def _plan_digests(plan: Field) -> Iterator[Field]:
-    yield plan.get("activations_safetensors_sha256", None)
-    first = next(plan.get("sidecar_bindings", []).items(), None)
-    if first is not None:
-        yield first.get("raw_safetensors_sha256")
+def _digest_sources(plan: Field) -> Iterator[Field]:
+    yield plan
     legacy = plan.get("legacy_sql_plan", None)
     for key in ("domain_spec", "domain"):
         domain = plan.get(key, None)
         if isinstance(domain.value, dict) and domain.get("domain", None).value == "sql":
             nested = domain.get("legacy_sql_plan", None)
             if nested.value is not None:
-                yield nested.get("activations_safetensors_sha256", None)
+                yield nested
     if legacy.value is not None:
-        yield legacy.get("activations_safetensors_sha256", None)
+        yield legacy
 
 
-def resolved_sidecar_sha256(data: object) -> str | None:
-    """Resolve raw byte witnesses in captures or SQL plans. Never use a logical tensor digest."""
+def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
+                            base_dir: Path = Path(".")) -> str | None:
+    """Reconcile witnesses for one activation file. Receipt paths are relative to the capture."""
     root = Field(data)
-    fields = [root.get("sidecar_bytes_sha256", None), *_plan_digests(root)]
+    nodes = list(_digest_sources(root))
     plan = root.get("lowered_circuit_plan", None)
     if plan.value is not None:
-        fields.extend(_plan_digests(plan))
+        nodes.extend(_digest_sources(plan))
+    target = opened_sidecar
+    if target is None and (name := root.get("activations_safetensors", None).optional_text()):
+        target = base_dir / name
+    if target is not None:
+        target = target.resolve()
+    fields = []
+    for node in nodes:
+        fields.extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
+        bindings = node.get("sidecar_bindings", [])
+        matched = False
+        for receipt in bindings.items():
+            name = receipt.get("sidecar_rel_path", None).optional_text()
+            if name is not None:
+                if not name.strip():
+                    receipt.fail("empty sidecar_rel_path")
+                path = (base_dir / name).resolve()
+                if target is None:
+                    target = path
+                if path != target:
+                    continue
+            raw = receipt.get("raw_safetensors_sha256")
+            if not raw.text().strip():
+                raw.fail("missing raw sidecar SHA-256")
+            fields.append(raw)
+            matched = True
+        if bindings.value and not matched:
+            bindings.fail(f"no receipt matches activation sidecar {target}")
     previous = None
     witness_path = None
     for field in fields:
         if field.value is None:
             continue
         digest = field.text().strip().lower()
+        if not digest:
+            continue
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             field.fail("expected a 64-digit hexadecimal raw sidecar SHA-256")
         if previous is not None and previous != digest:

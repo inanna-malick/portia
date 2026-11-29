@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
+from .capture import _fit_sibling_pair_indices
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -12,28 +13,30 @@ def fit_sibling_pair_g_pair_whitener(
     tensors: Dict[str, torch.Tensor],
     layer: int,
     d: int,
+    *, fit_trajs: set[int] | None = None, meta: dict | None = None, diagnostics: dict | None = None,
 ) -> Tuple[Optional[torch.Tensor], int]:
     """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
-    pos_k = f"sibling_pairs.post_pos_mean.{layer}"
-    neg_k = f"sibling_pairs.post_neg_mean.{layer}"
+    pos_k, neg_k = f"sibling_pairs.post_pos_mean.{layer}", f"sibling_pairs.post_neg_mean.{layer}"
     if pos_k not in tensors or neg_k not in tensors:
+        if diagnostics is not None:
+            diagnostics.update(status="absent", total_pairs=0, used_pairs=0)
         return None, 0
-    pos_m = tensors[pos_k].float()
-    neg_m = tensors[neg_k].float()
+    pos_m, neg_m = tensors[pos_k].float(), tensors[neg_k].float()
     if pos_m.ndim != 2 or neg_m.shape != pos_m.shape or int(pos_m.shape[1]) != int(d):
         raise ValueError(
             f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
         )
     n_pairs = int(pos_m.shape[0])
-    if n_pairs == 0:
-        return _pkg.torch.zeros((d, d), dtype=_pkg.torch.float32), 0
+    keep, used = _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics)
+    if not used:
+        return (_pkg.torch.zeros((d, d)) if fit_trajs is None else None), 0
     w_t = tensors.get("sibling_pairs.world_weights")
+    if w_t is not None and w_t.numel() != n_pairs:
+        raise ValueError("sibling_pairs.world_weights must align with the pair rows")
     g_res = _pkg.compute_sibling_pair_midpoint_gram(
-        pos_m,
-        neg_m,
-        world_weights=w_t.float() if w_t is not None else None,
+        pos_m[keep], neg_m[keep], world_weights=w_t.reshape(-1)[keep].float() if w_t is not None else None,
     )
-    return g_res["g_pair"].to(dtype=_pkg.torch.float32), n_pairs
+    return g_res["g_pair"].to(dtype=_pkg.torch.float32), used
 
 
 def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
@@ -517,7 +520,7 @@ def _solve_two_factor_span_diode(
             for Xnu in up_negs
         ]
         wu_d = _pkg.torch.zeros(d, device=s_dev, dtype=_pkg.torch.float64)
-        for u_step in range(5):
+        for u_step in range(7):
             Gu = lam_up * _pkg.torch.eye(d, device=s_dev, dtype=_pkg.torch.float64)
             if G_pair_dev is not None:
                 Gu = Gu + (0.5 * pair_weight) * G_pair_dev
@@ -525,13 +528,13 @@ def _solve_two_factor_span_diode(
             for Xnu, wnu in zip(up_negs, wn_u_list):
                 Gu = Gu + ((Xnu.T * wnu.unsqueeze(0)) @ Xnu).double()
             wu_d = _pkg.torch.linalg.solve(Gu, ru)
-            if u_step < 4:
+            if u_step < 6:
                 wu_f = wu_d.float()
                 for bi, Xnu in enumerate(up_negs):
-                    bad_u = (Xnu @ wu_f).abs() > 0.04
+                    bad_u = (Xnu @ wu_f).abs() > 0.025
                     if bad_u.any():
                         wn_u_list[bi] = _pkg.torch.where(
-                            bad_u, _pkg.torch.clamp(wn_u_list[bi] * 2.8, max=18.0), wn_u_list[bi]
+                            bad_u, (wn_u_list[bi] * 3.0).clamp(min=0.35 * 2.2 ** u_step, max=24.0), wn_u_list[bi]
                         )
         wu_shared = wu_d.detach().cpu().float()
     else:
@@ -599,7 +602,8 @@ def _solve_two_factor_span_diode(
                     thresh = max(gn_t + 3.6, -5.2) if gn_t <= -7.0 else (gn_t + 1.4)
                     bad_n = gn_cur > thresh
                     if bad_n.any():
-                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(wns[bi] * 3.1, wn_caps[bi]), wns[bi])
+                        boosted = (wns[bi] * 3.2).clamp_min(0.40 * 2.2 ** min(st, 6))
+                        wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(boosted, wn_caps[bi]), wns[bi])
         raw_pairs.append((wg_d.detach().cpu().float(), wu_shared.clone()))
 
     Xp_cal = Xp_cal_ref if (Xp_cal_ref is not None and Xp_cal_ref.shape[0] > 0) else Xp

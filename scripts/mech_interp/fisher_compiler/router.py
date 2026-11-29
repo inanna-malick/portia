@@ -24,8 +24,10 @@ class _SolveGeometry:
             circuit_plan_path=self.circuit_plan_path,
             prefer_fresh_rust_plan=self.prefer_fresh_rust_plan,
         )
-        self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan)
-        plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256") or self.meta.get("activations_safetensors_sha256")
+        opened_path = self.meta.get("_opened_sidecar_path") or (cpath.parent / (
+            self.meta.get("activations_safetensors") or cpath.name + ".activations.safetensors"))
+        self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan, opened_sidecar=_pkg.Path(opened_path), base_dir=cpath.parent)
+        plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256")
         if plan_expected_sidecar_sha and (self.opened_sidecar_sha or "").lower() != str(plan_expected_sidecar_sha).strip().lower():
             raise ValueError(
                 f"Plan/capture sidecar SHA-256 mismatch: expected {plan_expected_sidecar_sha}, opened {self.opened_sidecar_sha}"
@@ -83,7 +85,11 @@ class _SolveGeometry:
         )
         protected_pairs = self.router_plan.get("protected_contrast_pairs") or []
         G_pair, self.n_stage_pairs = _pkg.compute_trajectory_pair_midpoint_gram(self.traj_means_fit, self.d, protected_pairs)
-        g_sib_pair, n_sib_pairs = _pkg.fit_sibling_pair_g_pair_whitener(self.tensors, self.layer, self.d)
+        self.sibling_pair_diagnostics = {}
+        g_sib_pair, n_sib_pairs = _pkg.fit_sibling_pair_g_pair_whitener(
+            self.tensors, self.layer, self.d, fit_trajs=self.fit_trajs, meta=self.meta,
+            diagnostics=self.sibling_pair_diagnostics,
+        )
         if g_sib_pair is not None and n_sib_pairs > 0:
             G_pair = G_pair + g_sib_pair
             self.n_stage_pairs += n_sib_pairs

@@ -440,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn router_fields_are_a_pair_at_decode_time() {
+        let base = serde_json::to_value(sample_slot(32)).unwrap();
+        assert!(base.get("pass_scale").is_none());
+        assert!(serde_json::from_value::<WireSlotEntryJson>(base.clone()).is_ok());
+        let mut both = base.clone();
+        for (key, value) in [("router_weights", serde_json::json!([[1.0]])),
+                             ("router_biases", serde_json::json!([0.0]))] {
+            let mut half = base.clone();
+            half[key] = value.clone();
+            assert!(serde_json::from_value::<WireSlotEntryJson>(half).unwrap_err()
+                .to_string().contains("both router_weights and router_biases"));
+            both[key] = value;
+        }
+        assert!(serde_json::from_value::<WireSlotEntryJson>(both).is_ok());
+    }
+
+    #[test]
     fn parametric_manifest_round_trips_byte_exact_and_enforces_base_layer_static_conflicts() {
         let mut layer_manifest: WireCartridgeManifest<LayerIndex> = WireCartridgeManifestJson {
             model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
