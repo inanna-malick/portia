@@ -28,6 +28,11 @@ class CompilerSeams(unittest.TestCase):
         torch.testing.assert_close(project(carry), torch.tensor([0., 2.]))
         self.assertIs(project(carry[1:]), gate)
         self.assertIs(project(carry, [-4 * carry[:1]]), gate)
+        gate = torch.tensor([-2., -4., 8.])
+        positive = torch.tensor([[1., 2., 3.]])
+        for aligned in (torch.tensor([[.26726124, .53452248, .80178374]]),
+                        torch.nn.functional.normalize(positive.double(), dim=1)):
+            self.assertIs(_guarded_carry_gate('R8b_write_after_operator_revise', gate, positive, [], aligned), gate)
 
     def test_carry_uses_matched_stage_references(self):
         readonly, write = 'R4_result_readonly_answer', 'R8a_write_target_row'

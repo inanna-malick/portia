@@ -343,7 +343,7 @@ impl ScaleTierOverlay {
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
-                enable_readonly_plan_step0_diode: false,
+                enable_readonly_plan_step0_diode: true,
             },
             ModelScaleTier::Large9BPlus => Self {
                 tier,
@@ -355,7 +355,7 @@ impl ScaleTierOverlay {
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
-                enable_readonly_plan_step0_diode: false,
+                enable_readonly_plan_step0_diode: true,
             },
         }
     }

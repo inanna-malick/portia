@@ -136,6 +136,22 @@ def machine1_wire(idx, schema):
     return desc, turns
 
 
+def machine1_paths(idx, schema):
+    desc, variants = machine1_wire(idx, schema)
+    user = desc.partition('<|im_end|>\n')[0] + '<|im_end|>\n'
+    yield user, ()
+    discovery = ('catalog', 'describe')
+    yield desc, discovery
+    branches = {}
+    for kind, turn, body in variants:
+        suffix = turn + tool_response(body)
+        branches[kind] = suffix
+        yield desc + suffix, discovery + (kind,) * suffix.count(OBS_OPEN)
+    first, close, _ = branches['ambig_cand'].partition(OBS_CLOSE)
+    for child in ('one_read', 'zero_read'):
+        yield desc + first + close + branches[child], discovery + ('ambig_cand', child)
+
+
 def machine2_wire(schema, *, join=True):
     table, child, pk, num, txt = _calibration_schema(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])

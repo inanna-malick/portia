@@ -250,8 +250,22 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
         failures.append('unhooked bf16 forward not verified')
     if any(n != 0 for n in grazing.values()):
         failures.append('nonzero off-target boundary grazing')
-    if 'machine1' in machines and machines['machine1'].get('final_gqa_eyelid_active') is not True:
-        failures.append('Machine1 final eyelid missing; inspect candidate support/grazing')
+    if 'machine1' in machines:
+        metrics = machines['machine1']
+        if metrics.get('final_gqa_eyelid_active') is not True:
+            failures.append('Machine1 final eyelid missing; inspect candidate support/grazing')
+        if metrics.get('first_grazing_at'):
+            failures.append(f"Machine1 grazing: {metrics['first_grazing_at']}")
+        leak = metrics.get('off_target_act_max')
+        if type(leak) not in (int, float) or not 0 <= leak < .02:
+            failures.append(f"Machine1 off-target activation {leak} at {metrics.get('off_target_peak_at')}; require [0, 0.02)")
+        fractions = metrics.get('witness_retained_fractions')
+        for schema in CAL_JOIN_SYNTH_SCHEMAS:
+            for child in ('one_read', 'zero_read'):
+                trial = f'{schema[0]}/{child}'
+                value = fractions.get(trial) if isinstance(fractions, dict) else None
+                if type(value) not in (int, float) or not math.isfinite(value) or value < .25:
+                    failures.append(f'Machine1 {trial} retained fraction {value}; require >= 0.25 after native decay')
     if 'machine2' in machines:
         leak = machines['machine2'].get('off_target_read_act_max')
         if type(leak) not in (int, float) or not 0 <= leak < .02:

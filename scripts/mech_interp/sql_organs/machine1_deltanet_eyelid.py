@@ -1,7 +1,8 @@
 """Machine 1: DeltaNet memory, cardinality and the final GQA loop-echo eyelid."""
 from __future__ import annotations
 
-from typing import Any
+from contextlib import ExitStack
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -15,7 +16,32 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_wire, tool_response
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, OBS_CLOSE, OBS_OPEN, at_char, encoded_offsets, machine1_paths
+
+
+def _open_receiver(query, rows, forbidden):
+    """Minimum-norm correction to the projected query subject to all z half-spaces."""
+    rows = F.normalize(rows.double(), dim=1)
+    _, singular, right = torch.linalg.svd(forbidden.double(), full_matrices=False)
+    basis = right[singular > 1e-8 * singular.max()]
+    free = rows - (rows @ basis.T) @ basis
+    seed = _project_orth(query, basis).double()
+    gram = free @ free.T
+    if not len(rows) or not (gram.diag() > 1e-12).all():
+        raise ValueError('Machine1 selected z gate missing or excluded by receiver constraints')
+    slack = rows @ seed - 1
+    dual = torch.zeros_like(slack)
+    for _ in range(512):
+        for index in range(len(rows)):
+            step = torch.maximum(-dual[index], -slack[index] / gram[index, index])
+            dual[index] += step
+            slack += step * gram[index]
+        if slack.min() >= -1e-6 and not ((dual > 0) & (slack > 1e-6)).any():
+            break
+    vector = _project_orth(seed + free.T @ dual, basis, require_direction='Machine1 receiver')
+    if not (rows @ vector.double() > 0).all():
+        raise ValueError('Machine1 projected receiver cannot open every selected z gate')
+    return vector
 
 
 @torch.no_grad()
@@ -109,6 +135,7 @@ def build_cgs2_deltanet_nerve_vectors(
     recv_raw = torch.zeros(d, dtype=torch.float32)
     ambig_raw, zero_raw = torch.zeros_like(desc_raw), torch.zeros_like(desc_raw)
     key_lanes = {}
+    z_rows = []
 
     def signed_pull(offset, channels):
         rows = F.normalize(in_qkv[offset + channels], dim=1)
@@ -138,7 +165,7 @@ def build_cgs2_deltanet_nerve_vectors(
 
         j_read, j_ask, j_abs = map(value_channels, (v_read_vs_exit, v_ask_dir, v_abs_dir))
         value_union = torch.cat((j_read, j_ask, j_abs)).unique(sorted=True)
-        z_open_pull = F.normalize(in_z[h * d_v + value_union], dim=1).sum(dim=0)
+        z_rows.append(in_z[h * d_v + value_union])
 
         wb_unit = F.normalize(w_b[h], dim=0)
         wa_lock = -F.normalize(w_a[h], dim=0)  # α_t -> 1.0
@@ -146,7 +173,7 @@ def build_cgs2_deltanet_nerve_vectors(
         # DESCRIBE: graded β_desc (~0.42 so 2 DESCRIBEs accumulate) + V_unread write + α_t -> 1:
         desc_raw += 1.20 * k_pull + 1.25 * signed_pull(v_off, j_read) - 0.18 * wb_unit + 0.55 * wa_lock
         sel_raw += 1.65 * k_pull + 0.85 * wb_unit + 0.55 * wa_lock
-        recv_raw += 1.55 * q_pull + 1.55 * F.normalize(z_open_pull, dim=0)
+        recv_raw += q_pull
         for accum, keys, values in ((ambig_raw, c_ambig, j_ask), (zero_raw, c_zero, j_abs)):
             if values.numel():
                 accum.add_(1.35 * signed_pull(k_off, keys) + 2.35 * signed_pull(v_off, values) + 0.65 * wb_unit + 0.55 * wa_lock)
@@ -184,7 +211,8 @@ def build_cgs2_deltanet_nerve_vectors(
 
     u_desc = isolated_key(desc_raw, Q_base, 0, 'describe')
     u_sel = isolated_key(sel_raw, Q_sel, 0, 'one row')
-    u_recv = _project_orth(recv_raw, Q_base)
+    selected_z = torch.cat(z_rows)
+    u_recv = _open_receiver(recv_raw, selected_z, Q_base)
     Q_tx = Q_base[:max(0, d - 64)]
     vt_cgs2_leak = float((wv_mem_rows.float() @ u_sel).norm().item())
     vpin_leak = float((v_pin_basis.float() @ u_sel).norm().item()) if (v_pin_basis is not None and v_pin_basis.numel() > 0) else 0.0
@@ -192,6 +220,7 @@ def build_cgs2_deltanet_nerve_vectors(
         "u_desc": u_desc,
         "u_sel": u_sel,
         "u_recv": u_recv,
+        "receiver_constraints": (recv_raw, selected_z, Q_base),
         "u_ambig_tx": isolated_key(ambig_raw, Q_tx, 1, 'ambiguity'),
         "u_zero_tx": isolated_key(zero_raw, Q_tx, 2, 'zero rows'),
         "tx_forbidden_basis": Q_tx,
@@ -237,7 +266,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     V_top = _extract_top_vocab_basis(meta, tensors, d, top_k=96, model=model)
 
     nerve = build_cgs2_deltanet_nerve_vectors(model, tokenizer, dn_l, v_pin_basis=V_pin, forb_basis=V_top)
-    u_desc, u_sel, u_recv_raw = nerve["u_desc"], nerve["u_sel"], nerve["u_recv"]
+    u_desc, u_sel = nerve["u_desc"], nerve["u_sel"]
     M_modes, mode_rows = nerve["M_modes"], nerve["mode_rows"]
     u_zero_tx, u_ambig_tx = nerve["u_zero_tx"], nerve["u_ambig_tx"]
 
@@ -250,7 +279,8 @@ def compile_machine1_cgs2_and_cardinality_organ(
         F_recv = torch.cat([M_modes, V_top.double()], dim=0)
     _, S_fr, Vh_fr = torch.linalg.svd(F_recv, full_matrices=False)
     Q_frecv = Vh_fr[: min(int((S_fr > 1e-5 * float(S_fr[0].item())).sum().item()), d - 64)]
-    u_recv = _project_orth(u_recv_raw, Q_frecv)
+    query, selected_z, base_basis = nerve['receiver_constraints']
+    u_recv = _open_receiver(query, selected_z, torch.cat((base_basis, Q_frecv)))
     downstream_gate_leak = float((wg_dn_mat @ u_recv).abs().max().item()) if orient_dn_ents else 0.0
 
     def _fit_obs_diode(Xp: torch.Tensor, Xn_list: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -265,7 +295,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     wg_z, wu_z = _fit_obs_diode(Xp_zero, [Xp_desc, Xp_sel, Xp_ambig, Xn_int, catalog])
     wg_a, wu_a = _fit_obs_diode(Xp_ambig, [Xp_desc, Xp_sel, Xp_zero, Xn_int, catalog])
     wg_r, wu_r = solve_fisher_reverse_bias_slot_pair(
-        Xp_recv, [Xn_cold, Xn_int, catalog], Xb, [Xp_recv, Xn_int],
+        Xp_recv, [Xn_cold], Xb, [Xp_recv, Xn_cold],
         pos_weight=240.0, neg_weight=300.0, bg_weight=250.0, within_weight=35.0, pair_weight=0.0,
         lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
     )
@@ -360,7 +390,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "final_eyelid_candidate_grazing": eye_grazing,
         "final_eyelid_grazing_source": "keep-open rows from frozen harvest activations (not recaptured)",
         "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
-        "interior_neg_max": round(float(max((Xn_int @ wg_d).max().item(), (Xn_int @ wg_s).max().item(), (Xn_int @ wg_z).max().item(), (Xn_int @ wg_a).max().item(), (Xn_int @ wg_r).max().item())), 2),
+        "interior_neg_max": round(float(max((Xn_int @ gate).max().item() for gate in (wg_d, wg_s, wg_z, wg_a))), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
     }
     return str(up_l), toolobs_entries, orient_recv_entries, final_eyelid_entries, metrics
@@ -375,87 +405,234 @@ def _observation_grazing(classes, gates, interior):
 
 def _machine1_grazing(classes, gates, receiver, cold, interior, catalog):
     negatives = torch.cat((interior, catalog))
-    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver) + _count_grazing(negatives @ receiver)
+    return _observation_grazing(classes, gates, negatives) + _count_grazing(cold @ receiver)
 
 
-@torch.no_grad()
-def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv):
-    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer)
-    gates = [torch.tensor(entry['w_gate'][0]) for entry in obs]
-    receiver = torch.tensor(recv[0]['w_gate'][0])
-    return dict(off_target_boundary_grazing_count=_machine1_grazing(classes, gates, receiver, cold, interior, catalog),
-                catalog_negative_tokens=len(catalog), grazing_source='synthetic rows recaptured on assembled v5c manifest')
+class _Span(NamedTuple):
+    bank: str
+    role: str
+    start: int
+    stop: int
+    marker: int | None
 
 
-@torch.no_grad()
-def _capture_machine1_rows(model, tokenizer, manifest, layer):
-    classes = {name: [] for name in ('describe', 'one_read', 'zero', 'ambig_cand')}
-    recv, cold, interior, catalog, pins = [], [], [], [], []
-    captured = []
-    device = next(model.parameters()).device
-    def replay(chat, mounter):
-        spans = _segment_wire_text_into_spans(chat)
-        if ''.join(span.text for span in spans) != chat:
-            raise ValueError('Machine1 span segmentation changed the wire')
-        schedule, boundaries, ids = [], [], []
-        end_char = 0
-        for span in spans:
-            tokens, offsets = encoded_offsets(tokenizer, span.text)
-            end_char += len(span.text)
-            if span.span_role == 'tool_obs':
-                boundaries.append((span.text, len(ids), offsets, end_char))
-            schedule.append((span.requested_bank, span.span_role, tokens))
-            ids.extend(tokens)
-        proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
-        captured.clear()
-        proxy(input_ids=torch.tensor([ids], device=device), use_cache=True)
-        if len(captured) != 1 or captured[0].shape[1] != len(ids):
-            raise ValueError('Machine1 activation/token count mismatch')
-        return captured[0][0], boundaries
+def _token_schedule(tokenizer, chat):
+    spans = _segment_wire_text_into_spans(chat)
+    if ''.join(span.text for span in spans) != chat:
+        raise ValueError('Machine1 span segmentation changed the wire')
+    ids, offsets = encoded_offsets(tokenizer, chat)
+    schedule = []
+    start = char = 0
+    for index, span in enumerate(spans):
+        end = char + len(span.text)
+        stop = at_char(offsets, end - 1, 'span end', span.span_role) + 1
+        if span.span_role == 'payload' and spans[index + 1].span_role == 'close':
+            tag_completion = chat.index('>', end)
+            stop = at_char(offsets, tag_completion, 'tag completion', 'payload')
+        marker = None
+        if span.span_role == 'tool_obs':
+            if not span.text.startswith(OBS_OPEN) or not span.text.endswith(OBS_CLOSE):
+                raise ValueError('Machine1 incomplete observation span')
+            marker = at_char(offsets, end - len(OBS_CLOSE) + 1, 'observation close', 'tool_obs')
+        elif span.requested_bank == 'OrientTrunk':
+            if not span.text.startswith(TURN_OPEN_PREFILL):
+                raise ValueError('Machine1 missing decision prefix')
+            marker = at_char(offsets, char + len(TURN_OPEN_PREFILL) - 1, 'mode decision', 'orient')
+        if stop <= start or marker is not None and not start <= marker < stop:
+            raise ValueError(f'Machine1 invalid {span.span_role} token boundary: {start}:{stop}')
+        schedule.append(_Span(span.requested_bank, span.span_role, start, stop, marker))
+        start, char = stop, end
+    if start != len(ids):
+        raise ValueError('Machine1 incomplete token schedule')
+    return ids, schedule
 
-    def require_cache(_, args, output):
-        if getattr(output, 'past_key_values', None) is None:
+
+def _cached_replay(model, mounter, manifest, ids, spans, observe=None):
+    schedule = [(span.bank, span.role, ids[span.start:span.stop]) for span in spans]
+    proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
+    pending = iter(spans)
+    def after_span(_, args, output):
+        cache = getattr(output, 'past_key_values', None)
+        if cache is None:
             raise ValueError('Machine1 span replay requires a recurrent cache at every bank transition')
+        span = next(pending)
+        if observe is not None:
+            observe(span, cache)
+    with model.register_forward_hook(after_span):
+        proxy(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=True)
+    if next(pending, None) is not None:
+        raise ValueError('Machine1 incomplete cached replay')
 
-    hook = _get_layers(model)[layer].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach().float().cpu()))
-    cache_hook = model.register_forward_hook(require_cache)
-    try:
-        with CartridgeBankMounter(model, manifest) as mounter:
-            for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-                desc, variants = machine1_wire(idx, schema)
-                user = desc.split('<|im_end|>', 1)[0]
-                seq, _ = replay(user + '<|im_end|>\n' + TURN_OPEN_PREFILL, mounter)
-                cold.append(seq[-1]); interior.extend(seq[-8:-1])
-                pins.append(F.normalize(seq[3:max(4, len(tokenizer.encode(user, add_special_tokens=False)))].mean(dim=0), dim=0))
-                branches = {kind: (turn + tool_response(body), (kind,) * (1 + turn.count(OBS_OPEN)))
-                            for kind, turn, body in variants}
-                parent, parent_labels = branches['ambig_cand']
-                paths = [('', ()), *branches.values(),
-                         *((parent + branches[child][0], parent_labels + branches[child][1])
-                           for child in ('one_read', 'zero_read'))]
-                seen = set()
-                for suffix, labels in paths:
-                    chat = desc + suffix + TURN_OPEN_PREFILL
-                    seq, boundaries = replay(chat, mounter)
-                    (recv if labels else cold).append(seq[-1])
-                    for kind, (text, start, offsets, end_char) in zip(('catalog', 'describe', *labels), boundaries, strict=True):
-                        prefix = chat[:end_char]
-                        if prefix in seen:
-                            continue
-                        seen.add(prefix)
-                        if not text.startswith(OBS_OPEN) or not text.endswith(OBS_CLOSE):
-                            raise ValueError('Machine1 incomplete observation span')
-                        rows = seq[start:start + len(offsets)]
-                        if kind == 'catalog':
-                            catalog.extend(rows)
+
+@torch.no_grad()
+def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None):
+    names = ('describe', 'one_read', 'zero', 'ambig_cand')
+    groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
+    pins = []
+    captured = []
+    with CartridgeBankMounter(model, manifest) as mounter, _get_layers(model)[layer].mlp.register_forward_pre_hook(
+            lambda _, inp: captured.append(inp[0].detach().float().cpu())):
+        for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+            seen = set()
+            for path, labels in machine1_paths(idx, schema):
+                ids, spans = _token_schedule(tokenizer, path + TURN_OPEN_PREFILL)
+                captured.clear()
+                _cached_replay(model, mounter, manifest, ids, spans)
+                if len(captured) != 1 or captured[0].shape[1] != len(ids):
+                    raise ValueError('Machine1 activation/token count mismatch')
+                seq = captured[0][0]
+                if not labels:
+                    pins.append(F.normalize(seq[3:spans[0].stop - 2].mean(dim=0), dim=0))
+                count = 0
+                for span_index, span in enumerate(spans):
+                    if span.role == 'tool_obs':
+                        kind = labels[count]
+                        count += 1
+                    elif span.bank != 'OrientTrunk':
+                        continue
+                    for token in range(span.start, span.stop):
+                        if span.role == 'tool_obs':
+                            label = 'catalog' if kind == 'catalog' else 'interior'
+                            if kind != 'catalog' and token == span.marker:
+                                label = 'zero' if kind in ('zero_read', 'zero_write', 'rollback') else kind
                         else:
-                            close = at_char(offsets, len(text) - len(OBS_CLOSE) + 1, 'observation close', schema[0])
-                            label = 'zero' if kind in ('zero_read', 'zero_write', 'rollback') else kind
-                            classes[label].append(rows[close])
-                            interior.extend(rows[:close]); interior.extend(rows[close + 1:])
-    finally:
-        cache_hook.remove()
-        hook.remove()
-    if any(len(rows) < minimum for rows, minimum in zip(classes.values(), (4, 4, 6, 4))) or len(recv) < 8:
+                            label = 'recv' if count > 2 and token == span.marker else 'cold'
+                        prefix = tuple(ids[:token + 1])
+                        if (span.bank, prefix) in seen:
+                            continue
+                        seen.add((span.bank, prefix))
+                        groups[label].append(seq[token])
+                        if locations is not None:
+                            locations.setdefault(label, []).append(f'{schema[0]} {labels} {span.role}[{span_index}] token {token}')
+                if count != len(labels):
+                    raise ValueError('Machine1 observation labels do not match replay')
+    if any(len(groups[name]) < minimum for name, minimum in zip(names, (4, 4, 6, 4))) or len(groups['recv']) < 8:
         raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
-    return tuple(map(torch.stack, classes.values())), *map(torch.stack, (recv, cold, interior, catalog, pins))
+    return tuple(torch.stack(groups[name]) for name in names), *(torch.stack(groups[name]) for name in ('recv', 'cold', 'interior', 'catalog')), torch.stack(pins)
+
+
+def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype):
+    groups = dict(zip(('describe', 'one_read', 'zero', 'ambig_cand'), classes, strict=True))
+    groups.update(interior=interior, catalog=catalog)
+    maximum, grazes = 0., 0
+    peak_at = graze_at = None
+    for own, entry in zip(('describe', 'one_read', 'zero', 'ambig_cand', 'recv'), (*obs, *recv), strict=True):
+        gates, ups = (torch.tensor(entry[key], dtype=dtype) for key in ('w_gate', 'w_up'))
+        if not torch.equal(gates, gates[:1].expand_as(gates)):
+            raise ValueError(f'Machine1 {own} slot pair has different gates')
+        for label, rows in ({'cold': cold} if own == 'recv' else groups).items():
+            if label == own:
+                continue
+            inputs = rows.to(dtype)
+            logits = inputs @ gates.T
+            acts = (F.silu(logits) * (inputs @ ups.T)).float().abs().amax(dim=1)
+            if not torch.isfinite(acts).all():
+                raise ValueError(f'Machine1 nonfinite {own} activation: {locations[label][int((~acts.isfinite()).nonzero()[0])]}')
+            grazes += _count_grazing(logits[:, 0])
+            if graze_at is None:
+                hits = ((logits[:, 0] >= -3) & (logits[:, 0] <= .5)).nonzero()
+                if len(hits):
+                    graze_at = f'{own} on {locations[label][int(hits[0])]}'
+            peak, index = acts.max(dim=0)
+            if peak_at is None or peak > maximum:
+                maximum, peak_at = peak.item(), f'{own} on {locations[label][int(index)]}'
+    return dict(off_target_boundary_grazing_count=grazes, off_target_act_max=maximum,
+                off_target_peak_at=peak_at, first_grazing_at=graze_at)
+
+
+class _ParentSlotAblation:
+    """Use the same static banks except during the first ambiguity observation."""
+
+    def __init__(self, mounter, deployed, ablated):
+        self.mounter, self.deployed, self.ablated = mounter, deployed, ablated
+        self.observations = 0
+        self.in_parent = False
+
+    def mount(self, bank):
+        if bank == 'Prefill:ToolObs':
+            self.observations += 1
+        parent = bank == 'Prefill:ToolObs' and self.observations == 3
+        if parent != self.in_parent:
+            self.mounter.mount(self.ablated if parent else self.deployed)
+            self.in_parent = parent
+        self.mounter.mount(bank)
+
+
+def _retained_fraction(parent, child, log_decay):
+    """Signed projection of the surviving causal contrast onto the parent contrast."""
+    energy = parent.square().sum(dim=(-2, -1))
+    reference = energy @ log_decay.exp()
+    if not reference.isfinite() or reference <= 0:
+        raise ValueError('missing parent ambiguity witness or native decay reference')
+    value = (parent * child).sum() / reference
+    if not value.isfinite():
+        raise ValueError('nonfinite child witness projection')
+    return value.item()
+
+
+def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot):
+    """Read actual parent/child recurrent caches in deployed and parent-only slot-ablation arms."""
+    bank = 'Prefill:ToolObs'
+    layers = manifest['banks'][bank]
+    entries = layers[str(layer)]
+    keep = [entry for entry in entries if entry['slot_lo'] != ambiguity_slot]
+    if len(entries) - len(keep) != 1 or not heads:
+        raise ValueError('Machine1 witness needs one placed ambiguity slot and selected memory heads')
+    ablated = dict(manifest, banks=manifest['banks'] | {bank: layers | {str(layer): keep}})
+    dn = _get_layers(model)[layer + 1].linear_attn
+    trials = {}
+    for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+        for path, labels in machine1_paths(idx, schema):
+            if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
+                continue
+            ids, spans = _token_schedule(tokenizer, path)
+            observations = [span for span in spans if span.role == 'tool_obs']
+            parent, child = observations[-2:]
+            trials[schema[0], labels[-1]] = ids, spans, parent, child
+    snapshots = {}
+    for arm in ('deployed', 'ablated', 'native'):
+        config = {'banks': {}} if arm == 'native' else manifest
+        with CartridgeBankMounter(model, config) as mounter:
+            for trial, (ids, spans, parent, child) in trials.items():
+                states, decay = [], []
+                mounted = _ParentSlotAblation(mounter, manifest, ablated) if arm == 'ablated' else mounter
+                def observe(span, cache):
+                    if arm != 'native' and span in (parent, child):
+                        state = cache.get_recurrent_state(layer + 1, state_idx=0)
+                        states.append(state[0, heads].detach().cpu().double().clone())
+                def native_decay(_, args, output):
+                    decay.append((-dn.A_log[heads].float().exp() * F.softplus(output[0, :, heads].float() + dn.dt_bias[heads])).detach().cpu().double())
+                with ExitStack() as stack:
+                    if arm == 'native':
+                        stack.enter_context(dn.in_proj_a.register_forward_hook(native_decay))
+                    _cached_replay(model, mounted, config, ids, spans, observe)
+                if arm == 'native':
+                    logs = torch.cat(decay)
+                    if len(logs) != len(ids):
+                        raise ValueError(f'Machine1 native decay/token mismatch: {trial}')
+                    snapshots[arm, trial] = logs[parent.stop:child.stop].sum(dim=0)
+                else:
+                    if len(states) != 2 or arm == 'ablated' and mounted.observations != 4:
+                        raise ValueError(f'Machine1 incomplete witness capture: {trial}')
+                    snapshots[arm, trial] = torch.stack(states)
+    fractions = {}
+    for trial in trials:
+        parent, child = snapshots['deployed', trial] - snapshots['ablated', trial]
+        try:
+            fractions['/'.join(trial)] = _retained_fraction(parent, child, snapshots['native', trial])
+        except ValueError as err:
+            raise ValueError(f'Machine1 {trial}: {err}') from err
+    return fractions
+
+
+@torch.no_grad()
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, heads):
+    if not {'OrientTrunk', 'Prefill:ToolObs'} <= manifest['banks'].keys():
+        raise ValueError('Machine1 recapture requires both deployed banks')
+    locations = {}
+    classes, _, cold, interior, catalog, _ = _capture_machine1_rows(model, tokenizer, manifest, layer, locations=locations)
+    mlp = _get_layers(model)[layer].mlp
+    dtype = mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
+    scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype)
+    return dict(**scores, catalog_negative_tokens=len(catalog), grazing_source='cached replay on assembled manifest',
+                witness_retained_fractions=_witness_retention(model, tokenizer, manifest, layer, heads, obs[3]['slot_lo']))

@@ -32,7 +32,7 @@ def _guarded_carry_gate(rule, gate, positives, negatives, carry):
     rows = carry.double()
     perp = rows - (rows @ centroid).unsqueeze(1) * centroid
     _, singular, right = torch.linalg.svd(perp, full_matrices=False)
-    cutoff = max(1e-4 * singular[0].item(), torch.finfo(perp.dtype).eps * max(perp.shape) * rows.norm().item())
+    cutoff = max(1e-4 * singular[0].item(), torch.finfo(carry.dtype).eps * max(perp.shape) * rows.norm().item())
     basis = right[singular > cutoff]
     if not basis.numel():
         return gate
@@ -292,7 +292,7 @@ class _SolveRouter:
             w["rule_id"]: w for w in (self.ribbon_plan.get("wires") or [])
         }
         orth_rank = max(0, int(self.router_plan.get("prior_turn_carryover_orth_rank", 0)))
-        V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float32)
+        V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float64)
         post_mut_delta: Optional[torch.Tensor] = None
         if orth_rank > 0 and self.d >= 128:
             first_ep_by_traj: Dict[int, int] = {}
@@ -326,7 +326,7 @@ class _SolveRouter:
                 _, S_c, Vh_c = _pkg.torch.linalg.svd(D_carry, full_matrices=False)
                 keep_c = min(orth_rank, int((S_c > 1e-4 * float(S_c[0].item())).sum().item()))
                 if keep_c > 0:
-                    V_carry = Vh_c[:keep_c].float()
+                    V_carry = Vh_c[:keep_c]
             if mut_shifts:
                 post_mut_delta = _pkg.torch.stack(mut_shifts, dim=0).mean(dim=0)
 

@@ -128,10 +128,10 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     assert!(p_2b.payload_diodes.readonly_plan_step0_diode.is_some());
     assert!(p_4b.step_zero_obligation_diodes.is_empty());
     assert!(p_4b.step_zero_induction_ledges.is_empty());
-    assert!(p_4b.payload_diodes.readonly_plan_step0_diode.is_none());
+    assert!(p_4b.payload_diodes.readonly_plan_step0_diode.is_some());
     assert!(p_9b.step_zero_obligation_diodes.is_empty());
     assert!(p_9b.step_zero_induction_ledges.is_empty());
-    assert!(p_9b.payload_diodes.readonly_plan_step0_diode.is_none());
+    assert!(p_9b.payload_diodes.readonly_plan_step0_diode.is_some());
 
     // JSON round-trip and call-to-call byte determinism:
     let json = serde_json::to_string(&p_2b).expect("serialize plan");
