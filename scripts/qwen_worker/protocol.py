@@ -180,7 +180,6 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         return resp
     if op == "sample_token":
         layers, legacy_single, cap_res = _resolve_capture_layers(req)
-        top_ids = top_fn(top_k)
         tid, piece = engine.sample_token(
             req.get("bank", "Base"),
             req.get("pen", "PayloadPen"),
@@ -189,9 +188,10 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             req.get("grammar_spec"),
             temperature=req.get("temperature"),
             top_p=req.get("top_p"),
+            capture_layers=layers,
+            capture_residual=cap_res,
         )
-        if not top_ids:
-            top_ids = top_fn(top_k)
+        top_ids = top_fn(top_k)
         resp = {
             "status": "sampled_token",
             "token_id": int(tid),

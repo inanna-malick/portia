@@ -645,7 +645,7 @@ fn emit_per_table_write_dml_rules(
                 if let Some((ref bool_term_name, ref bool_term_def)) = part.bool_term {
                     let _ = writeln!(
                         out,
-                        "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}expr K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}bool_assign_expr ( \",\" {wp}bool_assign_expr )+ \")\" )"
+                        "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}arg1_value K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}arg1_bool ( \",\" {wp}arg1_bool )+ \")\" )"
                     );
                     assign_branches.push(format!("{bool_term_name} \"=\" {wp}bool_assign_expr"));
                     terminal_defs.push(bool_term_def.clone());

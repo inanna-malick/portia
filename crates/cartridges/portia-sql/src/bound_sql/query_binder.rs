@@ -49,7 +49,7 @@ impl<'a> QueryBinder<'a> {
     pub(super) fn new(dialect: SqlDialectKind, schemas: Option<&'a [TableSchema]>) -> Self {
         Self {
             dialect,
-            schemas: schemas.filter(|s| !s.is_empty()),
+            schemas,
             cte_defs: Vec::new(),
             cte_output_cols: Vec::new(),
         }

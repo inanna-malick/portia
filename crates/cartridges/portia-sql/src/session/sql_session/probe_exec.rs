@@ -104,20 +104,25 @@ impl LiveSqlSessionDriver {
                     payload,
                     || self.with_epistemic_cartridge(|cart| cart.cursor_result_bounds())?,
                 );
+                let version = self.db_version();
+                let current_read = self
+                    .task
+                    .last_read
+                    .as_ref()
+                    .filter(|read| read.db_version == version);
                 let result = match commit {
                     Ok(ResultWireCommit::Explicit(res)) => res,
-                    Ok(ResultWireCommit::ReturnEmpty { summary }) => portia_sql_types::ResultPayload {
-                        verified_sql: self.task.last_read.as_ref().and_then(|read| read.sql.clone()),
-                        rows: Vec::new(),
-                        summary,
-                    },
+                    Ok(ResultWireCommit::ReturnEmpty { summary }) => {
+                        portia_sql_types::ResultPayload {
+                            verified_sql: current_read.and_then(|read| read.sql.clone()),
+                            rows: Vec::new(),
+                            summary,
+                        }
+                    }
                     Ok(ResultWireCommit::ReturnRows { summary }) => {
-                        let Some(snapshot) = self
-                            .task
-                            .last_read
-                            .as_ref()
-                            .filter(|s| !s.completeness.is_aborted_before_first_row() && !s.rows.is_empty())
-                        else {
+                        let Some(snapshot) = current_read.filter(|s| {
+                            !s.completeness.is_aborted_before_first_row() && !s.rows.is_empty()
+                        }) else {
                             return self.fail_obs(
                                 event_id,
                                 mode,

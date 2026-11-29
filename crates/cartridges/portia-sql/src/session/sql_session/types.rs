@@ -63,6 +63,7 @@ impl DriverInterruptHandle {
 /// paired with its 4-state [`ReadCompleteness`] witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPreviewSnapshot {
+    pub db_version: u64,
     pub sql: Option<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
@@ -73,6 +74,7 @@ pub struct ReadPreviewSnapshot {
 impl Default for ReadPreviewSnapshot {
     fn default() -> Self {
         Self {
+            db_version: 0,
             sql: None,
             columns: Vec::new(),
             rows: Vec::new(),
@@ -91,7 +93,6 @@ impl Default for ReadPreviewSnapshot {
 pub struct SessionDbWriteLedger {
     pub session_writes_committed: u64,
     pub pending_write_verifications: Vec<BTreeSet<TableName>>,
-    pub unverified_mutated_tables: BTreeSet<TableName>,
 }
 
 impl SessionDbWriteLedger {
@@ -103,8 +104,6 @@ impl SessionDbWriteLedger {
     pub fn record_committed_write(&mut self, verification_clause: BTreeSet<TableName>) {
         self.session_writes_committed += 1;
         if !verification_clause.is_empty() {
-            self.unverified_mutated_tables
-                .extend(verification_clause.iter().cloned());
             self.pending_write_verifications.push(verification_clause);
         }
     }
@@ -112,9 +111,6 @@ impl SessionDbWriteLedger {
     pub fn discharge_verified_tables(&mut self, phys_keys: &BTreeSet<TableName>) {
         self.pending_write_verifications
             .retain(|clause| clause.is_disjoint(phys_keys));
-        for key in phys_keys {
-            self.unverified_mutated_tables.remove(key);
-        }
     }
 }
 
@@ -305,6 +301,9 @@ impl TaskEpistemicState {
             unchanged_repeat_read_exhausted: window.is_some_and(|obs| obs.unchanged_repeat_read),
             epoch_relations_saturated: window.is_some_and(|obs| obs.nonverify_reads.len() >= threshold),
             prior_read: match (self.prior_read, &self.last_read) {
+                (_, Some(snap)) if version.is_some_and(|epoch| epoch != snap.db_version) => {
+                    PriorReadState::Unread
+                }
                 (PriorReadState::Unread, Some(snap)) => {
                     PriorReadState::Unread.record_read(snap.completeness)
                 }

@@ -71,12 +71,17 @@ subq_sc_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t2 )?
 subq_sc_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t3 )?
 subq_sc_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )?
 
-insert_func_call : INSERT_FUNC_OPEN insert_any_val ( "," insert_any_val )* ")"
-insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_any_val K_AS type_name ")"
+arg_arith_op : "*" | "/" | "%" | "+" | "-" | "||"
+insert_arg0_atom : literal_value | "(" insert_arg0 ")"
+insert_arg0 : ( "-" | "+" )? insert_arg0_atom ( arg_arith_op insert_arg0_atom )*
+insert_arg1_atom : literal_value | "(" insert_arg1 ")" | INSERT_FUNC_OPEN insert_arg0 ( "," insert_arg0 )* ")" | CAST_OPEN insert_arg0 K_AS type_name ")"
+insert_arg1 : ( "-" | "+" )? insert_arg1_atom ( arg_arith_op insert_arg1_atom )*
+insert_func_call : INSERT_FUNC_OPEN insert_arg1 ( "," insert_arg1 )* ")"
+insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_arg1 K_AS type_name ")"
 insert_num_val	: ( "-" | "+" )? insert_num_atom ( ( "*" | "/" | "%" | "+" | "-" ) insert_num_atom )*
 insert_any_atom	: STRING_LITERAL | insert_num_atom
 insert_any_val	: ( "-" | "+" )? insert_any_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) insert_any_atom )*
-insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CAST_OPEN insert_any_val K_AS "BOOLEAN"i ")"
+insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CAST_OPEN insert_arg1 K_AS "BOOLEAN"i ")"
 
 table_or_subquery : table_name
 
@@ -119,7 +124,9 @@ EXISTS_OPEN		: /(?-u:(?:exists|EXISTS))(?: |\n)?\(/
 
 K_ALL			: /(?-u:(?:all|ALL))[ \n]+/
 K_AND			: /[ \n]+(?-u:(?:and|AND))[ \n]+/
-K_AS			: /[ \n]+(?-u:(?:as|AS))[ \n]+/
+AS_HEAD                 : /[ \n]+(?-u:as|AS)/
+K_AS                    : AS_HEAD /[ \n]/
+CTE_AS_OPEN             : AS_HEAD /[ \n]*\(/
 K_ASC			: /[ \n]+(?-u:(?:asc|ASC))/
 BETWEEN_OP		: /[ \n]+(?-u:(?:(?:not[ \n]+)?between|(?:NOT[ \n]+)?BETWEEN))[ \n]+/
 K_BY			: /(?-u:(?:by|BY))[ \n]+/

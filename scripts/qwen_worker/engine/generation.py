@@ -93,6 +93,7 @@ class _TokenGeneration:
                         if not forward_ids:
                             slot.past_key_values = pkv_base
                             slot.last_logits = last_pre_logits
+                            slot.last_captured_layers.clear()
                             slot.last_logits_bank = self.active_bank
                             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
                             slot.rope_deltas = self._read_model_rope_deltas()
@@ -111,6 +112,7 @@ class _TokenGeneration:
                     logits_to_keep=1,
                 )
             slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+            slot.last_captured_layers.clear()
             slot.last_logits_bank = self.active_bank
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
             slot.rope_deltas = self._read_model_rope_deltas()
@@ -179,18 +181,17 @@ class _TokenGeneration:
         self._write_model_rope_deltas(None)
         slot.rope_deltas = None
 
-    def _ensure_bitmask_buffer(self, vocab_sz: int, dev: Any, natural_limit: int | None = None) -> PinnedGpuBitmaskBuffer:
-        eff_limit = max(int(vocab_sz), int(natural_limit or vocab_sz))
+    def _ensure_bitmask_buffer(self, vocab_sz: int, dev: Any) -> PinnedGpuBitmaskBuffer:
         buf = self.__dict__.get("_bitmask_buffer")
         if (
             not isinstance(buf, _pkg.PinnedGpuBitmaskBuffer)
             or buf.vocab_size != int(vocab_sz)
-            or buf.natural_vocab_limit < eff_limit
+            or buf.natural_vocab_limit != vocab_sz
         ):
             buf = _pkg.PinnedGpuBitmaskBuffer(
                 vocab_size=int(vocab_sz),
                 device=dev,
-                natural_vocab_limit=eff_limit,
+                natural_vocab_limit=vocab_sz,
             )
             self.__dict__["_bitmask_buffer"] = buf
         return buf
@@ -200,20 +201,37 @@ class _TokenGeneration:
         cpu_mask, gpu_mask = buf._ensure_buffers(int(vocab_sz), dev)
         return cpu_mask[0:1], (gpu_mask[0:1] if gpu_mask is not None else None)
 
-    def _apply_ll_bitmask(self, matcher: Any, logits: Any) -> Any:
+    def _check_ll_matcher(self, matcher: Any, operation: str) -> None:
+        if matcher.is_error():
+            slot = self._current_slot()
+            slot.active_ll_matcher = None
+            slot.utf8_decoder.reset()
+            raise RuntimeError(f"llguidance matcher error during {operation}: {matcher.get_error()}")
+
+    def _apply_ll_bitmask(self, matcher: Any, logits: Any, *, legal_stop_token_ids: tuple[int, ...] = ()) -> Any:
         if _pkg.llguidance is None:
             raise RuntimeError("llguidance is required when active_ll_matcher is mounted")
+        self._check_ll_matcher(matcher, "bitmask")
         ll_tok = self._ensure_ll_tokenizer()
-        vocab_sz = int(getattr(ll_tok, "vocab_size", logits.shape[-1]))
-        buf = self._ensure_bitmask_buffer(vocab_sz, logits.device, natural_limit=max(vocab_sz, int(logits.shape[-1])))
-        dev_type = getattr(logits.device, "type", "cpu")
-        if dev_type == "cuda":
-            try:
-                return buf.apply_matcher_mask_inplace(matcher, logits, legal_stop_token_ids=())
-            except (NotImplementedError, RuntimeError):
-                pass
-        logits_cpu = logits.detach().to("cpu", dtype=self.torch.float32).clone()
-        return buf.apply_matcher_mask_inplace(matcher, logits_cpu, legal_stop_token_ids=())
+        vocab_sz = int(ll_tok.vocab_size)
+        limit = min(vocab_sz, len(self.tokenizer))
+        buf = self._ensure_bitmask_buffer(vocab_sz, logits.device)
+        if logits.device.type != "cuda":
+            logits = logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        try:
+            masked = buf.apply_matcher_mask_inplace(matcher, logits, legal_stop_token_ids=legal_stop_token_ids)
+        finally:
+            self._check_ll_matcher(matcher, "bitmask")
+        special = set(getattr(self.tokenizer, "all_special_ids", ())) | {ll_tok.eos_token}
+        blocked = [tid for tid in special.difference(legal_stop_token_ids) if 0 <= tid < masked.numel()]
+        masked[blocked] = float("-inf")
+        stops = {tid: masked[tid].clone() for tid in legal_stop_token_ids if limit <= tid < masked.numel()}
+        masked[limit:] = float("-inf")
+        for tid, value in stops.items():
+            masked[tid] = value
+        if not self.torch.isfinite(masked).any().item():
+            raise RuntimeError("llguidance bitmask has no finite legal token before span delimiter")
+        return masked
 
     def refresh_slot_last_logits(
         self,
@@ -269,6 +287,7 @@ class _TokenGeneration:
                 pkv_full, last_logits = self._replay_coalesced_bank_runs(coalesced_all)
                 slot.past_key_values = pkv_full
                 slot.last_logits = last_logits
+                slot.last_captured_layers.clear()
                 slot.last_logits_bank = self.active_bank
                 slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
                 slot.rope_deltas = self._read_model_rope_deltas()
@@ -308,6 +327,7 @@ class _TokenGeneration:
                 )
             slot.past_key_values = out.past_key_values
             slot.last_logits = out.logits[0, -1, :]
+            slot.last_captured_layers.clear()
             eff_label = effective_logits_bank if effective_logits_bank is not None else self.active_bank
             slot.last_logits_bank = eff_label
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
@@ -329,6 +349,8 @@ class _TokenGeneration:
         temperature: float | None = None,
         top_p: float | None = None,
         min_p: float | None = None,
+        capture_layers: list[int] | None = None,
+        capture_residual: bool = False,
     ) -> tuple[int, str]:
         del _pen
         _, active_id = self._ensure_kv_slot_table()
@@ -338,8 +360,18 @@ class _TokenGeneration:
         if (
             slot.last_logits is None
             or getattr(slot, "last_logits_bank", "Base") != resolved_bank
+            or any(
+                str(layer) not in slot.last_captured_layers
+                or (capture_residual and "residual" not in slot.last_captured_layers[str(layer)])
+                for layer in capture_layers or ()
+            )
         ) and slot.session_token_ids:
-            self.refresh_slot_last_logits(resolved_bank)
+            if capture_layers:
+                self.capture_layers_during(
+                    capture_layers, capture_residual, lambda: self.refresh_slot_last_logits(resolved_bank)
+                )
+            else:
+                self.refresh_slot_last_logits(resolved_bank)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
         bank_key = _pkg.normalize_bank_key(bank)
@@ -378,7 +410,9 @@ class _TokenGeneration:
         )
 
         if matcher is not None:
-            if not matcher.consume_token(next_tid):
+            consumed = matcher.consume_token(next_tid)
+            self._check_ll_matcher(matcher, "consume_token")
+            if not consumed:
                 err, slot.active_ll_matcher = matcher.get_error(), None
                 slot.utf8_decoder.reset()
                 raise RuntimeError(

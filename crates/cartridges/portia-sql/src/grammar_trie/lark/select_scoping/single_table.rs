@@ -87,6 +87,7 @@ pub(super) fn emit_single_table_select_rules(
     out: &mut String,
     rel_specs: &[CompiledReadRelationSpec],
     dialect: crate::SqlDialectKind,
+    share_projection: bool,
 ) {
     let n_rels = rel_specs.len();
     let mut allowed_indices: Vec<usize> = (0..n_rels)
@@ -290,9 +291,21 @@ pub(super) fn emit_single_table_select_rules(
             "sc_result_column",
             "agg_res_col",
             "result_column",
-            "w5_f_sc_ord",
-            "w5_f_agg_ord",
-            "w5_f_grp_ord",
+            if share_projection {
+                "( w5_f_sc_ord | jn_f_sc_ord )"
+            } else {
+                "w5_f_sc_ord"
+            },
+            if share_projection {
+                "( w5_f_agg_ord | jn_f_agg_ord )"
+            } else {
+                "w5_f_agg_ord"
+            },
+            if share_projection {
+                "( w5_f_grp_ord | jn_f_grp_ord )"
+            } else {
+                "w5_f_grp_ord"
+            },
         );
         emit_single_head_mealy_select(
             out,
@@ -301,9 +314,21 @@ pub(super) fn emit_single_table_select_rules(
             "sc_result_column",
             "agg_res_col",
             "result_column",
-            "w5_f_sc_core",
-            "w5_f_agg_core",
-            "w5_f_grp_core",
+            if share_projection {
+                "( w5_f_sc_core | jn_f_sc_core )"
+            } else {
+                "w5_f_sc_core"
+            },
+            if share_projection {
+                "( w5_f_agg_core | jn_f_agg_core )"
+            } else {
+                "w5_f_agg_core"
+            },
+            if share_projection {
+                "( w5_f_grp_core | jn_f_grp_core )"
+            } else {
+                "w5_f_grp_core"
+            },
         );
     }
     for &i in &allowed_indices {

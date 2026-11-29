@@ -33,6 +33,30 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
+fn empty_catalog_validates_table_lookups_but_none_skips_validation() {
+    for dialect in SqlDialectKind::ALL {
+        for sql in [
+            "SELECT id FROM missing",
+            "INSERT INTO missing(id) VALUES (1)",
+            "DESCRIBE missing",
+        ] {
+            assert!(
+                bind_sql_for_dialect(sql, dialect, None).is_ok(),
+                "{dialect:?}: {sql}"
+            );
+            assert!(
+                matches!(
+                    bind_sql_for_dialect(sql, dialect, Some(&[])),
+                    Err(SqlBindError::Schema(_))
+                ),
+                "{dialect:?}: {sql}"
+            );
+        }
+        assert!(bind_sql_for_dialect("SELECT 1", dialect, Some(&[])).is_ok());
+    }
+}
+
+#[test]
 fn show_tables_options_are_ordered_typed_and_bounded() {
     for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         assert_eq!(parse_normalized_probe_command_typed_for_dialect("show tables like 'Bob''s_%' limit 40 offset 100000;", dialect).unwrap(),

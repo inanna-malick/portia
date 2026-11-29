@@ -2,7 +2,9 @@
 //! grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
 use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState};
+use crate::backend::SqliteEpochProbe;
 use crate::engine::{scalar_from_wire_json, SqlRow};
+use crate::schema::TableSchema;
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
     compile_epistemic_span_grammar_with_tier, CatalogDiscovery, EpistemicSqlGrammarCartridge,
@@ -10,14 +12,13 @@ use crate::{
 };
 use anyhow::Result;
 use portia_core::{LegalModeSet, Mode, WriteConfirmState};
-use crate::schema::TableSchema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedCatalogMetadata {
     pub(super) db_version: u64,
-    pub(super) schema_version: Option<i64>,
+    pub(super) schema_version: SqliteEpochProbe,
     pub(super) schemas: Vec<TableSchemaInfo>,
 }
 
@@ -55,40 +56,30 @@ impl LiveSqlSessionDriver {
             let tbl = self.dialect_table_name(sc.table_name.clone());
             self.table_versions.insert(tbl, 0);
         }
-        self.last_sqlite_data_version = self.backend.sqlite_data_version().unwrap_or(0);
+        self.last_sqlite_data_version = self.backend.sqlite_data_version();
         self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
         self.store_catalog_metadata_cache(self.db_version, schemas);
         Ok(())
     }
 
     pub fn sync_external_mutations(&mut self) -> bool {
-        let Some(current_dv) = self.backend.sqlite_data_version() else {
-            return false;
-        };
+        let current_dv = self.backend.sqlite_data_version();
         let current_fc = self.backend.sqlite_file_change_counter();
-        let dv_changed = current_dv != self.last_sqlite_data_version;
-        let fc_changed = match (self.last_sqlite_file_change_counter, current_fc) {
-            (Some(prev_fc), Some(cur_fc)) => prev_fc != cur_fc,
-            (None, _) | (Some(_), None) => false,
-        };
-        if dv_changed || fc_changed {
-            let dv_delta = if current_dv > self.last_sqlite_data_version {
-                (current_dv - self.last_sqlite_data_version) as u64
-            } else if dv_changed {
-                1
-            } else {
-                0
-            };
-            let fc_delta = match (self.last_sqlite_file_change_counter, current_fc) {
-                (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
-                (Some(_), Some(_)) => u64::from(fc_changed),
-                (None, _) | (Some(_), None) => 0,
-            };
-            let delta = dv_delta.max(fc_delta).max(1);
+        let delta = self.external_epoch_delta(current_dv, current_fc);
+        if current_dv != SqliteEpochProbe::ProbeError {
             self.last_sqlite_data_version = current_dv;
+        } else {
+            self.invalidate_catalog_metadata_cache();
+        }
+        if current_fc.is_some() {
             self.last_sqlite_file_change_counter = current_fc;
+        }
+        if delta > 0 {
             self.db_version += delta;
             self.task.observations.roll_to(self.db_version);
+            self.task.last_read = None;
+            self.task.prior_read = portia_core::PriorReadState::Unread;
+            self.session_last_read = None;
             if let Ok(schemas) = self.backend.discover_schemas_metadata() {
                 for sc in &schemas {
                     let tbl = self.dialect_table_name(sc.table_name.clone());
@@ -110,6 +101,9 @@ impl LiveSqlSessionDriver {
 
     pub fn begin_new_task(&mut self) {
         self.sync_external_mutations();
+        if self.backend.dialect() != crate::SqlDialectKind::Sqlite {
+            self.invalidate_catalog_metadata_cache();
+        }
         self.task = TaskEpistemicState::default();
     }
 
@@ -165,9 +159,7 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn session_last_read_rows(&self) -> &[Vec<serde_json::Value>] {
-        self.session_last_read
-            .as_ref()
-            .map_or(&[], |s| s.rows.as_slice())
+        self.session_last_read().map_or(&[], |s| s.rows.as_slice())
     }
 
     #[must_use]
@@ -270,22 +262,27 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn db_version(&self) -> u64 {
-        let dv_pending = match self.backend.sqlite_data_version() {
-            Some(current_dv) if current_dv > self.last_sqlite_data_version => {
-                (current_dv - self.last_sqlite_data_version) as u64
+        self.db_version
+            + self.external_epoch_delta(
+                self.backend.sqlite_data_version(),
+                self.backend.sqlite_file_change_counter(),
+            )
+    }
+
+    fn external_epoch_delta(&self, data: SqliteEpochProbe, counter: Option<u32>) -> u64 {
+        let dv_pending = match (self.last_sqlite_data_version, data) {
+            (SqliteEpochProbe::Valid(prev), SqliteEpochProbe::Valid(now)) if now != prev => {
+                now.saturating_sub(prev).max(1)
             }
-            Some(current_dv) if current_dv != self.last_sqlite_data_version => 1,
-            Some(_) | None => 0,
+            (SqliteEpochProbe::ProbeError, SqliteEpochProbe::Valid(_)) => 1,
+            _ => 0,
         };
-        let fc_pending = match (
-            self.last_sqlite_file_change_counter,
-            self.backend.sqlite_file_change_counter(),
-        ) {
+        let fc_pending = match (self.last_sqlite_file_change_counter, counter) {
             (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
             (Some(prev_fc), Some(cur_fc)) if cur_fc != prev_fc => 1,
             (Some(_), Some(_)) | (None, _) | (Some(_), None) => 0,
         };
-        self.db_version + dv_pending.max(fc_pending)
+        dv_pending.max(fc_pending)
     }
 
     /// Inspect rows across all user tables without changing epistemic state.
@@ -332,18 +329,25 @@ impl LiveSqlSessionDriver {
     /// Inspect table and column metadata with `row_count: 0` and **zero** row-count queries,
     /// served from the `(db_version, PRAGMA schema_version)` turn cache when unchanged.
     pub fn inspect_schema_metadata(&self) -> Result<Vec<TableSchemaInfo>> {
-        let active_ver = self.db_version();
+        let data = self.backend.sqlite_data_version();
+        let active_ver = self.db_version
+            + self.external_epoch_delta(data, self.backend.sqlite_file_change_counter());
         let schema_ver = self.backend.sqlite_schema_version();
+        let cacheable =
+            data != SqliteEpochProbe::ProbeError && schema_ver != SqliteEpochProbe::ProbeError;
         if let Ok(guard) = self.catalog_metadata_cache.lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.db_version == active_ver && cached.schema_version == schema_ver {
+                if cacheable
+                    && cached.db_version == active_ver
+                    && cached.schema_version == schema_ver
+                {
                     return Ok(cached.schemas.clone());
                 }
             }
         }
         let schemas = self.backend.discover_schemas_metadata()?;
         if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
-            *guard = Some(CachedCatalogMetadata {
+            *guard = cacheable.then(|| CachedCatalogMetadata {
                 db_version: active_ver,
                 schema_version: schema_ver,
                 schemas: schemas.clone(),

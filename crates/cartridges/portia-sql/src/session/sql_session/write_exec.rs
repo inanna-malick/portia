@@ -160,8 +160,10 @@ impl LiveSqlSessionDriver {
         match write_res {
             Ok(outcome) => {
                 let affected = outcome.rows_affected;
-                if let Some(dv) = self.backend.sqlite_data_version() {
-                    self.last_sqlite_data_version = dv;
+                if let probe @ crate::backend::SqliteEpochProbe::Valid(_) =
+                    self.backend.sqlite_data_version()
+                {
+                    self.last_sqlite_data_version = probe;
                 }
                 self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
                 let target_in_active_schema = target_ref.schema.as_deref().is_none_or(|s| {

@@ -362,6 +362,7 @@ where
 }
 
 pub use crate::engine::QualifiedTableRef;
+pub use connection::sqlite_epoch::SqliteEpochProbe;
 pub use connection::{
     clone_sqlite_via_sqlx_or_backup, redact_db_url_credentials, scrub_db_url_error, DbAccessMode,
     DbTarget, RedactedDbDisplay, SqlDialectKind,

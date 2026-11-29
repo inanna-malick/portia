@@ -180,6 +180,30 @@ pub(super) fn compile_read_relation_specs(
     let mut qual_bool_branches = Vec::new();
     let mut qual_any_branches = Vec::new();
 
+    let lexical_qualifiers = dedup_schemas.len() > super::MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
+        && {
+            let names: BTreeSet<_> = dedup_schemas
+                .iter()
+                .map(|schema| column_homonym_key(schema.table_name.trim(), dialect))
+                .collect();
+            dedup_schemas.iter().all(|schema| {
+                !schema.columns.is_empty()
+                    && schema
+                        .columns
+                        .iter()
+                        .all(|col| !names.contains(&column_homonym_key(col.name.trim(), dialect)))
+            })
+        };
+    let dot = if lexical_qualifiers {
+        r"/[ \n]*\.[ \n]*/"
+    } else {
+        r#"".""#
+    };
+    let unknown = if lexical_qualifiers {
+        "( IDENTIFIER | QUOTED_IDENT )"
+    } else {
+        "any_name"
+    };
     for (idx, sc) in dedup_schemas.iter().enumerate() {
         let tbl_term_name = format!("READ_TBL_{idx}_IDENT");
         let Some(tbl_term_def) = compile_schema_ident_terminal(
@@ -207,9 +231,9 @@ pub(super) fn compile_read_relation_specs(
             .filter(|c| !c.name.trim().is_empty())
             .collect();
         if valid_cols.is_empty() {
-            qual_any_branches.push(format!("{tbl_term_name} \".\" any_name"));
-            qual_non_num_branches.push(format!("{tbl_term_name} \".\" any_name"));
-            qual_text_branches.push(format!("{tbl_term_name} \".\" any_name"));
+            qual_any_branches.push(format!("{tbl_term_name} {dot} {unknown}"));
+            qual_non_num_branches.push(format!("{tbl_term_name} {dot} {unknown}"));
+            qual_text_branches.push(format!("{tbl_term_name} {dot} {unknown}"));
             rel_specs.push(CompiledReadRelationSpec {
                 schema_idx: idx,
                 tbl_term_name,
@@ -270,7 +294,7 @@ pub(super) fn compile_read_relation_specs(
             (&bool_term_name, &mut qual_bool_branches),
         ] {
             if let Some(ref term) = opt {
-                branches.push(format!("{tbl_term_name} \".\" {term}"));
+                branches.push(format!("{tbl_term_name} {dot} {term}"));
             }
         }
         let any_terms: Vec<&str> = [&num_term_name, &non_num_term_name, &bool_term_name]
@@ -278,10 +302,10 @@ pub(super) fn compile_read_relation_specs(
             .filter_map(|t| t.as_deref())
             .collect();
         match any_terms.as_slice() {
-            [] => qual_any_branches.push(format!("{tbl_term_name} \".\" any_name")),
-            [single] => qual_any_branches.push(format!("{tbl_term_name} \".\" {single}")),
+            [] => qual_any_branches.push(format!("{tbl_term_name} {dot} {unknown}")),
+            [single] => qual_any_branches.push(format!("{tbl_term_name} {dot} {single}")),
             many => {
-                qual_any_branches.push(format!("{tbl_term_name} \".\" ( {} )", many.join(" | ")))
+                qual_any_branches.push(format!("{tbl_term_name} {dot} ( {} )", many.join(" | ")))
             }
         }
 
@@ -315,7 +339,13 @@ pub(super) fn compile_read_relation_specs(
         ("qual_any_col", &qual_any_branches),
     ] {
         if !branches.is_empty() {
-            let _ = writeln!(out, "{rule} : {}", branches.join(" | "));
+            if lexical_qualifiers {
+                let terminal = rule.to_ascii_uppercase();
+                let _ = writeln!(out, "{rule}: {terminal}");
+                let _ = writeln!(out, "{terminal}: {}", branches.join(" | "));
+            } else {
+                let _ = writeln!(out, "{rule} : {}", branches.join(" | "));
+            }
         }
     }
 

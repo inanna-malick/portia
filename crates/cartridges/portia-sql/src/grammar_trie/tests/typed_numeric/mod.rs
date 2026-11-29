@@ -126,6 +126,99 @@ fn fermentation_schema() -> Vec<TableSchema> {
 }
 
 #[test]
+fn wide_schema_projection_aliases_continue_under_qwen_masks() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let tokenizer = cached_qwen35_tokenizer()
+        .expect("wide-schema mask regression requires cached Qwen3.5 tokenizer.json");
+    for (tables, columns) in [(16, 12), (20, 15)] {
+        let schemas: Vec<_> = (0..tables)
+            .map(|table| {
+                TableSchema::new(
+                    format!("tab_{table}"),
+                    (0..columns)
+                        .map(|column| col_nn(&format!("val_{table}_{column}"), "INTEGER"))
+                        .collect(),
+                )
+            })
+            .collect();
+        for tier in [
+            ReadGrammarTier::StrictContextFree,
+            ReadGrammarTier::AnalyticalWithCteAndAliases,
+        ] {
+            let grammar = specialize_portable_lark_for_schemas_with_tier(
+                &schemas,
+                "start: select_stmt \";\"",
+                Mode::Read,
+                SqlDialectKind::Sqlite,
+                &[],
+                None,
+                tier,
+            );
+            let verifier = GrammarVerifier::new(
+                tokenizer.clone(),
+                GrammarUnderTest::Lark(extract_lark(grammar)),
+            )
+            .unwrap();
+            for (projection, accepted) in [
+                ("SUM(val_0_0) AS total_val", true),
+                ("COUNT(*) AS cnt", true),
+                (
+                    "SUM(CASE WHEN val_0_0 IS NOT NULL THEN val_0_0 ELSE 0 END) AS s",
+                    true,
+                ),
+                ("tab_0.val_0_0 AS a", true),
+                ("ROUND(COALESCE(val_0_0, 0), 2)", true),
+                ("COALESCE(COALESCE(COALESCE(val_0_0, 0), 0), 0)", false),
+                ("ROUND(CAST(ABS(val_0_0) AS INTEGER), 2)", false),
+                ("CAST(COALESCE(SUM(ABS(val_0_0)), 0) AS INTEGER)", false),
+                ("val_0_0 ASalias", false),
+                ("val_0_0AS alias", false),
+                ("tab_0.invented", false),
+            ] {
+                let sql = format!("SELECT {projection} FROM tab_0;");
+                let verdict = verifier.verify_string_greedy(&sql).unwrap();
+                assert_eq!(
+                    verdict.is_accepted(),
+                    accepted,
+                    "{tables}x{columns} {tier:?}: {sql}: {verdict:?}"
+                );
+            }
+            let glued = verifier
+                .verify_string_greedy("SELECTx.val_0_0 FROM tab_0;")
+                .unwrap();
+            assert!(
+                !glued.is_accepted(),
+                "{tables}x{columns} {tier:?}: {glued:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
+    let schemas = fermentation_schema();
+    for (mode, expressions) in [
+        (Mode::Read, vec![
+            ("SELECT LENGTH(TRIM(entity_slug)) FROM t;", true),
+            ("SELECT COALESCE(NULLIF(TRIM(entity_slug), ''), 'x') FROM t;", false),
+            ("SELECT LENGTH(TRIM(LOWER(entity_slug))) FROM t;", false),
+        ]),
+        (Mode::Write, vec![
+            ("UPDATE t SET balance_credits = ABS(ROUND(balance_credits, 2)) WHERE record_id = 1;", true),
+            ("UPDATE t SET balance_credits = ABS(ROUND(CAST(balance_credits AS INTEGER), 2)) WHERE record_id = 1;", false),
+            ("INSERT INTO t VALUES (1, 'x', ABS(CAST(1 AS INTEGER)), 0, 'z');", true),
+            ("INSERT INTO t VALUES (1, 'x', ABS(CAST(ROUND(1) AS INTEGER)), 0, 'z');", false),
+        ]),
+    ] {
+        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas(&schemas, mode));
+        for (sql, accepted) in expressions {
+            let verdict = verifier.verify_string_greedy(sql).unwrap();
+            assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
 fn typed_numeric_columns_reject_string_literal_and_like_while_preserving_valid_sql() {
     let schemas = fermentation_schema();
     for dialect in SqlDialectKind::ALL {

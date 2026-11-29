@@ -9,7 +9,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -31,6 +32,91 @@ def _make_slot_entry(slot_lo: int = 8, slot_hi: int = 9, d_model: int = 8) -> di
 
 
 class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
+    def test_payload_mask_seals_eos_specials_padding_and_stopped_matcher(self) -> None:
+        import torch
+
+        engine = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        engine.torch = torch
+        engine.ll_tokenizer = SimpleNamespace(vocab_size=32, eos_token=23)
+        engine.tokenizer = type("Tokenizer", (), {"all_special_ids": [24, 25], "__len__": lambda self: 28})()
+        matcher = Mock()
+        matcher.is_error.return_value = False
+        matcher.is_accepting.return_value = True
+        matcher.is_stopped.return_value = False
+        logits = torch.zeros(64)
+        with patch.object(worker_mod.llguidance.torch, 'fill_next_token_bitmask',
+                          side_effect=lambda matcher, mask, row: mask[row].fill_(-1)):
+            masked = engine._apply_ll_bitmask(matcher, logits)
+            self.assertTrue(torch.isneginf(masked[[23, 24, 25]]).all())
+            self.assertTrue(torch.isneginf(masked[28:]).all())
+            self.assertEqual(masked[22], 0)
+            matcher.is_stopped.return_value = True
+            with self.assertRaisesRegex(RuntimeError, 'no finite legal token'):
+                engine._apply_ll_bitmask(matcher, logits)
+            stopped = engine._apply_ll_bitmask(matcher, logits, legal_stop_token_ids=(25,))
+            self.assertEqual(torch.isfinite(stopped).nonzero().flatten().tolist(), [25])
+
+    def test_payload_matcher_errors_reset_decoder_and_never_return_a_token(self) -> None:
+        import torch
+
+        engine = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        engine.torch = torch
+        engine.ll_tokenizer = SimpleNamespace(vocab_size=32, eos_token=23)
+        engine.tokenizer = range(32)
+        slot = engine._current_slot()
+        slot.last_logits = torch.zeros(32)
+        slot.active_grammar_span_key = ('Base', 'PayloadBody')
+        for fault in ('before bitmask', 'during bitmask', 'during consume_token'):
+            matcher = Mock()
+            matcher.is_stopped.return_value = matcher.is_accepting.return_value = False
+            matcher.get_error.return_value = 'ParserTooComplex'
+            matcher.is_error.return_value = fault == 'before bitmask'
+            slot.active_ll_matcher = matcher
+            slot.utf8_decoder.push_token_bytes(b'\xc3')
+
+            def fill(current, mask, row):
+                mask[row].fill_(-1)
+                current.is_error.return_value = fault == 'during bitmask'
+
+            def consume(_token):
+                matcher.is_error.return_value = True
+                return True
+
+            matcher.consume_token.side_effect = consume
+            with self.subTest(fault=fault), patch.object(engine, '_mount_bank'), patch.object(
+                worker_mod.llguidance.torch, 'fill_next_token_bitmask', side_effect=fill
+            ), self.assertRaisesRegex(RuntimeError, 'matcher error during .*: ParserTooComplex'):
+                engine.sample_token('Base')
+            self.assertIsNone(slot.active_ll_matcher)
+            self.assertEqual(slot.utf8_decoder.getstate()[0], b'')
+
+    def test_sample_capture_follows_refreshed_bank_and_uncaptured_forward(self) -> None:
+        import torch
+
+        engine = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        engine.torch, engine.device = torch, torch.device('cpu')
+        engine.tokenizer = range(8)
+        engine.cartridges, engine.manifest_mode_grammars = {'OrientTrunk': {}}, {}
+        norm = torch.nn.Identity()
+
+        class Model:
+            model = SimpleNamespace(layers=[SimpleNamespace(post_attention_layernorm=norm)])
+
+            def __call__(self, **kwargs):
+                value = 3 if engine.active_bank == 'Base' else 7
+                norm(torch.tensor([[[value]]]))
+                return SimpleNamespace(past_key_values=None, logits=torch.arange(8).reshape(1, 1, 8))
+
+        engine.model = Model()
+        with patch.object(engine, '_mount_bank', side_effect=lambda bank: setattr(engine, 'active_bank', bank)), patch.object(engine, '_decode_incremental_utf8_step', return_value='x'):
+            req = {'op': 'prefill', 'token_batches': [[1]], 'capture_layers': [0]}
+            self.assertEqual(worker_mod.handle_worker_request(engine, req)['captured_layers']['0']['pre_mlp'], [3.0])
+            sample = {'op': 'sample_token', 'bank': 'OrientTrunk', 'capture_layers': [0], 'capture_residual': True}
+            self.assertEqual(worker_mod.handle_worker_request(engine, sample)['captured_layers']['0'], {'pre_mlp': [7.0], 'residual': [7.0]})
+            engine.consume_token('Base', 2)
+            self.assertFalse(engine._last_captured_layers)
+            self.assertEqual(worker_mod.handle_worker_request(engine, {**sample, 'bank': 'Base'})['captured_layers']['0']['residual'], [3.0])
+
     def test_mps_sample_token_with_llguidance_lark_bitmask_uses_cpu_fp32_without_aliasing(self) -> None:
         import torch
 

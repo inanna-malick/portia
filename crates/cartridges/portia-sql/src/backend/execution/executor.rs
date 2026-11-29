@@ -179,15 +179,6 @@ impl SqlxMultiDbBackend {
         self.runtime.block_on(fut)
     }
 
-    pub fn sqlite_data_version(&self) -> Option<i64> {
-        let LiveSqlxPool::Sqlite(pool) = &self.pool else {
-            return None;
-        };
-        self.runtime
-            .block_on(sqlx::query_scalar("PRAGMA data_version").fetch_one(pool))
-            .ok()
-    }
-
     pub fn execute_raw_setup(&self, sql: &str) -> Result<()> {
         if self.is_read_only() {
             bail!("ReadOnlyBackend: execute_raw_setup refused on read-only connection");

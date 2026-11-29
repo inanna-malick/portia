@@ -370,7 +370,7 @@ mod tests {
             needs_reset,
             "needs_session_reset must be true so ResetKvPreserveDbSession resets wiped worker KV while preserving SessionDbWriteLedger"
         );
-        assert!(!driver.write_ledger().unverified_mutated_tables.is_empty());
+        assert!(driver.has_unverified_writes());
         let expected_warn = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
         assert!(
             tui_state.interactions.iter().any(|item| matches!(

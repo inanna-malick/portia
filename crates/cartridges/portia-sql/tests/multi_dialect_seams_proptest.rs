@@ -98,7 +98,14 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
 
     assert_turn_grammar_matches_independent_mode_queries(&driver);
 
-    // Reading `untouched_children` is Candidate, while reading `flap_events` AND `flap_audit` are Verification:
+    assert_eq!(
+        driver.write_ledger().pending_write_verifications,
+        vec![BTreeSet::from([
+            TableName::from("flap_events"),
+            TableName::from("flap_audit"),
+            TableName::from("routers"),
+        ])]
+    );
     let cand = driver.execute_turn(
         Mode::Read,
         "SELECT * FROM untouched_children;",
@@ -108,7 +115,12 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         cand.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
-    for verify_tbl in ["flap_events", "flap_audit", "routers"] {
+    assert!(driver.has_unverified_writes());
+    for (verify_tbl, purpose) in [
+        ("flap_events", ReadPurpose::Verification),
+        ("flap_audit", ReadPurpose::Candidate),
+        ("routers", ReadPurpose::Candidate),
+    ] {
         let v_obs = driver.execute_turn(
             Mode::Read,
             &format!("SELECT * FROM {verify_tbl};"),
@@ -116,9 +128,10 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         );
         assert_eq!(
             v_obs.operation,
-            Some(ObservationOperation::SqlRead(ReadPurpose::Verification)),
-            "expected Verification purpose on cascaded/triggered table `{verify_tbl}`"
+            Some(ObservationOperation::SqlRead(purpose)),
+            "incorrect purpose for `{verify_tbl}`"
         );
+        assert!(!driver.has_unverified_writes());
     }
 
     // Direct `execute_guarded_write` also populates exact `GuardedWriteOutcome.mutated_tables`:

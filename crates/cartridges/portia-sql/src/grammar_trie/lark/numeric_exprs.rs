@@ -291,7 +291,7 @@ pub(super) fn emit_typed_expr_rules(
         subq_grp_parts.push("bool_col_ref");
     }
     subq_grp_parts.push("subq_sc_func");
-    subq_grp_parts.push("CAST_OPEN subq_sc_expr K_AS type_name \")\"");
+    subq_grp_parts.push("CAST_OPEN sc_arg1_value K_AS type_name \")\"");
     subq_grp_parts.push("\"(\" subq_sc_grp \")\"");
 
     let _ = writeln!(
@@ -299,11 +299,11 @@ pub(super) fn emit_typed_expr_rules(
         concat!(
             "subq_sc_func\t: {subq_sc_func}\n",
             "subq_cmp\t: {b_head}subq_add ( cmp_op subq_add | IS_PRED | LIKE_OP subq_add | BETWEEN_OP subq_add K_AND subq_add | IN_OP \"(\" subq_expr ( \",\" subq_expr )* \")\" )?\n",
-            "subq_flat_atom\t: literal_value | function_call{str_piece}{col_piece} | CAST_OPEN subq_expr K_AS type_name \")\"\n",
-            "subq_atom\t: literal_value | function_call{str_piece}{col_piece} | \"(\" subq_flat_expr \")\" | CAST_OPEN subq_expr K_AS type_name \")\"\n",
+            "subq_flat_atom\t: literal_value | function_call{str_piece}{col_piece} | CAST_OPEN arg1_value K_AS type_name \")\"\n",
+            "subq_atom\t: literal_value | function_call{str_piece}{col_piece} | \"(\" subq_flat_expr \")\" | CAST_OPEN arg1_value K_AS type_name \")\"\n",
             "subq_sc_cmp\t: {sc_b_head}subq_sc_add ( cmp_op subq_sc_add | IS_PRED | LIKE_OP subq_sc_add | BETWEEN_OP subq_sc_add K_AND subq_sc_add | IN_OP \"(\" subq_sc_expr ( \",\" subq_sc_expr )* \")\" )?\n",
-            "subq_sc_flat_atom : literal_value | subq_sc_func{col_piece} | CAST_OPEN subq_sc_expr K_AS type_name \")\"\n",
-            "subq_sc_atom\t: literal_value | subq_sc_func{col_piece} | \"(\" subq_sc_flat_expr \")\" | CAST_OPEN subq_sc_expr K_AS type_name \")\"\n",
+            "subq_sc_flat_atom : literal_value | subq_sc_func{col_piece} | CAST_OPEN sc_arg1_value K_AS type_name \")\"\n",
+            "subq_sc_atom\t: literal_value | subq_sc_func{col_piece} | \"(\" subq_sc_flat_expr \")\" | CAST_OPEN sc_arg1_value K_AS type_name \")\"\n",
             "subq_sc_grp\t: {grp_rhs}"
         ),
         subq_sc_func = subq_sc_func_rhs,

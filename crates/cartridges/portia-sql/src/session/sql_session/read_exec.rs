@@ -143,9 +143,11 @@ impl LiveSqlSessionDriver {
                     .collect();
                 let read_purpose = if self.is_read_only() {
                     ReadPurpose::ReadOnly
-                } else if phys_keys
+                } else if self
+                    .write_ledger
+                    .pending_write_verifications
                     .iter()
-                    .any(|key| self.write_ledger.unverified_mutated_tables.contains(key))
+                    .any(|clause| !clause.is_disjoint(&phys_keys))
                 {
                     ReadPurpose::Verification
                 } else {
@@ -168,9 +170,19 @@ impl LiveSqlSessionDriver {
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
+                if self
+                    .task
+                    .last_read
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.db_version != self.db_version)
+                {
+                    self.task.last_read = None;
+                    self.task.prior_read = portia_core::PriorReadState::Unread;
+                }
                 self.task.prior_read = self.task.prior_read.record_read(completeness);
 
                 let snapshot = ReadPreviewSnapshot {
+                    db_version: self.db_version,
                     sql: completeness.is_complete().then(|| sql.trim().to_owned()),
                     columns: columns.clone(),
                     rows: cursor_rows,

@@ -123,8 +123,8 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             &shadow.pending_write_verifications
         );
         prop_assert_eq!(
-            &driver.write_ledger().unverified_mutated_tables,
-            &shadow.unverified_mutated_tables
+            driver.has_unverified_writes(),
+            !shadow.pending_write_verifications.is_empty()
         );
         prop_assert_eq!(
             driver.task_data_observed(),

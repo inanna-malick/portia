@@ -241,13 +241,11 @@ pub fn inspect_sql_for_dialect(
     if non_ws.is_empty() {
         return Err(SqlBindError::EmptySql);
     }
-    let active_schemas = schemas.filter(|s| !s.is_empty());
 
     if let Some(cmd) = parse_probe_tokens(&non_ws, dialect)
         .map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
     {
-        if let (NormalizedProbeCommand::DescribeTables(tbls), Some(sc_list)) = (&cmd, active_schemas)
-        {
+        if let (NormalizedProbeCommand::DescribeTables(tbls), Some(sc_list)) = (&cmd, schemas) {
             for tbl in tbls {
                 let target = TableName::for_dialect(tbl, dialect);
                 if find_table_schema(sc_list, &target, dialect).is_none() {
@@ -301,15 +299,13 @@ pub fn inspect_sql_for_dialect(
                 q.with = with;
             }
             Ok(BoundSqlStatement::Read(bind_query_ast(
-                q,
-                dialect,
-                active_schemas,
+                q, dialect, schemas,
             )?))
         }
         Statement::Insert(ins) => Ok(BoundSqlStatement::Write(bind_insert_ast(
             ins,
             dialect,
-            active_schemas,
+            schemas,
             with.as_ref(),
         )?)),
         Statement::Update {
@@ -325,13 +321,13 @@ pub fn inspect_sql_for_dialect(
             from.as_ref(),
             selection.as_ref(),
             returning.as_deref(),
-            query_binder::QueryBinder::new(dialect, active_schemas),
+            query_binder::QueryBinder::new(dialect, schemas),
             with.as_ref(),
         )?)),
         Statement::Delete(del) => Ok(BoundSqlStatement::Write(bind_delete_ast(
             del,
             dialect,
-            active_schemas,
+            schemas,
             with.as_ref(),
         )?)),
         Statement::Pragma { .. } => Err(SqlBindError::PragmaDenied),

@@ -37,7 +37,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
-    pub(super) last_sqlite_data_version: i64,
+    pub(super) last_sqlite_data_version: crate::backend::SqliteEpochProbe,
     pub(super) last_sqlite_file_change_counter: Option<u32>,
     pub(super) event_counter: u64,
     pub(super) table_versions: BTreeMap<TableName, u64>,
@@ -194,7 +194,7 @@ impl LiveSqlSessionDriver {
             .iter()
             .map(|sc| (TableName::for_dialect(sc.table_name.clone(), dialect), 0))
             .collect();
-        let last_sqlite_data_version = backend.sqlite_data_version().unwrap_or(0);
+        let last_sqlite_data_version = backend.sqlite_data_version();
         let last_sqlite_file_change_counter = backend.sqlite_file_change_counter();
         let initial_cache = CachedCatalogMetadata {
             db_version: 0,
@@ -314,12 +314,13 @@ impl LiveSqlSessionDriver {
     #[must_use]
     pub fn has_unverified_writes(&self) -> bool {
         self.write_ledger.has_unverified_committed_write()
-            || !self.write_ledger.unverified_mutated_tables.is_empty()
     }
 
     #[must_use]
-    pub const fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
-        self.session_last_read.as_ref()
+    pub fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
+        self.session_last_read
+            .as_ref()
+            .filter(|snapshot| snapshot.db_version == self.db_version())
     }
 
     #[must_use]

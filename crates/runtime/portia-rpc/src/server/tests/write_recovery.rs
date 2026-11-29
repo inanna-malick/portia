@@ -135,8 +135,8 @@ for line in sys.stdin:
     {
         let guard = entry.session.lock().unwrap();
         assert!(
-            !guard.driver.write_ledger().unverified_mutated_tables.is_empty(),
-            "unverified_mutated_tables must remain populated when post-approve turn fails before verification Read"
+            guard.driver.has_unverified_writes(),
+            "committed write must still need verification after a post-approve turn fails"
         );
     }
 }

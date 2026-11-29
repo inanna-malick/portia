@@ -9,16 +9,33 @@ use anyhow::Result;
 use super::target::DbTarget;
 use crate::backend::{LiveSqlxPool, SqlxMultiDbBackend};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqliteEpochProbe {
+    Unsupported,
+    Valid(u64),
+    ProbeError,
+}
+
 impl SqlxMultiDbBackend {
-    /// Return SQLite `PRAGMA main.schema_version` on SQLite handles (`None` on Postgres/MySQL).
-    #[must_use]
-    pub fn sqlite_schema_version(&self) -> Option<i64> {
+    fn probe_sqlite_epoch(&self, pragma: &'static str) -> SqliteEpochProbe {
         let LiveSqlxPool::Sqlite(pool) = &self.pool else {
-            return None;
+            return SqliteEpochProbe::Unsupported;
         };
         self.runtime
-            .block_on(sqlx::query_scalar("PRAGMA main.schema_version").fetch_one(pool))
+            .block_on(sqlx::query_scalar::<_, i64>(pragma).fetch_one(pool))
             .ok()
+            .and_then(|version| u64::try_from(version).ok())
+            .map_or(SqliteEpochProbe::ProbeError, SqliteEpochProbe::Valid)
+    }
+
+    #[must_use]
+    pub fn sqlite_schema_version(&self) -> SqliteEpochProbe {
+        self.probe_sqlite_epoch("PRAGMA main.schema_version")
+    }
+
+    #[must_use]
+    pub fn sqlite_data_version(&self) -> SqliteEpochProbe {
+        self.probe_sqlite_epoch("PRAGMA data_version")
     }
 
     /// Read the 32-bit big-endian SQLite file change counter at header bytes `24..28` when backed

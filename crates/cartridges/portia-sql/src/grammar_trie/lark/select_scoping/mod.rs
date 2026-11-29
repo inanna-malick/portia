@@ -421,8 +421,24 @@ pub(super) fn emit_select_scoping_rules(
     } else {
         ""
     };
-    let _ = writeln!(out, "select_stmt\t: select_single_ordered{}{extra}",
-        if rel_specs.len() == 1 && !any_self_fk { "" } else { " | select_join_multi_ordered" });
+    let mut seen_columns = BTreeSet::new();
+    let share_projection = rel_specs.len() > MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
+        && rel_specs.iter().all(|rel| {
+            !rel.untyped_any
+                && !rel.has_self_fk
+                && !rel.unscoped_wildcard_seen
+                && rel.col_keys.iter().all(|key| seen_columns.insert(key))
+        });
+    let separate_join = !share_projection && (rel_specs.len() > 1 || any_self_fk);
+    let _ = writeln!(
+        out,
+        "select_stmt\t: select_single_ordered{}{extra}",
+        if separate_join {
+            " | select_join_multi_ordered"
+        } else {
+            ""
+        }
+    );
     if rel_specs.len() == 1 && !any_self_fk {
         out.push_str(concat!(
             "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
@@ -436,9 +452,17 @@ pub(super) fn emit_select_scoping_rules(
     out.push_str(concat!(
         "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
         "compound_tail\t: compound_operator select_core limit_tail?\n",
-        "select_core\t: select_single_core | select_join_multi\n",
     ));
-    single_table::emit_single_table_select_rules(out, &rel_specs, dialect);
+    let _ = writeln!(
+        out,
+        "select_core: select_single_core{}",
+        if separate_join {
+            " | select_join_multi"
+        } else {
+            ""
+        }
+    );
+    single_table::emit_single_table_select_rules(out, &rel_specs, dialect, share_projection);
     multi_join::emit_homonym_qualified_join_rules(
         out,
         terminal_defs,

@@ -558,6 +558,16 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.has_unverified_writes());
+    let other_member = driver.execute_turn(
+        Mode::Read,
+        "SELECT status FROM routers;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        other_member.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
 }
 
 #[test]

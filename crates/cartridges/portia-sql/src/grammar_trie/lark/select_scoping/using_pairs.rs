@@ -230,7 +230,7 @@ fn emit_lazy_using_scope(
             let _ = writeln!(out, "{up}u_nb_atom\t: {}", non_bool.join(" | "));
             sc_core_parts.push(format!("NUM_FUNC1_OPEN {up}u_nb_atom \")\""));
             sc_core_parts.push(format!(
-                "ROUND_OPEN {up}u_nb_atom ( \",\" {up_sc}non_str_expr )? \")\""
+                "ROUND_OPEN {up}u_nb_atom ( \",\" {up_sc}arg1_num )? \")\""
             ));
         }
         if !text_terms.is_empty() {
@@ -238,21 +238,21 @@ fn emit_lazy_using_scope(
             sc_core_parts.push(format!("LENGTH_OPEN {up}u_tx_atom \")\""));
             sc_core_parts.push(format!("STR_FUNC1_OPEN {up}u_tx_atom \")\""));
             sc_core_parts.push(format!(
-                "SUBSTR_OPEN {up}u_tx_atom \",\" {up_sc}non_str_add ( \",\" {up_sc}non_str_add )? \")\""
+                "SUBSTR_OPEN {up}u_tx_atom \",\" {up_sc}arg1_num ( \",\" {up_sc}arg1_num )? \")\""
             ));
             sc_core_parts.push(format!(
-                "REPLACE_OPEN {up}u_tx_atom \",\" {up_sc}str_lit_or_arg \",\" {up_sc}str_lit_or_arg \")\""
+                "REPLACE_OPEN {up}u_tx_atom \",\" ( STRING_LITERAL | {up_sc}arg1_text ) \",\" ( STRING_LITERAL | {up_sc}arg1_text ) \")\""
             ));
         }
         let _ = writeln!(
             out,
             concat!(
                 "{up}u_atom\t: {u_any}\n",
-                "{up}sc_arg\t: {up}u_atom | jn_sc_expr\n",
+                "{up}sc_arg\t: {up}u_atom | jn_sc_arg1_value\n",
                 "{up}only_sc_core\t: {sc_core}\n",
                 "{up}only_agg_core\t: {u_agg}\n",
                 "{up}only_col\t: {up}only_sc_core col_alias_opt\n",
-                "{up}only_agg\t: ( {up}only_agg_core | NUM_FUNC1_OPEN {up}only_agg_core \")\" | ROUND_OPEN {up}only_agg_core ( \",\" jn_agg_arg )? \")\" | COALESCE_OPEN {up}only_agg_core ( \",\" jn_agg_arg )+ \")\" | CAST_OPEN {up}only_agg_core K_AS type_name \")\" ) col_alias_opt"
+                "{up}only_agg\t: ( {up}only_agg_core | NUM_FUNC1_OPEN {up}only_agg_core \")\" | ROUND_OPEN {up}only_agg_core ( \",\" jn_d1_agg_arg )? \")\" | COALESCE_OPEN {up}only_agg_core ( \",\" jn_d1_agg_arg )+ \")\" | CAST_OPEN {up}only_agg_core K_AS type_name \")\" ) col_alias_opt"
             ),
             up = up,
             u_any = u_any,

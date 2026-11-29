@@ -195,6 +195,7 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT delta FROM events GROUP BY RANK() OVER (ORDER BY ev_id);",
             "SELECT delta FROM events GROUP BY delta HAVING COUNT(*) OVER () > 0;",
             "SELECT COUNT(ROW_NUMBER() OVER (ORDER BY ev_id)) OVER () FROM events;",
+            "SELECT x.delta AS a FROM events AS x WHERE x.invented = 1;",
             "WITH q AS (SELECT SUM(delta) FROM events) SELECT * FROM q;",
             "WITH q AS (UPDATE events SET delta = 0) SELECT * FROM q;",
             "WITH q AS (SELECT delta FROM events) DELETE FROM events;",
@@ -202,14 +203,24 @@ fn analytical_read_projections_bind_and_execute() {
         ] {
             assert!(!accepts(sql), "{tier:?}: {sql}");
         }
-        let verdict = verifier.verify_string_greedy(ctes).unwrap();
-        assert_eq!(
-            verdict.is_accepted(),
-            tier == AnalyticalWithCteAndAliases,
-            "{verdict:?}: {ctes}"
-        );
+        for sql in [
+            "SELECT x.delta AS a FROM events AS x WHERE x.ev_id > 0;",
+            "WITH q AS(SELECT delta AS fresh FROM events) SELECT q.fresh FROM q;",
+            ctes,
+        ] {
+            let verdict = verifier.verify_string_greedy(sql).unwrap();
+            assert_eq!(
+                verdict.is_accepted(),
+                tier == AnalyticalWithCteAndAliases,
+                "{tier:?}: {sql}: {verdict:?}"
+            );
+            if tier == AnalyticalWithCteAndAliases {
+                bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+                conn.query_readonly(sql, SqlQueryBudget::default(), None)
+                    .unwrap();
+            }
+        }
     }
-    assert!(bind_sql_for_dialect(ctes, SqlDialectKind::Sqlite, Some(&schemas)).is_ok());
     let rows = conn
         .query_readonly(ctes, SqlQueryBudget::default(), None)
         .unwrap()

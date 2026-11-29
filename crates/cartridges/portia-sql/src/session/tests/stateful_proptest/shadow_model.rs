@@ -98,7 +98,6 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) task_write_executed: bool,
     pub(super) session_writes_committed: u64,
     pub(super) pending_write_verifications: Vec<BTreeSet<TableName>>,
-    pub(super) unverified_mutated_tables: BTreeSet<TableName>,
     pub(super) read_tables: BTreeSet<TableName>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
@@ -126,7 +125,6 @@ impl Default for ShadowSqliteEpistemicModel {
             task_write_executed: false,
             session_writes_committed: 0,
             pending_write_verifications: Vec::new(),
-            unverified_mutated_tables: BTreeSet::new(),
             read_tables: BTreeSet::new(),
             seen_reads_at_version: None,
             epoch_read_tables_at_version: None,
@@ -192,7 +190,6 @@ impl ShadowSqliteEpistemicModel {
         self.pending_write = crate::PendingWriteObligation::None;
         let clause: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
         if !clause.is_empty() {
-            self.unverified_mutated_tables.extend(clause.iter().cloned());
             self.pending_write_verifications.push(clause);
         }
     }
@@ -201,10 +198,11 @@ impl ShadowSqliteEpistemicModel {
         let phys_keys: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
         let purpose = if self.write_policy.is_read_only() {
             ReadPurpose::ReadOnly
-        } else if phys_keys
-            .iter()
-            .any(|t| self.unverified_mutated_tables.contains(t))
-        {
+        } else if phys_keys.iter().any(|table| {
+            self.pending_write_verifications
+                .iter()
+                .any(|clause| clause.contains(table))
+        }) {
             ReadPurpose::Verification
         } else {
             ReadPurpose::Candidate
@@ -231,8 +229,7 @@ impl ShadowSqliteEpistemicModel {
             .retain(|clause| clause.is_disjoint(&phys_keys));
         for tn in phys_keys {
             rt_set.insert(tn.clone());
-            self.read_tables.insert(tn.clone());
-            self.unverified_mutated_tables.remove(&tn);
+            self.read_tables.insert(tn);
         }
         if !was_verification {
             let (sat_ep, statements) = self
@@ -382,6 +379,5 @@ impl ShadowSqliteEpistemicModel {
         self.reset_candidate_rows_preserve_ledger();
         self.session_writes_committed = 0;
         self.pending_write_verifications.clear();
-        self.unverified_mutated_tables.clear();
     }
 }

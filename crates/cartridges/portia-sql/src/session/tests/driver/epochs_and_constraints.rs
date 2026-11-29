@@ -101,7 +101,22 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
     external
         .execute_raw_setup("INSERT INTO notes VALUES (1);")
         .unwrap();
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        crate::PriorReadState::Unread
+    );
+    assert!(driver.session_last_read().is_none());
     assert!(driver.sync_external_mutations());
+    assert!(driver.task().last_read.is_none());
+    assert!(
+        !driver
+            .execute_turn(
+                Mode::Result,
+                "RETURN rows\nSummary: Old rows.",
+                |_| unreachable!()
+            )
+            .ok
+    );
     let new_version = driver.db_version();
     assert!(new_version > old_version);
     for version in [old_version, new_version] {

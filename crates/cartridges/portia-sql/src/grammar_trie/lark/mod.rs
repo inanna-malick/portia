@@ -3,6 +3,7 @@
 mod dml_builder;
 mod keywords_and_idents;
 mod numeric_exprs;
+mod scalar_args;
 mod select_scoping;
 
 /// Read syntax accepted before schema binding. Session selection is explicit.
