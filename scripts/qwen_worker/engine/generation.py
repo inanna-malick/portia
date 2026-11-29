@@ -214,12 +214,25 @@ class _TokenGeneration:
         vocab_sz = int(ll_tok.vocab_size)
         limit = min(vocab_sz, len(self.tokenizer))
         buf = self._ensure_bitmask_buffer(vocab_sz, logits.device)
-        if logits.device.type != "cuda":
-            logits = logits.detach().to("cpu", dtype=self.torch.float32).clone()
-        try:
-            masked = buf.apply_matcher_mask_inplace(matcher, logits, legal_stop_token_ids=legal_stop_token_ids)
-        finally:
-            self._check_ll_matcher(matcher, "bitmask")
+        raw_logits = logits
+        if raw_logits.device.type == "cuda":
+            try:
+                cuda_logits = raw_logits.detach().float().clone()
+                masked = buf.apply_matcher_mask_inplace(
+                    matcher, cuda_logits, legal_stop_token_ids=legal_stop_token_ids
+                )
+            except (NotImplementedError, RuntimeError):
+                self._check_ll_matcher(matcher, "bitmask")
+                cpu_logits = raw_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+                masked = buf.apply_matcher_mask_inplace(
+                    matcher, cpu_logits, legal_stop_token_ids=legal_stop_token_ids
+                )
+        else:
+            cpu_logits = raw_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+            masked = buf.apply_matcher_mask_inplace(
+                matcher, cpu_logits, legal_stop_token_ids=legal_stop_token_ids
+            )
+        self._check_ll_matcher(matcher, "bitmask")
         special = set(getattr(self.tokenizer, "all_special_ids", ())) | {ll_tok.eos_token}
         blocked = [tid for tid in special.difference(legal_stop_token_ids) if 0 <= tid < masked.numel()]
         masked[blocked] = float("-inf")

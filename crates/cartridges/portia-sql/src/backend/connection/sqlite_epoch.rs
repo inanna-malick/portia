@@ -30,7 +30,18 @@ impl SqlxMultiDbBackend {
 
     #[must_use]
     pub fn sqlite_schema_version(&self) -> SqliteEpochProbe {
-        self.probe_sqlite_epoch("PRAGMA main.schema_version")
+        let LiveSqlxPool::Sqlite(pool) = &self.pool else {
+            return SqliteEpochProbe::Unsupported;
+        };
+        self.runtime
+            .block_on(sqlx::query_scalar::<_, i64>("PRAGMA main.schema_version").fetch_one(pool))
+            .ok()
+            .and_then(|v| {
+                u64::try_from(v)
+                    .ok()
+                    .or_else(|| i32::try_from(v).ok().map(|c| u64::from(c.cast_unsigned())))
+            })
+            .map_or(SqliteEpochProbe::ProbeError, SqliteEpochProbe::Valid)
     }
 
     #[must_use]
