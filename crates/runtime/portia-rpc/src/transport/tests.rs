@@ -6,6 +6,110 @@ use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[test]
+fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
+    let defaults = crate::DaemonSpawnConfig::default();
+    let open = defaults.to_open_session_args(":memory:".into()).unwrap();
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({"db": ":memory:"})
+    );
+    assert_eq!(
+        RpcServerCliArgs::try_from(defaults).unwrap().default_model,
+        RpcServerCliArgs::DEFAULT_MODEL
+    );
+
+    let overrides = crate::DaemonSpawnConfig {
+        default_model: Some(
+            portia_core::ModelSourceSpec::parse_wire_strict("/client/checkpoint").unwrap(),
+        ),
+        default_cartridge: Some("none".into()),
+        worker_cmd: Some("worker --stdio".into()),
+        model_family: Some("2b-base".into()),
+        allow_cartridge_model_mismatch: true,
+    };
+    let open = overrides.to_open_session_args(":memory:".into()).unwrap();
+    let server = RpcServerCliArgs::try_from(overrides).unwrap();
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({
+            "db": ":memory:", "model": server.default_model, "cartridge": server.default_cartridge,
+            "worker_cmd": server.worker_cmd, "model_family": server.model_family,
+            "allow_cartridge_model_mismatch": true
+        })
+    );
+    assert!(server.allow_cartridge_model_mismatch);
+    assert!(serde_json::from_value::<crate::OpenSessionArgs>(json!({
+        "db": ":memory:", "isolate_copy": true
+    }))
+    .is_err());
+}
+
+#[test]
+fn resolved_model_paths_must_round_trip_before_daemon_contact() {
+    use portia_core::{CanonicalClientPath, ModelSourceSpec};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config_for = |name: &OsStr| crate::DaemonSpawnConfig {
+        default_model: Some(ModelSourceSpec::LocalCheckpointDir {
+            path: CanonicalClientPath::try_new(dir.path().join(name)).unwrap(),
+            inferred_family: None,
+        }),
+        ..Default::default()
+    };
+    for (bad, reason) in [
+        (OsStr::from_bytes(b"model-\xff"), "UTF-8"),
+        (OsStr::new("model\u{2003}"), "round-trip"),
+    ] {
+        let config = config_for(bad);
+        for error in [
+            config.to_open_session_args(":memory:".into()).unwrap_err(),
+            crate::ensure_daemon_listening_or_spawn(&socket, &config).unwrap_err(),
+            RpcServerCliArgs::try_from(config).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let literal = OsStr::new("model \u{fffd}");
+    let open = config_for(literal)
+        .to_open_session_args(":memory:".into())
+        .unwrap();
+    assert_eq!(open.model.as_deref(), dir.path().join(literal).to_str());
+}
+
+#[test]
+fn daemon_argv_binds_each_value_to_its_own_option() {
+    let config = crate::DaemonSpawnConfig {
+        default_model: Some(portia_core::ModelSourceSpec::parse_wire_strict("-org/model").unwrap()),
+        default_cartridge: Some("/client/-cartridge".into()),
+        worker_cmd: Some("--worker --stdio".into()),
+        model_family: Some("-org/family".into()),
+        allow_cartridge_model_mismatch: true,
+    };
+    assert_eq!(
+        config.daemon_argv(Path::new("-socket")).unwrap(),
+        [
+            "rpc",
+            "--unix-socket=-socket",
+            "--resolved-default-model=-org/model",
+            "--default-cartridge=/client/-cartridge",
+            "--worker-cmd=--worker --stdio",
+            "--model-family=-org/family",
+            "--allow-cartridge-model-mismatch",
+        ]
+    );
+}
+
 fn short_tmp_socket_path(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);

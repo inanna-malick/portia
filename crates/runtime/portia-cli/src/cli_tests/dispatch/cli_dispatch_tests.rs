@@ -34,6 +34,38 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
 }
 
 #[test]
+fn rpc_accepts_hyphen_leading_daemon_option_values() {
+    let cli = Cli::try_parse_from([
+        "portia-cli",
+        "rpc",
+        "--unix-socket=-socket",
+        "--resolved-default-model=-org/model",
+        "--default-cartridge=-cartridge",
+        "--worker-cmd=--worker --stdio",
+        "--model-family=-org/family",
+    ])
+    .unwrap();
+    let Commands::Rpc {
+        unix_socket,
+        resolved_default_model,
+        default_cartridge,
+        worker,
+        ..
+    } = cli.command
+    else {
+        panic!("expected rpc command");
+    };
+    assert_eq!(unix_socket.as_deref(), Some(Path::new("-socket")));
+    assert_eq!(
+        resolved_default_model.unwrap().worker_model_id(),
+        "-org/model"
+    );
+    assert_eq!(default_cartridge.as_deref(), Some(Path::new("-cartridge")));
+    assert_eq!(worker.worker_cmd.as_deref(), Some("--worker --stdio"));
+    assert_eq!(worker.model_family.as_deref(), Some("-org/family"));
+}
+
+#[test]
 fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     let c_run = Cli::try_parse_from([
         "portia-cli",
@@ -54,7 +86,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
             summary_only,
             ..
         } => {
-            assert!(runtime.read_only);
+            assert!(runtime.policy.read_only);
             assert!(summary_only);
             assert_eq!(runtime.max_turns, 8);
         }
@@ -147,17 +179,15 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
             action:
                 SessionSubcommand::Open {
                     db,
-                    read_only,
-                    yolo,
-                    isolate_copy,
+                    policy,
                     ..
                 },
         } => {
             assert_eq!(socket, Some(PathBuf::from("/tmp/portia-test.sock")));
             assert_eq!(db, "examples/alpine_levain.sqlite");
-            assert!(!read_only);
-            assert!(yolo);
-            assert!(isolate_copy);
+            assert!(!policy.read_only);
+            assert!(policy.yolo);
+            assert!(policy.isolate_copy);
         }
         other => panic!("expected Session Open, got {other:?}"),
     }
@@ -291,18 +321,23 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
 #[cfg(not(feature = "tui"))]
 #[test]
 fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
+    use crate::cli_commands::{SqlSessionPolicyFlags, WorkerOverrideFlags};
     let runtime = WorkerRuntimeArgs {
         model: "0.8b-base".to_string(),
-        isolate_copy: false,
-        read_only: true,
-        yolo: false,
-        model_family: None,
-        allow_cartridge_model_mismatch: false,
+        policy: SqlSessionPolicyFlags {
+            isolate_copy: false,
+            read_only: true,
+            yolo: false,
+        },
+        worker: WorkerOverrideFlags {
+            worker_cmd: None,
+            model_family: None,
+            allow_cartridge_model_mismatch: false,
+        },
         max_turns: 4,
         trace_jsonl: None,
         ask_reply: None,
         cartridge: None,
-        worker_cmd: None,
     };
     let err_tui = crate::cli_commands::tui_subcommand(":memory:", None, runtime.clone(), false, None, None)
         .unwrap_err();

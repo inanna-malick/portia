@@ -15,7 +15,7 @@ use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::{
     CheckpointCompatibilityKey, ComputeDtype, LayerIndex, LoopSiteCoord, WireBankKey,
 };
-use portia_rpc::{run_rpc_stdio_server, serve_unix_socket, RpcServerCliArgs};
+use portia_rpc::{run_rpc_stdio_server, serve_unix_socket};
 use portia_sql::SessionMutability;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -543,34 +543,22 @@ pub fn rpc_subcommand(
     stdio: bool,
     unix_socket: Option<PathBuf>,
     default_model: String,
+    resolved_default_model: Option<portia_core::ModelSourceSpec>,
     default_cartridge: Option<PathBuf>,
-    worker_cmd: Option<String>,
-    model_family: Option<String>,
-    allow_cartridge_model_mismatch: bool,
+    worker: super::WorkerOverrideFlags,
 ) -> Result<()> {
     if stdio && unix_socket.is_some() {
         bail!("--stdio and --unix-socket are mutually exclusive");
     }
     let cwd =
         std::env::current_dir().context("failed resolving current working directory for rpc")?;
-    let anchored_default_model = portia_core::ModelSourceSpec::parse_with_base_dir(
-        &default_model,
-        &cwd,
-        Path::new(default_model.trim()).exists(),
-    )?
-    .worker_model_id();
-    let anchored_default_cartridge =
-        portia_core::CartridgeRequestSpec::from_optional_cli_path(default_cartridge.as_deref())
-            .anchor_client_path(&cwd)?
-            .as_sentinel_or_path()
-            .map(PathBuf::from);
-    let args = RpcServerCliArgs {
-        default_model: anchored_default_model,
-        default_cartridge: anchored_default_cartridge,
-        worker_cmd,
-        model_family,
-        allow_cartridge_model_mismatch,
+    let model = match resolved_default_model {
+        Some(model) => model,
+        None => super::session_init::client_model_source(&default_model, &cwd)?,
     };
+    let args = worker
+        .into_daemon_spawn_config(Some(model), default_cartridge.as_deref(), &cwd)?
+        .try_into()?;
     if let Some(sock_path) = unix_socket {
         serve_unix_socket(&sock_path, args)
     } else {

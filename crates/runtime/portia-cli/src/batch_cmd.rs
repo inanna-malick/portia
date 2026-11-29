@@ -2,19 +2,13 @@
 //! [`StdioQwenWorkerClient`], opens a fresh [`LiveSqlSessionDriver`] per task, resets session
 //! KV/DeltaNet state between tasks, and streams one [`BatchTaskReceipt`] JSON line per task.
 
-use crate::model_identity::WorkerLaunchOptions;
 use crate::worker::{
-    attach_session_error, resolve_default_cartridge_label_for_model,
-    run_headless_worker_session_with_widget_into, summarize_session_outcome, SessionSummaryReceipt,
+    attach_session_error, run_headless_worker_session_with_widget_into, summarize_session_outcome,
+    SessionSummaryReceipt,
 };
-use crate::{
-    read_interactive_ask_reply_from_reader_with_mode, spawn_configured_worker, WorkerRuntimeArgs,
-};
+use crate::{read_interactive_ask_reply_from_reader_with_mode, WorkerRuntimeArgs};
 use anyhow::{bail, Context, Result};
-use portia_core::{
-    CartridgeRequestSpec, ModelSourceSpec, SessionPolicyError, SessionWritePolicy,
-    WorkerEndpointSpec,
-};
+use portia_core::{SessionPolicyError, SessionWritePolicy};
 use portia_rpc::open_local_session_driver_with_policy;
 use portia_sql::scrub_db_url_error;
 use serde::{Deserialize, Serialize};
@@ -45,10 +39,7 @@ pub struct BatchTaskSpec {
 impl BatchTaskSpec {
     /// Reject conflicting read-only and pre-authorized write flags.
     pub fn validate_write_policy(&self) -> std::result::Result<SessionWritePolicy, SessionPolicyError> {
-        SessionWritePolicy::try_from_dto_flags(
-            self.read_only.unwrap_or(false),
-            self.yolo.unwrap_or(false),
-        )
+        self.resolve_write_policy(SessionWritePolicy::ConfirmWrites)
     }
 
     /// Resolve effective [`SessionWritePolicy`] against batch-level `default_policy`, failing
@@ -57,7 +48,6 @@ impl BatchTaskSpec {
         &self,
         default_policy: SessionWritePolicy,
     ) -> std::result::Result<SessionWritePolicy, SessionPolicyError> {
-        self.validate_write_policy()?;
         let eff_read_only = self.read_only.unwrap_or(default_policy.is_read_only());
         let eff_yolo = match self.yolo {
             Some(y) => y,
@@ -125,56 +115,13 @@ pub fn run_batch_command(
     out_jsonl: Option<&Path>,
     runtime: WorkerRuntimeArgs,
 ) -> Result<Vec<BatchTaskReceipt>> {
-    let default_write_policy = runtime.parse_write_policy()?;
+    let default_write_policy = runtime.policy.write_policy()?;
     let specs = read_batch_task_specs(tasks_jsonl)?;
     if specs.is_empty() {
         bail!("batch tasks file {:?} contains 0 task lines", tasks_jsonl);
     }
-    let WorkerRuntimeArgs {
-        model,
-        isolate_copy: default_isolate_copy,
-        read_only: _,
-        yolo: _,
-        model_family,
-        allow_cartridge_model_mismatch,
-        max_turns: default_max_turns,
-        trace_jsonl: default_trace_jsonl,
-        ask_reply: default_ask_reply,
-        cartridge,
-        worker_cmd,
-    } = runtime;
-
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
-    let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
-    let endpoint_spec = WorkerEndpointSpec::try_from_cli(None, worker_cmd.as_deref())?;
-    let worker_cmd_arg = match &endpoint_spec {
-        WorkerEndpointSpec::ManagedLocalStdio => None,
-        WorkerEndpointSpec::CustomShellStdio(cmd) | WorkerEndpointSpec::ResidentHttp(cmd) => {
-            Some(cmd.as_str())
-        }
-    };
-
-    let normalized_model =
-        ModelSourceSpec::parse_with_base_dir(&model, &cwd, Path::new(model.trim()).exists())?
-            .worker_model_id();
-    let launch_options = WorkerLaunchOptions {
-        model_family,
-        allow_cartridge_model_mismatch,
-        trace_jsonl: default_trace_jsonl.clone(),
-    };
-    let cart_label = resolve_default_cartridge_label_for_model(
-        &normalized_model,
-        cartridge_spec.as_sentinel_or_path(),
-    );
-
-    let mut worker = spawn_configured_worker(
-        &normalized_model,
-        cartridge_spec.as_sentinel_or_path(),
-        worker_cmd_arg,
-        &cart_label,
-        default_write_policy.is_read_only(),
-        &launch_options,
-    )?;
+    let mut worker = runtime.resolve_worker(&cwd)?.spawn(default_write_policy)?;
 
     let mut out_file = match out_jsonl {
         Some(path) => {
@@ -193,19 +140,19 @@ pub fn run_batch_command(
 
     let mut receipts = Vec::with_capacity(specs.len());
     for spec in specs {
-        let effective_trace = spec.trace_jsonl.as_ref().or(default_trace_jsonl.as_ref());
+        let effective_trace = spec.trace_jsonl.as_ref().or(runtime.trace_jsonl.as_ref());
         match effective_trace {
             Some(trace_path) => worker.set_trace_jsonl(trace_path)?,
             None => worker.clear_trace_jsonl(),
         }
 
         let task_policy = spec.resolve_write_policy(default_write_policy)?;
-        let isolate_copy = spec.isolate_copy.unwrap_or(default_isolate_copy);
-        let max_turns = spec.max_turns.unwrap_or(default_max_turns);
+        let isolate_copy = spec.isolate_copy.unwrap_or(runtime.policy.isolate_copy);
+        let max_turns = spec.max_turns.unwrap_or(runtime.max_turns);
 
         let resolved_ask_reply: Option<String> = match spec.ask_reply.as_deref() {
             Some(raw) => Some(raw.trim().to_string()),
-            None => default_ask_reply.as_deref().map(|s| s.trim().to_string()),
+            None => runtime.ask_reply.as_deref().map(|s| s.trim().to_string()),
         };
 
         let raw_db_str = spec.db.trim().to_string();

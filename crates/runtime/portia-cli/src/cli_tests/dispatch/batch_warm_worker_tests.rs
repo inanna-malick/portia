@@ -263,3 +263,25 @@ fn batch_task_specs_fail_closed_on_contradictory_write_policies() {
         .expect_err("contradictory write policy must fail");
     assert!(err.to_string().contains("invalid write policy"), "{err}");
 }
+
+#[test]
+fn batch_overrides_distinguish_absent_flags_from_explicit_false() {
+    use portia_core::SessionWritePolicy::{ConfirmWrites, ReadOnly, YoloWrites};
+    let mut task: batch_cmd::BatchTaskSpec = serde_json::from_value(serde_json::json!({
+        "db": ":memory:", "prompt": "SELECT 1;"
+    }))
+    .unwrap();
+    assert_eq!(task.resolve_write_policy(YoloWrites).unwrap(), YoloWrites);
+    task.read_only = Some(true);
+    assert_eq!(task.resolve_write_policy(YoloWrites).unwrap(), ReadOnly);
+    task.read_only = None;
+    task.yolo = Some(true);
+    assert!(task.resolve_write_policy(ReadOnly).is_err());
+    task.read_only = Some(false);
+    assert_eq!(task.resolve_write_policy(ReadOnly).unwrap(), YoloWrites);
+    task.yolo = Some(false);
+    assert_eq!(
+        task.resolve_write_policy(YoloWrites).unwrap(),
+        ConfirmWrites
+    );
+}

@@ -1,16 +1,94 @@
-//! Worker startup and SQL session initialization shared across `run`, `repl`, and `tui`.
+//! Worker launch lowering for local SQL sessions, batch, and RPC clients.
 
-use super::WorkerRuntimeArgs;
+use super::{WorkerOverrideFlags, WorkerRuntimeArgs};
 use crate::driver::LiveSqlSessionDriver;
 use crate::model_identity::WorkerLaunchOptions;
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::{Context, Result};
 use portia_core::{CartridgeRequestSpec, ModelSourceSpec, SessionWritePolicy, WorkerEndpointSpec};
-use portia_rpc::open_local_session_driver_with_policy;
+use portia_rpc::{open_local_session_driver_with_policy, DaemonSpawnConfig};
 use portia_sql::RedactedDbDisplay;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use portia_runtime::spawn_configured_worker;
+
+pub(super) fn client_model_source(model: &str, cwd: &Path) -> Result<ModelSourceSpec> {
+    Ok(ModelSourceSpec::parse_with_base_dir(
+        model,
+        cwd,
+        cwd.join(model.trim()).exists(),
+    )?)
+}
+
+impl WorkerOverrideFlags {
+    pub(super) fn into_daemon_spawn_config(
+        self,
+        model: Option<ModelSourceSpec>,
+        cartridge: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<DaemonSpawnConfig> {
+        let cartridge =
+            CartridgeRequestSpec::from_optional_cli_path(cartridge).anchor_client_path(cwd)?;
+        Ok(DaemonSpawnConfig {
+            default_model: model,
+            default_cartridge: cartridge.as_sentinel_or_path().map(PathBuf::from),
+            worker_cmd: self.worker_cmd.filter(|cmd| !cmd.trim().is_empty()),
+            model_family: self.model_family,
+            allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch,
+        })
+    }
+}
+
+pub(crate) struct LocalWorkerLaunch {
+    model: String,
+    cartridge: CartridgeRequestSpec,
+    cartridge_label: String,
+    endpoint: WorkerEndpointSpec,
+    options: WorkerLaunchOptions,
+}
+
+impl WorkerRuntimeArgs {
+    pub(crate) fn resolve_worker(&self, cwd: &Path) -> Result<LocalWorkerLaunch> {
+        let cartridge = CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref());
+        let endpoint = WorkerEndpointSpec::try_from_cli(None, self.worker.worker_cmd.as_deref())?;
+        let model = client_model_source(&self.model, cwd)?.worker_model_id();
+        let cartridge_label =
+            resolve_default_cartridge_label_for_model(&model, cartridge.as_sentinel_or_path());
+        Ok(LocalWorkerLaunch {
+            model,
+            cartridge,
+            cartridge_label,
+            endpoint,
+            options: WorkerLaunchOptions {
+                model_family: self.worker.model_family.clone(),
+                allow_cartridge_model_mismatch: self.worker.allow_cartridge_model_mismatch,
+                trace_jsonl: self.trace_jsonl.clone(),
+            },
+        })
+    }
+}
+
+impl LocalWorkerLaunch {
+    pub(crate) fn spawn(
+        &self,
+        policy: SessionWritePolicy,
+    ) -> portia_runtime::Result<StdioQwenWorkerClient> {
+        let worker_cmd = match &self.endpoint {
+            WorkerEndpointSpec::ManagedLocalStdio => None,
+            WorkerEndpointSpec::CustomShellStdio(cmd) | WorkerEndpointSpec::ResidentHttp(cmd) => {
+                Some(cmd.as_str())
+            }
+        };
+        spawn_configured_worker(
+            &self.model,
+            self.cartridge.as_sentinel_or_path(),
+            worker_cmd,
+            &self.cartridge_label,
+            policy.is_read_only(),
+            &self.options,
+        )
+    }
+}
 
 pub(in crate::cli_commands) struct HeadlessSqlSession {
     pub driver: LiveSqlSessionDriver,
@@ -27,60 +105,22 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     db: &str,
     runtime: WorkerRuntimeArgs,
 ) -> Result<HeadlessSqlSession> {
-    let write_policy = runtime.parse_write_policy()?;
-    let WorkerRuntimeArgs {
-        model,
-        isolate_copy,
-        read_only: _,
-        yolo: _,
-        model_family,
-        allow_cartridge_model_mismatch,
-        cartridge,
-        worker_cmd,
-        max_turns,
-        ask_reply,
-        trace_jsonl,
-    } = runtime;
+    let write_policy = runtime.policy.write_policy()?;
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
-    let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
-    let endpoint_spec = WorkerEndpointSpec::try_from_cli(None, worker_cmd.as_deref())?;
-    let worker_cmd_arg = match &endpoint_spec {
-        WorkerEndpointSpec::ManagedLocalStdio => None,
-        WorkerEndpointSpec::CustomShellStdio(cmd) | WorkerEndpointSpec::ResidentHttp(cmd) => {
-            Some(cmd.as_str())
-        }
-    };
-    let normalized_model =
-        ModelSourceSpec::parse_with_base_dir(&model, &cwd, Path::new(model.trim()).exists())?
-            .worker_model_id();
-    let launch_options = WorkerLaunchOptions {
-        model_family,
-        allow_cartridge_model_mismatch,
-        trace_jsonl,
-    };
-    let driver = open_local_session_driver_with_policy(db, &cwd, isolate_copy, write_policy)?;
+    let launch = runtime.resolve_worker(&cwd)?;
+    let driver =
+        open_local_session_driver_with_policy(db, &cwd, runtime.policy.isolate_copy, write_policy)?;
     let redacted_db = driver.backend().working_db_display().clone();
-    let cartridge_label = resolve_default_cartridge_label_for_model(
-        &normalized_model,
-        cartridge_spec.as_sentinel_or_path(),
-    );
-    let worker = spawn_configured_worker(
-        &normalized_model,
-        cartridge_spec.as_sentinel_or_path(),
-        worker_cmd_arg,
-        &cartridge_label,
-        write_policy.is_read_only(),
-        &launch_options,
-    )?;
+    let worker = launch.spawn(write_policy)?;
     Ok(HeadlessSqlSession {
         driver,
         worker,
         redacted_db,
-        normalized_model,
-        cartridge_label,
+        normalized_model: launch.model,
+        cartridge_label: launch.cartridge_label,
         write_policy,
-        max_turns,
-        ask_reply,
+        max_turns: runtime.max_turns,
+        ask_reply: runtime.ask_reply,
     })
 }
 
@@ -128,4 +168,31 @@ pub(in crate::cli_commands) fn init_sql_worker_session(
         max_turns: base.max_turns,
         ask_reply: base.ask_reply,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_worker_commands_are_absent_from_session_and_daemon_defaults() {
+        for (input, expected) in [
+            ("", None),
+            (" \t\n", None),
+            ("  worker -x ", Some("  worker -x ")),
+        ] {
+            let config = WorkerOverrideFlags {
+                worker_cmd: Some(input.into()),
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            }
+            .into_daemon_spawn_config(None, None, Path::new("/"))
+            .unwrap();
+            assert_eq!(config.worker_cmd.as_deref(), expected);
+            let open = config.to_open_session_args(":memory:".into()).unwrap();
+            assert_eq!(open.worker_cmd.as_deref(), expected);
+            let server = portia_rpc::RpcServerCliArgs::try_from(config).unwrap();
+            assert_eq!(server.worker_cmd.as_deref(), expected);
+        }
+    }
 }

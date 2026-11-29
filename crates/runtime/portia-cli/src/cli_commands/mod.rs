@@ -51,13 +51,9 @@ pub struct Cli {
     pub command: Commands,
 }
 
-/// Shared worker, model, cartridge, and SQL session controls across `run`, `repl`, `tui`, and `batch`.
+/// SQL session policy shared by local commands and `session open`.
 #[derive(Debug, Clone, Args)]
-pub struct WorkerRuntimeArgs {
-    /// HuggingFace model ID, short scale alias (`0.8b-base`, `2b-base`, `4b-base`, `9b-base`), or
-    /// local snapshot path (`Qwen/Qwen3.5-0.8B-Base`, `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-4B-Base`, `Qwen/Qwen3.5-9B-Base`).
-    #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
-    pub model: String,
+pub struct SqlSessionPolicyFlags {
     /// Clone a local SQLite database into a disposable `VACUUM INTO` sandbox before running.
     #[arg(long)]
     pub isolate_copy: bool,
@@ -67,12 +63,39 @@ pub struct WorkerRuntimeArgs {
     /// Execute `[MODE: WRITE]` statements directly without out-of-context operator confirmation.
     #[arg(long, conflicts_with = "read_only")]
     pub yolo: bool,
+}
+
+impl SqlSessionPolicyFlags {
+    pub fn write_policy(
+        &self,
+    ) -> Result<portia_core::SessionWritePolicy, portia_core::SessionPolicyError> {
+        portia_core::SessionWritePolicy::try_from_dto_flags(self.read_only, self.yolo)
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct WorkerOverrideFlags {
+    /// Optional custom command line to spawn a JSON-over-stdio worker subprocess via `sh -c`.
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
+    pub worker_cmd: Option<String>,
     /// Canonical checkpoint identity for local directories without provenance metadata.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub model_family: Option<String>,
     /// Permit deliberate cross-family transfer; tensor and schema validation remain mandatory.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub allow_cartridge_model_mismatch: bool,
+}
+
+/// Shared controls across `run`, `repl`, `tui`, and `batch`.
+#[derive(Debug, Clone, Args)]
+pub struct WorkerRuntimeArgs {
+    /// HuggingFace model ID, short scale alias (`0.8b-base`, `2b-base`, `4b-base`, `9b-base`), or local snapshot path.
+    #[arg(long, default_value = portia_rpc::RpcServerCliArgs::DEFAULT_MODEL)]
+    pub model: String,
+    #[command(flatten)]
+    pub policy: SqlSessionPolicyFlags,
+    #[command(flatten)]
+    pub worker: WorkerOverrideFlags,
     /// Maximum turns per task before stopping with a turn-limit error.
     #[arg(long, default_value_t = 64, help_heading = "Builder & Runtime Overrides")]
     pub max_turns: usize,
@@ -85,18 +108,6 @@ pub struct WorkerRuntimeArgs {
     /// Optional path to a compiled cartridge JSON bundle or `none` for unpatched `W_0`.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub cartridge: Option<PathBuf>,
-    /// Optional custom command line to spawn a JSON-over-stdio worker subprocess via `sh -c`.
-    #[arg(long, help_heading = "Builder & Runtime Overrides")]
-    pub worker_cmd: Option<String>,
-}
-
-impl WorkerRuntimeArgs {
-    /// Reject conflicting read-only and pre-authorized write flags.
-    pub fn parse_write_policy(
-        &self,
-    ) -> std::result::Result<portia_core::SessionWritePolicy, portia_core::SessionPolicyError> {
-        portia_core::SessionWritePolicy::try_from_dto_flags(self.read_only, self.yolo)
-    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -235,16 +246,14 @@ pub enum Commands {
         /// Bind a local Unix domain socket for concurrent/sequential `JSON-RPC 2.0` client connections.
         #[arg(long)]
         unix_socket: Option<PathBuf>,
-        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
+        #[arg(long, default_value = portia_rpc::RpcServerCliArgs::DEFAULT_MODEL)]
         default_model: String,
+        #[arg(long, hide = true, conflicts_with = "default_model", value_parser = portia_core::ModelSourceSpec::parse_wire_strict)]
+        resolved_default_model: Option<portia_core::ModelSourceSpec>,
         #[arg(long)]
         default_cartridge: Option<PathBuf>,
-        #[arg(long)]
-        worker_cmd: Option<String>,
-        #[arg(long)]
-        model_family: Option<String>,
-        #[arg(long, default_value_t = false)]
-        allow_cartridge_model_mismatch: bool,
+        #[command(flatten)]
+        worker: WorkerOverrideFlags,
     },
     /// Drive warm stateful SQL sessions (`open`, `prompt`, `resume`, `inspect`, `list`, `reset`, `close`, `shutdown-daemon`) over a local Unix socket.
     #[command(name = "session")]
