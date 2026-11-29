@@ -107,7 +107,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             },
                             |txt| bpe_enc.encode_plain(txt),
                         );
-                        match eval_res {
+                        match eval_res.and_then(|after| {
+                            let plan = cold_replay::plan_fold_splice(&before_tree, &after)?;
+                            Ok((after, plan))
+                        }) {
                             Err(err) => (
                                 Some(call_val),
                                 ExoToolOutcome::ModelError {
@@ -115,9 +118,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     error: err,
                                 },
                             ),
-                            Ok(mut after_tree) => {
-                                let splice_plan =
-                                    compute_collar4_splice_plan(&before_tree, &after_tree);
+                            Ok((mut after_tree, splice_plan)) => {
                                 let fold_snap =
                                     SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"));
                                 let bank_policy = worker.bank_resolution_policy();

@@ -3,6 +3,7 @@
 //! seeding, and `PreparedActorTurn` staging.
 
 use crate::automaton::ExoEpisodeState;
+use crate::dom::snapshot_cursor::{coalesce_replay_spans, linearize_dom_tree};
 use crate::dom::{flatten_token_tape, ContextNode, ContextTree};
 use crate::scheduler::boot::extract_clause_token_spans;
 use crate::scheduler::bpe_encoder::PlainBpeEncoder;
@@ -11,7 +12,7 @@ use crate::types::{ActorId, ExoToolOutcome};
 use portia_core::exo::{KvSlotId, ReplaySuffixSpan, SnapshotId};
 use portia_core::machine::PrefillReply;
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
-use portia_core::{ExoRoleStance, KvPrefillDisposition, PenOwner};
+use portia_core::{ExoRoleStance, KvPrefillDisposition};
 use portia_runtime::{EpisodeReplayTape, RecordedEffectReply, WorkerTransport};
 use std::collections::BTreeMap;
 
@@ -44,23 +45,6 @@ pub(super) struct PreparedActorTurn {
     pub(super) pre_snap: Option<SnapshotId>,
     pub(super) post_snap: Option<SnapshotId>,
     pub(super) turn_spec: ExoIsaTurnRequestSpec,
-}
-
-pub(super) fn coalesce_replay_spans(raw: &[ReplaySuffixSpan]) -> Vec<ReplaySuffixSpan> {
-    let mut coalesced: Vec<ReplaySuffixSpan> = Vec::with_capacity(raw.len());
-    for span in raw {
-        if span.token_ids.is_empty() {
-            continue;
-        }
-        if let Some(last) = coalesced.last_mut() {
-            if last.bank == span.bank && last.pen == span.pen {
-                last.token_ids.extend_from_slice(&span.token_ids);
-                continue;
-            }
-        }
-        coalesced.push(span.clone());
-    }
-    coalesced
 }
 
 pub(super) fn slice_replay_spans_from_token_offset(
@@ -105,7 +89,8 @@ pub(super) fn prefill_replay_span<W: WorkerTransport + ?Sized>(
     Ok(())
 }
 
-pub(super) fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
+#[must_use]
+pub fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
     if let ContextNode::TurnRecord(ref rec) = tree.label {
         if rec.deflated_intervention.is_some() {
             return true;
@@ -115,20 +100,45 @@ pub(super) fn tree_has_any_deflated_turn(tree: &ContextTree) -> bool {
 }
 
 pub(super) fn tree_has_deflated_turn_from_offset(tree: &ContextTree, token_offset: usize) -> bool {
-    let mut cursor = 0usize;
-    for child in &tree.children {
-        let node_tokens = flatten_token_tape(child).total_tokens;
-        let node_end = cursor.saturating_add(node_tokens);
-        if let ContextNode::TurnRecord(ref rec) = child.label {
-            if rec.deflated_intervention.is_some() && node_end > token_offset {
-                return true;
-            }
-        } else if tree_has_any_deflated_turn(child) && node_end > token_offset {
-            return true;
-        }
-        cursor = node_end;
+    if !tree_has_any_deflated_turn(tree) {
+        return false;
     }
-    false
+    let wire = linearize_dom_tree(tree);
+    wire.deflated_actions.last().is_some_and(|last| {
+        wire.segments[..last.segments.end]
+            .iter()
+            .map(|span| span.token_ids.len())
+            .sum::<usize>()
+            > token_offset
+    })
+}
+
+pub(super) fn plan_fold_splice(
+    before: &ContextTree,
+    after: &ContextTree,
+) -> Result<crate::dom::Collar4SplicePlan, crate::ModelVisibleToolError> {
+    let reject = || {
+        crate::ModelVisibleToolError::InvalidFoldScript {
+        detail: "Fold cannot replay a retained deflation intervention; remove the intervened turn and its affected prefix before splicing".to_owned(),
+    }
+    };
+    if tree_has_any_deflated_turn(after) {
+        return Err(reject());
+    }
+    let splice = crate::dom::compute_collar4_splice_plan(before, after);
+    if tree_has_any_deflated_turn(before) {
+        let wire = linearize_dom_tree(before);
+        if wire.deflated_actions.first().is_some_and(|first| {
+            wire.segments[..first.segments.start]
+                .iter()
+                .map(|span| span.token_ids.len())
+                .sum::<usize>()
+                < splice.wire_spec.prefix_unchanged_tokens
+        }) {
+            return Err(reject());
+        }
+    }
+    Ok(splice)
 }
 
 /// Rebuild the selected slot from an empty session, replaying recorded interventions in order.
@@ -136,90 +146,40 @@ pub fn cold_replay_context_tree_on_selected_slot<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     tree: &ContextTree,
 ) -> Result<usize, SchedulerError> {
-    if !tree_has_any_deflated_turn(tree) {
-        let tape = flatten_token_tape(tree);
-        let coalesced_spans = coalesce_replay_spans(&tape.spans);
-        worker.reset_session()?;
-        for (idx, span) in coalesced_spans.iter().enumerate() {
-            let disp = if idx == 0 {
-                KvPrefillDisposition::ResetSessionKv
-            } else {
-                KvPrefillDisposition::AppendIntraTurnKv
-            };
-            prefill_replay_span(worker, span, disp)?;
-        }
-        return Ok(tape.total_tokens);
-    }
-
+    let wire = linearize_dom_tree(tree);
     worker.reset_session()?;
     let mut tokens_replayed = 0;
-    let mut pending_spans: Vec<ReplaySuffixSpan> = Vec::new();
-
-    for child in &tree.children {
-        match &child.label {
-            ContextNode::TurnRecord(rec) if rec.deflated_intervention.is_some() => {
-                let coalesced = coalesce_replay_spans(&pending_spans);
-                pending_spans.clear();
-                for span in &coalesced {
-                    let disp = if tokens_replayed == 0 {
-                        KvPrefillDisposition::ResetSessionKv
-                    } else {
-                        KvPrefillDisposition::AppendIntraTurnKv
-                    };
-                    prefill_replay_span(worker, span, disp)?;
-                    tokens_replayed += span.token_ids.len();
-                }
-
-                if let Some(ref interv) = rec.deflated_intervention {
-                    let action_spans = if !rec.action_spans.is_empty() {
-                        rec.action_spans.clone()
-                    } else {
-                        vec![ReplaySuffixSpan {
-                            bank: rec.action_bank,
-                            pen: rec.action_pen,
-                            token_ids: rec.action_tokens.as_slice().to_vec(),
-                        }]
-                    };
-                    let action_len: usize =
-                        action_spans.iter().map(|span| span.token_ids.len()).sum();
-                    worker.replay_deflated_turn(
-                        action_spans,
-                        interv.clone(),
-                        rec.post_turn_snapshot.clone(),
-                    )?;
-                    tokens_replayed += action_len;
-                }
-
-                if !rec.obs_tokens.as_slice().is_empty() {
-                    pending_spans.push(ReplaySuffixSpan {
-                        bank: rec.obs_bank,
-                        pen: PenOwner::HarnessPen,
-                        token_ids: rec.obs_tokens.as_slice().to_vec(),
-                    });
-                }
-            }
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. }
-            | ContextNode::TurnRecord(_)
-            | ContextNode::FoldedSection { .. }
-            | ContextNode::PinnedFileExcerpt { .. } => {
-                pending_spans.extend(flatten_token_tape(child).spans);
-            }
-        }
+    let mut cursor = 0;
+    for action in wire.deflated_actions {
+        prefill_plain_spans(
+            worker,
+            &wire.segments[cursor..action.segments.start],
+            &mut tokens_replayed,
+        )?;
+        cursor = action.segments.end;
+        let spans = &wire.segments[action.segments];
+        worker.replay_deflated_turn(spans.to_vec(), action.intervention, action.post_snapshot)?;
+        tokens_replayed += spans.iter().map(|span| span.token_ids.len()).sum::<usize>();
     }
+    prefill_plain_spans(worker, &wire.segments[cursor..], &mut tokens_replayed)?;
+    Ok(tokens_replayed)
+}
 
-    let trailing = coalesce_replay_spans(&pending_spans);
-    for span in &trailing {
-        let disp = if tokens_replayed == 0 {
+fn prefill_plain_spans<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    spans: &[ReplaySuffixSpan],
+    tokens_replayed: &mut usize,
+) -> Result<(), SchedulerError> {
+    for span in coalesce_replay_spans(spans) {
+        let disposition = if *tokens_replayed == 0 {
             KvPrefillDisposition::ResetSessionKv
         } else {
             KvPrefillDisposition::AppendIntraTurnKv
         };
-        prefill_replay_span(worker, span, disp)?;
-        tokens_replayed += span.token_ids.len();
+        prefill_replay_span(worker, &span, disposition)?;
+        *tokens_replayed += span.token_ids.len();
     }
-    Ok(tokens_replayed)
+    Ok(())
 }
 
 pub(super) fn infer_goal_clause_spans_if_empty(

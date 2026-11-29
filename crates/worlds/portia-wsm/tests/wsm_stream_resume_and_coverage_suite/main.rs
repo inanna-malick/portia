@@ -337,10 +337,13 @@ fn contains_token_id_array(val: &serde_json::Value, key: &str) -> bool {
             }
             map.values().any(|child| contains_token_id_array(child, key))
         }
-        serde_json::Value::Array(items) => {
-            items.iter().any(|child| contains_token_id_array(child, key))
-        }
-        _ => false,
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|child| contains_token_id_array(child, key)),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => false,
     }
 }
 

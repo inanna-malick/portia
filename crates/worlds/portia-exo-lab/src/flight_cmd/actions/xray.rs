@@ -119,7 +119,9 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
 
     let cart_file_opt = match state.cartridge_request_spec() {
         CartridgeRequestSpec::ExplicitFile(p) if p.is_file() => Some(p),
-        _ => None,
+        CartridgeRequestSpec::ExplicitFile(_)
+        | CartridgeRequestSpec::AutoDefaultForModel
+        | CartridgeRequestSpec::UnpatchedBase => None,
     };
     if include_gate1 || cart_file_opt.is_some() {
         let gate1_tmp = tempfile::tempdir()?;

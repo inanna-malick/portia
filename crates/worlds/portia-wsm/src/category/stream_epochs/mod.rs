@@ -120,6 +120,22 @@ pub struct EpochAnchorDeltaSummary {
     pub censored_or_unscored_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CategoryDomainSelection {
+    Alternating,
+    Fixed(CategoryDomainKind),
+}
+
+impl EpochStreamConfig {
+    fn domain_selection(&self) -> CategoryDomainSelection {
+        self.domain.map_or(
+            CategoryDomainSelection::Alternating,
+            CategoryDomainSelection::Fixed,
+        )
+    }
+}
+
 /// Persisted inside `<run_dir>/epochs/epoch_NNNN_<sha8>/epoch_manifest.json` alongside `cartridge_snapshot.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochManifest {
@@ -134,6 +150,8 @@ pub struct EpochManifest {
     pub renderer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnitude_band: Option<WordShellMagnitudeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_selection: Option<CategoryDomainSelection>,
     #[serde(default = "default_adaptive_dev_evidence_tier")]
     pub evidence_tier: String,
     pub cartridge_sha256: Option<String>,
@@ -423,6 +441,13 @@ impl EpochStreamDriver {
             None => None,
         };
         let mut epoch_index = self.next_epoch_index;
+        let mut next_epoch_index = epoch_index
+            .checked_add(1)
+            .context("epoch index exhausted")?;
+        let mut next_pair_idx = self.start_pair_idx;
+        next_pair_idx
+            .checked_add(self.config.max_items.unwrap_or(1))
+            .context("pair index exhausted")?;
         let parent_anchors = self.resume_parent_anchors.clone();
         let mut active = open_epoch(
             self,
@@ -437,13 +462,15 @@ impl EpochStreamDriver {
         let evidence_tier = self.config.evidence_tier();
         let mut transitions = Vec::new();
 
-        for step in 0usize.. {
-            if self.config.max_items.is_some_and(|limit| step >= limit) {
-                break;
-            }
-            let pair_idx = self.start_pair_idx + step;
+        while self
+            .config
+            .max_items
+            .is_none_or(|limit| next_pair_idx - self.start_pair_idx < limit)
+        {
+            let pair_idx = next_pair_idx;
+            next_pair_idx = pair_idx.checked_add(1).context("pair index exhausted")?;
 
-            if step > 0 {
+            if pair_idx != self.start_pair_idx {
                 if let Some(ref watch_path) = self.config.watch_cartridge {
                     ensure!(
                         self.config.partition != CategoryPartition::InternalFresh,
@@ -451,12 +478,15 @@ impl EpochStreamDriver {
                     );
                     let (bytes, sha256) = read_sha256(watch_path)?;
                     if active.cartridge_sha256.as_deref() != Some(sha256.as_str()) {
+                        epoch_index = next_epoch_index;
+                        next_epoch_index = epoch_index
+                            .checked_add(1)
+                            .context("epoch index exhausted")?;
                         let prev_idx = active.epoch_index;
                         let (rec, parent_anchors) = active.seal_and_into_transition_record()?;
                         append_jsonl_unbuffered(&mut self.stream_index_file, &rec, "stream_index")?;
                         transitions.push(rec);
 
-                        epoch_index += 1;
                         active = open_epoch(
                             self,
                             executor,
@@ -638,13 +668,10 @@ impl EpochStreamDriver {
         append_jsonl_unbuffered(&mut self.stream_index_file, &final_rec, "stream_index")?;
         transitions.push(final_rec);
 
-        self.next_epoch_index = final_epoch_index + 1;
+        self.next_epoch_index = next_epoch_index;
         self.resume_parent_epoch_index = Some(final_epoch_index);
         self.resume_parent_anchors = final_anchors;
-        self.start_pair_idx += transitions
-            .iter()
-            .map(|r| r.fresh_twins_evaluated)
-            .sum::<usize>();
+        self.start_pair_idx = next_pair_idx;
 
         Ok(transitions)
     }

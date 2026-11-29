@@ -203,6 +203,8 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             ),
             magnitude_band: (driver.world_source == WsmWorldSource::LunaWordShells)
                 .then_some(driver.magnitude_band),
+            domain_selection: (driver.world_source == WsmWorldSource::Category)
+                .then(|| driver.config.domain_selection()),
             evidence_tier: driver.config.evidence_tier().to_owned(),
             cartridge_sha256: cartridge_sha256.clone(),
             lowered_plan_sha256,

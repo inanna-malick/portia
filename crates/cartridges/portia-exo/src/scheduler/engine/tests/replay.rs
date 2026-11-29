@@ -223,8 +223,9 @@ async fn resume_persisted_root_hardens_cold_fallback_drift_transport_err_danglin
     let _ = Mode::Read;
 }
 
-#[tokio::test]
-async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
+async fn warm_intervened_history(
+    second_turn: Option<ExoIsaTurnOutput>,
+) -> (ResumeProbeWorker, crate::dom::ContextTree) {
     use portia_core::relay::protocol::inkling_exo_isa::compute_lane_basis_sha256;
     let tmp = tempfile::tempdir().unwrap();
     init_tiny_git_repo(tmp.path());
@@ -243,8 +244,10 @@ async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
         whitener_spec: None,
     });
     warm.scripted_turns.push(turn);
+    warm.scripted_turns.extend(second_turn);
     let mut config = ActorSchedulerConfig::default();
-    config.resource_profile.breakpoints.pause_every_turns = 1;
+    config.resource_profile.breakpoints.pause_every_turns =
+        u32::try_from(warm.scripted_turns.len()).unwrap();
     let mut scheduler = ActorScheduler::boot_root(
         &mut warm,
         attach_test_sandbox(&tmp).await,
@@ -257,15 +260,22 @@ async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
     .await
     .unwrap();
     scheduler.run_until_root_done(&mut warm).await.unwrap();
-    let tree = &scheduler
+    let tree = scheduler
         .node(&ActorNodeId::root())
         .unwrap()
         .episode
-        .context_tree;
+        .context_tree
+        .clone();
+    (warm, tree)
+}
+
+#[tokio::test]
+async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
+    let (warm, tree) = warm_intervened_history(None).await;
     assert_eq!(warm.interventions.len(), 1);
     let mut cold = ResumeProbeWorker::default();
     cold.select_kv_slot("fork_or_xray");
-    let length = cold_replay_context_tree_on_selected_slot(&mut cold, tree).unwrap();
+    let length = cold_replay_context_tree_on_selected_slot(&mut cold, &tree).unwrap();
     assert_eq!(length, warm.slot_tokens[&warm.active_slot].len());
     assert_eq!(
         cold.slot_tokens[&cold.active_slot],
@@ -278,10 +288,82 @@ async fn cold_rebuild_matches_warm_intervention_at_the_next_turn_boundary() {
     assert_eq!(cold.interventions, warm.interventions);
     cold.unsupported_token_batches = true;
     assert!(matches!(
-        cold_replay_context_tree_on_selected_slot(&mut cold, tree),
+        cold_replay_context_tree_on_selected_slot(&mut cold, &tree),
         Err(SchedulerError::Runtime(RuntimeError::WorkerFatal(
             WorkerFatalError::UnsupportedTokenBatchReplay
         )))
     ));
     assert!(cold.slot_tokens[&cold.active_slot].is_empty());
+}
+
+#[tokio::test]
+async fn nested_deflation_replays_at_warm_offset_and_preserves_descendant_observation() {
+    let next = build_read_span_output(&BytePlusOneBpeEncoder);
+    let (warm, mut tree) = warm_intervened_history(Some(next)).await;
+    let descendant = tree.children.pop().unwrap();
+    let mut intervened = tree.children.pop().unwrap();
+    let ContextNode::TurnRecord(last) = &descendant.label else {
+        panic!("expected second turn")
+    };
+    let obs = last.obs_tokens.clone();
+    assert!(!obs.is_empty());
+    intervened.children.push(descendant);
+    let section = tree.children.last_mut().unwrap();
+    let ContextNode::UserGoal {
+        tokens, wire_text, ..
+    } = &section.label
+    else {
+        panic!("expected goal")
+    };
+    section.label = ContextNode::FoldedSection {
+        title: "Nested history".into(),
+        markdown_body: wire_text.clone(),
+        wire_text: wire_text.clone(),
+        tokens: tokens.clone(),
+        post_node_snapshot: None,
+    };
+    section.children.push(intervened);
+    let mut cold = ResumeProbeWorker::default();
+    cold.select_kv_slot("nested");
+    let count = cold_replay_context_tree_on_selected_slot(&mut cold, &tree).unwrap();
+    assert_eq!(count, warm.slot_tokens[&warm.active_slot].len());
+    let tokens = &cold.slot_tokens[&cold.active_slot];
+    assert_eq!(tokens, &warm.slot_tokens[&warm.active_slot]);
+    assert!(tokens.ends_with(obs.as_slice()));
+    assert_eq!(
+        coalesce_replay_spans(&cold.slot_spans[&cold.active_slot]),
+        coalesce_replay_spans(&warm.slot_spans[&warm.active_slot])
+    );
+    assert_eq!(warm.interventions.len(), 1);
+    assert_eq!(cold.interventions, warm.interventions);
+    assert!(tree_has_deflated_turn_from_offset(
+        &tree,
+        warm.interventions[0].0
+    ));
+    assert!(!tree_has_deflated_turn_from_offset(
+        &tree,
+        count - obs.len()
+    ));
+}
+
+#[tokio::test]
+async fn fold_refuses_retained_interventions_but_allows_their_removal() {
+    let fold = build_span_output(
+        &BytePlusOneBpeEncoder,
+        ExoChannel::Fold,
+        r#"ctx.keep_goal().h2("Notes", "retained").keep_last_turns(1).build()"#,
+    );
+    let (worker, mut tree) = warm_intervened_history(Some(fold)).await;
+    let rejected = tree.children.pop().unwrap();
+    let ContextNode::TurnRecord(record) = rejected.label else {
+        panic!("expected Fold outcome")
+    };
+    assert!(
+        matches!(record.outcome, ExoToolOutcome::ModelError { channel: ExoChannel::Fold, error: ModelVisibleToolError::InvalidFoldScript { detail } } if detail.contains("deflation intervention"))
+    );
+    assert_eq!(worker.interventions.len(), 1);
+    assert!(cold_replay::plan_fold_splice(&tree, &tree).is_err());
+    let mut pruned = tree.clone();
+    pruned.children.pop().unwrap();
+    assert!(cold_replay::plan_fold_splice(&tree, &pruned).is_ok());
 }

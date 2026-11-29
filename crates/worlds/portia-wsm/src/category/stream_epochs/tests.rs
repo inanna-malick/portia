@@ -614,9 +614,7 @@ fn wsm_astra_c5_calibration_fit_primary_vs_internal_fresh_independent_renderer_4
         );
 }
 
-#[test]
-fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
-    let dir = tempfile::tempdir().unwrap();
+fn resume_fixture(dir: &tempfile::TempDir) -> (EpochStreamConfig, MockSwapExecutor) {
     let cfg = EpochStreamConfig {
         run_dir: dir.path().into(),
         seed: 17,
@@ -627,7 +625,7 @@ fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
         watch_cartridge: None,
         max_anchor_replays_per_epoch: 2,
     };
-    let mut exec = MockSwapExecutor {
+    let exec = MockSwapExecutor {
         run_dir: cfg.run_dir.clone(),
         watch_path: None,
         mounted_epoch: 0,
@@ -636,6 +634,13 @@ fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
         seen_current_during_mount_or_replay: vec![],
         fresh_seen: BTreeSet::new(),
     };
+    (cfg, exec)
+}
+
+#[test]
+fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, mut exec) = resume_fixture(&dir);
     run_unbounded_category_epoch_stream(&cfg, &mut exec).unwrap();
     let epochs = dir.path().join("epochs");
     let orphan = epochs.join("epoch_0008_stock000");
@@ -656,7 +661,7 @@ fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
         } else {
             br#"{"pair_idx":7,"new_outcome":"both_correct"}"#
         };
-        for invalid in [b"{".as_slice(), &[0xff]] {
+        for invalid in [b"{".as_slice(), &[0xff], br#"[7,"both_correct"]"#] {
             fs::write(&path, [first, b"\n", invalid, b"\n", first].concat()).unwrap();
             let err = format!("{:#}", scan().err().unwrap());
             assert!(err.contains(&format!("{name}: line 2")), "{err}");
@@ -665,4 +670,108 @@ fn resume_uses_only_committed_rows_and_fails_closed_at_corrupt_coordinates() {
         assert!(scan().err().unwrap().to_string().contains(name));
         fs::write(path, original).unwrap();
     }
+}
+
+#[test]
+fn category_resume_requires_the_original_domain_selection() {
+    for domain in [
+        None,
+        Some(CategoryDomainKind::Reduction),
+        Some(CategoryDomainKind::Discourse),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, mut exec) = resume_fixture(&dir);
+        config.domain = domain;
+        run_unbounded_category_epoch_stream(&config, &mut exec).unwrap();
+        EpochStreamDriver::new(config.clone()).unwrap();
+        for changed in [
+            None,
+            Some(CategoryDomainKind::Reduction),
+            Some(CategoryDomainKind::Discourse),
+        ] {
+            if changed != domain {
+                let err = EpochStreamDriver::new(EpochStreamConfig {
+                    domain: changed,
+                    ..config.clone()
+                })
+                .err()
+                .unwrap();
+                assert!(err.to_string().contains("domain_selection"), "{err}");
+            }
+        }
+        let path = dir.path().join("current/epoch_manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("domain_selection")
+            .unwrap();
+        fs::write(path, manifest.to_string()).unwrap();
+        assert!(EpochStreamDriver::new(config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("domain_selection"));
+    }
+}
+
+#[test]
+fn resume_rejects_misfiled_and_duplicate_committed_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    run_unbounded_category_epoch_stream(&config, &mut exec).unwrap();
+    let scan_error = || {
+        EpochStreamDriver::new(config.clone())
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let path = dir.path().join("current/epoch_manifest.json");
+    let original = fs::read(&path).unwrap();
+    for (key, value) in [
+        ("epoch_index", serde_json::json!(1)),
+        ("epoch_dir_name", serde_json::json!("epoch_0000_other")),
+    ] {
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest[key] = value;
+        fs::write(&path, manifest.to_string()).unwrap();
+        let err = scan_error();
+        assert!(
+            err.contains(key) && err.contains("epoch_manifest.json"),
+            "{err}"
+        );
+    }
+    fs::write(&path, &original).unwrap();
+    let duplicate = dir.path().join("epochs/epoch_0000_other");
+    fs::create_dir(&duplicate).unwrap();
+    let mut copy: EpochManifest = serde_json::from_slice(&original).unwrap();
+    copy.epoch_dir_name = "epoch_0000_other".into();
+    fs::write(
+        duplicate.join("epoch_manifest.json"),
+        serde_json::to_vec(&copy).unwrap(),
+    )
+    .unwrap();
+    assert!(scan_error().contains("duplicate committed epoch index 0"));
+}
+
+#[test]
+fn exhausted_cursors_fail_before_publishing_an_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut exec) = resume_fixture(&dir);
+    let mut driver = EpochStreamDriver::new(config).unwrap();
+    driver.start_pair_idx = usize::MAX - 1;
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("pair index exhausted"));
+    driver.start_pair_idx = 0;
+    driver.next_epoch_index = usize::MAX;
+    assert!(driver
+        .run(&mut exec)
+        .unwrap_err()
+        .to_string()
+        .contains("epoch index exhausted"));
+    assert_eq!(fs::read_dir(dir.path().join("epochs")).unwrap().count(), 0);
 }

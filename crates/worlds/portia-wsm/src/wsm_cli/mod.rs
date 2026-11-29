@@ -356,7 +356,12 @@ pub fn is_qwen3_base_model(model: &str, model_family: Option<&str>) -> bool {
                 Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
                 Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
                 Some(serde_json::Value::Object(obj)) => !obj.is_empty(),
-                _ => false,
+                Some(
+                    serde_json::Value::Null
+                    | serde_json::Value::Bool(_)
+                    | serde_json::Value::Number(_),
+                )
+                | None => false,
             };
             return !has_chat_template;
         }

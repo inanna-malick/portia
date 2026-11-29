@@ -15,4 +15,4 @@ In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docke
 
 Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.
 
-Cold flight fork and X-ray prefixes use the scheduler’s intervention-aware selected-slot rebuild, also used by cold sibling mining.
+Flight fork and sibling mining bypass token-only snapshot restore for intervention-bearing prefixes. They use the scheduler’s intervention-aware cold rebuild, as does flight X-ray. A failed fork rebuild drops the child slot.

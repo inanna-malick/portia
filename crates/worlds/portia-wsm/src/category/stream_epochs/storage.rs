@@ -9,6 +9,24 @@ fn parse_epoch_dir_index(dir_name: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
+fn decode_object<T: serde::de::DeserializeOwned>(raw: &[u8]) -> serde_json::Result<T> {
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_slice(raw);
+    let value =
+        serde::Deserializer::deserialize_map(&mut parser, ObjectVisitor(std::marker::PhantomData))?;
+    parser.end()?;
+    Ok(value)
+}
+
 fn visit_epoch_rows<T: serde::de::DeserializeOwned>(
     path: &Path,
     mut visit: impl FnMut(T) -> Result<()>,
@@ -17,7 +35,7 @@ fn visit_epoch_rows<T: serde::de::DeserializeOwned>(
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let location = || format!("{}: line {}", path.display(), index + 1);
         let line = line.with_context(location)?;
-        visit(serde_json::from_str(&line).with_context(location)?).with_context(location)?;
+        visit(decode_object(line.as_bytes()).with_context(location)?).with_context(location)?;
     }
     Ok(())
 }
@@ -37,25 +55,33 @@ pub(super) fn scan_existing_epochs(
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if let Some(idx) = parse_epoch_dir_index(name_str) {
+        let index = entry.file_name().to_str().and_then(parse_epoch_dir_index);
+        if let Some(idx) = index {
             next_epoch_index =
                 next_epoch_index.max(idx.checked_add(1).context("epoch index exhausted")?);
-            let manifest = entry.path().join("epoch_manifest.json");
-            match fs::symlink_metadata(&manifest) {
-                Ok(_) => epoch_dirs.push((idx, entry.path())),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed inspecting {}", manifest.display()))
-                }
+        }
+        let manifest = entry.path().join("epoch_manifest.json");
+        match fs::symlink_metadata(&manifest) {
+            Ok(_) => {
+                let idx = index.with_context(|| format!("invalid epoch directory for {}", manifest.display()))?;
+                epoch_dirs.push((idx, entry.path()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed inspecting {}", manifest.display()))
             }
         }
     }
-    epoch_dirs.sort_by_key(|(idx, _)| *idx);
+    epoch_dirs.sort();
+    for pair in epoch_dirs.windows(2) {
+        ensure!(
+            pair[0].0 != pair[1].0,
+            "duplicate committed epoch index {}: {} and {}",
+            pair[0].0,
+            pair[0].1.display(),
+            pair[1].1.display()
+        );
+    }
 
     let Some((max_idx, latest_dir)) = epoch_dirs.last().cloned() else {
         return Ok(ResumeScanState {
@@ -70,12 +96,24 @@ pub(super) fn scan_existing_epochs(
     let mut max_seen_pair_idx: Option<usize> = None;
     let mut seen = BTreeSet::new();
     let mut parent_anchors = Vec::new();
-    for (_, dir_path) in &epoch_dirs {
+    for (idx, dir_path) in &epoch_dirs {
         let manifest_path = dir_path.join("epoch_manifest.json");
         let raw_manifest = fs::read(&manifest_path)
             .with_context(|| format!("failed reading {}", manifest_path.display()))?;
-        let prior_manifest: EpochManifest = serde_json::from_slice(&raw_manifest)
+        let prior_manifest: EpochManifest = decode_object(&raw_manifest)
             .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
+        ensure!(
+            prior_manifest.epoch_index == *idx,
+            "epoch_index mismatch in {}: expected {idx}, found {}",
+            manifest_path.display(),
+            prior_manifest.epoch_index
+        );
+        ensure!(
+            dir_path.file_name() == Some(std::ffi::OsStr::new(&prior_manifest.epoch_dir_name)),
+            "epoch_dir_name mismatch in {}: found {:?}",
+            manifest_path.display(),
+            prior_manifest.epoch_dir_name
+        );
         if let Some(prior_seed) = prior_manifest.seed {
             if prior_seed != config.seed {
                 bail!(
@@ -102,9 +140,17 @@ pub(super) fn scan_existing_epochs(
                     );
             }
         }
-        if world_source == WsmWorldSource::LunaWordShells {
-            ensure!(prior_manifest.magnitude_band == Some(magnitude_band),
-                    "resume mismatch on {}: missing or mismatched Luna magnitude_band (requested {magnitude_band})", manifest_path.display());
+        match world_source {
+            WsmWorldSource::Category => ensure!(
+                prior_manifest.domain_selection == Some(config.domain_selection()),
+                "resume mismatch on {}: missing or mismatched Category domain_selection (requested {:?})",
+                manifest_path.display(), config.domain_selection()
+            ),
+            WsmWorldSource::LunaWordShells => ensure!(
+                prior_manifest.magnitude_band == Some(magnitude_band),
+                "resume mismatch on {}: missing or mismatched Luna magnitude_band (requested {magnitude_band})",
+                manifest_path.display()
+            ),
         }
 
         let res_path = dir_path.join("results.jsonl");

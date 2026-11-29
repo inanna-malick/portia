@@ -128,7 +128,7 @@ impl LiveQwenEpochExecutor {
                     select_active_bank_from_manifest(Some(&manifest), explicit_bank, has_mux)?;
                 (p.to_path_buf(), Some(sha256), bank)
             }
-            _ => {
+            Some(_) | None => {
                 let bank = select_active_bank_from_manifest(None, explicit_bank, has_mux)?;
                 (PathBuf::from("none"), None, bank)
             }
