@@ -375,13 +375,13 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: List tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n{\"tables\":[\"items\"]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n{\"row_count\":1,\"rows\":[{\"id\":1}]}\n</tool_response><|im_end|>\n"
-                "<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return 1 matching row to the user.\n</think>\n<result>\n{\"rows\":[{\"id\":1}],\"summary\":\"Done.\"}\n</result><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return 1 matching row to the user.\n</think>\n<result>\nRETURN rows\nSummary: Done.\n</result><|im_end|>\n"
                 "<|im_start|>user\nInspect item 1 again.<|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n{\"row_count\":1,\"rows\":[{\"id\":1}]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE:"
             )
             ana_h = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
@@ -401,11 +401,11 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             abstain_wire = (
                 "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Check id 999.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 999;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n{\"row_count\":0,\"rows\":[]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Abstain on missing row.\n</think>\n<to_user>\nAbstaining: zero rows found.\n</to_user><|im_end|>\n"
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Read item 1.\n</think>\n<sql>\nSELECT id FROM items WHERE id = 1;\n</sql><|im_end|>\n"
-                "<|im_start|>user\n<tool_response>\n{\"row_count\":1,\"rows\":[{\"id\":1}]}\n</tool_response><|im_end|>\n"
+                "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
                 "<|im_start|>assistant\n<think>\n[MODE:"
             )
             abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")

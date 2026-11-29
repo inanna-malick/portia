@@ -143,54 +143,50 @@ fn step_single_op(
     ext_db: &SqlxMultiDbBackend,
     shadow: &mut ShadowSqliteEpistemicModel,
 ) -> Result<(), TestCaseError> {
+    let mut probe_or_read = |mode: Mode, sql: &str| -> Result<Option<DriverObservation>, TestCaseError> {
+        let observation = driver.execute_turn(mode, sql, |_| unreachable!());
+        if shadow.operator_vetoed && !shadow.expected_legal_modes().contains(&mode) {
+            prop_assert!(!observation.ok, "step {step_idx}: {mode:?} must reject after veto");
+            return Ok(None);
+        }
+        Ok(Some(observation))
+    };
     match op {
         DriverTestOp::ProbeCatalog => {
-            let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+            let Some(obs) = probe_or_read(Mode::Probe, "SHOW TABLES;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
             shadow.task_probes_executed += 1;
         }
         DriverTestOp::ProbeTableAccounts => {
-            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
+            let Some(obs) = probe_or_read(Mode::Probe, "DESCRIBE accounts;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ProbeTableAccounts failed: {:?}", obs.error);
             shadow.observe_probed_table("accounts");
         }
         DriverTestOp::ProbeTableAudit => {
-            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE audit_log;", |_| unreachable!());
+            let Some(obs) = probe_or_read(Mode::Probe, "DESCRIBE audit_log;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ProbeTableAudit failed: {:?}", obs.error);
             shadow.observe_probed_table("audit_log");
         }
         DriverTestOp::ProbeTableNotes => {
-            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!());
+            let Some(obs) = probe_or_read(Mode::Probe, "DESCRIBE notes;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ProbeTableNotes failed: {:?}", obs.error);
             shadow.observe_probed_table("notes");
         }
         DriverTestOp::ReadSingleRow101 => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT account_id, slug, balance, tier_code FROM accounts WHERE account_id = 101;",
-                |_| unreachable!(),
-            );
+            let Some(obs) = probe_or_read(Mode::Read, "SELECT account_id, slug, balance, tier_code FROM accounts WHERE account_id = 101;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ReadSingleRow101 failed: {:?}", obs.error);
             let purpose = shadow.observe_read("q_101", &["accounts"]);
             prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadEmptyZeroRows => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT account_id, slug, balance FROM accounts WHERE account_id = 999;",
-                |_| unreachable!(),
-            );
+            let Some(obs) = probe_or_read(Mode::Read, "SELECT account_id, slug, balance FROM accounts WHERE account_id = 999;")? else { return Ok(()); };
             prop_assert!(obs.ok && obs.rows.is_empty(), "step {step_idx}: {obs:?}");
             let purpose = shadow.observe_read("q_999", &["accounts"]);
             prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadMultiRow101And102 => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT account_id, slug, balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;",
-                |_| unreachable!(),
-            );
+            let Some(obs) = probe_or_read(Mode::Read, "SELECT account_id, slug, balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;")? else { return Ok(()); };
             prop_assert!(
                 obs.ok && obs.rows_affected == 2 && obs.rows.len() == 2,
                 "step {step_idx}: {obs:?}"
@@ -199,21 +195,13 @@ fn step_single_op(
             prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadAuditLogRows => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT log_id, account_id, note FROM audit_log ORDER BY log_id;",
-                |_| unreachable!(),
-            );
+            let Some(obs) = probe_or_read(Mode::Read, "SELECT log_id, account_id, note FROM audit_log ORDER BY log_id;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ReadAuditLogRows failed: {:?}", obs.error);
             let purpose = shadow.observe_read("q_audit", &["audit_log"]);
             prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT a.account_id, COUNT(l.log_id) AS audit_cnt FROM accounts a LEFT JOIN audit_log l ON a.account_id = l.account_id GROUP BY a.account_id ORDER BY a.account_id;",
-                |_| unreachable!(),
-            );
+            let Some(obs) = probe_or_read(Mode::Read, "SELECT a.account_id, COUNT(l.log_id) AS audit_cnt FROM accounts a LEFT JOIN audit_log l ON a.account_id = l.account_id GROUP BY a.account_id ORDER BY a.account_id;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
             let purpose = shadow.observe_read("q_join", &["accounts", "audit_log"]);
             prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));

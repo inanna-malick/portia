@@ -4,6 +4,8 @@
 
 ---
 
+SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; result payloads fork at token 1, before the line-two `Summary: ` anchor.
+
 ## Directory Map
 
 - `portia_schemas/` — Frozen, standard-library Python readers for Rust SQL nursery v3 reports, forensic and bank turns, capture metadata, lowered SQL plans, and cartridge manifest headers. File readers reject duplicate JSON keys. `NurseryReport` requires clearance codes and rejects ungraded nodes unless explicitly opted in; even then they have no pass/fail value. Capture metadata rejects conflicting raw sidecar SHA declarations. Manifest headers accept only canonical bank and layer keys. `tests/portia_schemas/` cross-checks key validation against the worker without importing it into the schema package.

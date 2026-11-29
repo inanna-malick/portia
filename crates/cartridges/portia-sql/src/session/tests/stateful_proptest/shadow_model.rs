@@ -104,7 +104,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
     rejected_write_ops_at_version: Option<(u64, RejectedStatements)>,
     pub(super) unchanged_repeat_read_at_version: Option<u64>,
-    pub(super) nonverify_reads_at_version: Option<(u64, u32)>,
+    pub(super) nonverify_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) ask_answered_in_task: bool,
     pub(super) pending_write: crate::PendingWriteObligation,
     pub(super) db_version: u64,
@@ -235,14 +235,14 @@ impl ShadowSqliteEpistemicModel {
             self.unverified_mutated_tables.remove(&tn);
         }
         if !was_verification {
-            let (sat_ep, sat_cnt) = self
+            let (sat_ep, statements) = self
                 .nonverify_reads_at_version
-                .get_or_insert((ver, 0));
+                .get_or_insert_with(|| (ver, BTreeSet::new()));
             if *sat_ep != ver {
                 *sat_ep = ver;
-                *sat_cnt = 0;
+                statements.clear();
             }
-            *sat_cnt = sat_cnt.saturating_add(1);
+            statements.insert(sql_tag);
         }
         if !was_verification && was_seen {
             self.unchanged_repeat_read_at_version = Some(ver);
@@ -272,15 +272,14 @@ impl ShadowSqliteEpistemicModel {
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
         let unverified_write = !self.pending_write_verifications.is_empty();
-        // Even after OperatorVetoed, Probe and Read remain legal!
-        let probe_ok = !self.catalog_discovered || !all_probed;
+        let probe_ok = !self.operator_vetoed && (!self.catalog_discovered || !all_probed);
         let ask_ok = !self.operator_vetoed
             && !self.ask_answered_in_task
             && (task_start || data_observed || pending);
         let repeat_exhausted = self.unchanged_repeat_read_at_version == Some(self.db_version);
         let relations_saturated = matches!(
-            self.nonverify_reads_at_version,
-            Some((ep, cnt)) if ep == self.db_version && cnt >= 2
+            &self.nonverify_reads_at_version,
+            Some((ep, statements)) if *ep == self.db_version && statements.len() >= 5.max(self.probed_tables.len() + 2)
         );
         let has_epoch_reads = matches!(
             &self.seen_reads_at_version,
@@ -320,7 +319,7 @@ impl ShadowSqliteEpistemicModel {
             && !unprobed_rollback_seal
             && !blind_rollback;
         let result_ok = if self.operator_vetoed {
-            any_probed && self.task_write_executed && !unverified_write && data_observed
+            any_probed && self.task_write_executed && !unverified_write
         } else {
             any_probed && data_observed && !pending
         };
@@ -331,10 +330,10 @@ impl ShadowSqliteEpistemicModel {
                 || self.write_policy.is_read_only()
                 || ((self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
-        let read_ok = any_probed
+        let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
             && !((repeat_exhausted || relations_saturated)
                 && !unread_probed_nonempty
-                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok));
+                && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok)) };
 
         let mut modes = Vec::with_capacity(6);
         if probe_ok {

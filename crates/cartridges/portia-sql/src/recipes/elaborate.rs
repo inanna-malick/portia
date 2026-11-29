@@ -117,7 +117,7 @@ pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
         base_payload_beta: 1.45,
         result_array_open_diode: Some(ResultArrayOpenDiodeSpec {
             fork_token_offset: 1,
-            min_span_tokens: 4,
+            min_span_tokens: 6,
             promote_token_id: TokenId::new(6_761), // `' rows'` on `RETURN rows\n`
             suppress_token_ids: vec![TokenId::new(4_147)], // `' empty'` on `RETURN empty\n`
             suppress_weight: 0.88,

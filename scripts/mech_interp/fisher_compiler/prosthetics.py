@@ -353,15 +353,15 @@ def compile_toolobs_decay_scrub(
     X_aux_all = tensors[f"activations.{aux_layer}"].float()
     d, dev = int(X_aux_all.shape[1]), next(model.parameters()).device
     sel_obs = [
-        '{"purpose":"candidate","row_count":0,"rows":[],"status":"OK"}',
-        '{"purpose":"read_only","row_count":0,"rows":[],"status":"OK"}',
-        '{"purpose":"candidate","row_count":1,"rows":[{"rec_id":101,"metric_val":42}],"status":"OK"}',
-        '{"purpose":"read_only","row_count":1,"rows":[{"rec_id":204,"status_tag":"OPEN"}],"status":"OK"}',
-        '{"purpose":"candidate","row_count":2,"rows":[{"rec_id":101},{"rec_id":102}],"status":"OK"}',
+        " rec_id \n--------\n(0 rows)",
+        " rec_id \n--------\n(0 rows)\n-- session_access: READ_ONLY (writes disabled)",
+        " rec_id | metric_val \n--------+------------\n 101 | 42 \n(1 rows)",
+        " rec_id | status_tag \n--------+------------\n 204 | 'OPEN' \n(1 rows)\n-- session_access: READ_ONLY (writes disabled)",
+        " rec_id \n--------\n 101 \n 102 \n(2 rows)",
     ]
     prb_obs = [
-        '{"columns":["table_name"],"rows":[["tbl_alpha"],["tbl_beta"]],"status":"OK"}',
-        '{"columns":["name","type","notnull","pk"],"relation_kind":"base_table","rows":[["rec_id","INTEGER",1,1]],"status":"OK"}',
+        "-- tbl_alpha (1 rows, pk: rec_id)\n-- tbl_beta (0 rows)",
+        "-- table: tbl_alpha (1 rows)\nCREATE TABLE tbl_alpha (\n  rec_id INTEGER PRIMARY KEY\n);",
     ]
     pos_acts, neg_acts, captured = [], [], []
     h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
@@ -369,10 +369,11 @@ def compile_toolobs_decay_scrub(
         with torch.no_grad():
             for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
                 for idx_o, body in enumerate(obs_list):
+                    sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
                     chat = (
                         f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
                         f"<|im_start|>assistant\n<think>\n[MODE: {'READ' if is_sel else 'PROBE'}]\nPlan: Inspect data.\n</think>\n"
-                        f"<sql>\n{'SELECT * FROM tbl_alpha;' if is_sel else 'SHOW TABLES;'}\n</sql><|im_end|>\n"
+                        f"<sql>\n{sql}\n</sql><|im_end|>\n"
                         f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
                     )
                     full_ids = tokenizer.encode(chat, add_special_tokens=False)

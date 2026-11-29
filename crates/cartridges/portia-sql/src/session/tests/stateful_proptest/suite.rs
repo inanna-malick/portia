@@ -36,7 +36,6 @@ proptest! {
             DriverTestOp::SetWritePolicy(confirm),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
-            // Veto latches OperatorVetoed -> Write, Ask, Result sealed; Probe, Read, Abstain remain legal!
             DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Veto },
             DriverTestOp::ProbeTableAudit,
             DriverTestOp::ReadSingleRow101,

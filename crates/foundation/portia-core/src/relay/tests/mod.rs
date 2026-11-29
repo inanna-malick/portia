@@ -119,6 +119,8 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         "Plain prose",
         "RETURN rows",
         "RETURN empty\n  ",
+        "RETURN rows\nSummary:   ",
+        "RETURN empty\nSummary:   ",
         "RETURN rows\n{raw:1}",
         r#"{"summary":"No rows field"}"#,
         r#"{"rows":[],"summary":"Done","extra":true}"#,
@@ -151,6 +153,7 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         cursor_commit.action,
         TypedTurnAction::SubmitResult {
             payload: portia_sql_types::ResultPayload {
+                verified_sql: None,
                 rows: Vec::new(),
                 summary: "Matched 5\" valve row.".to_string(),
             },

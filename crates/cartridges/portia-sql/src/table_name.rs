@@ -38,6 +38,25 @@ pub struct TableName {
 }
 
 impl TableName {
+    pub(crate) fn escaped_probe_ident(raw: &str) -> Option<String> {
+        raw.contains(['\r', '\n']).then(|| {
+            let escaped = raw.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
+            format!("E{}", SqlDialectKind::quote_ansi_ident(&escaped))
+        })
+    }
+
+    pub(crate) fn decode_escaped_probe_ident(quoted_value: &str) -> Option<String> {
+        if quoted_value.contains(['\r', '\n']) { return None; }
+        let mut chars = quoted_value.chars();
+        let mut raw = String::new();
+        while let Some(ch) = chars.next() {
+            raw.push(if ch == '\\' {
+                match chars.next()? { '\\' => '\\', 'r' => '\r', 'n' => '\n', _ => return None }
+            } else { ch });
+        }
+        raw.contains(['\r', '\n']).then_some(raw)
+    }
+
     /// Construct an ASCII case-folded identifier (SQLite default and Rust AST symbol keys).
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Self {

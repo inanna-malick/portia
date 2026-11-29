@@ -234,17 +234,134 @@ fn primary_key_names(schema: &TableSchema) -> Vec<String> {
 /// Render Turn-0 `SHOW TABLES;` as a compact `.sql` catalog comment block (`1` line per relation).
 #[must_use]
 pub fn render_show_tables_catalog_sql(schemas: &[TableSchema]) -> String {
-    if schemas.is_empty() {
-        return "-- (0 tables)".to_string();
-    }
     let mut sorted: Vec<&TableSchema> = schemas.iter().collect();
     sorted.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+    render_catalog_rows(&sorted)
+}
+
+pub const MAX_SHOW_TABLES_PAGE_ROWS: usize = 40;
+pub const MAX_SHOW_TABLES_OFFSET: usize = 100_000;
+
+fn matches_catalog_like(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let mut matches = vec![false; name.len() + 1];
+    matches[0] = true;
+    for symbol in pattern.chars() {
+        if symbol == '%' {
+            for index in 1..matches.len() { matches[index] |= matches[index - 1]; }
+        } else {
+            for index in (1..matches.len()).rev() {
+                matches[index] = matches[index - 1] && (symbol == '_' ||
+                    symbol.to_lowercase().eq(name[index - 1].to_lowercase()));
+            }
+            matches[0] = false;
+        }
+    }
+    matches[name.len()]
+}
+
+pub fn render_show_tables_catalog_sql_paged(
+    schemas: &[TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>,
+) -> Result<(String, Vec<String>, bool), &'static str> {
+    let mut matching: Vec<_> = schemas.iter().filter(|schema| like_pattern.is_none_or(|pat|
+        matches_catalog_like(&schema.table_name, pat))).collect();
+    matching.sort_by(|left, right| left.table_name.cmp(&right.table_name));
+    let total = matching.len();
+    let offset = offset.unwrap_or(0);
+    let start = offset.min(total);
+    let mut command = String::from("SHOW TABLES");
+    if let Some(pattern) = like_pattern { command.push_str(&format!(" LIKE '{}'", pattern.replace('\'', "''"))); }
+    if let Some(limit) = limit { command.push_str(&format!(" LIMIT {limit}")); }
+    if start == total {
+        let body = if total > 0 {
+            format!("-- (OFFSET {offset} is past the last of {total} matching tables; use {command};)")
+        } else if like_pattern.is_some() || offset > 0 {
+            format!("-- (0 matching tables; {} total tables — use SHOW TABLES; or another LIKE pattern)", schemas.len())
+        } else { "-- (0 tables)".into() };
+        return Ok((body, Vec::new(), false));
+    }
+    let mut body = String::new();
+    let mut used = super::wire::framed_size("");
+    let mut footer = String::new();
+    let mut names = Vec::new();
+    for schema in matching[start..].iter().take(limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)) {
+        let end = start + names.len() + 1;
+        let continuation = if end == total { String::new() } else if end > MAX_SHOW_TABLES_OFFSET {
+            format!("{} remaining; SHOW TABLES LIKE '%pattern%';", total - end)
+        } else { format!("{command} OFFSET {end};") };
+        let hint = if !continuation.is_empty() {
+            format!("\n-- (showing {}..{end} of {total} tables; {continuation})", start + 1)
+        } else if start > 0 || like_pattern.is_some() {
+            format!("\n-- (showing {}..{end} of {total} tables)", start + 1)
+        } else { String::new() };
+        let short_hint = if continuation.is_empty() { String::new() } else { format!("\n-- {continuation}") };
+        let wire_len = |text: &str| portia_core::sanitize_tool_response_text_for_wire(text).len();
+        let count_reserve = if total <= 1 { 0 } else { 20 - schema.row_count.to_string().len() };
+        let fit = |row: String, counted: bool| {
+            let size = used + usize::from(!names.is_empty()) + wire_len(&row) + if counted { count_reserve } else { 0 };
+            [&hint, &short_hint].into_iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
+                .map(|suffix| (row, size, suffix.clone()))
+        };
+        let full = render_catalog_rows(&[schema]);
+        let (row, size, hint) = match fit(full, schema.relation_kind != RelationKind::View) {
+            Some(entry) => entry,
+            None if !names.is_empty() => break,
+            None => fit(format!("-- {} ({} rows; fk/pk metadata omitted due to wire budget)",
+                catalog_table_ident(&schema.table_name), schema.row_count), true)
+                .ok_or("SHOW TABLES entry exceeds the probe wire budget; narrow LIKE or OFFSET past this table")?,
+        };
+        used = size;
+        if !body.is_empty() { body.push('\n'); }
+        body.push_str(&row);
+        footer = hint;
+        names.push(schema.table_name.clone());
+    }
+    body.push_str(&footer);
+    let has_more = start + names.len() < total;
+    Ok((body, names, has_more))
+}
+
+fn catalog_line(line: &str) -> String {
+    line.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn catalog_table_ident(name: &str) -> String {
+    crate::TableName::escaped_probe_ident(name).unwrap_or_else(|| format_ddl_ident(name))
+}
+
+/// Match recorded catalog entries against schema identities, ignoring mutable count widths.
+/// The flag indicates whether the full key metadata (rather than a compact entry) was shown.
+pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<(&'a TableSchema, bool)> {
+    let entries: BTreeSet<_> = body.lines().filter_map(|line| line.strip_prefix("-- ")).collect();
+    let mut witnessed = Vec::new();
+    for schema in schemas {
+        let ident = catalog_table_ident(&schema.table_name);
+        if entries.contains(ident.as_str()) {
+            witnessed.push((schema, false));
+            continue;
+        }
+        let prefix = format!("{ident} (");
+        let Some(entry) = entries.range(prefix.as_str()..).next().and_then(|line| line.strip_prefix(&prefix)) else { continue; };
+        let details = entry.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if details != entry && details == " rows; fk/pk metadata omitted due to wire budget)" {
+            witnessed.push((schema, false));
+        } else if (entry == "view)" || details != entry) && render_catalog_rows(&[schema])
+            .strip_prefix("-- ").and_then(|line| line.strip_prefix(&prefix))
+            .is_some_and(|actual| actual.trim_start_matches(|ch: char| ch.is_ascii_digit()) == details) {
+            witnessed.push((schema, true));
+        }
+    }
+    witnessed
+}
+
+fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
+    if sorted.is_empty() { return "-- (0 tables)".into(); }
 
     let mut lines = Vec::with_capacity(sorted.len());
     for sc in sorted {
-        let tname = format_ddl_ident(&sc.table_name);
+        let tname = catalog_table_ident(&sc.table_name);
         if sc.relation_kind == RelationKind::View {
-            lines.push(format!("-- {tname} (view)"));
+            lines.push(catalog_line(&format!("-- {tname} (view)")));
             continue;
         }
         let pk_cols = primary_key_names(sc);
@@ -263,14 +380,14 @@ pub fn render_show_tables_catalog_sql(schemas: &[TableSchema]) -> String {
                     format!(
                         "{} -> {}.{}",
                         format_ddl_ident(&fk.child_fk_column),
-                        format_ddl_ident(&fk.parent_table),
+                        catalog_table_ident(&fk.parent_table),
                         format_ddl_ident(&fk.parent_pk_column)
                     )
                 })
                 .collect();
             format!(", fk: {}", edges.join(", "))
         };
-        lines.push(format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count));
+        lines.push(catalog_line(&format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count)));
     }
     lines.join("\n")
 }
@@ -552,7 +669,7 @@ pub(super) fn synthesize_fallback_probe_sql(
         return rows
             .iter()
             .filter_map(|r| r.first()?.as_str())
-            .map(|name| format!("-- {}", format_ddl_ident(name)))
+            .map(|name| format!("-- {}", catalog_table_ident(name)))
             .collect::<Vec<_>>()
             .join("\n");
     }

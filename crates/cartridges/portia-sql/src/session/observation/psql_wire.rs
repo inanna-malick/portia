@@ -408,7 +408,11 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: msg });
     }
 
-    let lines: Vec<&str> = body.lines().collect();
+    let probe_body = body.rsplit_once('\n').filter(|(_, line)| *line == super::wire::READ_ONLY_TRAILER)
+        .map_or(body.as_ref(), |(prefix, _)| prefix);
+    let data_body = probe_body.rsplit_once('\n').filter(|(_, line)| line.starts_with("-- session_tx: committed "))
+        .map_or(probe_body, |(prefix, _)| prefix);
+    let lines: Vec<&str> = data_body.lines().collect();
     let mut idx = 0usize;
     let mut repeated_unchanged = false;
     if lines
@@ -485,6 +489,10 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         }
     }
 
+    let probe_body = if super::wire::probe_ends_with_reserved_line(probe_body) {
+        probe_body.strip_suffix('\\').unwrap_or(probe_body)
+    } else { probe_body };
+    let body_trimmed = probe_body.trim_start();
     if body_trimmed.starts_with("-- ")
         || body_trimmed.starts_with("CREATE TABLE ")
         || body_trimmed.starts_with("CREATE VIEW ")

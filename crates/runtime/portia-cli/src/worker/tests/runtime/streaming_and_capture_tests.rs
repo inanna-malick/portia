@@ -228,7 +228,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let all_tables = vec!["oncall_sre_roster".to_string()];
     let epistemic_cart = portia_sql::EpistemicSqlGrammarCartridge {
         dialect: portia_sql::SqlDialectKind::Sqlite,
-        all_table_names: &all_tables,
+        has_unsurfaced_tables: false,
+        surfaced_table_names: &all_tables,
         catalog: portia_sql::CatalogDiscovery::Undiscovered,
         phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::TaskStart, ..Default::default() },
         mutability: portia_sql::SessionMutability::ReadWrite,

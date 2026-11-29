@@ -164,7 +164,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let discovery = portia_sql::CatalogDiscovery::Discovered { probed: &schemas };
     let grammar = portia_sql::EpistemicSqlGrammarCartridge {
         dialect: portia_sql::SqlDialectKind::Sqlite,
-        all_table_names: &["bgp_incidents".to_string()],
+        has_unsurfaced_tables: false,
+        surfaced_table_names: &["bgp_incidents".to_string()],
         catalog: discovery,
         phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::Probing, ..Default::default() },
         mutability: portia_sql::SessionMutability::ReadWrite,

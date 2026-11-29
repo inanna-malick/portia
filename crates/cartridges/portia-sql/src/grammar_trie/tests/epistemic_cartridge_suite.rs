@@ -7,6 +7,117 @@ use portia_core::{CartridgeBank, Mode, WriteConfirmState};
 use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
 #[test]
+fn large_catalog_pages_only_expose_witnessed_describe_targets() {
+    use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
+    let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
+    let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert_eq!(show.rows.len(), 40);
+    let wire = format_observation_wire_chunk(&show).unwrap();
+    assert!(wire.contains("showing 1..40 of 45 tables"));
+    assert!(wire.contains("-- session_access: READ_ONLY (writes disabled)"));
+    assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk {
+        ddl_or_catalog: show.probe_wire_sql().unwrap().to_owned(),
+    });
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
+    verify_lark_suite("partial catalog", grammar,
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
+    assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
+    assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
+    assert!(page.probe_wire_sql().unwrap().contains("SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 3;"));
+    let past = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 7;", |_| unreachable!());
+    assert!(past.probe_wire_sql().unwrap().contains("past the last of 5 matching tables"));
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
+    assert_eq!(page.rows.len(), 5);
+    let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
+    let wire = format_observation_wire_chunk(&read).unwrap();
+    assert!(wire.contains("(0 rows)\n-- session_access: READ_ONLY (writes disabled)"));
+    assert!(matches!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ReadOk { relation, .. } if relation.rows.is_empty()));
+    driver.reset_epistemic_session();
+    let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'nonexistent';", |_| unreachable!());
+    assert!(page.rows.is_empty());
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    assert!(!grammar.contains("DESCRIBE"));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+}
+
+#[test]
+fn catalog_hints_stop_at_the_last_bindable_offset() {
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_SHOW_TABLES_OFFSET};
+    let schemas: Vec<_> = (0..MAX_SHOW_TABLES_OFFSET + 2)
+        .map(|index| TableSchema::new(format!("t{index:06}"), vec![])).collect();
+    let (body, _, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(99_999)).unwrap();
+    assert!(more && body.contains("SHOW TABLES LIMIT 1 OFFSET 100000;"));
+    let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(100_000)).unwrap();
+    assert_eq!(names, ["t100000"]);
+    assert!(more && body.contains("1 remaining") && body.contains("SHOW TABLES LIKE '%pattern%';"));
+    assert!(!body.contains("OFFSET"));
+    let (body, _, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(2), Some(100_000)).unwrap();
+    assert!(!more && !body.contains("remaining"));
+}
+
+#[test]
+fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
+    use crate::{bind_sql_for_dialect, BoundSqlStatement, NormalizedProbeCommand, SqlDialectKind};
+    use crate::session::LiveSqlSessionDriver;
+    let names = ["a\r\nhub", r"a\r\nhub", "z\"\\\n"];
+    let setup: String = names.iter().map(|name| format!("CREATE TABLE {} (id INTEGER);", SqlDialectKind::quote_ansi_ident(name))).collect();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows)").unwrap()).collect();
+    assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
+    verify_lark_suite("copy catalog identifiers", grammar,
+        tokens.iter().map(|token| format!("DESCRIBE {token};\n</sql>")).collect(),
+        vec!["DESCRIBE E\"ordinary\";\n</sql>".into()]);
+    for (name, token) in names.iter().zip(tokens) {
+        let sql = format!("DESCRIBE {token};");
+        for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+            assert_eq!(bind_sql_for_dialect(&sql, dialect, None).unwrap(), BoundSqlStatement::Probe(
+                NormalizedProbeCommand::DescribeTables(vec![(*name).into()])));
+        }
+        assert!(driver.execute_turn(Mode::Probe, &sql, |_| unreachable!()).ok);
+    }
+    let filtered = driver.execute_turn(Mode::Probe, r"SHOW TABLES LIKE 'a\r\nhub';", |_| unreachable!());
+    assert_eq!(filtered.rows, vec![vec![serde_json::json!(names[1])]]);
+}
+
+#[test]
+fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
+    let schemas = vec![TableSchema::new("a\r\nhub", vec![col_new("<sql>".repeat(MAX_WIRE_PROBE_BYTES / 5), "INTEGER", true)]), TableSchema::new("b", vec![])];
+    let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None).unwrap();
+    assert_eq!(names, ["a\r\nhub"]);
+    assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
+    assert!(body.contains(r"a\r\nhub") && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
+    assert_eq!(body.lines().count(), 2);
+    assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
+    let (_, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), Some(1)).unwrap();
+    assert!(!more);
+    assert_eq!(names, ["b"]);
+    let too_large = TableSchema::new("x".repeat(MAX_WIRE_PROBE_BYTES), vec![]);
+    assert!(render_show_tables_catalog_sql_paged(&[too_large], None, None, None).is_err());
+    for (size, fits) in [(32_643, true), (32_644, false), (32_648, false)] {
+        let long_name = "a".repeat(size);
+        let schemas = [TableSchema::new(&long_name, vec![]), TableSchema::new("b", vec![])];
+        let page = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None);
+        assert_eq!(page.is_ok(), fits);
+        match page {
+            Ok((body, names, more)) => {
+                assert!(more && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
+                assert_eq!(names, [long_name]);
+                assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
+            }
+            Err(message) => assert!(message.contains("narrow LIKE")),
+        }
+    }
+}
+
+#[test]
 fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let bgp_schema = TableSchema::new(
         "bgp_incidents",
@@ -275,7 +386,6 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
 
-    // OperatorVetoed seals Write, Ask, and Result while keeping Probe, Read, and Abstain legal!
     let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
         phase: EpistemicPhaseState {
             write_confirm: WriteConfirmState::OperatorVetoed,
@@ -285,12 +395,10 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     };
     assert_eq!(
         vetoed_partial_cart.legal_modes(),
-        vec![Mode::Probe, Mode::Read, Mode::Abstain]
+        vec![Mode::Abstain]
     );
-    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Probe).is_ok());
-    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Read).is_ok());
     assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Abstain).is_ok());
-    for sealed in [Mode::Write, Mode::Ask, Mode::Result] {
+    for sealed in [Mode::Probe, Mode::Read, Mode::Write, Mode::Ask, Mode::Result] {
         assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, sealed).is_err());
     }
 
@@ -303,7 +411,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     };
     assert_eq!(
         vetoed_all_probed_cart.legal_modes(),
-        vec![Mode::Read, Mode::Abstain]
+        vec![Mode::Abstain]
     );
 
     for user_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
@@ -312,7 +420,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
-        let body = if user_mode == Mode::Result { "RETURN empty\nNo matching rows." } else { "No matching rows." };
+        let body = if user_mode == Mode::Result { "RETURN empty\nSummary: No matching rows." } else { "No matching rows." };
         let suffix = user_mode.route_tag().close_tag();
         verify_lark_suite(format!("{user_mode:?} closing tag"), prose_lark,
             vec![format!("{body}\n{suffix}")], vec![body.to_owned(), format!("{body}\n</sql>")]);

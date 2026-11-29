@@ -40,7 +40,7 @@ pub fn collect_read_tables_via_sqlite_authorizer(
     match bind_sql_for_dialect(sql, dialect, None)
         .map_err(|e| e.into_read_or_probe_ast_error().to_string())?
     {
-        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables) => Ok(BTreeSet::new()),
+        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { .. }) => Ok(BTreeSet::new()),
         BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls)) => {
             let known: BTreeSet<TableName> = db
                 .discover_schemas_metadata()

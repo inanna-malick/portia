@@ -198,13 +198,13 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         "wide_50_tables_probe",
         wide_probe_lark,
         vec![
+            "SHOW TABLES;\n</sql>".into(),
             "DESCRIBE domain_table_25;\n</sql>".into(),
             "DESCRIBE \"domain_table_49\";\n</sql>".into(),
         ],
         vec![
             "DESCRIBE domain_table_05;\n</sql>".into(),
             "DESCRIBE nonexistent_table;\n</sql>".into(),
-            "SHOW TABLES;\n</sql>".into(),
         ],
     );
     verified_suites += 1;
@@ -295,13 +295,13 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                 "result_without_completed_read",
                 lark,
                 vec![
-                    "RETURN empty\nDone.\n</result>".into(),
+                    "RETURN empty\nSummary: Done.\n</result>".into(),
                 ],
                 vec![
-                    "RETURN rows\nMatched 2 rows.\n</result>".into(),
+                    "RETURN rows\nSummary: Matched 2 rows.\n</result>".into(),
                     "Done.\n</result>".into(),
                     "{\"rows\":[],\"summary\":\"Done.\"}\n</result>".into(),
-                    "RETURN empty\n{raw:1}\n</result>".into(),
+                    "RETURN empty\nSummary: {raw:1}\n</result>".into(),
                 ],
             );
             verified_suites += 1;

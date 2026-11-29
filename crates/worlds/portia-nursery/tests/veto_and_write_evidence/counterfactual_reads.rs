@@ -33,6 +33,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
     let result_step = ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: portia_sql::ResultPayload {
+            verified_sql: None,
             rows,
             summary: "Requested rows returned.".into(),
         },
@@ -175,6 +176,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
     *j_steps.last_mut().unwrap() = ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: portia_sql::ResultPayload {
+            verified_sql: None,
             rows: multi_rows,
             summary: "Change committed and verified.".into(),
         },
@@ -267,6 +269,7 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
     let result_abstain = ObservedTurnStep::Result {
         row_source: portia_sql::ResultRowSource::ExplicitRows,
         payload: portia_sql::ResultPayload {
+            verified_sql: None,
             rows: vec![],
             summary: "No matching row found for requested key; update aborted.".into(),
         },

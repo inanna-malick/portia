@@ -10,13 +10,14 @@ mod wire;
 pub use envelope::{
     strip_markdown_code_fence, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
     EpisodeObservation, ObservationOperation, ObservationWireChunk, ReadPurpose, RepeatedRead,
-    SqlExecutionLimitHit, TableName, TableSchemaInfo, WriteCommitReceipt,
+    CommittedWriteSummary, SqlExecutionLimitHit, TableName, TableSchemaInfo, WriteCommitReceipt,
 };
 pub use psql_wire::{
     format_psql_cell, format_psql_read_body, format_psql_row_line, parse_sql_tool_response_wire,
     ParsedSqlToolResponse,
 };
 pub use sketch_ddl::{
+    render_show_tables_catalog_sql_paged, witnessed_catalog_entries, MAX_SHOW_TABLES_OFFSET, MAX_SHOW_TABLES_PAGE_ROWS,
     format_ddl_ident, format_fk_violation_hint, render_describe_table_ddl_sketch,
     render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, witnessed_describe_prefix, DESCRIBE_BODY_BYTES,
 };

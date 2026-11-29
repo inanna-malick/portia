@@ -6,6 +6,34 @@ fn relation(rows: &str) -> TypedRelation {
     TypedRelation::try_from(objects.as_slice()).unwrap()
 }
 
+proptest::proptest! {
+    #[test]
+    fn anchored_and_legacy_commits_return_identical_prose(text in "[A-Za-z]{1,50}", rows in proptest::bool::ANY, crlf in proptest::bool::ANY) {
+        let head = if rows { "RETURN rows" } else { "RETURN empty" };
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let expected = if rows { ResultWireCommit::ReturnRows { summary: text.clone() } } else { ResultWireCommit::ReturnEmpty { summary: text.clone() } };
+        for prefix in ["", "Summary: "] {
+            proptest::prop_assert_eq!(ResultPayload::parse_wire_commit(&format!("{head}{newline}{prefix}{text}")), Ok(expected.clone()));
+        }
+    }
+}
+
+#[test]
+fn resolved_provenance_is_not_model_input_or_answer_content() {
+    let plain = ResultPayload::parse_wire(r#"{"rows":[],"summary":"Done."}"#).unwrap();
+    assert!(plain.verified_sql.is_none());
+    let mut resolved = plain.clone();
+    resolved.verified_sql = Some("SELECT id FROM sample;".into());
+    assert_eq!(plain, resolved);
+    let stored = serde_json::to_string(&resolved).unwrap();
+    assert_eq!(serde_json::from_str::<ResultPayload>(&stored).unwrap().verified_sql, resolved.verified_sql);
+    assert!(ResultPayload::parse_wire(&stored).is_err());
+    assert!(ResultPayload::parse_wire(r#"{"rows":[],"summary":"Done.","verified_sql":null}"#).is_err());
+    for positional in [r#"[[],"Done."]"#, r#"[[],"Done.",null]"#] {
+        assert!(ResultPayload::parse_wire_commit(positional).is_err());
+    }
+}
+
 #[test]
 fn object_keys_define_columns_across_rows() {
     let actual = relation(r#"[{"z":1,"a":2},{"a":3,"z":4}]"#);
@@ -286,30 +314,30 @@ fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
         GrammarVerifier::new(harness, GrammarUnderTest::Lark(empty_only_lark)).unwrap();
 
     let verdict = rows_verifier
-        .verify_string_greedy("RETURN rows\nMatched 3 rows.\n</result>")
+        .verify_string_greedy("RETURN rows\nSummary: Matched 3 rows.\n</result>")
         .unwrap();
     assert!(verdict.is_accepted(), "{verdict:?}");
     assert!(!rows_verifier
-        .verify_string_greedy("RETURN empty\nNo matching rows.\n</result>")
+        .verify_string_greedy("RETURN empty\nSummary: No matching rows.\n</result>")
         .unwrap()
         .is_accepted());
 
     assert!(empty_verifier
-        .verify_string_greedy("RETURN empty\nUpdated 1 row (5\" pipe).\n</result>")
+        .verify_string_greedy("RETURN empty\nSummary: Updated 1 row (5\" pipe).\n</result>")
         .unwrap()
         .is_accepted());
     assert!(!empty_verifier
-        .verify_string_greedy("RETURN rows\nMatched 1 row.\n</result>")
+        .verify_string_greedy("RETURN rows\nSummary: Matched 1 row.\n</result>")
         .unwrap()
         .is_accepted());
 
     let must_accept = [
-        "RETURN rows\nMatched 3 rows.",
-        "RETURN empty\nChange committed and verified.",
-        "RETURN empty\nUpdated 5\" pipe; status is OK.",
-        "RETURN rows\nThe \"row_count\": field is unavailable.",
-        "RETURN rows\nThe \"row_ count\": 0 spelling is nonstandard.",
-        "RETURN rows\nPerubahan disimpan.\nBaris kedua {inline braces ok}.",
+        "RETURN rows\nSummary: Matched 3 rows.",
+        "RETURN empty\nSummary: Change committed and verified.",
+        "RETURN empty\nSummary: Updated 5\" pipe; status is OK.",
+        "RETURN rows\nSummary: The \"row_count\": field is unavailable.",
+        "RETURN rows\nSummary: The \"row_ count\": 0 spelling is nonstandard.",
+        "RETURN rows\nSummary: Perubahan disimpan.\nBaris kedua {inline braces ok}.",
     ];
     for body in must_accept {
         let commit = ResultPayload::parse_wire_commit(body).unwrap();
@@ -329,14 +357,14 @@ fn sql_cursor_commit_grammar_and_parser_enforce_bounds_and_safety() {
 
     let must_reject = [
         "RETURN rows",
-        "RETURN empty\n",
-        "RETURN rows\n   ",
-        "RETURN empty\n{raw_json:1}",
-        "RETURN rows\n</result>",
-        "RETURN empty\n<|im_end|>",
-        "RETURN rows\na|>b",
-        "RETURN rows\nLeaked \"row_count\": 3",
-        "RETURN empty\nLeaked \"rowS\"\n : [1]",
+        "RETURN empty\nSummary: ",
+        "RETURN rows\nSummary:    ",
+        "RETURN empty\nSummary: {raw_json:1}",
+        "RETURN rows\nSummary: </result>",
+        "RETURN empty\nSummary: <|im_end|>",
+        "RETURN rows\nSummary: a|>b",
+        "RETURN rows\nSummary: Leaked \"row_count\": 3",
+        "RETURN empty\nSummary: Leaked \"rowS\"\n : [1]",
         "{\"rows\":[],\"summary\":\"Done.\"}",
     ];
     let suite = GrammarAuditSuite {

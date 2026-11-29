@@ -348,6 +348,7 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
                         })
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     let result = portia_sql::ResultPayload {
+                        verified_sql: None,
                         rows,
                         summary: summary.to_owned(),
                     };
@@ -361,6 +362,7 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
                 );
                 let rows = visible.remove("rows").context("last read has no recorded rows")?;
                 let result = portia_sql::ResultPayload {
+                    verified_sql: None,
                     rows: serde_json::from_value(rows)?,
                     summary: summary.to_owned(),
                 };

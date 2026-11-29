@@ -98,11 +98,9 @@ pub(crate) fn resolve_discovered_table_schema(
 
 #[must_use]
 pub fn format_show_tables_rows(
-    schemas: &[TableSchema],
+    page_names: Vec<String>,
 ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
-    let mut names: Vec<String> = schemas.iter().map(|s| s.table_name.clone()).collect();
-    names.sort();
-    let rows = names
+    let rows = page_names
         .into_iter()
         .map(|n| vec![serde_json::Value::String(n)])
         .collect();

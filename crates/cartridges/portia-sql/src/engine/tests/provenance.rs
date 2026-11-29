@@ -13,7 +13,7 @@ fn read_or_probe_for_dialect(
     dialect: SqlDialectKind,
 ) -> Result<BTreeSet<String>, String> {
     match bind_sql_for_dialect(sql, dialect, None) {
-        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => Ok(BTreeSet::new()),
+        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { .. })) => Ok(BTreeSet::new()),
         Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => Ok(tbls
             .into_iter()
             .map(|tbl| match dialect {
@@ -32,7 +32,7 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
     assert_eq!(
         parse_normalized_probe_command_typed_for_dialect("SHOW TABLES;", SqlDialectKind::Sqlite)
             .unwrap(),
-        Some(NormalizedProbeCommand::ShowTables)
+        Some(NormalizedProbeCommand::ShowTables { like_pattern: None, limit: None, offset: None })
     );
     assert_eq!(
         parse_normalized_probe_command_typed_for_dialect(
@@ -40,7 +40,7 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
             SqlDialectKind::Sqlite
         )
         .unwrap(),
-        Some(NormalizedProbeCommand::ShowTables)
+        Some(NormalizedProbeCommand::ShowTables { like_pattern: None, limit: None, offset: None })
     );
     assert_eq!(
         parse_read_or_probe_tables("SHOW TABLES;").unwrap(),

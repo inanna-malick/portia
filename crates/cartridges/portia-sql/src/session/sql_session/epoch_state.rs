@@ -117,6 +117,7 @@ impl LiveSqlSessionDriver {
         self.begin_new_task();
         self.session_last_read = None;
         self.catalog_discovered = false;
+        self.surfaced_table_names.clear();
         self.probed_table_names.clear();
         self.invalidate_catalog_metadata_cache();
     }
@@ -141,6 +142,7 @@ impl LiveSqlSessionDriver {
         self.catalog_discovered = true;
         for sc in schemas {
             let tbl = self.dialect_table_name(sc.table_name);
+            self.surfaced_table_names.insert(tbl.clone());
             self.probed_table_names.insert(tbl);
         }
         Ok(())
@@ -185,7 +187,7 @@ impl LiveSqlSessionDriver {
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
         self.task
-            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger)
+            .epistemic_phase_with_ledger(Some(self.db_version()), &self.write_ledger, self.probed_table_names.len())
     }
 
     #[must_use]
@@ -198,7 +200,7 @@ impl LiveSqlSessionDriver {
         self.task.writes_committed > 0
     }
 
-    fn with_epistemic_cartridge<T>(
+    pub(super) fn with_epistemic_cartridge<T>(
         &self,
         f: impl FnOnce(&EpistemicSqlGrammarCartridge<'_>) -> T,
     ) -> Result<T> {
@@ -213,13 +215,17 @@ impl LiveSqlSessionDriver {
         let active_version = self.db_version();
         let executed_epoch_reads = self.task.executed_reads_for_version(active_version);
         let rejected_epoch_writes = self.task.rejected_writes_for_version(active_version);
+        let total = all_table_names.len();
+        let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
+            self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
         let cart = EpistemicSqlGrammarCartridge {
             dialect: self.backend.dialect(),
-            all_table_names: &all_table_names,
+            surfaced_table_names: &surfaced,
+            has_unsurfaced_tables: surfaced.len() < total,
             catalog,
             phase: self
                 .task
-                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger),
+                .epistemic_phase_with_ledger(Some(active_version), &self.write_ledger, probed_schemas.len()),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {

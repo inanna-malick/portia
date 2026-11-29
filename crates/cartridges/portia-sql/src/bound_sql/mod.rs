@@ -77,19 +77,28 @@ fn parse_probe_tokens(
     }
     let tokens = non_ws.strip_suffix(&[Token::SemiColon]).unwrap_or(non_ws);
     if first.value.eq_ignore_ascii_case("SHOW") {
-        return match tokens {
-            [Token::Word(k1), Token::Word(k2)]
-                if k1.quote_style.is_none()
-                    && k2.quote_style.is_none()
-                    && k1.value.eq_ignore_ascii_case("SHOW")
-                    && k2.value.eq_ignore_ascii_case("TABLES") =>
-            {
-                Ok(Some(NormalizedProbeCommand::ShowTables))
+        let mut args = tokens[1..].iter().peekable();
+        let keyword = |token: &Token, expected: &str| matches!(token, Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected));
+        let invalid = || SqlAstError::InvalidProbeSql(
+            "expected SHOW TABLES [LIKE '<pattern>'] [LIMIT 1..40] [OFFSET 0..100000]".into());
+        if args.next_if(|token| keyword(token, "TABLES")).is_none() { return Err(invalid()); }
+        let like_pattern = if args.next_if(|token| keyword(token, "LIKE")).is_some() {
+            let Some(Token::SingleQuotedString(pattern)) = args.next() else { return Err(invalid()); };
+            if pattern.is_empty() || pattern.chars().count() > 64 || pattern.chars().any(char::is_control) {
+                return Err(invalid());
             }
-            _ => Err(SqlAstError::InvalidProbeSql(
-                "expected `SHOW TABLES;`".to_string(),
-            )),
+            Some(pattern.clone())
+        } else { None };
+        let mut number = |clause, min, max| {
+            if args.next_if(|token| keyword(token, clause)).is_none() { return Ok(None); }
+            let Some(Token::Number(raw, false)) = args.next() else { return Err(invalid()); };
+            raw.parse::<usize>().ok().filter(|num| (min..=max).contains(num)).map(Some).ok_or_else(invalid)
         };
+        let limit = number("LIMIT", 1, crate::session::MAX_SHOW_TABLES_PAGE_ROWS)?;
+        let offset = number("OFFSET", 0, crate::session::MAX_SHOW_TABLES_OFFSET)?;
+        if args.next().is_some() { return Err(invalid()); }
+        return Ok(Some(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset }));
     }
     let Some((Token::Word(k1), rest)) = tokens.split_first() else {
         return Err(SqlAstError::InvalidProbeSql(
@@ -104,6 +113,11 @@ fn parse_probe_tokens(
     let mut tables = Vec::new();
     for item in rest.split(|t| matches!(t, Token::Comma)) {
         match item {
+            [Token::Word(prefix), Token::Word(ident)] if prefix.quote_style.is_none()
+                && prefix.value == "E" && ident.quote_style == Some('"') => {
+                tables.push(TableName::decode_escaped_probe_ident(&ident.value).ok_or_else(||
+                    SqlAstError::InvalidProbeSql("invalid escaped multiline DESCRIBE identifier".into()))?);
+            }
             [Token::Word(tbl)] => {
                 if tbl.value.is_empty() {
                     return Err(SqlAstError::InvalidProbeSql(

@@ -194,8 +194,14 @@ fn synth_probe_plan(rule: EpistemicRuleTag, sql: &str) -> Option<String> {
         .ok()
         .flatten()?;
     match cmd {
-        NormalizedProbeCommand::ShowTables => {
-            Some("List the available tables in the database.".to_string())
+        NormalizedProbeCommand::ShowTables { like_pattern, offset, .. } => {
+            Some(if like_pattern.is_some() {
+                "Search database tables matching the filter."
+            } else if offset.unwrap_or(0) > 0 {
+                "List the next page of tables in the database."
+            } else {
+                "List the available tables in the database."
+            }.to_string())
         }
         NormalizedProbeCommand::DescribeTables(tbls) => {
             let cleaned: Vec<String> = tbls
@@ -239,7 +245,11 @@ fn synth_result_plan(rule: EpistemicRuleTag, payload: &str) -> Option<String> {
             }
         }
         portia_sql_types::ResultWireCommit::ReturnRows { .. } => {
-            Some("Return the matching query rows to the user.".to_string())
+            Some(if rule == EpistemicRuleTag::R10ResultAfterVerify {
+                "Confirm the verified database change and return the updated rows to the user."
+            } else {
+                "Return the matching query rows to the user."
+            }.to_string())
         }
         portia_sql_types::ResultWireCommit::Explicit(parsed) => {
             if rule == EpistemicRuleTag::R10ResultAfterVerify && parsed.rows.is_empty() {
@@ -428,6 +438,12 @@ mod tests {
     #[test]
     fn grounded_plan_covers_probe_read_write_result_abstain_and_ask_invariants() {
         let cases = [
+            (Mode::Result, EpistemicRuleTag::R10ResultAfterVerify, "RETURN rows\nSummary: Verified.",
+                "Confirm the verified database change and return the updated rows to the user."),
+            (Mode::Probe, EpistemicRuleTag::R1ProbeCatalogInitial, "SHOW TABLES LIKE 'log%';",
+                "Search database tables matching the filter."),
+            (Mode::Probe, EpistemicRuleTag::R1ProbeCatalogInitial, "SHOW TABLES OFFSET 40;",
+                "List the next page of tables in the database."),
             (
                 Mode::Probe,
                 EpistemicRuleTag::R1ProbeCatalogInitial,

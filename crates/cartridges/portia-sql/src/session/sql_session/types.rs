@@ -63,6 +63,7 @@ impl DriverInterruptHandle {
 /// paired with its 4-state [`ReadCompleteness`] witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPreviewSnapshot {
+    pub sql: Option<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub referenced_tables: BTreeSet<String>,
@@ -72,6 +73,7 @@ pub struct ReadPreviewSnapshot {
 impl Default for ReadPreviewSnapshot {
     fn default() -> Self {
         Self {
+            sql: None,
             columns: Vec::new(),
             rows: Vec::new(),
             referenced_tables: BTreeSet::new(),
@@ -119,6 +121,7 @@ impl SessionDbWriteLedger {
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
+    pub committed_writes: Vec<super::super::observation::WriteCommitReceipt>,
     pub writes_committed: u64,
     pub pending_write: PendingWriteObligation,
     pub task_probes_executed: u64,
@@ -132,7 +135,7 @@ pub struct TaskEpistemicState {
     pub ask_clarified_in_task: bool,
     pub ask_nudged_since_last_db_step: bool,
     pub unchanged_repeat_read_at_version: Option<u64>,
-    pub nonverify_reads_at_version: Option<(u64, u32)>,
+    pub nonverify_reads_at_version: Option<(u64, BTreeSet<String>)>,
     pub read_tables: BTreeSet<TableName>,
 }
 
@@ -180,14 +183,14 @@ impl TaskEpistemicState {
     }
 
     #[must_use]
-    pub fn epistemic_phase(&self) -> EpistemicPhaseState {
+    pub fn epistemic_phase(&self, probed_table_count: usize) -> EpistemicPhaseState {
         let active_v = self.seen_reads_at_version.as_ref().map(|(v, _)| *v);
-        self.epistemic_phase_with_ledger(active_v, &SessionDbWriteLedger::default())
+        self.epistemic_phase_with_ledger(active_v, &SessionDbWriteLedger::default(), probed_table_count)
     }
 
     #[must_use]
-    pub fn epistemic_phase_at_version(&self, version: u64) -> EpistemicPhaseState {
-        self.epistemic_phase_with_ledger(Some(version), &SessionDbWriteLedger::default())
+    pub fn epistemic_phase_at_version(&self, version: u64, probed_table_count: usize) -> EpistemicPhaseState {
+        self.epistemic_phase_with_ledger(Some(version), &SessionDbWriteLedger::default(), probed_table_count)
     }
 
     #[must_use]
@@ -195,6 +198,7 @@ impl TaskEpistemicState {
         &self,
         version: Option<u64>,
         write_ledger: &SessionDbWriteLedger,
+        probed_table_count: usize,
     ) -> EpistemicPhaseState {
         let discovery = match (self.data_observed(), self.task_probes_executed) {
             (true, _) => DiscoveryPhase::DataObserved,
@@ -206,11 +210,9 @@ impl TaskEpistemicState {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        let epoch_relations_saturated = match (self.nonverify_reads_at_version, version) {
-            (Some((sat_v, cnt)), Some(cur_v)) => sat_v == cur_v && cnt >= 2,
-            (Some((_, cnt)), None) => cnt >= 2,
-            (None, _) => false,
-        };
+        let threshold = 5.max(probed_table_count.saturating_add(2));
+        let epoch_relations_saturated = self.nonverify_reads_at_version.as_ref().is_some_and(|(epoch, statements)|
+            version.is_none_or(|current| current == *epoch) && statements.len() >= threshold);
         EpistemicPhaseState {
             discovery,
             pending_write: self.pending_write,

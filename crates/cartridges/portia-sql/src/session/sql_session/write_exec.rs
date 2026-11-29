@@ -241,18 +241,22 @@ impl LiveSqlSessionDriver {
                     self.task.pending_write = PendingWriteObligation::None;
                     let mut verification_clause = BTreeSet::new();
                     if target_in_active_schema {
-                        verification_clause.insert(target_tbl_name);
+                        verification_clause.insert(target_tbl_name.clone());
                     }
                     verification_clause.extend(touched);
                     verification_clause.extend(active_mutated);
                     self.write_ledger
                         .record_committed_write(verification_clause.clone());
-                    Some(WriteCommitReceipt {
+                    let receipt = WriteCommitReceipt {
+                        op: Some(sql_write_op),
+                        target_table: Some(target_tbl_name),
                         db_version_before: pre_db_version,
                         db_version_after: self.db_version,
                         rows_affected: affected,
                         mutated_tables: verification_clause,
-                    })
+                    };
+                    self.task.committed_writes.push(receipt.clone());
+                    Some(receipt)
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                     self.task.record_rejected_write(self.db_version, sql);

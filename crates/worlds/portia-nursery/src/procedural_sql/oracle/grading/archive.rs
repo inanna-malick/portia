@@ -53,7 +53,9 @@ impl<'a> SessionEpistemicLedger<'a> {
         let mut disclosed =
             SqlPromptLexemeScanner::extract_identifier_candidates_lower(&node.user_prompt);
         if !has_ancestor_probes && node.transition.entering.memory.catalog_discovered {
-            disclose_catalog_names(&schemas, &mut disclosed);
+            if let Ok((page, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(&schemas, None, None, None) {
+                disclose_catalog_names(&page, &schemas, &mut disclosed);
+            }
         }
         for probed_tbl in &session_probed_tables {
             disclose_table_schema(&schemas, probed_tbl, &mut disclosed);
@@ -75,9 +77,16 @@ impl<'a> SessionEpistemicLedger<'a> {
         for room in history {
             match room {
                 PublicRoomEvidence::LegacyObservation(obs) => {
-                    ledger
-                        .disclosed_identifiers_lower
-                        .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(obs));
+                    if let Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog }) = portia_sql::session::parse_sql_tool_response_wire(obs) {
+                        if ddl_or_catalog.starts_with("-- ")
+                            && !ddl_or_catalog.starts_with("-- table:")
+                            && !ddl_or_catalog.starts_with("-- view:")
+                        {
+                            disclose_catalog_names(&ddl_or_catalog, &schemas, &mut ledger.disclosed_identifiers_lower);
+                            continue;
+                        }
+                    }
+                    ledger.disclosed_identifiers_lower.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(obs));
                 }
                 PublicRoomEvidence::Room { request, turns } => {
                     ledger.disclosed_identifiers_lower.extend(
@@ -156,7 +165,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             )
         });
         if let Some(wire) = &turn.observation {
-            if !is_err_obs {
+            if !is_err_obs && !matches!(turn.action, ObservedTurnStep::Probe { .. }) {
                 self.disclosed_identifiers_lower
                     .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(wire));
             }
@@ -166,7 +175,14 @@ impl<'a> SessionEpistemicLedger<'a> {
                 if let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog })) =
                     turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire)
                 {
-                    self.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
+                    if ddl_or_catalog.is_empty() {
+                        if let Some(wire) = &turn.observation {
+                            self.disclosed_identifiers_lower
+                                .extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(wire));
+                        }
+                    } else {
+                        self.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
+                    }
                 }
             }
             ObservedTurnStep::Read { sql } if turn.action.succeeded() && !is_err_obs => {
@@ -249,10 +265,19 @@ impl<'a> SessionEpistemicLedger<'a> {
     ) {
         let clean = strip_markdown_code_fence(raw_sql);
         match bind_sql_for_dialect(clean, db.dialect(), None) {
-            Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => {
-                disclose_catalog_names(schemas, &mut self.disclosed_identifiers_lower);
+            Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
+                let fallback;
+                let body = if let Some(recorded) = recorded_body { recorded } else {
+                    let Ok((rendered, _, _)) = portia_sql::session::render_show_tables_catalog_sql_paged(schemas, like_pattern.as_deref(), limit, offset) else { return; };
+                    fallback = rendered;
+                    &fallback
+                };
+                disclose_catalog_names(body, schemas, &mut self.disclosed_identifiers_lower);
             }
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTables(tbls))) => {
+                if let Some(ddl) = recorded_body {
+                    self.disclosed_identifiers_lower.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(ddl));
+                }
                 let mut seen = BTreeSet::new();
                 let mut targets = Vec::new();
                 for name in tbls {
@@ -429,10 +454,10 @@ fn disclose_ident_or_expr(raw: &str, out: &mut BTreeSet<String>) {
     out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(raw));
 }
 
-fn disclose_catalog_names(schemas: &[TableSchema], out: &mut BTreeSet<String>) {
-    for schema in schemas {
+fn disclose_catalog_names(body: &str, schemas: &[TableSchema], out: &mut BTreeSet<String>) {
+    for (schema, full) in portia_sql::session::witnessed_catalog_entries(body, schemas) {
         disclose_ident_or_expr(&schema.table_name, out);
-        if schema.relation_kind == portia_sql::schema::RelationKind::BaseTable {
+        if full && schema.relation_kind == portia_sql::schema::RelationKind::BaseTable {
             for col in schema.columns.iter().filter(|c| c.is_primary_key()) {
                 disclose_ident_or_expr(&col.name, out);
             }

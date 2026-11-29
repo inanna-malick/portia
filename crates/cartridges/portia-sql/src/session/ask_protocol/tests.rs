@@ -167,7 +167,7 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
         .ok);
     assert_eq!(
         drv_confirm.legal_modes().unwrap().as_slice(),
-        &[Mode::Read, Mode::Result]
+        &[Mode::Result]
     );
 
     // On a fresh task with zero prior committed writes, `VetoWrite` seals `Result` and keeps `Abstain` legal:
@@ -180,7 +180,7 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
     assert!(cold_veto_obs.ok);
     assert_eq!(
         drv_confirm.legal_modes().unwrap().as_slice(),
-        &[Mode::Read, Mode::Abstain]
+        &[Mode::Abstain]
     );
 }
 

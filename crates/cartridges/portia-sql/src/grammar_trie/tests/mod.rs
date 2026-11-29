@@ -22,7 +22,8 @@ pub(super) fn cart_undiscovered<'a>(
 ) -> EpistemicSqlGrammarCartridge<'a> {
     EpistemicSqlGrammarCartridge {
         dialect: crate::SqlDialectKind::Sqlite,
-        all_table_names,
+        surfaced_table_names: all_table_names,
+        has_unsurfaced_tables: false,
         catalog: CatalogDiscovery::Undiscovered,
         phase: EpistemicPhaseState { discovery: DiscoveryPhase::TaskStart, ..Default::default() },
         mutability: SessionMutability::ReadWrite,

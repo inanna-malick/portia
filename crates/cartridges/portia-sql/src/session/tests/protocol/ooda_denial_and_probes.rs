@@ -236,14 +236,14 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
     );
     assert_eq!(
         driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Read, Mode::Abstain]
+        &[Mode::Abstain]
     );
     let post_veto_read = driver.execute_turn(
         Mode::Read,
         "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
         |_| unreachable!(),
     );
-    assert!(post_veto_read.ok);
+    assert!(!post_veto_read.ok);
     assert_eq!(
         driver.write_confirm_state(),
         WriteConfirmState::OperatorVetoed

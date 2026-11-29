@@ -214,7 +214,11 @@ impl fmt::Display for QualifiedTableRef {
 /// Dialect-agnostic normalized `Mode::Probe` command (`SHOW TABLES;` or `DESCRIBE <t1>[, <t2> ...];`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NormalizedProbeCommand {
-    ShowTables,
+    ShowTables {
+        like_pattern: Option<String>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    },
     DescribeTables(Vec<String>),
 }
 

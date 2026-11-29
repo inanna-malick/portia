@@ -6,7 +6,7 @@ use crate::engine::NormalizedProbeCommand;
 use crate::session::ask_protocol::{AskInteractionMode, CoroutineStepEffect};
 use crate::session::observation::{
     allocate_unique_json_column_keys, render_describe_tables_ddl_sketch,
-    render_show_tables_catalog_sql, strip_markdown_code_fence, DriverObservation,
+    render_show_tables_catalog_sql_paged, strip_markdown_code_fence, DriverObservation,
     DESCRIBE_BODY_BYTES, format_ddl_ident,
 };
 use crate::{
@@ -71,9 +71,11 @@ impl LiveSqlSessionDriver {
                 row_source,
             } => {
                 let wire = match row_source {
-                    portia_core::ResultRowSource::ReturnEmpty => format!("RETURN empty\n{}", payload.summary),
-                    portia_core::ResultRowSource::LastReadCursor => format!("RETURN rows\n{}", payload.summary),
-                    portia_core::ResultRowSource::ExplicitRows => serde_json::json!(payload).to_string(),
+                    portia_core::ResultRowSource::ReturnEmpty => format!("RETURN empty\nSummary: {}", payload.summary),
+                    portia_core::ResultRowSource::LastReadCursor => format!("RETURN rows\nSummary: {}", payload.summary),
+                    portia_core::ResultRowSource::ExplicitRows => serde_json::json!({
+                        "rows": payload.rows, "summary": payload.summary,
+                    }).to_string(),
                 };
                 self.execute_turn(Mode::Result, &wire, ask_callback)
             }
@@ -140,6 +142,7 @@ impl LiveSqlSessionDriver {
                             return self.fail_obs(event_id, mode, "Non-empty read requires RETURN rows".into(), None);
                         }
                         portia_sql_types::ResultPayload {
+                            verified_sql: self.task.last_read.as_ref().and_then(|read| read.sql.clone()),
                             rows: Vec::new(),
                             summary,
                         }
@@ -194,6 +197,7 @@ impl LiveSqlSessionDriver {
                             }
                         }
                         portia_sql_types::ResultPayload {
+                            verified_sql: snapshot.sql.clone(),
                             rows: materialized,
                             summary,
                         }
@@ -227,11 +231,14 @@ impl LiveSqlSessionDriver {
     /// Execute a dialect-agnostic normalized schema discovery command (`SHOW TABLES;` or `DESCRIBE <table>;`).
     pub fn execute_probe(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
+        if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.probe_available()).unwrap_or(false) {
+            return self.fail_obs(event_id, Mode::Probe, "Mode::Probe is sealed by operator veto".into(), None);
+        }
         self.task.last_execution_limit_hit = None;
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
 
-        match parse_normalized_probe_command_typed_for_dialect(sql, dialect) {
+        let observation = match parse_normalized_probe_command_typed_for_dialect(sql, dialect) {
             Err(probe_err) => self.fail_obs(event_id, Mode::Probe, probe_err.to_string(), None),
             Ok(None) => self.fail_obs(
                 event_id,
@@ -240,7 +247,7 @@ impl LiveSqlSessionDriver {
                     .to_string(),
                 None,
             ),
-            Ok(Some(NormalizedProbeCommand::ShowTables)) => {
+            Ok(Some(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
                 let schemas = match self.inspect_schema() {
                     Ok(s) => s,
                     Err(e) => {
@@ -252,11 +259,15 @@ impl LiveSqlSessionDriver {
                         );
                     }
                 };
+                let (catalog_sql, names, _) = match render_show_tables_catalog_sql_paged(&schemas, like_pattern.as_deref(), limit, offset) {
+                    Ok(page) => page,
+                    Err(message) => return self.fail_obs(event_id, Mode::Probe, message.into(), None),
+                };
                 self.catalog_discovered = true;
                 self.task.task_probes_executed += 1;
                 self.task.ask_nudged_since_last_db_step = false;
-                let catalog_sql = render_show_tables_catalog_sql(&schemas);
-                let (columns, rows) = format_show_tables_rows(&schemas);
+                self.surfaced_table_names.extend(names.iter().map(|name| crate::TableName::for_dialect(name, dialect)));
+                let (columns, rows) = format_show_tables_rows(names);
                 DriverObservation::ok_probe(
                     event_id,
                     self.db_version,
@@ -312,6 +323,7 @@ impl LiveSqlSessionDriver {
                 let mut any_newly_probed = false;
                 for schema in &target_schemas {
                     let probed_tbl = self.dialect_table_name(schema.table_name.clone());
+                    self.surfaced_table_names.insert(probed_tbl.clone());
                     if self.probed_table_names.insert(probed_tbl) {
                         any_newly_probed = true;
                     }
@@ -377,6 +389,7 @@ impl LiveSqlSessionDriver {
                     .with_probe_wire_sql(Some(ddl_sql))
                 }
             }
-        }
+        };
+        self.with_session_facts(observation)
     }
 }

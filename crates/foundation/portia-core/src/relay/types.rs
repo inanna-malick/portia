@@ -232,7 +232,7 @@ impl TypedTurnAction {
             }),
             Mode::Result => {
                 let (payload, row_source) =
-                    match portia_sql_types::ResultPayload::parse_wire_commit(trimmed).map_err(
+                    match portia_sql_types::ResultPayload::parse_wire_commit(raw_payload).map_err(
                         |error| CoreProtocolError::BoundaryViolation(error.to_string()),
                     )? {
                         portia_sql_types::ResultWireCommit::Explicit(payload) => {
@@ -240,6 +240,7 @@ impl TypedTurnAction {
                         }
                         portia_sql_types::ResultWireCommit::ReturnEmpty { summary } => (
                             portia_sql_types::ResultPayload {
+                                verified_sql: None,
                                 rows: Vec::new(),
                                 summary,
                             },
@@ -247,6 +248,7 @@ impl TypedTurnAction {
                         ),
                         portia_sql_types::ResultWireCommit::ReturnRows { summary } => (
                             portia_sql_types::ResultPayload {
+                                verified_sql: None,
                                 rows: Vec::new(),
                                 summary,
                             },

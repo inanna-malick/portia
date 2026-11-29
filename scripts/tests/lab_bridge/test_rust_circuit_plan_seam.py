@@ -404,7 +404,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             ))
             result = plan_08["payload_diodes"]["result_array_open_diode"]
             plan = plan_08["payload_diodes"]["readonly_plan_step0_diode"]
-            self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 4))
+            self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 6))
+            for branch, fork_id in [("rows", 6761), ("empty", 4147)]:
+                body = f"RETURN {branch}\nSummary: Done."
+                for span in (body, f"{body}\n</result>"):
+                    ids = tokenizer.encode(span, add_special_tokens=False).ids
+                    self.assertEqual(tokenizer.decode(ids[:1]), "RETURN")
+                    self.assertEqual(ids[result["fork_token_offset"]], fork_id)
+                    self.assertGreaterEqual(len(ids), result["min_span_tokens"])
             self.assertEqual((plan["fork_token_offset"], plan["min_span_tokens"]), (0, 3))
             for token, expected_id, text in [
                 (result["promote_token_id"], 6761, " rows"),

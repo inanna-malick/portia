@@ -25,7 +25,7 @@ impl LiveSqlSessionDriver {
         error: String,
         operation: Option<ObservationOperation>,
     ) -> DriverObservation {
-        DriverObservation::domain_err(
+        self.with_session_facts(DriverObservation::domain_err(
             event_id,
             mode,
             self.db_version,
@@ -33,7 +33,15 @@ impl LiveSqlSessionDriver {
             error,
             operation,
             self.task.write_confirm,
-        )
+        ))
+    }
+
+    pub(super) fn with_session_facts(&self, mut obs: DriverObservation) -> DriverObservation {
+        obs.session_read_only = matches!(obs.mode, Mode::Probe | Mode::Read) && self.is_read_only();
+        if obs.mode == Mode::Read && !self.task.committed_writes.is_empty() {
+            obs.task_committed_writes = Some(Box::new(self.task.committed_writes.iter().map(Into::into).collect()));
+        }
+        obs
     }
 
     pub(super) fn active_cancel_flag(&self) -> &AtomicBool {
