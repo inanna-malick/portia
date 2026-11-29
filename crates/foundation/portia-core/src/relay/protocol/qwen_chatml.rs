@@ -28,7 +28,35 @@ pub struct QwenTurnGrammarSpec {
 #[derive(Deserialize)]
 struct QwenTurnGrammarWire {
     legal_modes: LegalModeSet,
+    #[serde(deserialize_with = "read_payload_grammars")]
     payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+fn read_payload_grammars<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Mode, GrammarCartridgeSpec>, D::Error> {
+    struct PayloadGrammars;
+
+    impl<'de> serde::de::Visitor<'de> for PayloadGrammars {
+        type Value = BTreeMap<Mode, GrammarCartridgeSpec>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a single payload grammar per mode")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut grammars = BTreeMap::new();
+            while let Some(mode) = map.next_key::<Mode>()? {
+                let std::collections::btree_map::Entry::Vacant(entry) = grammars.entry(mode) else {
+                    return Err(serde::de::Error::custom(format!("duplicate payload grammar for {mode:?}")));
+                };
+                entry.insert(map.next_value()?);
+            }
+            Ok(grammars)
+        }
+    }
+
+    deserializer.deserialize_map(PayloadGrammars)
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

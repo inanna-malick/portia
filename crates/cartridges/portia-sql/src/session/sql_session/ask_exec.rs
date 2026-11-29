@@ -38,7 +38,7 @@ impl LiveSqlSessionDriver {
     pub(super) fn with_session_facts(&self, mut obs: DriverObservation) -> DriverObservation {
         obs.session_read_only = matches!(obs.mode, Mode::Probe | Mode::Read) && self.is_read_only();
         if obs.mode == Mode::Read && !self.task.committed_writes.is_empty() {
-            obs.task_committed_writes = Some(Box::new(self.task.committed_writes.iter().map(Into::into).collect()));
+            obs = obs.with_task_committed_writes(self.task.committed_writes.iter().map(Into::into).collect());
         }
         obs
     }

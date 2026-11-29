@@ -438,6 +438,11 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
         ask_widget: None,
     };
     let serialized = serde_json::to_string(&event).unwrap();
+    let mut invalid = event;
+    invalid.observation.ask_reply = Some(AskUserReply::Clarification { clarification: "Savings".into() });
+    assert!(emit_replay_spans_for_episode(
+        0, "Help", KvPrefillDisposition::ResetSessionKv, &[invalid], &BankResolutionPolicy::UnpatchedBaseTrunk,
+    ).unwrap_err().to_string().contains("chat continuation"));
     let replayed: portia_runtime::SessionEvent<DriverObservation> =
         serde_json::from_str(&serialized).unwrap();
     let spans = emit_replay_spans_for_episode(
@@ -518,7 +523,8 @@ fn empty_task_writes_are_canonical_only_on_reads() {
         None,
         Default::default(),
     );
-    let mut invalid = serde_json::to_value(other).unwrap();
+    let mut invalid = serde_json::to_value(&other).unwrap();
+    assert!(std::panic::catch_unwind(|| other.with_task_committed_writes(vec![])).is_err());
     invalid["task_committed_writes"] = serde_json::json!([]);
     assert!(serde_json::from_value::<DriverObservation>(invalid).is_err());
 
@@ -538,8 +544,47 @@ fn empty_task_writes_are_canonical_only_on_reads() {
         serde_json::from_value::<DriverObservation>(legacy).unwrap(),
         read
     );
-    read.task_committed_writes = Some(Box::default());
+    read = read.with_task_committed_writes(vec![]);
+    assert_eq!(read.task_committed_writes(), None);
     assert_eq!(serde_json::to_value(&read).unwrap(), canonical);
+    assert_eq!(serde_json::from_value::<DriverObservation>(canonical).unwrap(), read);
+}
+
+#[test]
+fn successful_ask_feedback_requires_nonblank_text() {
+    let ask = DriverObservation::ok_terminal("ask", Mode::Ask, 0, Default::default(), None, Default::default());
+    for reply in [
+        AskUserReply::Clarification { clarification: " \n".into() },
+        AskUserReply::PrematureNudge { message: "\t ".into() },
+    ] {
+        let mut wire = serde_json::to_value(&ask).unwrap();
+        wire["ask_reply"] = serde_json::to_value(&reply).unwrap();
+        assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
+        assert!(std::panic::catch_unwind(|| ask.clone().with_ask_reply(Some(reply))).is_err());
+    }
+}
+
+#[test]
+fn positive_write_requires_a_receipt_and_matching_known_verbs() {
+    use crate::SqlWriteOp::{Delete, Update};
+    let observation = |count| DriverObservation::ok_write("write", 1, Default::default(), count,
+        Some(ObservationOperation::SqlWrite(Update)), Default::default());
+    for count in [0, 1] {
+        let obs = observation(count);
+        let mut wire = serde_json::to_value(&obs).unwrap();
+        wire.as_object_mut().unwrap().remove("write_commit_receipt");
+        assert_eq!(serde_json::from_value::<DriverObservation>(wire).is_ok(), count == 0);
+        assert_eq!(std::panic::catch_unwind(|| obs.with_write_commit_receipt(None)).is_ok(), count == 0);
+    }
+    let write = observation(1);
+    for op in [None, Some(Update), Some(Delete)] {
+        let mut receipt = *write.write_commit_receipt.clone().unwrap();
+        receipt.op = op;
+        let mut wire = serde_json::to_value(&write).unwrap();
+        wire["write_commit_receipt"] = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(serde_json::from_value::<DriverObservation>(wire).is_ok(), op != Some(Delete));
+        assert_eq!(std::panic::catch_unwind(|| write.clone().with_write_commit_receipt(Some(receipt))).is_ok(), op != Some(Delete));
+    }
 }
 
 #[test]

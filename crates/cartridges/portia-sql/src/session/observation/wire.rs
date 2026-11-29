@@ -200,7 +200,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     obs.message.as_deref(),
                 );
                 if !aborted_before_first_row {
-                    if let Some(receipts) = obs.task_committed_writes.as_deref().filter(|receipts| !receipts.is_empty()) {
+                    if let Some(receipts) = obs.task_committed_writes() {
                         append_if_fits(&mut body, &transaction_trailer(receipts), MAX_WIRE_OBSERVATION_BYTES);
                     }
                     if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_OBSERVATION_BYTES); }

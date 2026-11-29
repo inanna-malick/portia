@@ -319,11 +319,12 @@ impl<
             if let Some(qwen_act) =
                 action_any.downcast_mut::<portia_core::relay::TypedTurnAction>()
             {
+                use portia_core::relay::TypedTurnAction;
                 let preserved_source = match &*qwen_act {
-                    portia_core::relay::TypedTurnAction::SubmitResult { row_source, .. } => {
-                        *row_source
-                    }
-                    _ => portia_core::ResultRowSource::ExplicitRows,
+                    TypedTurnAction::SubmitResult { row_source, .. } => *row_source,
+                    TypedTurnAction::ProbeSchema { .. } | TypedTurnAction::ReadQuery { .. }
+                    | TypedTurnAction::AskUser { .. } | TypedTurnAction::WriteMutation { .. }
+                    | TypedTurnAction::AbstainTask { .. } => portia_core::ResultRowSource::ExplicitRows,
                 };
                 *qwen_act = portia_core::relay::TypedTurnAction::SubmitResult {
                     payload: resolved_payload,

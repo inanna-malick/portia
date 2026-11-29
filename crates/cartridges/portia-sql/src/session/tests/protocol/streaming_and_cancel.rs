@@ -3,6 +3,31 @@ use super::*;
 use portia_core::Mode;
 
 #[test]
+fn revised_write_and_rejected_read_consume_only_their_own_interrupt() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    let external = Arc::new(AtomicBool::new(false));
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap().with_cancel_flag(Some(Arc::clone(&external)));
+    driver.mark_all_tables_probed().unwrap();
+    let interrupt = driver.interrupt_handle();
+    let revised = driver.execute_turn(Mode::Write, "UPDATE seeds SET id = 2 WHERE id = 1;", |_| {
+        interrupt.interrupt();
+        Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "Use 3 instead".into() })
+    });
+    assert!(matches!(revised.ask_reply, Some(AskUserReply::WriteRevised { .. })), "{revised:?}");
+    let read = |driver: &mut LiveSqlSessionDriver| driver.execute_turn(Mode::Read, "SELECT id FROM seeds;", |_| unreachable!());
+    assert_eq!(read(&mut driver).rows, vec![vec![serde_json::json!(1)]]);
+    interrupt.interrupt();
+    assert!(!driver.execute_turn(Mode::Read, "DELETE FROM seeds;", |_| unreachable!()).ok);
+    assert!(read(&mut driver).ok);
+    external.store(true, Ordering::Release);
+    assert!(!read(&mut driver).ok);
+    assert!(external.load(Ordering::Acquire));
+}
+
+#[test]
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
     use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
 

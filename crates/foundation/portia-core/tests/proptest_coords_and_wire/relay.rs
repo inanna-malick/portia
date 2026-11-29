@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn repeated_payload_grammar_keys_cannot_replace_a_constraint() {
+    for second_key in ["Read", "READ"] {
+        let wire = format!(r#"{{"legal_modes":["Read"],"payload_grammars":{{"Read":{{"kind":"literal_set","spec":["x"]}},"{second_key}":{{"kind":"unconstrained"}}}}}}"#);
+        let error = serde_json::from_str::<QwenTurnGrammarSpec>(&wire).unwrap_err();
+        assert!(error.to_string().contains("duplicate payload grammar for Read"), "{error}");
+    }
+}
+
+#[test]
 fn qwen_grammar_requires_exact_coverage_at_both_boundaries() {
     use portia_core::PayloadGrammarAutomaton;
     for (legal, mapped, valid) in [

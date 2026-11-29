@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 impl LiveSqlSessionDriver {
     /// Execute a read-only SQL `SELECT` / `WITH` query without mutating `probed_table_names`.
     pub fn execute_read(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
+        let cancellation = self.operation_cancellation();
         self.sync_external_mutations();
         if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
             return self.fail_obs(event_id, Mode::Read, "Mode::Read is sealed by operator veto".into(), None);
@@ -98,10 +99,7 @@ impl LiveSqlSessionDriver {
         }
 
         let budget: SqlQueryBudget = self.execution_budget.into();
-        let res = {
-            let cancellation = self.operation_cancellation();
-            self.backend.query_readonly(sql, budget, Some(&cancellation))
-        };
+        let res = self.backend.query_readonly(sql, budget, Some(&cancellation));
         self.task.ask_latch.on_db_step();
 
         match res {

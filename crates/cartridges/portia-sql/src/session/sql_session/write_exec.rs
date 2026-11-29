@@ -20,6 +20,7 @@ impl LiveSqlSessionDriver {
         raw_sql: &str,
         ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
+        let cancellation = self.operation_cancellation();
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
@@ -145,16 +146,13 @@ impl LiveSqlSessionDriver {
         }
 
         let pre_db_version = self.db_version;
-        let write_res = {
-            let cancellation = self.operation_cancellation();
-            self.backend.execute_guarded_write_qualified(
-                sql,
-                &target_ref,
-                sql_write_op,
-                self.task.write_confirm,
-                Some(&cancellation),
-            )
-        };
+        let write_res = self.backend.execute_guarded_write_qualified(
+            sql,
+            &target_ref,
+            sql_write_op,
+            self.task.write_confirm,
+            Some(&cancellation),
+        );
         self.task.ask_latch.on_db_step();
 
         match write_res {

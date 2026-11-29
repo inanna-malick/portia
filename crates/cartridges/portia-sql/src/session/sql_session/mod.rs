@@ -33,18 +33,18 @@ pub use types::{
 use epoch_state::CachedCatalogMetadata;
 use crate::backend::SqlCancellation;
 
-struct OperationCancellation<'a> {
-    oneshot: &'a AtomicBool,
-    external: Option<&'a AtomicBool>,
+struct OperationCancellation {
+    oneshot: Arc<AtomicBool>,
+    external: Option<Arc<AtomicBool>>,
 }
 
-impl SqlCancellation for OperationCancellation<'_> {
+impl SqlCancellation for OperationCancellation {
     fn is_cancelled(&self) -> bool {
-        self.oneshot.is_cancelled() || self.external.is_some_and(SqlCancellation::is_cancelled)
+        self.oneshot.is_cancelled() || self.external.as_deref().is_some_and(SqlCancellation::is_cancelled)
     }
 }
 
-impl Drop for OperationCancellation<'_> {
+impl Drop for OperationCancellation {
     fn drop(&mut self) {
         self.oneshot.store(false, Ordering::Release);
     }
@@ -428,8 +428,8 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    fn operation_cancellation(&self) -> OperationCancellation<'_> {
-        OperationCancellation { oneshot: &self.oneshot_interrupt, external: self.cancel_flag.as_deref() }
+    fn operation_cancellation(&self) -> OperationCancellation {
+        OperationCancellation { oneshot: Arc::clone(&self.oneshot_interrupt), external: self.cancel_flag.clone() }
     }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {

@@ -214,7 +214,12 @@ impl EpistemicDomainEnv for MockDomainEnv {
             }
             TypedTurnAction::AskUser { question } => match ask_callback(question) {
                 Ok(raw_reply) => {
-                    let trimmed = match &raw_reply { portia_core::SessionInterruptReply::ClarifyAnswer(text) | portia_core::SessionInterruptReply::PrematureAskNudge(text) => text.trim(), _ => "" };
+                    use portia_core::SessionInterruptReply;
+                    let trimmed = match &raw_reply {
+                        SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text) => text.trim(),
+                        SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite
+                        | SessionInterruptReply::ReviseWrite { .. } | SessionInterruptReply::YieldTerminalAsk => "",
+                    };
                     if trimmed.is_empty() {
                         MockObs::err_msg(
                             id,
@@ -277,7 +282,9 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             obs.ask_reply = Some(note);
                             return obs;
                         }
-                        _ => panic!("unexpected mock write reply"),
+                        portia_core::SessionInterruptReply::ClarifyAnswer(_)
+                        | portia_core::SessionInterruptReply::PrematureAskNudge(_)
+                        | portia_core::SessionInterruptReply::YieldTerminalAsk => panic!("unexpected mock write reply"),
                     }
                 }
                 if sql.contains("FK_ERROR") {

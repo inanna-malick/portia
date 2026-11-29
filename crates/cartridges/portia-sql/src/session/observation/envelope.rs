@@ -136,10 +136,6 @@ fn read_probe_metadata<'de, D: serde::Deserializer<'de>>(
     }))
 }
 
-fn no_task_writes(writes: &Option<impl AsRef<Vec<CommittedWriteSummary>>>) -> bool {
-    writes.as_ref().is_none_or(|writes| writes.as_ref().is_empty())
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "DriverObservation")]
 struct DriverObservationWire {
@@ -169,9 +165,8 @@ struct DriverObservationWire {
     repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_commit_receipt: Option<Box<WriteCommitReceipt>>,
-    #[serde(default, skip_serializing_if = "no_task_writes")]
-    #[expect(clippy::box_collection, reason = "remote field must match DriverObservation")]
-    task_committed_writes: Option<Box<Vec<CommittedWriteSummary>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_committed_writes: Option<Box<[CommittedWriteSummary]>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     session_read_only: bool,
     #[serde(flatten, deserialize_with = "read_probe_metadata")]
@@ -202,7 +197,7 @@ pub struct DriverObservation {
     pub read_completeness: Option<portia_core::ReadCompleteness>,
     pub repeated_read: Option<Box<RepeatedRead>>,
     pub write_commit_receipt: Option<Box<WriteCommitReceipt>>,
-    pub task_committed_writes: Option<Box<Vec<CommittedWriteSummary>>>,
+    task_committed_writes: Option<Box<[CommittedWriteSummary]>>,
     pub session_read_only: bool,
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
     pub resolved_result: Option<Box<portia_sql_types::ResultPayload>>,
@@ -217,12 +212,7 @@ impl Serialize for DriverObservation {
 
 impl<'de> Deserialize<'de> for DriverObservation {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut obs = DriverObservationWire::deserialize(deserializer)?;
-        obs.validate().map_err(serde::de::Error::custom)?;
-        obs.task_committed_writes = obs
-            .task_committed_writes
-            .filter(|writes| !writes.is_empty());
-        Ok(obs)
+        DriverObservationWire::deserialize(deserializer)?.into_validated().map_err(serde::de::Error::custom)
     }
 }
 
@@ -244,6 +234,13 @@ impl DriverObservation {
             {
                 return Err("write_commit_receipt contradicts the observed row count or database epoch");
             }
+            if let (Some(ObservationOperation::SqlWrite(operation)), Some(receipt_op)) = (self.operation, receipt.op) {
+                if operation != receipt_op {
+                    return Err("write_commit_receipt contradicts the observed write operation");
+                }
+            }
+        } else if self.ok && self.mode == Mode::Write && self.rows_affected > 0 {
+            return Err("a successful Write affecting rows requires a commit receipt");
         }
         if self.ok && self.mode == Mode::Write {
             let vetoed = matches!(self.ask_reply, Some(AskUserReply::WriteVetoed));
@@ -263,7 +260,14 @@ impl DriverObservation {
             }
             let mode = match reply {
                 AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. } => Mode::Write,
-                AskUserReply::YieldedToUser | AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. } => Mode::Ask,
+                AskUserReply::YieldedToUser => Mode::Ask,
+                AskUserReply::PrematureNudge { message: text }
+                | AskUserReply::Clarification { clarification: text } => {
+                    if text.trim().is_empty() {
+                        return Err("a clarification or nudge requires nonblank operator input");
+                    }
+                    Mode::Ask
+                }
             };
             if !self.ok || self.mode != mode {
                 return Err("ask_reply does not match observation mode or status");
@@ -331,8 +335,13 @@ impl DriverObservation {
 
     #[track_caller]
     fn checked(self) -> Self {
-        self.validate().expect("invalid DriverObservation construction");
-        self
+        self.into_validated().expect("invalid DriverObservation construction")
+    }
+
+    fn into_validated(mut self) -> Result<Self, &'static str> {
+        self.validate()?;
+        self.task_committed_writes = self.task_committed_writes.filter(|writes| !writes.is_empty());
+        Ok(self)
     }
 
     fn base_ok(
@@ -421,10 +430,10 @@ impl DriverObservation {
             rows_affected,
             mutated_tables: BTreeSet::new(),
         });
-        Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm)
-            .with_rows_affected(rows_affected)
-            .with_operation(operation)
-            .with_write_commit_receipt(default_receipt)
+        let mut obs = Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm);
+        obs.rows_affected = rows_affected;
+        obs.operation = operation;
+        obs.with_write_commit_receipt(default_receipt)
     }
 
     #[must_use]
@@ -600,6 +609,17 @@ impl DriverObservation {
     }
 
     #[must_use]
+    pub fn task_committed_writes(&self) -> Option<&[CommittedWriteSummary]> {
+        self.task_committed_writes.as_deref()
+    }
+
+    #[must_use]
+    pub fn with_task_committed_writes(mut self, writes: Vec<CommittedWriteSummary>) -> Self {
+        self.task_committed_writes = Some(writes.into_boxed_slice());
+        self.checked()
+    }
+
+    #[must_use]
     pub fn with_probed_schema_metadata(mut self, schema: &crate::schema::TableSchema) -> Self {
         let prev_wire = self
             .probe_constraints
@@ -666,7 +686,9 @@ impl EpisodeObservation for DriverObservation {
             && self.ask_reply.is_some()
             && !matches!(self.ask_reply, Some(AskUserReply::YieldedToUser))
     }
-    fn is_chat_continuation(&self) -> bool { self.is_chat_continuation }
+    fn is_chat_continuation(&self) -> bool {
+        self.is_chat_continuation && self.validate().is_ok()
+    }
     fn format_wire_chunk(
         &self,
     ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
