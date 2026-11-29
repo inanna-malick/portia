@@ -103,8 +103,13 @@ fn format_unharvested_assistant_turn(
 ) -> Result<String> {
     validate_alternating_chatml_roles(prefix_wire)?;
     validate_calibration_payload(mode, payload)?;
+    let effective_plan = if wire_style.is_post_think() && !prefix_wire.contains("<tool_response>\n") {
+        "\n"
+    } else {
+        plan_line
+    };
     let (framing, close_tag) =
-        format_assistant_turn_payload_framing_with_style(prefix_wire, mode, plan_line, wire_style);
+        format_assistant_turn_payload_framing_with_style(prefix_wire, mode, effective_plan, wire_style);
     Ok(format!("{framing}{payload}{close_tag}{TURN_CLOSE_SUFFIX}"))
 }
 

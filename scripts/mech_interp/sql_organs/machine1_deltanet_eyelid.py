@@ -559,7 +559,7 @@ def _token_schedule(tokenizer, chat, *, fixture):
         if span.span_role == 'think':
             inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
             if (not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>') or
-                    not inner.strip() or any(tag in inner.lower() for tag in ('<|im_end|>', '<think', '</think'))):
+                    (not inner.strip() and inner != '\n') or any(tag in inner.lower() for tag in ('<|im_end|>', '<think', '</think'))):
                 raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
             think_body, think_tail = (inner[:-1], '\n</think>') if inner.endswith('\n') else (inner, '</think>')
             think_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + (encode(think_body) if think_body else []) + encode(think_tail)
@@ -673,7 +673,12 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
             seen, eye_seen = set(), set()
             for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None, wire_style=eff_style):
                 fixture = f'{schema[0]}/{"/".join(labels) or intent}'
-                ids, spans = _token_schedule(tokenizer, path + open_prefill, fixture=fixture)
+                step_prefill = (
+                    router_turn_open_prefill(eff_style, short_thought="\n")
+                    if (eff_style != PRE_THINK_WIRE_STYLE and not labels)
+                    else open_prefill
+                )
+                ids, spans = _token_schedule(tokenizer, path + step_prefill, fixture=fixture)
                 if locations is not None:
                     locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))
                 for samples in captured.values():

@@ -301,9 +301,20 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             &frontier.inherited_history,
         )?;
         if wire_style.is_post_think() {
+            let mut has_obs = frontier
+                .wire_history
+                .iter()
+                .any(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. }));
             for ev in &mut anc_events {
-                if !ev.plan.is_empty() && !ev.plan.ends_with('\n') {
+                if !has_obs {
+                    ev.plan = "\n".to_string();
+                } else if !ev.plan.is_empty() && !ev.plan.ends_with('\n') {
                     ev.plan.push('\n');
+                }
+                if !matches!(ev.mode, Mode::Result | Mode::Abstain)
+                    && !ev.observation.is_chat_continuation
+                {
+                    has_obs = true;
                 }
             }
         }

@@ -401,6 +401,19 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             None => vec![self.target_layer],
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
+        let has_prior_tool_obs = history
+            .iter()
+            .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
+        let plan_mode = if self.wire_style.is_post_think() && !has_prior_tool_obs {
+            CalibrationPlanMode::TeacherForced {
+                plan_line: "\n".to_string(),
+                plan_tokens: Vec::new(),
+            }
+        } else {
+            CalibrationPlanMode::OnPolicy {
+                max_plan_tokens: self.max_plan_tokens,
+            }
+        };
         let worker_ref = self
             .worker
             .as_deref_mut()
@@ -411,9 +424,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             turn_idx,
             &history,
             oracle_mode,
-            CalibrationPlanMode::OnPolicy {
-                max_plan_tokens: self.max_plan_tokens,
-            },
+            plan_mode,
             ForcedPayloadSpec::WireText {
                 payload_body: payload_body.to_string(),
             },

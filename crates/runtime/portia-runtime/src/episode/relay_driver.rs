@@ -62,6 +62,39 @@ pub fn drive_single_relay_turn_with_style<W, G>(
     grammar: &G,
     capture: &CaptureRequest,
     cancel_requested: Option<&AtomicBool>,
+    on_event: impl FnMut(&RelayStreamEvent),
+) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
+where
+    W: WorkerTransport + ?Sized,
+    G: PayloadGrammarAutomaton + ?Sized,
+{
+    drive_single_relay_turn_with_options(
+        worker,
+        turn_index,
+        max_tokens_per_turn,
+        wire_style,
+        true,
+        grammar,
+        capture,
+        cancel_requested,
+        on_event,
+    )
+}
+
+/// Drive a single assistant turn under an explicit [`QwenTurnWireStyle`] and `enable_thinking` flag.
+/// When `wire_style == PostThinkDirect && !enable_thinking` (cold Turn 0 before any `<tool_response>`
+/// observation exists in context), emits Qwen3.5's official empty `<think>\n\n</think>` envelope
+/// (`enable_thinking=false`) in 1 prefill RPC before routing `[MODE:` under `OrientTrunk`.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_single_relay_turn_with_options<W, G>(
+    worker: &mut W,
+    turn_index: usize,
+    max_tokens_per_turn: usize,
+    wire_style: QwenTurnWireStyle,
+    enable_thinking: bool,
+    grammar: &G,
+    capture: &CaptureRequest,
+    cancel_requested: Option<&AtomicBool>,
     mut on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
 where
@@ -131,6 +164,33 @@ where
                     partial_text,
                 }
                 .into());
+            }
+
+            if relay.phase() == RelayPhase::ThinkingBody && !enable_thinking {
+                let base_bank = relay.resolve_bank(CartridgeBank::Base);
+                let out = worker.prefill(
+                    base_bank,
+                    PenOwner::PayloadPen,
+                    NormalizedWireChunk::from_user_prompt_envelope("\n</think>"),
+                    KvPrefillDisposition::AppendIntraTurnKv,
+                    capture,
+                )?;
+                let emitted_count = out.token_ids.len().max(1);
+                let span = relay.step_thinking_body_span(out.token_ids, "\n", None, "</think>")?;
+                steps += emitted_count;
+                partial_text.push_str(&span.text);
+                requested_banks.push(CartridgeBank::Base);
+                step_captures.push((out.captured_layers, out.captured_sites));
+                let piece = span.text.clone();
+                on_event(&RelayStreamEvent::TrunkTokenStepped {
+                    phase_after: relay.phase(),
+                    selected_mode: relay.selected_mode(),
+                    piece,
+                    span,
+                    plan_so_far: relay.plan_buf().to_string(),
+                    payload_so_far: relay.payload_buf().to_string(),
+                });
+                continue;
             }
 
             if relay.phase() == RelayPhase::ThinkingBody

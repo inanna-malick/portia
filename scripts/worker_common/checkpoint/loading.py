@@ -187,6 +187,52 @@ def _resolve_startup_load_dtype(torch_mod: Any, raw_env_dtype: str | None = None
     return dtype_map.get(key, torch_mod.bfloat16)
 
 
+def _install_fast_qwen35_kernels_if_available() -> None:
+    """Bind installed `fla` Triton gated-delta-rule ops + fast `seq_len == 1` depthwise conv onto `modeling_qwen3_5`
+    even when `HF_HUB_OFFLINE=1` prevents `transformers`'s Hub kernel lookup."""
+    try:
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as m
+    except Exception:
+        return
+    if getattr(m, "_portia_fast_kernels_bound", False):
+        return
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+
+        m.torch_recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule
+        m.torch_chunk_gated_delta_rule = chunk_gated_delta_rule
+    except Exception:
+        pass
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        def _fast_causal_conv1d_update(hidden_states, conv_state, weight, bias=None, activation=None):
+            state_len = conv_state.shape[-1]
+            k_len = weight.shape[-1]
+            hs_new = torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)
+            conv_state.copy_(hs_new[:, :, -state_len:])
+            if hidden_states.shape[-1] == 1:
+                win = hs_new[:, :, -k_len:]
+                out = (win * weight.unsqueeze(0)).sum(dim=-1, keepdim=True)
+                if bias is not None:
+                    out = out + bias.view(1, -1, 1)
+            else:
+                out = F.conv1d(hs_new, weight.unsqueeze(1), bias, padding=0, groups=hidden_states.shape[1])[
+                    :, :, -hidden_states.shape[-1] :
+                ]
+            if activation in ("silu", "swish"):
+                out = F.silu(out)
+            elif activation is not None:
+                out = m.ACT2FN[activation](out)
+            return out.to(hidden_states.dtype)
+
+        m.causal_conv1d_update = _fast_causal_conv1d_update
+    except Exception:
+        pass
+    m._portia_fast_kernels_bound = True
+
+
 def _load_checkpoint_local_first(
     *,
     requested_model: str,
@@ -199,6 +245,7 @@ def _load_checkpoint_local_first(
     auto_model_cls: Any,
 ) -> tuple[Any, Any, str | None, str]:
     _pkg._set_hf_download_progress(False, transformers_mod)
+    _install_fast_qwen35_kernels_if_available()
     for local_only in (True, False):
         target_id = resolved_model if local_only else requested_model
         if not local_only:
