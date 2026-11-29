@@ -30,6 +30,7 @@ fn col_nn(name: &str, sql_type: &str) -> ColumnSchema {
 fn synthetic_sql_tokenizer() -> TokenizerHarness {
     let merges = [
         b"SELECT ".to_vec(),
+        b" AS".to_vec(),
         b"UPDATE ".to_vec(),
         b"INSERT INTO ".to_vec(),
         b" VALUES (".to_vec(),
@@ -47,25 +48,27 @@ fn synthetic_sql_tokenizer() -> TokenizerHarness {
 }
 
 fn discover_qwen35_tokenizer_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let hub = PathBuf::from(home).join(".cache/huggingface/hub");
-    for model_dir in [
-        "models--Qwen--Qwen3.5-0.8B-Base",
-        "models--Qwen--Qwen3.5-0.8B",
-    ] {
-        let Ok(entries) = std::fs::read_dir(hub.join(model_dir).join("snapshots")) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|d| d.path().join("tokenizer.json")))
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        if let Some(found) = paths.into_iter().next() {
-            return Some(found);
-        }
-    }
-    None
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
+        })?;
+    let snapshots = hub.join("models--Qwen--Qwen3.5-0.8B-Base/snapshots");
+    let entries = match std::fs::read_dir(&snapshots) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => panic!("cannot inspect {}: {error}", snapshots.display()),
+    };
+    entries
+        .map(|entry| {
+            entry
+                .expect("read Qwen tokenizer snapshot")
+                .path()
+                .join("tokenizer.json")
+        })
+        .filter(|path| path.is_file())
+        .min()
 }
 
 fn cached_qwen35_tokenizer() -> Option<TokenizerHarness> {
@@ -128,15 +131,20 @@ fn fermentation_schema() -> Vec<TableSchema> {
 #[test]
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
-    let tokenizer = cached_qwen35_tokenizer()
-        .expect("wide-schema mask regression requires cached Qwen3.5 tokenizer.json");
-    for (tables, columns) in [(16, 12), (20, 15)] {
+    let tokenizer = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
+    let alias_token = tokenizer.tokenize_str(" AS");
+    assert_eq!(alias_token.len(), 1);
+    for (tables, columns, shared) in [(16, 12, false), (20, 15, false), (16, 12, true)] {
         let schemas: Vec<_> = (0..tables)
             .map(|table| {
                 TableSchema::new(
                     format!("tab_{table}"),
                     (0..columns)
-                        .map(|column| col_nn(&format!("val_{table}_{column}"), "INTEGER"))
+                        .map(|column| match (shared, table, column) {
+                            (true, _, 1) => col_nn("id", "INTEGER"),
+                            (true, 1, 2) => col_nn("tab_0", "INTEGER"),
+                            _ => col_nn(&format!("val_{table}_{column}"), "INTEGER"),
+                        })
                         .collect(),
                 )
             })
@@ -159,6 +167,19 @@ fn wide_schema_projection_aliases_continue_under_qwen_masks() {
                 GrammarUnderTest::Lark(extract_lark(grammar)),
             )
             .unwrap();
+            if shared {
+                for sql in [
+                    "SELECT tab_0.id AS source_id FROM tab_0;",
+                    "SELECT SUM(tab_0.id) AS total FROM tab_0;",
+                    "SELECT COUNT(*) AS cnt FROM tab_0;",
+                    "SELECT tab_1.tab_0 AS collision FROM tab_1;",
+                ] {
+                    assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
+                    let verdict = verifier.verify_string_greedy(sql).unwrap();
+                    assert!(verdict.is_accepted(), "{tier:?}: {sql}: {verdict:?}");
+                }
+                continue;
+            }
             for (projection, accepted) in [
                 ("SUM(val_0_0) AS total_val", true),
                 ("COUNT(*) AS cnt", true),
@@ -199,6 +220,10 @@ fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
     let schemas = fermentation_schema();
     for (mode, expressions) in [
         (Mode::Read, vec![
+            ("SELECT COALESCE(CASE WHEN balance_credits > 1 AND record_id > 0 THEN balance_credits ELSE 0 END, 0) FROM t;", true),
+            ("SELECT CAST(balance_credits BETWEEN 1 AND 5 AS INTEGER) FROM t;", true),
+            ("SELECT COALESCE(CASE WHEN record_id < 1 OR ABS(balance_credits) > 5 THEN 1 ELSE 0 END, 0) FROM t;", true),
+            ("SELECT COALESCE(CASE WHEN record_id < 1 OR ABS(ABS(balance_credits)) > 5 THEN 1 ELSE 0 END, 0) FROM t;", false),
             ("SELECT LENGTH(TRIM(entity_slug)) FROM t;", true),
             ("SELECT COALESCE(NULLIF(TRIM(entity_slug), ''), 'x') FROM t;", false),
             ("SELECT LENGTH(TRIM(LOWER(entity_slug))) FROM t;", false),

@@ -10,7 +10,8 @@ having_expr	: expr
 
 ordering_term	: ord_expr ( K_ASC | K_DESC )?
 sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
-col_alias_opt	: ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
+col_alias_opt	: OUTPUT_ALIAS?
+OUTPUT_ALIAS    : AS_HEAD /[ \n]+/ ( IDENTIFIER | QUOTED_IDENT )
 
 result_column	: "*" | table_name "." "*" | (proj_expr | sc_window) col_alias_opt
 sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt

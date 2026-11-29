@@ -91,6 +91,7 @@ impl LiveSqlSessionDriver {
         payload: &str,
         mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
+        let prior_read_version = self.task.last_read.as_ref().map(|read| read.db_version);
         self.sync_external_mutations();
         let event_id = self.next_event_id();
         match mode {
@@ -126,8 +127,7 @@ impl LiveSqlSessionDriver {
                             return self.fail_obs(
                                 event_id,
                                 mode,
-                                "RETURN rows requires a prior completed Mode::Read in the current task"
-                                    .into(),
+                                format!("RETURN rows requires a completed, non-empty read at database version {version}. Rows from an older version are stale; run Mode::Read again."),
                                 None,
                             );
                         };
@@ -163,7 +163,13 @@ impl LiveSqlSessionDriver {
                             summary,
                         }
                     }
-                    Err(error) => return self.fail_obs(event_id, mode, error.to_string(), None),
+                    Err(error) => {
+                        let message = match prior_read_version {
+                            Some(previous) if previous != version => format!("{error}. The read at database version {previous} is stale (current version {version}); run Mode::Read again."),
+                            _ => error.to_string(),
+                        };
+                        return self.fail_obs(event_id, mode, message, None);
+                    }
                 };
                 DriverObservation::ok_terminal(
                     event_id,

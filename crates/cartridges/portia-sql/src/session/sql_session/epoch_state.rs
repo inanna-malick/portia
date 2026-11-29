@@ -57,6 +57,7 @@ impl LiveSqlSessionDriver {
             self.table_versions.insert(tbl, 0);
         }
         self.last_sqlite_data_version = self.backend.sqlite_data_version();
+        self.file_epochs_since_data_probe = 0;
         self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
         self.store_catalog_metadata_cache(self.db_version, schemas);
         Ok(())
@@ -68,7 +69,9 @@ impl LiveSqlSessionDriver {
         let delta = self.external_epoch_delta(current_dv, current_fc);
         if current_dv != SqliteEpochProbe::ProbeError {
             self.last_sqlite_data_version = current_dv;
+            self.file_epochs_since_data_probe = 0;
         } else {
+            self.file_epochs_since_data_probe += delta;
             self.invalidate_catalog_metadata_cache();
         }
         if current_fc.is_some() {
@@ -270,19 +273,21 @@ impl LiveSqlSessionDriver {
     }
 
     fn external_epoch_delta(&self, data: SqliteEpochProbe, counter: Option<u32>) -> u64 {
+        use SqliteEpochProbe::{ProbeError, Unsupported, Valid};
         let dv_pending = match (self.last_sqlite_data_version, data) {
-            (SqliteEpochProbe::Valid(prev), SqliteEpochProbe::Valid(now)) if now != prev => {
-                now.saturating_sub(prev).max(1)
-            }
-            (SqliteEpochProbe::ProbeError, SqliteEpochProbe::Valid(_)) => 1,
-            _ => 0,
+            (Valid(prev), Valid(now)) if now != prev => now.saturating_sub(prev).max(1),
+            (ProbeError, Valid(_)) => 1,
+            (Valid(_) | Unsupported, Valid(_))
+            | (Valid(_) | ProbeError | Unsupported, ProbeError | Unsupported) => 0,
         };
         let fc_pending = match (self.last_sqlite_file_change_counter, counter) {
             (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
             (Some(prev_fc), Some(cur_fc)) if cur_fc != prev_fc => 1,
             (Some(_), Some(_)) | (None, _) | (Some(_), None) => 0,
         };
-        dv_pending.max(fc_pending)
+        dv_pending
+            .saturating_sub(self.file_epochs_since_data_probe)
+            .max(fc_pending)
     }
 
     /// Inspect rows across all user tables without changing epistemic state.

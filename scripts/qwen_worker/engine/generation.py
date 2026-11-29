@@ -151,6 +151,7 @@ class _TokenGeneration:
         slot.phase = _pkg._QWEN_PHASE_LEASED  # type: ignore[attr-defined]
         try:
             self.active_ll_matcher, self._active_grammar_span_key = None, None
+            slot.span_error = None
             self._utf8_incremental_decoder().reset()
             if do_reset:
                 slot.past_key_values, slot.last_logits = None, None
@@ -203,10 +204,7 @@ class _TokenGeneration:
 
     def _check_ll_matcher(self, matcher: Any, operation: str) -> None:
         if matcher.is_error():
-            slot = self._current_slot()
-            slot.active_ll_matcher = None
-            slot.utf8_decoder.reset()
-            raise RuntimeError(f"llguidance matcher error during {operation}: {matcher.get_error()}")
+            raise self._current_slot().fail_span(f"llguidance matcher error during {operation}: {matcher.get_error()}")
 
     def _apply_ll_bitmask(self, matcher: Any, logits: Any, *, legal_stop_token_ids: tuple[int, ...] = ()) -> Any:
         if _pkg.llguidance is None:
@@ -230,7 +228,7 @@ class _TokenGeneration:
         for tid, value in stops.items():
             masked[tid] = value
         if not self.torch.isfinite(masked).any().item():
-            raise RuntimeError("llguidance bitmask has no finite legal token before span delimiter")
+            raise self._current_slot().fail_span("llguidance bitmask has no finite legal token before span delimiter")
         return masked
 
     def refresh_slot_last_logits(
@@ -357,6 +355,11 @@ class _TokenGeneration:
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
         resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        bank_key = _pkg.normalize_bank_key(bank)
+        cur_span_key = (bank_key, str(phase))
+        is_new_span = cur_span_key != slot.active_grammar_span_key
+        if not is_new_span and grammar_spec is None and slot.span_error is not None:
+            raise RuntimeError(slot.span_error)
         if (
             slot.last_logits is None
             or getattr(slot, "last_logits_bank", "Base") != resolved_bank
@@ -374,11 +377,10 @@ class _TokenGeneration:
                 self.refresh_slot_last_logits(resolved_bank)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
-        bank_key = _pkg.normalize_bank_key(bank)
-        is_new_span = (cur_span_key := (bank_key, str(phase))) != slot.active_grammar_span_key
         slot.active_grammar_span_key = cur_span_key
         if is_new_span:
             slot.active_ll_matcher = None
+            slot.span_error = None
         if grammar_spec is not None and not _pkg._is_unconstrained_grammar_spec(grammar_spec):
             self.mount_grammar_cartridge(grammar_spec)
         elif str(phase) == "PayloadBody" and is_new_span and (mg := self.resolve_manifest_grammar(bank_key)) is not None:
@@ -413,10 +415,8 @@ class _TokenGeneration:
             consumed = matcher.consume_token(next_tid)
             self._check_ll_matcher(matcher, "consume_token")
             if not consumed:
-                err, slot.active_ll_matcher = matcher.get_error(), None
-                slot.utf8_decoder.reset()
-                raise RuntimeError(
-                    f"llguidance matcher rejected token {next_tid} ({self._decode_token_ids([next_tid])!r}): {err}"
+                raise slot.fail_span(
+                    f"llguidance matcher rejected token {next_tid} ({self._decode_token_ids([next_tid])!r}): {matcher.get_error()}"
                 )
             if matcher.is_stopped():
                 slot.active_ll_matcher = None

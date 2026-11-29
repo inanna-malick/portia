@@ -473,6 +473,7 @@ pub(super) fn emit_select_scoping_rules(
         &qual_rules,
         all_schemas_using.as_ref(),
         &discovered_pairs,
+        separate_join,
     );
     qual_rules
 }

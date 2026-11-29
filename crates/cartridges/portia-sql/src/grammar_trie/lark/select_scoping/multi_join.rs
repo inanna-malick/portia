@@ -32,6 +32,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     qual_rules: &QualifiedColumnRules,
     all_schemas_using: Option<&AllSchemasUsing>,
     discovered_pairs: &[DiscoveredUsingPair],
+    separate_join: bool,
 ) {
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
@@ -439,6 +440,9 @@ pub(super) fn emit_homonym_qualified_join_rules(
         "jn_ordering_term",
         false,
     );
+    if !separate_join {
+        return;
+    }
     let using_groups = emit_shared_using_pair_rules(
         out,
         dedup_schemas,

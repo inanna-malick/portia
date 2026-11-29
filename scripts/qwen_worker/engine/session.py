@@ -37,8 +37,10 @@ class _EngineSession:
         return g_cache
 
     def mount_grammar_cartridge(self, grammar_spec: dict[str, Any] | str | None) -> None:
+        slot = self._current_slot()
         if _pkg._is_unconstrained_grammar_spec(grammar_spec):
-            self.active_ll_matcher = None
+            slot.active_ll_matcher = None
+            slot.span_error = None
             return
         try:
             matcher = self._ensure_grammar_cache().acquire_matcher(
@@ -46,10 +48,11 @@ class _EngineSession:
                 ll_tokenizer=self._ensure_ll_tokenizer(),
                 tokenizer=getattr(self, "tokenizer", None),
             )
-        except Exception:
-            self.active_ll_matcher = None
+        except Exception as exc:
+            slot.fail_span(f"llguidance grammar mount failed: {exc}")
             raise
-        self.active_ll_matcher = matcher
+        slot.active_ll_matcher = matcher
+        slot.span_error = None
 
     def _utf8_incremental_decoder(self) -> IncrementalUtf8Decoder:
         dec = getattr(self, "_utf8_decoder", None)
@@ -107,6 +110,7 @@ class _EngineSession:
         self._last_step_token_ids.clear()
         self._utf8_incremental_decoder().reset()
         self.active_ll_matcher, self._active_grammar_span_key = None, None
+        slot.span_error = None
 
     def _clear_model_transient_state(self) -> None:
         self._write_model_rope_deltas(None)

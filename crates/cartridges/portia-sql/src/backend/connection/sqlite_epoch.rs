@@ -35,6 +35,10 @@ impl SqlxMultiDbBackend {
 
     #[must_use]
     pub fn sqlite_data_version(&self) -> SqliteEpochProbe {
+        #[cfg(test)]
+        if self.fail_data_version_probe {
+            return SqliteEpochProbe::ProbeError;
+        }
         self.probe_sqlite_epoch("PRAGMA data_version")
     }
 

@@ -28,6 +28,7 @@ class _KvSlotState:
     last_captured_layers: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
     active_ll_matcher: Any = None
     active_grammar_span_key: tuple[str, str] | None = None
+    span_error: str | None = None
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=_new_utf8_decoder)
     rope_deltas: tuple[Any, ...] | None = None
     last_logits_bank: str = "Base"
@@ -37,6 +38,12 @@ class _KvSlotState:
     kv_banks_sha256: str | None = None
     phase: str = "idle_committed"
     poison_reason: str | None = None
+
+    def fail_span(self, reason: str) -> RuntimeError:
+        self.span_error = reason
+        self.active_ll_matcher = None
+        self.utf8_decoder.reset()
+        return RuntimeError(reason)
 
 
 __all__ = [

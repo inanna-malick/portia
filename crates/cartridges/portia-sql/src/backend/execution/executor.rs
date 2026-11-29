@@ -55,6 +55,8 @@ pub struct SqlxMultiDbBackend {
     pub(in crate::backend) initial_access_mode: DbAccessMode,
     pub(in crate::backend) isolated_sandbox: Option<Arc<tempfile::TempDir>>,
     pub(in crate::backend) catalog_discovery_calls: AtomicU64,
+    #[cfg(test)]
+    pub(crate) fail_data_version_probe: bool,
 }
 
 impl SqlxMultiDbBackend {
@@ -159,6 +161,8 @@ impl SqlxMultiDbBackend {
             initial_access_mode: access,
             isolated_sandbox: None,
             catalog_discovery_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_data_version_probe: false,
         })
     }
 

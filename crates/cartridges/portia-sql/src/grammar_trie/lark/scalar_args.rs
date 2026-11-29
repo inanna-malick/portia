@@ -78,7 +78,8 @@ pub(super) fn emit_scalar_args(
         if strict && depth == 1 {
             values.push(format!("CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {scope}arg0_value ( \",\" {scope}arg0_value )+ \")\" | NULLIF_OPEN {scope}arg0_value \",\" {scope}arg0_value \")\""));
         }
-        let _ = writeln!(out, "{arg}value: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )* ( cmp_op {arg}atom | IS_PRED )?\n{arg}atom: {} | \"(\" {arg}value \")\" | {arg}value_case", values.join(" | "));
+        let _ = writeln!(out, "{arg}value: {arg}and ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith ( cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP \"(\" {arg}value ( \",\" {arg}value )* \")\" )?\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: {} | \"(\" {arg}value \")\" | {arg}value_case", values.join(" | "));
         for result in ["num", "date", "value"] {
             let _ = writeln!(out, "{arg}{result}_case: K_CASE ( WHEN_HEAD | {arg}value K_WHEN ) {arg}value K_THEN {arg}{result} ( K_WHEN {arg}value K_THEN {arg}{result} )* ( K_ELSE {arg}{result} )? K_END");
         }

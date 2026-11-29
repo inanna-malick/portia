@@ -65,8 +65,9 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         engine.tokenizer = range(32)
         slot = engine._current_slot()
         slot.last_logits = torch.zeros(32)
-        slot.active_grammar_span_key = ('Base', 'PayloadBody')
-        for fault in ('before bitmask', 'during bitmask', 'during consume_token'):
+        for fault in ('before bitmask', 'during bitmask', 'during consume_token', 'mask exhaustion'):
+            engine.reset_task_execution_state()
+            slot.active_grammar_span_key = ('Base', 'PayloadBody')
             matcher = Mock()
             matcher.is_stopped.return_value = matcher.is_accepting.return_value = False
             matcher.get_error.return_value = 'ParserTooComplex'
@@ -75,7 +76,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
             slot.utf8_decoder.push_token_bytes(b'\xc3')
 
             def fill(current, mask, row):
-                mask[row].fill_(-1)
+                mask[row].fill_(0 if fault == 'mask exhaustion' else -1)
                 current.is_error.return_value = fault == 'during bitmask'
 
             def consume(_token):
@@ -83,12 +84,16 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
                 return True
 
             matcher.consume_token.side_effect = consume
+            reason = 'no finite legal token' if fault == 'mask exhaustion' else 'matcher error during .*: ParserTooComplex'
             with self.subTest(fault=fault), patch.object(engine, '_mount_bank'), patch.object(
                 worker_mod.llguidance.torch, 'fill_next_token_bitmask', side_effect=fill
-            ), self.assertRaisesRegex(RuntimeError, 'matcher error during .*: ParserTooComplex'):
+            ), self.assertRaisesRegex(RuntimeError, reason):
                 engine.sample_token('Base')
             self.assertIsNone(slot.active_ll_matcher)
             self.assertEqual(slot.utf8_decoder.getstate()[0], b'')
+            with patch('qwen_worker.engine.sample_next_token') as sample, self.assertRaisesRegex(RuntimeError, reason):
+                engine.sample_token('Base', grammar_spec=None)
+            sample.assert_not_called()
 
     def test_sample_capture_follows_refreshed_bank_and_uncaptured_forward(self) -> None:
         import torch

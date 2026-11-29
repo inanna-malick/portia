@@ -131,6 +131,66 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
 }
 
 #[test]
+fn recovering_data_version_preserves_read_after_file_counter_detects_commit() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let external =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_owned()), false)
+            .unwrap();
+    external
+        .execute_raw_setup("PRAGMA journal_mode=DELETE; CREATE TABLE entries(id INTEGER);")
+        .unwrap();
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        file.path(),
+        portia_core::SessionWritePolicy::YoloWrites,
+    )
+    .unwrap();
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!())
+            .ok
+    );
+    let baseline = driver.db_version();
+    driver.backend.fail_data_version_probe = true;
+    external
+        .execute_raw_setup("INSERT INTO entries VALUES (1);")
+        .unwrap();
+    assert!(driver.sync_external_mutations());
+    let observed = driver.db_version();
+    assert_eq!(observed, baseline + 1);
+    assert!(
+        driver
+            .execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!())
+            .ok
+    );
+    driver.backend.fail_data_version_probe = false;
+    assert_eq!(driver.db_version(), observed);
+    assert!(!driver.sync_external_mutations());
+    assert_eq!(driver.session_last_read().unwrap().db_version, observed);
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Result,
+                "RETURN rows\nSummary: Fresh rows.",
+                |_| unreachable!()
+            )
+            .ok
+    );
+    external
+        .execute_raw_setup("INSERT INTO entries VALUES (2);")
+        .unwrap();
+    let stale = driver.execute_turn(
+        Mode::Result,
+        "RETURN rows\nSummary: Old rows.",
+        |_| unreachable!(),
+    );
+    assert!(stale
+        .error
+        .unwrap()
+        .contains(&format!("version {observed} is stale")));
+    assert!(driver.session_last_read().is_none());
+}
+
+#[test]
 fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE entries(id INTEGER PRIMARY KEY, value INT); INSERT INTO entries VALUES(1, 7);
