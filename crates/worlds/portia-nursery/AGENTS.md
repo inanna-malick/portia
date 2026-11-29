@@ -10,7 +10,7 @@ Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSumma
 
 Read grading accepts a verified derivation (for example, a point answer assembled from two reads or a rollup computed from visible detail rows); otherwise the claimed rows need a direct visibility witness. A recorded first-row abort preserves the previous cursor, but a missing or unverifiable read reply makes the cursor unknown without deleting earlier evidence. Recorded operator disclosures come from the paired wire reply, not the scenario script. Legacy commandless and JSON probe receipts retain their historical disclosure rules.
 
-Regrade validates a saved catalog against the requested page and a saved DESCRIBE against the requested schema declarations, not against current counts or sample values. Historical rows without column previews and composite keys without inline markers remain valid. A bare `-- table_name` is table-name evidence only for a commandless legacy receipt.
+Regrade validates a saved catalog against the requested page and a saved DESCRIBE against the requested schema declarations, not against current counts or sample values. A collision between legacy escaped key spellings withholds only that key's credit, not the whole catalog page. Historical rows without column previews and composite keys without inline markers remain valid. Partial semicolon-chained DESCRIBE batches require the matching omission notice; sample comments are not schema evidence. A bare `-- table_name` is table-name evidence only for a commandless legacy receipt.
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 

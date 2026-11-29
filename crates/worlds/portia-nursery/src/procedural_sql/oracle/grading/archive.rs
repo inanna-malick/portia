@@ -286,17 +286,14 @@ impl<'a> SessionEpistemicLedger<'a> {
                     let Some(schema) = schemas.iter().find(|sc| sc.table_name.eq_ignore_ascii_case(&name)) else { return; };
                     if seen.insert(&schema.table_name) { targets.push(schema); }
                 }
-                let rendered;
-                let (body, emitted) = if let Some(recorded) = recorded_body {
-                    (recorded, portia_sql::session::witnessed_describe_prefix(recorded, &targets))
+                let emitted = if let Some(recorded) = recorded_body {
+                    portia_sql::session::witnessed_describe_prefix(recorded, &targets, clean, db.dialect())
                 } else {
-                    rendered = portia_sql::session::render_describe_tables_ddl_sketch(Some(db), &targets, portia_sql::session::DESCRIBE_BODY_BYTES);
-                    (rendered.0.as_str(), rendered.1)
+                    portia_sql::session::render_describe_tables_ddl_sketch(Some(db), &targets, portia_sql::session::DESCRIBE_BODY_BYTES).1
                 };
-                if emitted == 0 { return; }
-                self.disclosed_identifiers_lower.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(body));
                 for schema in &targets[..emitted] {
                     let low = schema.table_name.to_ascii_lowercase();
+                    disclose_table_schema(schemas, &low, &mut self.disclosed_identifiers_lower);
                     self.session_probed_tables.insert(low);
                 }
             }
@@ -495,16 +492,7 @@ fn disclose_catalog_names(entries: Vec<portia_sql::session::WitnessedCatalogEntr
         let schema = entry.schema;
         out.insert(schema.table_name.to_lowercase());
         out.extend(entry.preview_columns.into_iter().map(str::to_lowercase));
-        if entry.keys_visible {
-            for col in schema.columns.iter().filter(|c| c.is_primary_key()) {
-                out.insert(col.name.to_lowercase());
-            }
-            for fk in &schema.foreign_keys {
-                out.insert(fk.child_fk_column.to_lowercase());
-                out.insert(fk.parent_table.to_lowercase());
-                out.insert(fk.parent_pk_column.to_lowercase());
-            }
-        }
+        out.extend(entry.key_identifiers.into_iter().map(str::to_lowercase));
     }
 }
 

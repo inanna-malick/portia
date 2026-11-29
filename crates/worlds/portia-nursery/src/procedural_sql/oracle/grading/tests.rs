@@ -15,16 +15,7 @@ fn make_world(
     seed: u64,
 ) -> ProceduralSqlWorld {
     ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::CalibrationTrain,
-        0,
-        4,
-        12,
-        1,
-        pk,
-        quoting,
-        false,
-        topology,
-        seed,
+        WorldPartition::CalibrationTrain, 0, 4, 12, 1, pk, quoting, false, topology, seed,
     ))
 }
 
@@ -217,15 +208,23 @@ fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts(
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
         assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
     }
-    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id));").unwrap();
+    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id)); CREATE TABLE colors(paint_code TEXT);").unwrap();
     let old = "-- table: pairs (17 rows)\nCREATE TABLE pairs (\n  left_id INTEGER NOT NULL,  -- range: 1..2 (2 distinct)\n  right_id INTEGER NOT NULL,\n  PRIMARY KEY (right_id, left_id)\n);";
-    for (body, valid) in [(old.to_owned(), true), (old.replace("left_id INTEGER", "other INTEGER"), false), (old.trim_end_matches(';').into(), false)] {
+    let chain = "DESCRIBE pairs; DESCRIBE colors;";
+    for (action, body, valid) in [
+        ("DESCRIBE pairs;", old.to_owned(), true), ("DESCRIBE pairs;", old.replace("left_id INTEGER", "other INTEGER"), false),
+        ("DESCRIBE pairs;", old.trim_end_matches(';').into(), false), ("DESCRIBE pairs;", old.replace("range: 1..2 (2 distinct)", "paint_code"), true),
+        (chain, old.to_owned(), false), (chain, format!("{old}\n\n-- (1 DESCRIBE blocks omitted due to wire budget)"), true),
+        (chain, format!("{old}\n\n-- (2 DESCRIBE blocks omitted due to wire budget)"), false),
+        ("DESCRIBE pairs, /* ; */ colors;", old.to_owned(), true),
+    ] {
         let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body);
-        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, "DESCRIBE pairs;"), &wire);
+        let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, action), &wire);
         let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
         assert_eq!(ledger.is_table_probed("pairs"), valid);
         assert_eq!(ledger.disclosed_identifiers_lower.contains("left_id"), valid);
+        assert!(!ledger.is_table_probed("colors") && !ledger.disclosed_identifiers_lower.contains("paint_code"));
     }
 }
 

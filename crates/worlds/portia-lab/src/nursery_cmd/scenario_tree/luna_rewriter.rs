@@ -561,7 +561,7 @@ fn format_contract_preservation_block(node: &ScenarioBranchNode) -> String {
             .required_literals
             .iter()
             .map(|lit| match lit {
-                SqlLiteralToken::Text(s) => format!("'{s}'"),
+                SqlLiteralToken::Text(value) => format!("'{}'", value.replace('\'', "''")),
                 SqlLiteralToken::SignedNumber(n) => n.clone(),
             })
             .collect();
@@ -586,17 +586,14 @@ pub fn rewrite_single_scenario_node(
 }
 
 fn mentions_literal(tokens: &BTreeSet<SqlLiteralToken>, literal: &SqlLiteralToken) -> bool {
-    match literal {
-        SqlLiteralToken::SignedNumber(value) => SqlPromptLexemeScanner::extract_normalized_numbers(value)
-            .into_iter().any(|n| tokens.contains(&SqlLiteralToken::SignedNumber(n))),
-        SqlLiteralToken::Text(value) => tokens.contains(&SqlLiteralToken::text(value.to_lowercase())),
-    }
+    SqlPromptLexemeScanner::normalized_literal(literal).iter().any(|token| tokens.contains(token))
 }
 
 fn stale_literals<'a>(ancestors: impl Iterator<Item = &'a PromptContract>, current: &PromptContract, canonical: &str) -> BTreeSet<SqlLiteralToken> {
-    let allowed = SqlPromptLexemeScanner::explicit_prompt_literals(canonical);
+    let mut allowed = SqlPromptLexemeScanner::explicit_prompt_literals(canonical);
+    allowed.extend(current.required_literals.iter().flat_map(SqlPromptLexemeScanner::normalized_literal));
     ancestors.flat_map(|contract| &contract.required_literals)
-        .filter(|lit| !current.required_literals.contains(lit) && !mentions_literal(&allowed, lit))
+        .filter(|lit| !mentions_literal(&allowed, lit))
         .cloned().collect()
 }
 
@@ -883,9 +880,14 @@ mod ancestor_literal_tests {
         let stale = stale_literals([&ancestor].into_iter(), &child, "please return 5 active entries in 'north-east'");
         assert_eq!(stale.len(), 5);
         assert!(reject_ancestor_bleed(&stale, "Return 5 active 'shared-tag' entries in 'north-east', not 17 or -177 old groups.").is_ok());
-        for candidate in ["Use 'Old Group' again.", "Filter to −17,0 again.", "Don't use 'O''Brien'.", "Use 'active'.", "Count 'north-east' and 'north'."] {
+        for candidate in ["Use 'Old Group' again.", "Filter to −17,0 again.", "Use group '-17'.", "Don't use 'O''Brien'.", "Use 'active'.", "地域'north'の件数を数えて。"] {
             assert!(reject_ancestor_bleed(&stale, candidate).is_err());
         }
+        let ancestor = PromptContract { required_literals: vec![SqlLiteralToken::text("NORTH"), SqlLiteralToken::int(42)], ..Default::default() };
+        let child = PromptContract { required_literals: vec![SqlLiteralToken::text("north")], ..Default::default() };
+        let stale = stale_literals([&ancestor].into_iter(), &child, "Keep region north in group \"42\".");
+        assert!(stale.is_empty());
+        assert!(reject_ancestor_bleed(&stale, "Keep region 'north' in group 42.").is_ok());
     }
 
     #[test]
@@ -899,9 +901,14 @@ mod ancestor_literal_tests {
                 let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
                 if attempt > 0 { assert!(req.messages.last().unwrap().content.contains("Omit filters from prior turns")); }
                 let utterance = match attempt {
-                    0 => "Please count entries in 'north-east' and 'north'.",
-                    1 => "Please count entries in 'north-east' in group 93457.",
-                    _ => "Please count entries in 'north-east'.",
+                    0 => "'north-east'の'O''Brien'について、地域'north'の件数を数えて。".to_owned(),
+                    1 => "Please count 'O''Brien' entries in 'north-east' in group \"93457\".".to_owned(),
+                    _ => {
+                        let instruction = &req.messages.last().unwrap().content;
+                        let literals = instruction.lines().find_map(|line| line.strip_prefix("Required exact literals & Arabic numerals (keep verbatim): ")).unwrap();
+                        assert_eq!(literals, "'north-east', 'O''Brien'");
+                        format!("Please count entries matching {literals}.")
+                    }
                 };
                 Ok(json!({"utterance": utterance}).to_string())
             }
@@ -912,12 +919,12 @@ mod ancestor_literal_tests {
         let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
         let parent = tree.nodes[child].parent_node_id().unwrap();
         tree.nodes[parent].prompt_contract.required_literals = vec![SqlLiteralToken::text("north"), SqlLiteralToken::int(93457)];
-        tree.nodes[child].prompt_contract = PromptContract { required_literals: vec![SqlLiteralToken::text("north-east")], ..Default::default() };
-        tree.nodes[child].canonical_spec = Some("Count entries in 'north-east'.".into());
+        tree.nodes[child].prompt_contract = PromptContract { required_literals: vec![SqlLiteralToken::text("north-east"), SqlLiteralToken::text("O'Brien")], ..Default::default() };
+        tree.nodes[child].canonical_spec = Some("Count 'O''Brien' entries in 'north-east'.".into());
         let attempts = Arc::new(AtomicUsize::new(0));
         let transport = SharedRewriteTransport::new(LeakThenRepair { attempts: Arc::clone(&attempts) }, "mock");
         let (rewritten, _) = rewrite_scenario_branch_tree(&tree, Some(&BTreeSet::from([child])), &transport, 1).unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
-        assert_eq!(rewritten.nodes[child].user_prompt, "Please count entries in 'north-east'.");
+        assert_eq!(rewritten.nodes[child].user_prompt, "Please count entries matching 'north-east', 'O''Brien'.");
     }
 }

@@ -117,7 +117,7 @@ impl QuotedSpans {
         let mut chars = text.char_indices().peekable();
         while let Some((start, ch)) = chars.next() {
             let close = match ch {
-                '\'' if !prose || !text[..start].ends_with(char::is_alphanumeric) => '\'',
+                '\'' if !prose || !text[..start].ends_with(SqlPromptLexemeScanner::is_word_script_char) => '\'',
                 '"' => '"',
                 '‘' if prose => '’',
                 '“' if prose => '”',
@@ -243,8 +243,17 @@ impl SqlPromptLexemeScanner {
     pub fn explicit_prompt_literals(prompt: &str) -> BTreeSet<SqlLiteralToken> {
         let strings = PromptStrings::new(prompt);
         strings.quoted_lower.into_iter().map(SqlLiteralToken::Text).chain(
-            Self::extract_normalized_numbers(&strings.outside_lower).into_iter().map(SqlLiteralToken::SignedNumber)
+            Self::extract_normalized_numbers(prompt).into_iter().map(SqlLiteralToken::SignedNumber)
         ).collect()
+    }
+
+    #[must_use]
+    pub fn normalized_literal(literal: &SqlLiteralToken) -> Vec<SqlLiteralToken> {
+        match literal {
+            SqlLiteralToken::Text(value) => vec![SqlLiteralToken::text(value.to_lowercase())],
+            SqlLiteralToken::SignedNumber(value) => Self::normalize_number_interpretations(value)
+                .into_iter().map(SqlLiteralToken::SignedNumber).collect(),
+        }
     }
 
     /// Extract normalized signed numeric literals from unquoted SQL spans (`'...'` and `"..."` stripped).

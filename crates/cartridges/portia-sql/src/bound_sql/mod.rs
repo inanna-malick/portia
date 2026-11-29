@@ -58,6 +58,15 @@ fn is_probe_verb_word(tok: Option<&Token>) -> bool {
 
 pub(crate) const MAX_DESCRIBE_TABLES: usize = 4;
 
+pub(crate) fn is_single_probe_statement(sql: &str, dialect: SqlDialectKind) -> bool {
+    tokenize_non_ws(dialect.sqlparser_dialect(), sql).is_ok_and(|tokens|
+        !probe_body_tokens(&tokens).contains(&Token::SemiColon))
+}
+
+fn probe_body_tokens(tokens: &[Token]) -> &[Token] {
+    tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(tokens)
+}
+
 fn parse_probe_tokens(
     non_ws: &[Token],
     dialect: SqlDialectKind,
@@ -71,7 +80,7 @@ fn parse_probe_tokens(
     {
         return Ok(None);
     }
-    let tokens = non_ws.strip_suffix(&[Token::SemiColon]).unwrap_or(non_ws);
+    let tokens = probe_body_tokens(non_ws);
     if first.value.eq_ignore_ascii_case("SHOW") {
         let mut args = tokens[1..].iter().peekable();
         let keyword = |token: &Token, expected: &str| matches!(token, Token::Word(word)

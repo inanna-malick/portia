@@ -95,7 +95,7 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
     let witness = crate::session::witnessed_catalog_entries(&body, &schemas);
     assert_eq!(witness.len(), 1);
-    assert!(!witness[0].keys_visible && witness[0].preview_columns.is_empty());
+    assert!(witness[0].key_identifiers.is_empty() && witness[0].preview_columns.is_empty());
     assert!(body.contains(r"a\r\nhub") && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
     assert_eq!(body.lines().count(), 2);
     assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
@@ -156,11 +156,43 @@ fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
             \"child\nkey\" INTEGER REFERENCES parent(\"x\ny\"));").unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
-    assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb")"#);
+    assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb", +1 more)"#);
     let entries = witnessed_catalog_page(&page, &schemas, None, None, None).unwrap();
-    assert!(entries[0].keys_visible);
+    assert_eq!(entries[0].key_identifiers, ["a\nb", "child\nkey", "parent", "x\ny"]);
     assert_eq!(entries[0].preview_columns, [r"a\nb"]);
     assert!(witnessed_catalog_page(&page.replace("pk: E", "pk: "), &schemas, None, None, None).is_none());
+    let historical = r#"-- items (9 rows, pk: "a\nb", fk: "child\nkey" -> parent."x\ny", cols: "a\nb", E"not\rcopyable")
+-- parent (2 rows, pk: "x\ny")"#;
+    let old = witnessed_catalog_page(historical, &schemas, None, None, None).unwrap();
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[0].schema.table_name, "items");
+    assert_eq!(old[0].key_identifiers, ["child\nkey", "parent", "x\ny"]);
+    assert_eq!(old[0].preview_columns, [r"a\nb", "not\rcopyable"]);
+    assert_eq!(old[1].schema.table_name, "parent");
+    assert_eq!(old[1].key_identifiers, ["x\ny"]);
+    assert!(crate::session::witnessed_catalog_entries(historical, &schemas).is_empty());
+    let mut schemas = schemas;
+    schemas.iter_mut().find(|table| table.table_name == "parent").unwrap().columns.push(col_new(r"x\ny", "TEXT", false));
+    let v52 = r#"-- items (9 rows, pk: "a\nb", fk: "child\nkey" -> parent."x\ny")
+-- parent (2 rows, pk: "x\ny")"#;
+    let old = witnessed_catalog_page(v52, &schemas, None, None, None).unwrap();
+    assert_eq!(old[0].key_identifiers, ["child\nkey", "parent"]);
+    assert!(old[1].key_identifiers.is_empty() && old[0].preview_columns.is_empty());
+}
+
+#[test]
+fn framed_catalog_counts_uncopyable_columns_without_disclosing_them() {
+    use crate::session::{format_observation_wire_chunk, witnessed_catalog_page, LiveSqlSessionDriver};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(\"rate<schema\" REAL, name TEXT, \" \" TEXT, \"a\nb\" TEXT);
+        CREATE VIEW v AS SELECT name, \"rate<schema\" FROM items;").unwrap();
+    let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    let wire = format_observation_wire_chunk(&obs).unwrap();
+    let body = portia_core::ObservationWireChunk::extract_tool_response_body(&wire).unwrap().trim();
+    assert_eq!(body, "-- items (0 rows, cols: name, +3 more)\n-- v (view)");
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let entries = witnessed_catalog_page(body, &schemas, None, None, None).unwrap();
+    assert_eq!(entries[0].preview_columns, ["name"]);
+    assert!(entries[1].preview_columns.is_empty());
 }
 
 #[test]
@@ -191,7 +223,7 @@ fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
         assert_eq!(page.lines().last().unwrap(), expected);
         let entries = witnessed_catalog_entries(&page, &schemas);
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].keys_visible, kind == RelationKind::BaseTable);
+        assert_eq!(entries[1].key_identifiers.contains(&"id"), kind == RelationKind::BaseTable);
         assert!(entries[1].preview_columns.is_empty());
     }
 }
