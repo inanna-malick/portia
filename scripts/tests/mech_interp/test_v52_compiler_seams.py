@@ -299,3 +299,81 @@ class CompilerSeams(unittest.TestCase):
             expected = torch.zeros(width, width, dtype=torch.float64)
             expected[1, 1] = 9.0
             torch.testing.assert_close(result_call.kwargs['G_pair'], expected)
+
+    def test_duplicate_counterfactual_closer_rows_excluded_from_bank_pure_negatives(self):
+        from mech_interp.workbench import compute_ribbon_crossfire_and_tail_margins
+
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            width = 32
+            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-2B-Base', 6144)
+            capture.write_text(json.dumps(meta))
+            plan = resolve_lowered_circuit_plan(capture, meta)
+            named = meta['compiler_weight_geometry']['named_token_unembeddings']
+            for ledge in plan['shared_induction_ledges'] + plan['step_zero_induction_ledges']:
+                named[str(ledge['promote_token_id'])] = named['Abstain']
+                for tid in ledge['suppress_token_ids']:
+                    named[str(tid)] = named['Read']
+            named[str(plan['sentence_period_diode']['promote_token_id'])] = named['Result']
+            meta['lowered_circuit_plan'] = plan
+
+            rows = torch.tensor(meta.pop('activations')['22'])
+            meta.pop('residuals')
+            gen = torch.Generator().manual_seed(29)
+            step0_vec = torch.zeros(width); step0_vec[4] = 6.0
+            mid_vec = torch.zeros(width); mid_vec[5] = 6.0
+            dot_vec = torch.zeros(width); dot_vec[6] = 6.0
+            # Build two counterfactual stems sharing identical ModePlan:Abstain vectors where
+            # Rust `distinct_rows` keeps only the first stem's period-closer index (`m0_dot`).
+            m0_dot = None
+            abstain_mids = []
+            for world in (0, 1):
+                for stem in range(2):
+                    start = len(rows)
+                    span = torch.stack([
+                        torch.randn(width, generator=gen) * 0.1,
+                        step0_vec + torch.randn(width, generator=gen) * 0.01,
+                        mid_vec + torch.randn(width, generator=gen) * 0.01,
+                        dot_vec,
+                    ])
+                    rows = torch.cat([rows, span], dim=0)
+                    meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Abstain', 'ModePlan:Abstain', 'ModePlan:Abstain'])
+                    meta['row_trajectory_ids'].extend([world] * 4)
+                    abstain_mids.append(start + 2)
+                    if m0_dot is None:
+                        m0_dot = start + 3
+            meta['obligations'].append({
+                'obligation_id': 'plan_abstain_close_0_198',
+                'bank_name': 'ModePlan:Abstain',
+                'layer': 22,
+                'positive_prompt_indices': [m0_dot],
+                'negative_prompt_indices': abstain_mids,
+                'background_prompt_indices': [2, 3],
+                'expected_mode': 'Abstain',
+                'readout_contrast': {
+                    'promote_token_ids': [198],
+                    'suppress_token_ids': [named_tid := int(plan['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
+                    'competitor_by_row': {str(m0_dot): named_tid},
+                    'suppress_weight': 0.6,
+                },
+            })
+            capture.write_text(json.dumps(meta))
+            save_file({'activations.22': rows, 'residuals.22': rows.clone()}, Path(str(capture) + '.activations.safetensors'))
+            compiled = compile_fisher_cartridge_from_captures(capture, max_neg_bf16_write_l2=0.9)
+            self.assertIn('ModePlan:Abstain', compiled['manifest']['banks'])
+
+            # Appended clutch/eyelid entries after the rule runs must not lump earlier rules into the last rule.
+            manifest = compiled['manifest']
+            tail_clutch = {
+                'slot_lo': 6200,
+                'slot_hi': 6202,
+                'w_gate': [[10.0] + [0.0] * (width - 1)] * 2,
+                'w_up': [[10.0] + [0.0] * (width - 1)] * 2,
+                'w_down': [[50.0, 50.0]] + [[0.0, 0.0]] * (width - 1),
+            }
+            manifest['banks']['OrientTrunk']['22'].append(tail_clutch)
+            cf = compute_ribbon_crossfire_and_tail_margins(
+                manifest, meta, {'activations.22': rows, 'residuals.22': rows}, meta['row_trajectory_ids'], {0, 1}
+            )
+            self.assertLess(cf['max_cross_mode_bleed_l2'], 5.0)
+

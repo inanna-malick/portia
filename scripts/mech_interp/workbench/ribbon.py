@@ -161,8 +161,8 @@ def compute_ribbon_crossfire_and_tail_margins(
                     run_wds.append(w_u_dir)
                 else:
                     runs[-1].append(e)
-            if len(runs) == len(obligations):
-                for ob, r_ents in zip(obligations, runs):
+            if len(runs) >= len(obligations):
+                for ob, r_ents in zip(obligations, runs[: len(obligations)]):
                     matched_by_rule[ob["obligation_id"]] = r_ents
             else:
                 for idx_e, e in enumerate(raw_tgt):
@@ -220,7 +220,13 @@ def compute_ribbon_crossfire_and_tail_margins(
             if m_name and pack is not None and m_name not in mode_vecs:
                 mode_vecs[m_name] = _pkg.F.normalize(pack[2].sum(dim=1), dim=0)
 
-    all_packs = [p for p in compiled_tensors.values() if p is not None]
+    if raw_tgt:
+        wg_bank = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in raw_tgt], dim=0)
+        wu_bank = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in raw_tgt], dim=0)
+        wd_bank = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in raw_tgt], dim=1)
+        all_packs = [(wg_bank, wu_bank, wd_bank)]
+    else:
+        all_packs = [p for p in compiled_tensors.values() if p is not None]
     rule_margin_tails: Dict[str, Dict[str, float]] = {}
     if all_packs and len(mode_vecs) >= 2:
         wg_all = _pkg.torch.cat([p[0] for p in all_packs], dim=0)

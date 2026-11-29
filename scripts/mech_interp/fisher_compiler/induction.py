@@ -345,8 +345,23 @@ class _SolveInduction:
                     rms_norm_eps=self.rms_norm_eps,
                 )
                 wd_l = float(ledge["base_amp"]) * self.wd_pou_gain * self.eff_scale * d_l
-                self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l)
-                self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(neg_l)
+                has_bank_closer_l = any(
+                    "_close_0_" in r_id for r_id in self.non_orient_obs_by_bank.get(bname_l, [])
+                )
+                if has_bank_closer_l:
+                    closer_pos_l = [
+                        i for i in neg_l
+                        if i + 1 >= self.n_rows
+                        or self.ep_ids[i + 1] != self.ep_ids[i]
+                        or self.row_banks[i + 1] != bname_l
+                    ]
+                    closer_set_l = set(closer_pos_l)
+                    pure_int_neg_l = [i for i in neg_l if i not in closer_set_l]
+                    self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l + closer_pos_l)
+                    self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(pure_int_neg_l)
+                else:
+                    self.compiled_pos_rows_by_bank.setdefault(bname_l, set()).update(pos_l)
+                    self.compiled_neg_rows_by_bank.setdefault(bname_l, set()).update(neg_l)
                 for wg_l, wu_l in ledge_pairs:
                     cur_lo = self._alloc_payload_slot_pair(bname_l)
                     self.banks_out.setdefault(bname_l, {}).setdefault(str(self.layer), []).append({
@@ -690,8 +705,25 @@ class _SolveInduction:
                         rms_norm_eps=self.rms_norm_eps,
                     )
                     wd_pr4 = float(plan_r4_spec.get("base_amp", 2.35)) * self.wd_pou_gain * self.eff_scale * d_pr4
-                    self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4 + neg_plan_r10_pos0)
-                    self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(neg_plan_int)
+                    has_plan_res_closer = any(
+                        "_close_0_" in r_id for r_id in self.non_orient_obs_by_bank.get("ModePlan:Result", [])
+                    )
+                    if has_plan_res_closer:
+                        closer_pr4 = [
+                            i for i in neg_plan_int
+                            if i + 1 >= self.n_rows
+                            or self.ep_ids[i + 1] != self.ep_ids[i]
+                            or self.row_banks[i + 1] != "ModePlan:Result"
+                        ]
+                        closer_pr4_set = set(closer_pr4)
+                        pure_neg_pr4 = [i for i in neg_plan_int if i not in closer_pr4_set]
+                        self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(
+                            pos_plan_r4 + neg_plan_r10_pos0 + closer_pr4
+                        )
+                        self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(pure_neg_pr4)
+                    else:
+                        self.compiled_pos_rows_by_bank.setdefault("ModePlan:Result", set()).update(pos_plan_r4 + neg_plan_r10_pos0)
+                        self.compiled_neg_rows_by_bank.setdefault("ModePlan:Result", set()).update(neg_plan_int)
                     for wg_pr4, wu_pr4 in pr4_pairs:
                         cur_lo_pr4 = self._alloc_payload_slot_pair("ModePlan:Result")
                         self.banks_out.setdefault("ModePlan:Result", {}).setdefault(str(self.layer), []).append({

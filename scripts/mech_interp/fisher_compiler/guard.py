@@ -590,8 +590,18 @@ class _SolveManifest:
         for bname_g in sorted(self.banks_out.keys()):
             if bname_g == "OrientTrunk":
                 continue
-            cand_negs_g = self.compiled_neg_rows_by_bank.get(bname_g, set()) - self.compiled_pos_rows_by_bank.get(bname_g, set())
-            pure_negs_g = sorted(cand_negs_g)
+            pos_rows_g = self.compiled_pos_rows_by_bank.get(bname_g, set())
+            pos_keys_g = {
+                self.X_all[int(p)].numpy().tobytes()
+                for p in pos_rows_g
+                if 0 <= int(p) < self.n_rows
+            }
+            cand_negs_g = self.compiled_neg_rows_by_bank.get(bname_g, set()) - pos_rows_g
+            pure_negs_g = [
+                int(i)
+                for i in sorted(cand_negs_g)
+                if 0 <= int(i) < self.n_rows and self.X_all[int(i)].numpy().tobytes() not in pos_keys_g
+            ]
             if pure_negs_g:
                 neg_indices_by_bank_compile[bname_g] = pure_negs_g
             pos0_indices_by_bank_compile[bname_g] = [orient_bg_fit_all[0]] if orient_bg_fit_all else []
