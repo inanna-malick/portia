@@ -80,6 +80,93 @@ fn write_executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, perms).unwrap();
 }
 
+#[test]
+fn compile_prefers_relative_snapshot_over_catalog_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("4b-base");
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+    std::fs::write(
+        snapshot.join("config.json"),
+        r#"{"_name_or_path":"Qwen/Qwen3.5-2B-Base"}"#,
+    )
+    .unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
+    compile.current_dir(dir.path()).args([
+        "compile",
+        "--model",
+        "4b-base",
+        "--emit-circuit-plan",
+        "--out-json",
+        "plan.json",
+    ]);
+    let output = compile.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(snapshot.join("tokenizer.json").to_str().unwrap()),
+        "{stderr}"
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["d_model"], 2048);
+
+    std::fs::write(
+        snapshot.join("portia_model_provenance.json"),
+        r#"{"model_family":"Qwen/Qwen3.5-4B-Base"}"#,
+    )
+    .unwrap();
+    let output = compile.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("supported --model") && stderr.contains("config.json"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--model-family"), "{stderr}");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn portable_package_preflights_all_destinations_before_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let out = dir.path().join("out");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    assert!(Command::new("cc")
+        .current_dir(&src)
+        .args(["main.c", "-o", "portia-cli"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::copy(src.join("portia-cli"), src.join("portia-lab")).unwrap();
+    let mut package = Command::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../scripts/package_portable_linux_bins.sh"
+    ));
+    package
+        .arg("--src-dir")
+        .arg(&src)
+        .arg("--out-dir")
+        .arg(&out);
+    std::fs::write(out.join("portia-cli"), b"old CLI").unwrap();
+    std::fs::write(out.join("portia-lab"), b"old lab").unwrap();
+    let sums = out.join("SHA256SUMS");
+    std::fs::create_dir(&sums).unwrap();
+    let check_rejected = |output: std::process::Output| {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&*sums.to_string_lossy()));
+        assert_eq!(std::fs::read(out.join("portia-cli")).unwrap(), b"old CLI");
+        assert_eq!(std::fs::read(out.join("portia-lab")).unwrap(), b"old lab");
+    };
+    check_rejected(package.output().unwrap());
+    std::fs::remove_dir(&sums).unwrap();
+    std::os::unix::fs::symlink(out.join("missing"), &sums).unwrap();
+    check_rejected(package.output().unwrap());
+    assert!(sums.is_symlink());
+}
+
 fn create_items_db(path: &Path) {
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), false)
         .unwrap()

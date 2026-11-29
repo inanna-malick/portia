@@ -1,6 +1,8 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
-use crate::compile::{compile_cartridge_for_target, emit_plan_for_model, TargetReadoutPolicy};
+use crate::compile::{
+    compile_cartridge_for_target, compile_model_source, emit_plan_for_model, TargetReadoutPolicy,
+};
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
     InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
@@ -143,11 +145,18 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let input = args.input_json.as_deref();
     let out_json = Path::new(&args.out_json);
     let model = args.model.as_deref();
-    anyhow::ensure!(model.is_none() || (args.emit_circuit_plan && input.is_none()),
-        "--model requires --emit-circuit-plan and cannot be combined with --input-json");
+    anyhow::ensure!(
+        model.is_none() || (args.emit_circuit_plan && input.is_none()),
+        "--model requires --emit-circuit-plan and cannot be combined with --input-json"
+    );
     if args.emit_circuit_plan {
+        let source = model.map(compile_model_source).transpose()?;
         let tokenizer = args.tokenizer.clone().or_else(|| {
-            let path = Path::new(model?).join("tokenizer.json");
+            let path = source
+                .as_ref()?
+                .local_checkpoint_dir()?
+                .as_path()
+                .join("tokenizer.json");
             path.is_file().then_some(path)
         });
         if let Some(path) = tokenizer {
@@ -166,7 +175,9 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                 portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(path, out_json)?
             }
             None => emit_plan_for_model(
-                model.context("--model is required without --input-json")?,
+                source
+                    .as_ref()
+                    .context("--model is required without --input-json")?,
                 out_json,
             )?,
         };

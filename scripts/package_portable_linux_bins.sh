@@ -37,4 +37,11 @@ for bin in "${bins[@]}"; do
     '
 done
 (cd -- "$stage" && sha256sum "${bins[@]}" > SHA256SUMS)
-for file in "${bins[@]}" SHA256SUMS; do mv -fT -- "$stage/$file" "$out/$file"; done
+files=("${bins[@]}" SHA256SUMS)
+for file in "${files[@]}"; do
+    dest=$out/$file
+    if [[ -L $dest || ( -e $dest && ! -f $dest ) ]]; then
+        echo "Not a regular package destination: $dest" >&2; exit 1
+    fi
+done
+for file in "${files[@]}"; do mv -fT -- "$stage/$file" "$out/$file"; done

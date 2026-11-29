@@ -3,20 +3,74 @@
 
 pub use portia_compiler::cartridge_compile::*;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_core::{ModelFamily, QwenScaleBand, QwenTuningVariant};
+use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant};
 use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::fs;
 use std::path::Path;
 
-pub(crate) fn emit_plan_for_model(raw: &str, out_json: &Path) -> Result<LoweredSqlCircuitPlan> {
-    let id = crate::model_identity::resolve_model_family(raw, None)?
-        .with_context(|| format!("cannot resolve model family for {raw:?}"))?;
+const COMPILE_MODEL_HELP: &str = "pass a supported --model ID/alias (0.8b-base, 2b-base, 4b-base, or 9b-base), or fix the snapshot config.json";
+
+pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
+    let cwd = std::env::current_dir().context("resolving the working directory for --model")?;
+    let exists = cwd
+        .join(raw.trim())
+        .try_exists()
+        .with_context(|| format!("checking --model {raw:?}"))?;
+    ModelSourceSpec::parse_with_base_dir(raw, &cwd, exists)
+        .with_context(|| format!("invalid compile --model {raw:?}; {COMPILE_MODEL_HELP}"))
+}
+
+pub(crate) fn emit_plan_for_model(
+    source: &ModelSourceSpec,
+    out_json: &Path,
+) -> Result<LoweredSqlCircuitPlan> {
+    use crate::model_identity::{resolve_model_family, ModelIdentityError};
+
+    let family = match source {
+        ModelSourceSpec::CatalogFamily(family) => family.clone(),
+        ModelSourceSpec::HfRepo(repo) => bail!(
+            "unsupported --model {}; {COMPILE_MODEL_HELP}",
+            repo.as_str()
+        ),
+        ModelSourceSpec::LocalCheckpointDir { path, .. } => {
+            let path = path.as_path();
+            let hint = || {
+                format!(
+                    "cannot resolve compile --model snapshot {}; {COMPILE_MODEL_HELP}",
+                    path.display()
+                )
+            };
+            let snapshot = path
+                .to_str()
+                .context("--model snapshot path is not UTF-8")?;
+            ensure!(
+                path.is_dir(),
+                "not a snapshot directory: {snapshot}; {COMPILE_MODEL_HELP}"
+            );
+            let id = resolve_model_family(snapshot, None)
+                .map_err(|err| {
+                    if let Some(ModelIdentityError::ModelFamilyConflict {
+                        declared,
+                        discovered,
+                    }) = err.downcast_ref()
+                    {
+                        anyhow!("conflicting snapshot identities: {declared} and {discovered}")
+                    } else {
+                        err
+                    }
+                })
+                .with_context(hint)?
+                .with_context(hint)?;
+            ModelFamily::parse_flexible(&id).with_context(hint)?
+        }
+    };
+    let id = family.canonical_id();
     ensure!(
         matches!(
-            ModelFamily::parse_flexible(&id)?,
+            family,
             ModelFamily::Qwen3_5 {
                 scale: QwenScaleBand::B0_8
                     | QwenScaleBand::B2
@@ -25,7 +79,7 @@ pub(crate) fn emit_plan_for_model(raw: &str, out_json: &Path) -> Result<LoweredS
                 variant: QwenTuningVariant::Base,
             }
         ),
-        "unsupported --model {id}; standalone SQL plans require Qwen3.5 0.8B/2B/4B/9B Base"
+        "unsupported --model {id}; {COMPILE_MODEL_HELP}"
     );
     let band =
         portia_rpc::resolve_qwen_scale_band(&id).context("missing Qwen architecture geometry")?;
