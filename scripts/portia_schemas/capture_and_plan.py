@@ -1,0 +1,238 @@
+"""Metadata projections, not tensor loaders or a second implementation of the Rust DSL."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from ._json import Field, read_json
+
+
+_U32_MAX = 0xFFFF_FFFF
+_EXO_CHANNELS = "fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split()
+_WIRE_BANK_KEYS = frozenset({
+    "Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
+    *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
+    *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
+      for mode in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")),
+    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in _EXO_CHANNELS),
+})
+
+
+def _is_wire_layer_key(key: object) -> bool:
+    return (isinstance(key, str) and 1 <= len(key) <= 4 and key.isascii() and key.isdecimal()
+            and (key == "0" or not key.startswith("0")) and int(key) < 1024)
+
+
+def _plan_digests(plan: Field) -> Iterator[Field]:
+    yield plan.get("activations_safetensors_sha256", None)
+    first = next(plan.get("sidecar_bindings", []).items(), None)
+    if first is not None:
+        yield first.get("raw_safetensors_sha256")
+    legacy = plan.get("legacy_sql_plan", None)
+    for key in ("domain_spec", "domain"):
+        domain = plan.get(key, None)
+        if isinstance(domain.value, dict) and domain.get("domain", None).value == "sql":
+            nested = domain.get("legacy_sql_plan", None)
+            if nested.value is not None:
+                yield nested.get("activations_safetensors_sha256", None)
+    if legacy.value is not None:
+        yield legacy.get("activations_safetensors_sha256", None)
+
+
+def resolved_sidecar_sha256(data: object) -> str | None:
+    """Resolve raw byte witnesses in captures or SQL plans. Never use a logical tensor digest."""
+    root = Field(data)
+    fields = [root.get("sidecar_bytes_sha256", None), *_plan_digests(root)]
+    plan = root.get("lowered_circuit_plan", None)
+    if plan.value is not None:
+        fields.extend(_plan_digests(plan))
+    previous = None
+    witness_path = None
+    for field in fields:
+        if field.value is None:
+            continue
+        digest = field.text().strip().lower()
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            field.fail("expected a 64-digit hexadecimal raw sidecar SHA-256")
+        if previous is not None and previous != digest:
+            field.fail(f"raw sidecar SHA-256 conflicts with {witness_path}")
+        previous, witness_path = digest, field.path
+    return previous
+
+
+@dataclass(frozen=True)
+class CaptureObligation:
+    obligation_id: str
+    bank_name: str
+    layer: int
+    positive_prompt_indices: tuple[int, ...]
+    negative_prompt_indices: tuple[int, ...]
+
+    @classmethod
+    def _read(cls, row: Field) -> CaptureObligation:
+        return cls(row.get("obligation_id").text(), row.get("bank_name").text(), row.get("layer").uint(),
+                   tuple(index.uint() for index in row.get("positive_prompt_indices").items()),
+                   tuple(index.uint() for index in row.get("negative_prompt_indices").items()))
+
+
+@dataclass(frozen=True)
+class CaptureMetadata:
+    model_family: str | None
+    checkpoint_revision: str | None
+    resolved_sidecar_sha256: str | None
+    obligations: tuple[CaptureObligation, ...]
+    row_trajectory_ids: tuple[int, ...]
+
+    @classmethod
+    def from_dict(cls, data: object) -> CaptureMetadata:
+        root = Field(data)
+        rows = root.get("obligations", None)
+        return cls(root.get("model_family", None).optional_text(), root.get("checkpoint_revision", None).optional_text(),
+                   resolved_sidecar_sha256(data), () if rows.value is None else tuple(
+                       CaptureObligation._read(row) for row in rows.items()),
+                   tuple(item.uint(_U32_MAX) for item in root.get("row_trajectory_ids", []).items()))
+
+    @classmethod
+    def from_json_path(cls, path: str | Path) -> CaptureMetadata:
+        return cls.from_dict(read_json(path))
+
+
+@dataclass(frozen=True)
+class TokenContrast:
+    promote_token_id: int
+    suppress_token_ids: tuple[int, ...]
+    suppress_weight: float
+    base_amp: float
+
+    @classmethod
+    def _read(cls, row: Field) -> TokenContrast:
+        return cls(row.get("promote_token_id").uint(_U32_MAX),
+                   tuple(token.uint(_U32_MAX) for token in row.get("suppress_token_ids").items()),
+                   row.get("suppress_weight").number(), row.get("base_amp").number())
+
+
+@dataclass(frozen=True)
+class PayloadDiode(TokenContrast):
+    fork_token_offset: int
+    min_span_tokens: int
+
+    @classmethod
+    def _optional(cls, row: Field) -> PayloadDiode | None:
+        if row.value is None:
+            return None
+        contrast = TokenContrast._read(row)
+        return cls(**vars(contrast), fork_token_offset=row.get("fork_token_offset", 2).uint(),
+                   min_span_tokens=row.get("min_span_tokens", 7).uint())
+
+
+@dataclass(frozen=True)
+class InductionLedge(TokenContrast):
+    name: str
+    bank_name: str
+    preceding_bank_name: str
+
+    @classmethod
+    def _read(cls, row: Field) -> InductionLedge:
+        def bank(key: str) -> str:
+            canonical = key + "_name"
+            if key in row.obj() and canonical in row.obj():
+                row.get(key).fail(f"duplicate of {canonical}")
+            return row.get(key if key in row.obj() else canonical).text()
+
+        contrast = TokenContrast._read(row)
+        return cls(**vars(contrast), name=row.get("name", "").text(), bank_name=bank("bank"),
+                   preceding_bank_name=bank("preceding_bank"))
+
+
+@dataclass(frozen=True)
+class PayloadDiodes:
+    include_closers: bool
+    base_payload_beta: float
+    result_array_open_diode: PayloadDiode | None
+    readonly_plan_step0_diode: PayloadDiode | None
+
+    @classmethod
+    def _read(cls, row: Field) -> PayloadDiodes:
+        return cls(row.get("include_closers").boolean(), row.get("base_payload_beta").number(),
+                   PayloadDiode._optional(row.get("result_array_open_diode", None)),
+                   PayloadDiode._optional(row.get("readonly_plan_step0_diode", None)))
+
+
+@dataclass(frozen=True)
+class ObligationDiode:
+    obligation_id: str
+    promote_starter: str
+    suppress_starters: tuple[str, ...]
+    base_amp: float
+
+    @classmethod
+    def _read(cls, row: Field) -> ObligationDiode:
+        return cls(row.get("obligation_id").text(), row.get("promote_starter").text(),
+                   tuple(item.text() for item in row.get("suppress_starters").items()), row.get("base_amp").number())
+
+
+@dataclass(frozen=True)
+class LoweredCircuitPlan:
+    target_layer: int
+    aux_layer: int | None
+    payload_diodes: PayloadDiodes
+    shared_induction_ledges: tuple[InductionLedge, ...]
+    step_zero_induction_ledges: tuple[InductionLedge, ...]
+    step_zero_obligation_diodes: tuple[ObligationDiode, ...]
+
+    @classmethod
+    def from_dict(cls, data: object) -> LoweredCircuitPlan:
+        root = Field(data)
+        root.get("schema_version").one_of(("portia-sql-circuit-plan-v1",))
+        aux = root.get("aux_layer", None)
+        return cls(root.get("target_layer").uint(), None if aux.value is None else aux.uint(),
+                   PayloadDiodes._read(root.get("payload_diodes")),
+                   tuple(InductionLedge._read(item) for item in root.get("shared_induction_ledges", []).items()),
+                   tuple(InductionLedge._read(item) for item in root.get("step_zero_induction_ledges").items()),
+                   tuple(ObligationDiode._read(item) for item in root.get("step_zero_obligation_diodes").items()))
+
+    @classmethod
+    def from_json_path(cls, path: str | Path) -> LoweredCircuitPlan:
+        return cls.from_dict(read_json(path))
+
+    def lookup_diode_or_ledge(self, name: str) -> PayloadDiode | ObligationDiode | InductionLedge | None:
+        """Look up a payload field name, obligation ID or ledge name; absent on some tiers."""
+        if name in ("result_array_open_diode", "readonly_plan_step0_diode"):
+            return getattr(self.payload_diodes, name)
+        for ledge in (*self.shared_induction_ledges, *self.step_zero_induction_ledges):
+            if ledge.name == name:
+                return ledge
+        return next((item for item in self.step_zero_obligation_diodes if item.obligation_id == name), None)
+
+
+@dataclass(frozen=True)
+class CartridgeManifestHeader:
+    """Manifest metadata and bank names; intentionally do not retain the weight matrices."""
+
+    model_id: str | None
+    base_intermediate_size: int
+    widened_slots: int
+    banks: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: object) -> CartridgeManifestHeader:
+        root = Field(data)
+        banks = root.get("banks", {})
+        for name in banks.obj():
+            layers = banks.get(name)
+            if name not in _WIRE_BANK_KEYS:
+                layers.fail("expected a canonical WireBankKey")
+            for layer in layers.obj():
+                entries = layers.get(layer)
+                if not _is_wire_layer_key(layer):
+                    entries.fail("expected a canonical decimal layer key in [0, 1024)")
+                for slot in entries.items():
+                    slot.get("slot_lo").uint()
+                    slot.get("slot_hi").uint()
+        return cls(root.get("model_id", None).optional_text(), root.get("base_intermediate_size").uint(),
+                   root.get("widened_slots").uint(), tuple(banks.obj()))
+
+    @classmethod
+    def from_json_path(cls, path: str | Path) -> CartridgeManifestHeader:
+        return cls.from_dict(read_json(path))
