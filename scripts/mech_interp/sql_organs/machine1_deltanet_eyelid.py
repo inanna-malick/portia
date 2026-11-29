@@ -26,9 +26,10 @@ def build_cgs2_deltanet_nerve_vectors(
     v_pin_basis: torch.Tensor | None = None,
     forb_basis: torch.Tensor | None = None,
 ) -> dict[str, Any]:
-    """Exact Native `Gated-DeltaNet` `v_t = 0, α_t -> 1, β_t -> 1` CGS2 Deflation (`S_t = S_{t-1}(I - d_j d_j^T)`):
+    """Target native CGS2 deflation (`S_t = S_{t-1}(I - d_j d_j^T)`) in the ideal zero-value limit:
       - `u_desc`: stamps key `k = d_j`, positive-orthant `v = v_unread` (`pro-READ`), `α_t -> 1` (`-w_a`),
-      - `u_sel`: lies strictly inside `ker(W_{V,dn} ∪ M_modes ∪ V_pin ∪ V_top)` (`v_t == 0.000000`!),
+      - `u_sel`: removes the retained right singular directions of `[W_V, M_modes, V_pin, V_top]`
+        (rank-capped truncated-SVD projection at `d - 32`, not necessarily the full kernel),
         driving `k = d_j`, `α_t -> 1` (`-w_a`), `β_t -> 1` (`+w_b`) on `mem_heads` + flushing non-memory `pro-READ` heads!
       - `u_recv`: queries `q = d_j` + opens `z` gate at `[MODE:`.
     """
@@ -92,7 +93,6 @@ def build_cgs2_deltanet_nerve_vectors(
         raise ValueError('no DeltaNet heads match idle-alpha selection')
     mem_heads = [head for _, head in head_rank[:4]]
 
-    # Exact `W_{V, dn}` slice on `mem_heads` so `u_sel` enforces `v_t == 0` identically (`CGS2`!):
     wv_mem_rows = torch.cat(
         [in_qkv[2 * k_dim + h * d_v : 2 * k_dim + (h + 1) * d_v] for h in mem_heads],
         dim=0,
@@ -132,7 +132,6 @@ def build_cgs2_deltanet_nerve_vectors(
 
         # DESCRIBE: graded β_desc (~0.42 so 2 DESCRIBEs accumulate) + V_unread write + α_t -> 1:
         desc_raw = desc_raw + 1.20 * F.normalize(k_pull, dim=0) + 2.50 * F.normalize(v_unread_pull, dim=0) - 0.18 * wb_unit + 0.55 * wa_lock
-        # SELECT (`v_t = 0` CGS2!): pure key k_pull + β_t -> 1 (+wb_unit) + α_t -> 1 (+wa_lock), ZERO v_pull!
         sel_raw = sel_raw + 1.65 * F.normalize(k_pull, dim=0) + 0.85 * wb_unit + 0.55 * wa_lock
         recv_raw = recv_raw + 1.55 * F.normalize(q_pull, dim=0) + 1.55 * F.normalize(z_open_pull, dim=0)
 
@@ -188,6 +187,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         # Sequential `f >=> g`: mount upstream `v5b` `Prefill:ToolObs` (`aux_layer`) & `OrientTrunk` (`aux_layer`) during capture!
         with CartridgeBankMounter(model, v5b_base_manifest) as mounter:
             for idx, (t1, t2, pk, num_c, txt_c) in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
+                chat_d, obs_variants = machine1_wire(idx, (t1, t2, pk, num_c, txt_c))
                 mounter.mount("OrientTrunk")
                 chat_cold = f"<|im_start|>user\nInspect {t1} and {t2}.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:"
                 ids_c = tokenizer.encode(chat_cold, add_special_tokens=False)
@@ -201,7 +201,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
                     interior_neg.append(seq_c[ti])
 
                 mounter.mount("Prefill:ToolObs")
-                chat_d, obs_variants = machine1_wire(idx, (t1, t2, pk, num_c, txt_c))
                 ids_d, offsets = encoded_offsets(tokenizer, chat_d)
                 obs_lo_d = at_char(offsets, chat_d.rindex(OBS_OPEN))
                 close_lo_d = at_char(offsets, chat_d.rindex("</tool_response>"))
@@ -309,7 +308,6 @@ def compile_machine1_cgs2_and_cardinality_organ(
     u_zero_tx = _project_orth(zero_raw, Q_ftx)
     u_ambig_tx = _project_orth(ambig_raw, Q_ftx)
 
-    # Exact Sequential `f >=> g` Orthogonality: project `u_recv` into `ker(W_{gate, OrientTrunk_dn_l} * gamma_post ∪ M_modes ∪ V_top)`!
     gamma_post_dn = _get_norm_multiplier(layers[dn_l].post_attention_layernorm, d, dev, model=model).float().cpu()
     orient_dn_ents = (v5b_base_manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(dn_l), [])
     if orient_dn_ents:
@@ -393,12 +391,12 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 if ob.get("bank_name") != "OrientTrunk":
                     continue
                 em = str(ob.get("expected_mode") or "")
-                p_idx = [int(i) for i in ob.get("positive_prompt_indices", [])]
+                p_idx = ob.get("positive_prompt_indices", [])
                 if em in ("Abstain", "Result") or ob.get("obligation_id") == "R6_ask_ambiguous_candidates":
                     exit_rows.extend(p_idx)
                 elif em in ("Read", "Probe", "Write") or ob.get("obligation_id") == "R0_chitchat_ask":
                     keep_open_rows.extend(p_idx)
-                bg_dn_rows.extend(int(i) for i in ob.get("background_prompt_indices", [])[:32])
+                bg_dn_rows.extend(ob.get("background_prompt_indices", [])[:32])
             exit_rows = sorted(set(exit_rows))
             keep_open_rows = sorted(set(keep_open_rows) - set(exit_rows))
             bg_dn_rows = sorted(set(bg_dn_rows))[:512]

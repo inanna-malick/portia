@@ -17,7 +17,7 @@ from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deploye
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
-from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, psql_rows, sql_turn, tool_response
+from .wire_templates import CAL_JOIN_SYNTH_SCHEMAS, identifiers, psql_rows, sql_turn, tool_response
 
 
 def calibration_audit(plan, tokenizer, meta):
@@ -111,7 +111,7 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
 
 @torch.no_grad()
 def v5_shadow(model, tokenizer, manifest, fork, abstain):
-    table, _, pk, num, _ = CAL_JOIN_SYNTH_SCHEMAS[0]
+    table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
     start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
     ancestor = ('<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Confirm change.\n</think>\n'
                 '<result>\nRETURN empty\nUpdated one row.\n</result><|im_end|>\n'
@@ -182,6 +182,17 @@ def _sync_manifest_guard_header(
     return gr
 
 
+def _nonfinite_metrics(value, path):
+    if isinstance(value, dict):
+        for key, metric in value.items():
+            yield from _nonfinite_metrics(metric, f'{path}.{key}')
+    elif isinstance(value, (list, tuple)):
+        for index, metric in enumerate(value):
+            yield from _nonfinite_metrics(metric, f'{path}[{index}]')
+    elif isinstance(value, float) and not math.isfinite(value):
+        yield path
+
+
 def assess_rails(manifest, guard, coaxial, silence, machines):
     expected = sum(entry['slot_hi'] - entry['slot_lo'] for layers in manifest['banks'].values()
                    for entries in layers.values() for entry in entries)
@@ -195,12 +206,20 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
         failures.append('guard-world interior activation nonfinite or >= 0.02')
     if guard['dtype'] != 'bfloat16' or expected <= 0 or guard['total_columns_checked'] != expected:
         failures.append('bf16 guard did not verify every deployed column')
+    if not guard.get('banks'):
+        failures.append('bf16 guard missing per-bank receipts')
+    else:
+        failures.extend(f'nonfinite bf16 guard metric: {path}' for path in _nonfinite_metrics(guard['banks'], 'banks'))
     if guard['unhooked_forward_verified'] is not True or guard['recursive_hook_count_after'] != 0:
         failures.append('unhooked bf16 forward not verified')
     if any(n != 0 for n in grazing.values()):
         failures.append('nonzero off-target boundary grazing')
     if 'machine1' in machines and machines['machine1'].get('final_gqa_eyelid_active') is not True:
         failures.append('Machine1 final eyelid missing; inspect candidate support/grazing')
+    if 'machine2' in machines:
+        leak = machines['machine2'].get('off_target_read_act_max')
+        if type(leak) not in (int, float) or not 0 <= leak < .02:
+            failures.append('Machine2 off-target Read activation missing, nonfinite or outside [0, 0.02)')
     return dict(status='failed' if failures else 'passed', failures=failures,
                 aux_bg_max=max(aux, default=None), max_compiled_interior_act=interior,
                 min_eyelid_cos=None, off_target_boundary_grazing_count=sum(grazing.values()) if machines else None,

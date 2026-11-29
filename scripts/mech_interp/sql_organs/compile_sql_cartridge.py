@@ -9,6 +9,8 @@ and opens the selected GQA copy heads.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import math
@@ -78,6 +80,18 @@ def _report_values(value):
     return value
 
 
+@contextmanager
+def _reserve_tag(root, tag):
+    """Keep the lock inode stable; closing the descriptor releases it even on process exit."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / f'.compile_{tag}.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise FileExistsError(f'active SQL compilation for {tag} in {root}') from error
+        yield
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description='Compile SQL v5 against the harvest Rust plan and CalibrationTrain sidecar.')
     ap.add_argument('--captures', required=True, type=Path)
@@ -96,14 +110,18 @@ def main() -> None:
     wanted = rungs if args.only_rungs == 'all' else args.only_rungs.split(',')
     if any(r not in rungs for r in wanted):
         ap.error('unknown or empty rung')
-    last = max(map(rungs.index, wanted))
-    for rung in rungs[:last + 1]:
+    if args.model and args.model != MODELS[args.tag]:
+        ap.error(f'--tag {args.tag} requires --model {MODELS[args.tag]}')
+    with _reserve_tag(args.out_root, args.tag):
+        _compile_rungs(args, rungs[:max(map(rungs.index, wanted)) + 1])
+
+
+def _compile_rungs(args, rungs):
+    for rung in rungs:
         existing = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
         if existing.exists():
             raise FileExistsError(f'refusing mixed outputs; choose a fresh --out-root ({existing})')
     model_id = MODELS[args.tag]
-    if args.model and args.model != model_id:
-        ap.error(f'--tag {args.tag} requires --model {model_id}')
     meta, tensors = load_capture_bundle(args.captures)
     if meta['model_family'] != model_id or not meta.get('_opened_sidecar_bytes_sha256'):
         raise ValueError(f'expected {model_id} capture with verified safetensors')
@@ -132,10 +150,10 @@ def main() -> None:
         raise ValueError(f'cannot verify capture checkpoint revision against {snapshot}')
     model, tokenizer, resolved_path = load_qwen_for_mech_interp(str(snapshot), device='cuda' if torch.cuda.is_available() else 'cpu')
     fork = result_contract(plan, tokenizer)
+    fork_rows = result_rows(meta, traj_ids, fork)
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    fork_rows = result_rows(meta, traj_ids, fork)
     ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:', add_special_tokens=False)
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
@@ -151,7 +169,7 @@ def main() -> None:
     synthetic = {}
     machines = {}
     cv_diags = []
-    for stage, rung in enumerate(rungs[:last + 1]):
+    for stage, rung in enumerate(rungs):
         out = args.out_root / f'gate1_{rung}_{args.tag}'
         out.mkdir(parents=True, exist_ok=True)
         path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{args.tag}_base.json'
@@ -201,7 +219,7 @@ def main() -> None:
                        legacy_json_control_rendered=legacy_control,
                        limitations=['No upstream min-eyelid cosine metric; not a measured zero.',
                                     'Machine fits use single-bank whole-prefix forwards, not production bank-switch/KV replay.',
-                                    'Machine grazing is a fit-set count, not a held-out error rate.'])
+                                    'Machine grazing counts use synthetic calibration wires, not held-out worlds.'])
         write_json(out / 'xray_summary.json', _report_values(receipt))
         if rails['failures']:
             raise RuntimeError(f"{rung}: {rails['failures']} (see {out}/xray_summary.json)")

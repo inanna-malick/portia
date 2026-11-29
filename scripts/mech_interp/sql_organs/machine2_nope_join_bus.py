@@ -118,14 +118,15 @@ def compile_machine2_nope_relational_join_bus(
     wv_leak_qry = float((wv_scaled.float() @ u_query_read).norm().item())
 
     ddl_col_pos, ddl_other_neg, join_qry_pos, sql_close_and_other_neg = [], [], [], []
+    nonjoin_read_rows = []
     captured: list[torch.Tensor] = []
     h_pre = layers[up_l].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
     try:
         # Sequential `f >=> g`: harvest `up_l` residuals with `v5b`'s upstream `Prefill:ToolObs` mounted!
         with CartridgeBankMounter(model, v5b_manifest) as mounter:
-            for t1, t2, pk, num_c, txt_c in CAL_JOIN_SYNTH_SCHEMAS:
+            for schema in CAL_JOIN_SYNTH_SCHEMAS:
                 mounter.mount("Prefill:ToolObs")
-                chat_join, ddl_span = machine2_wire((t1, t2, pk, num_c, txt_c))
+                chat_join, ddl_span = machine2_wire(schema)
                 ids, offsets = encoded_offsets(tokenizer, chat_join)
                 obs2_lo, obs2_hi = contained_tokens(offsets, *ddl_span)
                 captured.clear()
@@ -147,6 +148,11 @@ def compile_machine2_nope_relational_join_bus(
                 join_qry_pos.extend(seq_act[join_kw_pos:semi_close_pos])
                 sql_close_and_other_neg.extend(seq_act[sql_open_pos:join_kw_pos])
                 sql_close_and_other_neg.extend(seq_act[semi_close_pos:])
+                nonjoin, _ = machine2_wire(schema, join=False)
+                ids, offsets = encoded_offsets(tokenizer, nonjoin)
+                captured.clear()
+                model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
+                nonjoin_read_rows.append(captured[0][0][at_char(offsets, nonjoin.rindex('SELECT ')):])
     finally:
         h_pre.remove()
 
@@ -193,6 +199,8 @@ def compile_machine2_nope_relational_join_bus(
         "w_up": torch.stack([wu_q, wu_q], dim=0).tolist(),
         "w_down": torch.stack([0.5 * wd_q, 0.5 * wd_q], dim=1).tolist(),
     }
+    off_target_read = torch.cat([Xn_jq, *nonjoin_read_rows])
+    off_target_gate = off_target_read @ wg_q
     metrics = {
         "gqa_layer": int(gqa_l),
         "upstream_layer": int(up_l),
@@ -204,7 +212,9 @@ def compile_machine2_nope_relational_join_bus(
         "copy_heads": [int(h) for h in copy_heads],
         "wv_linear_leakage_key": round(wv_leak_key, 7),
         "wv_linear_leakage_query": round(wv_leak_qry, 7),
-        "off_target_boundary_grazing_count": _count_grazing(Xn_jq @ wg_q) + _count_grazing(Xn_ddl @ wg_k),
+        "nonjoin_read_tokens": sum(len(rows) for rows in nonjoin_read_rows),
+        "off_target_read_act_max": (F.silu(off_target_gate) * (off_target_read @ wu_q)).abs().max().item(),
+        "off_target_boundary_grazing_count": _count_grazing(off_target_gate) + _count_grazing(Xn_ddl @ wg_k),
         "close_and_bg_gate_max": round(float(max((Xn_jq @ wg_q).max().item(), (Xb_all @ wg_q).max().item())), 2),
     }
     return str(up_l), [toolobs_entry], [read_payload_entry], metrics

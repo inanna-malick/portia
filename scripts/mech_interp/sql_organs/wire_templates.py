@@ -1,5 +1,6 @@
 """Calibration-only SQL wires and token alignment for the frozen Result fork."""
 from itertools import groupby
+import re
 
 
 CAL_JOIN_SYNTH_SCHEMAS = [
@@ -26,6 +27,20 @@ def sql_turn(mode, plan, sql):
     return f"<|im_start|>assistant\n<think>\n[MODE: {mode}]\nPlan: {plan}\n</think>\n<sql>\n{sql};\n</sql><|im_end|>\n"
 
 
+def identifiers(names):
+    names = tuple(names)
+    if not all(isinstance(name, str) and name.isascii() and name.isidentifier() for name in names):
+        raise ValueError('expected simple ASCII identifiers')
+    return names
+
+
+def _catalog_turn(table, child, pk, parent_rows):
+    lines = [(table, f'-- {table} ({parent_rows} rows, pk: {pk})'),
+             (child, f'-- {child} (1 rows, pk: seq_no, fk: {pk} -> {table}.{pk})')]
+    catalog = '\n'.join(line for _, line in sorted(lines))
+    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES') + tool_response(catalog)
+
+
 def ddl_sketch(table, rows, declarations):
     lines = [f"  {decl}{',' if index + 1 < len(declarations) else ''}" + (f"  -- {stats}" if stats else "")
              for index, (decl, stats) in enumerate(declarations)]
@@ -34,8 +49,11 @@ def ddl_sketch(table, rows, declarations):
 
 def psql_rows(columns, rows):
     """Rust psql_header/row/footer for the identifiers and scalar subset used here."""
+    columns = identifiers(columns)
     def cell(value):
         if type(value) is int:
+            if not -(1 << 63) <= value < (1 << 63):
+                raise ValueError('expected signed i64 synthetic cells')
             return str(value)
         if isinstance(value, str) and not any(ch in value for ch in '\n\r\t'):
             return "'" + value.replace("'", "''") + "'"
@@ -55,22 +73,22 @@ def psql_rows(columns, rows):
 
 def psql_int_rows(columns, rows):
     """Format unquoted ASCII identifiers and signed SQL integers without coercion."""
-    columns = tuple(columns)
     rows = [tuple(row) for row in rows]
-    if not all(isinstance(col, str) and col.isascii() and col.isidentifier() for col in columns):
-        raise ValueError('expected simple ASCII column identifiers')
-    if any(type(cell) is not int or not -(1 << 63) <= cell < (1 << 63) for row in rows for cell in row):
+    if any(type(cell) is not int for row in rows for cell in row):
         raise ValueError('expected signed i64 synthetic cells')
     return psql_rows(columns, rows)
 
 
 def machine1_wire(idx, schema):
-    table, other, pk, num, txt = schema
+    table, other, pk, num, txt = identifiers(schema)
+    if type(idx) is not int or idx < 0:
+        raise ValueError('expected nonnegative integer calibration index')
     ids = [base + idx for base in (10, 20, 30)]
     sketch = ddl_sketch(table, 3, [(f"{pk} INTEGER PRIMARY KEY", "vals: " + ", ".join(map(str, ids))),
                                    (f"{num} INTEGER", "vals: 42, 50"), (f"{txt} TEXT", "vals: 'A'"),
                                    (f"CHECK ({num} >= 0)", None)])
-    desc = (f"<|im_start|>user\nInspect {table} and {other}.<|im_end|>\n" +
+    sketch += f"\n-- referenced_by: {other}.{pk} -> {pk}"
+    desc = (f"<|im_start|>user\nInspect {table} and {other}.<|im_end|>\n" + _catalog_turn(table, other, pk, 3) +
             sql_turn("PROBE", f"Inspect {table}.", f"DESCRIBE {table}") + tool_response(sketch))
     cols = (pk, num)
     select = f"SELECT {pk}, {num} FROM {table} WHERE "
@@ -86,17 +104,19 @@ def machine1_wire(idx, schema):
                   for kind, mode, sql, body in variants]
 
 
-def machine2_wire(schema):
-    table, child, pk, num, txt = schema
+def machine2_wire(schema, *, join=True):
+    table, child, pk, num, txt = identifiers(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
     parent_ddl += f"\n-- referenced_by: {child}.{pk} -> {pk}"
     child_ddl = ddl_sketch(child, 1, [("seq_no INTEGER PRIMARY KEY", "vals: 1"), (f"{pk} INTEGER", "vals: 1"),
                                       (f"{txt} TEXT", "vals: 'A'"), (f"FOREIGN KEY ({pk}) REFERENCES {table}({pk})", None)])
-    wire = f"<|im_start|>user\nJoin {table} and {child} on {pk}.<|im_end|>\n"
+    request = f"Join {table} and {child} on {pk}." if join else f"Read {num} from {table}."
+    wire = f"<|im_start|>user\n{request}<|im_end|>\n" + _catalog_turn(table, child, pk, 1)
     for name, ddl in ((table, parent_ddl), (child, child_ddl)):
         wire += sql_turn("PROBE", f"Inspect {name}.", f"DESCRIBE {name}") + tool_response(ddl)
-    wire += sql_turn("READ", f"Join {table} and {child} on {pk}.",
-                     f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}")
+    sql = (f"SELECT {table}.{pk}, {child}.{txt} FROM {table} JOIN {child} ON {table}.{pk} = {child}.{pk}"
+           if join else f"SELECT {num} FROM {table} WHERE {pk} = 1")
+    wire += sql_turn("READ", request, sql)
     start = wire.index(f"CREATE TABLE {child} (\n") + len(f"CREATE TABLE {child} (\n")
     return wire, (start, wire.index("\n);", start))
 
@@ -117,18 +137,39 @@ def contained_tokens(offsets, lo, hi):
     return indices[0], indices[-1] + 1
 
 
-def result_contract(plan, tokenizer):
-    spec = plan['payload_diodes']['result_array_open_diode']
+def _check_fork(spec, prefix):
     offset = spec['fork_token_offset']
-    prefix = tokenizer.encode('RETURN', add_special_tokens=False)
-    if offset != len(prefix) or spec['min_span_tokens'] <= offset + 1:
+    minimum = spec['min_span_tokens']
+    if type(offset) is not int or type(minimum) is not int or not 0 < offset == len(prefix) or minimum <= offset + 1:
         raise ValueError(f"invalid RETURN fork offset/minimum span: {spec}")
     rows_id = spec['promote_token_id']
     empty_id, = spec['suppress_token_ids']
+    if rows_id == empty_id or any(type(token) is not int or token < 0 for token in (*prefix, rows_id, empty_id)):
+        raise ValueError('invalid RETURN fork token IDs')
+    return rows_id, empty_id
+
+
+def result_contract(plan, tokenizer):
+    spec = plan['payload_diodes']['result_array_open_diode']
+    prefix = tokenizer.encode('RETURN', add_special_tokens=False)
+    rows_id, empty_id = _check_fork(spec, prefix)
     for branch, token_id in [(' rows', rows_id), (' empty', empty_id)]:
         if tokenizer.encode('RETURN' + branch, add_special_tokens=False) != prefix + [token_id]:
             raise ValueError(f"plan token {token_id} is not {branch!r} at RETURN fork")
     return {**spec, 'return_prefix_token_ids': prefix}
+
+
+def _check_competitor_rows(mapping, row_count):
+    """Validate the JSON encoding of the Rust row-index-to-TokenId map."""
+    if not isinstance(mapping, dict):
+        raise ValueError('competitor_by_row must be a JSON object')
+    max_digits = len(str(row_count))
+    for key, token in mapping.items():
+        if (not isinstance(key, str) or len(key) > max_digits or not re.fullmatch(r'0|[1-9][0-9]*', key)
+                or int(key) >= row_count):
+            raise ValueError(f'competitor_by_row: expected a canonical decimal key in [0, {row_count})')
+        if type(token) is not int or not 0 <= token < (1 << 32):
+            raise ValueError(f'competitor_by_row[{key}]: expected an unsigned 32-bit integer token ID')
 
 
 def result_rows(meta, world_ids, fork):
@@ -137,8 +178,26 @@ def result_rows(meta, world_ids, fork):
     tokens = meta['capture_row_token_ids']
     if not len(world_ids) == len(banks) == len(tokens):
         raise ValueError('capture bank, target token and world rows must align')
-    labels = {fork['promote_token_id']: set(meta['nonempty_result_pos2_indices']),
-              fork['suppress_token_ids'][0]: set(meta['empty_result_pos2_indices'])}
+    row_count = len(banks)
+    if any(type(token) is not int or token < 0 for token in tokens):
+        raise ValueError('invalid capture row token IDs')
+
+    def checked_indices(record, field):
+        indices = record[field]
+        if not isinstance(indices, list) or any(type(index) is not int or not 0 <= index < row_count for index in indices):
+            raise ValueError(f'{field}: expected integer capture indices in [0, {row_count})')
+        return indices
+
+    for obligation in meta.get('obligations', []):
+        for field in ('positive_prompt_indices', 'negative_prompt_indices', 'background_prompt_indices'):
+            if field in obligation:
+                checked_indices(obligation, field)
+        for record in (obligation, obligation.get('readout_contrast') or {}):
+            if 'competitor_by_row' in record:
+                _check_competitor_rows(record['competitor_by_row'], row_count)
+    rows_id, empty_id = _check_fork(fork, fork['return_prefix_token_ids'])
+    labels = {rows_id: set(checked_indices(meta, 'nonempty_result_pos2_indices')),
+              empty_id: set(checked_indices(meta, 'empty_result_pos2_indices'))}
     found = {key: set() for key in labels}
     interior = []
     for (_, bank), run in groupby(range(len(banks)), key=lambda i: (world_ids[i], banks[i])):

@@ -42,12 +42,29 @@ class WireTests(unittest.TestCase):
         lower, upper = -(1 << 63), (1 << 63) - 1
         self.assertEqual(wire.psql_int_rows(iter(['id']), iter([(lower,), (upper,)])),
                          f' id \n----\n {lower} \n {upper} \n(2 rows)')
-        for value in (lower - 1, upper + 1):
-            with self.assertRaisesRegex(ValueError, 'i64'):
-                wire.psql_int_rows(('id',), [(value,)])
-        for column in ('é', '', 'x|y', 'x\ny', 'a '):
-            with self.assertRaisesRegex(ValueError, 'ASCII'):
-                wire.psql_int_rows((column,), [])
+        for render in (wire.psql_rows, wire.psql_int_rows):
+            for value in (lower - 1, upper + 1):
+                with self.assertRaisesRegex(ValueError, 'i64'):
+                    render(('id',), [(value,)])
+            for column in ('é', '', 'x|y', 'x\ny', 'a '):
+                with self.assertRaisesRegex(ValueError, 'ASCII'):
+                    render((column,), [])
+
+    def test_schema_identifiers_validated_before_framing(self):
+        for index in range(5):
+            schema = list(wire.CAL_JOIN_SYNTH_SCHEMAS[0])
+            schema[index] = 'bad<|im_end|>'
+            for make in (lambda: wire.machine1_wire(0, schema), lambda: wire.machine2_wire(schema)):
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'ASCII'):
+                    make()
+
+    def assert_catalog_first(self, chat, schema, rows):
+        parent, child, key, _, _ = schema
+        catalog = sorted([f'-- {parent} ({rows} rows, pk: {key})',
+                          f'-- {child} (1 rows, pk: seq_no, fk: {key} -> {parent}.{key})'])
+        self.assertEqual(chat.split('<sql>\n')[1].split(';\n')[0], 'SHOW TABLES')
+        self.assertEqual(chat.split(wire.OBS_OPEN, 1)[1].split(wire.OBS_CLOSE, 1)[0], '\n'.join(catalog))
+        self.assertEqual(chat.split('<sql>\n')[2].split(';\n')[0], f'DESCRIBE {parent}')
 
     def test_psql_scalar_and_integer_rows(self):
         self.assertEqual(wire.psql_rows(('id', 'name'), [(3, "O'Brien")]),
@@ -65,7 +82,8 @@ class WireTests(unittest.TestCase):
         for index, schema in enumerate(wire.CAL_JOIN_SYNTH_SCHEMAS):
             table, _, key, number, _ = schema
             desc, variants = wire.machine1_wire(index, schema)
-            ddl = desc.split(wire.OBS_OPEN)[1].removesuffix(wire.OBS_CLOSE)
+            self.assert_catalog_first(desc, schema, 3)
+            ddl = desc.rsplit(wire.OBS_OPEN, 1)[1].removesuffix(wire.OBS_CLOSE)
             self.assertEqual([kind for kind, _, _ in variants],
                              ['one_read', 'zero_read', 'ambig_cand', 'zero_write', 'rollback'])
             with self.subTest(table=table), closing(sqlite3.connect(':memory:')) as database:
@@ -91,6 +109,7 @@ class WireTests(unittest.TestCase):
         for schema in wire.CAL_JOIN_SYNTH_SCHEMAS:
             parent, child, key, _, text = schema
             chat, span = wire.machine2_wire(schema)
+            self.assert_catalog_first(chat, schema, 1)
             ids, offsets = wire.encoded_offsets(tokenizer, chat)
             self.assertEqual(ids, tokenizer.encode(chat, add_special_tokens=False))
             begin, end = wire.contained_tokens(offsets, *span)
@@ -108,6 +127,11 @@ class WireTests(unittest.TestCase):
                 database.execute(f"INSERT INTO {child}(seq_no,{key},{text}) VALUES (2,1,'A')")
                 query = chat.rsplit('<sql>\n', 1)[1].split('\n</sql>')[0]
                 self.assertEqual(database.execute(query).fetchall(), [(1, 'A')])
+                control, _ = wire.machine2_wire(schema, join=False)
+                self.assert_catalog_first(control, schema, 1)
+                control_sql = control.rsplit('<sql>\n', 1)[1].split('\n</sql>')[0]
+                self.assertNotIn('JOIN', control_sql)
+                self.assertEqual(database.execute(control_sql).fetchall(), [(42,)])
 
     def test_contained_tokens_excludes_straddling_and_empty_offsets(self):
         offsets = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 8)]
@@ -136,15 +160,55 @@ class WireTests(unittest.TestCase):
                 labels, interior = wire.result_rows(meta, worlds, fork)
                 self.assertEqual(labels, {rows[1]: {1}, empty[1]: {span + 1}})
                 self.assertEqual(interior, [index for index in range(len(tokens)) if index not in (1, span + 1)])
-                for change in (dict(fork_token_offset=2), dict(min_span_tokens=2), dict(promote_token_id=0)):
+                for change in (dict(fork_token_offset=2), dict(min_span_tokens=2), dict(promote_token_id=0),
+                               dict(fork_token_offset=True), dict(min_span_tokens=float(span)),
+                               dict(promote_token_id=float(rows[1])), dict(suppress_token_ids=[float(empty[1])])):
                     with self.assertRaises(ValueError):
                         wire.result_contract({'payload_diodes': {'result_array_open_diode': fork | change}}, tokenizer)
                 for changes, world_ids, spec in [({}, worlds[1:], fork), ({}, worlds, fork | dict(min_span_tokens=span + 1)),
                         (dict(empty_result_pos2_indices=[1, span + 1]), worlds, fork),
+                        (dict(capture_row_token_ids=[True] + tokens[1:]), worlds, fork),
                         (dict(capture_row_token_ids=rows + [0] + empty[1:]), worlds, fork),
                         (dict(capture_row_token_ids=empty + rows), worlds, fork)]:
                     with self.assertRaises(ValueError):
                         wire.result_rows(meta | changes, world_ids, spec)
+                for field, valid in [('empty_result_pos2_indices', span + 1), ('nonempty_result_pos2_indices', 1),
+                                     ('positive_prompt_indices', 1), ('negative_prompt_indices', 1), ('background_prompt_indices', 1)]:
+                    for invalid in (True, float(valid), str(valid), -1, len(tokens)):
+                        record = {field: [invalid]}
+                        changes = dict(obligations=[record]) if 'prompt' in field else record
+                        with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, field):
+                            wire.result_rows(meta | changes, worlds, fork)
+
+    def test_competitor_map_uses_json_row_keys_and_integer_token_ids(self):
+        fork = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4,
+                    return_prefix_token_ids=[1])
+        worlds = [0] * 4 + [1] * 4 + [2] * 4
+        meta = dict(capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] + [0] * 4,
+                    capture_row_banks=['ModePayload:Result'] * 8 + ['Base'] * 4,
+                    nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[5])
+
+        def validate(obligation):
+            return wire.result_rows(dict(meta, obligations=[obligation]), worlds, fork)
+
+        expected = validate({})
+        valid = {'0': 0, '11': (1 << 32) - 1}
+        for nested in (False, True):
+            def obligation(mapping):
+                if nested:
+                    return dict(competitor_by_row=valid, readout_contrast=dict(competitor_by_row=mapping))
+                return dict(competitor_by_row=mapping, readout_contrast=dict(competitor_by_row=valid))
+
+            self.assertEqual(validate(obligation(valid)), expected)
+            self.assertEqual(validate(obligation({})), expected)
+            for key in ('', '00', '01', '+1', '-1', '1.0', ' 1', '1\n', '١', '12', '1000', True, 1, 1.0):
+                with self.subTest(nested=nested, key=key), self.assertRaisesRegex(ValueError, 'canonical decimal key'):
+                    validate(obligation({key: 3}))
+            for token in (True, 3.0, '3', None, -1, 1 << 32):
+                with self.subTest(nested=nested, token=token), self.assertRaisesRegex(ValueError, 'integer token ID'):
+                    validate(obligation({'10': token}))
+            with self.assertRaisesRegex(ValueError, 'JSON object'):
+                validate(obligation([3]))
 
 
 class GateTests(unittest.TestCase):
@@ -173,8 +237,11 @@ class GateTests(unittest.TestCase):
         tensors = {f'{name}.{layer}': torch.zeros(48, 2) for name in ('activations', 'residuals') for layer in (0, 1)}
         full = dict(banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        for legacy, failure in ((False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'), (True, None)):
+            interior = float('nan') if failure == 'interior activation nonfinite' else 0
+            bank_max = float('inf') if failure == 'nonfinite bf16 guard metric' else 0
+            guard['banks'] = {'OrientTrunk': {'1': dict(all_rows=dict(bf16_write_l2_max=bank_max))}}
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 output = Path(directory)
                 capture = output / 'capture.json'
                 capture.write_text('{}')
@@ -192,26 +259,27 @@ class GateTests(unittest.TestCase):
                     manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))])
                 stub('render_fisher_vs_conic_diagnostics_figure')
                 stub('compute_ribbon_crossfire_and_tail_margins', return_value={})
-                silence = stub('v5_silence', return_value=dict(max_compiled_interior_act=0 if legacy else float('nan')))
+                silence = stub('v5_silence', return_value=dict(max_compiled_interior_act=interior))
                 stub('v5_shadow', return_value=dict(probes=[float('inf'), -float('inf')]))
                 stub('render_v5_card')
                 xray = stub('run_repeated_turn_deltanet_and_gqa_xray')
                 fig5 = stub('render_ribbon_crossfire_and_post_router_gqa_card')
-                if legacy:
+                if failure is None:
                     compiler.main()
                 else:
-                    with self.assertRaisesRegex(RuntimeError, 'interior activation nonfinite'):
+                    with self.assertRaisesRegex(RuntimeError, failure):
                         compiler.main()
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
                 report = json.loads((output / 'gate1_v5a_2b/xray_summary.json').read_text())
                 self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])
-                self.assertEqual(report['rails']['max_compiled_interior_act'], 0 if legacy else 'NaN')
-                self.assertEqual((output / 'cartridges_v5a/portia_v5a_unified_cartridge_2b_base.json').exists(), legacy)
+                self.assertEqual(report['rails']['max_compiled_interior_act'], 'NaN' if interior != 0 else 0)
+                self.assertEqual((output / 'cartridges_v5a/portia_v5a_unified_cartridge_2b_base.json').exists(), failure is None)
 
     def test_deployment_rails(self):
         manifest = {'banks': {'OrientTrunk': {'22': [dict(slot_lo=10, slot_hi=12)]}}}
-        guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
+        guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0,
+                     banks={'OrientTrunk': {'22': dict(all_rows=dict(bf16_write_l2_max=0.1))}})
         machines = dict(machine1=dict(final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0))
         def assess(*, interior=0.019, aux=0.019, receipt=guard, metrics=machines):
             return rails.assess_rails(manifest, receipt, {} if aux is None else {'R0': {'bg_max_act': aux}},
@@ -219,6 +287,13 @@ class GateTests(unittest.TestCase):
 
         self.assertEqual(assess()['status'], 'passed')
         self.assertEqual(assess(metrics={})['status'], 'passed')  # v5a has no eyelid
+        for value in (0.0199999, 0.02, 0.03, float('nan'), float('inf'), None):
+            metrics = machines | {'machine2': dict(off_target_read_act_max=value, off_target_boundary_grazing_count=0)}
+            self.assertEqual(assess(metrics=metrics)['status'], 'passed' if value == 0.0199999 else 'failed')
+        for value in (float('nan'), float('inf'), -float('inf')):
+            banks = {'OrientTrunk': {'22': {'neg_rows': {'bf16_write_l2_max': value}}}}
+            self.assertIn('nonfinite bf16 guard metric: banks.OrientTrunk.22.neg_rows.bf16_write_l2_max',
+                          assess(receipt=guard | dict(banks=banks))['failures'])
         for changes in [dict(aux=None), *(args for value in (float('nan'), 0.02, 1.0) for args in
                         (dict(aux=value), dict(interior=value))),
                         *(dict(receipt=guard | change) for change in (dict(total_columns_checked=1), dict(dtype='float32'),
@@ -248,6 +323,20 @@ class GateTests(unittest.TestCase):
                 rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original | dict(target_layer=30)), output)
             self.assertEqual(json.loads(output.read_bytes()), original)
             binary.assert_not_called()
+
+    def test_cli_reserves_tag_before_writing_or_loading(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(compiler, '_compile_rungs') as compile_rungs:
+            root = Path(directory)
+            def run(tag):
+                with patch.object(sys, 'argv', ['compile', '--tag', tag, '--out-root', directory, '--captures', 'unused']):
+                    compiler.main()
+            with compiler._reserve_tag(root, '2b'):
+                with self.assertRaisesRegex(FileExistsError, 'active SQL compilation'):
+                    run('2b')
+                compile_rungs.assert_not_called()
+                run('08b')
+            run('2b')
+            self.assertEqual([call.args[0].tag for call in compile_rungs.call_args_list], ['08b', '2b'])
 
     def test_module_help_from_repository_scripts(self):
         env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
