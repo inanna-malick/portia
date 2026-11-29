@@ -342,14 +342,14 @@ impl ColumnFrame<'_> {
                         BoundRelationCols::OpaqueDerived => Vec::new(),
                     };
                     let mut hint = String::new();
-                    let qualified = dialect.quote_ident(alias.as_str());
+                    let qualified = SqlDialectKind::Sqlite.quote_ident(alias.as_str());
                     for column in cols {
                         let prefix = if hint.is_empty() {
                             "; available: "
                         } else {
                             ", "
                         };
-                        let quoted = dialect.quote_ident(column);
+                        let quoted = SqlDialectKind::Sqlite.quote_ident(column);
                         if hint.len() + prefix.len() + qualified.len() + 1 + quoted.len() <= 120 {
                             hint.push_str(prefix);
                             hint.push_str(&qualified);

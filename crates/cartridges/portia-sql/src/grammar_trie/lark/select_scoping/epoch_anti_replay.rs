@@ -125,17 +125,20 @@ fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> O
         return None;
     }
     let TableFactor::Table {
-        name, alias: None, ..
+        name, alias, ..
     } = &sel.from[0].relation
     else {
         return None;
     };
     let tbl_name = TableName::from_object_name_leaf(name, dialect);
+    let qual_name = alias
+        .as_ref()
+        .map_or_else(|| tbl_name.clone(), |a| TableName::from_ast_ident(&a.name, dialect));
     if sel.projection.is_empty()
         || !sel.projection.iter().all(|item| match item {
             SelectItem::Wildcard(_) => true,
             SelectItem::QualifiedWildcard(qname, _) => {
-                TableName::from_object_name_leaf(qname, dialect) == tbl_name
+                TableName::from_object_name_leaf(qname, dialect) == qual_name
             }
             SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => false,
         })

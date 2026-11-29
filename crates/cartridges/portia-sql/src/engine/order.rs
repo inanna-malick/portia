@@ -255,7 +255,8 @@ fn projected_sort_key(
         }
     }
     if let Expr::Nested(inner) = key {
-        return projected_sort_key(inner, projection, labels, dialect, allow_output_label);
+        return projected_sort_key(inner, projection, labels, dialect, allow_output_label)
+            .map(|e| Expr::Nested(Box::new(e)));
     }
     if let Expr::Collate { expr, collation } = key {
         return Some(Expr::Collate {
@@ -269,7 +270,8 @@ fn projected_sort_key(
             collation: collation.clone(),
         });
     }
-    let operand = |expr| projected_sort_key(expr, projection, labels, dialect, false).map(Box::new);
+    let operand =
+        |expr| projected_sort_key(expr, projection, labels, dialect, allow_output_label).map(Box::new);
     if let Expr::BinaryOp { left, op, right } = key {
         return Some(Expr::BinaryOp {
             left: operand(left)?,
