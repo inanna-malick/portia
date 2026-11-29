@@ -304,7 +304,8 @@ fn ensure_shared_portfolio_audited() {
             }
         }
         assert_eq!(eval_domains.len(), 36);
-        for tier in ["early_game", "main_game", "xhard"] {
+        assert!(!non_en_by_tier.contains_key("early_game"));
+        for tier in ["main_game", "xhard"] {
             assert_eq!(non_en_by_tier.get(tier).map_or(0, BTreeSet::len), 7);
         }
         assert!(r7c_by_tier.get("main_game").copied().unwrap_or(0) >= 1);

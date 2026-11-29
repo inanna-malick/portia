@@ -1,4 +1,4 @@
-//! Pure `SELECT` read synthesis (`18` shapes, `< 560` LOC) backed by compositional 8-language
+//! Pure `SELECT` read synthesis backed by compositional 8-language
 //! formatters in [`joins`] and single-open [`LiveWorldState`].
 
 mod joins;
@@ -66,6 +66,7 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
         ReadSelectShape::Point
         | ReadSelectShape::LeftJoinZeroCount
         | ReadSelectShape::GroupByHaving
+        | ReadSelectShape::CohortCaseRollup
         | ReadSelectShape::NullableCoalesce
         | ReadSelectShape::IsNull
         | ReadSelectShape::NegativeRealThresholdOrder
@@ -221,6 +222,23 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
             build_left_join_zero_count(world, &nouns, ctx, chosen_en_opening)
         }
         ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, ctx),
+        ReadSelectShape::CohortCaseRollup => {
+            let threshold = world.having_threshold;
+            let sql = format!("SELECT {group_c}, COUNT(*), SUM(CASE WHEN {metric_c} >= {threshold} THEN 1 ELSE 0 END) FROM {pt} GROUP BY {group_c} ORDER BY {group_c} ASC;");
+            let flaw = format!("SELECT {group_c}, COUNT(*), COUNT(*) FROM {pt} GROUP BY {group_c} ORDER BY {group_c} ASC;");
+            let (table, group, metric) = (&nouns.primary_tbl, &nouns.group, &nouns.metric);
+            let body = [
+                format!("For each {group} in {table}, return the {group}, total row count, and count with {metric} >= {threshold}, sorted by {group} ascending."),
+                format!("按 {group} 对 {table} 分组，返回 {group}、总行数及 {metric} >= {threshold} 的行数，按 {group} 升序排列。"),
+                format!("Para cada {group} de {table}, devuelve {group}, el total de filas y cuántas tienen {metric} >= {threshold}, en orden ascendente de {group}."),
+                format!("{table} を {group} ごとに集計し、{group}、全行数、{metric} >= {threshold} の行数を {group} の昇順で返してください。"),
+                format!("Для каждой группы {group} в {table} верните {group}, общее число строк и число строк с {metric} >= {threshold} по возрастанию {group}."),
+                format!("Geben Sie pro {group} in {table} den Gruppenwert, die Gesamtzahl der Zeilen und die Anzahl mit {metric} >= {threshold} aus, aufsteigend nach {group}."),
+                format!("Pour chaque {group} de {table}, indiquez {group}, le nombre total de lignes et le nombre avec {metric} >= {threshold}, par ordre croissant de {group}."),
+                format!("Untuk tiap {group} di {table}, tampilkan {group}, jumlah semua baris dan jumlah baris dengan {metric} >= {threshold}, diurutkan menurut {group} dari kecil ke besar."),
+            ][li].clone();
+            (body, sql, None, true, vec![flaw])
+        }
         ReadSelectShape::GroupByHaving => {
             let cands = live.cluster_candidates(world);
             let cluster_max = cands.iter().map(|r| r.metric_val).max().unwrap_or_default();

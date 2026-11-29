@@ -348,14 +348,8 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
         }
 
         // Act I (`EarlyGame`) targets:
-        assert_eq!(early_en, 56, "EarlyGame must keep 56/80 = 70.0% English");
-        assert_eq!(early_non_en.len(), 7);
-        for (&lang, &cnt) in &early_non_en {
-            assert!(
-                (2..=4).contains(&cnt),
-                "EarlyGame {lang:?} got {cnt} nodes (must not be stuck on a 1-node leaf)"
-            );
-        }
+        assert_eq!(early_en, 80);
+        assert!(early_non_en.is_empty());
         assert!(
             (30..=42).contains(&early_reads),
             "EarlyGame clean reads out of ~40-48% band: {early_reads}/80"
@@ -369,10 +363,7 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
             early_post_verify >= 2,
             "EarlyGame PostMutationVerifyRead under-represented: {early_post_verify}"
         );
-        assert!(
-            early_pronoun >= 1,
-            "EarlyGame SimplePronounFollowup extinct: {early_pronoun}"
-        );
+        assert_eq!(early_pronoun, 0, "EarlyGame must not add pronoun hazards to everyday followups");
 
         // Act II (`MainGame`) & global `0/220 -> >= 2` targets:
         for req in ActorChannelCard::MAIN_POOL {

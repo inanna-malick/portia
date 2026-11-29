@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn topology_floor_and_xhard_overrides_apply_to_intrinsic_tasks() {
+    use portia_nursery::EvalDifficultyTier::{Easy, Hard, Medium, XHard};
+
+    let tree = &shared_eval_portfolio()[0];
+    let mut world = tree.world.clone();
+    let mut node = tree.nodes[0].clone();
+    world.spec.act = NurseryAct::MainGame;
+    world.spec.stress_vector.deprecated_decoy_columns = 0;
+    node.task_kind = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
+    for topology in RelationalTopology::ALL {
+        world.spec.topology = topology;
+        let floor = match topology {
+            RelationalTopology::SingleEntity | RelationalTopology::ParentChildOneToMany => Easy,
+            RelationalTopology::ThreeTableHierarchy | RelationalTopology::ManyToManyJunction
+            | RelationalTopology::SoftDeleteAndAuditTrail | RelationalTopology::BaseTablesWithSummaryView => Medium,
+        };
+        assert_eq!(node.difficulty_tier(&world), floor, "{topology:?}");
+    }
+    let hard = [
+        DmlOperationKind::NullOffsetBackfillUpdate,
+        DmlOperationKind::NullDriftDelete,
+        DmlOperationKind::UnlinkDeprecatedMapping,
+    ].map(|op| BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Approve });
+    for task in hard.into_iter().chain([BranchTaskKind::ReadSelect(ReadSelectShape::CompositeJoinMismatch)]) {
+        node.task_kind = task;
+        world.spec.act = NurseryAct::MainGame;
+        assert_eq!(node.difficulty_tier(&world), Hard);
+        world.spec.stress_vector.deprecated_decoy_columns = 1;
+        assert_eq!(node.difficulty_tier(&world), XHard);
+        world.spec.stress_vector.deprecated_decoy_columns = 0;
+        world.spec.act = NurseryAct::XHard(XHardFlavor::MechanicalDungeon);
+        assert_eq!(node.difficulty_tier(&world), XHard);
+    }
+}
+
+#[test]
 fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
     use portia_nursery::procedural_sql::{qi, sql_str};
 

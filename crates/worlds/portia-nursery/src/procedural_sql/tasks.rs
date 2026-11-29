@@ -16,8 +16,8 @@ pub(crate) use super::task_sql::pre_write_tables_for_dml;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
-use super::roguelite_deck::NurseryAct;
-use super::schema::ProceduralSqlWorld;
+use super::roguelite_deck::{EvalDifficultyTier, NurseryAct};
+use super::schema::{ProceduralSqlWorld, RelationalTopology};
 use super::task_sql::LiveWorldState;
 
 /// Terminal outcome status of one [`super::tree::ScenarioBranchNode`] wave.
@@ -86,10 +86,11 @@ pub enum ReadSelectShape {
     JunctionWeightRollup,
     SummaryViewRollup,
     ActiveGroupMembers,
+    CohortCaseRollup,
 }
 
 impl ReadSelectShape {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Point,
         Self::CompositeJoinMismatch,
         Self::ThreeTableJoin,
@@ -108,6 +109,7 @@ impl ReadSelectShape {
         Self::JunctionWeightRollup,
         Self::SummaryViewRollup,
         Self::ActiveGroupMembers,
+        Self::CohortCaseRollup,
     ];
 
     #[must_use]
@@ -131,6 +133,7 @@ impl ReadSelectShape {
             Self::JunctionWeightRollup => "junction_weight_rollup",
             Self::SummaryViewRollup => "summary_view_rollup",
             Self::ActiveGroupMembers => "active_group_members",
+            Self::CohortCaseRollup => "cohort_case_rollup",
         }
     }
 
@@ -154,7 +157,7 @@ impl ReadSelectShape {
             | Self::JunctionNoActiveLinks
             | Self::JunctionWeightRollup
             | Self::SummaryViewRollup
-            | Self::ActiveGroupMembers => NurseryAct::MainGame,
+            | Self::ActiveGroupMembers | Self::CohortCaseRollup => NurseryAct::MainGame,
         }
     }
 }
@@ -375,6 +378,89 @@ pub enum BranchTaskKind {
 }
 
 impl BranchTaskKind {
+    pub(crate) fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
+        use DmlOperationKind as Op;
+        use EvalDifficultyTier::{Easy, Hard, Medium, XHard};
+        use ReadSelectShape as Read;
+        use WarmFollowupKind as Warm;
+
+        if matches!(world.spec.act, NurseryAct::XHard(_))
+            || world.spec.stress_vector.deprecated_decoy_columns > 0
+        {
+            return XHard;
+        }
+        let topology_floor = match world.spec.topology {
+            RelationalTopology::SingleEntity | RelationalTopology::ParentChildOneToMany => Easy,
+            RelationalTopology::ThreeTableHierarchy
+            | RelationalTopology::ManyToManyJunction
+            | RelationalTopology::SoftDeleteAndAuditTrail
+            | RelationalTopology::BaseTablesWithSummaryView => Medium,
+        };
+        let task_tier = match self {
+            Self::ReadSelect(shape) => match shape {
+                Read::QuotedSpacedExpr => XHard,
+                Read::CompositeJoinMismatch
+                | Read::ThreeTableJoin
+                | Read::TwoHopLookup
+                | Read::JunctionWeightRollup
+                | Read::JunctionNoActiveLinks
+                | Read::SummaryViewRollup
+                | Read::EmptySubgroupCoalesce
+                | Read::NullableCoalesce
+                | Read::NegativeRealThresholdOrder
+                | Read::LeftJoinEmptyChild
+                | Read::CohortCaseRollup => Hard,
+                Read::LeftJoinZeroCount
+                | Read::GroupByHaving
+                | Read::IsNull
+                | Read::ActiveGroupMembers => Medium,
+                Read::Point | Read::Distinct | Read::OrderLimit => Easy,
+            },
+            Self::CommitDml { op, approval } => {
+                let operation_tier = match op {
+                    Op::ReconcileDriftedParentFromChild
+                    | Op::ReconcileSummaryDrift
+                    | Op::RetireVoidedZeroLeafLedger => XHard,
+                    Op::NullOffsetBackfillUpdate
+                    | Op::NullDriftDelete
+                    | Op::UnlinkDeprecatedMapping
+                    | Op::InsertJunctionLink => Hard,
+                    Op::UniqueHandleLookupUpdate
+                    | Op::CompositeTwoKeyUpdate
+                    | Op::SoftArchive
+                    | Op::UpdateActiveGroup
+                    | Op::ParentFkLookupThenChildInsert => Medium,
+                    Op::Insert | Op::SingleKeyUpdate | Op::UnreferencedDelete => Easy,
+                };
+                operation_tier.max(match approval {
+                    WriteApprovalPolicy::Approve => Easy,
+                    WriteApprovalPolicy::Veto => Medium,
+                    WriteApprovalPolicy::Revise { .. } => Hard,
+                })
+            }
+            Self::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(index)) if index.0 >= 2 => Hard,
+            Self::ClarifyAsk(
+                ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_),
+            )
+            | Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists)
+            | Self::SqlErrorSelfRepair(_) => Medium,
+            Self::ClarifyAsk(ClarifyAskKind::Chitchat)
+            | Self::ConstraintOrMissingAbstain(
+                AbstainTrapKind::MissingKeyZeroRows
+                | AbstainTrapKind::CheckConstraintViolation
+                | AbstainTrapKind::ReadOnlySessionMutation,
+            ) => Easy,
+            Self::WarmFollowup(kind) => match kind {
+                Warm::RetireParentAfterVoidedMidCleanup => XHard,
+                Warm::WarmJoinSecondTable
+                | Warm::PostVetoApprovedDelete
+                | Warm::PivotUpdateAfterBlockedDelete => Medium,
+                Warm::AnaphoricUpdate | Warm::PostMutationVerifyRead => Easy,
+            },
+        };
+        topology_floor.max(task_tier)
+    }
+
     #[must_use]
     pub fn slug(&self) -> String {
         match self {
