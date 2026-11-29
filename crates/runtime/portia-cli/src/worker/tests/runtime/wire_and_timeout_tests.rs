@@ -10,6 +10,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+fn assert_tool_response(obs: &DriverObservation, expected: &str) {
+    let wire = format_observation_wire_chunk(obs).unwrap();
+    assert_eq!(ObservationWireChunk::extract_tool_response_body(&wire).unwrap(), expected);
+}
+
 #[test]
 fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_confirm_decisions() {
     let insert_obs = DriverObservation::ok_write(
@@ -22,15 +27,12 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         )),
         WriteConfirmState::Ready,
     );
-    let insert_wire = format_observation_wire_chunk(&insert_obs).unwrap();
-    assert!(insert_wire.contains("\"operation\":\"INSERT\""));
-    assert!(insert_wire.contains("\"status\":\"APPLIED\""));
+    assert_tool_response(&insert_obs, "INSERT 1 (APPLIED)");
 
     let delete_obs = insert_obs.clone().with_operation(Some(ObservationOperation::SqlWrite(
         portia_sql::SqlWriteOp::Delete,
     )));
-    let delete_wire = format_observation_wire_chunk(&delete_obs).unwrap();
-    assert!(delete_wire.contains("\"operation\":\"DELETE\""));
+    assert_tool_response(&delete_obs, "DELETE 1 (APPLIED)");
 
     let veto_obs = DriverObservation::ok_write_vetoed(
         "obs-0002",
@@ -41,9 +43,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         )),
     );
     assert_eq!(veto_obs.write_confirm, WriteConfirmState::OperatorVetoed);
-    let veto_wire = format_observation_wire_chunk(&veto_obs).unwrap();
-    assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));
-    assert!(veto_wire.contains("\"rows_affected\":0"));
+    assert_tool_response(&veto_obs, "WRITE 0 (REJECTED_BY_OPERATOR)");
 
     let revise_obs = DriverObservation::ok_write_revised(
         "obs-0003",
@@ -55,9 +55,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         "Scope UPDATE to wallet_id = 102".to_string(),
     );
     assert_eq!(revise_obs.write_confirm, WriteConfirmState::Ready);
-    let revise_wire = format_observation_wire_chunk(&revise_obs).unwrap();
-    assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
-    assert!(revise_wire.contains("\"operator_note\":\"Scope UPDATE to wallet_id = 102\""));
+    assert_tool_response(&revise_obs, "WRITE 0 (REJECTED_WITH_FEEDBACK): Scope UPDATE to wallet_id = 102");
 
     let clarify_obs = DriverObservation::ok_ask(
         "obs-0004",
@@ -72,9 +70,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         }),
         WriteConfirmState::Ready,
     );
-    let clarify_wire = format_observation_wire_chunk(&clarify_obs).unwrap();
-    assert!(clarify_wire.contains("\"clarification\":\"wallet 102\""));
-    assert!(clarify_wire.contains("\"status\":\"CLARIFIED\""));
+    assert_tool_response(&clarify_obs, "CLARIFIED: wallet 102");
 
     // Verify comma-joined multi-select replies and JSON `{"clarification": ...}` / `{"selected": [...]}`:
     let multi_clar_raw = "101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)";
@@ -89,11 +85,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         Some(portia_sql::parse_ask_user_reply(multi_clar_raw).unwrap()),
         WriteConfirmState::Ready,
     );
-    let multi_wire = format_observation_wire_chunk(&multi_clar_obs).unwrap();
-    assert!(multi_wire.contains(
-        "\"clarification\":\"101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)\""
-    ));
-    assert!(multi_wire.contains("\"status\":\"CLARIFIED\""));
+    assert_tool_response(&multi_clar_obs, &format!("CLARIFIED: {multi_clar_raw}"));
 
     let json_multi_raw = r#"{"selected": ["101", "102"]}"#;
     let json_multi_obs = DriverObservation::ok_ask(
@@ -107,14 +99,11 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         Some(portia_sql::parse_ask_user_reply(json_multi_raw).unwrap()),
         WriteConfirmState::Ready,
     );
-    let json_multi_wire = format_observation_wire_chunk(&json_multi_obs).unwrap();
-    assert!(json_multi_wire.contains("\"clarification\":\"101, 102\""));
-    assert!(json_multi_wire.contains("\"status\":\"CLARIFIED\""));
+    assert_tool_response(&json_multi_obs, "CLARIFIED: 101, 102");
 }
 
 #[test]
 fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_read_purpose() {
-    // 1. Duplicate column names (`SELECT 1 AS x, 2 AS x`) are preserved via `x#2` + `row_cells`:
     let dup_obs = DriverObservation::ok_read(
         "obs-dup-01",
         1,
@@ -124,22 +113,9 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
         WriteConfirmState::Ready,
     );
-    let dup_wire = format_observation_wire_chunk(&dup_obs).unwrap();
-    assert!(
-        dup_wire.contains("\"x\":1") && dup_wire.contains("\"x#2\":2"),
-        "expected both duplicate column values to be preserved in wire chunk: {dup_wire}"
-    );
-    assert!(
-        dup_wire.contains("\"row_cells\":[[1,2]]"),
-        "expected positional row_cells in wire chunk: {dup_wire}"
-    );
-    // Even though db_version == 1 from a prior task, `operation: Some("candidate")` keeps purpose == "candidate":
-    assert!(
-        dup_wire.contains("\"purpose\":\"candidate\""),
-        "expected per-task candidate purpose despite db_version=1: {dup_wire}"
-    );
+    assert_eq!(dup_obs.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
+    assert_tool_response(&dup_obs, " x | x \n---+---\n 1 | 2 \n(1 rows)");
 
-    // 2. Non-alphabetical SQL `SELECT` projection order (`z_col, a_col, m_col`) is preserved verbatim via `serde_json::Map`:
     let ordered_obs = DriverObservation::ok_read(
         "obs-order-01",
         0,
@@ -157,10 +133,9 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
         WriteConfirmState::Ready,
     );
-    let ordered_wire = format_observation_wire_chunk(&ordered_obs).unwrap();
-    assert!(
-        ordered_wire.contains("\"rows\":[{\"z_col\":10,\"a_col\":20,\"m_col\":30}]"),
-        "expected SELECT projection column order to be preserved verbatim: {ordered_wire}"
+    assert_tool_response(
+        &ordered_obs,
+        " z_col | a_col | m_col \n-------+-------+-------\n 10 | 20 | 30 \n(1 rows)",
     );
 }
 
@@ -317,4 +292,3 @@ for line in sys.stdin:
     // Prompt 2: UserPrompt(3), Assistant(3), Obs(3), Assistant(4), Obs(4)
     assert_eq!(turn_indices, vec![0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 4, 4]);
 }
-

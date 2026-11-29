@@ -1,6 +1,9 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
-use crate::compile::{compile_cartridge_for_target, TargetReadoutPolicy};
+use crate::compile::{
+    compile_cartridge_for_target, emit_plan_for_model, resolve_compile_model, verify_capture_model,
+    TargetReadoutPolicy,
+};
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
     InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
@@ -113,37 +116,69 @@ pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
     }
 }
 
-pub fn compile_subcommand(
-    input_json: &Path,
-    db: Option<&str>,
-    read_only: bool,
-    allow_synthetic_fixture_targets: bool,
-    emit_circuit_plan: bool,
-    out_json: &Path,
-) -> Result<()> {
+#[derive(Debug, clap::Args)]
+pub struct CompileArgs {
+    /// Capture JSON. Omit only with both --emit-circuit-plan and --model.
+    #[arg(long, required_unless_present_all = ["emit_circuit_plan", "model"])]
+    pub input_json: Option<PathBuf>,
+    /// Model ID, scale alias, or local snapshot; must match model_family if a capture is supplied.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Optional local tokenizer.json for starter diagnostics (ID decoding unavailable in this build).
+    #[arg(long, value_name = "PATH", requires = "emit_circuit_plan")]
+    pub tokenizer: Option<PathBuf>,
+    #[arg(long, value_name = "DB_TARGET")]
+    pub db: Option<String>,
+    #[arg(long)]
+    pub read_only: bool,
+    #[arg(long)]
+    pub allow_synthetic_fixture_targets: bool,
+    /// Write the lowered SQL circuit plan instead of compiling a cartridge.
+    #[arg(long)]
+    pub emit_circuit_plan: bool,
+    #[arg(long)]
+    pub out_json: PathBuf,
+}
+
+pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
-    if !emit_circuit_plan
-        && portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)?
-    {
-        let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
-            input_json,
-            allow_synthetic_fixture_targets,
-            out_json,
-        )?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mut receipt = serde_json::to_value(&out)?;
-        if let Some(obj) = receipt.as_object_mut() {
-            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-            obj.insert("elapsed_ms".to_string(), serde_json::json!(elapsed_ms));
-        }
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
-        return Ok(());
+    let input = args.input_json.as_deref();
+    let out_json = &args.out_json;
+    let model = args
+        .model
+        .as_deref()
+        .map(resolve_compile_model)
+        .transpose()?;
+    if let (Some(path), Some(family)) = (input, &model) {
+        verify_capture_model(path, family)?;
     }
-    if emit_circuit_plan {
-        let plan =
-            portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(
-                input_json, out_json,
-            )?;
+    if args.emit_circuit_plan {
+        let tokenizer = args.tokenizer.clone().or_else(|| {
+            let path = Path::new(args.model.as_deref()?).join("tokenizer.json");
+            path.is_file().then_some(path)
+        });
+        if let Some(path) = tokenizer {
+            anyhow::ensure!(
+                path.is_file(),
+                "tokenizer file not found: {}",
+                path.display()
+            );
+            eprintln!(
+                "{}: skipping starter strings (no token-ID decoder linked)",
+                path.display()
+            );
+        }
+        let plan = match input {
+            Some(path) => {
+                portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(path, out_json)?
+            }
+            None => emit_plan_for_model(
+                model
+                    .as_ref()
+                    .context("--model is required without --input-json")?,
+                out_json,
+            )?,
+        };
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
             "{}",
@@ -162,16 +197,33 @@ pub fn compile_subcommand(
         );
         return Ok(());
     }
-    let mutability = if read_only {
+    let input_json = input
+        .context("--input-json is required unless --emit-circuit-plan and --model are supplied")?;
+    if portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)? {
+        let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
+            input_json,
+            args.allow_synthetic_fixture_targets,
+            out_json,
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut receipt = serde_json::to_value(&out)?;
+        if let Some(obj) = receipt.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            obj.insert("elapsed_ms".to_string(), serde_json::json!(elapsed_ms));
+        }
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
+    }
+    let mutability = if args.read_only {
         SessionMutability::ReadOnly
     } else {
         SessionMutability::ReadWrite
     };
     let readout_mode =
-        TargetReadoutPolicy::from_allow_synthetic(allow_synthetic_fixture_targets);
+        TargetReadoutPolicy::from_allow_synthetic(args.allow_synthetic_fixture_targets);
     let (cartridge, provenance) = compile_cartridge_for_target(
         input_json,
-        db.map(Path::new),
+        args.db.as_deref().map(Path::new),
         mutability,
         readout_mode,
         out_json,

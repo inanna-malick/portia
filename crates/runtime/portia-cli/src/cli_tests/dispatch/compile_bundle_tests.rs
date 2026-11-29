@@ -8,6 +8,125 @@ use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RES
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
+fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
+    use clap::Parser;
+    let cli = Cli::try_parse_from(
+        ["portia-cli", "compile", "--out-json", out.to_str().unwrap()]
+            .into_iter()
+            .chain(flags.iter().copied()),
+    )?;
+    let Commands::Compile(args) = cli.command else {
+        unreachable!()
+    };
+    crate::cli_commands::compile_subcommand(&args)
+}
+
+#[test]
+fn compile_standalone_sql_plans_from_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plans/out.json");
+    for (model, dim, layer) in [
+        ("0.8b-base", 1024, 22),
+        ("2b-base", 2048, 22),
+        ("Qwen/Qwen3.5-4B-Base", 2560, 30),
+        ("9b-base", 4096, 30),
+    ] {
+        run_compile(&out, &["--emit-circuit-plan", "--model", model]).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(json["d_model"], dim);
+        assert_eq!(json["target_layer"], layer);
+        let abstain = json["shared_induction_ledges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
+            .unwrap();
+        assert_eq!(abstain["promote_token_id"], 238998);
+        assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
+    }
+}
+
+#[test]
+fn standalone_local_snapshot_and_catalog_plans_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().to_str().unwrap();
+    let out = dir.path().join("plan.json");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    run_compile(&out, &["--emit-circuit-plan", "--model", snapshot]).unwrap();
+    let local = std::fs::read(&out).unwrap();
+    run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"]).unwrap();
+    assert_eq!(local, std::fs::read(&out).unwrap());
+}
+
+#[test]
+fn compile_without_capture_requires_both_flags_and_supported_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    for flags in [&[][..], &["--emit-circuit-plan"], &["--model", "4b-base"]] {
+        let err = run_compile(&out, flags).unwrap_err();
+        assert!(err.to_string().contains("--input-json"), "{err}");
+    }
+    assert!(
+        run_compile(&out, &["--emit-circuit-plan", "--model", "Qwen/Qwen3.5-4B"])
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported --model")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn compile_plan_from_capture_preserves_geometry_and_checks_only_explicit_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    let out = dir.path().join("out.json");
+    let expected = dir.path().join("expected.json");
+    let capture_path = capture.to_str().unwrap();
+    let flags = ["--input-json", capture_path, "--emit-circuit-plan"];
+    let mut header = serde_json::json!({"activations":{"6":[[0.25, 0.5]]}});
+    for family in [None, Some("Qwen/Qwen3.5-4B-Base")] {
+        if let Some(family) = family {
+            header["model_family"] = family.into();
+        }
+        std::fs::write(&capture, header.to_string()).unwrap();
+        portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(&capture, &expected).unwrap();
+        let baseline = std::fs::read(&expected).unwrap();
+        run_compile(&out, &flags).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), baseline);
+        let result = run_compile(
+            &out,
+            &[
+                "--input-json",
+                capture_path,
+                "--emit-circuit-plan",
+                "--model",
+                "4b-base",
+            ],
+        );
+        if family.is_none() {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("requires model_family"));
+        } else {
+            result.unwrap();
+            assert!(
+                run_compile(&out, &["--input-json", capture_path, "--model", "9b-base"])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicts with capture model_family")
+            );
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), baseline);
+    }
+}
+
 #[test]
 fn compile_cartridge_preserves_original_plan_capture_sha256() {
     use crate::compile::{
