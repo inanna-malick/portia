@@ -282,7 +282,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             if let Some((ref rp_req, _)) = replay_for_tape {
                 env_for_tape.epistemic.pending_snapshot_replay = Some(rp_req.clone());
             }
-            node.replay_tape.record_exec_action(&completed, None, ExecActionReply {
+            node.replay_tape.record_exec_action(
+                turn_idx_u32 as usize,
+                &completed,
+                None,
+                ExecActionReply {
                     env_state: env_for_tape,
                     observation: tool_outcome.clone(),
             })?;

@@ -257,8 +257,12 @@ impl DriverObservation {
                 return Err("ask_reply does not match observation mode or status");
             }
         }
-        if self.is_chat_continuation && self.mode != Mode::Ask {
-            return Err("chat continuation requires Ask");
+        if self.is_chat_continuation
+            && !(self.ok
+                && self.mode == Mode::Ask
+                && matches!(self.ask_reply, Some(AskUserReply::YieldedToUser)))
+        {
+            return Err("chat continuation requires a successful Ask yielded to the user");
         }
         if self.probe_constraints.is_some() && !(self.ok && self.mode == Mode::Probe) {
             return Err("probe metadata requires a successful Probe");
@@ -278,12 +282,31 @@ impl DriverObservation {
             return Err("read metadata requires a successful Read");
         }
         let count = self.repeated_read.as_ref().map_or(self.rows.len(), |repeat| repeat.prior_row_count);
+        if self.ok && self.mode == Mode::Read {
+            if self.rows.iter().any(|row| row.len() != self.columns.len()) {
+                return Err("Read row width does not match the column count");
+            }
+            if count != self.rows_affected {
+                return Err("rows_affected does not match the Read row count");
+            }
+            if matches!(self.execution_limit_hit, Some(SqlExecutionLimitHit::MaxRows { limit }) if limit != count)
+            {
+                return Err("MaxRows requires the returned row count to equal the limit");
+            }
+        }
         if self.repeated_read.is_some() && (count < self.rows.len() || self.execution_limit_hit.is_some()) {
             return Err("repeated_read requires a complete read and a valid prior row count");
         }
         if let Some(completion) = self.read_completeness {
-            if count != self.rows_affected || completion != crate::ReadonlyQueryOutcome::classify_completion(count, self.execution_limit_hit.as_ref()) {
-                return Err("read_completeness contradicts the read row count or execution_limit_hit");
+            if completion
+                != crate::ReadonlyQueryOutcome::classify_completion(
+                    count,
+                    self.execution_limit_hit.as_ref(),
+                )
+            {
+                return Err(
+                    "read_completeness contradicts the read row count or execution_limit_hit",
+                );
             }
         }
         Ok(())
@@ -353,11 +376,15 @@ impl DriverObservation {
         operation: Option<ObservationOperation>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        let rows_affected = rows.len();
-        Self::base_ok(event_id, Mode::Read, db_version, table_versions, write_confirm)
-            .with_columns_and_rows(columns, rows)
-            .with_rows_affected(rows_affected)
-            .with_operation(operation)
+        Self::base_ok(
+            event_id,
+            Mode::Read,
+            db_version,
+            table_versions,
+            write_confirm,
+        )
+        .with_columns_and_rows(columns, rows)
+        .with_operation(operation)
     }
 
     #[must_use]
@@ -494,6 +521,9 @@ impl DriverObservation {
     ) -> Self {
         self.columns = columns;
         self.rows = rows;
+        if self.mode == Mode::Read && self.repeated_read.is_none() {
+            self.rows_affected = self.rows.len();
+        }
         self.checked()
     }
 

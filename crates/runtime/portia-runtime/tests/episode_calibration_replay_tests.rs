@@ -31,6 +31,149 @@ use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlProtocol>
+    for MockDomainEnv
+{
+    type Observation = common::MockObs;
+
+    fn state_version(&self) -> u64 {
+        self.version
+    }
+
+    fn open_turn_spec(
+        &self,
+        _: usize,
+    ) -> Result<portia_core::relay::protocol::QwenTurnGrammarSpec, portia_runtime::BoxedEnvError>
+    {
+        use portia_runtime::EpistemicDomainEnv;
+        let (legal_modes, payload_grammars) = self.prepare_turn_legal_grammars()?;
+        Ok(portia_core::relay::protocol::QwenTurnGrammarSpec {
+            legal_modes,
+            payload_grammars,
+        })
+    }
+
+    fn classify_turn(
+        &self,
+        turn: &portia_core::relay::CompletedRelayTurn,
+        _: usize,
+    ) -> portia_core::TurnStepDisposition {
+        portia_runtime::EpistemicDomainEnv::classify_step_disposition(
+            self,
+            turn.mode,
+            &turn.payload,
+        )
+    }
+}
+
+#[test]
+fn swapped_identical_demands_and_wrong_mode_observations_fail_before_resume() {
+    use portia_runtime::{
+        drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
+        EpistemicDomainEnv, RecordedEffectReply,
+    };
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    let mut worker = ScriptedWorker::new(policy.clone());
+    for (mode, payload) in [
+        (Mode::Read, "SELECT id FROM accounts;"),
+        (Mode::Ask, "Which account?"),
+        (Mode::Write, "UPDATE accounts SET v = 1;"),
+        (Mode::Read, "SELECT id FROM accounts;"),
+        (Mode::Ask, "Which account?"),
+        (Mode::Result, r#"{"rows":[],"summary":"done"}"#),
+    ] {
+        worker.push_turn(mode, "Check.", payload, false);
+    }
+    let env = MockDomainEnv {
+        catalog_probed: true,
+        yolo: true,
+        ..Default::default()
+    };
+    let cfg = EpisodeConfig {
+        base_ui_turn_index: 10,
+        max_turns: 6,
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+        ..Default::default()
+    };
+    let prompt = partition_user_prompt_prefill_spans(
+        "Update.",
+        cfg.reset_policy.initial_kv_disposition(),
+        &policy,
+    )
+    .remove(0);
+    let initial = EpisodeStep::begin_with_bank_resolution(
+        env,
+        portia_core::machine::PrefillDemand {
+            requested_bank: prompt.requested_bank,
+            resolved_bank: prompt.resolved_bank,
+            pen: PenOwner::HarnessPen,
+            chunk: prompt.chunk,
+            token_batches: vec![],
+            kv_disposition: prompt.kv_disposition,
+        },
+        cfg,
+        policy,
+    )
+    .unwrap();
+    let mut tape = EpisodeReplayTape::new();
+    drive_episode_sync(
+        initial.clone(),
+        &mut worker,
+        |mut env, req| {
+            let observation = env.execute_action(&req.completed_turn.action, &mut |_| {
+                Ok(req.interrupt_reply.clone().unwrap())
+            });
+            Ok((env, observation))
+        },
+        |_, _| Ok(SessionInterruptReply::ClarifyAnswer("one".into())),
+        Some(&mut tape),
+    )
+    .unwrap();
+    replay_episode_from_tape(initial.clone(), &tape).unwrap();
+    let reads: Vec<_> = tape.0.iter().enumerate().filter_map(|(index, effect)| {
+        matches!(effect, RecordedEffectReply::ExecAction { observation, .. } if observation.mode == Mode::Read).then_some(index)
+    }).collect();
+    let asks: Vec<_> = tape
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(index, effect)| {
+            matches!(effect, RecordedEffectReply::SuspendedAsk { .. }).then_some(index)
+        })
+        .collect();
+    for (indices, message) in [
+        (&reads, "exec_action demand mismatch"),
+        (&asks, "suspended_ask demand mismatch"),
+    ] {
+        assert_eq!(indices.len(), 2);
+        let mut swapped = tape.clone();
+        swapped.0.swap(indices[0], indices[1]);
+        assert!(replay_episode_from_tape(initial.clone(), &swapped)
+            .unwrap_err()
+            .to_string()
+            .contains(message));
+    }
+    let result = tape
+        .0
+        .iter()
+        .find_map(|entry| {
+            if let RecordedEffectReply::ExecAction { observation, .. } = entry {
+                (observation.mode == Mode::Result).then(|| observation.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let RecordedEffectReply::ExecAction { observation, .. } = &mut tape.0[reads[0]] else {
+        unreachable!()
+    };
+    *observation = result;
+    assert!(replay_episode_from_tape(initial, &tape)
+        .unwrap_err()
+        .to_string()
+        .contains("observation mode mismatch"));
+}
+
 fn arb_mode() -> impl Strategy<Value = Mode> {
     prop_oneof![
         Just(Mode::Probe),

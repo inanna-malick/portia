@@ -169,12 +169,13 @@ pub(super) fn make_test_session_event(
                     "ev-test",
                     0,
                     tv,
-                    Vec::new(),
-                    Vec::new(),
+                    vec!["id".into()],
+                    (0..rows_affected)
+                        .map(|id| vec![serde_json::json!(id)])
+                        .collect(),
                     None,
                     wc,
-                )
-                .with_rows_affected(rows_affected),
+                ),
                 Mode::Write => DriverObservation::ok_write(
                     "ev-test",
                     0,

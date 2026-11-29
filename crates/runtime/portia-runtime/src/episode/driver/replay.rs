@@ -53,17 +53,51 @@ where
             (EpisodeStep::SpliceKvSlot { cont, .. }, RecordedEffectReply::SpliceKvSlot(r)) => {
                 cont.resume(r.clone())?
             }
-            (EpisodeStep::ExecAction { req, cont, .. }, RecordedEffectReply::ExecAction { witness, reply }) => {
+            (
+                EpisodeStep::ExecAction { req, cont, .. },
+                RecordedEffectReply::ExecAction {
+                    witness,
+                    env_state,
+                    observation,
+                },
+            ) => {
                 if let Some(expected) = witness {
-                    if *expected != ActionWitness::new(&req.completed_turn, req.interrupt_reply.as_ref())? {
+                    if !expected.matches(&req)? {
                         return Err(RuntimeError::invalid_transition(format!("exec_action demand mismatch at effect index {}", idx - 1)));
                     }
                 }
-                cont.resume(reply.clone())?
+                if observation.mode() != req.completed_turn.mode {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "exec_action observation mode mismatch at effect index {}",
+                        idx - 1
+                    )));
+                }
+                cont.resume(ExecActionReply {
+                    env_state: env_state.clone(),
+                    observation: observation.clone(),
+                })?
             }
-            (EpisodeStep::SuspendedAsk { widget, ask_payload, cont }, RecordedEffectReply::SuspendedAsk { widget: expected, prompt, reply }) => {
-                if widget != *expected || ask_payload != *prompt {
-                    return Err(RuntimeError::invalid_transition(format!("suspended_ask demand mismatch at effect index {}", idx - 1)));
+            (
+                EpisodeStep::SuspendedAsk {
+                    widget,
+                    ask_payload,
+                    cont,
+                },
+                RecordedEffectReply::SuspendedAsk {
+                    ui_turn_index,
+                    widget: expected,
+                    prompt,
+                    reply,
+                },
+            ) => {
+                if ui_turn_index.is_some_and(|index| index != cont.ui_turn_index)
+                    || widget != *expected
+                    || ask_payload != *prompt
+                {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "suspended_ask demand mismatch at effect index {}",
+                        idx - 1
+                    )));
                 }
                 cont.resume(reply.clone())?
             }

@@ -215,6 +215,92 @@ fn observation_rejects_cross_mode_fields_and_conflicting_read_witnesses() {
 }
 
 #[test]
+fn read_shape_counts_and_caps_hold_without_completeness() {
+    use crate::backend::SqlStreamLimitHit;
+    use serde_json::{from_value, json, to_value};
+
+    let read = |rows| {
+        DriverObservation::ok_read(
+            "read",
+            0,
+            BTreeMap::new(),
+            vec!["a".into(), "b".into()],
+            rows,
+            None,
+            WriteConfirmState::Ready,
+        )
+    };
+    let valid = read(vec![vec![json!(1), json!(2)]]);
+    for row in [vec![json!(1)], vec![json!(1), json!(2), json!(3)]] {
+        let mut wire = to_value(&valid).unwrap();
+        wire["rows"] = json!([row]);
+        assert!(from_value::<DriverObservation>(wire).is_err());
+        assert!(std::panic::catch_unwind(|| read(vec![row])).is_err());
+    }
+    let mut wire = to_value(&valid).unwrap();
+    wire.as_object_mut().unwrap().remove("read_completeness");
+    wire["rows_affected"] = json!(2);
+    assert!(from_value::<DriverObservation>(wire).is_err());
+
+    for (count, limit) in [(1, 2), (3, 2), (1, 0)] {
+        let read = read(vec![vec![json!(1), json!(2)]; count]);
+        let hit = SqlStreamLimitHit::MaxRows { limit };
+        let mut wire = to_value(&read).unwrap();
+        wire["execution_limit_hit"] = to_value(&hit).unwrap();
+        wire["read_completeness"] = to_value(crate::ReadonlyQueryOutcome::classify_completion(
+            count,
+            Some(&hit),
+        ))
+        .unwrap();
+        assert!(from_value::<DriverObservation>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("read_completeness");
+        assert!(from_value::<DriverObservation>(wire).is_err());
+        assert!(std::panic::catch_unwind(|| read.with_read_outcome(Some(hit), None)).is_err());
+    }
+}
+
+#[test]
+fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
+    let ask = DriverObservation::ok_terminal(
+        "ask",
+        Mode::Ask,
+        0,
+        BTreeMap::new(),
+        None,
+        WriteConfirmState::Ready,
+    );
+    let failed = DriverObservation::domain_err(
+        "ask",
+        Mode::Ask,
+        0,
+        BTreeMap::new(),
+        "failed",
+        None,
+        WriteConfirmState::Ready,
+    );
+    for invalid in [
+        failed,
+        ask.clone()
+            .with_ask_reply(Some(AskUserReply::Clarification {
+                clarification: "one".into(),
+            })),
+    ] {
+        let mut wire = serde_json::to_value(&invalid).unwrap();
+        wire["is_chat_continuation"] = true.into();
+        assert!(serde_json::from_value::<DriverObservation>(wire).is_err());
+        assert!(std::panic::catch_unwind(|| invalid.with_chat_continuation(true)).is_err());
+    }
+    let yielded = ask
+        .with_ask_reply(Some(AskUserReply::YieldedToUser))
+        .with_chat_continuation(true);
+    assert_eq!(
+        serde_json::from_value::<DriverObservation>(serde_json::to_value(&yielded).unwrap())
+            .unwrap(),
+        yielded
+    );
+}
+
+#[test]
 fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_summary() {
     assert_eq!(strip_markdown_code_fence("```sqlite\nSELECT 1;\n```"), "SELECT 1;");
     assert_eq!(strip_markdown_code_fence("```sql\nSELECT 1;\n```"), "SELECT 1;");

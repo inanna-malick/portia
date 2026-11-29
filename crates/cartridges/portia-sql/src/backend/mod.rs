@@ -293,23 +293,24 @@ where
     let limit_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
     let (started, deadline) = (Instant::now(), Instant::now() + budget.max_elapsed);
     let (mut rows_out, mut materialized_bytes) = (Vec::new(), 0usize);
-    loop {
+    let check_cancelled = || {
         if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
             if let Some(vm) = cancel_vm {
                 vm.store(true, Ordering::SeqCst);
             }
             return Err(ReadonlyQueryError::QueryCancelled);
         }
+        Ok(())
+    };
+    let elapsed_hit = || SqlStreamLimitHit::MaxElapsed {
+        limit_ms,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+    let limit_hit = loop {
+        check_cancelled()?;
         let now = Instant::now();
         if now >= deadline {
-            return Ok((
-                columns,
-                rows_out,
-                Some(SqlStreamLimitHit::MaxElapsed {
-                    limit_ms,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                }),
-            ));
+            break Some(elapsed_hit());
         }
         let rem = deadline.saturating_duration_since(now);
         let slice = if cancel_flag.is_some() {
@@ -320,60 +321,39 @@ where
         let Ok(next_item) = tokio::time::timeout(slice, stream.next()).await else {
             continue;
         };
-        let Some(row_res) = next_item else { break };
+        let Some(row_res) = next_item else { break None };
         let row = match row_res {
             Ok(r) => r,
-            Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
-                return Err(ReadonlyQueryError::QueryCancelled);
+            Err(e) => {
+                check_cancelled()?;
+                if is_server_timeout(&e) {
+                    break Some(elapsed_hit());
+                }
+                return Err(ReadonlyQueryError::Database(e));
             }
-            Err(e) if is_server_timeout(&e) => {
-                return Ok((
-                    columns,
-                    rows_out,
-                    Some(SqlStreamLimitHit::MaxElapsed {
-                        limit_ms,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    }),
-                ));
-            }
-            Err(e) => return Err(ReadonlyQueryError::Database(e)),
         };
         if started.elapsed() > budget.max_elapsed {
-            return Ok((
-                columns,
-                rows_out,
-                Some(SqlStreamLimitHit::MaxElapsed {
-                    limit_ms,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                }),
-            ));
+            break Some(elapsed_hit());
         }
         if rows_out.len() >= budget.max_materialized_rows {
-            return Ok((
-                columns,
-                rows_out,
-                Some(SqlStreamLimitHit::MaxRows {
-                    limit: budget.max_materialized_rows,
-                }),
-            ));
+            break Some(SqlStreamLimitHit::MaxRows {
+                limit: budget.max_materialized_rows,
+            });
         }
         let (vals, row_bytes) =
             decode_row(row).map_err(|e| ReadonlyQueryError::Internal(format!("{e:#}")))?;
         let next_bytes = materialized_bytes.saturating_add(row_bytes);
         if next_bytes > budget.max_materialized_bytes {
-            return Ok((
-                columns,
-                rows_out,
-                Some(SqlStreamLimitHit::MaxBytes {
-                    limit_bytes: budget.max_materialized_bytes,
-                    materialized_bytes: next_bytes,
-                }),
-            ));
+            break Some(SqlStreamLimitHit::MaxBytes {
+                limit_bytes: budget.max_materialized_bytes,
+                materialized_bytes: next_bytes,
+            });
         }
         materialized_bytes = next_bytes;
         rows_out.push(vals);
-    }
-    Ok((columns, rows_out, None))
+    };
+    check_cancelled()?;
+    Ok((columns, rows_out, limit_hit))
 }
 
 pub use crate::engine::QualifiedTableRef;

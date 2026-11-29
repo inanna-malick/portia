@@ -16,7 +16,8 @@ use portia_nursery::procedural_sql::{
     ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus, StepDriverEffect,
     StepHarvestRole, WriteResolution,
 };
-use portia_runtime::{emit_replay_spans_for_episode, EpisodeWireSpan, SessionEvent};
+use portia_runtime::wire::{emit_replay_spans_for_episode_with_policy, FinalAskReplayPolicy};
+use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use std::path::PathBuf;
 
@@ -240,18 +241,13 @@ pub(super) fn emit_completed_room_replay_spans(
     events: &[SessionEvent<DriverObservation>],
     bank_policy: &BankResolutionPolicy,
 ) -> Result<Vec<EpisodeWireSpan>> {
-    let mut normalized = events.to_vec();
-    if let Some(last) = normalized.last_mut() {
-        if last.mode == Mode::Ask && !last.observation.is_chat_continuation {
-            last.observation = last.observation.clone().with_chat_continuation(true);
-        }
-    }
-    Ok(emit_replay_spans_for_episode(
+    Ok(emit_replay_spans_for_episode_with_policy(
         wave_index,
         user_prompt,
         disp,
-        &normalized,
+        events,
         bank_policy,
+        FinalAskReplayPolicy::OmitCompletedRoomReply,
     )?)
 }
 

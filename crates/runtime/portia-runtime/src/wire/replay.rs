@@ -99,6 +99,12 @@ pub fn emit_replay_spans_for_completed_turn(
     emit_replay_spans_for_turn(turn_index, turn.mode, &turn.plan, &turn.payload, bank_policy)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAskReplayPolicy {
+    FollowObservation,
+    OmitCompletedRoomReply,
+}
+
 /// Emit the full multi-turn replay span sequence (user prompt segments + 4 assistant spans per
 /// turn + `<tool_response>` spans on non-yielding turns) for `beam_tree` or warm-session replay.
 pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
@@ -107,6 +113,24 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
     initial_disposition: KvPrefillDisposition,
     events: &[SessionEvent<Obs>],
     bank_policy: &BankResolutionPolicy,
+) -> Result<Vec<EpisodeWireSpan>> {
+    emit_replay_spans_for_episode_with_policy(
+        base_turn_index,
+        user_prompt,
+        initial_disposition,
+        events,
+        bank_policy,
+        FinalAskReplayPolicy::FollowObservation,
+    )
+}
+
+pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
+    base_turn_index: usize,
+    user_prompt: &str,
+    initial_disposition: KvPrefillDisposition,
+    events: &[SessionEvent<Obs>],
+    bank_policy: &BankResolutionPolicy,
+    final_ask: FinalAskReplayPolicy,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =
         partition_user_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy);
@@ -141,7 +165,9 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
         let is_last = idx + 1 == events.len();
         let yielded_without_obs = is_last
             && (matches!(ev.mode, Mode::Result | Mode::Abstain)
-                || ev.observation.is_chat_continuation());
+                || ev.observation.is_chat_continuation()
+                || (ev.mode == Mode::Ask
+                    && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {
             let obs_chunk = ev
                 .observation

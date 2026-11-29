@@ -1,8 +1,8 @@
 use crate::{
-    delete_prev_word, delete_to_line_start, export_observation_to_path, format_observation_csv,
-    parse_repl_command, parse_row_display_limit_arg, render_two_pane_tui_frame, ComposerBuffer,
-    ExportFormat, InteractionItem, PortiaTuiApp, PromptHistory, ReplCommand, SidebarMode,
-    TwoPaneTuiState, UiToWorkerMsg, WorkerToUiEvent,
+    delete_prev_word, delete_to_line_start, export_observation_to_path, parse_repl_command,
+    parse_row_display_limit_arg, render_two_pane_tui_frame, ComposerBuffer, ExportFormat,
+    InteractionItem, PortiaTuiApp, PromptHistory, ReplCommand, SidebarMode, TwoPaneTuiState,
+    UiToWorkerMsg, WorkerToUiEvent,
 };
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
@@ -216,8 +216,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
         ],
         ObservationOperation::from_wire_str("SELECT"),
         WriteConfirmState::Ready,
-    )
-    .with_rows_affected(0);
+    );
     state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
         observation: obs,
@@ -250,20 +249,6 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
     let _ = std::fs::remove_file(csv_path);
     let _ = std::fs::remove_file(json_path);
 
-    let anon_obs = DriverObservation::ok_read(
-        "ev-anon",
-        1,
-        BTreeMap::new(),
-        Vec::new(),
-        vec![vec![serde_json::Value::Null, json!("a\nb")]],
-        ObservationOperation::from_wire_str("read_only"),
-        WriteConfirmState::Ready,
-    )
-    .with_rows_affected(0);
-    assert_eq!(
-        format_observation_csv(&anon_obs),
-        "col_1,col_2\n,\"a\nb\"\n"
-    );
 }
 
 #[test]

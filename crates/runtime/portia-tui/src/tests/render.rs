@@ -315,7 +315,7 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
                     json!("Cleared"),
                 ],
             ],
-            0,
+            2,
             "read_only",
             WriteConfirmState::Ready,
         ),
@@ -447,7 +447,7 @@ fn read_completeness_surfaces_aborted_before_first_row_and_truncated_after_rows(
         BTreeMap::new(),
         vec!["entry_id".to_string(), "status".to_string()],
         vec![vec![json!(1), json!("OPEN")], vec![json!(2), json!("HOLD")]],
-        0,
+        2,
         "read_only",
         WriteConfirmState::Ready,
     );

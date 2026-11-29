@@ -40,10 +40,12 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     ExecAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness: Option<ActionWitness>,
-        #[serde(flatten)]
-        reply: ExecActionReply<Obs, EnvState>,
+        env_state: EnvState,
+        observation: Obs,
     },
     SuspendedAsk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_turn_index: Option<usize>,
         widget: AskWidgetKind,
         prompt: String,
         reply: SessionInterruptReply,
@@ -54,18 +56,34 @@ pub enum RecordedEffectReply<Obs, EnvState> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionWitness {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_turn_index: Option<usize>,
     mode: serde_json::Value,
     action: serde_json::Value,
     interrupt_reply: Option<SessionInterruptReply>,
 }
 
 impl ActionWitness {
-    fn new<P: WireProtocol>(turn: &CompletedRelayTurn<P>, interrupt: Option<&SessionInterruptReply>) -> Result<Self> {
+    fn new<P: WireProtocol>(
+        ui_turn_index: usize,
+        turn: &CompletedRelayTurn<P>,
+        interrupt: Option<&SessionInterruptReply>,
+    ) -> Result<Self> {
         Ok(Self {
+            ui_turn_index: Some(ui_turn_index),
             mode: serde_json::to_value(turn.mode)?,
             action: serde_json::to_value(&turn.action)?,
             interrupt_reply: interrupt.cloned(),
         })
+    }
+
+    fn matches<P: WireProtocol>(&self, req: &ExecActionDemand<P>) -> Result<bool> {
+        Ok(self
+            .ui_turn_index
+            .is_none_or(|index| index == req.ui_turn_index)
+            && self.mode == serde_json::to_value(req.completed_turn.mode)?
+            && self.action == serde_json::to_value(&req.completed_turn.action)?
+            && self.interrupt_reply == req.interrupt_reply)
     }
 }
 
@@ -78,13 +96,15 @@ pub struct EpisodeReplayTape<Obs, EnvState>(pub Vec<RecordedEffectReply<Obs, Env
 impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
     pub fn record_exec_action<P: WireProtocol>(
         &mut self,
+        ui_turn_index: usize,
         turn: &CompletedRelayTurn<P>,
         interrupt: Option<&SessionInterruptReply>,
         reply: ExecActionReply<Obs, EnvState>,
     ) -> Result<()> {
         self.0.push(RecordedEffectReply::ExecAction {
-            witness: Some(ActionWitness::new(turn, interrupt)?),
-            reply,
+            witness: Some(ActionWitness::new(ui_turn_index, turn, interrupt)?),
+            env_state: reply.env_state,
+            observation: reply.observation,
         });
         Ok(())
     }

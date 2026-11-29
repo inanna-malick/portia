@@ -6,8 +6,9 @@ mod sanitize;
 mod spans;
 
 pub use replay::{
-    emit_replay_spans_for_completed_turn, emit_replay_spans_for_episode, emit_replay_spans_for_turn,
-    fast_forward_turn_in_env, replay_wire_spans_into_worker,
+    emit_replay_spans_for_completed_turn, emit_replay_spans_for_episode,
+    emit_replay_spans_for_episode_with_policy, emit_replay_spans_for_turn,
+    fast_forward_turn_in_env, replay_wire_spans_into_worker, FinalAskReplayPolicy,
 };
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};

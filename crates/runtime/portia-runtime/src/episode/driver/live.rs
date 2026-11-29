@@ -130,7 +130,12 @@ where
                     observation,
                 };
                 if let Some(t) = tape.as_deref_mut() {
-                    t.record_exec_action(&req.completed_turn, req.interrupt_reply.as_ref(), reply.clone())?;
+                    t.record_exec_action(
+                        req.ui_turn_index,
+                        &req.completed_turn,
+                        req.interrupt_reply.as_ref(),
+                        reply.clone(),
+                    )?;
                 }
                 cur = cont.resume(reply)?;
             }
@@ -141,7 +146,12 @@ where
             } => {
                 let reply = ask_handler(&widget, &ask_payload)?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::SuspendedAsk { widget, prompt: ask_payload, reply: reply.clone() });
+                    t.0.push(RecordedEffectReply::SuspendedAsk {
+                        ui_turn_index: Some(cont.ui_turn_index),
+                        widget,
+                        prompt: ask_payload,
+                        reply: reply.clone(),
+                    });
                 }
                 cur = cont.resume(reply)?;
             }
@@ -289,7 +299,12 @@ where
                     observation,
                 };
                 if let Some(t) = tape.as_deref_mut() {
-                    t.record_exec_action(&req.completed_turn, req.interrupt_reply.as_ref(), reply.clone())?;
+                    t.record_exec_action(
+                        req.ui_turn_index,
+                        &req.completed_turn,
+                        req.interrupt_reply.as_ref(),
+                        reply.clone(),
+                    )?;
                 }
                 cur = cont.resume(reply)?;
             }
@@ -300,7 +315,12 @@ where
             } => {
                 let reply = if let Some(t) = tape.as_deref_mut() {
                     let reply = ask_fn(widget.clone(), ask_payload.clone()).await?;
-                    t.0.push(RecordedEffectReply::SuspendedAsk { widget, prompt: ask_payload, reply: reply.clone() });
+                    t.0.push(RecordedEffectReply::SuspendedAsk {
+                        ui_turn_index: Some(cont.ui_turn_index),
+                        widget,
+                        prompt: ask_payload,
+                        reply: reply.clone(),
+                    });
                     reply
                 } else {
                     ask_fn(widget, ask_payload).await?
