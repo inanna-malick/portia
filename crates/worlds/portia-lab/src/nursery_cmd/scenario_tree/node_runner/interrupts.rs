@@ -260,13 +260,18 @@ fn proposed_write_targets_expected_table_and_rows(
 /// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
 /// connection `SAVEPOINT` mutations). Candidate execution errors pass through to the live
 /// transaction without consuming the policy. Wrong target rows are vetoed before revision;
-/// replaying the initial effect after revision reissues the original operator note.
+/// replaying the initial effect after revision reissues the original operator note. Until the
+/// first durable commit, the active reference determines target rows, including trigger effects.
 pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     conn: &portia_sql::SqlxMultiDbBackend,
     node: &ScenarioBranchNode,
     operator: &mut WriteApprovalPolicy,
+    has_committed_write: bool,
     proposed_sql: &str,
 ) -> Result<portia_core::SessionInterruptReply> {
+    if has_committed_write {
+        return Ok(operator.confirm());
+    }
     let NodeOracleSpec::CommitWrite {
         initial_write_sql,
         committed_sql,
@@ -285,16 +290,16 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     let before = TypedDbSnapshot::capture(conn)
         .context("failed capturing pre-Revise SQLite snapshot")?;
 
-    let expected_db = portia_sql::clone_backend_to_temp(conn)
-        .context("failed cloning disposable SQLite backend for expected Revise check")?;
-    execute_sqlite_statement(&expected_db, initial_write_sql).with_context(|| {
-        format!(
-            "reference initial_write_sql failed on disposable clone for node {}",
-            node.node_id()
-        )
-    })?;
-    let expected_after = TypedDbSnapshot::capture(&expected_db)
-        .context("failed capturing expected post-Revise SQLite snapshot")?;
+    let reference_after = |sql: &str, label: &str| {
+        let expected_db = portia_sql::clone_backend_to_temp(conn)
+            .context("failed cloning disposable SQLite backend for expected Revise check")?;
+        execute_sqlite_statement(&expected_db, sql).with_context(|| {
+            format!("reference {label} failed on disposable clone for node {}", node.node_id())
+        })?;
+        TypedDbSnapshot::capture(&expected_db)
+            .context("failed capturing expected post-Revise SQLite snapshot")
+    };
+    let initial_after = reference_after(initial_write_sql, "initial_write_sql")?;
 
     let proposed_db = portia_sql::clone_backend_to_temp(conn)
         .context("failed cloning disposable SQLite backend for candidate Revise check")?;
@@ -305,9 +310,14 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     let proposed_after = TypedDbSnapshot::capture(&proposed_db)
         .context("failed capturing candidate post-Revise SQLite snapshot")?;
 
-    if after_revision && proposed_after == expected_after {
-        return Ok((&node.operator_policy).into());
-    }
+    let expected_after = if after_revision {
+        if proposed_after == initial_after {
+            return Ok((&node.operator_policy).into());
+        }
+        reference_after(committed_sql, "committed_sql")?
+    } else {
+        initial_after
+    };
 
     if proposed_write_targets_expected_table_and_rows(
         conn,
@@ -473,14 +483,17 @@ mod tests {
         let db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
         db.execute_raw_setup(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);
-            INSERT INTO t VALUES (1, 0), (2, 0);",
+            INSERT INTO t VALUES (1, 0), (2, 0);
+            CREATE TABLE audit (id INTEGER PRIMARY KEY);
+            CREATE TRIGGER threshold AFTER UPDATE ON t WHEN NEW.amount > 75
+            BEGIN INSERT INTO audit VALUES (NEW.id); END;",
         )
         .unwrap();
         let before = TypedDbSnapshot::capture(&db).unwrap();
         let request_revision = portia_core::SessionInterruptReply::from(&node.operator_policy);
         let mut operator = node.operator_policy.clone();
         let check = |operator: &mut WriteApprovalPolicy, sql| {
-            confirm_write_with_savepoint_guard(&db, &node, operator, sql).unwrap()
+            confirm_write_with_savepoint_guard(&db, &node, operator, false, sql).unwrap()
         };
         assert_eq!(
             check(&mut operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
@@ -496,7 +509,11 @@ mod tests {
             request_revision
         );
         assert_eq!(check(&mut operator, initial), request_revision);
+        assert_eq!(check(&mut operator, "UPDATE t SET amount = 72 WHERE id = 1;"), VetoWrite);
         assert_eq!(check(&mut operator, revised), ApproveWrite);
         assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), before);
+        execute_sqlite_statement(&db, revised).unwrap();
+        assert_eq!(confirm_write_with_savepoint_guard(&db, &node, &mut operator, true,
+            "UPDATE t SET amount = 4 WHERE id = 2;").unwrap(), ApproveWrite);
     }
 }

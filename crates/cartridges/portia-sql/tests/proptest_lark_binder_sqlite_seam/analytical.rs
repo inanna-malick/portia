@@ -183,6 +183,9 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT acct_id, COUNT(*), ROW_NUMBER() OVER (ORDER BY acct_id) FROM events GROUP BY acct_id;",
             "SELECT acct_id, ROW_NUMBER() OVER (ORDER BY acct_id), SUM(delta) FROM events GROUP BY acct_id;",
             "SELECT DATE('2024-02-29'), DATETIME('2024-02-29'), STRFTIME('%Y', '2024-02-29'), JSON_EXTRACT('{\"k\":7}', '$.k') FROM events;",
+            "SELECT ev_id FROM events WHERE EXISTS (SELECT ev_id, acct_id FROM events);",
+            "SELECT ev_id FROM events WHERE EXISTS (SELECT * FROM events);",
+            "SELECT ev_id FROM events WHERE ev_id IN (SELECT MAX(ev_id) FROM events);",
         ] {
             assert!(accepts(sql), "{tier:?}: {sql}");
             assert!(matches!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
@@ -190,6 +193,9 @@ fn analytical_read_projections_bind_and_execute() {
         }
         for sql in [
             "SELECT ROW_NUMBER() OVER () FROM events;",
+            "SELECT ev_id FROM events WHERE ev_id IN (SELECT * FROM events);",
+            "SELECT ev_id FROM events WHERE ev_id NOT IN (SELECT events.* FROM events);",
+            "SELECT ev_id FROM events WHERE ev_id IN (SELECT ev_id, acct_id FROM events);",
             "SELECT RANK() OVER (PARTITION BY acct_id) FROM events;",
             "SELECT delta FROM events WHERE RANK() OVER (ORDER BY ev_id) = 1;",
             "SELECT delta FROM events GROUP BY RANK() OVER (ORDER BY ev_id);",
@@ -573,6 +579,8 @@ fn analytical_correlated_subqueries_and_using_return_expected_rows() {
     );
     for (sql, id) in [
         ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", 2),
+        ("SELECT p.id FROM parent p WHERE (NOT EXISTS (SELECT j.* FROM junction j WHERE j.pid = p.id));", 2),
+        ("SELECT p.id FROM parent p GROUP BY p.id HAVING COUNT(*) > 0 AND (EXISTS (SELECT j.id, j.pid FROM junction j WHERE j.pid = p.id));", 1),
         ("SELECT p.id FROM parent p WHERE p.kind > 0 AND EXISTS (SELECT j.id FROM junction AS j WHERE j.pid = p.id);", 1),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 2),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j JOIN parent q USING (id, kind) JOIN parent r ON r.id = q.id WHERE j.pid = p.id);", 1),

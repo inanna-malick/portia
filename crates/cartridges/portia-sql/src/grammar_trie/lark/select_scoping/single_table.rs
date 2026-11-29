@@ -119,7 +119,7 @@ pub(super) fn emit_single_table_select_rules(
             let p_sc = format!("s{i}_sc_");
             let typing = rspec.scoped_typing(dialect);
             let tbl = &rspec.tbl_term_name;
-            emit_full_scoped_select_exprs(out, &p, &p_sc, &typing, &format!("{tbl} \".\" \"*\""));
+            emit_full_scoped_select_exprs(out, &p, &p_sc, &typing, &format!("{tbl} \".\" \"*\""), None);
             emit_from_tails_ord_and_core(
                 out,
                 &p,

@@ -410,12 +410,13 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     let mut op_wrong = rev_node.operator_policy.clone();
     let veto_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, "DELETE FROM unrelated_rows;").unwrap();
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, false, "DELETE FROM unrelated_rows;").unwrap();
     assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
     let execution_error_reply = confirm_write_with_savepoint_guard(
         &sp_db,
         &rev_node,
         &mut op_wrong,
+        false,
         "UPDATE nonexistent_tbl SET nope = 1;",
     )
     .unwrap();
@@ -430,7 +431,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     let mut op_right = rev_node.operator_policy.clone();
     let rev_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, initial_write_sql)
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, false, initial_write_sql)
             .unwrap();
     assert!(matches!(
         rev_reply,
@@ -457,6 +458,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
             &sp_db,
             &broken_oracle_node,
             &mut op_broken,
+            false,
             "SELECT 1;"
         )
         .is_err(),

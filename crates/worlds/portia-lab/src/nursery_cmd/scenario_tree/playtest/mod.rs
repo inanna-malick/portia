@@ -502,6 +502,7 @@ pub fn step_playtest_session_with_options<'a>(
                         driver.backend(),
                         &node,
                         &mut op_policy,
+                        driver.task_epistemic_phase().has_committed_write,
                         payload,
                     )?)
                 } else {

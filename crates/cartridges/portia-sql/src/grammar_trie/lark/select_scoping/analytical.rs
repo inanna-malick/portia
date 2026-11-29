@@ -5,9 +5,14 @@ use std::fmt::Write as _;
 use super::super::numeric_exprs::emit_subquery_comparison;
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
 use super::mealy_heads::{emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
-use super::{CompiledReadRelationSpec, ScopedColumnTyping};
+use super::{CompiledReadRelationSpec, ScopedColumnTyping, TableSchema};
 
-pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledReadRelationSpec]) {
+pub(super) fn emit_analytical_select(
+    out: &mut String,
+    relations: &[CompiledReadRelationSpec],
+    schemas: &[&TableSchema],
+    has_catalog_columns: bool,
+) {
     for (family, scalar, column) in [
         ("anal_", "anal_sc_", "anal_col"),
         ("physical_", "physical_sc_", "physical_col"),
@@ -17,7 +22,10 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
             text_col_ref_rhs: Some(column.into()),
             ..Default::default()
         };
-        emit_full_scoped_select_exprs(out, family, scalar, &typing, "any_name \".\" \"*\"");
+        emit_full_scoped_select_exprs(
+            out, family, scalar, &typing, "any_name \".\" \"*\"",
+            has_catalog_columns.then_some("anal_inner_test"),
+        );
     }
     let order_typing = ScopedColumnTyping {
         non_num_col_ref_rhs: Some("output_name".into()),
@@ -32,10 +40,6 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
         "anal_col: any_name ( \".\" any_name )?\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
-        "anal_inner_test: K_NOT? EXISTS_OPEN anal_inner_stmt \")\" | physical_col IN_OP \"(\" anal_inner_stmt \")\"\n",
-        "anal_inner_stmt: K_SELECT ( K_DISTINCT | K_ALL )? ( anal_inner_value | \"*\" ) K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
-        "anal_inner_source: anal_base_rel | anal_inner_source JOIN_OP anal_base_rel ( K_ON anal_inner_pred | anal_using )\n",
-        "anal_inner_pred: K_NOT? anal_inner_cmp ( ( K_AND | K_OR ) K_NOT? anal_inner_cmp )*\n",
         "anal_body_rel: (table_name | IDENTIFIER) anal_alias?\n",
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_def_aggregate: anal_agg_proj_expr K_AS any_name\n",
@@ -43,13 +47,19 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
         "output_name: any_name ( \".\" column_name )?\n",
         "physical_order_key: output_ord_expr ( K_ASC | K_DESC )?\n",
     ));
-    emit_subquery_comparison(
-        out,
-        "anal_inner_cmp",
-        "",
-        "anal_inner_value",
-        "anal_inner_value",
-    );
+    if has_catalog_columns {
+        out.push_str(concat!(
+            "anal_inner_test: EXISTS_OPEN anal_inner_exists \")\" | physical_col IN_OP \"(\" anal_inner_scalar \")\"\n",
+            "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
+            "anal_inner_scalar: anal_inner_head anal_inner_value anal_inner_from\n",
+            "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
+            "anal_inner_item: anal_inner_value | \"*\" | any_name \".\" \"*\"\n",
+            "anal_inner_from: K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
+            "anal_inner_source: anal_base_rel | anal_inner_source JOIN_OP anal_base_rel ( K_ON anal_inner_pred | anal_using )\n",
+            "anal_inner_pred: K_NOT? anal_inner_cmp ( ( K_AND | K_OR ) K_NOT? anal_inner_cmp )*\n",
+        ));
+        emit_subquery_comparison(out, "anal_inner_cmp", "", "anal_inner_value", "anal_inner_value");
+    }
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
         .iter()
         .map(|keyword| format!("{keyword:?}"))
@@ -59,6 +69,20 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
         out,
         "IMPLICIT_ALIAS: /[ \\n]+/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
     );
+    let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
+    if wildcard_seen {
+        let seen_names = relations
+            .iter()
+            .filter(|rel| rel.unscoped_wildcard_seen)
+            .map(|rel| schemas[rel.schema_idx].table_name.as_str())
+            .filter(|name| !name.is_empty() && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'))
+            .collect::<Vec<_>>();
+        out.push_str("ANAL_UNSEEN_NAME: IDENTIFIER");
+        if !seen_names.is_empty() {
+            let _ = write!(out, " & ~/(?i-u:{})/", seen_names.join("|"));
+        }
+        out.push('\n');
+    }
     for (scope, relation) in [
         ("base", "anal_base_rel"),
         ("body", "anal_body_rel"),
@@ -67,9 +91,9 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
     ] {
         let prefix = format!("anal_{scope}_");
         let family = if scope == "base" { "physical" } else { "anal" };
-        let predicate = format!("{prefix}pred");
-        let _ = writeln!(out, "{predicate}: {family}_sc_expr | ( {family}_sc_expr ( K_AND | K_OR ) )? anal_inner_test ( ( K_AND | K_OR ) ( anal_inner_test | {family}_sc_expr ) )*");
-        let joined = format!("{relation} ( K_ON {predicate} | anal_using )");
+        let predicate = format!("{family}_sc_expr");
+        let using = if has_catalog_columns { " | anal_using" } else { "" };
+        let joined = format!("{relation} ( K_ON {predicate}{using} )");
         let filter = format!("K_WHERE {predicate}");
         let (group_key, order_key) = if scope == "base" {
             ("physical_group_key", "physical_order_key")
@@ -106,12 +130,15 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
         } else {
             ("anal_sc_res_col", "anal_agg_res_col", "anal_res_col")
         };
-        if scope == "base" && relations.iter().any(|rel| rel.unscoped_wildcard_seen) {
-            let unseen = relations
+        if matches!(scope, "base" | "body") && wildcard_seen {
+            let mut unseen = relations
                 .iter()
                 .filter(|rel| !rel.unscoped_wildcard_seen)
                 .map(|rel| rel.tbl_term_name.as_str())
                 .collect::<Vec<_>>();
+            if scope == "body" {
+                unseen.push("ANAL_UNSEEN_NAME");
+            }
             let _ = write!(out, "{prefix}wild_from: K_FROM {relation} ( JOIN_OP {prefix}joins ({post_join})? | {filter} ({group})? {prefix}end | {group} {prefix}end )");
             if !unseen.is_empty() {
                 let _ = write!(
@@ -125,7 +152,7 @@ pub(super) fn emit_analytical_select(out: &mut String, relations: &[CompiledRead
                 out,
                 &format!("{prefix}stmt"),
                 &prefix,
-                "physical_sc_select_value col_alias_opt",
+                &format!("{family}_sc_select_value col_alias_opt"),
                 "( \"*\" | any_name \".\" \"*\" )",
                 aggregate,
                 mixed,

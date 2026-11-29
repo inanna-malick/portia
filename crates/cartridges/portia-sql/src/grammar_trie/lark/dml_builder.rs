@@ -818,7 +818,8 @@ pub(super) fn assemble_specialized_portable_lark(
         "SCHEMA_COLUMN_IDENT",
         dialect,
     );
-    let column_rhs = if col_term_def.is_some() {
+    let has_catalog_columns = col_term_def.is_some();
+    let column_rhs = if has_catalog_columns {
         "SCHEMA_COLUMN_IDENT"
     } else {
         "any_name"
@@ -878,6 +879,7 @@ pub(super) fn assemble_specialized_portable_lark(
             required_unread_tables,
         },
         mode == Mode::Read && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
+        has_catalog_columns,
     );
     emit_typed_expr_rules(
         &mut out,

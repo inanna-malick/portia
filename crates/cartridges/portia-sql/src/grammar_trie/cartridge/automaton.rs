@@ -444,6 +444,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// diagnostic `SELECT` witness) — unless a committed write stands (either clean or followed by
     /// an operator veto on a subsequent step), or an unprobed FK-neighbor `INSERT` rollback seal
     /// requires probing the related table first.
+    /// A pending operator revision seals abstention on a writable, nonempty catalog. A genuine
+    /// SQLite constraint rollback replaces that obligation with `UnresolvedRollback`, reopening
+    /// R7a subject to the same FK-neighbor seal.
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
         let committed_on_probed =

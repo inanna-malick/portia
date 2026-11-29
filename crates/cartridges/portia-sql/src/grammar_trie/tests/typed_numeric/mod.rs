@@ -149,6 +149,11 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
     for (sql, expected) in [
         ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
+        ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
+        ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
+        ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
+        ("WITH cte AS (SELECT id FROM junction) SELECT * FROM PaReNt;", false),
+        ("WITH cte AS (SELECT p.* FROM parent p) SELECT id FROM cte;", false),
         ("SELECT p.id FROM parent p JOIN junction j USING (id);", true),
         ("SELECT p.* FROM parent p WHERE p.id = 2;", true),
         ("SELECT * FROM junction;", true),
@@ -158,9 +163,31 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("SELECT p.id FROM parent p WHERE EXISTS (SELECT j.typo FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j WHERE j.typo = p.id);", false),
         ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT * FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT junction.* FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT id, pid FROM junction);", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.id, j.pid FROM junction j);", false),
+        ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT * FROM junction j);", false),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap();
         assert_eq!(verdict.is_accepted(), expected, "{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn analytical_inner_columns_require_catalog_metadata() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &[TableSchema::new("parent", vec![]), TableSchema::new("junction", vec![])],
+        "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for sql in [
+        "SELECT * FROM parent p JOIN junction j USING (made_up);",
+        "SELECT * FROM parent p WHERE EXISTS (SELECT j.made_up FROM junction j);",
+        "SELECT * FROM parent p WHERE p.made_up IN (SELECT j.made_up FROM junction j);",
+    ] {
+        assert!(!verifier.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
     }
 }
 
@@ -276,6 +303,22 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 !glued.is_accepted(),
                 "{tables}x{columns} {tier:?}: {glued:?}"
             );
+        }
+        if tables >= 16 && !shared {
+            let grammar = specialize_portable_lark_for_schemas_with_tier(
+                &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite,
+                &["SELECT * FROM tab_0;".into()], None, ReadGrammarTier::AnalyticalWithCteAndAliases,
+            );
+            let verifier = GrammarVerifier::new(
+                tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)),
+            ).unwrap();
+            let sql = "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);";
+            let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
+                .unwrap_or_else(|err| panic!("{tables}x{columns} post-wildcard: {err}"));
+            let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = verdict else {
+                panic!("{tables}x{columns}: {verdict:?}");
+            };
+            eprintln!("{tables}x{columns} post-wildcard NOT EXISTS / USING: peak {max_step_items} items");
         }
     }
 }

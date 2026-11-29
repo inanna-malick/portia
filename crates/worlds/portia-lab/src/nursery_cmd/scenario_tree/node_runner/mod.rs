@@ -152,6 +152,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                         driver.backend(),
                         node,
                         &mut operator,
+                        driver.task_epistemic_phase().has_committed_write,
                         &sql,
                     )?;
                     if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {

@@ -365,6 +365,7 @@ pub(super) fn emit_select_scoping_rules(
     emit_full_select_scoping: bool,
     epoch_scope: EpochReadScope<'_>,
     analytical: bool,
+    has_catalog_columns: bool,
 ) -> QualifiedColumnRules {
     let (rel_specs, qual_rules) = epoch_anti_replay::compile_read_relation_specs(
         out,
@@ -413,6 +414,7 @@ pub(super) fn emit_select_scoping_rules(
     mealy_heads::emit_subquery(
         out,
         "",
+        "sc_select_value col_alias_opt",
         ["sc_result_column", "agg_res_col", "result_column"],
         [
             "subq_sc_expr",
@@ -431,6 +433,7 @@ pub(super) fn emit_select_scoping_rules(
         mealy_heads::emit_subquery(
             out,
             &prefix,
+            &format!("( {scalar}projection | {scalar}window ) col_alias_opt"),
             [
                 &format!("{prefix}sc_col"),
                 &format!("{prefix}agg_col"),
@@ -458,7 +461,7 @@ pub(super) fn emit_select_scoping_rules(
     }
 
     let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
-        analytical::emit_analytical_select(out, &rel_specs);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, has_catalog_columns);
         " | analytical_select"
     } else {
         ""

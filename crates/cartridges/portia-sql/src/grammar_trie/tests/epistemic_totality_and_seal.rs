@@ -546,12 +546,24 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Read, "SELECT order_id, amount FROM orders WHERE order_id = 10;", |_| unreachable!()).ok);
+    driver.set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites).unwrap();
+    let revision = driver.execute_turn(
+        Mode::Write,
+        "UPDATE orders SET amount = 5 WHERE order_id = 10;",
+        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "Set amount to -5 instead.".into() }),
+    );
+    assert!(revision.ok);
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::PendingOperatorRevise);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
     let r8c_err = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET amount = -5 WHERE order_id = 10;",
-        |_| unreachable!(),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!r8c_err.ok);
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::UnresolvedRollback);
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
+    driver.set_write_policy(portia_core::SessionWritePolicy::YoloWrites).unwrap();
     assert!(
         driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
         "R8c UPDATE CHECK violation must keep Mode::Write legal even while sibling tables are unprobed"
