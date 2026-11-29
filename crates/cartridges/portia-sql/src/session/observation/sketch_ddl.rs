@@ -302,12 +302,12 @@ pub fn render_show_tables_catalog_sql_paged(
             [&hint, &short_hint].into_iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
                 .map(|suffix| (row, size, suffix.clone()))
         };
-        let full = render_catalog_rows(&[schema]);
-        let (row, size, hint) = match fit(full, schema.relation_kind != RelationKind::View) {
+        let options = catalog_row_options(schema, schema.row_count);
+        let (row, size, hint) = match options.into_iter().find_map(|(line, _)| fit(line, schema.relation_kind != RelationKind::View)) {
             Some(entry) => entry,
             None if !names.is_empty() => break,
-            None => fit(format!("-- {} ({} rows; fk/pk metadata omitted due to wire budget)",
-                catalog_table_ident(&schema.table_name), schema.row_count), true)
+            None => (schema.relation_kind == RelationKind::BaseTable)
+                .then(|| fit(compact_base_row(schema, schema.row_count), true)).flatten()
                 .ok_or("SHOW TABLES entry exceeds the probe wire budget; narrow LIKE or OFFSET past this table")?,
         };
         used = size;
@@ -329,26 +329,37 @@ fn catalog_table_ident(name: &str) -> String {
     crate::TableName::escaped_probe_ident(name).unwrap_or_else(|| format_ddl_ident(name))
 }
 
-/// Match recorded catalog entries against schema identities, ignoring mutable count widths.
-/// The flag indicates whether the full key metadata (rather than a compact entry) was shown.
-pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<(&'a TableSchema, bool)> {
-    let entries: BTreeSet<_> = body.lines().filter_map(|line| line.strip_prefix("-- ")).collect();
+/// Schema evidence disclosed by one catalog line, not a DESCRIBE permission.
+pub struct WitnessedCatalogEntry<'a> {
+    pub schema: &'a TableSchema,
+    pub keys_visible: bool,
+    pub preview_columns: Vec<&'a str>,
+}
+
+fn compact_base_row(schema: &TableSchema, count: usize) -> String {
+    format!("-- {} ({count} rows; fk/pk metadata omitted due to wire budget)", catalog_table_ident(&schema.table_name))
+}
+
+/// Match only exact renderings, using the row count on the recorded wire, not today's count.
+pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<WitnessedCatalogEntry<'a>> {
+    let entries: BTreeSet<_> = body.lines().collect();
     let mut witnessed = Vec::new();
     for schema in schemas {
-        let ident = catalog_table_ident(&schema.table_name);
+        let ident = format!("-- {}", catalog_table_ident(&schema.table_name));
         if entries.contains(ident.as_str()) {
-            witnessed.push((schema, false));
+            witnessed.push(WitnessedCatalogEntry { schema, keys_visible: false, preview_columns: vec![] });
             continue;
         }
         let prefix = format!("{ident} (");
         let Some(entry) = entries.range(prefix.as_str()..).next().and_then(|line| line.strip_prefix(&prefix)) else { continue; };
-        let details = entry.trim_start_matches(|ch: char| ch.is_ascii_digit());
-        if details != entry && details == " rows; fk/pk metadata omitted due to wire budget)" {
-            witnessed.push((schema, false));
-        } else if (entry == "view)" || details != entry) && render_catalog_rows(&[schema])
-            .strip_prefix("-- ").and_then(|line| line.strip_prefix(&prefix))
-            .is_some_and(|actual| actual.trim_start_matches(|ch: char| ch.is_ascii_digit()) == details) {
-            witnessed.push((schema, true));
+        let count = if schema.relation_kind == RelationKind::View { 0 } else {
+            let Some(count) = entry.split_once(' ').and_then(|(count, _)| count.parse().ok()) else { continue; };
+            count
+        };
+        if let Some((_, preview_columns)) = catalog_row_options(schema, count).into_iter().find(|(row, _)| entries.contains(row.as_str())) {
+            witnessed.push(WitnessedCatalogEntry { schema, keys_visible: schema.relation_kind == RelationKind::BaseTable, preview_columns });
+        } else if schema.relation_kind == RelationKind::BaseTable && entries.contains(compact_base_row(schema, count).as_str()) {
+            witnessed.push(WitnessedCatalogEntry { schema, keys_visible: false, preview_columns: vec![] });
         }
     }
     witnessed
@@ -357,13 +368,17 @@ pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> 
 fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
     if sorted.is_empty() { return "-- (0 tables)".into(); }
 
-    let mut lines = Vec::with_capacity(sorted.len());
-    for sc in sorted {
-        let tname = catalog_table_ident(&sc.table_name);
-        if sc.relation_kind == RelationKind::View {
-            lines.push(catalog_line(&format!("-- {tname} (view)")));
-            continue;
-        }
+    sorted.iter().filter_map(|sc| catalog_row_options(sc, sc.row_count).into_iter().next())
+        .map(|(row, _)| row).collect::<Vec<_>>().join("\n")
+}
+
+const CATALOG_LINE_BUDGET: usize = 256;
+
+/// Most informative first. Both replay and pagination use the same finite set of row shapes.
+fn catalog_row_options(sc: &TableSchema, count: usize) -> Vec<(String, Vec<&str>)> {
+    let tname = catalog_table_ident(&sc.table_name);
+    let view = sc.relation_kind == RelationKind::View;
+    let prefix = if view { format!("-- {tname} (view") } else {
         let pk_cols = primary_key_names(sc);
         let pk_part = match pk_cols.as_slice() {
             [] => String::new(),
@@ -387,9 +402,30 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
                 .collect();
             format!(", fk: {}", edges.join(", "))
         };
-        lines.push(catalog_line(&format!("-- {tname} ({} rows{pk_part}{fk_part})", sc.row_count)));
+        catalog_line(&format!("-- {tname} ({count} rows{pk_part}{fk_part}"))
+    };
+    let mut options = Vec::with_capacity(2);
+    if prefix.len() < CATALOG_LINE_BUDGET {
+        let fk_columns: BTreeSet<_> = sc.foreign_keys.iter().map(|fk| fk.child_fk_column.as_str()).collect();
+        let columns: Vec<_> = sc.columns.iter().filter(|col| view || (!col.is_primary_key() && !fk_columns.contains(col.name.as_str())))
+            .map(|col| col.name.as_str()).collect();
+        let mut preview = format!("{prefix}, cols: ");
+        let mut best = None;
+        for (index, col) in columns.iter().enumerate() {
+            if index != 0 { preview.push_str(", "); }
+            preview.push_str(&catalog_table_ident(col));
+            let bytes = portia_core::sanitize_tool_response_text_for_wire(&preview).len();
+            if bytes + 1 > CATALOG_LINE_BUDGET { break; }
+            let remaining = columns.len() - index - 1;
+            let tail = if remaining == 0 { ")".into() } else if view { continue; } else { format!(", +{remaining} more)") };
+            if bytes + tail.len() <= CATALOG_LINE_BUDGET {
+                best = Some((format!("{preview}{tail}"), index + 1));
+            }
+        }
+        if let Some((row, shown)) = best { options.push((row, columns[..shown].to_vec())); }
     }
-    lines.join("\n")
+    options.push((format!("{prefix})"), vec![]));
+    options
 }
 
 fn sample_table_for_sketch(
@@ -484,7 +520,8 @@ pub fn render_describe_table_ddl_sketch(
     );
 
     for (col_idx, col) in schema.columns.iter().enumerate() {
-        let mut decl = format!("{} {}", format_ddl_ident(&col.name), col.col_type.as_str());
+        let name = format_ddl_ident(&col.name);
+        let mut decl = format!("{name} {}", col.col_type.as_str());
         if col.is_primary_key() && !composite_pk {
             decl.push_str(" PRIMARY KEY");
         } else if !col.nullable() {
@@ -493,7 +530,13 @@ pub fn render_describe_table_ddl_sketch(
         if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
             decl.push_str(" GENERATED ALWAYS AS IDENTITY");
         }
-        let sketch = summarize_column_sketch(col, col_idx, &sample_rows);
+        let mut sketch = summarize_column_sketch(col, col_idx, &sample_rows);
+        if composite_pk && col.is_primary_key() {
+            if let Some(index) = pk_cols.iter().position(|pk| pk == &name) {
+                let marker = format!("pk {}/{}", index + 1, pk_cols.len());
+                sketch = Some(match sketch { Some(stats) => format!("{marker}, {stats}"), None => marker });
+            }
+        }
         items.push((decl, sketch));
     }
 

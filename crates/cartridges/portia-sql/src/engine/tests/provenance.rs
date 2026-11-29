@@ -95,6 +95,9 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
         None
     );
 
+    assert_eq!(parse_normalized_probe_command_typed_for_dialect(
+        "DESCRIBE a; DESCRIBE b; describe \"A\", c;", SqlDialectKind::Sqlite).unwrap(),
+        Some(NormalizedProbeCommand::DescribeTables(vec!["a".into(), "b".into(), "c".into()])));
     for bad in [
         "SHOW;",
         "SHOW COLUMNS;",
@@ -104,7 +107,13 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
         "DESCRIBE order;",
         "DESCRIBE group;",
         "DESCRIBE a b;",
-        "DESCRIBE a; DESCRIBE b;",
+        "DESCRIBE a; DROP TABLE x;",
+        "DESCRIBE a; SELECT 1;",
+        "SHOW TABLES; DESCRIBE a;",
+        "DESCRIBE a; SHOW TABLES;",
+        "DESCRIBE a;; DESCRIBE b;",
+        "DESCRIBE a; DESCRIBE order;",
+        "DESCRIBE a, b; DESCRIBE c, d, a;",
     ] {
         assert!(
             parse_normalized_probe_command_typed_for_dialect(bad, SqlDialectKind::Sqlite).is_err(),

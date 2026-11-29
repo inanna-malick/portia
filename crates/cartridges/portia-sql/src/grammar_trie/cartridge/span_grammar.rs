@@ -77,12 +77,12 @@ pub fn compile_epistemic_span_grammar_with_tier(
                                 def_suffix,
                             )
                         } else {
-                            let max_extra = (unprobed.len() - 1).min(3);
+                            let max_extra = unprobed.len().min(crate::bound_sql::MAX_DESCRIBE_TABLES) - 1;
                             (
                                 format!(
-                                    "(\"DESCRIBE \" | \"describe \") probe_tbl ((\", \" | \",\") probe_tbl){{0,{max_extra}}}"
+                                    "(\"DESCRIBE \" | \"describe \") probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"
                                 ),
-                                format!("\nprobe_tbl: {table_rhs}{def_suffix}"),
+                                format!("\nprobe_next: \", \" | \",\" | /;[ \\n]*(DESCRIBE|describe) /\nprobe_tbl: {table_rhs}{def_suffix}"),
                             )
                         }
                     }

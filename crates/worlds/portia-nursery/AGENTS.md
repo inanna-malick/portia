@@ -4,7 +4,7 @@
 
 ---
 
-Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. `TraceSteps::Recorded` grades target-room tool observations just like ancestor receipts: an absent or aborted read supplies no rows. Only `TraceSteps::Synthetic` requests shadow execution without wire evidence. A recorded `SHOW TABLES` discloses only actual entries and their visible key metadata, never identifiers echoed in pagination hints.
+Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. `TraceSteps::Recorded` grades target-room tool observations just like ancestor receipts: an absent or aborted read supplies no rows. Only `TraceSteps::Synthetic` requests shadow execution without wire evidence. A recorded `SHOW TABLES` discloses only actual entries, visible key metadata, and the named columns of table/view previews (not omitted columns or DESCRIBE provenance), never identifiers echoed in pagination hints.
 
 `ScenarioBranchTree` is a session forest: roots have no parent and depth zero. IDs are dense; a child's parent precedes it and has depth one less. Deserialization validates the forest, and `lineage_to` checks the requested ancestry because callers can modify public nodes in memory.
 

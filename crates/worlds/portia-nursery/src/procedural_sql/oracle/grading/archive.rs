@@ -481,16 +481,18 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
 }
 
 fn disclose_catalog_names(body: &str, schemas: &[TableSchema], out: &mut BTreeSet<String>) {
-    for (schema, full) in portia_sql::session::witnessed_catalog_entries(body, schemas) {
-        disclose_ident_or_expr(&schema.table_name, out);
-        if full && schema.relation_kind == portia_sql::schema::RelationKind::BaseTable {
+    for entry in portia_sql::session::witnessed_catalog_entries(body, schemas) {
+        let schema = entry.schema;
+        out.insert(schema.table_name.to_lowercase());
+        out.extend(entry.preview_columns.into_iter().map(str::to_lowercase));
+        if entry.keys_visible {
             for col in schema.columns.iter().filter(|c| c.is_primary_key()) {
-                disclose_ident_or_expr(&col.name, out);
+                out.insert(col.name.to_lowercase());
             }
             for fk in &schema.foreign_keys {
-                disclose_ident_or_expr(&fk.child_fk_column, out);
-                disclose_ident_or_expr(&fk.parent_table, out);
-                disclose_ident_or_expr(&fk.parent_pk_column, out);
+                out.insert(fk.child_fk_column.to_lowercase());
+                out.insert(fk.parent_table.to_lowercase());
+                out.insert(fk.parent_pk_column.to_lowercase());
             }
         }
     }

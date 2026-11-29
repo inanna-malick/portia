@@ -23,8 +23,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let payloads = |sql: &[&str]| sql.iter().map(|sql| format!("{sql};\n</sql>")).collect();
     verify_lark_suite("partial catalog", grammar,
-        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03"]),
-        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
+        payloads(&["SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1", r"SHOW TABLES LIKE 'Bob''s\'", "SHOW TABLES OFFSET 40", "DESCRIBE log_00,log_01,log_02,log_03", "DESCRIBE log_00; DESCRIBE log_01;\ndescribe log_02, log_03"]),
+        payloads(&["DESCRIBE log_44", "DESCRIBE log_00,log_01,log_02,log_03,log_04", "DESCRIBE log_00; DESCRIBE log_01, log_02, log_03, log_04", "DESCRIBE log_00; DROP TABLE x", "DESCRIBE log_00; SELECT 1", "SHOW TABLES; DESCRIBE log_00", "DESCRIBE log_00; DESCRIBE log_44", "DESCRIBE order", "SHOW TABLES LIMIT 41", "SHOW TABLES OFFSET 100001"]));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES LIKE 'LOG_4%' LIMIT 2 OFFSET 1;", |_| unreachable!());
     assert_eq!(page.rows, vec![vec![serde_json::json!("log_41")], vec![serde_json::json!("log_42")]]);
     assert!(page.probe_wire_sql().unwrap().contains("showing 2..3 of 5 tables"));
@@ -68,7 +68,7 @@ fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
     let setup: String = names.iter().map(|name| format!("CREATE TABLE {} (id INTEGER);", SqlDialectKind::quote_ansi_ident(name))).collect();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
-    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows)").unwrap()).collect();
+    let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows, cols: id)").unwrap()).collect();
     assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     verify_lark_suite("copy catalog identifiers", grammar,
@@ -93,6 +93,9 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     let (body, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None).unwrap();
     assert_eq!(names, ["a\r\nhub"]);
     assert!(more && body.contains("fk/pk metadata omitted due to wire budget"));
+    let witness = crate::session::witnessed_catalog_entries(&body, &schemas);
+    assert_eq!(witness.len(), 1);
+    assert!(!witness[0].keys_visible && witness[0].preview_columns.is_empty());
     assert!(body.contains(r"a\r\nhub") && body.contains("SHOW TABLES LIMIT 1 OFFSET 1;"));
     assert_eq!(body.lines().count(), 2);
     assert!(portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len() <= MAX_WIRE_PROBE_BYTES);
@@ -115,6 +118,56 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
             Err(message) => assert!(message.contains("narrow LIKE")),
         }
     }
+}
+
+#[test]
+fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
+    use crate::schema::RelationKind;
+    use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_entries, MAX_WIRE_PROBE_BYTES};
+    let tail = "hidden_col".repeat(28);
+    for kind in [RelationKind::BaseTable, RelationKind::View] {
+        let schema = TableSchema::new("items", vec![col_new("id", "INTEGER", true),
+            col_new("first_col", "TEXT", false), col_new(&tail, "TEXT", false)]).with_relation_kind(kind);
+        let (page, _, _) = render_show_tables_catalog_sql_paged(std::slice::from_ref(&schema), None, None, None).unwrap();
+        let entries = witnessed_catalog_entries(&page, std::slice::from_ref(&schema));
+        assert_eq!(entries.len(), 1);
+        if kind == RelationKind::View {
+            assert_eq!(page, "-- items (view)");
+            assert!(entries[0].preview_columns.is_empty());
+        } else {
+            assert_eq!(page, "-- items (0 rows, pk: id, cols: first_col, +1 more)");
+            assert_eq!(entries[0].preview_columns, ["first_col"]);
+        }
+        let filler = TableSchema::new("a", vec![col_new("x".repeat(MAX_WIRE_PROBE_BYTES - 150), "TEXT", true)]);
+        let last = TableSchema::new("b", vec![col_new("id", "INTEGER", true), col_new("y".repeat(160), "TEXT", false)]).with_relation_kind(kind);
+        let schemas = [filler, last];
+        let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+        assert!(!more && names == ["a", "b"]);
+        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (0 rows, pk: id)" };
+        assert_eq!(page.lines().last().unwrap(), expected);
+        let entries = witnessed_catalog_entries(&page, &schemas);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].keys_visible, kind == RelationKind::BaseTable);
+        assert!(entries[1].preview_columns.is_empty());
+    }
+}
+
+#[test]
+fn batch_describe_marks_composite_pk_order_with_and_without_stats() {
+    use crate::session::LiveSqlSessionDriver;
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id));
+         INSERT INTO pairs VALUES(5, 7); CREATE TABLE empty_pairs AS SELECT * FROM pairs WHERE 0;").unwrap();
+    let schemas = driver.backend().discover_schemas().unwrap();
+    let pairs = schemas.iter().find(|schema| schema.table_name == "pairs").unwrap();
+    let empty = crate::session::render_describe_table_ddl_sketch(None, pairs);
+    assert!(empty.contains("left_id INTEGER NOT NULL,  -- pk 2/2\n"), "{empty}");
+    assert!(empty.contains("right_id INTEGER NOT NULL,  -- pk 1/2\n"), "{empty}");
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let result = driver.execute_turn(Mode::Probe, "DESCRIBE pairs; DESCRIBE empty_pairs;", |_| unreachable!());
+    let body = result.probe_wire_sql().unwrap();
+    assert!(body.contains("left_id INTEGER NOT NULL,  -- pk 2/2, ") && body.contains("right_id INTEGER NOT NULL,  -- pk 1/2, "), "{body}");
+    assert!(body.contains("PRIMARY KEY (right_id, left_id)") && body.contains("CREATE TABLE empty_pairs"));
 }
 
 #[test]

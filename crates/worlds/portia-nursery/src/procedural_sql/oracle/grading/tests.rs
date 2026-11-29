@@ -81,7 +81,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
     use portia_sql::session::{format_observation_wire_chunk, MAX_WIRE_PROBE_BYTES};
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
-    let body = "-- a_live (9 rows)\n-- b_hidden (0 rows, pk: )";
+    let body = "-- a_live (9 rows, cols: id)\n-- b_hidden (0 rows, pk: )";
     let sketched = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, body);
     let key = "x".repeat(MAX_WIRE_PROBE_BYTES - sketched.len());
     let setup = format!("CREATE TABLE a_live(id INTEGER); CREATE TABLE b_hidden({key} TEXT PRIMARY KEY);");
@@ -91,7 +91,7 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
         let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!("{setup}{inserts}")).unwrap();
         let page = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
         assert_eq!(page.rows, vec![vec![serde_json::json!("a_live")]]);
-        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows)")));
+        assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows, cols: id)")));
         let wire = format_observation_wire_chunk(&page).unwrap();
         let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Probe, sql), &wire)] }];
         let db = driver.backend();
@@ -102,6 +102,30 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
             assert!(ledger.disclosed_identifiers_lower.contains("a_live"));
             assert!(!ledger.disclosed_identifiers_lower.contains("b_hidden"));
         }
+    }
+}
+
+#[test]
+fn catalog_discloses_only_listed_columns_without_probing_relations() {
+    let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
+    let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+    let long = "unlisted_column".repeat(22);
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!(
+        "CREATE TABLE supply(supply_id INTEGER PRIMARY KEY, crate_color TEXT, {long} TEXT); CREATE VIEW cargo AS SELECT crate_color AS paint_code FROM supply;"
+    )).unwrap();
+    let sql = "SHOW TABLES;";
+    let turn = recorded_db_turn(&mut driver, Mode::Probe, sql);
+    let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
+    let db = driver.backend();
+    let schemas = db.discover_schemas_metadata().unwrap();
+    for rooms in [&history[..], &[]] {
+        let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, rooms, db).unwrap();
+        if rooms.is_empty() { ledger.record_probe_sql(db, &schemas, sql, None); }
+        for name in ["supply", "supply_id", "crate_color", "cargo", "paint_code"] {
+            assert!(ledger.disclosed_identifiers_lower.contains(name), "not credited: {name}");
+        }
+        assert!(!ledger.disclosed_identifiers_lower.contains(&long));
+        assert!(!ledger.is_table_probed("supply") && !ledger.is_table_probed("cargo"));
     }
 }
 
