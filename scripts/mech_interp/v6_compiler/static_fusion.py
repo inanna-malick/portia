@@ -2,7 +2,7 @@
 
 Unifies Pillar 1 and Pillar 2 by refitting each dynamic `CartridgeBank`'s `(w_gate, w_up)` SwiGLU
 diodes against all *other* banks' captured token rows as global off-cursor negatives, packing every
-bank into globally disjoint `[base_m .. base_m + R_total)` slots inside a single `"Base"` static
+bank into globally disjoint `[base_m .. base_m + R_total)` slots inside a `permanent_static`
 manifest, and verifying `torch.bfloat16` bisimulation against dynamic per-token bank switching.
 """
 from __future__ import annotations
@@ -399,10 +399,8 @@ def fuse_banks_into_static_manifest(
 
     widened_slots = max(2, max_slots_used + (max_slots_used % 2)) if max_slots_used > 0 else 0
     static_manifest = copy.deepcopy(manifest)
-    static_manifest.pop("permanent_static", None)
-    static_manifest["widened_slots"], static_manifest["banks"] = widened_slots, {"Base": static_base_layers}
-    if isinstance(static_manifest.get("header"), dict) and isinstance(static_manifest["header"].get("bf16_guard_receipt"), dict):
-        static_manifest["header"]["bf16_guard_receipt"]["total_columns_checked"] = total_static_columns
+    static_manifest.update(widened_slots=widened_slots, banks={}, permanent_static=static_base_layers)
+    static_manifest.get('header', {}).pop('bf16_guard_receipt', None)
     return StaticFusionReceipt(
         total_static_slots=widened_slots, total_static_columns=total_static_columns,
         banks_fused=tuple(sorted(banks_fused_set)), layers_fused=tuple(layers_fused_list),

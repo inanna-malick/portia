@@ -588,6 +588,7 @@ def compile_fisher_cartridge_from_captures(
     train_domain_indices: Optional[Sequence[int]] = None,
     max_neg_bf16_write_l2: Optional[float] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
+    retain_guard_inputs: bool = False,
 ) -> Dict[str, Any]:
     fit = _FisherCompilation()
     fit.capture_json_path = capture_json_path
@@ -626,4 +627,4 @@ def compile_fisher_cartridge_from_captures(
     fit.solve_orient()
     fit.solve_ledges()
     fit.solve_payload()
-    return fit.export()
+    return fit.export(retain_guard_inputs=retain_guard_inputs)

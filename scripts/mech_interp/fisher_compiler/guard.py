@@ -139,6 +139,8 @@ def verify_deployed_bf16_bank_guard(
     max_neg_bf16_write_l2: Optional[float] = None,
     effective_activations_by_bank: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
     pos0_indices_by_bank: Optional[Dict[str, Sequence[int]]] = None,
+    indexed_layers: Optional[set[str]] = None,
+    permanent_static: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     model: Optional[nn.Module] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
@@ -161,7 +163,12 @@ def verify_deployed_bf16_bank_guard(
             if not math.isfinite(value):
                 raise ValueError(f"Deployed bf16 guard {context}: non-finite {metric}={value}")
 
-    for bank_name, layer_map in sorted((banks_out or {}).items()):
+    deployed = dict(banks_out or {})
+    if permanent_static:
+        if deployed:
+            raise ValueError('Static fusion guard expects only permanent_static slots')
+        deployed['Base'] = permanent_static
+    for bank_name, layer_map in sorted(deployed.items()):
         bank_receipts[bank_name] = {}
         eff_layer_map = (effective_activations_by_bank or {}).get(bank_name) or {}
         p0_bank_seq = (pos0_indices_by_bank or {}).get(bank_name) if pos0_indices_by_bank is not None else None
@@ -178,7 +185,7 @@ def verify_deployed_bf16_bank_guard(
                 continue
             valid_p0 = (
                 [int(i) for i in p0_bank_seq if 0 <= int(i) < int(X_layer.shape[0])]
-                if p0_bank_seq is not None
+                if p0_bank_seq is not None and (indexed_layers is None or l_str in indexed_layers)
                 else None
             )
             all_stats = _pkg.evaluate_slot_entries_on_rows(X_layer, entries, pos0_indices=valid_p0)
@@ -189,7 +196,7 @@ def verify_deployed_bf16_bank_guard(
                 "pos0_checked": bool(valid_p0),
                 "negative_rows_checked": 0,
             }
-            if neg_indices_by_bank and bank_name in neg_indices_by_bank:
+            if neg_indices_by_bank and bank_name in neg_indices_by_bank and (indexed_layers is None or l_str in indexed_layers):
                 neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
                 if neg_idx:
                     neg_stats = _pkg.evaluate_slot_entries_on_rows(X_layer[neg_idx], entries)
@@ -220,6 +227,7 @@ def verify_deployed_bf16_bank_guard(
                 "base_intermediate_size": base_m_live,
                 "widened_slots": widened_live,
                 "banks": banks_out,
+                "permanent_static": permanent_static or {},
             }
             with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, temp_cart) as mounter:
                 mounter.mount("Base")
@@ -563,7 +571,7 @@ def render_fisher_vs_conic_diagnostics_figure(
 
 
 class _SolveManifest:
-    def export(self):
+    def export(self, *, retain_guard_inputs=False):
         orient_pos_fit_all = {
             int(i)
             for ob in self.orient_obs
@@ -598,7 +606,7 @@ class _SolveManifest:
             if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
                 try:
                     probe_txt = (
-                        "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\nCheck schema.\n</think>\n[MODE:"
+                        "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n[MODE:"
                         if _pkg._is_post_think_capture(self.meta)
                         else "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:"
                     )
@@ -612,15 +620,15 @@ class _SolveManifest:
                 cand_tids = [int(t) for t in row_tids[:8] if 0 <= int(t) < v_sz]
                 resolved_probe_ids = cand_tids if cand_tids else [min(1, v_sz - 1), min(2, v_sz - 1), min(3, v_sz - 1)]
 
-        bf16_guard_receipt = _pkg.verify_deployed_bf16_bank_guard(
-            self.banks_out,
-            self.tensors,
+        guard_inputs = dict(
             neg_indices_by_bank=neg_indices_by_bank_compile,
             max_neg_bf16_write_l2=eff_neg_ceiling,
             effective_activations_by_bank={"OrientTrunk": {str(self.layer): self.X_all_eff}},
             pos0_indices_by_bank=pos0_indices_by_bank_compile,
-            model=self.model,
-            probe_token_ids=resolved_probe_ids,
+            indexed_layers={key.split('.', 1)[1] for key in self.tensors if key.startswith('activations.')},
+        )
+        bf16_guard_receipt = _pkg.verify_deployed_bf16_bank_guard(
+            self.banks_out, self.tensors, model=self.model, probe_token_ids=resolved_probe_ids, **guard_inputs,
         )
 
         manifest_header: Dict[str, Any] = {
@@ -654,6 +662,7 @@ class _SolveManifest:
 
         return {
             "manifest": manifest,
+            **({'guard_inputs': guard_inputs} if retain_guard_inputs else {}),
             "bf16_guard_receipt": bf16_guard_receipt,
             "sidecar_bytes_sha256": self.opened_sidecar_sha,
             "scale_tier": self.plan.get("scale_tier"),

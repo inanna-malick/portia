@@ -26,6 +26,7 @@ from .wire_templates import (
     identifiers,
     psql_rows,
     resolve_qwen_wire_style,
+    router_turn_open_prefill,
     sql_turn,
     tool_response,
 )
@@ -115,6 +116,11 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                                          for ob in meta['obligations']])
     diag = compute_payload_and_plan_cursor_silence(dict(manifest, banks=others), guard_meta, tensors, world_ids, guard)
     rows = [row for row in diag['rows'] if row['bank'] != bank]
+    reported = {(row['bank'], row['id']) for row in rows}
+    for obligation in guard_meta['obligations']:
+        name, oid = obligation['bank_name'], obligation['obligation_id']
+        if name.startswith('ModePayload:') and oid.startswith('payload_write_opener_') and (name, oid) not in reported:
+            rows.append(dict(bank=name, id=oid, status='uncompiled_gap'))
     obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
                           for ob in guard_meta['obligations']}
     run_interiors = {}
@@ -163,7 +169,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
     table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
     start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
     ancestor = (
-        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style)
+        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style, cold=True)
         + '<|im_start|>user\nNow read the current row.<|im_end|>\n'
     )
     res_cursor = (
@@ -172,7 +178,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
         else '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN'
     )
     tail = (
-        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style)
+        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style, cold=True)
         + tool_response(psql_rows((pk, num), [(10, 42)]))
         + res_cursor
     )
@@ -185,7 +191,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
         return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
     cold, warm = margin(start + tail), margin(start + ancestor + tail)
     abstain_wire = start + (
-        '<|im_start|>assistant\n<think>\nDo not modify the locked row.\n</think>\n[MODE: ABSTAIN]\n<to_user>\n'
+        router_turn_open_prefill(eff_style, cold=True) + ' ABSTAIN]\n<to_user>\n'
         if eff_style == POST_THINK_WIRE_STYLE
         else '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
     )
@@ -216,6 +222,7 @@ def _sync_manifest_guard_header(
     tensors: dict[str, torch.Tensor],
     model: nn.Module,
     probe_ids: list[int],
+    guard_inputs: dict[str, Any],
 ) -> dict[str, Any]:
     base_m = int(manifest["base_intermediate_size"])
     manifest["widened_slots"] = 128
@@ -234,10 +241,11 @@ def _sync_manifest_guard_header(
                     e["slot_hi"] = cur + w
                     cur += w
                 lmap[lyr] = ents_sorted
-    gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids)
+    gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids, **guard_inputs)
     manifest["header"]["bf16_guard_receipt"] = {
         "dtype": gr["dtype"],
         "total_columns_checked": gr["total_columns_checked"],
+        "total_negative_rows_checked": gr["total_negative_rows_checked"],
         "unhooked_forward_verified": gr["unhooked_forward_verified"],
         "recursive_hook_count_after": gr["recursive_hook_count_after"],
     }
@@ -262,6 +270,9 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     interior = silence['max_compiled_interior_act']
     grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
     failures = []
+    for row in silence.get('rows', []):
+        if row['bank'].startswith('ModePayload:') and row['status'] != 'compiled':
+            failures.append(f"Missing payload obligation: {row['id']} ({row['status']})")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
         failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
     if not math.isfinite(interior) or interior >= .02:

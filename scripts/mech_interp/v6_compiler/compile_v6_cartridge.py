@@ -7,7 +7,7 @@ verified `CalibrationTrain` `.safetensors` capture bundle, executing all four v6
      `Q <-> K` schema/FK bridge active from `SELECT ` (`pos = 0`) across both single-table and `JOIN` queries.
   3. Station S3 (`evaluate_and_prune_organ_slices`): runs leave-one-organ-out evaluation across auxiliary
      `OrientTrunk` slices (`aux_layer` ribbon wires + `Machine-1` orient receivers/eyelids) and prunes barnacles.
-  4. Station S4 (`fuse_banks_into_static_manifest`): fuses dynamic per-phase banks into a single `"Base"`
+  4. Station S4 (`fuse_banks_into_static_manifest`): fuses dynamic per-phase banks into a `permanent_static`
      static `.safetensors`-ready manifest certified under `torch.bfloat16` bisimulation.
 """
 from __future__ import annotations
@@ -28,10 +28,12 @@ if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
 from mech_interp import CartridgeBankMounter
+from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import (
     _extract_top_vocab_basis,
     compile_fisher_cartridge_from_captures,
     load_capture_bundle,
+    verify_deployed_bf16_bank_guard,
 )
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, load_qwen_for_mech_interp
 from mech_interp.sql_organs.compile_sql_cartridge import (
@@ -60,7 +62,6 @@ from mech_interp.sql_organs.machine1_deltanet_eyelid import (
 )
 from mech_interp.sql_organs.wire_templates import (
     CAL_JOIN_SYNTH_SCHEMAS,
-    POST_THINK_WIRE_STYLE,
     PRE_THINK_WIRE_STYLE,
     at_char,
     contained_tokens,
@@ -321,6 +322,7 @@ def fuse_v6_manifest_two_tier(
     tensors: dict[str, torch.Tensor],
     row_banks: Sequence[str],
     extra_layer_rows: dict[str, tuple[list[str], torch.Tensor]] | None = None,
+    *, model=None, probe_token_ids=None,
 ) -> dict[str, Any]:
     """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
     cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
@@ -364,12 +366,14 @@ def fuse_v6_manifest_two_tier(
     max_leak = float(main_rec.max_cross_bank_leak_l2_f32)
     max_bisim = float(main_rec.max_bisimulation_error_l2_bf16)
 
-    if supp_banks and extra_layer_rows:
+    guard_tensors = dict(tensors)
+    if supp_banks:
         supp_layers = sorted({l_s for lm in supp_banks.values() for l_s in lm}, key=int)
         for l_s in supp_layers:
-            if l_s not in extra_layer_rows:
-                continue
+            if not extra_layer_rows or l_s not in extra_layer_rows:
+                raise ValueError(f'Missing supplemental fusion rows for layer {l_s}')
             l_banks, l_act = extra_layer_rows[l_s]
+            guard_tensors[f'activations.{l_s}'] = l_act
             sub_m = {
                 "base_intermediate_size": manifest["base_intermediate_size"],
                 "banks": {b: {l_s: lm[l_s]} for b, lm in supp_banks.items() if l_s in lm},
@@ -378,13 +382,18 @@ def fuse_v6_manifest_two_tier(
                 sub_m, {f"activations.{l_s}": l_act}, l_banks,
                 bisimulation_tol_bf16=bisim_tol, max_cross_bank_leak_f32=leak_tol,
             )
-            static_manifest["banks"]["Base"][l_s] = sub_rec.static_manifest["banks"]["Base"][l_s]
+            static_manifest["permanent_static"][l_s] = sub_rec.static_manifest["permanent_static"][l_s]
             max_slots = max(max_slots, int(sub_rec.total_static_slots))
             total_cols += int(sub_rec.total_static_columns)
             max_leak = max(max_leak, float(sub_rec.max_cross_bank_leak_l2_f32))
             max_bisim = max(max_bisim, float(sub_rec.max_bisimulation_error_l2_bf16))
 
     static_manifest["widened_slots"] = max_slots
+    guard = verify_deployed_bf16_bank_guard({}, guard_tensors, permanent_static=static_manifest['permanent_static'],
+                                            model=model, probe_token_ids=probe_token_ids)
+    if guard['total_columns_checked'] != total_cols:
+        raise ValueError('Fused bf16 guard did not verify every static column')
+    static_manifest.setdefault('header', {})['bf16_guard_receipt'] = {key: val for key, val in guard.items() if key != 'banks'}
     return {
         "total_static_slots": max_slots,
         "total_static_columns": total_cols,
@@ -409,7 +418,6 @@ def _capture_supplemental_bank_rows(
     eff_style = resolve_qwen_wire_style(
         wire_style=wire_style, model_id=manifest.get("model_id"), meta=manifest.get("header")
     )
-    open_prefill = router_turn_open_prefill(eff_style)
     layers = _get_layers(model)
     dev = next(model.parameters()).device
     rows_by_layer: dict[int, list[torch.Tensor]] = {li: [] for li in supp_layers}
@@ -425,37 +433,23 @@ def _capture_supplemental_bank_rows(
         with CartridgeBankMounter(model, manifest) as mounter:
             for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
                 chat_j, _ = machine2_wire(schema, join=True, wire_style=eff_style)
-                ids, offs = encoded_offsets(tokenizer, chat_j)
-                obs_lo = at_char(offs, chat_j.index("<tool_response>"), "obs", "supp")
-                obs_hi = at_char(offs, chat_j.rindex("</tool_response>"), "obs end", "supp")
-                sql_lo = at_char(offs, chat_j.rindex("SELECT "), "sql", "supp")
-                if eff_style == POST_THINK_WIRE_STYLE:
-                    think_lo = at_char(offs, chat_j.rindex("<|im_start|>assistant\n<think>\n"), "think", "supp")
-                    orient_lo = at_char(offs, chat_j.rindex("\n[MODE:"), "orient", "supp")
-                    sql_open_lo = at_char(offs, chat_j.rindex("<sql>\n"), "sql open", "supp")
-                    spans = [
-                        ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
-                        ("Base", range(think_lo, min(think_lo + 8, orient_lo))),
-                        ("OrientTrunk", range(orient_lo, sql_open_lo)),
-                        ("ModePayload:Read", range(sql_lo, len(ids))),
-                    ]
-                else:
-                    orient_lo = at_char(offs, chat_j.rindex("[MODE:"), "orient", "supp")
-                    plan_lo = at_char(offs, chat_j.rindex("Plan: "), "plan", "supp")
-                    spans = [
-                        ("Prefill:ToolObs", range(obs_lo, min(obs_lo + 24, obs_hi))),
-                        ("OrientTrunk", range(orient_lo, min(orient_lo + 4, plan_lo))),
-                        *(
-                            [("ModePlan:Read", range(plan_lo, min(plan_lo + 6, sql_lo)))]
-                            if "ModePlan:Read" in (manifest.get("banks") or {})
-                            else []
-                        ),
-                        ("ModePayload:Read", range(sql_lo, len(ids))),
-                    ]
-                for b_name, tok_rng in spans:
-                    idx_l = list(tok_rng)
-                    if not idx_l:
-                        continue
+                ids, selected = [], {}
+                parts = _segment_wire_text_into_spans(chat_j)
+                last_obs = max(index for index, part in enumerate(parts) if part.span_role == 'tool_obs')
+                for index, part in enumerate(parts):
+                    text = part.text
+                    if eff_style == PRE_THINK_WIRE_STYLE and part.span_role in ('orient', 'payload'):
+                        anchor = '\n[MODE:' if part.span_role == 'orient' else '\n<sql>\n'
+                        boundary = text.index(anchor)
+                        ids.extend(tokenizer.encode(text[:boundary], add_special_tokens=False))
+                        text = text[boundary:]
+                    start = len(ids)
+                    ids.extend(tokenizer.encode(text, add_special_tokens=False))
+                    read_span = part.span_role in ('think', 'orient', 'payload') or (
+                        part.span_role == 'plan' and part.requested_bank in manifest['banks'])
+                    if part.span_role == 'tool_obs' or (index > last_obs and read_span):
+                        selected.setdefault(part.requested_bank, []).extend(range(start, len(ids)))
+                for b_name, idx_l in selected.items():
                     mounter.mount(b_name)
                     for b in boxes.values():
                         b.clear()
@@ -463,10 +457,10 @@ def _capture_supplemental_bank_rows(
                     for li in supp_layers:
                         rows_by_layer[li].append(boxes[li][0][0][idx_l])
                     bank_labels.extend([b_name] * len(idx_l))
-            for idx_m, (wire, _, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=eff_style)):
+            for idx_m, (wire, labels, _) in enumerate(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=eff_style)):
                 if idx_m >= 4:
                     break
-                ids_m = tokenizer.encode(wire + open_prefill, add_special_tokens=False)
+                ids_m = tokenizer.encode(wire + router_turn_open_prefill(eff_style, cold=not labels), add_special_tokens=False)
                 mounter.mount("OrientTrunk")
                 for b in boxes.values():
                     b.clear()
@@ -507,7 +501,6 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         raise ValueError(f"Expected {model_id} capture with verified safetensors, got {meta.get('model_family')!r}")
     wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
     style_kw = {"wire_style": wire_style} if wire_style != PRE_THINK_WIRE_STYLE else {}
-    open_prefill = router_turn_open_prefill(wire_style)
     target_layer = int(meta["obligations"][0]["layer"])
     traj_ids = meta["row_trajectory_ids"]
     worlds = set(traj_ids)
@@ -527,14 +520,14 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     fork = result_contract(plan, tokenizer)
     fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
-    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n" + open_prefill, add_special_tokens=False)
+    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n" + router_turn_open_prefill(wire_style, cold=True), add_special_tokens=False)
 
     # Station S1: Measure actual `aux_layer -> target_layer` laminar Jacobian transport on live SQL prefixes
     d_model = int(plan["d_model"])
     v_top = _extract_top_vocab_basis(meta, tensors, d_model, top_k=96, model=model)
     probe_seqs = [
-        tokenizer.encode(w + open_prefill, add_special_tokens=False)[-256:]
-        for w, _, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire_style))[:4]
+        tokenizer.encode(w + router_turn_open_prefill(wire_style, cold=not labels), add_special_tokens=False)[-256:]
+        for w, labels, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire_style))[:4]
     ]
     transport_rec = fit_laminar_transport_basis(
         model, aux_layer, target_layer, probe_seqs, v_top, num_carriers=min(8, max(2, d_model // 256)), probe_subspace_rank=24
@@ -552,7 +545,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         enable_unblending_clutches=True, enable_toolobs_decay_scrub=True, probe_token_ids=probe_ids,
     )
     core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
-    full = compile_fisher_cartridge_from_captures(args.captures, **options)
+    full = compile_fisher_cartridge_from_captures(args.captures, retain_guard_inputs=True, **options)
     manifest = full["manifest"]
     core_tgt_count = len((manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(target_layer), []))
 
@@ -584,7 +577,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry)
     # Round upstream (`aux_layer` + `S2`) banks to deployed `bf16` BEFORE Machine-1 captures `L21/L29` rows
     # so `f32 -> bf16` upstream quantization cannot shift downstream gate boundaries:
-    _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
+    _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids, full['guard_inputs'])
     print(
         f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
         f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",
@@ -600,7 +593,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     recv = add_machine_entries(pruned_manifest, "OrientTrunk", ml1, recv)
     eye = add_machine_entries(pruned_manifest, "OrientTrunk", target_layer, eye)
 
-    deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids)
+    deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**synthetic, **tensors}, model, probe_ids, full['guard_inputs'])
     m1_metrics.update(
         recapture_machine1_grazing(
             model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"], **style_kw
@@ -631,7 +624,8 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
             extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers, **style_kw)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows)
+            fused = fuse_v6_manifest_two_tier(pruned_manifest, tensors, meta["capture_row_banks"], extra_rows,
+                                              model=model, probe_token_ids=probe_ids)
             stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{cart_suffix}.json"
             write_json(stat_path, fused["static_manifest"], compact=True)
             static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}

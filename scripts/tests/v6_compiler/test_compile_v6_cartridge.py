@@ -15,6 +15,7 @@ from mech_interp.v6_compiler import (
     resolve_scale_config,
 )
 from mech_interp.v6_compiler.propagator import _build_model_forward_caller
+from mech_interp.sql_organs import wire_templates as wire
 from tests.mech_interp.test_sql_organs import fixture_tokenizer
 
 
@@ -52,7 +53,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertEqual(names, ["aux_L15_wire_00", "aux_L15_wire_01"])
         self.assertEqual(slices[-1].spans, (("OrientTrunk", "15", 34, 36),))
 
-    def test_fuse_v6_manifest_two_tier_merges_capture_and_supplemental_layers_into_single_base_bank(self) -> None:
+    def test_fuse_v6_manifest_two_tier_checks_capture_and_supplemental_permanent_layers(self) -> None:
         d = 8
         base_m = 16
         # Orthogonal positive bank vectors so reverse-bias gates separate cleanly
@@ -95,12 +96,16 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         tensors = {"activations.15": x_cap_15, "activations.22": x_cap_22}
         fused = fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {"18": (supp_banks, x_supp_18)})
         stat = fused["static_manifest"]
-        self.assertEqual(list(stat["banks"].keys()), ["Base"])
-        self.assertEqual(sorted(stat["banks"]["Base"].keys(), key=int), ["15", "18", "22"])
+        self.assertEqual(stat["banks"], {})
+        self.assertEqual(sorted(stat["permanent_static"], key=int), ["15", "18", "22"])
+        self.assertEqual(stat['header']['bf16_guard_receipt']['total_columns_checked'], 10)
+        self.assertFalse(stat['header']['bf16_guard_receipt']['unhooked_forward_verified'])
+        with self.assertRaisesRegex(ValueError, 'supplemental.*18'):
+            fuse_v6_manifest_two_tier(manifest, tensors, row_banks)
         self.assertLessEqual(fused["max_cross_bank_leak_l2_f32"], 0.03)
         self.assertLessEqual(fused["max_bisimulation_error_l2_bf16"], 0.08)
         # Verify disjoint slot packing on layer 18 and layer 22
-        l18 = stat["banks"]["Base"]["18"]
+        l18 = stat["permanent_static"]["18"]
         self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in l18], [(16, 18), (18, 20)])
 
     def test_v6_9b_scale_config_and_postthink_supplemental_capture_without_modeplan(self) -> None:
@@ -116,6 +121,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertEqual(cfg_post["d_model"], 4096)
 
         tokenizer = fixture_tokenizer()
+        tokenizer.add_tokens([']\n', ';\n', '<tool_response>', '</tool_response>'])
         d = 8
 
         class _SuppMlp(nn.Module):
@@ -149,6 +155,9 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
                 self.seen_ltk.append(logits_to_keep)
                 h = self.emb(input_ids % 512)
                 for blk in self.layers:
+                    if blk is self.layers[26]:
+                        h = h.clone()
+                        h[..., 0] = input_ids / 65536.
                     h = blk(h)
                 out_h = h[:, -logits_to_keep:, :] if logits_to_keep is not None else h
                 return SimpleNamespace(logits=out_h)
@@ -177,6 +186,19 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertEqual(len(labels_26), int(act_26.shape[0]))
         self.assertFalse(any(lbl.startswith("ModePlan:") for lbl in labels_26))
         self.assertTrue({"Prefill:ToolObs", "Base", "OrientTrunk", "ModePayload:Read"} <= set(labels_26))
+        def captured_text(bank):
+            tokens = [round(float(row[0]) * 65536) for label, row in zip(labels_26, act_26, strict=True) if label == bank]
+            return tokenizer.decode(tokens, clean_up_tokenization_spaces=False)
+
+        expected_obs, expected_reads = [], []
+        for schema in wire.CAL_JOIN_SYNTH_SCHEMAS[:3]:
+            chat, _ = wire.machine2_wire(schema, wire_style=wire.POST_THINK_WIRE_STYLE)
+            for body in chat.split(wire.OBS_OPEN)[1:]:
+                expected_obs.append(wire.OBS_OPEN + body.split(wire.OBS_CLOSE, 1)[0] + wire.OBS_CLOSE)
+            expected_reads.append(chat.split('[MODE: READ]', 1)[1].split('</sql>', 1)[0])
+        self.assertEqual(captured_text('Prefill:ToolObs'), ''.join(expected_obs))
+        self.assertEqual(captured_text('ModePayload:Read'), ''.join(expected_reads))
+        self.assertTrue(captured_text('OrientTrunk').startswith('\n[MODE: READ]' * 3))
 
 
 if __name__ == "__main__":

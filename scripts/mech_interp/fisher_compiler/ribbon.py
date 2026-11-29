@@ -372,16 +372,16 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         try:
             from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
-            post_think = _pkg._is_post_think_capture(meta)
-            def _turn(m_lbl: str, pl: str, tg: str, py: str) -> str:
-                if post_think:
-                    return f"<|im_start|>assistant\n<think>\n{pl}\n</think>\n[MODE: {m_lbl}]\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
-                return f"<|im_start|>assistant\n<think>\n[MODE: {m_lbl}]\nPlan: {pl}\n</think>\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
-            cur_open = "<|im_start|>assistant\n<think>\nCheck current state.\n</think>\n[MODE:" if post_think else "<|im_start|>assistant\n<think>\n[MODE:"
+            from functools import partial
+            from ..sql_organs.wire_templates import assistant_turn, resolve_qwen_wire_style, router_turn_open_prefill
+
+            style = resolve_qwen_wire_style(meta=meta)
+            _turn = partial(assistant_turn, wire_style=style)
+            cur_open = router_turn_open_prefill(style)
 
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;")
+                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;", cold=True)
                 + "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
                 + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
                 + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
@@ -407,7 +407,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 empirical_head_habit_dla[(int(gh_rec.layer), int(gh_rec.head_idx))] = float(gh_rec.head_dla)
             abstain_wire = (
                 "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
-                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;")
+                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;", cold=True)
                 + "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
                 + _turn("ABSTAIN", "Abstain on missing row.", "to_user", "Abstaining: zero rows found.")
                 + "<|im_start|>user\nShow item 1.<|im_end|>\n"
@@ -688,4 +688,3 @@ def _guarded_carry_gate(rule, gate, positives, negatives, carry, *, eye_dir=None
         if (check @ candidate).max().item() > max(-1.8, (check @ gate).max().item() + 1.2):
             return gate
     return candidate
-

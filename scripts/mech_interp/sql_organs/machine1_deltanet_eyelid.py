@@ -562,7 +562,8 @@ def _token_schedule(tokenizer, chat, *, fixture):
                     (not inner.strip() and inner != '\n') or any(tag in inner.lower() for tag in ('<|im_end|>', '<think', '</think'))):
                 raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
             think_body, think_tail = (inner[:-1], '\n</think>') if inner.endswith('\n') else (inner, '</think>')
-            think_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + (encode(think_body) if think_body else []) + encode(think_tail)
+            think_ids = (encode(span.text) if inner == '\n' else
+                         encode(POST_THINK_TURN_OPEN_PREFILL) + (encode(think_body) if think_body else []) + encode(think_tail))
             post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
             if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
                 append(span, think_ids)
@@ -658,7 +659,6 @@ def _eyelid_cursor_negative(intent, observations):
 @torch.no_grad()
 def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None, wire_style=PRE_THINK_WIRE_STYLE):
     eff_style = resolve_qwen_wire_style(wire_style=wire_style)
-    open_prefill = router_turn_open_prefill(eff_style)
     names = ('describe', 'one_read', 'zero', 'ambig_cand')
     groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
     pins = []
@@ -673,11 +673,7 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None,
             seen, eye_seen = set(), set()
             for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None, wire_style=eff_style):
                 fixture = f'{schema[0]}/{"/".join(labels) or intent}'
-                step_prefill = (
-                    router_turn_open_prefill(eff_style, short_thought="\n")
-                    if (eff_style != PRE_THINK_WIRE_STYLE and not labels)
-                    else open_prefill
-                )
+                step_prefill = router_turn_open_prefill(eff_style, cold=not labels)
                 ids, spans = _token_schedule(tokenizer, path + step_prefill, fixture=fixture)
                 if locations is not None:
                     locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))

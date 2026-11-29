@@ -26,10 +26,12 @@ from mech_interp.sql_organs import wire_templates as wire
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
 
 
-def fixture_tokenizer():
+def fixture_tokenizer(*, postthink_tokens=False):
     pieces = dict(enumerate(['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK']))
     pieces.update({60: ']', 42: 'K', 5140: ' PRO', 11261: 'BE', 18104: ' READ', 37272: ' WRITE',
                    5574: ' AS', 27604: ' RESULT', 13732: ' AB', 759: 'ST', 6622: 'AIN'})
+    if postthink_tokens:
+        pieces.update({248068: '<think>', 271: '\n\n', 248069: '</think>'})
     vocab = {pieces.get(index, f'~unused{index}~'): index for index in range(max(pieces) + 1)}
     for piece in map(chr, range(32, 127)):
         if piece not in vocab:
@@ -406,6 +408,20 @@ class WireTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_refreshed_guard_checks_original_negatives_not_unrelated_synthetic_rows(self):
+        entry = dict(slot_lo=4, slot_hi=5, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        manifest = dict(base_intermediate_size=4, banks={'OrientTrunk': {'1': [entry], '2': [entry]}}, header={})
+        tensors = {'activations.1': torch.ones(2, 1), 'activations.2': torch.ones(3, 1)}
+        effective = torch.tensor([[-100.], [1.]])
+        inputs = dict(indexed_layers={'1'}, neg_indices_by_bank={'OrientTrunk': [0]}, max_neg_bf16_write_l2=.01,
+                      effective_activations_by_bank={'OrientTrunk': {'1': effective}})
+        receipt = rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+        self.assertEqual(receipt['banks']['OrientTrunk']['2']['negative_rows_checked'], 0)
+        self.assertEqual(manifest['header']['bf16_guard_receipt']['total_negative_rows_checked'], 1)
+        effective[0] = 1.
+        with self.assertRaisesRegex(ValueError, 'bf16 guard leak'):
+            rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+
     def test_abstain_ids_checked_before_indexing(self):
         readout = dict(name='payload_abstain_refusal_step0', promote_token_id=16928, suppress_token_ids=[0])
         model = SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=torch.empty(16929, 1)))
@@ -772,7 +788,7 @@ class GateTests(unittest.TestCase):
                 all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
                 stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={},
                      sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
-                    manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
+                    manifest=full, guard_inputs={}, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
                 if final_rung != 'v5a':
                     obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
                     machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
@@ -859,6 +875,11 @@ class GateTests(unittest.TestCase):
                                       dict(max_compiled_interior_act=interior), metrics)
 
         self.assertEqual(assess()['status'], 'passed')
+        silence = dict(max_compiled_interior_act=0., rows=[dict(id='ModePayload:Abstain[pos=0_MISSING]',
+                            bank='ModePayload:Abstain', status='uncompiled_gap')])
+        result = rails.assess_rails(manifest, guard, {'aux': dict(bg_max_act=0.)}, silence, {})
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('ModePayload:Abstain[pos=0_MISSING]', result['failures'][0])
         for change in (dict(off_target_act_max=.02), dict(witness_retained_fractions={}),
                        *(dict(witness_retained_fractions=self.passing_fractions() | {'loom_beams/one_read': bad})
                          for bad in (-1, .249, float('nan'), float('inf')))):

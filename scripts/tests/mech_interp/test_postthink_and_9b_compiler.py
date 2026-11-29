@@ -364,6 +364,15 @@ def _build_postthink_9b_capture_bundle(
 
 
 class PostThinkScheduleAndCompilerTests(unittest.TestCase):
+    def test_cold_turn_is_one_base_chunk_until_first_observation(self):
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
+        style = wire.POST_THINK_WIRE_STYLE
+        for path, labels, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
+            ids, schedule = machine1._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style, cold=not labels), fixture='cold')
+            cold, *warm = [ids[span.start:span.stop] for span in schedule if span.role == 'think']
+            self.assertEqual(cold[-3:], [248068, 271, 248069])
+            self.assertTrue(all(tokens[-3:] != cold[-3:] for tokens in warm))
+
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
         self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B-Base"), "pre_think_with_plan")
         self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B"), "post_think_direct")

@@ -395,7 +395,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertEqual(len(plan_4b["step_zero_induction_ledges"]), 0)
             self.assertIsNotNone(plan_08["payload_diodes"].get("readonly_plan_step0_diode"))
             self.assertIsNotNone(plan_2b["payload_diodes"].get("readonly_plan_step0_diode"))
-            self.assertIsNone(plan_4b["payload_diodes"].get("readonly_plan_step0_diode"))
+            self.assertIsNotNone(plan_4b["payload_diodes"].get("readonly_plan_step0_diode"))
             from huggingface_hub import hf_hub_download
             from tokenizers import Tokenizer
 

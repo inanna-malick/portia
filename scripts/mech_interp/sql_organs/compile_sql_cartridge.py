@@ -258,7 +258,7 @@ def _compile_rungs(args, rungs):
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style), add_special_tokens=False)
+    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style, cold=True), add_special_tokens=False)
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
@@ -284,7 +284,7 @@ def _compile_rungs(args, rungs):
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
             core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
             cv_diags.append(core_cv['diagnostics'])
-            full = compile_fisher_cartridge_from_captures(args.captures, **options)
+            full = compile_fisher_cartridge_from_captures(args.captures, retain_guard_inputs=bool(stage), **options)
             manifest = full['manifest']
             if stage:
                 with _report_replay_failure(out, rung, provenance):
@@ -303,7 +303,7 @@ def _compile_rungs(args, rungs):
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
-        deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids)
+        deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids, full['guard_inputs'])
                           if stage else full['bf16_guard_receipt'])
         if stage:
             with _report_replay_failure(out, rung, provenance):

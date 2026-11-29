@@ -173,9 +173,10 @@ class StaticFusionTests(unittest.TestCase):
         self.assertTrue(set(DYNAMIC_BANKS).issubset(set(receipt.banks_fused)))
 
         static_manifest = receipt.static_manifest
-        self.assertEqual(list(static_manifest["banks"].keys()), ["Base"])
+        self.assertEqual(static_manifest["banks"], {})
+        validate_mlp_bundle_tensors(static_manifest, d_model=d, base_m=base_m, num_layers=28)
         self.assertEqual(static_manifest.get("base_intermediate_size"), base_m)
-        base_layers = static_manifest["banks"]["Base"]
+        base_layers = static_manifest["permanent_static"]
         self.assertEqual(set(base_layers.keys()), {"18", "22"})
         widened_slots = int(static_manifest["widened_slots"])
         self.assertGreaterEqual(widened_slots, 4)
@@ -228,7 +229,7 @@ class StaticFusionTests(unittest.TestCase):
         receipt = fuse_banks_into_static_manifest(
             manifest, {"activations.22": x}, row_banks, bisimulation_tol_bf16=0.08, max_cross_bank_leak_f32=0.03
         )
-        fused = sorted(receipt.static_manifest["banks"]["Base"]["22"], key=lambda e: int(e["slot_lo"]))
+        fused = sorted(receipt.static_manifest["permanent_static"]["22"], key=lambda e: int(e["slot_lo"]))
         wg_f = torch.cat([torch.as_tensor(e["w_gate"], dtype=torch.float32) for e in fused], dim=0)
         wu_f = torch.cat([torch.as_tensor(e["w_up"], dtype=torch.float32) for e in fused], dim=0)
         wd_f = torch.cat([torch.as_tensor(e["w_down"], dtype=torch.float32) for e in fused], dim=1)

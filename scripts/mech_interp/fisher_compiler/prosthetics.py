@@ -378,7 +378,7 @@ def compile_toolobs_decay_scrub(
                     sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
                     mode_lbl = "READ" if is_sel else "PROBE"
                     asst_head = (
-                        f"<|im_start|>assistant\n<think>\nInspect data.\n</think>\n[MODE: {mode_lbl}]\n"
+                        f"<|im_start|>assistant\n<think>\n\n</think>\n[MODE: {mode_lbl}]\n"
                         if post_think
                         else f"<|im_start|>assistant\n<think>\n[MODE: {mode_lbl}]\nPlan: Inspect data.\n</think>\n"
                     )
@@ -544,4 +544,3 @@ def collect_pure_bank_guard_negatives(
             neg_indices_by_bank[bname_g] = pure_negs_g
         pos0_indices_by_bank[bname_g] = [int(orient_bg_fit_all[0])] if orient_bg_fit_all else []
     return neg_indices_by_bank, pos0_indices_by_bank
-

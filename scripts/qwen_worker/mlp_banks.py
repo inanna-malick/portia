@@ -16,6 +16,7 @@ from worker_common.banks import (
     snapshot_qwen_mlp_tail_slices,
     stage_qwen_mlp_slot_entries,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
+    validate_mlp_slot_ownership,
     widen_qwen_mlp_projections,
 )
 from worker_common.checkpoint import unwrap_text_backbone as _unwrap_language_model
@@ -196,16 +197,16 @@ class _MlpBankAndDeviceMixin:
 
     def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
         new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
-        self.cartridges = getattr(self, "cartridges", {})
-        self.permanent_static_layers = getattr(self, "permanent_static_layers", {})
-        self.manifest_mode_grammars = getattr(self, "manifest_mode_grammars", {})
+        def merged(existing, incoming):
+            return {**existing, **{layer: [*existing.get(layer, []), *entries] for layer, entries in incoming.items()}}
+
+        cartridges = dict(getattr(self, "cartridges", {}))
         for b_key, lmap in new_carts.items():
-            dst_lmap = self.cartridges.setdefault(b_key, {})
-            for l_str, ents in lmap.items():
-                dst_lmap.setdefault(l_str, []).extend(ents)
-        for l_str, ents in new_perm.items():
-            self.permanent_static_layers.setdefault(l_str, []).extend(ents)
-        self.manifest_mode_grammars.update(new_grams)
+            cartridges[b_key] = merged(cartridges.get(b_key, {}), lmap)
+        permanent = merged(getattr(self, "permanent_static_layers", {}), new_perm)
+        validate_mlp_slot_ownership(cartridges, permanent)
+        self.cartridges, self.permanent_static_layers = cartridges, permanent
+        self.manifest_mode_grammars = {**getattr(self, "manifest_mode_grammars", {}), **new_grams}
         self.modified_layers.update(new_mods)
         if max_hi > self.extended_intermediate_size:
             added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
