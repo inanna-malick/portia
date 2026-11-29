@@ -5,12 +5,8 @@ pub(super) fn parse_and_hash_bbh_rows(
     out_json: &Path,
     is_bbh27: bool,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let raw: serde_json::Value = serde_json::from_slice(&fs::read(out_json)?)?;
-    let rows = raw
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("missing `rows` array in {}", out_json.display()))?;
-    build_bbh_verdicts_from_rows(wsm_repo_dir, rows, is_bbh27, false, out_json)
+    let rows = super::super::load_scorer_rows(out_json)?;
+    build_bbh_verdicts_from_rows(wsm_repo_dir, &rows, is_bbh27, false, out_json)
 }
 
 pub(super) fn score_and_hash_bbh_mux_rows(
@@ -29,22 +25,18 @@ fn build_bbh_verdicts_from_rows(
     require_wsm_task_file_gold: bool,
     src_path: &Path,
 ) -> Result<(Vec<HashedCustodyItemVerdict>, BTreeMap<String, f64>)> {
-    let bbh27_gold = match (is_bbh27, wsm_repo_dir) {
-        (true, Some(repo))
-            if require_wsm_task_file_gold || resolve_bbh27_data_dir(repo).is_some() =>
-        {
-            Some(load_wsm_bbh27_task_gold_and_inputs(repo)?)
-        }
-        _ => None,
-    };
-    let compose_gold = match (!is_bbh27, wsm_repo_dir) {
-        (true, Some(repo))
-            if require_wsm_task_file_gold || resolve_wsm_compose_jsonl(repo).is_some() =>
-        {
-            Some(load_wsm_compose_task_gold_and_inputs(repo)?)
-        }
-        _ => None,
-    };
+    let bbh27_gold = wsm_repo_dir
+        .filter(|repo| {
+            is_bbh27 && (require_wsm_task_file_gold || resolve_bbh27_data_dir(repo).is_some())
+        })
+        .map(load_wsm_bbh27_task_gold_and_inputs)
+        .transpose()?;
+    let compose_gold = wsm_repo_dir
+        .filter(|repo| {
+            !is_bbh27 && (require_wsm_task_file_gold || resolve_wsm_compose_jsonl(repo).is_some())
+        })
+        .map(load_wsm_compose_task_gold_and_inputs)
+        .transpose()?;
 
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut per_task_counts: HashMap<String, usize> = HashMap::new();
@@ -54,6 +46,8 @@ fn build_bbh_verdicts_from_rows(
     let mut compose_has_needed_tools = false;
 
     for (row_pos, row) in rows.iter().enumerate() {
+        let finish_kind = super::super::optional_scorer_finish_kind(row.get("finish"))
+            .with_context(|| format!("invalid `finish` for BBH rows[{row_pos}] in {}", src_path.display()))?;
         let raw_task = row
             .get("task")
             .and_then(serde_json::Value::as_str)
@@ -213,23 +207,19 @@ fn build_bbh_verdicts_from_rows(
         } else {
             canonical_task.to_string()
         };
-        let item_id_sha256 = if let Some(c) = compose_ref {
-            sha256_hex_str(&format!("compose:{}", c.id))
+        let item_id = if let Some(item) = compose_ref {
+            format!("compose:{}", item.id)
         } else {
-            sha256_hex_str(&format!("{canonical_task}:{item_idx}"))
+            format!("{canonical_task}:{item_idx}")
         };
         let emitted_tokens = row
             .get("n_tok")
             .or_else(|| row.get("ntok"))
             .and_then(serde_json::Value::as_u64)
             .map_or_else(|| out_txt.split_whitespace().count(), |n| n as usize);
-        let finish_kind = row
-            .get("finish")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| "stop".to_string(), str::to_owned);
 
         verdicts.push(HashedCustodyItemVerdict {
-            item_id_sha256,
+            item_id_sha256: sha256_hex_str(&item_id),
             stratum,
             passed: ok,
             response_sha256: sha256_hex_str(out_txt),

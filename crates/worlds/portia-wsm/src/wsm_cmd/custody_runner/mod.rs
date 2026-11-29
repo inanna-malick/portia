@@ -1,6 +1,7 @@
 //! Sealed untouched WSM scorer subprocess runner & aggregate-only paired discordant reducer
 //! (`wsm_cmd::custody_runner`, `Bricks 2B6 & 2C6a`).
 
+mod audited_rows;
 mod bbh;
 mod gsm;
 mod ifeval;
@@ -25,6 +26,7 @@ use crate::wsm_cmd::custody_preflight::{
     WsmEvalRowKind, WsmSuiteKind,
 };
 use anyhow::{bail, ensure, Context, Result};
+use audited_rows::{load_json_rows_flexible, load_scorer_rows};
 use portia_core::relay::protocol::sibling_deflation::BranchlessBankMuxWireSpec;
 use row_a2_mux::{generate_sealed_row_a2_mux_predictions, RowA2AttestationInputs};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,24 @@ pub struct HashedCustodyItemVerdict {
     pub response_sha256: String,
     pub finish_kind: String,
     pub emitted_tokens: usize,
+}
+
+const FINISH_GUIDANCE: &str = "expected `finish` of stop/eos or length/max_tokens; only BBH/GSM may omit it; explicit unknown is invalid";
+
+fn normalize_known_finish_kind(value: &serde_json::Value) -> Result<String> {
+    let raw = value.as_str().context(FINISH_GUIDANCE)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stop" | "eos" => Ok("stop".to_string()),
+        "length" | "max_tokens" => Ok("length".to_string()),
+        _other => bail!(FINISH_GUIDANCE),
+    }
+}
+
+fn optional_scorer_finish_kind(value: Option<&serde_json::Value>) -> Result<String> {
+    match value {
+        None => Ok("unknown".to_string()),
+        Some(value) => normalize_known_finish_kind(value),
+    }
 }
 
 pub(super) fn sha256_hex_str(s: &str) -> String {
@@ -160,36 +180,6 @@ pub(super) fn write_sealed_file_mode_0600(path: &Path, bytes: &[u8]) -> Result<(
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
-}
-
-pub(super) fn load_json_rows_flexible(path: &Path) -> Result<Vec<serde_json::Value>> {
-    let raw_bytes = fs::read(path).with_context(|| format!("failed reading {}", path.display()))?;
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
-        if let Some(arr) = val.get("rows").and_then(serde_json::Value::as_array) {
-            return Ok(arr.clone());
-        }
-        if let Some(arr) = val.as_array() {
-            return Ok(arr.clone());
-        }
-    }
-    let text = std::str::from_utf8(&raw_bytes)
-        .with_context(|| format!("invalid UTF-8 in {}", path.display()))?;
-    let mut rows = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let row: serde_json::Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid JSONL row at {}:{}", path.display(), idx + 1))?;
-        rows.push(row);
-    }
-    ensure!(
-        !rows.is_empty(),
-        "no `rows` array or JSONL records found in {}",
-        path.display()
-    );
-    Ok(rows)
 }
 
 #[derive(Deserialize)]

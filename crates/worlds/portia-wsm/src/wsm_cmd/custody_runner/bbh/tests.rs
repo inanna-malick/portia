@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn bbh_row_finish_contract() {
+    let repo = tempfile::tempdir().unwrap();
+    let tasks = repo.path().join("data/bbh/data");
+    fs::create_dir_all(&tasks).unwrap();
+    fs::write(
+        tasks.join("navigate.json"),
+        r#"{"examples":[{"target":"(A)"},{"target":"(A)"}]}"#,
+    )
+    .unwrap();
+    let compose = repo.path().join("bbh_generic/integrate/data");
+    fs::create_dir_all(&compose).unwrap();
+    fs::write(compose.join("compose.jsonl"), "{\"id\":\"first\",\"answer\":\"42\",\"atype\":\"num\"}\n{\"id\":\"second\",\"answer\":\"42\",\"atype\":\"num\"}\n").unwrap();
+    for (is_bbh27, completion) in [
+        (true, "The answer is (A)."),
+        (false, "The answer is 42."),
+    ] {
+        super::super::tests::assert_optional_finish_contract(
+            "rows[0]",
+            completion,
+            |path| {
+                let (rows, _) = parse_and_hash_bbh_rows(Some(repo.path()), path, is_bbh27)?;
+                Ok(rows[0].finish_kind.clone())
+            },
+            |path| {
+                let (rows, _) = score_and_hash_bbh_mux_rows(repo.path(), path, is_bbh27)?;
+                assert!(rows[0].passed);
+                Ok(rows[0].finish_kind.clone())
+            },
+        );
+    }
+}
+
+#[test]
+fn malformed_finish_never_discloses_an_untrusted_bbh_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bbh.json");
+    fs::write(&path, r#"{"rows":[{"task":"navigate","out":"answer","ok":true},{"task":"SEALED_CANARY","idx":0,"out":"answer","ok":true,"finish":null}]}"#).unwrap();
+    let err = parse_and_hash_bbh_rows(None, &path, true).unwrap_err();
+    let diagnostic = format!("{err:#}");
+    for required in ["finish", "rows[1]", path.to_str().unwrap()] {
+        assert!(diagnostic.contains(required));
+    }
+    assert!(!diagnostic.contains("SEALED_CANARY"));
+    assert!(err.chain().all(|cause| !cause.to_string().contains("SEALED_CANARY")));
+}
+
+#[test]
 fn bbh27_micro_macro_protocol_split_and_stable_per_task_ids_contract() {
     assert!(BBH27_TOOL_TASKS.contains(&"multistep_arithmetic_two"));
     assert!(!BBH27_TOOL_TASKS.contains(&"date_understanding"));
