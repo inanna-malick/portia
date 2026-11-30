@@ -267,8 +267,24 @@ fn build_verified_outcome_fact(
             diagnostic_probe_sql,
             ..
         } => {
-            let blocker =
-                build_colleague_blocker_fact(world, *trap, pre_db, diagnostic_probe_sql, is_blind)?;
+            use crate::procedural_sql::CalibrationExercise;
+            let blocker = match node.scenario.as_ref().and_then(|turn| turn.calibration_exercise) {
+                Some(CalibrationExercise::MissingRecord { target_key }) => {
+                    anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "missing record exists");
+                    ColleagueBlockerFact::TargetRecordMissing { target_key: vec![SqlScalar::Int(target_key)] }
+                }
+                Some(CalibrationExercise::RestrictedParent { target_key }) => {
+                    let result = query_sqlite_relation(pre_db, diagnostic_probe_sql)?;
+                    let [row] = result.rows.as_slice() else { anyhow::bail!("expected dependent count for one parent"); };
+                    let [SqlScalar::Int(parent), SqlScalar::Int(count)] = row.as_slice() else { anyhow::bail!("invalid parent/dependent count"); };
+                    anyhow::ensure!(*parent == target_key && *count > 0, "no physical blocker for {target_key}");
+                    ColleagueBlockerFact::TargetHasDependentRecords {
+                        target_key: vec![SqlScalar::Int(*parent)], blocking_count: (*count).try_into()?,
+                        sample_blocking_keys: Vec::new(),
+                    }
+                }
+                _ => build_colleague_blocker_fact(world, *trap, pre_db, diagnostic_probe_sql, is_blind)?,
+            };
             Ok(OutcomeFact::BlockedMutation { blocker })
         }
         NodeOracleSpec::CommitWrite { .. } => {
