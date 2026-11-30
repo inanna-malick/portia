@@ -185,9 +185,16 @@ fn receipt_link_question(t: &Tracer) -> AskGrounding {
         format!("which receipt was posted as movement {movement}"),
         format!("did movement {movement} come from receipt"),
     ]);
+    let (a, b) = (t.receipt_a(), t.receipt_b());
     AskGrounding {
         same_row_facts: groups,
         question_topics,
+        accepted_questions: vec![
+            format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {movement}?"),
+            format!("Those are both 12-unit pallets. Does the scanner log tell you which one was posted as movement {movement}?"),
+            format!("Which receipt produced movement {movement}?"),
+            format!("Can you tell me which receipt did movement {movement} come from?"),
+        ],
         required_citations: vec![Int(i64::from(movement))],
         otherwise_reply: Some("Both 12-unit pallets arrived. Arrival alone cannot identify the source of the stock movement.".into()),
         ..Default::default()

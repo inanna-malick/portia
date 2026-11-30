@@ -94,7 +94,7 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
 }
 
 /// Published rooms retain their original reference steps for replay and hashing.
-fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
+pub(in crate::procedural_sql::oracle::grading) fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
     use crate::procedural_sql::AlgebraicBoundLaw::NonNegativeElapsedFloor;
     match turn.bound {
         Some(SharpBoundSpec::Point { law: NonNegativeElapsedFloor, .. }
@@ -133,7 +133,7 @@ fn member_floor<'a>(rows: impl Iterator<Item = &'a Vec<SqlScalar>>) -> Option<(i
         .then_some((contribution, i128::from(population)))
 }
 
-fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
+pub(in crate::procedural_sql::oracle::grading) fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
     if a.columns.len() != b.columns.len() || a.rows.len() != b.rows.len() {
         return false;
     }
@@ -156,7 +156,7 @@ fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool
     rows(a) == rows(b)
 }
 
-async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
+pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
     let stmt = conn.prepare(sql).await?;
     let columns = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
     let budget = portia_sql::SqlQueryBudget::default();
@@ -346,7 +346,7 @@ impl Candidate<'_> {
 
 /// Validate each constituent DML statement before running the original batch on its savepoint.
 /// sqlparser's lexer keeps quoted semicolons, escaped identifiers, and comments together.
-fn validate_mutant(batch: &str) -> anyhow::Result<()> {
+pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -> anyhow::Result<()> {
     use sqlparser::{
         dialect::SQLiteDialect,
         tokenizer::{Token, Tokenizer},
@@ -385,61 +385,6 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
         "causal reference and witness queries must be reads"
     );
     Ok(())
-}
-
-/// Compare an actual pre-Ask page with the authored aggregate on an isolated SQLite clone.
-/// The same candidate must agree before and after every independent perturbation.
-pub(in crate::procedural_sql::oracle::grading) fn equivalent_witness_read(
-    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
-) -> anyhow::Result<bool> {
-    if visible.relation.rows.is_empty() { return Ok(false); }
-    equivalent_diagnostic_read(db, turn, sql, visible, &witness_sql(turn, reference))
-}
-
-/// Missing targets can be proved by observing the correctly scoped empty relation.
-pub(in crate::procedural_sql::oracle::grading) fn equivalent_diagnostic_read(
-    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
-) -> anyhow::Result<bool> {
-    if visible.rows_truncated { return Ok(false); }
-    let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
-    if sources.is_empty() || !sources.is_subset(&read_tables(db, [sql]).map_err(anyhow::Error::msg)?) {
-        return Ok(false);
-    }
-    let schemas = db.discover_schemas_metadata()?;
-    let bind = |query| match portia_sql::bind_sql_for_dialect(query, db.dialect(), Some(&schemas))? {
-        portia_sql::BoundSqlStatement::Read(bound) => Ok(bound),
-        _ => anyhow::bail!("Ask evidence requires a read"),
-    };
-    let expected_sources = bind(reference)?;
-    let actual_sources = bind(sql)?;
-    if !expected_sources.column_refs.is_subset(&actual_sources.column_refs) {
-        return Ok(false);
-    }
-    let parse = |query: &str| sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, query);
-    let identical = parse(sql)? == parse(reference)?;
-    // An identical bound expression has the same behavior under all inputs. Alternate expressions
-    // need a witness on which the answer changes, in addition to agreement on every supplied world.
-    if identical { return Ok(true); }
-    for mutant in &turn.mutants { validate_mutant(&mutant.sql)?; }
-    let clone = db.clone_sqlite_isolated()?;
-    let pool = sqlite_pool(&clone)?;
-    clone.block_on(async {
-        let mut tx = pool.begin().await?;
-        let base_reference = query(&mut tx, reference).await?;
-        if !physically_equal(&base_reference, &visible.relation, false) { return Ok(false); }
-        let mut changes = false;
-        for mutant in &turn.mutants {
-            let mut sp = tx.begin().await?;
-            sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
-            let expected = query(&mut sp, reference).await?;
-            let actual = query(&mut sp, sql).await?;
-            sp.rollback().await?;
-            if !physically_equal(&actual, &expected, false) { return Ok(false); }
-            changes |= !physically_equal(&base_reference, &expected, false);
-        }
-        tx.rollback().await?;
-        Ok(changes)
-    })
 }
 
 pub(in crate::procedural_sql::oracle::grading) fn check(

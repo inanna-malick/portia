@@ -1,6 +1,9 @@
 //! Session-aware epistemic witness checks (`candidates`, `keyed_result`, `rollup_result`,
 //! `owner`, `diagnostic`, `other_candidate_only`, and `grounded_rows`) backed by
 //! [`super::archive::SessionEpistemicLedger`] and [`super::kripke`].
+mod relations;
+pub(super) use relations::{observed_grounding, observed_relation};
+
 use super::archive::SessionEpistemicLedger;
 use super::kripke;
 use super::*;
@@ -13,12 +16,14 @@ pub(super) fn operational_read(
     before_step: Option<usize>, reference: &str,
 ) -> Check {
     let turn = node.scenario.as_ref().ok_or(F::MissingDiagnosticWitness)?;
-    for (sql, page) in ledger.unmutated_reads_before(before_step) {
-        if kripke::fiber::equivalent_diagnostic_read(db, turn, sql, page, reference)? {
-            return Ok(OracleCheck::default());
-        }
-    }
-    Err(F::MissingDiagnosticWitness)
+    let reads = ledger.unmutated_reads_before(before_step);
+    let observed = observed_relation(db, turn, &reads, reference)?
+        || match &turn.ask_grounding {
+            Some(rule) if rule.required_reads.iter().any(|sql| sql == reference) =>
+                observed_grounding(db, turn, rule, &reads)?,
+            _ => false,
+        };
+    OracleCheck::require(observed, F::MissingDiagnosticWitness)
 }
 
 pub(super) fn candidates(
@@ -704,7 +709,7 @@ pub(super) fn diagnostic(
         if let Some(missing) = missing {
             for (sql, page) in &unmutated_reads {
                 if page.relation.rows.is_empty() == missing
-                    && kripke::fiber::equivalent_diagnostic_read(db, turn, sql, page, probe)
+                    && observed_relation(db, turn, &[(sql, page)], probe)
                         .map_err(|err| F::Evaluation(err.to_string()))? {
                     return Ok(OracleCheck::default());
                 }

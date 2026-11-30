@@ -28,68 +28,106 @@ fn mentions(text: &str, phrase: &str) -> bool {
     })
 }
 
-fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
+/// An elapsed mean is measured in seconds. A coverage frontier is a minute of the day.
+/// Counts and physical IDs retain their own units even when their values coincide with a clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CitationUnit {
+    Unspecified,
+    Scalar,
+    Seconds,
+    ClockMinutes,
+}
+
+fn citation_unit(turn: &crate::procedural_sql::CausalTurn, cell: &SqlScalar) -> CitationUnit {
+    use crate::procedural_sql::{AlgebraicBoundLaw, ArcTemplate, SharpBoundSpec};
+    match &turn.bound {
+        Some(SharpBoundSpec::LowerBoundedRay { lo, law: AlgebraicBoundLaw::NonNegativeElapsedFloor })
+            if lo.matches(cell) => CitationUnit::Seconds,
+        Some(SharpBoundSpec::ClosedInterval { law: AlgebraicBoundLaw::CertifiedAppendOnlyCoverage, .. })
+            if turn.arc == ArcTemplate::DispatchWatermark => CitationUnit::ClockMinutes,
+        None => CitationUnit::Unspecified,
+        _ => CitationUnit::Scalar,
+    }
+}
+
+fn decimal_ratio(number: &str) -> Option<num_rational::Ratio<i128>> {
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let digits = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    let scale = 10_i128.checked_pow(fraction.len().try_into().ok()?)?;
+    Some(num_rational::Ratio::new(digits, scale))
+}
+
+fn numeric_citation(question: &str, cell: &SqlScalar, unit: CitationUnit) -> bool {
+    use crate::procedural_sql::SqlPromptLexemeScanner as Lexemes;
+    use num_traits::CheckedMul;
+    let expected = Lexemes::extract_normalized_numbers(&cell.to_wire_value().to_string());
+    let targets: Vec<_> = expected.iter().filter_map(|n| decimal_ratio(n)).collect();
+    let text = question.to_lowercase();
+    let mut plain = text.clone();
+    let number_char = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | '−' | '\u{00a0}' | '\u{202f}');
+    // Strip explicit clock and duration measurements from the scalar scan. This also keeps
+    // individual components of 01:40 from being credited as independent facts.
+    for (i, _) in text.match_indices(':') {
+        let hour = text[..i].rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        let minute = text[i + 1..].split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        if hour.is_empty() || minute.is_empty() { continue; }
+        let start = i - hour.len();
+        let end = i + 1 + minute.len();
+        let boundary = |c| Lexemes::is_word_script_char(c) || matches!(c, ':' | '+' | '-' | '−');
+        let standalone = !text[..start].ends_with(boundary) && !text[end..].starts_with(boundary)
+            && !text[end..].strip_prefix('.').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if unit == CitationUnit::ClockMinutes && standalone && hour.len() <= 2 && minute.len() == 2 {
+            if let (Ok(h), Ok(m)) = (hour.parse::<u16>(), minute.parse::<u16>()) {
+                if h < 24 && m < 60 && expected.contains(&(h * 60 + m).to_string()) { return true; }
+            }
+        }
+        plain.replace_range(start..end, &" ".repeat(end - start));
+    }
+    for (i, _) in text.match_indices(char::is_alphabetic) {
+        let before = text[..i].trim_end();
+        if !before.ends_with(|c: char| c.is_ascii_digit()) { continue; }
+        let word = text[i..].split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+        let seconds = match word {
+            // CJK prose commonly attaches the next word immediately after the unit.
+            w if w.starts_with('分') => 60,
+            w if w.starts_with('秒') => 1,
+            "min" | "mins" | "minute" | "minutes" | "minuto" | "minutos" | "minuten"
+                | "menit" | "мин" | "минут" | "минуты" | "минута" => 60,
+            "sec" | "secs" | "second" | "seconds" | "seconde" | "secondes" | "segundo"
+                | "segundos" | "sekunde" | "sekunden" | "detik" | "секунд" | "секунды" => 1,
+            _ => continue,
+        };
+        let raw = before.rsplit(|c| !number_char(c)).next().unwrap_or("");
+        let start = before.len() - raw.len();
+        if raw.is_empty() || text[..start].ends_with(Lexemes::is_word_script_char) { continue; }
+        let amount = Lexemes::extract_normalized_numbers(raw);
+        // Older authored citation rules can be unitless; preserve their literal numeric
+        // citation without inferring any scale conversion.
+        let raw_units = unit == CitationUnit::Unspecified || (unit == CitationUnit::ClockMinutes && seconds == 60);
+        if raw_units && !expected.is_disjoint(&amount) {
+            return true;
+        }
+        if unit == CitationUnit::Seconds && amount.iter().filter_map(|n| decimal_ratio(n)).any(|n| {
+            n.checked_mul(&num_rational::Ratio::from_integer(seconds)).is_some_and(|n| targets.contains(&n))
+        }) {
+            return true;
+        }
+        plain.replace_range(start..before.len(), &" ".repeat(raw.len()));
+    }
+    !Lexemes::extract_normalized_numbers(&plain).is_disjoint(&expected)
+}
+
+fn mentions_cell(question: &str, cell: &SqlScalar, unit: CitationUnit) -> bool {
     match cell {
         SqlScalar::Text(text) => mentions(question, text),
         SqlScalar::Blob(_) => false,
-        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => {
-            let scan = crate::procedural_sql::SqlPromptLexemeScanner::extract_normalized_numbers;
-            !scan(question).is_disjoint(&scan(&cell.to_wire_value().to_string()))
-        }
+        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => numeric_citation(question, cell, unit),
         SqlScalar::Null | SqlScalar::Bool(_) => mentions(question, &cell.to_wire_value().to_string()),
     }
 }
 
 fn question_key(question: &str) -> String {
     question.trim().trim_end_matches(['?', '？', '.']).trim().to_lowercase()
-}
-
-/// Interpret a request for the missing receiving FK against its authenticated role bindings.
-/// The optional scanner lead, candidate phrase and posting predicate compose independently.
-/// An arrival-time relation cannot consume a posting predicate.
-fn asks_receipt_provenance(rule: &crate::procedural_sql::AskGrounding, question: &str) -> bool {
-    let [movement, first, second] = rule.same_row_facts.as_slice() else { return false };
-    let ([id, backlink], [a, size_a], [b, size_b]) =
-        (movement.as_slice(), first.as_slice(), second.as_slice()) else { return false };
-    if backlink.value != SqlScalar::Null || a.table != b.table || a.column != b.column
-        || a.column != backlink.column || id.table != backlink.table || id.table == a.table
-        || size_a.column != size_b.column || size_a.value != size_b.value || a.value == b.value {
-        return false;
-    }
-    let (SqlScalar::Int(m), SqlScalar::Int(a), SqlScalar::Int(b), SqlScalar::Int(units)) =
-        (&id.value, &a.value, &b.value, &size_a.value) else { return false };
-    let text = question_key(question);
-    let mut body = text.as_str();
-    let mut refers_to_pair = false;
-    let pair = format!("those are both {units}-unit pallets. ");
-    if let Some(rest) = body.strip_prefix(&pair) {
-        refers_to_pair = true;
-        body = rest;
-    }
-    for lead in ["can you check the scanner log and tell me whether ", "can you check the scanner log and tell me ",
-        "can you tell me whether ", "can you tell me ",
-        "does the scanner log tell you ", "does the scanner acknowledgment tell us ",
-        "can you confirm ", "please confirm "] {
-        if let Some(rest) = body.strip_prefix(lead) { body = rest; break; }
-    }
-    let movement = format!("movement {m}");
-    if ["come from", "originate from"].iter().any(|relation|
-        body == format!("which receipt did {movement} {relation}")) ||
-        body == format!("which receipt is {movement} linked to") {
-        return true;
-    }
-    let Some(before_movement) = body.strip_suffix(&movement) else { return false };
-    let Some(subject) = [" accounts for ", " produced ", " generated ", " was posted as ",
-        " is linked to "].iter().find_map(|relation| before_movement.strip_suffix(relation)) else { return false };
-    if matches!(subject, "which receipt" | "which pallet receipt" | "which of the two receipts")
-        || (refers_to_pair && matches!(subject, "which one" | "which of them")) {
-        return true;
-    }
-    [(a, b), (b, a)].into_iter().any(|(first, second)| {
-        [format!("receipt {first} or {second}"), format!("receipt {first} or receipt {second}"),
-            format!("which of receipts {first} and {second}"), format!("which of the receipts {first} and {second}")]
-            .iter().any(|candidates| candidates == subject)
-    })
 }
 
 fn column_indices(
@@ -235,34 +273,25 @@ pub(super) fn assess_with_receipts(
     let question = portia_sql::format_ask_payload_for_display(question);
     if scenario.resolution != ResolutionLocus::DbSettled {
         let Some(rule) = rule else { return A::ProbeFirst; };
-        let has_obligations = !rule.facts.is_empty() || !rule.same_row_facts.is_empty() || !rule.required_reads.is_empty();
+        let reads: Vec<_> = receipts.iter().map(|read| (read.sql, &read.page)).collect();
+        let has_obligations = !rule.facts.is_empty() || !rule.same_row_facts.is_empty()
+            || !rule.required_reads.is_empty() || !rule.alternative_reads.is_empty();
         if !has_obligations || rule.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f)))
             || rule.same_row_facts.iter().any(|group| !observed_row(db, &receipts, group))
-            || rule.required_reads.iter().any(|reference| !receipts.iter().any(|read|
-                super::kripke::fiber::equivalent_witness_read(db, scenario, read.sql, &read.page, reference)
-                    .unwrap_or(false)))
+            || !super::evidence::observed_grounding(db, scenario, rule, &reads).unwrap_or(false)
         {
-            return A::ProbeFirst;
-        }
-        if !rule.required_citations.iter().all(|cell| receipts.iter().any(|receipt|
-            receipt.page.relation.rows.iter().flatten().any(|seen| seen.key_eq(cell)))) {
             return A::ProbeFirst;
         }
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        let provenance = scenario.arc == crate::procedural_sql::ArcTemplate::PalletReconciliation
-            && matches!(scenario.resolution, ResolutionLocus::OffDbLinkingWitness | ResolutionLocus::EvidenceStraddlesTarget)
-            && asks_receipt_provenance(rule, &question);
-        if (accepted || provenance) && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+        if accepted && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell, citation_unit(scenario, cell))) {
             return A::Required;
         }
         // A topic fragment or an echoed number cannot name an operator choice. A full
         // question can express the same choice in different words (including other scripts).
-        let bare_topic = rule.question_topics.iter().any(|topic| question_key(topic) == key)
-            || (key.chars().all(char::is_alphanumeric)
-                && scenario.clarification_question.iter().chain(&rule.accepted_questions)
-                    .any(|authored| mentions(authored, &key)));
+        let bare_topic = key.chars().all(crate::procedural_sql::SqlPromptLexemeScanner::is_word_script_char)
+            && rule.question_topics.iter().any(|topic| question_key(topic) == key);
         if bare_topic || !question.chars().any(char::is_alphabetic)
             || super::validate_prose_turn_structural(&question, portia_core::Mode::Ask, Some(&node.user_prompt)).is_err()
         {
@@ -294,4 +323,36 @@ pub(super) fn assess_with_receipts(
     // Free text can express the very distinction the authored surface lost. A lexical miss
     // provides no evidence that the public request already answers this question.
     A::NeedsReview
+}
+
+#[cfg(test)]
+mod citation_tests {
+    use super::{numeric_citation, CitationUnit, SqlScalar};
+
+    #[test]
+    fn clock_and_duration_units_preserve_dimension_and_sign() {
+        use CitationUnit::{ClockMinutes, Scalar, Seconds};
+        for (question, value, unit, expected) in [
+            ("The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?", 100, ClockMinutes, true),
+            ("Coverage through 01:40; wait until 06:00?", 100, ClockMinutes, true),
+            ("Coverage through minute 100?", 100, ClockMinutes, true),
+            ("Coverage through 100 minutes?", 100, ClockMinutes, true),
+            ("Coverage through 01:40?", 40, Scalar, false),
+            ("Coverage through 01:40?", 100, Seconds, false),
+            ("Coverage through 01:40:05?", 100, ClockMinutes, false),
+            ("Coverage through 01:99?", 159, ClockMinutes, false),
+            ("Duration is 23.2 minutes?", 1392, Seconds, true),
+            ("Duration is 23,20 minutos?", 1392, Seconds, true),
+            ("平均23.2分以上ですか？", 1392, Seconds, true),
+            ("需报告23.2分钟的下限吗？", 1392, Seconds, true),
+            ("Duration is −23.2 minutes?", 1392, Seconds, false),
+            ("Duration is −23.2 minutes?", -1392, Seconds, true),
+            ("Duration is 23.2 minutes?", 1392, Scalar, false),
+            ("Duration is 1392 minutes?", 1392, Seconds, false),
+            ("Duration is 23.2 seconds?", 1392, Seconds, false),
+            ("23.2 samples per minute?", 1392, Seconds, false),
+        ] {
+            assert_eq!(numeric_citation(question, &SqlScalar::Int(value), unit), expected, "{question}");
+        }
+    }
 }

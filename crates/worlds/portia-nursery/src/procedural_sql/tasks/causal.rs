@@ -213,6 +213,11 @@ pub struct AskGrounding {
     /// Complete physical relations required before the operator may disclose the missing fact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_reads: Vec<String>,
+    /// Each inner list is a sufficient conjunction of independently observed relations.
+    /// For example, a population, its completed count and its elapsed floor support the
+    /// same clarification as a single pending-count census.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternative_reads: Vec<Vec<String>>,
     /// These scalars must have been disclosed and cited before an authored question grants the final answer. Other grounded wording goes to independent review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_citations: Vec<portia_sql::SqlScalar>,

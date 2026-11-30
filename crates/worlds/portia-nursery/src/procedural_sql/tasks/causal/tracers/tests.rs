@@ -29,7 +29,7 @@ fn check_read_and_mutants(t: &Tracer, turn: Turn) {
             .causal
             .ask_grounding
             .as_ref()
-            .is_some_and(|g| !g.facts.is_empty() || !g.same_row_facts.is_empty()));
+            .is_some_and(|g| !g.facts.is_empty() || !g.same_row_facts.is_empty() || !g.required_reads.is_empty()));
     }
     let NodeOracleSpec::ReadQuery { reference_sql, .. } = &turn.oracle else {
         let NodeOracleSpec::CommitWrite {
@@ -451,4 +451,41 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
         );
         assert!(!verdict.is_pass(), "{projection:?}: {verdict:?}");
     }
+}
+
+#[test]
+fn split_frontier_and_missed_dispatch_reads_ground_the_hold() {
+    use crate::procedural_sql::{
+        assess_causal_ask, evaluate_node_submission, open_node_pre_state_backend, replay_lineage_on_live_driver,
+        CausalAskAssessment, NodeSubmission, TraceSteps,
+    };
+    use portia_core::Mode;
+
+    let mut tree = tree_at(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging, observed_miss: false,
+    }, 180_062);
+    let tracer = Tracer::from_world(tree.world.operational().unwrap());
+    let node = &mut tree.nodes[1];
+    assert!(matches!(node.oracle, NodeOracleSpec::PolicyHold { .. }));
+    let pos = node.reference_steps.iter().position(|s| s.mode == Mode::Read).unwrap();
+    let mut events = node.reference_steps[pos].clone();
+    node.reference_steps[pos].payload = tracer.sql(&format!(
+        "SELECT $through_min AS high_water FROM $frontiers WHERE $site={} AND $shift=7 AND $source='$carrier' AND $certified=1 ORDER BY $batch DESC LIMIT 1;", tracer.tag));
+    events.payload = tracer.sql(&format!(
+        "SELECT $events.$event AS missed_event FROM $events JOIN $runs ON $runs.$run=$events.$run WHERE $runs.$shift=7 AND $events.$source='$carrier' AND $events.$kind='$miss' AND $runs.$site={} AND $events.$valid_min BETWEEN 0 AND 359;", tracer.tag));
+    node.reference_steps.insert(pos+1, events);
+
+    let replay = replay_lineage_on_live_driver(&tree, 1).unwrap();
+    let node = &tree.nodes[1];
+    let db = open_node_pre_state_backend(&tree.world, node).unwrap();
+    let ask = replay.observed_steps.iter().position(|s| s.action.mode() == Mode::Ask).unwrap();
+    let q = "At 01:40 we still have no misses. Shall I report that slice or wait for six?";
+    let assess = |prefix| assess_causal_ask(&db, node, &replay.inherited_history, prefix, q);
+    assert_eq!(assess(&replay.observed_steps[..ask]), CausalAskAssessment::UnvettedClarification);
+    assert_eq!(assess(&replay.observed_steps[..pos+1]), CausalAskAssessment::ProbeFirst);
+    let verdict = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
+        inherited_history: &replay.inherited_history, steps: TraceSteps::Recorded(&replay.observed_steps),
+        pre_sqlite_path: None, post_sqlite_path: None,
+    });
+    assert!(verdict.is_pass(), "{verdict:?}");
 }
