@@ -19,6 +19,7 @@ use crate::roguelite_lattice::IdentifierSwarm;
 use super::lexicon::{self, domain_pack, mix64};
 
 mod build;
+pub use build::sampling::{arb_nursery_act, arb_schema_archetype, arb_xhard_flavor, arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
 pub(crate) mod causal;
 mod catalog;
 mod ddl;
@@ -28,7 +29,7 @@ mod seed;
 mod spec;
 
 use build::shuffled_ranks;
-pub use causal::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence};
+pub use causal::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
 pub use catalog::{
     AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, TableBlueprint, ViewBlueprint,
     WorldCatalog,
@@ -228,3 +229,5 @@ pub fn key_sql_literals(key: &PrimaryKeyValue) -> Vec<String> {
         PrimaryKeyValue::Composite { k1, k2 } => vec![sql_str(k1), k2.to_string()],
     }
 }
+
+pub use causal::{ExternalTransferCase, ExternalTransferFixture};

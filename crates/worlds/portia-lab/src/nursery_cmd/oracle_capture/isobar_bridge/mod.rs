@@ -104,6 +104,46 @@ fn complete_history(mut spans: &[EpisodeWireSpan], observation: &EpisodeWireSpan
     matches!(observation.kind, EpisodeSpanKind::ToolObservation { turn_index, .. } if turn.checked_sub(1) == Some(turn_index))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(in crate::nursery_cmd) enum ForkRejection {
+    NonSingleAxis,
+    UnsupportedTeacher,
+    SameWarrant,
+    IncompleteHistory,
+    InvalidSqlFrame,
+    InvalidWarrantedSqlPayload,
+    PriorSpanDiffers { span: usize },
+    InvalidRecordedTokens { span: usize },
+    SameObservation,
+    DifferenceOutsideObservationBody,
+}
+
+/// Reassemble the exact routed SQL; closing pieces may cross the payload/base mount boundary.
+fn recorded_sql(turn: &[EpisodeWireSpan; 4]) -> Option<String> {
+    let route = RouteTag::ToDatabase;
+    if turn[2].inferred_mode?.route_tag() != route { return None; }
+    let wire: String = turn.iter().map(|span| span.text.as_str()).collect();
+    let assistant = wire.strip_prefix("<|im_start|>assistant\n")?
+        .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?.strip_suffix(route.close_tag())?;
+    // The route opener is a whole wire line. A SQL literal may itself contain `<sql>`.
+    let (_, sql) = assistant.split_once("\n<sql>\n")?;
+    let sql = sql.trim();
+    (!sql.is_empty()).then(|| sql.to_owned())
+}
+
+pub(super) fn verify_next_sql_payload(
+    tokenizer: &TokenizerHarness, warranted_mode: Mode, next: Option<&super::harvester::evidence::WarrantedSqlPayload>,
+) -> bool {
+    if warranted_mode.route_tag() != RouteTag::ToDatabase { return next.is_none(); }
+    let Some(next) = next else { return false };
+    next.spans[2].inferred_mode == Some(warranted_mode)
+        && next.spans.iter().enumerate().all(|(i, span)|
+            matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == i)
+            && ids_decode_to_recorded_bytes(span, tokenizer))
+        && recorded_sql(&next.spans).is_some_and(|sql| sql == next.sql.trim())
+}
+
 /// The observation index identifies the SQL step chosen by the producer. A later
 /// difference cannot redeem a mismatched SHOW, DESCRIBE, thought, or target query.
 pub(in crate::nursery_cmd) fn verify_observation_fork(
@@ -112,7 +152,8 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
     right: &[EpisodeWireSpan],
     target_observation_span: usize,
     warrants: [(Mode, Option<ResultRowPresence>); 2],
-) -> Option<VerifiedObservationFork> {
+) -> Result<VerifiedObservationFork, ForkRejection> {
+    use ForkRejection::*;
     if warrants[0] == warrants[1]
         || warrants
             .iter()
@@ -120,10 +161,10 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
         || (warrants[0].0 == warrants[1].0
             && warrants.iter().any(|(_, presence)| presence.is_none()))
     {
-        return None;
+        return Err(SameWarrant);
     }
-    let (left_obs, prefix) = left.split_last()?;
-    let (right_obs, other_prefix) = right.split_last()?;
+    let (left_obs, prefix) = left.split_last().ok_or(IncompleteHistory)?;
+    let (right_obs, other_prefix) = right.split_last().ok_or(IncompleteHistory)?;
     if prefix.len() != target_observation_span
         || prefix.len() != other_prefix.len()
         || !complete_history(prefix, left_obs)
@@ -136,56 +177,44 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
         )
         || !same_span_role(left_obs, right_obs)
     {
-        return None;
+        return Err(IncompleteHistory);
     }
 
-    let last_turn = prefix.last_chunk::<4>()?;
-    let sql_route = RouteTag::ToDatabase;
-    if last_turn[2].inferred_mode?.route_tag() != sql_route {
-        return None;
-    }
-    // Close-tag tokens (and their leading newline) can cross the payload/base
-    // bank boundary. Check the concatenated wire without retokenizing it.
-    let target_turn: String = last_turn.iter().map(|s| s.text.as_str()).collect();
-    let framed_body = target_turn
-        .strip_prefix("<|im_start|>assistant\n")?
-        .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?
-        .strip_suffix(sql_route.close_tag())?;
-    let (_, sql) = framed_body.rsplit_once(sql_route.open_tag())?;
-    if sql.trim().is_empty() {
-        return None;
-    }
+    let last_turn = prefix.last_chunk::<4>().ok_or(IncompleteHistory)?;
+    if recorded_sql(last_turn).is_none() { return Err(InvalidSqlFrame); }
     let mut global = 0;
-    for (a, b) in prefix.iter().zip(other_prefix) {
+    for (span, (a, b)) in prefix.iter().zip(other_prefix).enumerate() {
         if !same_span_role(a, b)
             || a.text != b.text
             || a.token_ids != b.token_ids
-            || !ids_decode_to_recorded_bytes(a, tokenizer)
         {
-            return None;
+            return Err(PriorSpanDiffers { span });
+        }
+        if !ids_decode_to_recorded_bytes(a, tokenizer) {
+            return Err(InvalidRecordedTokens { span });
         }
         global += a.token_ids.len();
     }
 
-    let a_body = ObservationWireChunk::extract_tool_response_body(&left_obs.text).ok()?;
-    let b_body = ObservationWireChunk::extract_tool_response_body(&right_obs.text).ok()?;
-    if a_body == b_body
-        || !ids_decode_to_recorded_bytes(left_obs, tokenizer)
+    let a_body = ObservationWireChunk::extract_tool_response_body(&left_obs.text).map_err(|_| InvalidSqlFrame)?;
+    let b_body = ObservationWireChunk::extract_tool_response_body(&right_obs.text).map_err(|_| InvalidSqlFrame)?;
+    if a_body == b_body { return Err(SameObservation); }
+    if !ids_decode_to_recorded_bytes(left_obs, tokenizer)
         || !ids_decode_to_recorded_bytes(right_obs, tokenizer)
     {
-        return None;
+        return Err(InvalidRecordedTokens { span: target_observation_span });
     }
     let token_in_span = left_obs
         .token_ids
         .iter()
         .zip(&right_obs.token_ids)
-        .position(|(a, b)| a != b)?;
+        .position(|(a, b)| a != b).ok_or(DifferenceOutsideObservationBody)?;
     let byte_offset = tokenizer
         .tok_env()
         .tok_trie()
         .decode(&left_obs.token_ids[..token_in_span])
         .len();
-    let body_offset = byte_offset.checked_sub(ObservationWireChunk::OPEN.len())?;
+    let body_offset = byte_offset.checked_sub(ObservationWireChunk::OPEN.len()).ok_or(DifferenceOutsideObservationBody)?;
     let first_body_byte = a_body
         .bytes()
         .zip(b_body.bytes())
@@ -199,9 +228,9 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
     if body_offset > first_body_byte
         || body_offset + first_piece(left_obs).max(first_piece(right_obs)) <= first_body_byte
     {
-        return None;
+        return Err(DifferenceOutsideObservationBody);
     }
-    Some(VerifiedObservationFork {
+    Ok(VerifiedObservationFork {
         first_differing_span: target_observation_span,
         first_differing_token: global + token_in_span,
         token_in_span,

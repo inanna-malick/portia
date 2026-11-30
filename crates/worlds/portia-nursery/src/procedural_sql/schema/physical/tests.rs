@@ -122,7 +122,9 @@ fn a_flat_fixture_round_trips_but_cannot_impersonate_an_operational_world() {
 #[test]
 fn operational_identifiers_and_text_values_are_partition_disjoint() {
     let mut inventories = Vec::new();
-    let mut projections = Vec::new();
+    use crate::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
+    let mut projections: Vec<_> = [OnStatement, InAccountDirectory].into_iter()
+        .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient }).collect();
     for enabled in [false, true] {
         for frontier in [DispatchFrontier::IngestLagging, DispatchFrontier::ShiftComplete] {
             projections.push(DbProjectionOp::Dispatch { frontier, observed_miss: enabled });

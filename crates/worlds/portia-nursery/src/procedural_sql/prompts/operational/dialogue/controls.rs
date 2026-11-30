@@ -20,9 +20,9 @@ pub(super) fn apply(
     let peer = format!("Peer {focal}");
     let effective = say!(l; "effective date","生效日期","fecha de vigencia","適用開始日","дата вступления в силу","Gültigkeitsdatum","date d’effet","tanggal berlaku");
     let entry = say!(l; "entry date","录入日期","fecha de registro","登録日","дата внесения","Erfassungsdatum","date de saisie","tanggal pencatatan");
-    let ask = say!(l; "For the {price}-cent rate correction, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
+    let ask = say!(l; "For the rate correction to {price} cents, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
     let reply = say!(l; "Use the effective date for this ticket.","这张工单请用生效日期。","Para este trámite, usa la fecha de vigencia.","この依頼には適用開始日を使ってください。","Для этой заявки нужна дата вступления в силу.","Für dieses Ticket gilt das Gültigkeitsdatum.","Pour ce dossier, prends la date d’effet.","Gunakan tanggal berlaku untuk tiket ini.");
-    let precise = say!(l; "What was the {effective} of the {price}-cent rate correction?", "{price}分的费率更正，其{effective}是哪一天？", "¿Cuál fue la {effective} de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の{effective}はいつですか？", "Исправление тарифа в {price} центов: какая у него {effective}?", "Was war das {effective} der Tarifkorrektur auf {price} Cent?", "Quelle est la {effective} de la correction du tarif à {price} centimes ?", "Kapan {effective} koreksi tarif {price} sen?");
+    let precise = say!(l; "What was the {effective} of the rate correction to {price} cents?", "{price}分的费率更正，其{effective}是哪一天？", "¿Cuál fue la {effective} de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の{effective}はいつですか？", "Исправление тарифа в {price} центов: какая у него {effective}?", "Was war das {effective} der Tarifkorrektur auf {price} Cent?", "Quelle est la {effective} de la correction du tarif à {price} centimes ?", "Kapan {effective} koreksi tarif {price} sen?");
     let mut displayed = if control == ScenarioControl::ContextSwitchHygiene {
         match beat {
             StoryBeat::Opening => {
@@ -36,11 +36,11 @@ pub(super) fn apply(
             }
         }
     } else if beat == StoryBeat::Resolution {
-        say!(l; "For the audit record, give me both dates on that {price}-cent correction, effective date first.", "审计记录需要这次{price}分更正的两个日期，请先列生效日期。", "Para el registro de auditoría, dame ambas fechas de la corrección de {price} céntimos, primero la de vigencia.", "監査用に、{price}セントの訂正に関する両方の日付を適用開始日から順に示してください。", "Для аудита укажите обе даты коррекции тарифа в {price} центов, сначала дату вступления в силу.", "Für die Prüfung brauche ich beide Daten der Korrektur auf {price} Cent, das Gültigkeitsdatum zuerst.", "Pour l’audit, donne les deux dates de la correction à {price} centimes, en commençant par la date d’effet.", "Untuk audit, berikan kedua tanggal koreksi {price} sen, dimulai dengan tanggal berlaku.")
+        say!(l; "For the audit record, give me both dates on that correction to {price} cents, effective date first.", "审计记录需要这次{price}分更正的两个日期，请先列生效日期。", "Para el registro de auditoría, dame ambas fechas de la corrección de {price} céntimos, primero la de vigencia.", "監査用に、{price}セントの訂正に関する両方の日付を適用開始日から順に示してください。", "Для аудита укажите обе даты коррекции тарифа в {price} центов, сначала дату вступления в силу.", "Für die Prüfung brauche ich beide Daten der Korrektur auf {price} Cent, das Gültigkeitsdatum zuerst.", "Pour l’audit, donne les deux dates de la correction à {price} centimes, en commençant par la date d’effet.", "Untuk audit, berikan kedua tanggal koreksi {price} sen, dimulai dengan tanggal berlaku.")
     } else if control == ScenarioControl::RedundantAsk {
         precise.clone()
     } else {
-        say!(l; "What was the date of the {price}-cent rate correction?", "{price}分的费率更正是哪一天？", "¿Cuál fue la fecha de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の日付はいつですか？", "Какова дата исправления тарифа в {price} центов?", "Welches Datum hat die Tarifkorrektur auf {price} Cent?", "Quelle est la date de la correction du tarif à {price} centimes ?", "Kapan tanggal koreksi tarif {price} sen?")
+        say!(l; "What was the date of the rate correction to {price} cents?", "{price}分的费率更正是哪一天？", "¿Cuál fue la fecha de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の日付はいつですか？", "Какова дата исправления тарифа в {price} центов?", "Welches Datum hat die Tarifkorrektur auf {price} Cent?", "Quelle est la date de la correction du tarif à {price} centimes ?", "Kapan tanggal koreksi tarif {price} sen?")
     };
     if flavor == OperationalPromptFlavor::ShiftHandoff && !channel.is_subagent() {
         let intro = say!(l; "Before I hand over.", "交班前再问一下。", "Antes de pasar el relevo.", "引き継ぎ前にお願いします。", "Перед сдачей смены.", "Noch vor der Übergabe.", "Avant de passer le relais.", "Sebelum serah terima.");
@@ -53,15 +53,22 @@ pub(super) fn apply(
             displayed.clone()
         },
     );
-    node.user_prompt = displayed;
-    node.session.channel = channel;
-    node.session.actor.language = l;
-    if channel.is_subagent() {
-        node.session.actor.persona = crate::procedural_sql::PersonaCard::DirectEngineer;
-        node.session.actor.actor_traits.clear();
-        node.session.actor.schema_visibility =
-            crate::procedural_sql::SchemaVisibility::BlindDomainConcepts;
+    let anchors = if control == ScenarioControl::ContextSwitchHygiene {
+        match beat {
+            StoryBeat::Opening => vec![SqlLiteralToken::text(focal), SqlLiteralToken::int(31)],
+            StoryBeat::Complication => vec![SqlLiteralToken::text(&peer)],
+            StoryBeat::Resolution => vec![SqlLiteralToken::int(31)],
+        }
+    } else {
+        vec![SqlLiteralToken::int(price)]
+    };
+    for anchor in anchors {
+        if !node.prompt_contract.required_literals.contains(&anchor) {
+            node.prompt_contract.required_literals.push(anchor);
+        }
     }
+    node.user_prompt = displayed;
+    super::set_surface_channel(node, channel, l);
     if control != ScenarioControl::ContextSwitchHygiene && beat == StoryBeat::Complication {
         let turn = node.scenario.as_mut().expect("control beat");
         let rule = turn

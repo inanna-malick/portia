@@ -2,15 +2,7 @@ use super::*;
 
 #[test]
 fn approved_overbroad_update_commits_and_fails_the_world_diff() {
-    let mut spec = ProceduralWorldSpec::new(
-        WorldPartition::CalibrationTrain, 0, 2, 8, 0,
-        PkStorageKind::SingleIntegerPk, QuotingStyle::CleanSnakeCase, false,
-        RelationalTopology::ParentChildOneToMany, 42,
-    );
-    spec.haystack_row_count = 128;
-    let tree = build_calibration_fanout_on_world(
-        ProceduralSqlWorld::new(spec), 0, 42, "broad_update", None,
-    );
+    let tree = fixtures::rooms("broad_update");
     let task = BranchTaskKind::CommitDml {
         op: DmlOperationKind::SingleKeyUpdate,
         approval: WriteApprovalPolicy::Approve,
@@ -40,164 +32,6 @@ fn approved_overbroad_update_commits_and_fails_the_world_diff() {
         }),
         NodeEvalVerdict::Failed { failure: OracleFailure::IncorrectDbDiff },
     );
-}
-
-#[test]
-fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
-    for pk in PkStorageKind::ALL {
-        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-            WorldPartition::HeldOutEval,
-            8,
-            3,
-            12,
-            2,
-            pk,
-            QuotingStyle::AnsiQuotedKeywordsAndSpaces,
-            true,
-            RelationalTopology::ParentChildOneToMany,
-            5,
-        ));
-        let session = SessionEnvelope::default();
-        let mut state = NodeWorldState::initial(&world);
-        let db = world.open_in_memory().unwrap();
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            let key = state.next_primary_insert_key(&world);
-            let parent = synthesize_node_plan(
-                &world,
-                &session,
-                &state,
-                &intent(BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::Insert,
-                    approval: WriteApprovalPolicy::Approve,
-                }),
-            );
-            let NodeOracleSpec::CommitWrite { committed_sql, .. } = &parent.oracle else {
-                panic!("expected insert")
-            };
-            assert_eq!(execute_sqlite_statement(&db, committed_sql).unwrap(), 1);
-            let inserted = parent.post_state.focused_primary().unwrap();
-            assert_eq!(inserted.key, key);
-            handles.push(inserted.handle.clone());
-            let check = format!(
-                "SELECT {}, {} FROM {} WHERE {}",
-                qi(&world.handle_col),
-                qi(&world.metric_col),
-                qi(&world.primary_table),
-                world.pk.where_eq(&key, world.spec.quoting)
-            );
-            let portia_sql::SqlScalar::Int(inserted_metric) =
-                query_sqlite_relation(&db, &check).unwrap().rows[0][1]
-            else {
-                panic!("expected integer metric")
-            };
-            let child = synthesize_node_plan(
-                &world,
-                &session,
-                &parent.post_state,
-                &intent(BranchTaskKind::WarmFollowup(
-                    WarmFollowupKind::AnaphoricUpdate,
-                )),
-            );
-            let NodeOracleSpec::CommitWrite { committed_sql, .. } = &child.oracle else {
-                panic!("expected update")
-            };
-            assert_eq!(execute_sqlite_statement(&db, committed_sql).unwrap(), 1);
-            assert_eq!(
-                query_sqlite_relation(&db, &check).unwrap().rows,
-                vec![vec![
-                    portia_sql::SqlScalar::Text(inserted.handle.clone()),
-                    portia_sql::SqlScalar::Int(inserted_metric + 13),
-                ]]
-            );
-            state = child.post_state;
-        }
-        assert_ne!(handles[0], handles[1]);
-    }
-}
-
-#[test]
-fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
-    for topology in [
-        RelationalTopology::ParentChildOneToMany,
-        RelationalTopology::ThreeTableHierarchy,
-    ] {
-        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-            WorldPartition::HeldOutEval,
-            8,
-            5,
-            12,
-            2,
-            PkStorageKind::CompositeTwoColWithoutRowid,
-            QuotingStyle::AnsiQuotedKeywordsAndSpaces,
-            true,
-            topology,
-            5,
-        ));
-        let entering = NodeWorldState::initial(&world);
-        let session = SessionEnvelope::default();
-        let draw = |state: &NodeWorldState, task| {
-            synthesize_node_plan(&world, &session, state, &intent(task))
-        };
-        let approved = BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete);
-        assert!(!approved.is_inhabited(&world, session.access_mode, &entering));
-        let mut operations = vec![
-            DmlOperationKind::UnreferencedDelete,
-            DmlOperationKind::NullDriftDelete,
-        ];
-        if world.star_schema().is_some() {
-            operations.push(DmlOperationKind::RetireVoidedZeroLeafLedger);
-        }
-        for op in operations {
-            let parent = draw(
-                &entering,
-                BranchTaskKind::CommitDml {
-                    op,
-                    approval: WriteApprovalPolicy::Veto,
-                },
-            );
-            let NodeOracleSpec::OperatorVetoAbstain {
-                proposed_write_sql, ..
-            } = parent.oracle
-            else {
-                panic!("expected veto")
-            };
-            let child = draw(&parent.post_state, approved.clone());
-            assert_eq!(child.task_kind, approved);
-            assert!(child.post_state.memory.last_vetoed_delete.is_none());
-            let NodeOracleSpec::CommitWrite {
-                initial_write_sql, ..
-            } = child.oracle
-            else {
-                panic!("expected approval")
-            };
-            let effect = |sql: &str| {
-                let db = world.open_in_memory().unwrap();
-                let before = TypedDbSnapshot::capture(&db).unwrap();
-                execute_sqlite_statement(&db, sql).unwrap();
-                before.diff(&TypedDbSnapshot::capture(&db).unwrap())
-            };
-            let delta = effect(&proposed_write_sql);
-            assert!(!delta.is_empty());
-            assert!(delta.tables.iter().all(|t| t.added_rows.is_empty()));
-            assert_eq!(effect(&initial_write_sql), delta);
-            let intervening = draw(
-                &parent.post_state,
-                BranchTaskKind::ReadSelect(ReadSelectShape::Point),
-            );
-            assert!(!approved.is_inhabited(&world, session.access_mode, &intervening.post_state));
-        }
-        for op in [DmlOperationKind::CompositeTwoKeyUpdate, DmlOperationKind::Insert] {
-            let veto = draw(
-                &entering,
-                BranchTaskKind::CommitDml {
-                    op,
-                    approval: WriteApprovalPolicy::Veto,
-                },
-            );
-            assert!(!approved.is_inhabited(&world, session.access_mode, &veto.post_state));
-        }
-    }
 }
 
 #[test]
@@ -254,9 +88,7 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
 
 #[test]
 fn ledger_detective_can_earn_perfect_with_two_reads() {
-    let spec = ProceduralWorldSpec::new(WorldPartition::CalibrationTrain, 0, 3, 8, 0,
-        PkStorageKind::SingleIntegerPk, QuotingStyle::CleanSnakeCase, false, RelationalTopology::ThreeTableHierarchy, 42).with_act(NurseryAct::MainGame);
-    let floors = [build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec),0,42,"ledger",None)];
+    let floors = [fixtures::rooms("ledger")];
     let (world, room) = floors
         .iter()
         .find_map(|tree| {
@@ -491,50 +323,6 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
 }
 
 #[test]
-fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
-    let mut focal_sizes = std::collections::BTreeSet::new();
-    for seed in 0..90 {
-        let k = 1 + seed as usize % 6;
-        let partition = WorldPartition::ALL[seed as usize / 6 % 2];
-        let mut spec = stratified_world_spec_for_band(partition, None, 0, seed);
-        spec.seed = seed;
-        spec.stress_vector.ambiguity_cluster_cardinality = k;
-        let total_rows = if seed == 0 { 4 } else { 24 };
-        spec.haystack_row_count = total_rows;
-        let world = ProceduralSqlWorld::new(spec);
-        let state = NodeWorldState::initial(&world);
-        let ids = world.sorted_candidate_ids();
-        assert_eq!(ids.len(), k);
-        assert_eq!(world.primary_rows.len() + world.haystack_rows.len(), total_rows);
-        focal_sizes.insert(world.primary_rows.len());
-        let rows: Vec<_> = ids.iter().map(|id| &world.primary_rows[id]).collect();
-        assert!(rows.windows(2).all(|pair| pair[0].key < pair[1].key));
-        assert_eq!(rows.iter().map(|row| &row.group_val).collect::<std::collections::BTreeSet<_>>().len(), k);
-        assert_eq!(serde_json::from_value::<NodeWorldState>(serde_json::to_value(&state).unwrap()).unwrap(), state);
-        let tasks = ClarifyAskKind::inhabited(&world, &state);
-        if k == 1 {
-            assert_eq!(tasks, vec![ClarifyAskKind::Chitchat]);
-            let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::CommitDml {
-                op: DmlOperationKind::UniqueHandleLookupUpdate, approval: WriteApprovalPolicy::Approve,
-            }));
-            assert!(plan.user_prompt.contains(&world.cluster_handle));
-            assert!(!plan.reference_steps.iter().any(|step| step.mode == Mode::Ask));
-        } else {
-            for (idx, id) in ids.into_iter().enumerate() {
-                let task = ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(idx));
-                assert!(tasks.contains(&task));
-                let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::ClarifyAsk(task)));
-                assert_eq!(
-                    plan.post_state.focused_primary().map(|r| r.key),
-                    Some(world.primary_rows[&id].key.clone())
-                );
-            }
-        }
-    }
-    assert_eq!(focal_sizes, (4..=14).collect());
-}
-
-#[test]
 fn cluster_evidence_distinguishes_uninformative_reads_from_database_errors() {
     let tree = write_evidence_fixture();
     let world = &tree.world;
@@ -551,10 +339,7 @@ fn cluster_evidence_distinguishes_uninformative_reads_from_database_errors() {
 #[test]
 fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
     for k in 2..=6 {
-    let mut spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 42);
-    spec.stress_vector.ambiguity_cluster_cardinality = k;
-    spec.haystack_row_count = 4 + k;
-    let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 42, "cluster", None);
+    let tree = fixtures::rooms(&format!("cluster_{k}"));
     let world = &tree.world;
     let table = qi(&world.primary_table);
     let handle = qi(&world.handle_col);

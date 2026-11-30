@@ -1,8 +1,8 @@
 //! End-to-end tests for `--channel subagent` (`InteractionChannel::SubagentIpc`):
-//! 1. Full 220-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
+//! 1. Full 216-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
 //! 2. CLI `--channel colleague | subagent` bank save/load, playtest banner, and fail-closed mismatch checks.
 //! 3. `luna_rewriter` parent-LLM -> subagent IPC rewrite instructions, blind isolation, and paired sibling symmetry.
-//! 4. `oracle_capture` 19-rule `OrientTrunk` + `Mode::Ask` payload/plan harvest & Clarabel SOCP bisimulation.
+//! 4. `oracle_capture` 19-rule `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
 
 use super::bank_distribution::assert_bank_distribution;
 use super::oracle_capture_tests::fixture::{
@@ -16,14 +16,13 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_core::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, BranchTreeConfig, ClarifyAskKind, FloorRelic, InteractionChannel, PersonaCard,
-    SubagentBriefStyle, WarmFollowupKind, WorldPartition,
+    BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
+    SubagentBriefStyle, WorldPartition,
 };
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[test]
-fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade() {
+fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade() {
     let seed_eval = 0x50BA_E7A1_2026;
     let seed_cal = 0x50BA_CA11_2026;
 
@@ -56,7 +55,7 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
 
     assert_eq!(eval_bank.channel, InteractionChannel::SubagentIpc);
     assert_eq!(cal_bank.channel, InteractionChannel::SubagentIpc);
-    verify_scenario_bank_sqlite_h0(&eval_bank).expect("SubagentIpc 220-node eval H=0 check");
+    verify_scenario_bank_sqlite_h0(&eval_bank).expect("SubagentIpc 216-node eval H=0 check");
     let mut cal_sample = cal_bank.clone();
     cal_sample.trees.truncate(4);
     verify_scenario_bank_sqlite_h0(&cal_sample).expect("SubagentIpc cal H=0 check");
@@ -70,35 +69,23 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
         self_check: true,
         ..ProceduralTreeRunConfig::default()
     })
-    .expect("SubagentIpc 220-node self-check sweep");
+    .expect("SubagentIpc 216-node self-check sweep");
 
     assert_eq!(report.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(report.overall.nodes, 220);
-    assert_eq!(report.overall.passed, 220);
-    assert_eq!(report.overall.perfect, 220);
-    assert_eq!(report.overall.colleague_satisfied, 220);
-    assert_eq!(report.overall.unbroken_passed, 220);
+    assert_eq!(report.overall.nodes, 216);
+    assert_eq!(report.overall.passed, 216);
+    assert_eq!(report.overall.perfect, 216);
+    assert_eq!(report.overall.colleague_satisfied, 216);
+    assert_eq!(report.overall.unbroken_passed, 216);
 
     let scores = report
         .structural_scores
         .as_ref()
         .expect("structural_scores populated");
-    assert!(scores.matched_cluster_pairs_cleared.available >= 3);
-    assert_eq!(
-        scores.matched_cluster_pairs_cleared.passed,
-        scores.matched_cluster_pairs_cleared.available
-    );
-
-    let receipt_styles: BTreeSet<SubagentBriefStyle> = report
-        .episodes
-        .iter()
-        .flat_map(|ep| &ep.nodes)
-        .map(|rec| {
-            rec.subagent_brief_style
-                .expect("receipt must record SubagentBriefStyle")
-        })
-        .collect();
-    assert_eq!(receipt_styles, BTreeSet::from(SubagentBriefStyle::ALL));
+    let standard = scores.operational.as_ref().expect("operational portfolio scores").standard.as_ref().unwrap();
+    assert_eq!(standard.by_family.len(), 6);
+    assert_eq!(standard.by_world_seed.len(), 72);
+    assert_eq!(standard.total.unbroken_worlds.passed, 72);
 
     let md = report.render_markdown_appendix();
     assert!(md.contains("| **Interaction Channel (`--channel`)** | `subagent` |"));
@@ -108,8 +95,8 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
     let regraded =
         regrade_report_with_bank(report.clone(), &eval_bank).expect("regrade SubagentIpc report");
     assert_eq!(regraded.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(regraded.overall.passed, 220);
-    assert_eq!(regraded.overall.colleague_satisfied, 220);
+    assert_eq!(regraded.overall.passed, 216);
+    assert_eq!(regraded.overall.colleague_satisfied, 216);
 
     let mut mismatched_bank = eval_bank;
     mismatched_bank.channel = InteractionChannel::HumanColleague;
@@ -351,10 +338,8 @@ impl ChatCompletionTransport for SubagentDelegationMock {
 fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrites() {
     use crate::nursery_cmd::scenario_tree::twinned_bank::{same_twin_task, save_twinned_eval_banks};
     let seed = 0x50BA_10AA;
-    let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).into_iter()
-        .find(|tree| tree.nodes.iter().all(|node| !node.task_kind.is_chitchat())
-            && tree.nodes.iter().any(|node| !node.session.actor.actor_traits.is_empty())
-            && tree.nodes.iter().any(|node| !node.turn_hazards.is_empty())).unwrap();
+    let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).remove(0);
+    assert!(tree.world.operational().is_some());
     let twin = tree.project_subagent_twin().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let human_path = dir.path().join("human.json");
@@ -390,7 +375,7 @@ fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrite
 
     let before = (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap());
     let mut invalid_twin = twin;
-    invalid_twin.nodes[0].subagent_brief_style = None;
+    invalid_twin.nodes[0].reference_steps[0].payload = "DESCRIBE missing_relation;".into();
     assert!(save_twinned_eval_banks((vec![tree], vec![invalid_twin]), seed, None, 1, &human_path, &ipc_path).is_err());
     assert_eq!(before, (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap()));
 }
@@ -400,76 +385,19 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
     let (mock, seen_sys, seen_usr) = SubagentDelegationMock::new();
     let rewriter = SharedRewriteTransport::new(mock, "gpt-5.3-codex-spark");
 
-    // 1. Named `MainGame` suite containing paired `ResolveClusterUpdate -> AnaphoricUpdate` arms:
-    let main_trees = build_act_trees_for_filter_and_channel(
-        InteractionChannel::SubagentIpc,
-        NurseryActFilter::Main,
-        0x50BA_10AA,
-        false,
-    );
-    let paired_tree = main_trees
-        .into_iter()
-        .find(|t| {
-            t.nodes
-                .iter()
-                .filter(|n| {
-                    matches!(
-                        n.task_kind,
-                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                    )
-                })
-                .count()
-                >= 2
-        })
-        .expect("MainGame SubagentIpc suite must contain paired cluster tree");
-
-    let (rewritten_paired, canon_map) =
-        rewrite_scenario_branch_tree(&paired_tree, None, &rewriter, 4)
-            .expect("SubagentIpc paired tree rewrite");
-    assert!(!canon_map.is_empty());
-
-    // Paired `ResolveClusterUpdate` and `AnaphoricUpdate` sibling arms must share exact rewritten prompts:
-    let cluster_arms: Vec<&portia_nursery::procedural_sql::ScenarioBranchNode> = rewritten_paired
-        .nodes
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.task_kind,
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-            )
-        })
-        .collect();
-    assert!(cluster_arms.len() >= 2);
-    assert_eq!(cluster_arms[0].user_prompt, cluster_arms[1].user_prompt);
-
-    let anaphoric_arms: Vec<&portia_nursery::procedural_sql::ScenarioBranchNode> = rewritten_paired
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                && n.parent_node_id().is_some_and(|pid| {
-                    matches!(
-                        rewritten_paired.nodes[pid].task_kind,
-                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                    )
-                })
-        })
-        .collect();
-    assert!(anaphoric_arms.len() >= 2);
-    assert_eq!(anaphoric_arms[0].user_prompt, anaphoric_arms[1].user_prompt);
-
-    let rewritten_bank = NurseryScenarioBankJson {
-        surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
-        partition: WorldPartition::HeldOutEval,
-        channel: InteractionChannel::SubagentIpc,
-        seed: 0x50BA_10AA,
-        rewriter_model: Some("gpt-5.3-codex-spark".to_string()),
-        trees: vec![rewritten_paired],
-        canonical_intents_by_tree: std::collections::BTreeMap::new(),
-    };
-    verify_scenario_bank_sqlite_h0(&rewritten_bank)
-        .expect("rewritten SubagentIpc bank must pass H=0 verification");
+    use portia_nursery::procedural_sql::tree::calibration_observation_pair;
+    let pair = calibration_observation_pair(InteractionChannel::SubagentIpc, 0x50BA_10AA, 0, 320.try_into().unwrap()).unwrap();
+    let mut rewritten = Vec::new();
+    for arm in &pair {
+        let opening_and_complication = [0, 1].into_iter().collect();
+        let (tree, canonical) = rewrite_scenario_branch_tree(arm, Some(&opening_and_complication), &rewriter, 2).unwrap();
+        assert_eq!(canonical.len(), 2);
+        rewritten.push(tree);
+    }
+    for id in 0..2 {
+        assert_eq!(rewritten[0].nodes[id].user_prompt, rewritten[1].nodes[id].user_prompt);
+    }
+    assert_ne!(rewritten[0].world.seed_sql(), rewritten[1].world.seed_sql());
 
     // 2. Blind `SubagentIpc` tree: rewrite request must withhold all SQL table/column identifiers:
     let blind_tree = BranchTreeConfig {
@@ -553,7 +481,7 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
 }
 
 #[test]
-fn subagent_ipc_oracle_capture_harvest_compiles_19_rule_orient_trunk_and_ask_payload_with_bisimulation()
+fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payload()
 {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let ckpt_dir = temp_dir.path().join("synth_qwen35_ckpt");
@@ -623,31 +551,21 @@ fn subagent_ipc_oracle_capture_harvest_compiles_19_rule_orient_trunk_and_ask_pay
         "ModePlan(Ask) must remain populated via R6AskAmbiguousCandidates"
     );
 
-    let (compiled_bundle, provenance) = compile_cartridge_with_plan_validator(
-        &capture_json_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &compiled_cartridge_path,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect("compile_cartridge must succeed on 19-rule SubagentIpc capture bundle");
-
-    assert!(
-        provenance.bisim.bisimulation_holds(),
-        "SubagentIpc compiled cartridge must pass bisimulation: {provenance:?}"
-    );
-    let orient_entries = &compiled_bundle.banks
-        [&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk)][&LayerIndex::new(22)];
-    assert_eq!(orient_entries.len(), 19);
-    let orient_slots: usize = orient_entries
-        .iter()
-        .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
-        .sum();
-    assert_eq!(orient_slots, 38);
-    assert!(orient_entries
-        .iter()
-        .all(|e| e.slot_lo >= 32 && e.slot_hi <= 72));
-    let ask_payload_key =
-        portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Ask));
-    assert!(!compiled_bundle.banks[&ask_payload_key][&LayerIndex::new(22)].is_empty());
+    assert!(receipt.diagnostic);
+    let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture_json_path).unwrap()).unwrap();
+    assert_eq!(capture["capture_scope"]["independent_worlds"], 2);
+    let mut slots = BTreeSet::new();
+    for ob in capture["obligations"].as_array().unwrap().iter().filter(|ob| ob["bank_name"] == "OrientTrunk") {
+        let lo = ob["slot_lo"].as_u64().unwrap();
+        let hi = ob["slot_hi"].as_u64().unwrap();
+        assert_eq!(hi - lo, 2);
+        assert!((lo..hi).all(|slot| (32..72).contains(&slot) && slots.insert(slot)));
+    }
+    assert_eq!(slots.len(), 38);
+    let err = compile_cartridge_with_plan_validator(&capture_json_path,
+        CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
+        &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
+    ).expect_err("two independent IPC worlds are diagnostic even with all 19 IPC rules");
+    assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
+    assert!(!compiled_cartridge_path.exists());
 }

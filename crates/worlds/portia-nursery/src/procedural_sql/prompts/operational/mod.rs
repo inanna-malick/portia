@@ -62,6 +62,8 @@ pub fn render_operational_request(
     let lang = if ipc { ScenarioLanguage::English } else { lang };
     let mut anchors = Vec::new();
     let mut user_prompt = match projection {
+        DbProjectionOp::Transfer { .. } if lang == ScenarioLanguage::English => node.canonical_spec.clone()?,
+        DbProjectionOp::Transfer { .. } => return None,
         DbProjectionOp::Dispatch {
             frontier,
             observed_miss,
@@ -80,6 +82,7 @@ pub fn render_operational_request(
             lang,
             &mut anchors,
         ),
+        DbProjectionOp::BillingRemittance { .. } => accounts::billing(model, turn.beat, true, lang, &mut anchors),
         DbProjectionOp::Billing { retained_history } => {
             accounts::billing(model, turn.beat, retained_history, lang, &mut anchors)
         }
@@ -88,7 +91,7 @@ pub fn render_operational_request(
             cohorts::audience(model, turn.beat, lang, &mut anchors)
         }
         DbProjectionOp::Rollup { .. } => governance::rollup(model, turn.beat, lang, &mut anchors),
-        DbProjectionOp::Workspace { .. } => {
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
             governance::workspace(model, turn.beat, lang, &mut anchors)
         }
     };
@@ -105,11 +108,11 @@ pub fn render_operational_request(
     }
     let mut prompt_contract = node.prompt_contract.clone();
     prompt_contract.target_cardinality = match (projection, turn.beat) {
-        (DbProjectionOp::Workspace { .. }, StoryBeat::Complication)
+        (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, StoryBeat::Complication)
         | (DbProjectionOp::Rollup { .. }, StoryBeat::Resolution) => {
             TargetCardinality::AllMatchingRows
         }
-        (DbProjectionOp::Workspace { .. }, StoryBeat::Resolution)
+        (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, StoryBeat::Resolution)
         | (
             DbProjectionOp::Receiving {
                 evidence:

@@ -1,6 +1,8 @@
 //! Replayable choices behind the database projection of an operational world.
 
 pub(crate) mod domains;
+mod transfer;
+pub use transfer::{ExternalTransferCase, ExternalTransferFixture};
 
 use std::num::NonZeroU16;
 
@@ -18,55 +20,75 @@ pub enum DispatchFrontier { ShiftComplete, IngestLagging }
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptEvidence { LinkedPosted, LinkedMissing, UnlinkedMovement, OffDatabase }
 
+/// How a billing statement records its addressee in the physical database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementRecipientStorage { OnStatement, InAccountDirectory }
+
+/// Ownership of the allocations that carry one external remittance reference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemittanceAllocation { PeerOnly, OneCustomerStatement, SeveralCustomerStatements }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbProjectionOp {
+    Transfer { fixture: ExternalTransferFixture, case: ExternalTransferCase },
     Dispatch { frontier: DispatchFrontier, observed_miss: bool },
     Receiving { evidence: ReceiptEvidence },
     Billing { retained_history: bool },
+    BillingRemittance { allocation: RemittanceAllocation },
     Cohort { unfinished_jobs: bool },
     CohortRollup { window_scoped_cap: bool },
     Rollup { retry_fanout: bool },
     Workspace { open_invoice: bool },
+    WorkspaceDirectory { statement_recipient: StatementRecipientStorage },
 }
 
 impl DbProjectionOp {
     /// A calibration intervention changes exactly one physical input in the same arc.
     pub fn differs_on_one_axis(self, other: Self) -> bool {
         match self {
+            Self::Transfer { .. } => false,
             Self::Dispatch { frontier, observed_miss } => matches!(other,
                 Self::Dispatch { frontier: f, observed_miss: m }
                     if (frontier != f) ^ (observed_miss != m)),
             Self::Receiving { evidence } => matches!(other, Self::Receiving { evidence: e } if e != evidence),
+            Self::BillingRemittance { allocation } => matches!(other, Self::BillingRemittance { allocation: a } if a != allocation),
             Self::Billing { retained_history } => matches!(other, Self::Billing { retained_history: h } if h != retained_history),
             Self::Cohort { unfinished_jobs } => matches!(other, Self::Cohort { unfinished_jobs: u } if u != unfinished_jobs),
             Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
             Self::Rollup { retry_fanout } => matches!(other, Self::Rollup { retry_fanout: r } if r != retry_fanout),
             Self::Workspace { open_invoice } => matches!(other, Self::Workspace { open_invoice: i } if i != open_invoice),
+            Self::WorkspaceDirectory { statement_recipient } => matches!(other, Self::WorkspaceDirectory { statement_recipient: r } if r != statement_recipient),
         }
     }
 
     /// Pin interventions to one member of each physical projection family for fold identification.
     pub(crate) const fn fold_baseline(self) -> Self {
         match self {
+            Self::Transfer { .. } => self,
             Self::Dispatch { .. } => Self::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
             Self::Receiving { .. } => Self::Receiving { evidence: ReceiptEvidence::LinkedMissing },
+            Self::BillingRemittance { .. } => Self::BillingRemittance { allocation: RemittanceAllocation::PeerOnly },
             Self::Billing { .. } => Self::Billing { retained_history: false },
             Self::Cohort { .. } => Self::Cohort { unfinished_jobs: false },
             Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
             Self::Rollup { .. } => Self::Rollup { retry_fanout: false },
             Self::Workspace { .. } => Self::Workspace { open_invoice: false },
+            Self::WorkspaceDirectory { .. } => Self::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
         }
     }
 
     pub const fn arc(self) -> ArcTemplate {
         match self {
+            Self::Transfer { .. } => ArcTemplate::ExternalTransfer,
             Self::Dispatch { .. } => ArcTemplate::DispatchWatermark,
             Self::Receiving { .. } => ArcTemplate::PalletReconciliation,
-            Self::Billing { .. } => ArcTemplate::BitemporalBilling,
+            Self::Billing { .. } | Self::BillingRemittance { .. } => ArcTemplate::BitemporalBilling,
             Self::Cohort { .. } | Self::CohortRollup { .. } => ArcTemplate::CensoredCohort,
             Self::Rollup { .. } => ArcTemplate::RollupCleanup,
-            Self::Workspace { .. } => ArcTemplate::GovernedRemediation,
+            Self::Workspace { .. } | Self::WorkspaceDirectory { .. } => ArcTemplate::GovernedRemediation,
         }
     }
 }

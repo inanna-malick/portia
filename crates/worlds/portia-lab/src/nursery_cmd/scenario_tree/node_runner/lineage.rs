@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, TypedTurnAction};
 use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
-    AskResolution, EvidenceTurn, ObservedTurnStep, ProceduralSqlWorld, PublicRoomEvidence,
+    AskResolution, EvidenceTurn, ObservedTurnStep, PublicRoomEvidence,
     ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus, StepDriverEffect,
     StepHarvestRole, WriteResolution,
 };
@@ -156,16 +156,17 @@ pub(super) fn derive_observed_status(
 }
 
 pub(super) fn run_self_check_reference_steps(
-    world: &ProceduralSqlWorld,
+    tree: &ScenarioBranchTree,
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
     inherited_history: &[PublicRoomEvidence],
 ) -> Result<(Vec<SessionEvent<DriverObservation>>, bool)> {
+    let world = &tree.world;
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
 
     let mut clarification =
-        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
     for (idx, step) in node.reference_steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
@@ -307,7 +308,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         }
         temp_driver.set_read_only(anc_node.is_read_only())?;
         let (mut anc_events, _awaiting_ask) = run_self_check_reference_steps(
-            &tree.world,
+            tree,
             &mut temp_driver,
             anc_node,
             &frontier.inherited_history,
@@ -499,7 +500,7 @@ mod fail_fast_tests {
         let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
         let mut crashing = CrashingWorker;
         let err = match run_live_worker_node(
-            &tree.world,
+            tree,
             &mut driver,
             &mut crashing,
             node,

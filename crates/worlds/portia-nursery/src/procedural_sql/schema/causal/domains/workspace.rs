@@ -1,10 +1,12 @@
 //! Explicit approval and a receivables guard protect account retirement during a callback migration.
 use super::{dimensions, OperationalSqlWorld, WorldPartition};
+use crate::procedural_sql::{DbProjectionOp, StatementRecipientStorage};
 pub(crate) struct Workspace {
     pub account: [&'static str; 6],
     pub seat: [&'static str; 3],
     pub hook: [&'static str; 5],
     pub bill: [&'static str; 4],
+    pub statement_recipient: &'static str,
     pub name: String,
     pub customer: &'static str,
     pub endpoint: &'static str,
@@ -81,6 +83,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
         seat,
         hook,
         bill,
+        statement_recipient: match w.partition {
+            WorldPartition::CalibrationTrain => "statement_addressee",
+            WorldPartition::HeldOutEval => "invoice_recipient",
+        },
         name: format!("{prefix} {}", w.seed),
         customer,
         endpoint,
@@ -97,18 +103,28 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [s, sid, revoked] = b.seat;
     let [h, hid, env, on, fail] = b.hook;
     let [i, iid, amount, paid] = b.bill;
+    // Catalog previews disclose names and keys. The declaration and its sample values
+    // disclose whether the statement stores an issued name or its account-directory key.
+    let recipient = b.statement_recipient;
+    let column = match w.state.projection {
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement } =>
+            format!(",{recipient} TEXT"),
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::InAccountDirectory } =>
+            format!(",{recipient} INTEGER CHECK({recipient}={id})"),
+        _ => String::new(),
+    };
     format!("CREATE TABLE {t} ({id} INTEGER PRIMARY KEY,{name} TEXT UNIQUE NOT NULL,{cache} INTEGER NOT NULL CHECK({cache}>=0),{legacy} TEXT,{arch} DATE);
 CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{revoked} DATE);
 CREATE TABLE {h} ({hid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{env} TEXT NOT NULL,{on} INTEGER NOT NULL CHECK({on} IN(0,1)),{fail} INTEGER NOT NULL CHECK({fail}>=0),UNIQUE({id},{env}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{amount} INTEGER NOT NULL CHECK({amount}>=0),{paid} DATE);
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{amount} INTEGER NOT NULL CHECK({amount}>=0),{paid} DATE{column});
 CREATE TRIGGER guard_{arch} BEFORE UPDATE OF {arch} ON {t} WHEN NEW.{arch} IS NOT NULL AND EXISTS (SELECT 1 FROM {i} WHERE {id}=NEW.{id} AND {amount}>0 AND {paid} IS NULL) BEGIN SELECT RAISE(ABORT,'outstanding receivable'); END;")
 }
 pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
     let b = names(w);
-    let [t, _, _, _, _, _] = b.account;
+    let [t, id, label, _, _, _] = b.account;
     let [s, _, _] = b.seat;
     let [h, _, _, _, _] = b.hook;
-    let [i, _, _, _] = b.bill;
+    let [i, iid, amount, paid_day] = b.bill;
     let k = b.key;
     let n = b.rows;
     let name = b.name;
@@ -118,10 +134,18 @@ pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
     let other_balance = if open { 0 } else { b.balance };
     let other_paid = if open { "'2026-10-31'" } else { "NULL" };
     let paid = if open { "NULL" } else { "'2026-10-31'" };
+    let recipient = b.statement_recipient;
+    let fill = match w.state.projection {
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement } =>
+            format!("UPDATE {i} SET {recipient}=(SELECT {label} FROM {t} WHERE {t}.{id}={i}.{id}) || ' Accounts Payable';"),
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::InAccountDirectory } =>
+            format!("UPDATE {i} SET {recipient}={id};"),
+        _ => String::new(),
+    };
     format!("INSERT INTO {t} VALUES({k},'{name}',10,'https://tenant-{k}.invalid/notify',NULL),({k}+1,'Peer {name}',2,'https://peer-{k}.invalid/notify',NULL);
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<7) INSERT INTO {s} SELECT {k}+x,{k},NULL FROM seq;
 INSERT INTO {s} VALUES({k}+8,{k},'2026-10-30'),({k}+9,{k}+1,NULL),({k}+10,{k}+1,NULL);
 INSERT INTO {h} VALUES({k},{k},'{prod}',0,0),({k}+1,{k},'{stage}',1,0),({k}+2,{k}+1,'{prod}',1,14);
-WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n}) INSERT INTO {i} SELECT {k}+x,{k}+1,0,'2026-10-28' FROM seq;
-INSERT INTO {i} VALUES({k}+{n}+1,{k},{balance},{paid}),({k}+{n}+2,{k},0,NULL),({k}+{n}+3,{k}+1,900,NULL),({k}+{n}+4,{k},0,'2026-10-30'),({k}+{n}+5,{k}+1,{other_balance},{other_paid});")
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n}) INSERT INTO {i} ({iid},{id},{amount},{paid_day}) SELECT {k}+x,{k}+1,0,'2026-10-28' FROM seq;
+INSERT INTO {i} ({iid},{id},{amount},{paid_day}) VALUES({k}+{n}+1,{k},{balance},{paid}),({k}+{n}+2,{k},0,NULL),({k}+{n}+3,{k}+1,900,NULL),({k}+{n}+4,{k},0,'2026-10-30'),({k}+{n}+5,{k}+1,{other_balance},{other_paid});\n{fill}")
 }

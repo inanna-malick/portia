@@ -28,6 +28,18 @@ fn mentions(text: &str, phrase: &str) -> bool {
     })
 }
 
+fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
+    match cell {
+        SqlScalar::Text(text) => mentions(question, text),
+        SqlScalar::Blob(_) => false,
+        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => {
+            let scan = crate::procedural_sql::SqlPromptLexemeScanner::extract_normalized_numbers;
+            !scan(question).is_disjoint(&scan(&cell.to_wire_value().to_string()))
+        }
+        SqlScalar::Null | SqlScalar::Bool(_) => mentions(question, &cell.to_wire_value().to_string()),
+    }
+}
+
 fn question_key(question: &str) -> String {
     question.trim().trim_end_matches(['?', '？', '.']).trim().to_lowercase()
 }
@@ -107,6 +119,25 @@ pub fn assess_causal_ask(
     db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
     prefix: &[EvidenceTurn], question: &str,
 ) -> CausalAskAssessment {
+    assess_with_receipts(db, node, history, prefix, question, None)
+}
+
+/// Bind earlier disclosures to their registered world epochs before consulting them for an Ask.
+pub fn assess_causal_ask_with_ancestry(
+    world: &crate::procedural_sql::ProceduralSqlWorld, db: &SqlxMultiDbBackend,
+    node: &ScenarioBranchNode, history: &[PublicRoomEvidence], prefix: &[EvidenceTurn],
+    question: &str, ancestors: &[&ScenarioBranchNode],
+) -> CausalAskAssessment {
+    let Ok(ledger) = SessionEpistemicLedger::new_with_ancestry(world, node, history, db, Some(ancestors)) else {
+        return CausalAskAssessment::ProbeFirst;
+    };
+    assess_with_receipts(db, node, history, prefix, question, Some(ledger.prior_reads()))
+}
+
+pub(super) fn assess_with_receipts(
+    db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
+    prefix: &[EvidenceTurn], question: &str, verified_prior: Option<&[SessionReadReceipt<'_>]>,
+) -> CausalAskAssessment {
     use CausalAskAssessment as A;
     let Some(scenario) = &node.scenario else { return A::ProbeFirst };
     let mut receipts = Vec::new();
@@ -142,6 +173,9 @@ pub fn assess_causal_ask(
                         schema_receipts.push((table, prior_room, i));
                     }
                 }
+            } else if prior_room.is_some_and(|room| verified_prior.is_some_and(|verified|
+                !verified.iter().any(|receipt| receipt.history_coordinate == Some((room, i))))) {
+                continue;
             } else if let Ok(Some(receipt)) = SessionEpistemicLedger::decode_verified_turn_read(db, turn, &receipts[epoch..]) {
                 receipts.push(receipt);
                 coordinates.push((prior_room, i));
@@ -169,7 +203,7 @@ pub fn assess_causal_ask(
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        if accepted {
+        if accepted && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
             return A::Required;
         }
         // A topic fragment or an echoed number cannot name an operator choice. A full

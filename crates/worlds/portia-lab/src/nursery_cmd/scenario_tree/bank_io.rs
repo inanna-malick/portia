@@ -15,7 +15,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
     build_act_eval_suite_excluding_domains_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
-    evaluate_node_submission, replay_lineage_checking_target_steps, BranchTreeConfig,
+    evaluate_node_submission_with_ancestry, replay_lineage_checking_target_steps, BranchTreeConfig,
     InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -64,6 +64,8 @@ impl NurseryScenarioBankJson {
         concurrency: usize,
         bank_path: Option<&Path>,
     ) -> Result<(ScenarioBranchTree, BTreeMap<usize, String>)> {
+        ensure!(rewriter.is_none() || tree.world.operational().and_then(|w| w.transfer_dataset()).is_none(),
+            "external transfer requests are frozen and cannot be rewritten");
         let mut canonical = self
             .canonical_intents_by_tree
             .get(&tree.tree_id)
@@ -192,11 +194,12 @@ pub fn build_act_trees_for_filter_and_channel(
     blind_schema: bool,
 ) -> Vec<ScenarioBranchTree> {
     use portia_nursery::procedural_sql::tree::{
-        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_transfer_eval_portfolio_for_channel,
     };
     match act_filter {
         NurseryActFilter::Development => build_development_eval_portfolio_for_channel(channel, seed),
         NurseryActFilter::Controls => build_control_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Transfer => build_transfer_eval_portfolio_for_channel(channel, seed),
         NurseryActFilter::Early | NurseryActFilter::Main | NurseryActFilter::XHard
         | NurseryActFilter::XHardEnterprise | NurseryActFilter::XHardDungeon | NurseryActFilter::ThreeAct => {
             let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
@@ -281,7 +284,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     tree.tree_id
                 );
                 ensure!(
-                    node.subagent_brief_style.is_some(),
+                    node.scenario.is_some() || node.subagent_brief_style.is_some(),
                     "SubagentIpc bank tree {} node {nid} missing subagent_brief_style",
                     tree.tree_id
                 );
@@ -324,7 +327,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     node.task_kind.slug()
                 )
             })?;
-            let verdict = evaluate_node_submission(
+            let verdict = evaluate_node_submission_with_ancestry(
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
@@ -333,6 +336,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
+                &tree.ancestors_of(nid)?,
             );
             if !verdict.is_perfect() {
                 let detail = verdict.failure_reason().unwrap_or_else(|| {
@@ -391,6 +395,8 @@ pub(super) fn rewrite_trees_into_bank(
     luna_concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     let mut trees = Vec::with_capacity(base_trees.len());
+    ensure!(rewriter.is_none() || !base_trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()),
+        "external transfer requests are frozen and cannot be rewritten");
     let mut canonical_intents_by_tree = BTreeMap::new();
     if let Some(rw) = rewriter {
         use futures::stream::{self, StreamExt, TryStreamExt};
@@ -619,6 +625,7 @@ pub fn build_eval_scenario_bank_for_channel(
     luna_concurrency: usize,
     canary: Option<CanaryBankSliceSpec<'_>>,
 ) -> Result<NurseryScenarioBankJson> {
+    let seed = if act_filter == Some(NurseryActFilter::Transfer) { 0 } else { seed };
     if let Some(canary_spec) = canary.filter(|c| c.canary_trees > 0 && only_episode.is_none()) {
         ensure!(
             canary_spec.canary_bank.partition == WorldPartition::HeldOutEval,

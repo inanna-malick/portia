@@ -94,9 +94,9 @@ fn exercise(tokenizer: &TokenizerHarness) {
             .sum::<usize>()
             + fork.token_in_span
     );
-    assert!(verify(&left).is_none());
+    assert!(verify(&left).is_err());
     assert!(
-        verify(&replay(tokenizer, true, true, LOOKUP)).is_none(),
+        verify(&replay(tokenizer, true, true, LOOKUP)).is_err(),
         "earlier DESCRIBE leak"
     );
     assert!(
@@ -106,18 +106,18 @@ fn exercise(tokenizer: &TokenizerHarness) {
             false,
             "SELECT qty FROM inventory WHERE id = 10;"
         ))
-        .is_none(),
+        .is_err(),
         "different target SQL"
     );
     let mut bank_leak = right.clone();
     bank_leak[1].resolved_bank = CartridgeBank::Base;
-    assert!(verify(&bank_leak).is_none());
+    assert!(matches!(verify(&bank_leak), Err(super::ForkRejection::PriorSpanDiffers { span: 1 })));
     let mut token_leak = right.clone();
     token_leak[0].token_ids.pop();
-    assert!(verify(&token_leak).is_none());
+    assert!(verify(&token_leak).is_err());
     let mut late = left.clone();
     late.extend_from_slice(&right[target..]);
-    assert!(verify(&late).is_none());
+    assert!(verify(&late).is_err());
     let mut partial = [left.clone(), right.clone()];
     for history in &mut partial {
         // Remove SHOW TABLES and its response from BOTH tapes.
@@ -130,10 +130,10 @@ fn exercise(tokenizer: &TokenizerHarness) {
         partial[0].len() - 1,
         warrants
     )
-    .is_none());
+    .is_err());
     assert!(
         verify_observation_fork(tokenizer, &left, &right, target, [(Mode::Result, None); 2])
-            .is_none()
+            .is_err()
     );
     assert!(verify_observation_fork(
         tokenizer,
@@ -145,7 +145,7 @@ fn exercise(tokenizer: &TokenizerHarness) {
             (Mode::Result, Some(ResultRowPresence::NonEmpty))
         ]
     )
-    .is_some());
+    .is_ok());
 }
 
 #[test]
@@ -176,18 +176,18 @@ fn first_bpe_difference_must_reach_the_differing_observation_byte() {
     body(&mut left, "A");
     body(&mut right, "B");
     assert!(
-        verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_none(),
+        verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_err(),
         "a token starting inside the opener leaks before the body"
     );
     body(&mut left, "common 1");
     body(&mut right, "common 2");
-    assert!(verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_some());
+    assert!(verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_ok());
     let merge = tokenizer.tokenize_str("mm")[0];
     let tokens = &mut right[index].token_ids;
     let position = tokens.iter().position(|&id| id == merge).unwrap();
     tokens.splice(position..=position, [u32::from(b'm'); 2]);
     assert!(
-        verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_none(),
+        verify_observation_fork(&tokenizer, &left, &right, index, warrants).is_err(),
         "different segmentation of the identical header cannot certify a later value difference"
     );
 }
@@ -237,7 +237,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
                 (Mode::Ask, None),
                 (if a.2 == 8 { Mode::Probe } else { Mode::Read }, None),
             ];
-            verify_observation_fork(&tokenizer, &a.0, &b.0, a.0.len() - 1, warrants)
+            verify_observation_fork(&tokenizer, &a.0, &b.0, a.0.len() - 1, warrants).ok()
         },
         |arm| arm.1,
     )
@@ -287,6 +287,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let build = |rows: u16, alternative| ObservationArm {
+        family: portia_nursery::procedural_sql::ObservationForkFamily::DispatchObservedMiss, warranted: true,
         trajectory_id: "trajectory".into(),
         seed: 7,
         world_id: 9,
@@ -295,9 +296,11 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         entry: CaptureEntry::Warm,
         target_sql_step: 2,
         sql: LOOKUP.into(),
+        next_sql_payload: None,
         router_row: 4,
         rule: EpistemicRuleTag::R4ResultReadonlyAnswer,
         model_mode: Some(Mode::Ask),
+        observed_choice: super::super::harvester::evidence::ObservedRouterChoice::Mode(Mode::Ask),
         state: CausalWorldState {
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
@@ -317,6 +320,17 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     let mut reduced = build(8, false);
     assert!(shrink_replay::retained(&source, &reduced));
     assert!(shrink_replay::same_model_failure(&source, &reduced));
+    use super::super::harvester::evidence::ObservedRouterChoice as Choice;
+    let mut other = source.clone();
+    other.observed_choice = Choice::from_ranking(&[42]);
+    other.model_mode = None;
+    reduced.observed_choice = Choice::from_ranking(&[42, 11]);
+    assert!(shrink_replay::same_model_failure(&other, &reduced));
+    for ranking in [vec![43], vec![]] {
+        reduced.observed_choice = Choice::from_ranking(&ranking);
+        assert!(!shrink_replay::same_model_failure(&other, &reduced));
+    }
+    reduced.observed_choice = Choice::Mode(Mode::Probe);
     reduced.model_mode = Some(Mode::Probe);
     assert!(!shrink_replay::same_model_failure(&source, &reduced));
     reduced.history_spans[0].text = "<|im_start|>user\nA rewritten request<|im_end|>\n".into();

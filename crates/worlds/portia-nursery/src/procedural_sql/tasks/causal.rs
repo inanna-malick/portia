@@ -3,12 +3,14 @@
 pub(crate) mod domains;
 pub(crate) mod controls;
 pub(crate) mod tracers;
+pub(crate) mod transfer;
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArcTemplate {
+    ExternalTransfer,
     DispatchWatermark,
     PalletReconciliation,
     BitemporalBilling,
@@ -22,6 +24,7 @@ pub enum ArcTemplate {
 impl ArcTemplate {
     pub const fn slug(self) -> &'static str {
         match self {
+            Self::ExternalTransfer => "external_transfer",
             Self::DispatchWatermark => "dispatch_watermark",
             Self::PalletReconciliation => "pallet_reconciliation",
             Self::BitemporalBilling => "bitemporal_billing",
@@ -93,9 +96,25 @@ pub struct PredicateMutant {
     pub sql: String,
 }
 
+/// Physical observation which the matched calibration worlds are intended to isolate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationForkFamily {
+    #[default]
+    DispatchObservedMiss,
+    SchemaDisclosure,
+    CandidateCardinality,
+}
+
+impl ObservationForkFamily {
+    pub const ALL: [Self; 3] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality];
+}
+
 /// Index of the reference SQL whose reply is intended to separate matched worlds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObservationFork {
+    #[serde(default)]
+    pub family: ObservationForkFamily,
     pub target_sql_step: usize,
 }
 
@@ -131,7 +150,7 @@ pub struct AskGrounding {
     /// Complete physical relations required before the operator may disclose the missing fact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_reads: Vec<String>,
-    /// Every scalar must have been disclosed. The independent judge compares its use in unseen wording against the actual earlier observations.
+    /// These scalars must have been disclosed and cited before an authored question grants the final answer. Other grounded wording goes to independent review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_citations: Vec<portia_sql::SqlScalar>,
     /// Complete localized paraphrases which request the authored clarification.
@@ -183,6 +202,7 @@ pub enum CalibrationExercise {
     RecoverRead,
     RecoverWrite,
     MissingRecord { target_key: i64 },
+    LocateRemittance { reference: i64 },
     RestrictedParent { target_key: i64 },
     Veto,
     ReadOnly,
@@ -190,6 +210,7 @@ pub enum CalibrationExercise {
     ChooseRecord,
     RelatedCount,
     FollowupLabel,
+    StatementRecipient,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -221,8 +242,8 @@ pub struct CausalTurn {
 
 impl CausalTurn {
     #[must_use]
-    pub const fn with_observation_fork(mut self, target_sql_step: usize) -> Self {
-        self.observation_fork = Some(ObservationFork { target_sql_step });
+    pub const fn with_observation_fork(mut self, family: ObservationForkFamily, target_sql_step: usize) -> Self {
+        self.observation_fork = Some(ObservationFork { family, target_sql_step });
         self
     }
 

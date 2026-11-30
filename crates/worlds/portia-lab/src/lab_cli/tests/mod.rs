@@ -22,6 +22,9 @@ fn sql_default_and_self_check_select_standard_and_loaded_banks_select_their_stor
         let NurseryCommandMode::EvalSweep { act_filter, .. } = lower(&args) else { panic!("expected SQL sweep") };
         assert_eq!(act_filter, expect, "{args:?}");
     }
+    let capture = LabCli::try_parse_from(["portia-lab", "nursery", "--act", "development",
+        "--oracle-capture-out", "unwritten.json"]).unwrap();
+    assert!(NurseryCommandMode::try_from_cli(capture.command).unwrap_err().to_string().contains("CalibrationTrain"));
 }
 
 #[test]
@@ -508,7 +511,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     let eval_md_path = tmp.path().join("eval_three_act_report.md");
     let xhard_report_path = tmp.path().join("eval_xhard_slice_report.json");
 
-    // 1. `--act three-act --save-bank-json ... --bank-only` verifies all 220 nodes across 36 unseen
+    // 1. `--act three-act --save-bank-json ... --bank-only` verifies all 216 nodes across 72 unseen
     //    HeldOutEval worlds on live SQLite (`H = 0`) and exits immediately without workers!
     let save_eval_cli = LabCli::try_parse_from([
         "portia-lab",
@@ -520,16 +523,16 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         "--bank-only",
     ])
     .expect("parse save eval bank");
-    crate::execute_lab_command(save_eval_cli.command).expect("save verified 220-node eval bank");
+    crate::execute_lab_command(save_eval_cli.command).expect("save verified 216-node eval bank");
 
     let eval_bank = load_scenario_bank_json(&eval_bank_path).expect("load eval bank");
     assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4);
     assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
-    assert_eq!(eval_bank.trees.len(), 36);
+    assert_eq!(eval_bank.trees.len(), 72);
     let total_eval_nodes: usize = eval_bank.trees.iter().map(|t| t.nodes.len()).sum();
-    assert_eq!(total_eval_nodes, 220);
+    assert_eq!(total_eval_nodes, 216);
 
-    // 2. `--load-bank-json ... --self-check` runs the full 220-node portfolio and populates
+    // 2. `--load-bank-json ... --self-check` runs the full 216-node portfolio and populates
     //    `by_act`, `by_act_flavor`, `by_archetype`, and Markdown tables:
     let load_eval_cli = LabCli::try_parse_from([
         "portia-lab",
@@ -546,19 +549,19 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     ])
     .expect("parse load eval bank");
     crate::execute_lab_command(load_eval_cli.command)
-        .expect("run self-check on loaded 220-node bank");
+        .expect("run self-check on loaded 216-node bank");
 
     let eval_rep: ProceduralTreeSweepReport =
         serde_json::from_str(&std::fs::read_to_string(&eval_report_path).unwrap()).unwrap();
-    assert_eq!(eval_rep.total_episodes, 36);
-    assert_eq!(eval_rep.overall.nodes, 220);
-    assert_eq!(eval_rep.overall.passed, 220);
-    assert_eq!(eval_rep.by_act[&NurseryActTier::EarlyGame].nodes, 80);
-    assert_eq!(eval_rep.by_act[&NurseryActTier::MainGame].nodes, 80);
-    assert_eq!(eval_rep.by_act[&NurseryActTier::XHard].nodes, 60);
-    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::CursedEnterprise].nodes, 30);
-    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::MechanicalDungeon].nodes, 30);
-    assert_eq!(eval_rep.by_archetype.len(), 3);
+    assert_eq!(eval_rep.total_episodes, 72);
+    assert_eq!(eval_rep.overall.nodes, 216);
+    assert_eq!(eval_rep.overall.passed, 216);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::EarlyGame].nodes, 54);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::MainGame].nodes, 54);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::XHard].nodes, 108);
+    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::CursedEnterprise].nodes, 54);
+    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::MechanicalDungeon].nodes, 54);
+    assert_eq!(eval_rep.structural_scores.as_ref().unwrap().operational.as_ref().unwrap().standard.as_ref().unwrap().by_family.len(), 6);
     assert!(eval_rep
         .episodes
         .iter()
@@ -572,10 +575,8 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert!(md.contains("Main Game (`main_game`)"));
     assert!(md.contains("X-Hard (`xhard`)"));
     assert!(md.contains("CanonicalApp (`canonical_app`)"));
-    assert!(md.contains("NicheSoftwareOps (`niche_software_ops`)"));
-    assert!(md.contains("WildGuildAndPhysical (`wild_guild_and_physical`)"));
 
-    // 3. Filtering `--load-bank-json` with `--act xhard` selects strictly the 60 XHard nodes:
+    // 3. Filtering `--load-bank-json` with `--act xhard` selects strictly the 108 XHard nodes:
     let xhard_slice_cli = LabCli::try_parse_from([
         "portia-lab",
         "nursery",
@@ -593,9 +594,9 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     crate::execute_lab_command(xhard_slice_cli.command).expect("run xhard slice");
     let xhard_rep: ProceduralTreeSweepReport =
         serde_json::from_str(&std::fs::read_to_string(&xhard_report_path).unwrap()).unwrap();
-    assert_eq!(xhard_rep.total_episodes, 10);
-    assert_eq!(xhard_rep.overall.nodes, 60);
-    assert_eq!(xhard_rep.overall.passed, 60);
+    assert_eq!(xhard_rep.total_episodes, 36);
+    assert_eq!(xhard_rep.overall.nodes, 108);
+    assert_eq!(xhard_rep.overall.passed, 108);
 
     // 4. `--build-calibration-bank --episodes 24 --save-bank-json ... --bank-only` builds and
     //    H=0-verifies the full 24-world v2 calibration corpus on live SQLite!
@@ -616,7 +617,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
 
     let cal_bank = load_scenario_bank_json(&cal_bank_path).expect("load 24-world calibration bank");
     assert_eq!(cal_bank.partition, WorldPartition::CalibrationTrain);
-    assert_eq!(cal_bank.trees.len(), 24);
+    assert_eq!(cal_bank.trees.iter().map(|t| t.world.seed()).collect::<std::collections::BTreeSet<_>>().len(), 24);
     crate::nursery_cmd::assert_bank_distribution(&eval_bank, &cal_bank);
 }
 
@@ -894,7 +895,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
 
 mod trace_and_modes;
 #[test]
-fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
+fn twin_requires_a_complete_human_portfolio_and_tier_names_fail_closed() {
     use crate::NurseryCommandMode;
     use portia_nursery::EvalDifficultyTier;
     let mode = |args: &[&str]| {
@@ -902,14 +903,16 @@ fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
             .into_iter().chain(args.iter().copied())).unwrap();
         NurseryCommandMode::try_from_cli(cli.command)
     };
-    assert!(mode(&["--act", "three-act", "--save-bank-json", "human.json", "--bank-only"]).is_ok());
+    for act in ["standard", "development", "controls", "transfer"] {
+        assert!(mode(&["--act", act, "--save-bank-json", "human.json", "--bank-only"]).is_ok());
+    }
     for (args, reason) in [
-        (vec!["--act", "early", "--save-bank-json", "human.json"], "requires --act three-act"),
+        (vec!["--act", "early", "--save-bank-json", "human.json"], "requires a full standard"),
         (vec!["--act", "three-act"], "requires --save-bank-json"),
         (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "overlapping destinations"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--canary-bank-json", "canary.json"], "--canary-bank-json conflicts"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--channel", "subagent"], "requires --channel colleague"),
-        (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires --act three-act"),
+        (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires a full standard"),
     ] {
         assert!(mode(&args).unwrap_err().to_string().contains(reason));
     }

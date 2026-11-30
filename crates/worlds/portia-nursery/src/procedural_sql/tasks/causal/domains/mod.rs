@@ -1,7 +1,7 @@
 //! Three-beat operational scenarios lowered into ordinary nursery query and write oracles.
 use crate::procedural_sql::*;
 mod audience;
-mod billing;
+pub(crate) mod billing;
 mod jobs;
 mod rollup;
 #[cfg(test)]
@@ -29,6 +29,7 @@ pub(crate) fn node(
 ) -> ScenarioBranchNode {
     let world = world.operational().expect("operational scenario");
     match world.state.projection {
+        DbProjectionOp::BillingRemittance { .. } => billing::node(world, true, beat, coord, session, entering),
         DbProjectionOp::Billing { retained_history } => {
             billing::node(world, retained_history, beat, coord, session, entering)
         }
@@ -42,8 +43,9 @@ pub(crate) fn node(
         DbProjectionOp::Workspace { open_invoice } => {
             workspace::node(world, open_invoice, beat, coord, session, entering)
         }
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::WorkspaceDirectory { .. } => workspace::node(world, false, beat, coord, session, entering),
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by the selected physical domain")
         }
     }
 }

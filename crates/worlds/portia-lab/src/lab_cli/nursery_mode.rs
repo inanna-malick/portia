@@ -237,6 +237,9 @@ impl NurseryCommandMode {
             && followup_waves == 0 && max_nodes == 750 && scale_band == "stratified";
         let act_filter = explicit_act.or(standard_default.then_some(NurseryActFilter::ThreeAct));
         let episodes = episodes.unwrap_or(8);
+        // Transfer fixtures embed their revision and data hashes. Every caller authenticates
+        // the same corpus, regardless of an evaluation's random seed.
+        let seed = if explicit_act == Some(NurseryActFilter::Transfer) { Some(0) } else { seed };
         use portia_nursery::procedural_sql::{prompts::OperationalPromptFlavor, ScenarioLanguage};
         let surface = if language.is_some() || flavor.is_some() || save_surface_twin_json.is_some() {
             let language = language.as_deref().map(|raw| ScenarioLanguage::parse_flexible(raw)
@@ -273,9 +276,9 @@ impl NurseryCommandMode {
             }
         }
         if let Some(twin) = &save_subagent_twin_json {
-            ensure!(matches!(act_filter, Some(NurseryActFilter::ThreeAct | NurseryActFilter::Development | NurseryActFilter::Controls)) && only_episode.is_none()
+            ensure!(matches!(act_filter, Some(NurseryActFilter::ThreeAct | NurseryActFilter::Development | NurseryActFilter::Controls | NurseryActFilter::Transfer)) && only_episode.is_none()
                 && !build_calibration_bank && oracle_capture_out.is_none(),
-                "--save-subagent-twin-json requires a full standard, development or controls portfolio");
+                "--save-subagent-twin-json requires a full standard, development, controls or transfer portfolio");
             let human = save_bank_json.as_ref().ok_or_else(|| anyhow::anyhow!("--save-subagent-twin-json requires --save-bank-json"))?;
             ensure!(parsed_channel == InteractionChannel::HumanColleague && app_filter == NurseryAppFilter::Sql,
                 "--save-subagent-twin-json requires --channel colleague and --app sql");
@@ -376,10 +379,8 @@ impl NurseryCommandMode {
         if save_bank_json.is_some() && load_bank_json.is_some() {
             bail!("--save-bank-json and --load-bank-json cannot be used together");
         }
-        if build_calibration_bank && act_filter.is_some() {
-            bail!(
-                "--build-calibration-bank builds CalibrationTrain worlds and cannot be combined with --act"
-            );
+        if (build_calibration_bank || oracle_capture_out.is_some()) && explicit_act.is_some() {
+            bail!("--build-calibration-bank and --oracle-capture-out require CalibrationTrain worlds; --act selects held-out evaluation worlds");
         }
         if build_calibration_bank && save_bank_json.is_none() && oracle_capture_out.is_none() {
             bail!(
@@ -389,6 +390,13 @@ impl NurseryCommandMode {
 
         let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
         let synth_mode: NurserySynthMode = synth_user.parse()?;
+        if explicit_act == Some(NurseryActFilter::Transfer) {
+            ensure!(save_bank_json.is_none() || only_episode.is_none(),
+                "the external transfer bank contains all pinned cases; use --only-episode on evaluation without saving a slice");
+            ensure!(matches!(synth_mode, NurserySynthMode::Oracle | NurserySynthMode::Deterministic)
+                && surface.is_none_or(|s| s == crate::nursery_cmd::ScenarioPromptSurface::default()),
+                "external transfer uses fixed authored English prompts and plain flavor");
+        }
         let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
 
         if let Some(pt_dir) = playtest_dir {

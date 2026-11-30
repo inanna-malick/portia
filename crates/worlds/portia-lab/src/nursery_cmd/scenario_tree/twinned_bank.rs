@@ -42,13 +42,48 @@ fn same_twin_scenario(
     fn semantic(
         mut turn: portia_nursery::procedural_sql::CausalTurn,
     ) -> portia_nursery::procedural_sql::CausalTurn {
+        if let Some(question) = &mut turn.clarification_question {
+            question.clear();
+        }
         if let Some(grounding) = turn.ask_grounding.as_mut() {
             grounding.accepted_questions.clear();
             grounding.otherwise_reply = None;
+            if let Some(conflict) = &mut grounding.known_conflict {
+                for label in &mut conflict.role_labels {
+                    label.clear();
+                }
+                conflict.accepted_questions.clear();
+            }
         }
         turn
     }
     left.clone().map(semantic) == right.clone().map(semantic)
+}
+
+fn same_reference_step(
+    left: &portia_nursery::procedural_sql::ReferenceTurnStep,
+    right: &portia_nursery::procedural_sql::ReferenceTurnStep,
+) -> bool {
+    use portia_core::SessionInterruptReply;
+    use portia_nursery::procedural_sql::StepDriverEffect;
+    if left.mode != right.mode || left.harvest_role != right.harvest_role {
+        return false;
+    }
+    match (&left.driver_effect, &right.driver_effect) {
+        (
+            StepDriverEffect::Execute {
+                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
+            },
+            StepDriverEffect::Execute {
+                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
+            },
+        ) if left.mode == portia_core::Mode::Ask => true,
+        (
+            StepDriverEffect::InterceptOperatorRevise { .. },
+            StepDriverEffect::InterceptOperatorRevise { .. },
+        ) => left.payload == right.payload,
+        _ => left == right,
+    }
 }
 
 fn verify_twins(
@@ -76,6 +111,15 @@ fn verify_twins(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
                     && same_twin_task(&node.task_kind, &peer.task_kind)
+                    && (tree.world.operational().is_none()
+                        || (node.oracle == peer.oracle
+                            && node.transition == peer.transition
+                            && node.reference_steps.len() == peer.reference_steps.len()
+                            && node
+                                .reference_steps
+                                .iter()
+                                .zip(&peer.reference_steps)
+                                .all(|(a, b)| same_reference_step(a, b))))
                     && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
                 "mismatched twin in tree {} at node {}",
                 tree.tree_id,
@@ -274,7 +318,15 @@ mod tests {
                 .all(|n| n.session.actor.language == ScenarioLanguage::French)));
         let selected = &variant.trees[0];
         assert!(NurseryActFilter::Development.matches_tree(selected));
-        assert!(!NurseryActFilter::ThreeAct.matches_tree(selected));
+        assert!([
+            NurseryActFilter::ThreeAct,
+            NurseryActFilter::Early,
+            NurseryActFilter::Main,
+            NurseryActFilter::XHard,
+            NurseryActFilter::Controls
+        ]
+        .into_iter()
+        .all(|act| !act.matches_tree(selected)));
         let episode = selected.episode_index.to_string();
         run(&[
             "--load-bank-json",
@@ -289,6 +341,28 @@ mod tests {
         let report: ProceduralTreeSweepReport =
             serde_json::from_slice(&std::fs::read(&report_file).unwrap()).unwrap();
         assert_eq!(report.bank_identity.as_ref(), Some(&localized));
+        let fresh_report = tmp.path().join("fresh.json");
+        run(&[
+            "--act",
+            "development",
+            "--seed",
+            "7",
+            "--language",
+            "fr",
+            "--flavor",
+            "shift-handoff",
+            "--only-episode",
+            &episode,
+            "--self-check",
+            "--out-json",
+            fresh_report.to_str().unwrap(),
+        ])
+        .unwrap();
+        let fresh: ProceduralTreeSweepReport =
+            serde_json::from_slice(&std::fs::read(fresh_report).unwrap()).unwrap();
+        assert_eq!(fresh.total_episodes, 1);
+        assert_eq!(fresh.bank_identity.as_ref(), Some(&localized));
+
         let scores = report
             .structural_scores
             .as_ref()
@@ -340,7 +414,21 @@ mod tests {
                 arm.world.operational().unwrap().purpose,
                 OperationalWorldPurpose::Calibration
             );
-            clustered.record(arm, &report.episodes[0].nodes);
+            // These synthetic outcomes isolate denominator accounting from the physical CLI sweep above.
+            let receipts: Vec<_> = arm
+                .nodes
+                .iter()
+                .map(|node| {
+                    let mut receipt = report.episodes[0].nodes[0].clone();
+                    receipt.tree_id.clone_from(&arm.tree_id);
+                    receipt.episode_index = arm.episode_index;
+                    receipt.node_id = node.node_id();
+                    receipt.parent_node_id = node.parent_node_id();
+                    receipt.depth = node.depth();
+                    receipt
+                })
+                .collect();
+            clustered.record(arm, &receipts);
         }
         let clustered = clustered.operational.unwrap().calibration.unwrap();
         assert_eq!(
@@ -349,7 +437,7 @@ mod tests {
                 clustered.total.unbroken_worlds.fully_observed,
                 clustered.by_world_seed.len()
             ),
-            (6, 1, 1)
+            (pair.iter().map(|arm| arm.nodes.len()).sum(), 1, 1)
         );
     }
 

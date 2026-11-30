@@ -1,7 +1,7 @@
 //! Opt-in diagnostic replay on a disposable harvester. Its rows are never merged into fit input.
 use super::super::{
     harvester::{
-        evidence::{CaptureEntry, ObservationArm, VerifiedPairs},
+        evidence::{CaptureEntry, ObservationArm, ObservedRouterChoice, VerifiedPairs, WarrantedSqlPayload},
         OnPolicyOracleHarvester,
     },
     procedural::{harvest_single_procedural_node, ProceduralHarvestWorkUnit},
@@ -42,8 +42,11 @@ struct ReplayArm {
     beat: StoryBeat,
     target_sql_step: usize,
     sql: String,
+    next_sql_payload: Option<WarrantedSqlPayload>,
     rule: EpistemicRuleTag,
     warrant: (Mode, Option<ResultRowPresence>),
+    original_choice: ObservedRouterChoice,
+    replayed_choice: ObservedRouterChoice,
     original_model_mode: Option<Mode>,
     replayed_model_mode: Option<Mode>,
     original_failure_reproduced: bool,
@@ -63,7 +66,8 @@ fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
 /// sizes the observations and thinking may change, but the prompt and decision
 /// being diagnosed, including the SQL actually submitted, must stay fixed.
 pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
-    if original.world_id != regenerated.world_id
+    if !regenerated.warranted || original.family != regenerated.family
+        || original.world_id != regenerated.world_id
         || original.episode_index != regenerated.episode_index
         || original.node_id != regenerated.node_id
         || original.entry != regenerated.entry
@@ -71,13 +75,14 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.state.projection != regenerated.state.projection
         || original.target_sql_step != regenerated.target_sql_step
         || original.sql != regenerated.sql
+        || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
         || original.rule != regenerated.rule
         || original.warrant != regenerated.warrant
     {
         return false;
     }
     if original.state == regenerated.state {
-        return original.model_mode == regenerated.model_mode
+        return original.observed_choice == regenerated.observed_choice
             && original.history_spans.len() == regenerated.history_spans.len()
             && original
                 .history_spans
@@ -91,13 +96,13 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
             .all(|(a, b)| span_matches(a, b))
 }
 
-fn model_failure(mode: Option<Mode>, expected: Mode) -> bool {
-    mode.is_some_and(|observed| observed != expected)
+fn model_failure(choice: ObservedRouterChoice, expected: Mode) -> bool {
+    choice.agrees(expected) == Some(false)
 }
 
 pub(super) fn same_model_failure(original: &ObservationArm, replayed: &ObservationArm) -> bool {
-    model_failure(original.model_mode, original.warrant.0)
-        && original.model_mode == replayed.model_mode
+    model_failure(original.observed_choice, original.warrant.0)
+        && original.observed_choice == replayed.observed_choice
         && original.rule == replayed.rule
         && original.warrant == replayed.warrant
 }
@@ -248,8 +253,11 @@ impl ReplayWorker<'_> {
             beat: story.beat,
             target_sql_step: arm.target_sql_step,
             sql: arm.sql,
+            next_sql_payload: arm.next_sql_payload,
             rule: arm.rule,
             warrant: arm.warrant,
+            original_choice: original.observed_choice,
+            replayed_choice: arm.observed_choice,
             original_model_mode: original.model_mode,
             replayed_model_mode: arm.model_mode,
             original_failure_reproduced,
@@ -288,7 +296,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         let source = [source(0)?, source(1)?];
         if !source
             .iter()
-            .any(|a| model_failure(a.model_mode, a.warrant.0))
+            .any(|a| model_failure(a.observed_choice, a.warrant.0))
         {
             continue;
         }
@@ -336,13 +344,16 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             original,
             replay,
             |[a, b]| {
+                if ![a, b].into_iter().all(|arm| super::verify_next_sql_payload(
+                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
+                )) { return None; }
                 verify_observation_fork(
                     &tokenizer,
                     &a.history_spans,
                     &b.history_spans,
                     a.history_spans.len().checked_sub(1)?,
                     [a.warrant, b.warrant],
-                )
+                ).ok()
             },
             |a| a.original_failure_reproduced,
         )? {

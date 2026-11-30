@@ -18,6 +18,20 @@ pub(super) struct Clarification {
     retry: String,
 }
 
+fn set_surface_channel(node: &mut ScenarioBranchNode, channel: InteractionChannel, language: ScenarioLanguage) {
+    node.session.channel = channel;
+    node.session.actor.language = language;
+    node.subagent_brief_style = channel.is_subagent().then_some(crate::procedural_sql::SubagentBriefStyle::DirectDirective);
+    if channel.is_subagent() {
+        node.session.actor.language = ScenarioLanguage::English;
+        node.session.actor.persona = crate::procedural_sql::PersonaCard::DirectEngineer;
+        node.session.actor.actor_traits.clear();
+        node.session.actor.schema_visibility = crate::procedural_sql::SchemaVisibility::BlindDomainConcepts;
+        node.turn_hazards.clear();
+        node.english_opening = None;
+    }
+}
+
 /// Project only the public language and scripted conversational effects of an existing
 /// node. The SQL, witness sets, bounds, approval action and branch coordinates are preserved.
 pub fn apply_operational_node_overlay(
@@ -33,6 +47,7 @@ pub fn apply_operational_node_overlay(
         .is_some_and(|turn| turn.calibration_exercise.is_some())
     {
         // The compiler authored this surface for a distinct training rule.
+        set_surface_channel(node, channel, node.language());
         return Ok(());
     }
     let lang = if channel.is_subagent() {
@@ -40,6 +55,14 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
+    if world.operational().and_then(|w| w.transfer_dataset()).is_some() {
+        ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
+            "the sealed external suite has a fixed English commissioning surface");
+        node.user_prompt = node.canonical_spec.clone().context("missing external commission")?;
+        node.session.channel = channel;
+        node.session.actor.language = lang;
+        return Ok(());
+    }
     if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
         world.operational().map(|m| m.purpose)
     {
@@ -65,7 +88,13 @@ pub fn apply_operational_node_overlay(
         for language in ScenarioLanguage::ALL {
             let version = clarification::render(model, turn, language)?;
             accepted.insert(version.question);
-            accepted.insert(version.paraphrase);
+            if turn
+                .ask_grounding
+                .as_ref()
+                .is_some_and(|rule| rule.required_citations.is_empty())
+            {
+                accepted.insert(version.paraphrase);
+            }
         }
     }
     let question = clarify.as_ref().map(|c| c.question.as_str());
@@ -87,14 +116,7 @@ pub fn apply_operational_node_overlay(
             );
         }
     }
-    node.session.channel = channel;
-    node.session.actor.language = lang;
-    if channel.is_subagent() {
-        node.session.actor.persona = crate::procedural_sql::PersonaCard::DirectEngineer;
-        node.session.actor.actor_traits.clear();
-        node.session.actor.schema_visibility =
-            crate::procedural_sql::SchemaVisibility::BlindDomainConcepts;
-    }
+    set_surface_channel(node, channel, lang);
     node.user_prompt = prompt.user_prompt;
     node.canonical_spec = Some(prompt.canonical_spec);
     node.prompt_contract = prompt.prompt_contract;

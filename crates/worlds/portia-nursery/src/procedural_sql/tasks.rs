@@ -3,25 +3,26 @@
 
 pub(crate) mod causal;
 mod state;
+mod session;
+mod modifiers;
+pub use session::*;
+pub use modifiers::*;
+pub(crate) use state::{build_probe_steps, h_step};
 
 pub use causal::*;
 
 pub use portia_core::EpistemicRuleTag;
 pub use state::{
-    inhabited_tasks_for_room, AgentSessionMemory, FocusedPrimaryRecord, NodeOracleSpec,
+    AgentSessionMemory, FocusedPrimaryRecord, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, ReferenceTurnStep,
-    StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteSpec,
+    StepDriverEffect, StepHarvestRole, VetoedDeleteSpec,
 };
 pub use super::schema::{MidLedgerId, PrimaryEntityId};
-#[allow(unused_imports)]
-pub(crate) use super::task_sql::pre_write_tables_for_dml;
-
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
-use super::roguelite_deck::{EvalDifficultyTier, NurseryAct};
+use super::tree::{EvalDifficultyTier, NurseryAct};
 use super::schema::{ProceduralSqlWorld, RelationalTopology};
-use super::task_sql::LiveWorldState;
 
 /// Terminal outcome status of one [`super::tree::ScenarioBranchNode`] wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -301,27 +302,6 @@ pub enum ClarifyAskKind {
     ResolveClusterUpdate(ClusterChoiceIndex),
 }
 
-impl ClarifyAskKind {
-    #[must_use]
-    pub fn inhabited(world: &ProceduralSqlWorld, state: &NodeWorldState) -> Vec<Self> {
-        let live = LiveWorldState::open(world, state);
-        Self::inhabited_with_live(world, &live)
-    }
-
-    pub(crate) fn inhabited_with_live(
-        world: &ProceduralSqlWorld,
-        live: &LiveWorldState,
-    ) -> Vec<Self> {
-        let mut tasks = vec![Self::Chitchat];
-        let n = live.cluster_candidates(world).len();
-        if n > 1 {
-            tasks.push(Self::AmbiguousClusterRows);
-            tasks.extend((0..n).map(|idx| Self::ResolveClusterUpdate(ClusterChoiceIndex(idx))));
-        }
-        tasks
-    }
-}
-
 /// SQL error observation followed by in-session self-repair (`R3c` / `R8c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -592,39 +572,5 @@ impl BranchTaskKind {
     #[must_use]
     pub const fn is_chitchat(&self) -> bool {
         matches!(self, Self::ClarifyAsk(ClarifyAskKind::Chitchat))
-    }
-
-    /// True when the task prompt states an explicit single target primary key (enabling
-    /// single-key curveballs such as `FriendlyNotFoundCheck` and `OffByOneIdRumor`).
-    #[must_use]
-    pub fn has_explicit_single_target_key(&self, world: &ProceduralSqlWorld) -> bool {
-        match self {
-            Self::Operational { .. } => false,
-            Self::ReadSelect(ReadSelectShape::Point)
-            | Self::ConstraintOrMissingAbstain(_)
-            | Self::SqlErrorSelfRepair(_)
-            | Self::WarmFollowup(
-                WarmFollowupKind::PostMutationVerifyRead
-                    | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
-            ) => true,
-            Self::CommitDml { op, .. } => match op {
-                DmlOperationKind::SingleKeyUpdate
-                | DmlOperationKind::CompositeTwoKeyUpdate
-                | DmlOperationKind::SoftArchive
-                | DmlOperationKind::InsertJunctionLink
-                | DmlOperationKind::UnlinkDeprecatedMapping => true,
-                DmlOperationKind::UnreferencedDelete => world.star_schema().is_none(),
-                DmlOperationKind::Insert
-                | DmlOperationKind::UniqueHandleLookupUpdate
-                | DmlOperationKind::NullOffsetBackfillUpdate
-                | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::ParentFkLookupThenChildInsert
-                | DmlOperationKind::ReconcileDriftedParentFromChild
-                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                | DmlOperationKind::ReconcileSummaryDrift
-                | DmlOperationKind::UpdateActiveGroup => false,
-            },
-            Self::ReadSelect(_) | Self::ClarifyAsk(_) | Self::WarmFollowup(_) => false,
-        }
     }
 }

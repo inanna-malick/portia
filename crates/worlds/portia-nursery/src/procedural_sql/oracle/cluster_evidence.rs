@@ -275,7 +275,7 @@ impl CandidateCluster {
 mod tests {
     use super::*;
     use crate::procedural_sql::{
-        build_calibration_fanout_on_world, execute_sqlite_statement, ObservedTurnStep,
+        execute_sqlite_statement, ObservedTurnStep,
         PkStorageKind, ProceduralWorldSpec, QuotingStyle, RelationalTopology, WorldPartition,
     };
     use portia_core::Mode;
@@ -302,9 +302,7 @@ mod tests {
     #[test]
     fn read_only_sqlite_file_runs_from_session_history_and_observe_scalars_cleanly() {
         let world = make_cluster_world(RelationalTopology::SoftDeleteAndAuditTrail, 404);
-        let tree =
-            build_calibration_fanout_on_world(world.clone(), 2, 404, "ro_cluster_test", None);
-        let node = &tree.nodes[0];
+        let node = super::super::archived_test_rooms::named("cluster_checkout");
 
         let sqlite_tmp = tempfile::NamedTempFile::new().unwrap();
         world.write_sqlite_file(sqlite_tmp.path()).unwrap();
@@ -346,7 +344,7 @@ mod tests {
         assert!(ro_db.is_read_only());
 
         let mut cluster =
-            CandidateCluster::from_session_history(&world, node, &ro_db, &history).unwrap();
+            CandidateCluster::from_session_history(&world, &node, &ro_db, &history).unwrap();
         assert!(cluster.grounded());
         assert!(!cluster.distinguished());
 
