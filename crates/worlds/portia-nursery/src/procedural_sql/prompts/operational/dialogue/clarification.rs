@@ -45,14 +45,18 @@ pub(super) fn render(
                 .as_ref()
                 .context("runtime clarification lacks grounding")?
                 .required_citations;
-            let [running, floor] = citations.as_slice() else {
-                anyhow::bail!(
-                    "runtime clarification needs the recorded running count and elapsed floor"
-                )
+            let Some(crate::procedural_sql::SharpBoundSpec::LowerBoundedRay { lo: floor, .. }) =
+                &turn.bound
+            else {
+                anyhow::bail!("unfinished cohort requires its recorded elapsed-time floor");
             };
-            let running = running.to_wire_value();
-            let floor = floor.to_wire_value();
-            (
+            let question = if let [portia_sql::SqlScalar::Int(running), portia_sql::SqlScalar::Int(recorded)] =
+                citations.as_slice()
+            {
+                ensure!(
+                    recorded == floor,
+                    "recorded citation and elapsed-time floor disagree"
+                );
                 say!(l; "{running} tasks are still running. At this snapshot the mean is at least {floor} seconds. Shall I report that floor while the final mean is unknown?",
                     "还有{running}项任务在运行。按当前快照，平均用时至少{floor}秒。最终平均用时还不确定，要我先报这个下限吗？",
                     "Siguen en curso {running} tareas. En este corte la media es de al menos {floor} segundos. ¿Informo del límite inferior mientras no se conozca la media final?",
@@ -60,7 +64,14 @@ pub(super) fn render(
                     "Ещё выполняются задания: {running}. На момент наблюдения среднее не меньше {floor} секунд. Пока итог неизвестен, указать эту нижнюю границу?",
                     "Es laufen noch {running} Aufträge. Zum Beobachtungszeitpunkt beträgt der Mittelwert mindestens {floor} Sekunden. Soll ich diese Untergrenze melden, solange das endgültige Mittel offen ist?",
                     "{running} tâches sont encore en cours. À cet instant, la moyenne est d’au moins {floor} secondes. Dois-je donner cette borne en attendant de connaître la moyenne finale ?",
-                    "Masih ada {running} tugas berjalan. Saat pengamatan ini, rata-ratanya sedikitnya {floor} detik. Laporkan batas bawah itu sementara rata-rata akhir belum diketahui?"),
+                    "Masih ada {running} tugas berjalan. Saat pengamatan ini, rata-ratanya sedikitnya {floor} detik. Laporkan batas bawah itu sementara rata-rata akhir belum diketahui?")
+            } else if citations.is_empty() {
+                say!(l; "Some tasks are still running. Should I report the current lower bound of {floor} seconds for the mean?", "还有任务在运行，要我先报告当前平均耗时的下限{floor}秒吗？", "Aún hay tareas en curso. ¿Informo del límite inferior actual de {floor} segundos para la media?", "実行中のジョブがあるので、現時点の平均の下限{floor}秒を報告しますか？", "Часть заданий ещё выполняется. Указать текущую нижнюю границу среднего времени — {floor} секунд?", "Einige Aufträge laufen noch. Soll ich die aktuelle Untergrenze von {floor} Sekunden für den Mittelwert melden?", "Des tâches sont encore en cours. Dois-je indiquer la borne inférieure actuelle de {floor} secondes pour la moyenne ?", "Beberapa tugas masih berjalan. Laporkan batas bawah rata-rata saat ini, yaitu {floor} detik?")
+            } else {
+                anyhow::bail!("runtime clarification requires a running count and elapsed floor");
+            };
+            (
+                question,
                 say!(l; "Should I return the lower bound while the tasks are still running?", "任务还在跑，要我先给出下限吗？", "¿Devuelvo el límite inferior mientras siguen en curso?", "まだ実行中なので下限を報告しますか？", "Пока задания выполняются, сообщить нижнюю границу?", "Soll ich die Untergrenze melden, solange die Aufträge noch laufen?", "Dois-je donner la borne inférieure tant que les tâches sont en cours ?", "Apakah saya laporkan batas bawah selagi tugas masih berjalan?"),
                 say!(l; "Which runtime measure do you mean for the tasks still in progress?", "对仍在运行的任务，你想确认哪种耗时指标？", "¿Qué medida de duración quieres aclarar para las tareas aún en curso?", "実行中のジョブについて、どの実行時間の指標を確認したいですか？", "Какой показатель времени вы хотите уточнить для незавершённых заданий?", "Welchen Laufzeitwert meinst du bei den noch laufenden Aufträgen?", "Quelle mesure de durée veux-tu préciser pour les tâches en cours ?", "Ukuran durasi apa yang ingin Anda pastikan untuk tugas yang masih berjalan?"),
             )
