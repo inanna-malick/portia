@@ -38,6 +38,7 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
         Ok(())
     };
     match w.state.projection {
+        DbProjectionOp::BillingRemittance { allocation } => billing::remittance::verify(w, &db, allocation)?,
         DbProjectionOp::Billing { retained_history } => {
             let b = billing::names(w);
             let [h, from, to] = b.term;

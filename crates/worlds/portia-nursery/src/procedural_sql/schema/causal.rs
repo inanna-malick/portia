@@ -18,12 +18,18 @@ pub enum DispatchFrontier { ShiftComplete, IngestLagging }
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptEvidence { LinkedPosted, LinkedMissing, UnlinkedMovement, OffDatabase }
 
+/// Ownership of the allocations that carry one external remittance reference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemittanceAllocation { PeerOnly, OneCustomerStatement, SeveralCustomerStatements }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbProjectionOp {
     Dispatch { frontier: DispatchFrontier, observed_miss: bool },
     Receiving { evidence: ReceiptEvidence },
     Billing { retained_history: bool },
+    BillingRemittance { allocation: RemittanceAllocation },
     Cohort { unfinished_jobs: bool },
     CohortRollup { window_scoped_cap: bool },
     Rollup { retry_fanout: bool },
@@ -38,6 +44,7 @@ impl DbProjectionOp {
                 Self::Dispatch { frontier: f, observed_miss: m }
                     if (frontier != f) ^ (observed_miss != m)),
             Self::Receiving { evidence } => matches!(other, Self::Receiving { evidence: e } if e != evidence),
+            Self::BillingRemittance { allocation } => matches!(other, Self::BillingRemittance { allocation: a } if a != allocation),
             Self::Billing { retained_history } => matches!(other, Self::Billing { retained_history: h } if h != retained_history),
             Self::Cohort { unfinished_jobs } => matches!(other, Self::Cohort { unfinished_jobs: u } if u != unfinished_jobs),
             Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
@@ -51,6 +58,7 @@ impl DbProjectionOp {
         match self {
             Self::Dispatch { .. } => Self::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
             Self::Receiving { .. } => Self::Receiving { evidence: ReceiptEvidence::LinkedMissing },
+            Self::BillingRemittance { .. } => Self::BillingRemittance { allocation: RemittanceAllocation::PeerOnly },
             Self::Billing { .. } => Self::Billing { retained_history: false },
             Self::Cohort { .. } => Self::Cohort { unfinished_jobs: false },
             Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
@@ -63,7 +71,7 @@ impl DbProjectionOp {
         match self {
             Self::Dispatch { .. } => ArcTemplate::DispatchWatermark,
             Self::Receiving { .. } => ArcTemplate::PalletReconciliation,
-            Self::Billing { .. } => ArcTemplate::BitemporalBilling,
+            Self::Billing { .. } | Self::BillingRemittance { .. } => ArcTemplate::BitemporalBilling,
             Self::Cohort { .. } | Self::CohortRollup { .. } => ArcTemplate::CensoredCohort,
             Self::Rollup { .. } => ArcTemplate::RollupCleanup,
             Self::Workspace { .. } => ArcTemplate::GovernedRemediation,

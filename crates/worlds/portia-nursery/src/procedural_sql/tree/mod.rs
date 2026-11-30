@@ -8,9 +8,9 @@
 
 pub mod calibration;
 mod calibration_warm;
-mod operational;
+pub(crate) mod operational;
 mod portfolio;
-pub use operational::{calibration_observation_pair, operational_tree, try_operational_tree};
+pub use operational::{calibration_candidate_cardinality_triplet,calibration_observation_pair, operational_tree, try_operational_tree};
 pub(crate) use operational::operational_plan;
 
 pub use calibration::{
@@ -218,7 +218,8 @@ impl ScenarioBranchNode {
                         "node {id} training exercise in held-out world");
                     anyhow::ensure!(match (exercise, &self.oracle) {
                         (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
-                        (Exercise::MissingRecord { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
+                        (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
+                        | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
                         | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
                         | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
                         | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })

@@ -199,6 +199,7 @@ pub enum CalibrationExercise {
     RecoverRead,
     RecoverWrite,
     MissingRecord { target_key: i64 },
+    LocateRemittance { reference: i64 },
     RestrictedParent { target_key: i64 },
     Veto,
     ReadOnly,

@@ -38,7 +38,7 @@ impl Entity {
                 let t = Tracer::from_world(world);
                 Self::new([&t.name("bins"), &t.name("bin"), &t.name("label")], &t.name("movements"), "receiving bay", "inventory movements")
             }
-            DbProjectionOp::Billing { .. } => {
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => {
                 let n = domains::billing::names(world);
                 Self::new(n.account, n.bill[0], n.customer, "billing statements")
             }
@@ -146,6 +146,7 @@ impl CalibrationRecords {
         let mut injection = None;
         let mut session = tree.nodes[0].session.clone();
         let (request, oracle) = match exercise {
+            Exercise::LocateRemittance { .. } => anyhow::bail!("remittance exercises require real allocation rows"),
             Exercise::Greeting => {
                 let (request, message) = render_chitchat_exchange(session.actor.language, noun, false, (world.seed() % 9) as usize);
                 reply = Some(message);

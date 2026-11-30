@@ -1,4 +1,5 @@
 //! Effective service dates and entry dates diverge when a tariff is corrected after invoicing.
+pub(crate) mod remittance;
 use super::{dimensions, OperationalSqlWorld, WorldPartition};
 
 pub(crate) struct Billing {
@@ -75,7 +76,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
         unit,
         focal: format!("{prefix} {}", w.seed),
         key,
-        rows: (rows - 4).max(1),
+        rows: (rows - 4).max(if matches!(w.state.projection, crate::procedural_sql::DbProjectionOp::BillingRemittance { .. }) {2} else {1}),
         original,
         corrected_original_tier: original - 10 - (w.seed % 10) as i64,
     }

@@ -684,7 +684,7 @@ pub(super) fn diagnostic(
     if let Some(turn) = &node.scenario {
         use crate::procedural_sql::CalibrationExercise;
         let missing = match turn.calibration_exercise {
-            Some(CalibrationExercise::MissingRecord { .. }) => Some(true),
+            Some(CalibrationExercise::MissingRecord { .. } | CalibrationExercise::LocateRemittance { .. }) => Some(true),
             Some(CalibrationExercise::RestrictedParent { .. }) => Some(false),
             _ => None,
         };

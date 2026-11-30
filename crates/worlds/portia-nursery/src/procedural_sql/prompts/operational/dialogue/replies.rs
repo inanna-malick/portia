@@ -30,11 +30,11 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             let tag = Tracer::from_world(model).tag;
             say!(l; "Use the two physical PAL-{tag} pallet receipts at Bay {tag} for shift 7; exclude earlier shifts.", "只看第7班 Bay {tag} 的两张 PAL-{tag} 实物托盘收货单，不算之前的班次。", "Usa los dos comprobantes físicos de palés PAL-{tag} del turno 7 en Bay {tag}; excluye turnos anteriores.", "Bay {tag} の第7シフトの PAL-{tag} の現物受領票2枚を使い、それ以前のシフトは除いてください。", "Возьмите две квитанции приёмки палет PAL-{tag} на участке Bay {tag} за смену 7, без предыдущих смен.", "Nimm die beiden Palettenbelege für PAL-{tag} bei Bay {tag} aus Schicht 7. Frühere Schichten bleiben außen vor.", "Prends les deux bons de réception physique de PAL-{tag} à Bay {tag} pour le service 7 ; écarte les services précédents.", "Gunakan kedua bukti penerimaan fisik palet PAL-{tag} di Bay {tag} untuk sif 7 saja, tanpa sif sebelumnya.")
         }
-        DbProjectionOp::Billing { retained_history } => match beat {
+        DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => match beat {
             StoryBeat::Opening => {
                 say!(l; "Use the service date and the amounts actually invoiced.", "按服务日期和已开票的实际金额算。", "Usa la fecha del servicio y los importes realmente facturados.", "利用日と実際の請求金額を使ってください。", "Берите дату оказания услуги и фактические суммы счетов.", "Maßgeblich sind der Leistungstag und die tatsächlich in Rechnung gestellten Beträge.", "Prends la date de prestation et les montants réellement facturés.", "Gunakan tanggal layanan dan jumlah yang benar-benar ditagihkan.")
             }
-            StoryBeat::Complication if retained_history => {
+            StoryBeat::Complication if !matches!(model.state.projection, DbProjectionOp::Billing { retained_history: false }) => {
                 say!(l; "Use the service-day tier and the prices on file by each cutoff.", "用服务当天的档位，以及各截止日期前已登记的单价。", "Usa la tarifa vigente el día del servicio y los precios registrados hasta cada fecha de corte.", "利用日の料金区分と、それぞれの締切時点までに記録された単価を使ってください。", "Возьмите тариф на день услуги и цены, известные к каждой из двух дат.", "Nimm die Tarifstufe am Leistungstag und die bis zum jeweiligen Stichtag erfassten Preise.", "Prends le tarif applicable le jour de la prestation et les prix enregistrés à chaque date de référence.", "Gunakan golongan tarif pada hari layanan dan harga yang tercatat sampai tiap batas waktu.")
             }
             StoryBeat::Complication => {
