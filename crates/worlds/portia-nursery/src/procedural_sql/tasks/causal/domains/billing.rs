@@ -21,12 +21,12 @@ pub(super) fn node(
     let name = &b.focal;
     let customer = b.customer;
     let unit = b.unit;
-    let scope = format!("a.{label}='{name}' AND i.{day}='2026-10-31'");
-    let original=format!("(SELECT z.{cost} FROM {r} z WHERE z.{pid}=p.{pid} AND z.{valid}<=i.{day} AND z.{posted}<=i.{issued} ORDER BY z.{valid} DESC,z.{posted} DESC LIMIT 1)");
-    let revised=format!("(SELECT z.{cost} FROM {r} z WHERE z.{pid}=p.{pid} AND z.{valid}<=i.{day} AND z.{posted}<='2026-11-02' ORDER BY z.{valid} DESC,z.{posted} DESC LIMIT 1)");
-    let ledger = format!("{i} i JOIN {a} a ON a.{aid}=i.{aid}");
-    let assigned=format!("JOIN {h} h ON h.{aid}=a.{aid} AND h.{from}<=i.{day} AND (h.{to} IS NULL OR h.{to}>i.{day}) JOIN {p} p ON p.{pid}=h.{pid}");
-    let current=format!("SELECT a.{label},p.{tier},h.{from} FROM {a} a JOIN {h} h ON h.{aid}=a.{aid} JOIN {p} p ON p.{pid}=h.{pid} WHERE a.{label}='{name}' AND h.{to} IS NULL ORDER BY h.{from};");
+    let scope = format!("{a}.{label}='{name}' AND {i}.{day}='2026-10-31'");
+    let original=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<={i}.{issued} ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
+    let revised=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<='2026-11-02' ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
+    let ledger = format!("{i} JOIN {a} ON {a}.{aid}={i}.{aid}");
+    let assigned=format!("JOIN {h} ON {h}.{aid}={a}.{aid} AND {h}.{from}<={i}.{day} AND ({h}.{to} IS NULL OR {h}.{to}>{i}.{day}) JOIN {p} ON {p}.{pid}={h}.{pid}");
+    let current=format!("SELECT {a}.{label},{p}.{tier},{h}.{from} FROM {a} JOIN {h} ON {h}.{aid}={a}.{aid} JOIN {p} ON {p}.{pid}={h}.{pid} WHERE {a}.{label}='{name}' AND {h}.{to} IS NULL ORDER BY {h}.{from};");
     let resolution = if beat == StoryBeat::Complication && !retained {
         ResolutionLocus::EvidenceStraddlesTarget
     } else {
@@ -37,11 +37,11 @@ pub(super) fn node(
         StoryBeat::Opening => (
             format!("How many {unit}s did {name} use on Saturday, October 31, and what was the total charge in cents?"),
             "Use the service date and the amounts on the issued bills.".to_owned(),
-            read(format!("SELECT SUM(i.{qty}),SUM(i.{charged}) FROM {ledger} WHERE {scope};"),&[a,i])),
+            read(format!("SELECT SUM({i}.{qty}),SUM({i}.{charged}) FROM {ledger} WHERE {scope};"),&[a,i])),
         StoryBeat::Complication if retained => (
             format!("For that {customer}'s Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
             "Use the tier effective on the service date and the information recorded by each cutoff.".to_owned(),
-            read(format!("SELECT DISTINCT p.{tier},{original} AS invoiced_unit_cents,{revised} AS corrected_unit_cents FROM {ledger} {assigned} WHERE {scope} ORDER BY p.{tier};"),&[a,h,p,r,i])),
+            read(format!("SELECT DISTINCT {p}.{tier},{original} AS invoiced_unit_cents,{revised} AS corrected_unit_cents FROM {ledger} {assigned} WHERE {scope} ORDER BY {p}.{tier};"),&[a,h,p,r,i])),
         StoryBeat::Complication => (
             format!("For that {customer}'s Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
             "Report the retained tier and its start date. Leave the missing Saturday tier unresolved.".to_owned(),
@@ -50,13 +50,13 @@ pub(super) fn node(
             let (assignment,prompt,relations)=if retained {
                 (assigned,format!("How many cents should we credit that {customer} for all of Saturday's bills using the correction on file by Monday?"),vec![a,h,i,p,r])
             } else {
-                (format!("CROSS JOIN {p} p"),format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday."),vec![a,i,p,r])
+                (format!("CROSS JOIN {p}"),format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday."),vec![a,i,p,r])
             };
-            (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT p.{tier},SUM(i.{charged}-i.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY p.{pid},p.{tier} ORDER BY p.{tier};"),&relations))
+            (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT {p}.{tier},SUM({i}.{charged}-{i}.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY {p}.{pid},{p}.{tier} ORDER BY {p}.{tier};"),&relations))
         }
     };
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
-        let missing = format!("SELECT COUNT(*) FROM {h} h JOIN {a} a ON a.{aid}=h.{aid} WHERE a.{label}='{name}' AND h.{from}<='2026-10-31' AND (h.{to} IS NULL OR h.{to}>'2026-10-31');");
+        let missing = format!("SELECT COUNT(*) FROM {h} JOIN {a} ON {a}.{aid}={h}.{aid} WHERE {a}.{label}='{name}' AND {h}.{from}<='2026-10-31' AND ({h}.{to} IS NULL OR {h}.{to}>'2026-10-31');");
         turn.evidence_sql = vec![missing.clone(), current.clone()];
         turn.clarification_question=Some("No retained tier covers Saturday, and the current tier begins on 2026-11-04. Should I report that surviving tier and leave the Saturday tier unresolved?".into());
         turn.ask_grounding = Some(AskGrounding {

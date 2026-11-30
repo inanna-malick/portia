@@ -19,21 +19,27 @@ pub(super) fn node(
     let noun = b.noun;
     let campaign = b.campaign;
     let n = b.rows;
-    let observed=format!("SELECT d.{day},d.{count} FROM {d} d JOIN {e} e ON e.{eid}=d.{eid} WHERE e.{tag}='{name}' AND d.{day} BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY d.{day};");
+    let observed=format!("SELECT {d}.{day},{d}.{count} FROM {d} JOIN {e} ON {e}.{eid}={d}.{eid} WHERE {e}.{tag}='{name}' AND {d}.{day} BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY {d}.{day};");
     let registry = format!(
-        "SELECT c.{basis} FROM {c} c JOIN {e} e ON c.{eid}=e.{eid} WHERE e.{tag}='{name}';"
+        "SELECT {c}.{basis} FROM {c} JOIN {e} ON {c}.{eid}={e}.{eid} WHERE {e}.{tag}='{name}';"
     );
     let law = AlgebraicBoundLaw::EligiblePopulation;
-    // Fold each side before joining so roster multiplicity cannot inflate the daily totals.
+    // Obtain the population in its own scope to preserve one row per day in the outer sum.
+    let cap = format!("(SELECT COUNT({person}) FROM {r} WHERE {r}.{cid}={c}.{cid})");
+    let sum = format!("SUM({d}.{count})");
+    let lower = format!("MAX({d}.{count})");
+    let upper = format!(
+        "CASE WHEN {c}.{basis}='{}' AND {cap}<{sum} THEN {cap} ELSE {sum} END",
+        b.scoped
+    );
     let totals = |expr: &str| {
         format!(
-        "WITH activity AS (SELECT d.{eid},MAX(d.{count}) AS lower_bound,SUM(d.{count}) AS daily_sum FROM {d} d JOIN {e} e ON e.{eid}=d.{eid} WHERE e.{tag}='{name}' AND d.{day} BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY d.{eid}), population AS (SELECT c.{eid},c.{basis},COUNT(a.{person}) AS size_limit FROM {c} c LEFT JOIN {r} a ON c.{cid}=a.{cid} GROUP BY c.{eid},c.{basis}) SELECT {expr} FROM activity v JOIN population p ON v.{eid}=p.{eid};"
+        "SELECT {expr} FROM {d} JOIN {e} ON {e}.{eid}={d}.{eid} JOIN {c} ON {c}.{eid}={e}.{eid} WHERE {e}.{tag}='{name}' AND {d}.{day} BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY {e}.{eid},{c}.{cid},{c}.{basis};"
     )
     };
-    let upper = format!("CASE WHEN p.{basis}='{}' AND p.size_limit<v.daily_sum THEN p.size_limit ELSE v.daily_sum END", b.scoped);
-    let lo_sql = totals("v.lower_bound");
+    let lo_sql = totals(&lower);
     let hi_sql = totals(&upper);
-    let census = totals(&format!("v.lower_bound,{upper}"));
+    let census = totals(&format!("{lower},{upper}"));
     let resolution =
         if beat == StoryBeat::Complication || beat == StoryBeat::Resolution && !window_cap {
             ResolutionLocus::EvidenceStraddlesTarget
