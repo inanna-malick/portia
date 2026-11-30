@@ -270,3 +270,26 @@ fn two_posting_modifiers_compose_and_reject_naive_sums_on_sqlite() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn archived_v4_modifier_omission_preserves_signed_materialization() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let bank: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../../../artifacts/nursery_bank/eval_standard_216n.json"
+    )))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for tree in bank["trees"].as_array().unwrap() {
+        let recipe = &tree["world"];
+        let op = &recipe["operational"]["state"]["projection"];
+        let family = op.as_object().unwrap().keys().next().unwrap();
+        if !seen.insert(family) { continue; }
+        let world: ProceduralSqlWorld = serde_json::from_value(recipe.clone())?;
+        assert_eq!(&serde_json::to_value(&world)?, recipe);
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &(world.ddl_sql(), world.seed_sql()))?;
+        let id = tree["tree_id"].as_str().unwrap();
+        assert_eq!(format!("{:x}", hash.finalize()), bank["materialized_sql_sha256_by_tree"][id].as_str().unwrap(), "{id}");
+    }
+    assert_eq!(seen.len(), 7);
+    Ok(())
+}
