@@ -34,6 +34,20 @@ pub(in crate::nursery_cmd) fn same_twin_task(human: &BranchTaskKind, ipc: &Branc
     }
 }
 
+/// Compare every authored causal property except the public clarification spellings
+/// replaced by the language/channel overlay. Witness rows, SQL and required replies
+/// to be grounded remain part of equality.
+fn same_twin_scenario(left: &Option<portia_nursery::procedural_sql::CausalTurn>, right: &Option<portia_nursery::procedural_sql::CausalTurn>) -> bool {
+    fn semantic(mut turn: portia_nursery::procedural_sql::CausalTurn) -> portia_nursery::procedural_sql::CausalTurn {
+        if let Some(grounding) = turn.ask_grounding.as_mut() {
+            grounding.accepted_questions.clear();
+            grounding.otherwise_reply = None;
+        }
+        turn
+    }
+    left.clone().map(semantic) == right.clone().map(semantic)
+}
+
 fn verify_twins(human: &[ScenarioBranchTree], ipc: &[ScenarioBranchTree], channel: InteractionChannel) -> Result<()> {
         ensure!(
             human.len() == ipc.len(),
@@ -53,7 +67,7 @@ fn verify_twins(human: &[ScenarioBranchTree], ipc: &[ScenarioBranchTree], channe
             for (node, peer) in tree.nodes.iter().zip(&twin.nodes) {
                 ensure!(
                     node.coord == peer.coord
-                        && node.scenario == peer.scenario
+                        && same_twin_scenario(&node.scenario, &peer.scenario)
                         && same_twin_task(&node.task_kind, &peer.task_kind)
                         && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
                     "mismatched twin in tree {} at node {}",

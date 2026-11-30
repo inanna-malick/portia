@@ -358,6 +358,23 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         }
 
         if let Some(scores) = &self.structural_scores {
+            if let Some(portfolios) = &scores.operational {
+                let _ = writeln!(out, "### Operational portfolios\n");
+                let _ = writeln!(out, "| Portfolio | Family | Rooms passed / graded | Unbroken worlds passed / graded | Graded / available worlds | Pending rooms |");
+                let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: |");
+                let cohorts = [("Standard", &portfolios.standard), ("Development", &portfolios.development), ("Calibration", &portfolios.calibration)];
+                for (label, portfolio) in cohorts.into_iter().filter_map(|(k,v)| v.as_ref().map(|v| (k.to_owned(),v)))
+                    .chain(portfolios.controls.iter().map(|(k,v)| (format!("Control ({k:?})"),v))) {
+                    for (family, count) in std::iter::once(("All", &portfolio.total)).chain(portfolio.by_family.iter().map(|(k,v)| (k.slug(),v))) {
+                        let worlds = &count.unbroken_worlds;
+                        let rooms = &count.rooms;
+                        let _ = writeln!(out, "| {label} | {family} | {} / {} | {} / {} | {} / {} | {} |",
+                            rooms.passed, rooms.fully_observed, worlds.passed, worlds.fully_observed, worlds.fully_observed, worlds.available, count.needs_review);
+                    }
+                }
+                let _ = writeln!(out);
+            }
+
             let _ = writeln!(
                 out,
                 "| Unbroken paths | Passed / fully observed | Fully observed / available |"

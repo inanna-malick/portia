@@ -53,7 +53,7 @@ pub enum NurseryActFilter {
     XHardEnterprise,
     #[serde(alias = "xhard-dungeon")]
     XHardDungeon,
-    #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts", alias = "standard")]
+    #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts", alias = "three_act", rename = "standard")]
     ThreeAct,
     Development,
     Controls,

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{BranchNodeCoord, WorldPartition};
+use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalWorldPurpose, WorldPartition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,12 @@ pub struct BankTreeInventory {
     pub domain_slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<OperationalWorldPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<ArcTemplate>,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -124,6 +130,9 @@ impl NurseryScenarioBankJson {
                                 .world
                                 .classic()
                                 .map(|classic| classic.spec.domain_index),
+                            world_seed: tree.world.operational().map(|w| w.seed),
+                            purpose: tree.world.operational().map(|w| w.purpose),
+                            family: tree.world.operational().map(|w| w.story_arc()),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )

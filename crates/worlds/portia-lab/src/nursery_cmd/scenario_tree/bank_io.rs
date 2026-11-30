@@ -165,13 +165,10 @@ impl NurseryScenarioBankJson {
     }
 }
 
-/// Build the `WorldPartition::HeldOutEval` scenario-tree suite for a [`NurseryActFilter`]:
-/// - `early`: `80` nodes across `16` `EarlyGame` worlds
-/// - `main`: `80` nodes across `10` `MainGame` worlds
-/// - `xhard`: `60` nodes (`30 CursedEnterprise + 30 MechanicalDungeon`) across `10` `XHard` worlds
-/// - `xhard-enterprise`: `30` nodes across `5` `XHard(CursedEnterprise)` worlds
-/// - `xhard-dungeon`: `30` nodes across `5` `XHard(MechanicalDungeon)` worlds
-/// - `three-act` / `all-acts`: `220` nodes across `36` unseen worlds (`build_three_act_eval_portfolio`)
+/// Build a selected held-out SQL portfolio. Standard contains six families with
+/// twelve complete three-beat worlds per family. Development contains four
+/// complete worlds using a distinct seed namespace. Control worlds carry their
+/// own persisted purpose and are reported independently.
 #[must_use]
 pub fn build_act_trees_for_filter(
     act_filter: NurseryActFilter,
