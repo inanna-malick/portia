@@ -27,7 +27,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
 
     let cmd =
-        write_procedural_oracle_mock_worker_cmd(&temp_dir.path().join("mock_w"), 2, DEFAULT_ORACLE_CAPTURE_SEED);
+        write_procedural_oracle_mock_worker_cmd(&temp_dir.path().join("mock_w"), &ckpt_dir, 2, DEFAULT_ORACLE_CAPTURE_SEED);
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock stdio worker");
 
     let capture_json_path = temp_dir.path().join("on_policy_captures.json");
@@ -105,6 +105,69 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
             assert_eq!(label["warranted"], true);
         }
     }
+    let spans = raw_cap["operational_tape"]["spans"].as_array().unwrap();
+    let prefixes = raw_cap["operational_tape"]["prefixes"].as_array().unwrap();
+    let mut history_span_count = 0;
+    let replies = raw_cap["operational_tape"]["driver_replies"].as_object().unwrap();
+    let mut observed_replies = std::collections::BTreeSet::new();
+    let mut executed_replies = std::collections::BTreeSet::new();
+    let mut seen_ddl = false;
+    for decision in raw_cap["oracle_decisions"].as_array().unwrap() {
+        let tape = &decision["tape"];
+        assert_eq!(decision["language"], "en");
+        if let Some(reply) = tape["driver_reply"].as_object() {
+            use sha2::{Digest, Sha256};
+            let digest = reply["wire_sha256"].as_str().unwrap();
+            let wire = replies[digest].as_str().unwrap();
+            assert_eq!(digest, format!("{:x}", Sha256::digest(wire.as_bytes())));
+            executed_replies.insert(digest);
+        }
+        assert_eq!(tape["turn"].as_array().unwrap().len(), 4);
+        let mut history = tape["history"].as_u64();
+        while let Some(id) = history {
+            let prefix = &prefixes[id as usize];
+            let span = &spans[prefix["span"].as_u64().unwrap() as usize];
+            if let Some(observation) = prefix.get("observation") {
+                assert!(span["kind"].get("ToolObservation").is_some());
+                observed_replies.insert(observation["wire_sha256"].as_str().unwrap());
+                if observation["kind"] == "describe" {
+                    let text = span["text"].as_str().unwrap();
+                    for table in observation["ddl"].as_array().unwrap() {
+                        for column in table["columns"].as_array().unwrap() {
+                            let lo = column["bytes"][0].as_u64().unwrap() as usize;
+                            let hi = column["bytes"][1].as_u64().unwrap() as usize;
+                            assert_eq!(text[lo..hi], portia_sql::session::format_ddl_ident(column["name"].as_str().unwrap()));
+                            seen_ddl = true;
+                        }
+                    }
+                }
+            }
+            history_span_count += 1;
+            history = prefix["parent"].as_u64();
+            assert!(history.is_none_or(|parent| parent < id));
+        }
+        let span = &spans[tape["payload"]["span"].as_u64().unwrap() as usize];
+        assert_eq!(tape["payload"]["span"], tape["turn"][2]);
+        if let Some(statement) = tape["sql"].as_object() {
+            for select in statement["select"].as_array().unwrap() {
+                let lo = select["bytes"][0].as_u64().unwrap() as usize;
+                let hi = select["bytes"][1].as_u64().unwrap() as usize;
+                assert!(span["text"].as_str().unwrap()[lo..hi].eq_ignore_ascii_case("select"));
+            }
+        }
+        if let Some(fork) = tape["result_fork"].as_object() {
+            let target = span["token_ids"][fork["token"].as_u64().unwrap() as usize].as_u64().unwrap();
+            let start = decision["router_row"].as_u64().unwrap() as usize;
+            let count = decision["capture_row_count"].as_u64().unwrap() as usize;
+            if decision["warranted"] == true {
+                let rows = &raw_cap["capture_row_token_ids"].as_array().unwrap()[start..start + count];
+                assert!(rows.iter().any(|id| id.as_u64() == Some(target)));
+            }
+        }
+    }
+    assert!(!observed_replies.is_disjoint(&executed_replies));
+    assert!(seen_ddl);
+    assert!(history_span_count > prefixes.len() * 2);
     assert_eq!(next_row, receipt.total_captured_states);
     assert!(receipt.rule_support.values().all(|r| r.worlds > 0 && r.trajectories >= r.worlds));
     assert!(raw_cap["empty_result_pos2_indices"].is_array());

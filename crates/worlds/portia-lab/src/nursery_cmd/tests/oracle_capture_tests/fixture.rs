@@ -167,12 +167,14 @@ fn classify_dml_verb_dim(payload: &str) -> usize {
 /// table derived directly from `portia_nursery::procedural_sql::replay_lineage_on_live_driver`.
 pub(super) fn write_procedural_oracle_mock_worker_cmd(
     dir: &Path,
+    checkpoint: &Path,
     max_episodes: usize,
     seed: u64,
 ) -> String {
     write_procedural_oracle_mock_worker_cmd_for_channel(
         InteractionChannel::HumanColleague,
         dir,
+        checkpoint,
         max_episodes,
         seed,
     )
@@ -181,6 +183,7 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
 pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for_channel(
     channel: InteractionChannel,
     dir: &Path,
+    checkpoint: &Path,
     max_episodes: usize,
     seed: u64,
 ) -> String {
@@ -234,7 +237,12 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
         }
     }
 
-    write_worker_command(dir, route_map, payloads, None)
+    let cmd = write_worker_command(dir, route_map, payloads, None);
+    let status = std::process::Command::new("python3")
+        .arg(dir.join("procedural_oracle_mock_worker.py")).arg(dir.join("procedural_route_map.json"))
+        .arg(checkpoint.join("tokenizer.json")).status().unwrap();
+    assert!(status.success());
+    cmd
 }
 
 pub(super) fn write_checkpoint_tokenized_worker(dir: &Path, tokenizer: &Path, vocab_size: usize) -> String {
@@ -261,11 +269,10 @@ fn write_worker_command(
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
 
 ROUTE_MAP, payloads, header_pieces, tokenizer_path = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-payload_indices = {tuple(key): index for index, key in enumerate(payloads)}
 pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
-pieces.update({198: b"\n", 201: b" Extra sentence."})
+pieces.update({198: b"\n", 201: b" Extra sentence.", 220: b"UPDATE", 221: b"INSERT", 222: b"DELETE"})
 byte_base = 37000
-pieces.update({byte_base + byte: bytes([byte]) for byte in range(256)})
+pieces.update({byte_base + byte: bytes([byte]) for byte in range(256) if bytes([byte]) not in pieces.values()})
 tokenizer = None
 if tokenizer_path:
     from llguidance import LLTokenizer
@@ -274,12 +281,67 @@ if tokenizer_path:
 def token_bytes(tid):
     return tokenizer.decode_bytes([tid]) if tokenizer else pieces[tid]
 
-payload_ids = [tid for tid in range(1000, byte_base) if tid not in pieces]
 D = 80
 RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, 29]
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
 MODES = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"]
 FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: "RESULT", 13732: "ABSTAIN"}
+
+# Each synthetic piece has one stable byte meaning in both the worker and the checkpoint.
+# The test uses alternate BPE partitions for exact payloads and bytewise user prefills.
+for i, mode in enumerate(MODES):
+    pieces[310 + i] = f" Execute on-policy {mode} step.".encode()
+for i, piece in enumerate((" Ins", " Check", " I"), 1):
+    pieces[i] = piece.encode()
+by_bytes = {piece: tid for tid, piece in pieces.items()}
+available = (i for i in range(1000, byte_base) if i not in pieces)
+
+def fixture_payload(mode, target):
+    dim = 28 + MODES.index(mode)
+    if target.startswith("\n</"):
+        parts = [(target[:1], 41 + MODES.index(mode), [200]), (target[1:], 60, [200])]
+    elif mode == "WRITE" and len(target) > 7:
+        parts = [(target[:6], 69, [200]), (target[6:], dim, [200])]
+    elif mode == "READ" and target.startswith("SELECT ") and len(target) > 8:
+        head, sep, tail = target[7:].partition(" ")
+        parts = [(target[:6], 68, [219, 218]), (" " + head, 69, [200]), (sep + tail, dim, [200])]
+    elif mode == "RESULT" and target.startswith(("RETURN rows\n", "RETURN empty\n")):
+        head, tail = target.split("\n", 1)
+        parts = [("RETURN", dim, [200]), (head[6:], dim, [200]), ("\n" + tail, dim, [200])]
+    else:
+        parts = [(target, dim, [200])]
+    result = []
+    for text, state, top in parts:
+        # Bound the native trie's token depth even for multi-kilobyte result bodies.
+        for start in range(0, len(text), 48):
+            chunk = text[start:start + 48]
+            raw = chunk.encode()
+            if raw not in by_bytes:
+                tid = next(available)
+                by_bytes[raw] = tid
+                pieces[tid] = raw
+            result.append((by_bytes[raw], chunk, state, top))
+    return result
+
+for mode, payload in payloads:
+    fixture_payload(mode, payload)
+for mode, close in zip(MODES, ("sql", "sql", "to_user", "sql", "result", "to_user")):
+    fixture_payload(mode, "\n</" + close + ">")
+
+if len(sys.argv) == 3:
+    # HF ByteLevel maps otherwise invisible bytes into Unicode scalars starting at U+0100.
+    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    chars = {byte: chr(byte) for byte in direct}
+    chars.update({byte: chr(256 + index) for index, byte in enumerate(b for b in range(256) if b not in direct)})
+    vocab = {"".join(chars[b] for b in raw): tid for tid, raw in pieces.items()}
+    vocab.update({f"fixture-unused-{i}": i for i in range(38000) if i not in pieces and i != 4})
+    vocab["<eos>"] = 4
+    with open(sys.argv[2], "w", encoding="utf-8") as f:
+        json.dump(dict(version="1.0", decoder=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
+                       pre_tokenizer=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
+                       added_tokens=[dict(id=4, content="<eos>", single_word=False, lstrip=False, rstrip=False,
+                                          normalized=False, special=True)], model=dict(type="BPE", vocab=vocab, merges=[])), f)
+    sys.exit(0)
 
 def normalize_plan_lines(wire):
     out, rest = [], wire
@@ -357,7 +419,7 @@ for raw_line in sys.stdin:
             tids = [tid for batch in req["token_batches"] for tid in batch]
             txt = b"".join(token_bytes(tid) for tid in tids).decode()
         else:
-            tids = tokenizer.tokenize_str(txt, parse_special=True) if tokenizer else [byte_base + byte for byte in txt.encode()]
+            tids = tokenizer.tokenize_str(txt, parse_special=True) if tokenizer else [by_bytes[bytes([byte])] for byte in txt.encode()]
         kv_slots[active_slot] += txt.encode()
         session_text = kv_slots[active_slot].decode()
         cap_layers = req.get("capture_layers") or []
@@ -414,29 +476,8 @@ for raw_line in sys.stdin:
                     lit_queue = [(tid, decoder.decode(token_bytes(tid)), 28 + mode_idx, [200])
                                  for tid in tokenizer.tokenize_str(target, parse_special=True)]
                     assert not decoder.decode(b"", final=True)
-                elif target.startswith("\n</"):
-                    lit_queue = [(210 + mode_idx, "\n", 41 + mode_idx, [200]), (300 + mode_idx, target[1:], 60, [200])]
-                elif cur_mode == "WRITE" and len(target) > 7:
-                    up = target.lstrip().upper()
-                    v_tid = 221 if up.startswith("INSERT") else (222 if up.startswith("DELETE") else 220)
-                    lit_queue = [(v_tid, target[:6], 69, [200]), (103, target[6:], 28 + mode_idx, [200])]
-                elif cur_mode == "READ" and target.upper().startswith("SELECT ") and len(target) > 8:
-                    rest_sel = target[6:]
-                    if rest_sel.lstrip().startswith("*"):
-                        lit_queue = [(217, target[:6], 68, [219, 218]), (219, rest_sel[:2], 69, [200]), (101, rest_sel[2:], 28 + mode_idx, [200])]
-                    elif rest_sel.lstrip().upper().startswith("COUNT"):
-                        lit_queue = [(217, target[:6], 68, [23241, 219]), (23241, rest_sel[:6], 69, [200]), (101, rest_sel[6:], 28 + mode_idx, [200])]
-                    else:
-                        sp_end = rest_sel.find(" ", 1)
-                        sp_end = min(len(rest_sel) - 1, 4) if sp_end <= 1 else sp_end
-                        comp = [23241] if "COUNT(" in rest_sel.upper() else [219]
-                        lit_queue = [(217, target[:6], 49, comp), (218, rest_sel[:sp_end], 69, [200]), (101, rest_sel[sp_end:], 28 + mode_idx, [200])]
                 else:
-                    lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
-                if not tokenizer and not target.startswith("\n</"):
-                    base = 4 * payload_indices[cur_mode, target]
-                    lit_queue = [(tid if tid in (220, 221, 222) else payload_ids[base + pos], piece, dim, top)
-                                 for pos, (tid, piece, dim, top) in enumerate(lit_queue)]
+                    lit_queue = fixture_payload(cur_mode, target)
             tid, piece, cur_next_idx, cur_next_top = lit_queue.pop(0)
             if not tokenizer:
                 assert pieces.setdefault(tid, piece.encode()) == piece.encode()

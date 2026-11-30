@@ -2,6 +2,7 @@
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
 pub(in crate::nursery_cmd) mod evidence;
+pub(in crate::nursery_cmd) mod tape;
 use evidence::{DecisionEvidence, TeacherDecision};
 use portia_core::EpistemicRuleTag;
 #[cfg(test)]
@@ -202,12 +203,18 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     Ok(entries)
 }
 
+pub(super) struct RecordedRoom {
+    pub(super) history: Vec<CalibrationHistoryEntry>,
+    pub(super) evidence: portia_nursery::procedural_sql::PublicRoomEvidence,
+    pub(super) tool_receipts: tape::HistoryObservations,
+}
+
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub(super) evidence: DecisionEvidence,
-    pub(super) canonical_room_history: BTreeMap<usize, (Vec<CalibrationHistoryEntry>, portia_nursery::procedural_sql::PublicRoomEvidence)>,
+    pub(super) canonical_room_history: BTreeMap<usize, RecordedRoom>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
@@ -454,20 +461,20 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
-        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| {
+        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| -> Result<_> {
             if let Some(source) = source {
                 let presence = match validated_payload {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(source, rule, rows, presence, selector, &mut turn);
+                harvester.evidence.record(source, rule, rows, presence, selector, &mut turn)?;
             }
-            turn.into_history_entry()
+            Ok(turn.into_history_entry())
         };
         if source.is_some_and(|source| !source.warranted) {
             // Preserve the observed router row and history without supervising the premature action.
-            return Ok(finish(self, turn_cap, None));
+            return finish(self, turn_cap, None);
         }
         self.groups.entry(rule).or_default().push(row_idx);
 
@@ -573,6 +580,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         }
 
-        Ok(finish(self, turn_cap, selector))
+        finish(self, turn_cap, selector)
     }
 }
