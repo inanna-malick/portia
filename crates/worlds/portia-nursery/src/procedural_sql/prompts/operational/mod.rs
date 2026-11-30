@@ -118,8 +118,7 @@ pub fn render_operational_request(
         governance::append_audit_request(&mut user_prompt, lang, model.state.disturbances.nullable_facet);
     }
     if !ipc && flavor == OperationalPromptFlavor::ShiftHandoff {
-        let opener = say!(lang; "One last thing before I hand over.", "交班前我再确认一件事。", "Antes de pasar el relevo, me queda una cosa.", "引き継ぎ前にもう一点お願いします。", "Перед сдачей смены ещё один вопрос.", "Vor der Übergabe hätte ich noch eine Bitte.", "Avant de passer le relais, encore une chose.", "Sebelum serah terima, ada satu hal lagi.");
-        user_prompt = format!("{opener} {user_prompt}");
+        apply_shift_handoff(&mut user_prompt, model, turn.beat, lang);
     }
     let mut prompt_contract = node.prompt_contract.clone();
     prompt_contract.target_cardinality = match (projection, turn.beat) {
@@ -149,6 +148,48 @@ pub fn render_operational_request(
         canonical_spec,
         prompt_contract,
     })
+}
+
+/// One shift reference belongs in the conversation. Its placement depends on a public
+/// case identifier so two indistinguishable worlds cannot signal different answers.
+fn apply_shift_handoff(
+    request: &mut String,
+    model: &crate::procedural_sql::OperationalSqlWorld,
+    beat: StoryBeat,
+    lang: ScenarioLanguage,
+) {
+    use sha2::{Digest, Sha256};
+    let case = match model.state.projection {
+        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
+            Tracer::from_world(model).tag.to_string(),
+        DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } =>
+            domains::billing::names(model).focal,
+        DbProjectionOp::Cohort { .. } => domains::jobs::names(model).scope,
+        DbProjectionOp::CohortRollup { .. } => domains::audience::names(model).scope,
+        DbProjectionOp::Rollup { .. } => domains::rollup::names(model).report.group_noun().to_owned(),
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } =>
+            domains::workspace::names(model).name,
+        DbProjectionOp::Transfer { .. } => return,
+    };
+    let choice = Sha256::digest(case.as_bytes())[0];
+    if StoryBeat::ALL[usize::from(choice % 3)] != beat {
+        return;
+    }
+    let alternate = choice & 0x80 != 0;
+    let note = match (beat, alternate) {
+        (StoryBeat::Opening, false) => say!(lang; "I'm picking up this shift.", "我刚接班。", "Acabo de tomar el relevo.", "今、引き継いだところです。", "Я только что принял смену.", "Ich übernehme gerade die Schicht.", "Je prends la relève.", "Saya baru mulai sif."),
+        (StoryBeat::Opening, true) => say!(lang; "I'm going through the handover notes.", "我在看交班记录。", "Estoy repasando las notas del relevo.", "引き継ぎメモを確認しています。", "Разбираю записи предыдущей смены.", "Ich gehe gerade die Übergabenotizen durch.", "Je reprends les notes de passation.", "Saya sedang membaca catatan serah terima."),
+        (StoryBeat::Complication, false) => say!(lang; "One follow-up for the next shift.", "还有件事要跟下一班交代。", "Una cosa más para el siguiente turno.", "次の担当への引き継ぎでもう一点。", "Ещё один вопрос для следующей смены.", "Eine Rückfrage für die nächste Schicht.", "Encore une question pour la relève.", "Ada satu pertanyaan lagi untuk sif berikutnya."),
+        (StoryBeat::Complication, true) => say!(lang; "I'm still putting the handover together.", "我还在整理交班记录。", "Sigo preparando el relevo.", "引き継ぎの準備をしているところです。", "Я ещё готовлю записи для передачи смены.", "Ich bereite noch die Übergabe vor.", "Je prépare encore la passation.", "Saya masih menyiapkan catatan serah terima."),
+        (StoryBeat::Resolution, false) => say!(lang; "I'll leave that with the next shift.", "我会把这件事交接给下一班。", "Se lo pasaré al siguiente turno.", "次の担当にも引き継ぎます。", "Передам это следующей смене.", "Das gebe ich der nächsten Schicht mit.", "Je transmettrai ça à la relève.", "Nanti saya teruskan ke sif berikutnya."),
+        (StoryBeat::Resolution, true) => say!(lang; "That's the last item in my handover.", "这是我交班前的最后一项。", "Es el último punto de mi relevo.", "私からの引き継ぎはこれで最後です。", "Это последний пункт в моих записях для смены.", "Das ist der letzte Punkt für meine Übergabe.", "C’est le dernier point de ma passation.", "Ini poin terakhir untuk serah terima sif saya."),
+    };
+    if beat == StoryBeat::Resolution {
+        request.push(' ');
+        request.push_str(&note);
+    } else {
+        *request = format!("{note} {request}");
+    }
 }
 
 #[cfg(test)]

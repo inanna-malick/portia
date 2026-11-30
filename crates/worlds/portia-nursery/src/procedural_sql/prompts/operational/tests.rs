@@ -158,9 +158,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
                                 .unwrap();
                         assert_eq!(human.prompt_contract, ipc.prompt_contract);
                         assert_eq!(human.canonical_spec, canonical);
-                        if flavor == ShiftHandoff {
-                            assert_ne!(human.user_prompt, plain.user_prompt);
-                        }
+                        assert!(human.user_prompt.contains(&plain.user_prompt));
                         SqlPromptLexemeScanner::verify_prompt_contract(
                             &human.prompt_contract,
                             &human.user_prompt,
@@ -422,7 +420,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                 );
             } else {
                 assert_eq!(control, ScenarioControl::HumanIntentChoice);
-                assert_eq!(node.canonical_spec.as_ref().unwrap(), &node.user_prompt);
+                assert!(node.user_prompt.contains(node.canonical_spec.as_deref().unwrap()));
             }
         }
     }
@@ -502,5 +500,43 @@ fn rollup_report_selects_its_physical_minutes_and_localized_entity() {
             let prompt = render_operational_request(&world, &node, InteractionChannel::HumanColleague, lang, OperationalPromptFlavor::Plain).unwrap();
             assert!(prompt.user_prompt.contains(if parcel { parcel_words } else { callback_words }), "{lang:?}: {}", prompt.user_prompt);
         }
+    }
+}
+
+#[test]
+fn shift_handoff_occurs_once_per_episode_and_preserves_the_plain_twin() {
+    use crate::procedural_sql::build_three_act_eval_portfolio;
+    let bank = build_three_act_eval_portfolio(7, None);
+    assert_eq!(bank.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 216);
+    for language in ScenarioLanguage::ALL {
+        let mut placements = BTreeSet::new();
+        let mut notes = BTreeSet::new();
+        for (index, tree) in bank.iter().enumerate() {
+            let localized = |flavor| {
+                let mut twin = tree.clone();
+                apply_operational_prompt_overlay(&mut twin, InteractionChannel::HumanColleague, language, flavor).unwrap();
+                twin
+            };
+            let plain = localized(OperationalPromptFlavor::Plain);
+            let mut flavored = localized(OperationalPromptFlavor::ShiftHandoff);
+            let mut changes = 0;
+            for (i, (base, variant)) in plain.nodes.iter().zip(&mut flavored.nodes).enumerate() {
+                if index == 0 && language == ScenarioLanguage::French {
+                    eprintln!("French handover, turn {}: {}", i + 1, variant.user_prompt);
+                }
+                if base.user_prompt != variant.user_prompt {
+                    let note = variant.user_prompt.strip_prefix(&base.user_prompt)
+                        .or_else(|| variant.user_prompt.strip_suffix(&base.user_prompt)).unwrap().trim();
+                    notes.insert(note.to_owned());
+                    placements.insert(i);
+                    changes += 1;
+                    variant.user_prompt.clone_from(&base.user_prompt);
+                }
+            }
+            assert_eq!(changes, 1);
+            assert_eq!(serde_json::to_value(&flavored).unwrap(), serde_json::to_value(&plain).unwrap());
+        }
+        assert_eq!(placements.len(), 3);
+        assert_eq!(notes.len(), 6);
     }
 }
