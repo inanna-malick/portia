@@ -560,8 +560,9 @@ fn grade(
                 let ObservedTurnStep::Result { payload, row_source } = last else {
                     return Err(F::InvalidCompletion);
                 };
+                let ordered = turn.read_rows_are_ordered(world, *ordered);
                 kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
-                    recorded.is_some(), reference_sql, (*ordered, &[]))
+                    recorded.is_some(), reference_sql, (ordered, &[]))
             } else {
                 grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
                     is_trace, reference_sql, *ordered, required_tables)

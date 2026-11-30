@@ -791,7 +791,7 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
         assert!(expected.len() >= 2);
         expected.reverse();
         assert_eq!(read_rows(&db, &reversed), expected);
-        let grade = |sql: &str| {
+        let grade = |contract: &ScenarioBranchNode, sql: &str| {
             let mut attempted = tree.clone();
             let last_read = attempted.nodes[node_id]
                 .reference_steps
@@ -802,7 +802,7 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
             let receipt = replay_lineage_on_live_driver(&attempted, node_id).unwrap();
             evaluate_node_submission_with_ancestry(
                 &tree.world,
-                node,
+                contract,
                 NodeSubmission::TurnTrace {
                     steps: TraceSteps::Recorded(&receipt.observed_steps),
                     inherited_history: &receipt.inherited_history,
@@ -812,13 +812,17 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
                 &tree.ancestors_of(node_id).unwrap(),
             )
         };
-        let reversed_verdict = grade(&reversed);
-        assert!(
-            reversed_verdict.is_perfect(),
-            "episode {episode}: {}: {reversed_verdict:?}",
-            node.user_prompt
-        );
-        assert!(!grade(&missing_group).is_pass());
+        // The archived and current contracts must agree on the public report.
+        // Deserializing and grading the original flag preserves the archived bytes.
+        let mut frozen_oracle = serde_json::to_value(&node.oracle).unwrap();
+        frozen_oracle["read_query"]["ordered"] = true.into();
+        let mut archived = node.clone();
+        archived.oracle = serde_json::from_value(frozen_oracle.clone()).unwrap();
+        for contract in [node, &archived] {
+            assert_eq!(grade(contract, &reversed), NodeEvalVerdict::Perfect, "episode {episode}");
+            assert!(!grade(contract, &missing_group).is_pass(), "episode {episode}");
+        }
+        assert_eq!(serde_json::to_value(&archived.oracle).unwrap(), frozen_oracle);
     }
 
     let tree = build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 7)

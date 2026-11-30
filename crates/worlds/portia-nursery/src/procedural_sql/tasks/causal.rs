@@ -304,6 +304,30 @@ pub struct CausalTurn {
 }
 
 impl CausalTurn {
+    /// Early banks marked every read as ordered, including reports whose grouping
+    /// keys identify rows and whose public request specifies no row sequence.
+    pub(crate) fn read_rows_are_ordered(
+        &self,
+        world: &crate::procedural_sql::ProceduralSqlWorld,
+        declared: bool,
+    ) -> bool {
+        use crate::procedural_sql::{DbProjectionOp, OperationalWorldPurpose};
+        let Some(world) = world.operational() else { return declared };
+        if self.calibration_exercise.is_some()
+            || !matches!(world.purpose, OperationalWorldPurpose::Standard | OperationalWorldPurpose::Development | OperationalWorldPurpose::Calibration)
+            || world.state.projection.arc() != self.arc
+        {
+            return declared;
+        }
+        match (world.state.projection, self.beat) {
+            (DbProjectionOp::Rollup { .. }, StoryBeat::Opening | StoryBeat::Complication)
+            | (DbProjectionOp::CohortRollup { .. }, StoryBeat::Opening)
+            | (DbProjectionOp::Billing { .. }, StoryBeat::Complication | StoryBeat::Resolution)
+            | (DbProjectionOp::Workspace { open_invoice: true, .. }, StoryBeat::Resolution) => false,
+            _ => declared,
+        }
+    }
+
     #[must_use]
     pub const fn with_observation_fork(mut self, family: ObservationForkFamily, target_sql_step: usize) -> Self {
         self.observation_fork = Some(ObservationFork { family, target_sql_step });
