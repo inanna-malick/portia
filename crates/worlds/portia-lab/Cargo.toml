@@ -28,3 +28,4 @@ tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+shlex.workspace = true
