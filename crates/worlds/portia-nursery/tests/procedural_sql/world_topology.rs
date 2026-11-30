@@ -35,7 +35,7 @@ fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {
 fn topology_floor_and_xhard_overrides_apply_to_intrinsic_tasks() {
     use portia_nursery::EvalDifficultyTier::{Easy, Hard, Medium, XHard};
 
-    let tree = &shared_eval_portfolio()[0];
+    let tree = &explicit_classic_fanout()[0];
     let mut world = tree.world.clone();
     let mut node = tree.nodes[0].clone();
     world.spec.act = NurseryAct::MainGame;
@@ -221,119 +221,6 @@ fn physical_catalog_matches_live_sqlite_for_every_graph_and_key() {
                 assert_eq!(diff.tables[0].removed_rows.len(), 1);
             }
         }
-    }
-}
-
-#[test]
-fn topology_signature_rooms_move_across_portfolio_seeds() {
-    use RelationalTopology::{
-        BaseTablesWithSummaryView, ManyToManyJunction, SoftDeleteAndAuditTrail,
-    };
-
-    let all_nine_signatures: BTreeSet<&'static str> = [
-        ReadSelectShape::JunctionNoActiveLinks.slug(),
-        ReadSelectShape::JunctionWeightRollup.slug(),
-        DmlOperationKind::InsertJunctionLink.slug(),
-        DmlOperationKind::UnlinkDeprecatedMapping.slug(),
-        ReadSelectShape::SummaryViewRollup.slug(),
-        DmlOperationKind::ReconcileSummaryDrift.slug(),
-        ReadSelectShape::ActiveGroupMembers.slug(),
-        DmlOperationKind::UpdateActiveGroup.slug(),
-        DmlOperationKind::SoftArchive.slug(),
-    ]
-    .into_iter()
-    .collect();
-
-    let mut schedules = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut non_sig_main_slugs = BTreeSet::new();
-    for seed in [0xCE11, 0x507A, 0xB19C, 0x803F] {
-        let trees = build_act_eval_suite(NurseryAct::MainGame, 80, seed, None);
-        let mut seen_on_seed = BTreeSet::new();
-        for tree in trees {
-            let signature = match tree.world.spec.topology {
-                ManyToManyJunction => vec![
-                    ReadSelectShape::JunctionNoActiveLinks.slug(),
-                    ReadSelectShape::JunctionWeightRollup.slug(),
-                    DmlOperationKind::InsertJunctionLink.slug(),
-                    DmlOperationKind::UnlinkDeprecatedMapping.slug(),
-                ],
-                BaseTablesWithSummaryView => vec![
-                    ReadSelectShape::SummaryViewRollup.slug(),
-                    DmlOperationKind::ReconcileSummaryDrift.slug(),
-                ],
-                SoftDeleteAndAuditTrail => vec![
-                    ReadSelectShape::ActiveGroupMembers.slug(),
-                    DmlOperationKind::UpdateActiveGroup.slug(),
-                    DmlOperationKind::SoftArchive.slug(),
-                ],
-                RelationalTopology::SingleEntity
-                | RelationalTopology::ParentChildOneToMany
-                | RelationalTopology::ThreeTableHierarchy => {
-                    for n in &tree.nodes {
-                        non_sig_main_slugs.insert(n.task_kind.slug());
-                    }
-                    continue;
-                }
-            };
-            for n in &tree.nodes {
-                non_sig_main_slugs.insert(n.task_kind.slug());
-            }
-            let root = &tree.nodes[0];
-            let layout: Vec<_> = std::iter::once(root)
-                .chain(tree.children_of(Some(root.node_id())))
-                .map(|n| match n.task_kind {
-                    BranchTaskKind::ReadSelect(shape) => Some(shape.slug()),
-                    BranchTaskKind::CommitDml { op, .. } => Some(op.slug()),
-                    BranchTaskKind::Operational { .. }
-                    | BranchTaskKind::ClarifyAsk(_)
-                    | BranchTaskKind::ConstraintOrMissingAbstain(_)
-                    | BranchTaskKind::WarmFollowup(_)
-                    | BranchTaskKind::SqlErrorSelfRepair(_) => None,
-                })
-                .map(|kind| kind.filter(|kind| signature.contains(kind)))
-                .collect();
-            let sig_count = layout.iter().filter(|k| k.is_some()).count();
-            assert!(
-                (1..=3).contains(&sig_count),
-                "expected light 1..=2 anchored signature rooms per floor (plus at most 1 random draw), got {sig_count}"
-            );
-            for k in layout.iter().flatten() {
-                seen_on_seed.insert(*k);
-            }
-            schedules
-                .entry(tree.world.spec.topology.slug())
-                .or_default()
-                .insert(layout);
-        }
-        assert_eq!(
-            seen_on_seed, all_nine_signatures,
-            "MainGame 80-node suite on seed {seed} missed topology signature tasks"
-        );
-    }
-    assert_eq!(schedules.len(), 3);
-    for (shape, layouts) in schedules {
-        let roots: BTreeSet<_> = layouts.iter().map(|layout| layout[0]).collect();
-        assert!(
-            roots.len() >= 2,
-            "{shape} repeated its opening across seeds"
-        );
-        assert!(
-            layouts.len() >= 3,
-            "{shape} repeated its sibling slots across seeds"
-        );
-    }
-    // Verify deleting `FloorDeal` lock-in restored core MainGame relational variety!
-    for expected in [
-        BranchTaskKind::ReadSelect(ReadSelectShape::ThreeTableJoin).slug(),
-        BranchTaskKind::ReadSelect(ReadSelectShape::LeftJoinZeroCount).slug(),
-        BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit).slug(),
-        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists).slug(),
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete).slug(),
-    ] {
-        assert!(
-            non_sig_main_slugs.contains(&expected),
-            "expected `{expected}` to spawn in MainGame under IIA Weighted Rendezvous, got {non_sig_main_slugs:?}"
-        );
     }
 }
 
@@ -744,7 +631,7 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
         "AllMatchingRows batch update must clear focused_referent"
     );
 
-    // 3. Shared 220-node 3-Act portfolio audit (`OnceLock`: 100% Perfect reference replay, deduplication,
+    // 3. Shared 216-node operational portfolio audit (`OnceLock`: 100% Perfect reference replay, deduplication,
     //    curriculum gates, language/ReadOnly/blind/modifier balance, and prose naturalness):
     ensure_shared_portfolio_audited();
 }

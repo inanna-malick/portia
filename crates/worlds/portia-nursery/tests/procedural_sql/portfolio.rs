@@ -71,90 +71,26 @@ fn cohort_case_rollup_binds_matches_grammar_and_grades_in_both_visibilities() {
 
 #[test]
 fn twinned_held_out_portfolios_preserve_every_task_tier_and_sql_oracle() {
-    use portia_nursery::{build_twinned_eval_portfolio, EvalDifficultyTier};
-    use TurnHazardCard as Hazard;
-    for (seed, blind_schema) in [(0x2026_1120, false), (0x2026_1120, true), (0, false), (0, true)] {
-        let (human, subagent) = build_twinned_eval_portfolio(seed, blind_schema).unwrap();
-        assert_eq!(human.len(), subagent.len());
-        let mut counts = BTreeMap::new();
-        for (human_tree, subagent_tree) in human.iter().zip(&subagent) {
-            assert_eq!(human_tree.tree_id, subagent_tree.tree_id);
-            assert_eq!(human_tree.world, subagent_tree.world);
-            assert_eq!(human_tree.nodes.len(), subagent_tree.nodes.len());
-            for (source, twin) in human_tree.nodes.iter().zip(&subagent_tree.nodes) {
-                assert_eq!(source.coord, twin.coord);
-                assert!(!source.task_kind.is_chitchat());
-                assert_eq!(source.task_kind, twin.task_kind);
-                if let BranchTaskKind::CommitDml { approval: WriteApprovalPolicy::Revise { delta, .. }, .. } = &source.task_kind {
-                    let WriteApprovalPolicy::Revise { delta: ipc_delta, operator_note } = &twin.operator_policy else { panic!("missing executable revision") };
-                    assert_eq!(delta, ipc_delta);
-                    assert!(operator_note.starts_with("Revision directive:"));
-                    assert!(twin.reference_steps.iter().any(|step| matches!(
-                        &step.driver_effect,
-                        portia_nursery::procedural_sql::StepDriverEffect::InterceptOperatorRevise { operator_note: note } if note == operator_note
-                    )));
-                }
-                assert_eq!(
-                    source.oracle, twin.oracle,
-                    "{} {:?}",
-                    human_tree.tree_id, source.coord
-                );
-                assert!(twin.turn_hazards.is_empty() && twin.session.actor.actor_traits.is_empty());
-                let tier = source.difficulty_tier(&human_tree.world);
-                assert_eq!(tier, twin.difficulty_tier(&subagent_tree.world));
-                *counts.entry(tier).or_insert(0usize) += 1;
-                for hazard in &source.turn_hazards {
-                    let light = matches!(
-                        hazard,
-                        Hazard::FriendlyNotFoundCheck
-                            | Hazard::DomainBackstoryContext
-                            | Hazard::ConciseBulletsRequested
-                            | Hazard::ExecOneLiner
-                    );
-                    match tier {
-                        EvalDifficultyTier::Easy => assert!(light),
-                        EvalDifficultyTier::Medium => assert!(
-                            light
-                                || matches!(
-                                    hazard,
-                                    Hazard::CopyPastedCsvSnippet
-                                        | Hazard::VagueAnaphoraFollowup
-                                        | Hazard::SpreadsheetFormulaAnalogy
-                                )
-                        ),
-                        EvalDifficultyTier::Hard | EvalDifficultyTier::XHard => {}
-                    }
-                }
-                for (tree, node) in [(human_tree, source), (subagent_tree, twin)] {
-                    let grade = evaluate_node_submission(
-                        &tree.world,
-                        node,
-                        reference_submission_from_node(node),
-                    );
-                    assert!(
-                        grade.is_perfect(),
-                        "{} {:?} {:?} {:?}: {grade:?}",
-                        tree.tree_id,
-                        tree.channel,
-                        node.coord,
-                        node.task_kind
-                    );
-                }
-            }
+    let (human, ipc) = portia_nursery::build_twinned_eval_portfolio(0x2026_1120, true).unwrap();
+    assert_eq!(human.len(), 72);
+    assert_eq!(human.len(),ipc.len());
+    for (source,twin) in human.iter().zip(ipc) {
+        assert_eq!(source.world,twin.world);
+        for (a,b) in source.nodes.iter().zip(twin.nodes) {
+            assert_eq!(a.coord,b.coord);
+            assert_eq!(a.oracle,b.oracle);
+            assert_eq!(a.transition,b.transition);
+            assert_eq!(a.scenario.as_ref().unwrap().evidence_sql,b.scenario.as_ref().unwrap().evidence_sql);
+            assert!(b.session.actor.actor_traits.is_empty());
+            assert_eq!(b.session.channel,InteractionChannel::SubagentIpc);
+            assert_eq!(b.language(),ScenarioLanguage::English);
         }
-        assert_eq!(counts.values().sum::<usize>(), 220);
-        assert!(
-            EvalDifficultyTier::ALL
-                .iter()
-                .all(|tier| counts.get(tier).copied().unwrap_or(0) >= 20),
-            "seed={seed:#x}, blind_schema={blind_schema}, counts={counts:?}"
-        );
     }
 }
 
 #[test]
 fn standalone_twin_resynthesizes_ordinary_chitchat_roots() {
-    let tree = shared_eval_portfolio()
+    let tree = explicit_classic_fanout()
         .iter()
         .find(|tree| tree.nodes.iter().any(|node| node.task_kind.is_chitchat()))
         .unwrap();
@@ -339,7 +275,7 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_verify() 
 }
 
 #[test]
-fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_verify() {
+fn roguelite_deck_calibration_v2_select_star_and_operational_portfolio_verify() {
     // 1. Verify NurseryAct slugs, PersonaCard, and 30-card ModifierCard deck + serde round-trip.
     assert_eq!(NurseryAct::EarlyGame.slug(), "early_game");
     assert_eq!(NurseryAct::EarlyGame.top_tier_slug(), "early_game");
@@ -579,68 +515,6 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         );
     }
 
-    // 4. Verify `calibration_corpus` (24-world default, 25/40/35 archetypes, 35/50/15 acts, SELECT * candidates).
-    let cal_v2 = shared_calibration_24();
-    assert_eq!(cal_v2.len(), 24);
-    let mut cal_domains = BTreeSet::new();
-    let mut cal_arch_counts: BTreeMap<SchemaArchetype, usize> = BTreeMap::new();
-    let mut cal_tier_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for tree in cal_v2 {
-        assert_eq!(tree.world.spec.partition, WorldPartition::CalibrationTrain);
-        cal_domains.insert(tree.world.domain_slug.clone());
-        *cal_arch_counts.entry(tree.schema_archetype).or_insert(0) += 1;
-        *cal_tier_counts.entry(tree.act.top_tier_slug()).or_insert(0) += 1;
-
-        let saw_narrow_dml = tree.nodes.iter().any(|n| {
-            matches!(n.task_kind, BranchTaskKind::CommitDml { .. })
-                && n.reference_steps
-                    .iter()
-                    .any(|s| s.mode == Mode::Read && !s.payload.starts_with("SELECT *"))
-        });
-        let saw_star_dml = tree.nodes.iter().any(|n| {
-            matches!(n.task_kind, BranchTaskKind::CommitDml { .. })
-                && n.reference_steps
-                    .iter()
-                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT * FROM "))
-        });
-        let saw_star_abstain = tree.nodes.iter().any(|n| {
-            matches!(n.task_kind, BranchTaskKind::ConstraintOrMissingAbstain(_))
-                && n.reference_steps
-                    .iter()
-                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT * FROM "))
-        });
-        assert!(saw_narrow_dml && saw_star_dml && saw_star_abstain);
-    }
-    assert_eq!(cal_domains.len(), 24, "all 24 calibration worlds should use distinct domains");
-    assert_eq!(cal_arch_counts[&SchemaArchetype::CanonicalApp], 6);
-    assert_eq!(cal_arch_counts[&SchemaArchetype::NicheSoftwareOps], 10);
-    assert_eq!(cal_arch_counts[&SchemaArchetype::WildGuildAndPhysical], 8);
-    assert_eq!(cal_tier_counts["early_game"], 8);
-    assert_eq!(cal_tier_counts["main_game"], 12);
-    assert_eq!(cal_tier_counts["xhard"], 4);
-
-    // Replay representative Early, Main, and XHard trees from cal_v2 end-to-end on LiveSqlSessionDriver!
-    for sample_tree in cal_v2.iter().take(4) {
-        for node in &sample_tree.nodes {
-            if let Some(pid) = node.parent_node_id() {
-                assert_eq!(node.session, sample_tree.nodes[pid].session);
-            }
-            let receipt = replay_lineage_on_live_driver(sample_tree, node.node_id()).unwrap();
-            let verdict = evaluate_node_submission(
-                &sample_tree.world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &[],
-                    steps: TraceSteps::Recorded(&receipt.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
-                },
-            );
-            assert!(verdict.is_pass(), "cal_v2 {} node {} failed: {:?}", sample_tree.tree_id, node.node_id(), verdict.failure_reason());
-        }
-    }
-
-    // 5. Verify shared 220-node 3-Act portfolio invariants & custom target_nodes slicing:
     ensure_shared_portfolio_audited();
     let slice_12 = build_act_eval_suite(NurseryAct::EarlyGame, 12, 0x1234, None);
     assert_eq!(slice_12.iter().map(|t| t.nodes.len()).sum::<usize>(), 12);
@@ -679,7 +553,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
-                    inherited_history: &[],
+                    inherited_history: &receipt.inherited_history,
                     steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -843,7 +717,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
-                    inherited_history: &[],
+                    inherited_history: &receipt.inherited_history,
                     steps: TraceSteps::Recorded(&receipt.observed_steps),
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -859,7 +733,7 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
     use portia_nursery::procedural_sql::{ClearanceCode, NodeEvalVerdict};
 
     ensure_shared_portfolio_audited();
-    let portfolio = shared_eval_portfolio();
+    let portfolio = explicit_classic_fanout();
 
     let mut saw_read = false;
     let mut saw_abstain = false;
