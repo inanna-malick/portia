@@ -15,3 +15,27 @@ mod scenario_tree_and_lexicon;
 mod subagent_channel_tests;
 mod subgame_markov_and_playtest_tests;
 mod worker_and_cli_tests;
+
+// Shared with the nursery's SQLite oracle regression tests.
+#[path = "../../../../portia-nursery/tests/fixtures/mod.rs"]
+pub(super) mod archived_oracle;
+
+/// The v5.2 human bank supplies the clinic branches (episode 24), vault archive (16),
+/// drift (18) and handle lookups (23, 29). The full v5.2 calibration bank supplies
+/// the kiln trajectories (1). Their saved nodes use dense IDs within each excerpt.
+pub(super) fn archived_tree(name: &str) -> portia_nursery::ScenarioBranchTree {
+    let archived_oracle::ArchivedRooms { world, nodes } = archived_oracle::rooms(name);
+    let tree = portia_nursery::ScenarioBranchTree {
+        tree_id: name.into(),
+        episode_index: 0,
+        channel: nodes[0].channel(),
+        act: world.spec.act,
+        schema_archetype: world.spec.schema_archetype,
+        branch_factor: nodes.iter().map(|n| n.coord.branch_slot + 1).max().unwrap(),
+        max_depth: nodes.iter().map(|n| n.depth() + 1).max().unwrap(),
+        world,
+        nodes,
+    };
+    tree.validate_topology().expect("valid archived scenario");
+    tree
+}
