@@ -567,13 +567,20 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
         node.prompt_contract.required_identifiers.push(RequiredIdent::verbatim(&physical));
         node.canonical_spec = Some(format!("{} Inspect `{}`.", node.user_prompt, physical));
     }
+    let named = tree.clone();
+    let extra_root_id = tree.nodes.len();
+    let next_slot = tree.nodes.iter().filter(|node| node.parent_node_id().is_none()).count();
     let mut other_root = tree.nodes[0].clone();
-    other_root.coord = BranchNodeCoord { node_id: 3, parent_node_id: None, depth: 0, branch_slot: 1 };
+    other_root.coord = BranchNodeCoord { node_id: extra_root_id, parent_node_id: None, depth: 0, branch_slot: next_slot };
     tree.nodes.push(other_root.clone());
     let mut loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap();
     loaded.regenerate_sessions_as_blind(&[0].into()).unwrap();
-    assert_eq!(loaded.nodes[3], other_root);
+    assert_eq!(loaded.nodes[extra_root_id], other_root);
     for (before, node) in original.nodes.iter().zip(&loaded.nodes) {
+        if original.lineage_to(before.node_id()).unwrap()[0].node_id() != 0 {
+            assert_eq!(node, &named.nodes[before.node_id()]);
+            continue;
+        }
         assert!(node.is_blind_schema());
         assert!(node.prompt_contract.required_identifiers.is_empty());
         assert_eq!(node.canonical_spec, before.canonical_spec);
