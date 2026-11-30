@@ -177,6 +177,7 @@ pub enum ColleagueBlockerFact {
         target_key: Option<Vec<SqlScalar>>,
     },
     VetoedByYou,
+    OperatorCondition { evidence: portia_sql::TypedRelation },
     StoredRestriction { evidence: portia_sql::TypedRelation },
 }
 

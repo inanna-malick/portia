@@ -267,6 +267,9 @@ fn build_verified_outcome_fact(
             }
             Ok(match prohibition {
                 crate::procedural_sql::HoldBasis::PendingCoverage => OutcomeFact::AwaitingCoverage { evidence },
+                crate::procedural_sql::HoldBasis::OperatorCondition { .. } => OutcomeFact::BlockedMutation {
+                    blocker: ColleagueBlockerFact::OperatorCondition { evidence },
+                },
                 crate::procedural_sql::HoldBasis::StorageConstraint { .. } => OutcomeFact::BlockedMutation {
                     blocker: ColleagueBlockerFact::StoredRestriction { evidence },
                 },
