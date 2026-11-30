@@ -52,6 +52,29 @@ fn worker(root: &Path, receipts: &Path) -> String {
         .join(" ")
 }
 
+fn offline_regrade(
+    live: &Path,
+    bank: &Path,
+    out: &Path,
+    cache: &Path,
+    reviews: Option<&Path>,
+) -> Value {
+    let mut cmd = command();
+    cmd.arg("--from-report-json")
+        .arg(live)
+        .arg("--load-bank-json")
+        .arg(bank)
+        .arg("--out-json")
+        .arg(out)
+        .env_remove("PORTIA_JUDGE_UNGRADED")
+        .env("XDG_CACHE_HOME", cache);
+    if let Some(path) = reviews {
+        cmd.arg("--human-reviews-json").arg(path);
+    }
+    run(&mut cmd);
+    json(out)
+}
+
 #[test]
 #[ignore = "explicit two-channel release gate, requires both sealed standard banks"]
 fn alternative_valid_agent_suite() {
@@ -61,6 +84,7 @@ fn alternative_valid_agent_suite() {
     let dir = out.as_deref().unwrap_or_else(|| temporary.path());
     std::fs::create_dir_all(dir).unwrap();
     let mut measurements = Vec::new();
+    let review_dir = std::env::var_os("PORTIA_ALTERNATIVE_HUMAN_REVIEW_DIR").map(PathBuf::from);
     let bank_dir = std::env::var_os("PORTIA_ALTERNATIVE_BANK_DIR")
         .map(PathBuf::from)
         .expect("set PORTIA_ALTERNATIVE_BANK_DIR to the sealed release banks");
@@ -95,16 +119,21 @@ fn alternative_valid_agent_suite() {
             .arg(&bank)
             .arg("--out-json")
             .arg(&live));
-        run(command()
-            .arg("--from-report-json")
-            .arg(&live)
-            .arg("--load-bank-json")
-            .arg(&bank)
-            .arg("--out-json")
-            .arg(&graded)
-            .env_remove("PORTIA_JUDGE_UNGRADED")
-            .env("XDG_CACHE_HOME", dir.join("offline_cache")));
-        let report = json(&graded);
+        let cache = dir.join("offline_cache");
+        let offline = offline_regrade(&live, &bank, &graded, &cache, None);
+        let reviews = review_dir
+            .as_ref()
+            .map(|directory| directory.join(format!("{channel}.json")));
+        let reviewed = reviews.as_deref().map(|path| {
+            offline_regrade(
+                &live,
+                &bank,
+                &dir.join(format!("reviewed-{channel}.json")),
+                &cache,
+                Some(path),
+            )
+        });
+        let report = reviewed.as_ref().unwrap_or(&offline);
         let live_report = json(&live);
         let rescued: Vec<_> = live_report["episodes"]
             .as_array()
@@ -142,7 +171,10 @@ fn alternative_valid_agent_suite() {
         measurements.push(json!({
             "channel": channel, "bank_file_sha256": bank_sha, "policy_manifest_sha256": policy_sha,
             "bank_content_sha256": report["bank_content_sha256"],
-            "structural": live_report["overall"], "offline_regrade": report["overall"],
+            "structural": live_report["overall"], "offline_regrade": offline["overall"],
+            "human_review_file_sha256": reviews.as_ref().map(|p| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()))),
+            "human_reviewed_regrade": reviewed.as_ref().map(|r| &r["overall"]),
+            "release_gate_score": report["overall"],
             "checkpoint_rescued_rooms": rescued.len(),
             "checkpoint_rescued_sealed_probe_aborts": rescue_probe_aborts,
             "fully_passing_unbroken_arcs": arcs, "available_arcs": episodes.len()
@@ -155,7 +187,7 @@ fn alternative_valid_agent_suite() {
     .unwrap();
     assert!(
         measurements.iter().all(|m| {
-            let score = &m["offline_regrade"];
+            let score = &m["release_gate_score"];
             score["nodes"] == 216
                 && score["passed"] == 216
                 && score["unbroken_passed"] == 216
