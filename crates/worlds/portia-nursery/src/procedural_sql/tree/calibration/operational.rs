@@ -53,7 +53,7 @@ impl Entity {
             }
             DbProjectionOp::Rollup { .. } => {
                 let n = domains::rollup::names(world);
-                Self::new(n.group, n.item[0], n.category, "transit records")
+                Self::new(n.group, n.item[0], n.report.group_noun(), "transit records")
             }
             DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
                 let n = domains::workspace::names(world);
