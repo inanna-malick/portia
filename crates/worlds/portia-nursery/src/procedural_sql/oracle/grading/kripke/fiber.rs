@@ -217,6 +217,7 @@ struct Candidate<'a> {
     scalar_projections: Vec<projections::Projections>,
     event_proofs: Vec<event_rows::EventProof>,
     event_fields: Vec<Option<Vec<String>>>,
+    event_count_decision: Option<event_rows::CountDecision>,
     coverage_seen: Vec<bool>,
     ordered: bool,
     alternate_projections: &'a [Vec<usize>],
@@ -303,7 +304,7 @@ impl Candidate<'_> {
                     surviving.fill(false);
                     return Ok(());
                 };
-                exact = single_cell(&reference)
+                exact = self.event_count_decision.is_none() && single_cell(&reference)
                     .is_some_and(|value| self.exact_projection.retain_decision(&actual, value));
                 if base {
                     anyhow::ensure!(
@@ -319,6 +320,12 @@ impl Candidate<'_> {
                     .zip(&self.subset_projections).enumerate()
                 {
                     if !*eligible {
+                        continue;
+                    }
+                    // A disclosed tally and its decision must both agree with the actual
+                    // event population. A lone scalar cannot validate a contradictory pair.
+                    if self.event_count_decision.is_some() && !matches!(law, BoundWitness::EventRows { .. }) {
+                        *eligible = false;
                         continue;
                     }
                     let (sql, direction) = match law {
@@ -337,7 +344,7 @@ impl Candidate<'_> {
                                 *eligible = false;
                                 continue;
                             }
-                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref());
+                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref(), self.event_count_decision);
                             *eligible = self.scalar_projections[index].retain(paths);
                             continue;
                         }
@@ -566,6 +573,11 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         sql: rebound.as_deref().unwrap_or(receipt.sql),
         visible: &receipt.page,
         event_fields,
+        event_count_decision: if matches!(&turn.read_obligation, ReadObligation::Threshold {
+            comparison: ThresholdComparison::AtLeast, target: 1, ..
+        }) && witnesses.iter().any(|w| matches!(w, BoundWitness::EventRows { .. })) {
+            event_rows::CountDecision::parse(receipt.sql)
+        } else { None },
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
         exact_projection: Default::default(),
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),

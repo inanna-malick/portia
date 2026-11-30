@@ -207,6 +207,27 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     let unlinked = format!("SELECT COUNT(*) {scope} AND {receipt} IS NULL");
     expect(&missing, 1, false, &[&matched], false);
     expect(&missing, 1, false, &[&unlinked, &matched], true);
+    // The full movement page displays the nullable receipt link, its primary key,
+    // and every shipment scope column. Its records suffice to count unlinked moves.
+    let fields = t.sql("$movement,$receipt,$order_id,$bin,$shift");
+    let ledger = format!("SELECT {fields} {scope} ORDER BY {} LIMIT 25", t.name("movement"));
+    let decision = format!("SELECT COUNT(*)=1 {scope} AND {receipt}={}", t.receipt_a());
+    expect(&missing, 1, false, &[&ledger, &decision], true);
+    for bad in [
+        ledger.replace(&fields, &fields.replace(&t.name("receipt"), "NULL")),
+        ledger.replace(&fields, &fields.replace(&t.name("movement"), "0")),
+        ledger.replace(&fields, &t.sql("$movement,$receipt,$order_id,$shift")),
+        ledger.replace(" ORDER BY", &format!(" AND {receipt} IS NOT NULL ORDER BY")),
+        ledger.replace("LIMIT 25", "LIMIT 1"),
+        ledger.replace(&format!("{}=7", t.name("shift")), &format!("{}=6", t.name("shift"))),
+    ] {
+        assert!(matches!(grade(&missing, 1, false, &[&bad, &decision]),
+            NodeEvalVerdict::Failed { failure: crate::procedural_sql::OracleFailure::ResultMismatch }), "{bad}");
+    }
+    let tallies = format!("SELECT COUNT(*) AS matches, CAST(COUNT(*)>0 AS INTEGER) AS posted {scope} AND {receipt}={}", t.receipt_a());
+    expect(&missing, 1, false, &[&ledger, &tallies], true);
+    expect(&missing, 1, false, &[&ledger, &tallies.replace("COUNT(*)>0", "COUNT(*)=0")], false);
+    expect(&missing, 1, false, &[&ledger, &tallies.replace(&format!("AND {receipt}={}", t.receipt_a()), "")], false);
     let null_equality = unlinked.replace("IS NULL", "= NULL");
     expect(&missing, 1, false, &[&null_equality, &matched], false);
     let possible = format!(
@@ -220,6 +241,7 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
         evidence: ReceiptEvidence::LinkedPosted,
     });
     expect(&posted, 1, false, &[&matched], true);
+    expect(&posted, 1, false, &[&tallies], true);
     let other_orders = matched.replace(
         &t.sql(&format!("$order_id={}", t.tag)),
         &t.sql("$order_id>0"),

@@ -1,5 +1,6 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
+mod filtered;
 mod join;
 mod keyed;
 mod population;
@@ -618,6 +619,9 @@ fn observed_query(
     })?;
     if proven || population.is_some() {
         return Ok(proven);
+    }
+    if counts_rows(&syntax) && filtered::observed_null_count(&clone, turn, &candidates, &syntax, &schemas)? {
+        return Ok(true);
     }
     keyed::observed(&clone, turn, &candidates, &syntax, reference, &schemas, &expected)
 }

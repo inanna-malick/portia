@@ -17,13 +17,13 @@ type Origin = (String, String);
 
 /// A flat SELECT of physical columns. Distinguish table bindings before trusting SQLite
 /// column-origin metadata, which reports the same table for both sides of a self-join.
-struct Layout {
+pub(super) struct Layout {
     origins: Vec<Option<Origin>>,
     keys: BTreeMap<String, Vec<Expr>>,
 }
 
 impl Layout {
-    fn inspect(
+    pub(super) fn inspect(
         db: &SqlxMultiDbBackend,
         q: &Query,
         sql: &str,
@@ -77,6 +77,10 @@ impl Layout {
         Ok(Some(layout))
     }
 
+    pub(super) fn indices(&self, wanted: &[Origin]) -> Option<Vec<usize>> {
+        wanted.iter().map(|field| self.origins.iter().position(|o| o.as_ref() == Some(field))).collect()
+    }
+
     /// The added keys identify the source rows of cells already visible on the wire.
     /// Inspect the full source population, so an incomplete page or arbitrary tie at a
     /// LIMIT boundary cannot acquire row identity by selecting a different physical row.
@@ -89,10 +93,7 @@ impl Layout {
         let SetExpr::Select(s) = q.body.as_mut() else {
             return None;
         };
-        let mut columns = wanted
-            .iter()
-            .map(|field| self.origins.iter().position(|o| o.as_ref() == Some(field)))
-            .collect::<Option<Vec<_>>>()?;
+        let mut columns = self.indices(wanted)?;
         let mut next = self.origins.len();
         for (table, keys) in &self.keys {
             if !wanted.iter().any(|(name, _)| name == table) {

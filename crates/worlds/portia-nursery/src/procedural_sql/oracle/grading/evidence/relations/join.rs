@@ -43,7 +43,7 @@ pub(super) fn row_projection(s: &Select) -> bool {
         })
 }
 
-fn column<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
+pub(super) fn column<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
     match expr {
         Expr::Identifier(id) => Some(&id.value),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
