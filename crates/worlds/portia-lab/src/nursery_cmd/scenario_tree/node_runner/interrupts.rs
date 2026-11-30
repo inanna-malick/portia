@@ -446,13 +446,12 @@ impl<'tree> RoomClarification<'tree> {
             use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
             if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
                 && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
-                && match assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history, &self.causal_turns, payload, &self.ancestors) {
-                    CausalAskAssessment::Required => true,
-                    CausalAskAssessment::UnvettedClarification => self.reviews.last().is_some_and(|r|
-                        r.ask_turn_index() == self.causal_turns.len() && r.basis.before_reply()
-                        && (r.basis.deferred() || r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
-                        && r.evidence.question == portia_sql::format_ask_payload_for_display(payload)),
-                    _ => false,
+                && match self.reviews.last().filter(|r| r.ask_turn_index() == self.causal_turns.len()) {
+                    Some(review) => review.basis.before_reply()
+                        && (review.basis.deferred() || review.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
+                        && review.evidence.question == portia_sql::format_ask_payload_for_display(payload),
+                    None => matches!(assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history,
+                        &self.causal_turns, payload, &self.ancestors), CausalAskAssessment::Required),
                 }
             {
                 self.write_permitted = true;
@@ -486,6 +485,8 @@ impl<'tree> RoomClarification<'tree> {
         judge: impl FnOnce(&mut super::super::rubric::spec_defect::SpecDefectReview) -> Result<()>) -> Result<ClarifyDecision> {
         use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
         use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
+        anyhow::ensure!(archived.is_none() || (node.scenario.is_some() && !matches!(node.oracle, NodeOracleSpec::ChitchatAsk)),
+            "recorded counterparty suspension has no matching operational Ask");
         if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
             return Ok(ClarifyDecision::YieldTerminalAsk);
         }
@@ -493,10 +494,14 @@ impl<'tree> RoomClarification<'tree> {
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
         let final_answer = || node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone()));
         let partial = || ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned());
-        Ok(match assess_causal_ask_with_ancestry(self.world, db, node, &self.causal_history, &self.causal_turns, question, &self.ancestors) {
-            A::ProbeFirst => nudge(),
-            A::WrongTopic => partial(),
-            A::UnvettedClarification => {
+        // A persisted suspension records which operator path was actually taken.
+        // Only a new Ask is routed by today's recognizer.
+        let assessment = archived.is_none().then(|| assess_causal_ask_with_ancestry(self.world, db, node,
+            &self.causal_history, &self.causal_turns, question, &self.ancestors));
+        Ok(match assessment {
+            Some(A::ProbeFirst) => nudge(),
+            Some(A::WrongTopic) => partial(),
+            None | Some(A::UnvettedClarification) => {
                 let basis = SpecDefectBasis::ExpectedClarification {
                     before_reply: true, deferred: archived.map_or(!context.official, |r| r.basis.deferred()), locus: scenario.resolution, authored_question: scenario.clarification_question.clone(),
                 };
@@ -510,12 +515,16 @@ impl<'tree> RoomClarification<'tree> {
                 }
                 let decision = if review.basis.deferred() || review.decision == SpecDefectDecision::Confirmed { final_answer() } else { partial() };
                 if let ClarifyDecision::DeliverOperatorAnswer(reply) | ClarifyDecision::DeliverPartialAnswer(reply) = &decision {
+                    anyhow::ensure!(archived.is_none_or(|r| &r.evidence.operator_reply == reply),
+                        "recorded suspension contains a different operator reply");
                     review.evidence.operator_reply.clone_from(reply);
+                } else {
+                    anyhow::ensure!(archived.is_none(), "recorded suspension has no operator reply");
                 }
                 self.reviews.push(review);
                 decision
             }
-            A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview => final_answer(),
+            Some(A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview) => final_answer(),
         })
     }
 

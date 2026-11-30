@@ -126,8 +126,11 @@ fn open_rehydrated_driver_and_cycles<'tree>(
             driver.write_confirm_state(),
             idx,
         )?;
-        if let Some(review) = archived.iter().find(|r| r.ask_turn_index() == idx && r.basis.before_reply()) {
+        let suspension = archived.iter().find(|r| r.ask_turn_index() == idx && r.basis.before_reply());
+        if let Some(review) = suspension {
             ensure!(step_mode == Mode::Ask, "counterparty review must identify an actual Ask");
+            ensure!(review.evidence.prefix.iter().cloned().eq(prior_turns[..idx].iter().map(RecordedPlaytestTurn::evidence)),
+                "recorded Ask suspension differs from the stored pre-Ask wire");
             let decision = clarification.reply_to(node, driver.backend(), step_payload, Default::default(), Some(review))?;
             ensure!(decision.resume() == t.reply_fed, "archived counterparty decision differs from the reply sent");
         }
@@ -140,6 +143,11 @@ fn open_rehydrated_driver_and_cycles<'tree>(
                     .ok_or_else(|| anyhow::anyhow!("missing recorded interrupt"))
             })
         };
+        if suspension.is_some() {
+            ensure!(t.action == super::node_runner::observed_action(step_mode, step_payload, &obs)
+                && t.observation == format_observation_wire_chunk(&obs)?.into_string(),
+                "recorded Ask suspension differs from its stored observation");
+        }
         clarification.observe(world, node, &driver, step_payload, &obs)?;
         if step_mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
             cycles.allow_post_write_verification_reads();
@@ -148,6 +156,8 @@ fn open_rehydrated_driver_and_cycles<'tree>(
             cycles.new_input();
         }
     }
+    ensure!(clarification.reviews.len() == archived.iter().filter(|review| review.basis.before_reply()).count(),
+        "recorded Ask suspension has no matching turn");
     Ok((driver, cycles, clarification))
 }
 
@@ -639,4 +649,77 @@ pub fn step_playtest_session_with_options<'a>(
 
     std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
     Ok(out)
+}
+
+#[test]
+fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() -> Result<()> {
+    use super::node_runner::review::{prepare_ask, review_asks};
+    use super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
+    use portia_core::SessionInterruptReply;
+    use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, replay_lineage_on_live_driver,
+        tree::try_operational_tree, CausalAskAssessment, CausalWorldState, DbProjectionOp, ProceduralSqlWorld,
+        ReceiptEvidence, WorldPartition};
+
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
+        disturbances: Default::default(), operational_rows: 160.try_into()?,
+        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+    });
+    let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
+    let partial = "Which off-database evidence should I check?";
+    tree.nodes[1].scenario.as_mut().unwrap().ask_grounding.as_mut().unwrap().otherwise_reply = Some(partial.into());
+    let node = &tree.nodes[1];
+    let scenario = node.scenario.as_ref().unwrap();
+    let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
+    let ask = replay.observed_steps.iter().position(|t| t.action.mode() == Mode::Ask).unwrap();
+    let question = replay.observed_steps[ask].action.text();
+    let prefix = &replay.observed_steps[..ask];
+    let prefix_turns: Vec<_> = prefix.iter().map(|turn| RecordedPlaytestTurn {
+        action: turn.action.clone(), observation: turn.observation.clone().unwrap(), reply_fed: None,
+    }).collect();
+    let dir = tempfile::tempdir()?;
+    let pre = dir.path().join("pre.sqlite");
+    let active = dir.path().join("active.sqlite");
+    write_node_pre_state_sqlite_file(&tree.world, node, &pre)?;
+    let restore = |turns: &[RecordedPlaytestTurn], archived: &[_]| open_rehydrated_driver_and_cycles(
+        &tree, &pre, &active, node, &[], &replay.inherited_history, turns, archived);
+    for deferred in [false, true] {
+        let (mut driver, _, _) = restore(&prefix_turns, &[])?;
+        assert_eq!(assess_causal_ask_with_ancestry(&tree.world, driver.backend(), node, &replay.inherited_history,
+            prefix, question, &tree.ancestors_of(node.node_id())?), CausalAskAssessment::Required);
+        let (answer, reply) = if deferred {
+            let answer = node.ask_reply.as_deref().unwrap();
+            (answer, SessionInterruptReply::ClarifyAnswer(answer.to_owned()))
+        } else {
+            (partial, SessionInterruptReply::PartialClarification(partial.into()))
+        };
+        let saved = prepare_ask(&tree.tree_id, node, &replay.inherited_history, prefix, question, answer,
+            SpecDefectBasis::ExpectedClarification { before_reply: true, deferred, locus: scenario.resolution,
+                authored_question: scenario.clarification_question.clone() }, Default::default())?;
+        let observed = driver.execute_turn(Mode::Ask, question, |_| Ok(reply.clone()));
+        assert!(observed.ok);
+        drop(driver);
+        let mut turns = prefix_turns.clone();
+        turns.push(RecordedPlaytestTurn {
+            action: super::node_runner::observed_action(Mode::Ask, question, &observed),
+            observation: format_observation_wire_chunk(&observed)?.into_string(), reply_fed: Some(reply),
+        });
+        let (_, _, restored) = restore(&turns, std::slice::from_ref(&saved))?;
+        assert_eq!(restored.write_permitted, deferred);
+        assert_eq!(restored.reviews, [saved.clone()]);
+        let evidence: Vec<_> = turns.iter().map(RecordedPlaytestTurn::evidence).collect();
+        let reviews = review_asks(&tree, node, &replay.inherited_history, &evidence, &pre, None,
+            std::slice::from_ref(&saved), false, None, true)?;
+        assert_eq!(reviews[0].grading_decision(), SpecDefectDecision::NeedsReview);
+
+        let mut altered = saved.clone();
+        altered.evidence.operator_reply.push('!');
+        assert!(restore(&turns, &[altered]).is_err());
+        assert!(restore(&turns, &[saved.clone(), saved.clone()]).is_err());
+        let mut wrong_wire = turns.clone();
+        wrong_wire[ask].observation.push('!');
+        assert!(restore(&wrong_wire, std::slice::from_ref(&saved)).is_err());
+        turns[ask].reply_fed = None;
+        assert!(restore(&turns, std::slice::from_ref(&saved)).is_err());
+    }
+    Ok(())
 }
