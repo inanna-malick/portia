@@ -376,10 +376,8 @@ impl NurseryCommandMode {
         if save_bank_json.is_some() && load_bank_json.is_some() {
             bail!("--save-bank-json and --load-bank-json cannot be used together");
         }
-        if build_calibration_bank && act_filter.is_some() {
-            bail!(
-                "--build-calibration-bank builds CalibrationTrain worlds and cannot be combined with --act"
-            );
+        if (build_calibration_bank || oracle_capture_out.is_some()) && explicit_act.is_some() {
+            bail!("--build-calibration-bank and --oracle-capture-out require CalibrationTrain worlds; --act selects held-out evaluation worlds");
         }
         if build_calibration_bank && save_bank_json.is_none() && oracle_capture_out.is_none() {
             bail!(
