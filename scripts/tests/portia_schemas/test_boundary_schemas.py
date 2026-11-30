@@ -139,6 +139,19 @@ class CompilerBoundaryTests(unittest.TestCase):
             self.assertEqual(diode.promote_token_id, json.loads(plan.read_text())["payload_diodes"]["result_array_open_diode"]["promote_token_id"])
             self.assertIsNone(typed.lookup_diode_or_ledge("does_not_exist"))
 
+    def test_counterfactual_arms_share_physical_fold(self):
+        from scripts.portia_schemas.capture_and_plan import verify_calibration_worlds
+        arm = dict(physical_sha256='a'*64, pair_neutral_sha256='b'*64,
+                   episode_index=3, world_id=77, seed=122)
+        twin = dict(arm, physical_sha256='c'*64, episode_index=4)
+        meta = dict(row_trajectory_ids=[77, 77], calibration_worlds=[arm, twin])
+        verify_calibration_worlds(meta)
+        with self.assertRaisesRegex(ValueError, 'same physical SQL world'):
+            verify_calibration_worlds(dict(meta, row_trajectory_ids=[77, 75],
+                calibration_worlds=[arm, dict(twin, world_id=75, seed=180_122)]))
+        with self.assertRaisesRegex(ValueError, 'row folds'):
+            verify_calibration_worlds(dict(meta, row_trajectory_ids=[75]))
+
     def test_capture_sha_aliases_and_projected_fields(self):
         digest = "a3" * 32
         row = {"obligation_id": "orient", "bank_name": "OrientTrunk", "layer": 22,

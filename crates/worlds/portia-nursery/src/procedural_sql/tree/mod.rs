@@ -229,7 +229,7 @@ impl ScenarioBranchNode {
                     let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
                         schema.table_name.eq_ignore_ascii_case(table)
                         && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
-                    anyhow::ensure!(grounding.facts.iter().all(|f| has_column(&f.table, &f.column)),
+                    anyhow::ensure!(grounding.facts.iter().chain(grounding.same_row_facts.iter().flatten()).all(|f| has_column(&f.table, &f.column)),
                         "node {id} ask grounding names a field absent from its physical world");
                     if let Some(conflict) = &grounding.known_conflict {
                         anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
@@ -248,11 +248,11 @@ impl ScenarioBranchNode {
         &self,
         world: &ProceduralSqlWorld,
         channel: InteractionChannel,
-    ) -> Self {
-        use super::prompts::{render_operational_request, OperationalPromptFlavor};
+    ) -> anyhow::Result<Self> {
+        use super::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
         use super::SqlPromptLexemeScanner;
         let mut projected = self.clone();
-        let Some(turn) = &self.scenario else { return projected };
+        let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("missing story in operational node {}", self.node_id()))?;
         projected.session.channel = channel;
         projected.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
         if channel.is_subagent() {
@@ -275,14 +275,11 @@ impl ScenarioBranchNode {
                 projected.canonical_spec = authored.canonical_spec;
             }
         }
-        if let Some(rendered) = render_operational_request(
-            world, &projected, channel, projected.session.actor.language, OperationalPromptFlavor::Plain,
-        ) {
-            projected.user_prompt = rendered.user_prompt;
-            projected.canonical_spec = Some(rendered.canonical_spec);
-            projected.prompt_contract = rendered.prompt_contract;
-        }
-        projected
+        let language = projected.session.actor.language;
+        apply_operational_node_overlay(
+            world, &mut projected, channel, language, OperationalPromptFlavor::Plain,
+        )?;
+        Ok(projected)
     }
 
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
@@ -413,6 +410,8 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
     let tree = loaded_operational_tree();
     let rejected = |tree: &ScenarioBranchTree| {
         assert!(tree.validate_topology().is_err());
+        assert!(tree.project_subagent_twin().is_err());
+        assert!(tree.clone().regenerate_sessions_as_blind(&[0].into()).is_err());
         assert!(tree.lineage_to(1).is_err());
         let wire = serde_json::to_value(tree).unwrap();
         assert!(serde_json::from_value::<ScenarioBranchTree>(wire).is_err());
@@ -455,7 +454,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
         node.session.actor.persona = PersonaCard::SupportLead;
     }
     let loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(&source).unwrap()).unwrap();
-    let twin = loaded.project_subagent_twin();
+    let twin = loaded.project_subagent_twin().unwrap();
     assert_eq!(twin.world, loaded.world);
     assert_eq!(twin.channel, InteractionChannel::SubagentIpc);
     assert_eq!(twin.nodes.len(), loaded.nodes.len());
@@ -474,7 +473,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
         assert!(peer.session.actor.actor_traits.is_empty());
         assert_ne!(peer.user_prompt, human.user_prompt);
     }
-    assert_eq!(twin.project_subagent_twin(), twin);
+    assert_eq!(twin.project_subagent_twin().unwrap(), twin);
 }
 
 #[test]
@@ -492,7 +491,7 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
     other_root.coord = BranchNodeCoord { node_id: 3, parent_node_id: None, depth: 0, branch_slot: 1 };
     tree.nodes.push(other_root.clone());
     let mut loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap();
-    loaded.regenerate_sessions_as_blind(&[0].into());
+    loaded.regenerate_sessions_as_blind(&[0].into()).unwrap();
     assert_eq!(loaded.nodes[3], other_root);
     for (before, node) in original.nodes.iter().zip(&loaded.nodes) {
         assert!(node.is_blind_schema());
@@ -507,6 +506,42 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
         );
         assert!(leaked.is_empty(), "{leaked:?}");
     }
+}
+
+#[test]
+fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
+    use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+        operational_rows: 25.try_into().unwrap(),
+    };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
+    let mut source = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    apply_operational_prompt_overlay(
+        &mut source, InteractionChannel::HumanColleague, ScenarioLanguage::French, OperationalPromptFlavor::Plain,
+    ).unwrap();
+    let loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+    let twin = loaded.project_subagent_twin().unwrap();
+    let (human, peer) = (&loaded.nodes[1], &twin.nodes[1]);
+    assert_eq!(peer.canonical_spec, human.canonical_spec);
+    assert_eq!(peer.oracle, human.oracle);
+    assert_eq!(peer.transition, human.transition);
+    assert_ne!(peer.ask_reply, human.ask_reply);
+    assert_eq!(peer.reference_steps.len(), human.reference_steps.len());
+    let mut localized_asks = 0;
+    for (human_step, peer_step) in human.reference_steps.iter().zip(&peer.reference_steps) {
+        assert_eq!(human_step.mode, peer_step.mode);
+        if human_step.mode == portia_core::Mode::Ask {
+            localized_asks += 1;
+            assert_ne!(peer_step.payload, human_step.payload);
+            assert_ne!(peer_step.driver_effect, human_step.driver_effect);
+        } else {
+            assert_eq!(human_step, peer_step);
+        }
+    }
+    assert_eq!(localized_asks, 1);
+    assert_eq!(twin.project_subagent_twin().unwrap(), twin);
 }
 
 fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {
@@ -535,7 +570,8 @@ impl ScenarioBranchTree {
 
     /// Materialize named rooms again with blind domain nouns and the discovery history
     /// produced by each newly synthesized parent. Existing blind sessions retain their prose.
-    pub fn regenerate_sessions_as_blind(&mut self, root_ids: &std::collections::BTreeSet<usize>) {
+    pub fn regenerate_sessions_as_blind(&mut self, root_ids: &std::collections::BTreeSet<usize>) -> anyhow::Result<()> {
+        self.validate_topology()?;
         let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let convert = node.parent_node_id().map_or_else(
@@ -547,7 +583,7 @@ impl ScenarioBranchTree {
                 continue;
             }
             if self.world.operational().is_some() {
-                rebuilt.push(node.operational_blind_twin(&self.world, node.session.channel));
+                rebuilt.push(node.operational_blind_twin(&self.world, node.session.channel)?);
                 continue;
             }
             let mut session = node.session.clone();
@@ -599,6 +635,7 @@ impl ScenarioBranchTree {
             );
         }
         self.nodes = rebuilt;
+        Ok(())
     }
 
     #[must_use]
@@ -627,9 +664,9 @@ impl ScenarioBranchTree {
     /// Project a `HumanColleague` [`ScenarioBranchTree`] onto its `1:1` [`InteractionChannel::SubagentIpc`]
     /// twin on the identical [`ProceduralSqlWorld`], node coordinates, task kinds, and shadow-SQLite oracles
     /// (`0` human actor traits, `0` turn hazards, English `DirectEngineer` `BlindDomainConcepts`).
-    #[must_use]
-    pub fn project_subagent_twin(&self) -> Self {
-        Self {
+    pub fn project_subagent_twin(&self) -> anyhow::Result<Self> {
+        self.validate_topology()?;
+        Ok(Self {
             tree_id: self.tree_id.clone(),
             episode_index: self.episode_index,
             channel: InteractionChannel::SubagentIpc,
@@ -638,17 +675,17 @@ impl ScenarioBranchTree {
             world: self.world.clone(),
             branch_factor: self.branch_factor,
             max_depth: self.max_depth,
-            nodes: self.twin_nodes(InteractionChannel::SubagentIpc),
-        }
+            nodes: self.twin_nodes(InteractionChannel::SubagentIpc)?,
+        })
     }
 
-    fn twin_nodes(&self, channel: InteractionChannel) -> Vec<ScenarioBranchNode> {
+    fn twin_nodes(&self, channel: InteractionChannel) -> anyhow::Result<Vec<ScenarioBranchNode>> {
         if self.world.operational().is_some() {
             return self.nodes.iter().map(|node| {
                 if channel.is_subagent() {
                     node.operational_blind_twin(&self.world, channel)
                 } else {
-                    node.clone()
+                    Ok(node.clone())
                 }
             }).collect();
         }
@@ -731,7 +768,7 @@ impl ScenarioBranchTree {
                 rebuilt[node_id].task_kind = node.task_kind.clone();
             }
         }
-        rebuilt
+        Ok(rebuilt)
     }
 }
 

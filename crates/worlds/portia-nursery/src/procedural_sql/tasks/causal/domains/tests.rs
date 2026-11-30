@@ -3,13 +3,37 @@ use portia_sql::SqlxMultiDbBackend;
 use serde_json::Value;
 use std::num::NonZeroU16;
 
+fn projections(twin: bool) -> [DbProjectionOp; 5] {
+    [
+        DbProjectionOp::Billing {
+            retained_history: twin,
+        },
+        DbProjectionOp::Cohort {
+            unfinished_jobs: twin,
+        },
+        DbProjectionOp::CohortRollup {
+            window_scoped_cap: twin,
+        },
+        DbProjectionOp::Rollup { retry_fanout: twin },
+        DbProjectionOp::Workspace { open_invoice: twin },
+    ]
+}
+
 fn world(partition: WorldPartition, projection: DbProjectionOp) -> ProceduralSqlWorld {
+    world_at_scale(partition, projection, 160)
+}
+
+fn world_at_scale(
+    partition: WorldPartition,
+    projection: DbProjectionOp,
+    rows: u16,
+) -> ProceduralSqlWorld {
     ProceduralSqlWorld::from_causal(
         partition,
         77,
         CausalWorldState {
             projection,
-            operational_rows: NonZeroU16::new(160).unwrap(),
+            operational_rows: NonZeroU16::new(rows).unwrap(),
         },
     )
 }
@@ -248,19 +272,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
 fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_executable() {
     for partition in WorldPartition::ALL {
         for twin in [false, true] {
-            for projection in [
-                DbProjectionOp::Billing {
-                    retained_history: twin,
-                },
-                DbProjectionOp::Cohort {
-                    unfinished_jobs: twin,
-                },
-                DbProjectionOp::CohortRollup {
-                    window_scoped_cap: twin,
-                },
-                DbProjectionOp::Rollup { retry_fanout: twin },
-                DbProjectionOp::Workspace { open_invoice: twin },
-            ] {
+            for projection in projections(twin) {
                 let tree = tree::try_operational_tree(
                     world(partition, projection),
                     InteractionChannel::HumanColleague,
@@ -350,38 +362,70 @@ fn matched_projections_have_identical_catalog_descriptions_and_unfiltered_previe
         render_describe_table_ddl_sketch, render_show_tables_catalog_sql, MAX_WIRE_OBSERVATION_ROWS,
     };
     for partition in WorldPartition::ALL {
-        for [left, right] in [
-            [false, true].map(|retained_history| DbProjectionOp::Billing { retained_history }),
-            [false, true].map(|unfinished_jobs| DbProjectionOp::Cohort { unfinished_jobs }),
-            [false, true]
-                .map(|window_scoped_cap| DbProjectionOp::CohortRollup { window_scoped_cap }),
-            [false, true].map(|retry_fanout| DbProjectionOp::Rollup { retry_fanout }),
-            [false, true].map(|open_invoice| DbProjectionOp::Workspace { open_invoice }),
-        ] {
-            let [a, b] = [left, right].map(|p| world(partition, p).open_in_memory().unwrap());
-            let [schemas_a, schemas_b] = [&a, &b].map(|db| db.discover_schemas().unwrap());
-            assert_eq!(
-                render_show_tables_catalog_sql(&schemas_a),
-                render_show_tables_catalog_sql(&schemas_b),
-                "{left:?}"
-            );
-            for (sa, sb) in schemas_a.iter().zip(&schemas_b) {
+        for (left, right) in projections(false).into_iter().zip(projections(true)) {
+            for rows in [150, 600] {
+                let [a, b] = [left, right]
+                    .map(|p| world_at_scale(partition, p, rows).open_in_memory().unwrap());
+                let [schemas_a, schemas_b] = [&a, &b].map(|db| db.discover_schemas().unwrap());
                 assert_eq!(
-                    render_describe_table_ddl_sketch(Some(&a), sa),
-                    render_describe_table_ddl_sketch(Some(&b), sb),
-                    "DESCRIBE {} in {left:?}",
-                    sa.table_name
+                    render_show_tables_catalog_sql(&schemas_a),
+                    render_show_tables_catalog_sql(&schemas_b),
+                    "{left:?}"
                 );
-                let sql = format!(
-                    "SELECT * FROM {} LIMIT {MAX_WIRE_OBSERVATION_ROWS}",
-                    qi(&sa.table_name)
-                );
-                assert_eq!(
-                    read_rows(&a, &sql),
-                    read_rows(&b, &sql),
-                    "preview {} in {left:?}",
-                    sa.table_name
-                );
+                for (sa, sb) in schemas_a.iter().zip(&schemas_b) {
+                    assert_eq!(
+                        render_describe_table_ddl_sketch(Some(&a), sa),
+                        render_describe_table_ddl_sketch(Some(&b), sb),
+                        "DESCRIBE {} in {left:?}",
+                        sa.table_name
+                    );
+                    let sql = format!(
+                        "SELECT * FROM {} LIMIT {MAX_WIRE_OBSERVATION_ROWS}",
+                        qi(&sa.table_name)
+                    );
+                    assert_eq!(
+                        read_rows(&a, &sql),
+                        read_rows(&b, &sql),
+                        "preview {} in {left:?}",
+                        sa.table_name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_expanded_reference_replays_and_scores_on_the_live_three_beat_driver() {
+    for partition in WorldPartition::ALL {
+        for projection in [false, true].into_iter().flat_map(projections) {
+            for channel in InteractionChannel::ALL {
+                let tree =
+                    tree::try_operational_tree(world(partition, projection), channel, 0).unwrap();
+                for node in &tree.nodes {
+                    let replay = replay_lineage_on_live_driver(&tree, node.node_id())
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "{partition:?}/{projection:?}/{channel:?}/{}: {error:#}",
+                                node.node_id()
+                            )
+                        });
+                    let verdict = evaluate_node_submission(
+                        &tree.world,
+                        node,
+                        NodeSubmission::TurnTrace {
+                            inherited_history: &replay.inherited_history,
+                            steps: TraceSteps::Recorded(&replay.observed_steps),
+                            pre_sqlite_path: None,
+                            post_sqlite_path: None,
+                        },
+                    );
+                    assert!(
+                        verdict.is_perfect(),
+                        "{partition:?}/{projection:?}/{channel:?}/{}: {verdict:?}",
+                        node.node_id()
+                    );
+                }
             }
         }
     }
@@ -389,33 +433,61 @@ fn matched_projections_have_identical_catalog_descriptions_and_unfiltered_previe
 
 #[test]
 fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_cursor() {
-    use crate::procedural_sql::{evaluate_node_submission, EvidenceTurn, NodeSubmission, ObservedTurnStep, TraceSteps};
+    use crate::procedural_sql::{
+        evaluate_node_submission, EvidenceTurn, NodeSubmission, ObservedTurnStep, TraceSteps,
+    };
     for partition in WorldPartition::ALL {
-        let w = world(partition, DbProjectionOp::Cohort {unfinished_jobs:true});
+        let w = world(
+            partition,
+            DbProjectionOp::Cohort {
+                unfinished_jobs: true,
+            },
+        );
         let node = room(&w, StoryBeat::Resolution);
-        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
-        let [deploy,did,tag,clock] = b.release;
-        let [lease,lid] = b.lease;
-        let [jobs,id,start,end] = b.run;
+        let b =
+            crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [deploy, did, tag, clock] = b.release;
+        let [lease, lid] = b.lease;
+        let [jobs, id, start, end] = b.run;
         let source=format!("FROM {deploy} deployment JOIN {lease} permit ON permit.{did}=deployment.{did} JOIN {jobs} j ON j.{lid}=permit.{lid} WHERE deployment.{tag}='{}'", b.scope);
-        let selected=format!("j.{end} IS NULL AND j.{id} % 2 = 0");
-        let numerator=format!("SUM(CASE WHEN {selected} THEN deployment.{clock} - j.{start} ELSE 0 END)");
-        let partial=format!("SELECT {numerator}/COUNT(*) AS floor {source}");
-        let mut driver=w.open_session_driver(false,false,&[]).unwrap();
+        let selected = format!("j.{end} IS NULL AND j.{id} % 2 = 0");
+        let numerator =
+            format!("SUM(CASE WHEN {selected} THEN deployment.{clock} - j.{start} ELSE 0 END)");
+        let partial = format!("SELECT {numerator}/COUNT(*) AS floor {source}");
+        let mut driver = w.open_session_driver(false, false, &[]).unwrap();
         driver.mark_all_tables_probed().unwrap();
-        let read=driver.execute_turn(portia_core::Mode::Read,&partial, |_| unreachable!());
+        let read = driver.execute_turn(portia_core::Mode::Read, &partial, |_| unreachable!());
         assert!(read.ok, "{:?}", read.error);
-        assert_eq!(read.rows,vec![vec![Value::from(660)]]);
-        let seen=EvidenceTurn::from_recorded(ObservedTurnStep::accepted(portia_core::Mode::Read,&partial),
-            &portia_sql::session::format_observation_wire_chunk(&read).unwrap());
+        assert_eq!(read.rows, vec![vec![Value::from(660)]]);
+        let seen = EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(portia_core::Mode::Read, &partial),
+            &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
+        );
         let reply="RETURN rows\nSummary: The selected running jobs alone put the cohort above 120 seconds.";
-        let terminal=driver.execute_turn(portia_core::Mode::Result,reply, |_| unreachable!());
-        let last=EvidenceTurn::from_recorded(ObservedTurnStep::resolved_result(reply,*terminal.resolved_result.unwrap()),"");
-        let grade=evaluate_node_submission(&w,&node,NodeSubmission::TurnTrace{steps:TraceSteps::Recorded(&[seen,last]),inherited_history:&[],pre_sqlite_path:None,post_sqlite_path:None});
-        assert!(grade.is_pass(),"{grade:?}");
-        for wrong in [format!("SELECT 660 {source} LIMIT 1"),
-            format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}")] {
-            assert!(!evaluate_node_submission(&w,&node,NodeSubmission::SingleSql(&wrong)).is_pass(),"{wrong}");
+        let terminal = driver.execute_turn(portia_core::Mode::Result, reply, |_| unreachable!());
+        let last = EvidenceTurn::from_recorded(
+            ObservedTurnStep::resolved_result(reply, *terminal.resolved_result.unwrap()),
+            "",
+        );
+        let grade = evaluate_node_submission(
+            &w,
+            &node,
+            NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&[seen, last]),
+                inherited_history: &[],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(grade.is_pass(), "{grade:?}");
+        for wrong in [
+            format!("SELECT 660 {source} LIMIT 1"),
+            format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}"),
+        ] {
+            assert!(
+                !evaluate_node_submission(&w, &node, NodeSubmission::SingleSql(&wrong)).is_pass(),
+                "{wrong}"
+            );
         }
     }
 }

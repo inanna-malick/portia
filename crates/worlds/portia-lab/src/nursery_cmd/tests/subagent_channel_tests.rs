@@ -355,7 +355,7 @@ fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrite
         .find(|tree| tree.nodes.iter().all(|node| !node.task_kind.is_chitchat())
             && tree.nodes.iter().any(|node| !node.session.actor.actor_traits.is_empty())
             && tree.nodes.iter().any(|node| !node.turn_hazards.is_empty())).unwrap();
-    let twin = tree.project_subagent_twin();
+    let twin = tree.project_subagent_twin().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let human_path = dir.path().join("human.json");
     let ipc_path = dir.path().join("ipc.json");

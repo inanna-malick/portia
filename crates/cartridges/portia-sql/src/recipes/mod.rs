@@ -201,9 +201,14 @@ pub struct ModeReadoutMixSpec {
     pub rest_weight: f64,
 }
 
+const fn default_min_guard_margin() -> f64 { 1.5 }
+
 /// Shared `OrientTrunk` Mode-Wide Partition-of-Unity + Centroid-Ray `w_up` router specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeWideRouterPlan {
+    /// Required minimum of each rule's held-out, worst positive subcone-union gate.
+    #[serde(default = "default_min_guard_margin")]
+    pub min_guard_margin: f64,
     pub protected_contrast_pairs: Vec<[EpistemicRuleTag; 2]>,
     pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
     pub mode_prior_betas: BTreeMap<Mode, f64>,
@@ -473,6 +478,12 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
     type Error = V2CompilerError;
 
     fn try_from(mut wire: LoweredSqlCircuitPlanWire) -> Result<Self, Self::Error> {
+        if !wire.orient_router.min_guard_margin.is_finite() || wire.orient_router.min_guard_margin <= 0.0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "ModeWideRouterPlan::min_guard_margin",
+                reason: "held-out positive margin must be finite and positive".into(),
+            });
+        }
         if let Some(ref mut unblend) = wire.gqa_habit_unblend {
             unblend
                 .rules_by_disposition

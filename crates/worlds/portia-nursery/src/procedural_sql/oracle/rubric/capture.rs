@@ -90,6 +90,7 @@ impl ClientVisibleSession {
             prior_conversation,
             current_room,
             verified_outcome,
+            answer_bounds: super::BoundedAnswerEvidence::for_node(node),
             mentioned_observed_rows,
         })
     }

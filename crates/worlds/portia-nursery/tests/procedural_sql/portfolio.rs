@@ -71,7 +71,7 @@ fn cohort_case_rollup_binds_matches_grammar_and_grades_in_both_visibilities() {
 
 #[test]
 fn twinned_held_out_portfolios_preserve_every_task_tier_and_sql_oracle() {
-    let (human, ipc) = portia_nursery::build_twinned_eval_portfolio(0x2026_1120, true);
+    let (human, ipc) = portia_nursery::build_twinned_eval_portfolio(0x2026_1120, true).unwrap();
     assert_eq!(human.len(), 72);
     assert_eq!(human.len(),ipc.len());
     for (source,twin) in human.iter().zip(ipc) {
@@ -94,7 +94,7 @@ fn standalone_twin_resynthesizes_ordinary_chitchat_roots() {
         .iter()
         .find(|tree| tree.nodes.iter().any(|node| node.task_kind.is_chitchat()))
         .unwrap();
-    let projected = tree.project_subagent_twin();
+    let projected = tree.project_subagent_twin().unwrap();
     for (source, twin) in tree.nodes.iter().zip(&projected.nodes) {
         if source.task_kind.is_chitchat() {
             assert_eq!(

@@ -29,7 +29,7 @@ pub(super) fn node(
     let sum = format!("SUM({d}.{count})");
     let lower = format!("MAX({d}.{count})");
     let upper = format!(
-        "CASE WHEN {c}.{basis}='{}' AND {cap}<{sum} THEN {cap} ELSE {sum} END",
+        "CASE WHEN MIN({c}.{basis})='{}' AND {cap}<{sum} THEN {cap} ELSE {sum} END",
         b.scoped
     );
     let totals = |expr: &str| {
@@ -64,7 +64,7 @@ pub(super) fn node(
         }
         StoryBeat::Resolution if window_cap=>{
             turn.bound=Some(bound);turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtLeast,target:100,witnesses:vec![BoundWitness::LowerSql(lo_sql),BoundWitness::UpperSql(hi_sql)]};
-            (format!("Can we claim at least 100 distinct {noun} for that {campaign}?"),"Use the roster covering that two-day window.".to_owned(),totals(&format!("({upper})>=100")))
+            (format!("Can we claim at least 100 distinct {noun} for that {campaign}?"),"Use the roster covering that two-day window.".to_owned(),totals(&format!("({upper})>=100 AS meets_threshold")))
         }
         StoryBeat::Resolution=>{
             turn.bound=Some(bound);

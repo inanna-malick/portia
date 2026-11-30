@@ -13,7 +13,7 @@ use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiD
 
 mod rubric;
 pub use rubric::{
-    AmbiguousCandidateFact, ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom,
+    AmbiguousCandidateFact, BoundedAnswerEvidence, BoundedQuestion, ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom,
     ClientVisibleSession, ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind,
     ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,

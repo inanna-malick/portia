@@ -693,3 +693,23 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         "PostThinkDirect obligations must omit ModePlan entries when plan_positive_rows is empty"
     );
 }
+
+#[test]
+fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
+    use super::procedural::build_procedural_work_units;
+    use portia_nursery::procedural_sql::{tree::calibration_observation_pair, InteractionChannel};
+    use std::num::NonZeroU16;
+    let channel = InteractionChannel::HumanColleague;
+    let rows = NonZeroU16::new(10).unwrap();
+    let pair = calibration_observation_pair(channel, 16, 0, rows).unwrap();
+    let build = |trees: &[_]| build_procedural_work_units(channel, None, 1, 0, Some(trees), None, 1, false);
+    let (units, worlds, _) = build(&pair).unwrap();
+    assert_eq!((units.len(), worlds), (2, 1));
+    let other = calibration_observation_pair(channel, 180_016, 2, rows).unwrap();
+    // Deliberately compare opposite observation branches, so their actual seed SQL differs.
+    let [miss, _] = pair;
+    let [_, observed] = other;
+    assert_ne!(miss.world.seed_sql(), observed.world.seed_sql());
+    let error = build(&[miss, observed]).err().unwrap();
+    assert!(error.to_string().contains("same physical SQL world"), "{error}");
+}
