@@ -1,5 +1,6 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
 //! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
+pub(in crate::procedural_sql::oracle::grading) mod covered_slice;
 mod subset_mean;
 mod event_rows;
 mod projections;
@@ -558,10 +559,11 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         }
     }
     let reference = witness_sql(turn, reference);
+    let rebound = covered_slice::rebound_sql(db, turn, ledger, &reference, receipt.sql)?;
     let mut candidate = Candidate {
         turn,
         reference: &reference,
-        sql: receipt.sql,
+        sql: rebound.as_deref().unwrap_or(receipt.sql),
         visible: &receipt.page,
         event_fields,
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
