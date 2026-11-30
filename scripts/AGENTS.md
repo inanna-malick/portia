@@ -6,7 +6,7 @@
 
 SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; result payloads fork at token 1, before the line-two `Summary: ` anchor.
 
-On captures with `oracle_decisions`, both Fisher compile CLIs accept `--min-fit-worlds-per-rule` and `--min-fit-trajectories-per-rule`. They count distinct support among warranted positives in the selected fit worlds. `--exclude-warranted-disagreements` withholds fit labels and paired activation contrasts when the captured unmasked mode contradicts the teacher. A shared positive cursor stays present when another eligible decision supports it. The CV and deployment receipts each include their own support counts. Captures with status `diagnostic_activations` support inspection only.
+On captures with `oracle_decisions`, both Fisher compile CLIs accept `--min-fit-worlds-per-rule` and `--min-fit-trajectories-per-rule`. They count distinct support among warranted positives in the selected fit worlds. `--exclude-warranted-disagreements` withholds fit labels and paired activation contrasts when the captured unmasked mode contradicts the teacher. A shared positive cursor stays present when another eligible decision supports it. The CV and deployment receipts each include their own support counts. Captures with status `diagnostic_activations` support inspection only. Publishing a SQL rung requires positive held-out support for each captured router obligation. Both fp32 and bf16 worst-positive subcone-union gates must reach the frozen Rust `orient_router.min_guard_margin`, historically +1.5. The receipt records those CV measurements separately from full-fit deployed checks.
 
 ## Directory Map
 
