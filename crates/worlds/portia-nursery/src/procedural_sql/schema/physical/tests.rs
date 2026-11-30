@@ -286,7 +286,7 @@ fn generated_training_and_eval_twins_keep_world_seeds_off_public_wires() {
     use crate::procedural_sql::{build_three_act_eval_portfolio, calibration_corpus};
     let mut corpus = build_three_act_eval_portfolio(7, None);
     assert_eq!(corpus.iter().map(|t| t.nodes.len()).sum::<usize>(), 216);
-    corpus.extend(calibration_corpus(None, 12, 7, None));
+    corpus.extend(calibration_corpus(None, crate::procedural_sql::DEFAULT_CALIBRATION_WORLD_COUNT, 7, None));
     let mut rooms = 0;
     for tree in corpus {
         let private = tree.world.seed().to_string();
