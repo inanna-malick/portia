@@ -427,13 +427,13 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
 #[test]
 fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database() {
     use portia_nursery::procedural_sql::{qi, ArcTemplate, CausalTurn, ResolutionLocus, SessionAccessMode, StoryBeat};
-    let (mut bank, table, facet, _, _, _) = build_markov_custom_default_two_room_bank();
+    let (mut bank, table, facet, read_target, _, _) = build_markov_custom_default_two_room_bank();
     let tree = &mut bank.trees[0];
-    let pk = match &tree.world.pk { PrimaryKeyColumns::Single { col } => col, _ => unreachable!() };
-    let sql = format!("SELECT {facet} FROM {table} WHERE {pk} = 9001;", facet=qi(&facet), table=qi(&table), pk=qi(pk));
+    let (_, target_filter) = read_target.split_once(" WHERE ").unwrap();
+    let sql = format!("SELECT {} FROM {} WHERE {target_filter}", qi(&facet), qi(&table));
     let mut middle = tree.nodes[1].clone();
     let mut story = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Complication, ResolutionLocus::DbSettled);
-    story.before_turn_sql.push(format!("UPDATE {} SET {} = 1661 WHERE {} = 9001;", qi(&table), qi(&facet), qi(pk)));
+    story.before_turn_sql.push(format!("UPDATE {} SET {} = 1661 WHERE {target_filter}", qi(&table), qi(&facet)));
     middle.scenario = Some(story);
     middle.ask_reply = Some("Use the value on the record.".into());
     middle.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Point);
