@@ -18,6 +18,19 @@ pub enum ArcTemplate {
 }
 
 impl ArcTemplate {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DispatchWatermark => "dispatch_watermark",
+            Self::PalletReconciliation => "pallet_reconciliation",
+            Self::BitemporalBilling => "bitemporal_billing",
+            Self::CensoredCohort => "censored_cohort",
+            Self::RollupCleanup => "rollup_cleanup",
+            Self::GovernedRemediation => "governed_remediation",
+            Self::LivingDatabase => "living_database",
+            Self::ContextSwitchHygiene => "context_switch_hygiene",
+        }
+    }
+
     pub const REPORTED: [Self; 6] = [
         Self::DispatchWatermark, Self::PalletReconciliation, Self::BitemporalBilling,
         Self::CensoredCohort, Self::RollupCleanup, Self::GovernedRemediation,
@@ -31,6 +44,10 @@ pub enum StoryBeat { Opening, Complication, Resolution }
 impl StoryBeat {
     pub const ALL: [Self; 3] = [Self::Opening, Self::Complication, Self::Resolution];
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalAction { Query, Mutate, Abstain, Clarify }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

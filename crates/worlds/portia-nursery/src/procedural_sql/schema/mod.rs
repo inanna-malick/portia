@@ -19,7 +19,7 @@ use crate::roguelite_lattice::IdentifierSwarm;
 use super::lexicon::{self, domain_pack, mix64};
 
 mod build;
-mod causal;
+pub(crate) mod causal;
 mod catalog;
 mod ddl;
 mod inventory;
