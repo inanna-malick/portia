@@ -48,9 +48,9 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         );
         for t in bank_trees {
             ensure!(
-                t.world.spec.partition == WorldPartition::CalibrationTrain,
+                t.world.partition() == WorldPartition::CalibrationTrain,
                 "oracle_capture requires WorldPartition::CalibrationTrain trees, got {:?} on {}",
-                t.world.spec.partition,
+                t.world.partition(),
                 t.tree_id
             );
             ensure!(
@@ -275,7 +275,8 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
     use CalibrationTrajectoryVariant::*;
     let canonical = node.reference_steps.as_slice();
     let mut variants = vec![(CanonicalPrimary, Cow::Borrowed(canonical))];
-    if world.spec.partition != WorldPartition::CalibrationTrain {
+    let Some(classic) = world.classic() else { return variants; };
+    if world.partition() != WorldPartition::CalibrationTrain {
         return variants;
     }
 
@@ -287,11 +288,11 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
             | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
             | BranchTaskKind::CommitDml { op: DmlOperationKind::SingleKeyUpdate, .. }
     );
-    if keyed && (65..=140).contains(&world.spec.haystack_row_count) {
+    if keyed && (65..=140).contains(&classic.spec.haystack_row_count) {
         if let Some(index) = canonical.iter().position(|s| s.mode == Mode::Read) {
             let mut steps = canonical.to_vec();
             let mut broad = steps[index].clone();
-            broad.payload = format!("SELECT * FROM {};", qi(&world.primary_table));
+            broad.payload = format!("SELECT * FROM {};", qi(&classic.primary_table));
             steps[index].harvest_role = StepHarvestRole::Harvest(EpistemicRuleTag::R3dReadSecondHop);
             steps.insert(index, broad);
             variants.push((TruncatedBroadReadThenFilteredRead, Cow::Owned(steps)));
@@ -332,7 +333,7 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
                 ..
             }
     );
-    if !split_join || world.spec.haystack_row_count + 1 > portia_runtime::MAX_WIRE_OBSERVATION_ROWS
+    if !split_join || classic.spec.haystack_row_count + 1 > portia_runtime::MAX_WIRE_OBSERVATION_ROWS
     {
         return variants;
     }
@@ -362,11 +363,11 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
     let mut second = steps[read].clone();
     steps[read].payload = format!(
         "SELECT {}, {}, {} FROM {} ORDER BY {};",
-        key_list(&world.pk),
-        qi(&world.handle_col),
-        qi(&world.metric_col),
-        qi(&world.primary_table),
-        key_list(&world.pk)
+        key_list(&classic.pk),
+        qi(&classic.handle_col),
+        qi(&classic.metric_col),
+        qi(&classic.primary_table),
+        key_list(&classic.pk)
     );
     second.payload = format!(
         "SELECT {}, {}, {} FROM {} ORDER BY {};",

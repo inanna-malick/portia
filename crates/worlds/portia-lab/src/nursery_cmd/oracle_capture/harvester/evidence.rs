@@ -40,11 +40,11 @@ impl CaptureTrajectory {
         node: &ScenarioBranchNode,
         variant: CalibrationTrajectoryVariant,
     ) -> anyhow::Result<Self> {
-        let projection = tree.world.causal.map(|world| world.projection);
+        let projection = tree.world.causal_state().copied().map(|world| world.projection);
         let world_id = u32::try_from(tree.episode_index)?;
         let physical = (
             world_id,
-            tree.world.spec.seed,
+            tree.world.seed(),
             tree.channel,
             &tree.tree_id,
             projection,
@@ -55,7 +55,7 @@ impl CaptureTrajectory {
             .scenario
             .as_ref()
             .and_then(|turn| turn.observation_fork.map(|fork| (turn, fork)));
-        let fork = match (nominated, tree.world.causal, variant) {
+        let fork = match (nominated, tree.world.causal_state().copied(), variant) {
             (
                 Some((turn, nominated)),
                 Some(state),
@@ -73,16 +73,16 @@ impl CaptureTrajectory {
                 );
                 let key = identity(&(
                     world_id,
-                    tree.world.spec.partition,
-                    tree.world.spec.seed,
+                    tree.world.partition(),
+                    tree.world.seed(),
                     tree.channel,
-                    tree.world.causal.map(|w| w.operational_rows),
+                    tree.world.causal_state().copied().map(|w| w.operational_rows),
                     turn.arc,
                     turn.beat,
                     node.node_id(),
                     step,
                 ))?;
-                Some(NominatedFork { key, state, seed: tree.world.spec.seed, target_sql_step: step, sql: node.reference_steps[step].payload.clone() })
+                Some(NominatedFork { key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone() })
             }
             _ => None,
         };

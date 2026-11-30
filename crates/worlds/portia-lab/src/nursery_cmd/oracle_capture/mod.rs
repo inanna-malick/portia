@@ -278,7 +278,15 @@ pub(super) fn finalize_oracle_capture_harvest(
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
     let support = evidence::rule_support(&harvester.evidence.decisions);
-    let sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
+    let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
+    if config.shrink_failures && !sibling_pairs.records.is_empty() {
+        let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;
+        isobar_bridge::shrink_captured_pairs(worker, setup, config, &harvester.evidence.candidates, &mut sibling_pairs, |state, seed, episode| {
+            use portia_nursery::procedural_sql::{tree, ProceduralSqlWorld, WorldPartition};
+            let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+            tree::try_operational_tree(world, config.channel, episode)
+        })?;
+    }
     let verified_observation_pairs = sibling_pairs.records.len();
     // Each lane contributes one observed pre-MLP vector at its post-observation
     // routing cursor. Never create pair tensors for unverified or unmatched arms.

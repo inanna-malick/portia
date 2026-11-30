@@ -40,6 +40,7 @@ impl DbProjectionOp {
             Self::Receiving { evidence } => matches!(other, Self::Receiving { evidence: e } if e != evidence),
             Self::Billing { retained_history } => matches!(other, Self::Billing { retained_history: h } if h != retained_history),
             Self::Cohort { unfinished_jobs } => matches!(other, Self::Cohort { unfinished_jobs: u } if u != unfinished_jobs),
+            Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
             Self::Rollup { retry_fanout } => matches!(other, Self::Rollup { retry_fanout: r } if r != retry_fanout),
             Self::Workspace { open_invoice } => matches!(other, Self::Workspace { open_invoice: i } if i != open_invoice),
         }

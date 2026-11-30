@@ -109,11 +109,11 @@ impl ReplayWorker<'_> {
         state: CausalWorldState,
     ) -> Result<Option<ReplayArm>> {
         ensure!(
-            tree.world.spec.partition == WorldPartition::CalibrationTrain
+            tree.world.partition() == WorldPartition::CalibrationTrain
                 && tree.channel == self.config.channel
                 && tree.episode_index == original.world_id as usize
-                && tree.world.spec.seed == original.seed
-                && tree.world.causal == Some(state),
+                && tree.world.seed() == original.seed
+                && tree.world.causal_state().copied() == Some(state),
             "isobar rebuild changed the requested world or channel"
         );
         let Some(node) = tree.nodes.get(original.node_id) else {
