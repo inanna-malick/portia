@@ -127,6 +127,7 @@ impl NurseryScenarioBankJson {
             );
             for node in &tree.nodes {
                 use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
+                super::validate_session_lineage(tree, node)?;
                 if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
                 {
                     ensure!(

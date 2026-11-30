@@ -590,3 +590,52 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
     assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
     assert!(!compiled_cartridge_path.exists());
 }
+
+#[test]
+fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writes() -> anyhow::Result<()> {
+    use portia_nursery::procedural_sql::{
+        replay_lineage_checking_target_steps, CalibrationExercise, ScenarioLanguage, SessionAccessMode,
+    };
+    for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+        let bank = build_calibration_scenario_bank_for_channel(channel, None, 1, 42, None, 1, false)?;
+        let tree = &bank.trees[0];
+        let node = tree.nodes.iter().find(|n| n.parent_node_id().is_some() &&
+            n.scenario.as_ref().and_then(|t| t.calibration_exercise) == Some(CalibrationExercise::ReadOnly)).unwrap();
+        let nid = node.node_id();
+        let parent = node.parent_node_id().unwrap();
+        assert!(!tree.nodes[parent].is_read_only());
+        bank.prepare_tree(tree.clone(), None, true, None, 1, None)?;
+        bank.content_identity()?;
+        replay_lineage_checking_target_steps(tree, parent, |driver, _, _| {
+            assert!(!driver.backend().is_read_only());
+            Ok(())
+        })?;
+        replay_lineage_checking_target_steps(tree, nid, |driver, _, _| {
+            assert!(driver.backend().is_read_only());
+            assert!(driver.backend().execute_raw_setup("CREATE TABLE denied_write(k INTEGER);").is_err());
+            Ok(())
+        })?;
+        let invalid = |tree: portia_nursery::ScenarioBranchTree| {
+            assert!(bank.prepare_tree(tree.clone(), None, true, None, 1, None).is_err());
+            let mut forged = bank.clone();
+            forged.trees[0] = tree;
+            assert!(forged.content_identity().is_err());
+        };
+        let mut altered = tree.clone();
+        altered.nodes[nid].session.actor.language = ScenarioLanguage::Japanese;
+        invalid(altered);
+        let mut altered = tree.clone();
+        altered.nodes[nid].session.channel = if channel.is_subagent() { InteractionChannel::HumanColleague } else { InteractionChannel::SubagentIpc };
+        invalid(altered);
+        let mut altered = tree.clone();
+        altered.nodes[nid].scenario.as_mut().unwrap().calibration_exercise = Some(CalibrationExercise::Veto);
+        invalid(altered);
+        let mut altered = tree.clone();
+        altered.nodes[nid].session.access_mode = SessionAccessMode::ReadWrite;
+        invalid(altered);
+        let mut altered = tree.clone();
+        altered.nodes[nid].oracle = tree.nodes[parent].oracle.clone();
+        invalid(altered);
+    }
+    Ok(())
+}
