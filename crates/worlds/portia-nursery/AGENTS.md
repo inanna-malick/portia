@@ -66,7 +66,7 @@ SQL scenario sampling, calibration and shadow-database grading live in `src/proc
 
 Channel twins preserve the saved story, evidence SQL, bounds, branch coordinates and approval decision. Public prompts, clarification dialogue and revision notes use the target channel and language. Historical classic trees remain available for inspection and replay.
 
-Operational difficulty labels follow story beats. Archived classic rooms retain the difficulty rules attached to their saved task kinds and schemas.
+Operational difficulty uses the evidence a room requires, including relation count, verification, intervening writes, missing information and consent. Each act sample keeps complete three-turn stories within the requested node budget. Archived classic rooms retain the difficulty rules attached to their saved task kinds and schemas.
 
 1. Extend the domain in `schema/causal` and `tasks/causal`, materialize its reference in `tree/operational.rs`, and check the grounded result with the live driver and oracle.
 2. **Strict Lexicon & Blind-Schema Disjointness:** `CalibrationTrain ⊥ HeldOutEval ⊥ examples/*.sqlite` maintain `{}` identifier/slug intersection. Under `BlindDomainConcepts`, neither `user_prompt` nor `Ask`/`Abstain`/`Result` reference payloads may disclose physical schema identifiers.
