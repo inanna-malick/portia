@@ -665,7 +665,7 @@ class GateTests(unittest.TestCase):
                                domain=dict(domain='sql', legacy_sql_plan=plan), sidecar_bindings=[
                                    dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256='b' * 64),
                                    dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='a' * 64)])
-                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped, oracle_decisions=fixture['oracle_decisions'], sibling_pairs={'records': []},
+                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped, operational_tape={'schema_version': 2}, oracle_decisions=fixture['oracle_decisions'], sibling_pairs={'records': []},
                      _opened_sidecar_bytes_sha256='a' * 64, _opened_sidecar_path=str(output / 'acts.st')), tensors))
                 stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
                 stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))

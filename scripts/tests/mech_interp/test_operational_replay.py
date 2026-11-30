@@ -218,6 +218,15 @@ class OperationalReplayTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'thought|post-think'):
                 load_operational_tapes(meta, ByteTokenizer())
 
+    def test_production_cannot_drop_native_v2_anchors(self):
+        from mech_interp.fisher_compiler.capture import require_compilable_capture
+        meta = native_capture(True)
+        with self.assertRaisesRegex(ValueError, 'requires v2'):
+            require_compilable_capture(meta)
+        del meta['operational_tape']
+        with self.assertRaisesRegex(ValueError, 'requires v2'):
+            require_compilable_capture(meta)
+
     def test_v2_prompt_lineage_and_emission_anchors(self):
         from copy import deepcopy
 

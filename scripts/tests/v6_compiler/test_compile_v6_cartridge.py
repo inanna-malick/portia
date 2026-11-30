@@ -127,7 +127,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         obligation = dict(layer=0, obligation_id='R3', bank_name='OrientTrunk', positive_prompt_indices=[0, 1, 2])
         meta = dict(model_family=model_id, _opened_sidecar_bytes_sha256='example', _opened_capture_bytes_sha256='example',
                     row_trajectory_ids=worlds, obligations=[obligation], checkpoint_revision='fixture',
-                    sibling_pairs={'records': []}, oracle_decisions=decisions)
+                    sibling_pairs={'records': []}, oracle_decisions=decisions, operational_tape={'schema_version': 2})
         plan = dict(aux_layer=0, target_layer=0, d_model=4, orient_router={'min_guard_margin': 1.5})
         slot = dict(_make_diode_entry(16, 4, 0), obligation_id='R3')
         manifest = dict(base_intermediate_size=16, banks={'OrientTrunk': {'0': [slot]}})
