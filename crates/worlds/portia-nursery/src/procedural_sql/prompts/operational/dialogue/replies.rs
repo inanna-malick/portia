@@ -83,6 +83,15 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             StoryBeat::Complication => {
                 say!(l; "Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster.", "用两天的日人数和适用名单，报能确定的最小及最大人数，包含端点。", "Da el mínimo y máximo más ajustados, ambos incluidos, que permiten los dos recuentos diarios y la lista aplicable.", "両日の集計と該当期間の名簿から判断できる最も狭い範囲を、最小・最大の人数で示してください。", "Укажите наименьшую и наибольшую возможную численность по двум дневным итогам и применимому списку.", "Gib die engste mögliche Spanne einschließlich beider Grenzen aus den Tageszahlen und der zutreffenden Liste an.", "Donne le minimum et le maximum inclus les plus serrés que permettent les deux comptes quotidiens et la liste applicable.", "Berikan minimum dan maksimum inklusif paling ketat berdasarkan kedua hitungan harian dan daftar yang berlaku.")
             }
+            StoryBeat::Resolution if model.purpose == crate::procedural_sql::OperationalWorldPurpose::Control(crate::procedural_sql::ScenarioControl::AudienceClaimSupport) => {
+                say!(l; "Keep the threshold at 100 and report what the retained records establish.",
+                    "门槛仍是100人，请报告现存记录能证实什么。", "Mantén el umbral en 100 e indica qué demuestran los registros conservados.",
+                    "基準は100人のままで、残っている記録から確認できることを報告してください。",
+                    "Оставьте порог в 100 человек и сообщите, что подтверждают сохранившиеся записи.",
+                    "Bleib bei der Schwelle von 100 und berichte, was die vorhandenen Aufzeichnungen belegen.",
+                    "Garde le seuil de 100 et indique ce qu’établissent les relevés conservés.",
+                    "Tetap gunakan ambang 100 orang dan laporkan apa yang dapat dibuktikan dari catatan yang tersimpan.")
+            }
             StoryBeat::Resolution if window_scoped_cap => {
                 say!(l; "Use the roster covering those two days.", "用覆盖那两天的名单。", "Usa la lista que cubre esos dos días.", "その2日間を対象とする名簿を使ってください。", "Берите список, действовавший в эти два дня.", "Nimm die Liste, die für genau diese beiden Tage gilt.", "Utilise la liste qui couvre ces deux jours.", "Gunakan daftar yang berlaku selama kedua hari itu.")
             }

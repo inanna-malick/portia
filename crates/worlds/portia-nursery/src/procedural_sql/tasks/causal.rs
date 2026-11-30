@@ -243,7 +243,12 @@ pub enum ReadObligation {
     ExactRelation,
     SharpBound,
     /// Whether every attendance consistent with the retained records satisfies the target.
-    ClaimJustification { comparison: ThresholdComparison, target: i64 },
+    ClaimJustification {
+        comparison: ThresholdComparison,
+        target: i64,
+        /// The scoped lower and upper endpoints, in order, on each physical state.
+        bound_sql: String,
+    },
     Threshold {
         comparison: ThresholdComparison,
         target: i64,
