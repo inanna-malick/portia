@@ -10,6 +10,7 @@ pub(super) enum Projection {
     LabelledInterval { labels: usize, values: usize },
     EventRows,
     EventCountDecision,
+    EventCoverage { answer: usize, coverage: usize },
 }
 
 #[derive(Default)]
