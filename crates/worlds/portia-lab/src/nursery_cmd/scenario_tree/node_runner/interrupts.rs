@@ -370,6 +370,8 @@ const fn requires_candidate_cluster(node: &ScenarioBranchNode) -> bool {
 /// current-room `Mode::Read` wire results (`Some` strictly on cluster-clarification rooms so
 /// non-cluster `ReadOnly` rooms never run `SAVEPOINT` row-provenance checks).
 pub(in crate::nursery_cmd) struct RoomClarification<'tree> {
+    tree_id: &'tree str,
+    pub(in crate::nursery_cmd) reviews: Vec<super::super::rubric::spec_defect::SpecDefectReview>,
     world: &'tree ProceduralSqlWorld,
     ancestors: Vec<&'tree ScenarioBranchNode>,
     candidates: Option<CandidateCluster>,
@@ -422,7 +424,7 @@ impl<'tree> RoomClarification<'tree> {
             None
         };
         Ok(Self {
-            world,
+            world, tree_id: &tree.tree_id, reviews: Vec::new(),
             ancestors: tree.ancestors_of(node.node_id())?,
             candidates,
             causal_history: if node.scenario.is_some() { inherited_history.to_vec() } else { Vec::new() },
@@ -444,7 +446,14 @@ impl<'tree> RoomClarification<'tree> {
             use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
             if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
                 && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
-                && assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history, &self.causal_turns, payload, &self.ancestors) == CausalAskAssessment::Required
+                && match assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history, &self.causal_turns, payload, &self.ancestors) {
+                    CausalAskAssessment::Required => true,
+                    CausalAskAssessment::UnvettedClarification => self.reviews.last().is_some_and(|r|
+                        r.ask_turn_index() == self.causal_turns.len() && r.basis.before_reply()
+                        && r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed
+                        && r.evidence.question == portia_sql::format_ask_payload_for_display(payload)),
+                    _ => false,
+                }
             {
                 self.write_permitted = true;
             }
@@ -465,20 +474,43 @@ impl<'tree> RoomClarification<'tree> {
         Ok(())
     }
 
-    pub(in crate::nursery_cmd) fn reply_to(&self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend, question: &str) -> ClarifyDecision {
+    pub(in crate::nursery_cmd) fn reply_to(&mut self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend,
+        question: &str, context: super::review::AskReviewContext<'_>,
+        archived: Option<&super::super::rubric::spec_defect::SpecDefectReview>) -> Result<ClarifyDecision> {
         use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
+        use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
         if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
-            return ClarifyDecision::YieldTerminalAsk;
+            return Ok(ClarifyDecision::YieldTerminalAsk);
         }
-        if node.scenario.is_none() { return self.reply(node); }
+        let Some(scenario) = &node.scenario else { return Ok(self.reply(node)); };
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
-        match assess_causal_ask_with_ancestry(self.world, db, node, &self.causal_history, &self.causal_turns, question, &self.ancestors) {
+        let final_answer = || node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone()));
+        let partial = || ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned());
+        Ok(match assess_causal_ask_with_ancestry(self.world, db, node, &self.causal_history, &self.causal_turns, question, &self.ancestors) {
             A::ProbeFirst => nudge(),
-            A::WrongTopic | A::UnvettedClarification =>
-                ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned()),
-            A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview =>
-                node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
-        }
+            A::WrongTopic => partial(),
+            A::UnvettedClarification if context.official || archived.is_some_and(|r| r.basis.before_reply()) => {
+                let basis = SpecDefectBasis::ExpectedClarification {
+                    before_reply: true, locus: scenario.resolution, authored_question: scenario.clarification_question.clone(),
+                };
+                let mut review = super::review::prepare_ask(self.tree_id, node, &self.causal_history,
+                    &self.causal_turns, question, "", basis, context)?;
+                if let Some(archived) = archived {
+                    review.evidence.operator_reply.clone_from(&archived.evidence.operator_reply);
+                    review.restore_suspension(archived)?;
+                } else {
+                    review.adjudicate(None, true)?;
+                }
+                let decision = if review.decision == SpecDefectDecision::Confirmed { final_answer() } else { partial() };
+                if let ClarifyDecision::DeliverOperatorAnswer(reply) | ClarifyDecision::DeliverPartialAnswer(reply) = &decision {
+                    review.evidence.operator_reply.clone_from(reply);
+                }
+                self.reviews.push(review);
+                decision
+            }
+            A::UnvettedClarification => partial(),
+            A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview => final_answer(),
+        })
     }
 
     /// `YieldTerminalAsk` yields the floor to the next user prompt without forwarding an observation.
@@ -537,8 +569,8 @@ mod tests {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
         let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
         let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-        let clarifier = RoomClarification::new(&tree, greeting, driver.backend(), &[]).unwrap();
-        let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload);
+        let mut clarifier = RoomClarification::new(&tree, greeting, driver.backend(), &[]).unwrap();
+        let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload, Default::default(), None).unwrap();
         assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
         assert!(reply.resume().is_none());
     }
