@@ -2,6 +2,8 @@
 //! [`ClientVisibleSession`] transcripts (`0` `<sql>`, `0` `<tool_response>`, `0`
 //! `physical_identifiers`, `0` `BranchTaskKind`), cached per model, version, and session digest.
 
+pub mod spec_defect;
+
 #[cfg(test)]
 mod tests;
 
