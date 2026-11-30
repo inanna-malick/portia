@@ -1,6 +1,7 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
 mod join;
+mod keyed;
 
 use super::super::kripke::fiber::{physically_equal, query, validate_mutant, witness_sql};
 use super::super::{read_tables, WireVisiblePage};
@@ -529,9 +530,10 @@ fn observed_query(
     }
     let clone = db.clone_sqlite_isolated()?;
     let pool = sqlite_pool(&clone)?;
-    clone.block_on(async {
+    let mut expected = Vec::new();
+    let proven: bool = clone.block_on(async {
         let mut tx = pool.begin().await?;
-        let mut expected = vec![query(&mut tx, reference).await?];
+        expected.push(query(&mut tx, reference).await?);
         for candidate in &mut candidates {
             if let Ok(actual) = query(&mut tx, candidate.sql).await {
                 if physically_equal(&actual, &candidate.page.relation, false) {
@@ -558,12 +560,16 @@ fn observed_query(
                 matches!(r.rows.as_slice(), [row]
                 if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(n)] if *n > 0))
             });
-            return Ok(positive
+            return anyhow::Ok(positive
                 && (proof(&candidates, &scope, &expected)
                     || proof(&candidates, &syntax, &expected)));
         }
         Ok(proof(&candidates, &syntax, &expected))
-    })
+    })?;
+    if proven || population.is_some() {
+        return Ok(proven);
+    }
+    keyed::observed(&clone, turn, &candidates, &syntax, reference, &schemas, &expected)
 }
 
 pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(

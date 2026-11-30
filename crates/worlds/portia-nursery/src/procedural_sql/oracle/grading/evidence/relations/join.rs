@@ -9,7 +9,7 @@ use sqlparser::ast::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
+pub(super) fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
     let TableFactor::Table {
         name,
         alias,
@@ -29,7 +29,7 @@ fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
     alias.columns.is_empty().then_some((&ident.value, alias))
 }
 
-fn row_projection(s: &Select) -> bool {
+pub(super) fn row_projection(s: &Select) -> bool {
     s.having.is_none()
         && matches!(&s.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
         && s.projection.iter().all(|item| {
