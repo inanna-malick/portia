@@ -163,8 +163,14 @@ pub fn regrade_report_with_bank(
                     let path = scratch
                         .path()
                         .join(format!("{}_pre.sqlite", node.node_id()));
-                    write_node_pre_state_sqlite_file(&tree.world, node, &path)
-                        .with_context(coordinate)?;
+                    if rescue && node.depth() > 0 {
+                        super::node_runner::synthesize_checkpoint_lineage_with_style(tree, node.node_id(),
+                            &portia_core::relay::BankResolutionPolicy::default(),
+                            portia_core::QwenTurnWireStyle::PreThinkWithPlan, Some(&path))
+                            .with_context(coordinate)?;
+                    } else {
+                        write_node_pre_state_sqlite_file(&tree.world, node, &path).with_context(coordinate)?;
+                    }
                     path
                 }
             };

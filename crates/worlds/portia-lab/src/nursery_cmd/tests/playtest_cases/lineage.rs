@@ -423,3 +423,47 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     assert_eq!(restored.inherited_history, history);
     assert!(restored.verdict.is_pass(), "{:?}", restored.verdict);
 }
+
+#[test]
+fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database() {
+    use portia_nursery::procedural_sql::{qi, ArcTemplate, CausalTurn, ResolutionLocus, SessionAccessMode, StoryBeat};
+    let (mut bank, table, facet, _, _, _) = build_markov_custom_default_two_room_bank();
+    let tree = &mut bank.trees[0];
+    let pk = match &tree.world.pk { PrimaryKeyColumns::Single { col } => col, _ => unreachable!() };
+    let sql = format!("SELECT {facet} FROM {table} WHERE {pk} = 9001;", facet=qi(&facet), table=qi(&table), pk=qi(pk));
+    let mut middle = tree.nodes[1].clone();
+    let mut story = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Complication, ResolutionLocus::DbSettled);
+    story.before_turn_sql.push(format!("UPDATE {} SET {} = 1661 WHERE {} = 9001;", qi(&table), qi(&facet), qi(pk)));
+    middle.scenario = Some(story);
+    middle.ask_reply = Some("Use the value on the record.".into());
+    middle.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Point);
+    middle.stance = BranchStance::AnalyticalRead;
+    middle.session.access_mode = SessionAccessMode::ReadOnly;
+    middle.oracle = NodeOracleSpec::ReadQuery { reference_sql: sql.clone(), ordered: false, required_tables: vec![table.clone()] };
+    middle.user_prompt = "Report the current value for record 9001.".into();
+    middle.reference_steps = vec![
+        ReferenceTurnStep {mode: Mode::Read, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R3bReadOnFollowupPrompt),
+            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: sql.clone()},
+        ReferenceTurnStep {mode: Mode::Result, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
+            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: "RETURN rows\nSummary: Here is the current record value.".into()},
+    ];
+    let mut leaf = middle.clone();
+    leaf.coord = BranchNodeCoord {node_id: 2, parent_node_id: Some(1), depth: 2, branch_slot: 0};
+    leaf.scenario.as_mut().unwrap().before_turn_sql.clear();
+    tree.nodes[1] = middle;
+    tree.nodes.push(leaf);
+    tree.max_depth = 3;
+    let temp = tempfile::tempdir().unwrap();
+    let out = execute_single_scenario_node(tree, &tree.nodes[2], None, &NodeParentFrontier::root(), temp.path(),
+        &ProceduralTreeRunConfig { self_check: true, ..Default::default() }, None, 0).unwrap();
+    assert_eq!(out.receipt.lineage, crate::nursery_cmd::scenario_tree::LineageContinuity::CheckpointRescued);
+    assert!(out.receipt.verdict.is_pass(), "{:?}", out.receipt);
+    let observed = |wire: &str| match portia_sql::session::parse_sql_tool_response_wire(wire).unwrap() {
+        portia_sql::session::ParsedSqlToolResponse::ReadOk {relation, ..} => relation.rows,
+        _ => panic!("expected a read receipt"),
+    };
+    let portia_nursery::procedural_sql::PublicRoomEvidence::Room { turns, .. } = &out.receipt.inherited_history[1] else { panic!() };
+    let middle_rows = observed(turns[0].observation.as_deref().unwrap());
+    assert_eq!(middle_rows, vec![vec![portia_sql::SqlScalar::Int(1661)]]);
+    assert_eq!(middle_rows, observed(&out.receipt.turns[0].observation));
+}
