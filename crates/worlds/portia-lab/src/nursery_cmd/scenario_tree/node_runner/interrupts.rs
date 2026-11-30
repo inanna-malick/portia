@@ -477,6 +477,13 @@ impl<'tree> RoomClarification<'tree> {
     pub(in crate::nursery_cmd) fn reply_to(&mut self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend,
         question: &str, context: super::review::AskReviewContext<'_>,
         archived: Option<&super::super::rubric::spec_defect::SpecDefectReview>) -> Result<ClarifyDecision> {
+        self.reply_with_judge(node, db, question, context, archived, |review| review.adjudicate(None, true))
+    }
+
+    fn reply_with_judge(&mut self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend,
+        question: &str, context: super::review::AskReviewContext<'_>,
+        archived: Option<&super::super::rubric::spec_defect::SpecDefectReview>,
+        judge: impl FnOnce(&mut super::super::rubric::spec_defect::SpecDefectReview) -> Result<()>) -> Result<ClarifyDecision> {
         use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
         use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
         if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
@@ -499,7 +506,7 @@ impl<'tree> RoomClarification<'tree> {
                     review.evidence.operator_reply.clone_from(&archived.evidence.operator_reply);
                     review.restore_suspension(archived)?;
                 } else {
-                    review.adjudicate(None, true)?;
+                    judge(&mut review)?;
                 }
                 let decision = if review.decision == SpecDefectDecision::Confirmed { final_answer() } else { partial() };
                 if let ClarifyDecision::DeliverOperatorAnswer(reply) | ClarifyDecision::DeliverPartialAnswer(reply) = &decision {
@@ -562,6 +569,65 @@ mod tests {
     use super::*;
     use portia_core::SessionInterruptReply::{ApproveWrite, VetoWrite};
     use portia_nursery::procedural_sql::{BranchTreeConfig, CalibrationExercise, WorldPartition};
+
+    #[test]
+    fn official_counterparty_decides_while_suspended_before_the_driver_opens_its_write_gate() {
+        use crate::synth_user::{ChatCompletionRequest, ChatCompletionTransport};
+        use portia_nursery::procedural_sql::{tree::try_operational_tree, replay_lineage_on_live_driver,
+            write_node_pre_state_sqlite_file, CausalWorldState, DbProjectionOp, ObservedTurnStep, ReceiptEvidence};
+
+        struct Judge<'a> { outcome: &'a str, cited: String, turn: usize, question: String }
+        impl ChatCompletionTransport for Judge<'_> {
+            fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+                let input: serde_json::Value = serde_json::from_str(&req.messages[1].content)?;
+                assert_eq!(input["task"]["before_reply"], true);
+                assert_eq!(input["evidence"]["operator_reply"], "");
+                assert_eq!(input["evidence"]["question"], self.question);
+                Ok(serde_json::json!({"decision": self.outcome, "reason": "Checked the requested relationship",
+                    "question_quote": self.question, "interpretations": [], "citations": [
+                        {"prior_room": null, "turn": self.turn, "quote": self.cited}
+                    ]}).to_string())
+            }
+        }
+
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
+            disturbances: Default::default(), operational_rows: 160.try_into().unwrap(),
+            projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+        });
+        let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+        let node = &tree.nodes[1];
+        let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+        let ask = replay.observed_steps.iter().position(|t| matches!(t.action, ObservedTurnStep::Ask { .. })).unwrap();
+        let rule = node.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
+        let movement = rule.required_citations[0].to_wire_value().to_string();
+        for (outcome, question) in [
+            ("confirmed", format!("Could your handheld records trace stock event {movement} back to its delivery?")),
+            ("redundant", format!("Could your handheld records tell me what time stock event {movement} occurred?")),
+            ("needs_review", format!("What does your handheld say about stock event {movement}?")),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().join("room.sqlite");
+            write_node_pre_state_sqlite_file(&tree.world, node, &path).unwrap();
+            let mut driver = LiveSqlSessionDriver::open(&path).unwrap();
+            let mut operator = RoomClarification::new(&tree, node, driver.backend(), &replay.inherited_history).unwrap();
+            operator.causal_turns = replay.observed_steps[..ask].to_vec();
+            let cited_turn = operator.causal_turns.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
+                && t.observation.as_deref().is_some_and(|s| s.contains(&movement))).unwrap();
+            let mut judge = Judge { outcome, question: question.clone(), cited: movement.clone(), turn: cited_turn };
+            let decision = operator.reply_with_judge(node, driver.backend(), &question,
+                super::super::review::AskReviewContext { official: true, ..Default::default() }, None,
+                |review| review.adjudicate_at(None, Some(&mut judge), scratch.path())).unwrap();
+            assert!(!operator.write_permitted);
+            let reply = decision.resume().unwrap();
+            assert_eq!(matches!(&reply, portia_core::SessionInterruptReply::ClarifyAnswer(answer) if Some(answer) == node.ask_reply.as_ref()), outcome == "confirmed");
+            let observed = driver.execute_turn(Mode::Ask, &question, |_| Ok(reply.clone()));
+            assert!(observed.ok, "{observed:?}");
+            operator.observe(&tree.world, node, &driver, &question, &observed).unwrap();
+            assert_eq!(operator.write_permitted, outcome == "confirmed");
+            assert_eq!(operator.reviews.len(), 1);
+            assert!(operator.reviews[0].judge.is_some());
+        }
+    }
 
     #[test]
     fn operational_greeting_yields_without_resume_or_database_observation() {

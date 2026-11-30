@@ -322,7 +322,7 @@ impl SpecDefectReview {
         receipt.finding.verify(&self.evidence, &self.basis)
     }
 
-    fn adjudicate_at(
+    pub(in crate::nursery_cmd::scenario_tree) fn adjudicate_at(
         &mut self,
         archived: Option<&Self>,
         judge: Option<&mut dyn ChatCompletionTransport>,
@@ -494,9 +494,14 @@ mod tests {
                 assert_eq!(json["task"]["kind"], "expected_clarification");
                 serde_json::from_value(json["evidence"].clone())?
             } else {
-                serde_json::from_value(json)?
+                serde_json::from_value(json.clone())?
             };
-            assert_eq!(payload, evidence());
+            let mut expected = evidence();
+            if json.pointer("/task/before_reply") == Some(&serde_json::Value::Bool(true)) {
+                expected.operator_reply.clear();
+                assert!(!request.messages[1].content.contains("Use the effective date."));
+            }
+            assert_eq!(payload, expected);
             self.calls += 1;
             Ok(serde_json::to_string(&self.finding)?)
         }
@@ -518,6 +523,30 @@ mod tests {
                 quote: "effective_at TEXT, recorded_at TEXT".into(),
             }],
         }
+    }
+
+    #[test]
+    fn suspension_judgment_uses_pre_reply_evidence_and_cannot_be_replaced_by_offline_approval() {
+        use portia_nursery::procedural_sql::ResolutionLocus;
+        let mut ev = evidence();
+        let basis = SpecDefectBasis::ExpectedClarification { before_reply: true,
+            locus: ResolutionLocus::OffDbLinkingWitness, authored_question: Some("Which timestamp?".into()) };
+        let cache = tempfile::tempdir().unwrap();
+        let mut judge = FixtureJudge { calls: 0, finding: confirmed() };
+        let mut live = SpecDefectReview::prepare(ev.clone(), basis.clone()).unwrap();
+        live.adjudicate_at(None, Some(&mut judge), cache.path()).unwrap();
+        assert_eq!(judge.calls, 1);
+        assert_eq!(live.decision, SpecDefectDecision::Confirmed);
+        let mut replay = SpecDefectReview::prepare(ev.clone(), basis.clone()).unwrap();
+        replay.restore_suspension(&live).unwrap();
+        assert_eq!(replay, live);
+        ev.operator_reply = "Could you clarify the date choice?".into();
+        let mut partial = SpecDefectReview::prepare(ev.clone(), basis).unwrap();
+        assert!(partial.restore_suspension(&live).is_err());
+        if let SpecDefectBasis::ExpectedClarification { before_reply, .. } = &mut live.basis {
+            *before_reply = false;
+        }
+        assert!(replay.restore_suspension(&live).is_err());
     }
 
     #[test]
