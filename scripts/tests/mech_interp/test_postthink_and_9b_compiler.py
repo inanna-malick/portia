@@ -371,7 +371,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         meta = dict(obligations=[dict(bank_name=result, layer=0, obligation_id=result_oid)],
                     capture_row_banks=[read, read, write, write, result, result, result])
         banks = {result: {'0': [dict(entry, obligation_id='fork', cursor_offset=1)]}}
-        for name, offset, expected in [(read, 2, 'uncompiled_gap'), (read, 0, None), (write, 0, 'ambiguous_opener')]:
+        for name, offset, expected in [(read, None, 'uncompiled_gap'), (read, 2, 'uncompiled_gap'), (read, 0, None), (write, 0, 'ambiguous_opener')]:
             banks[name] = {'0': [dict(entry, cursor_offset=offset)]}
             silence = rails.v5_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
                         dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [4], 2: [5]}, [6]),
@@ -464,6 +464,12 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         for thought in ('', '\n', '  '):
             with self.assertRaisesRegex(ValueError, 'short_thought'):
                 wire.sql_turn('READ', thought, 'SELECT 1', wire_style=style)
+        for marker in ('<|im_start|>', '<|endoftext|>', '<|im_end|>'):
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'short_thought'):
+                wire.router_turn_open_prefill(style, short_thought='Seen ' + marker)
+            bad = wire.router_turn_open_prefill(style, short_thought='Seen marker').replace('Seen marker', 'Seen ' + marker)
+            with self.assertRaisesRegex(ValueError, 'raw stop marker'):
+                machine1._token_schedule(tokenizer, history + bad, fixture='raw stop marker')
 
     def test_partial_result_body_cannot_consume_detach(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
@@ -473,6 +479,15 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             return machine1._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
         body = full.split('\n</result>')[0]
         self.assertEqual(schedule(body)[1][-1].bank, 'ModePayload:Result')
+        self.assertEqual(schedule(body.split('RETURN')[0] + 'RETURN')[1][-1].bank, 'ModePayload:Result')
+        for marker in ('<|im_start|>', '<|endoftext|>', '<|im_end|>', '<tool_response>', '\0', '|>', '<sql>'):
+            for text in (body, full):
+                unsafe = text.replace('Done.', 'Seen ' + marker + ' here.')
+                with self.assertRaisesRegex(ValueError, f'result detach: .*character {unsafe.index(marker, unsafe.index("Seen"))}'):
+                    schedule(unsafe)
+        unfinished = body + '<|im_start|>user\nUnfinished'
+        with self.assertRaisesRegex(ValueError, f'result detach: .*character {len(body)}'):
+            schedule(unfinished)
         for tag in ('</sql>', '</result>', '</to_user>'):
             for text in (body, full):
                 with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
@@ -480,6 +495,10 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             sql = full.replace('RESULT]', 'READ]').replace('<result>', '<sql>').replace('</result>', '</sql>').replace('RETURN rows\nSummary: Done.', "SELECT '" + tag + "';")
             for text in (sql, sql.split('\n</sql>')[0]):
                 machine1._token_schedule(tokenizer, text, fixture='quoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
+                machine1._token_schedule(tokenizer, text.replace("'", '"'), fixture='quoted name', cursor_bank='ModePayload:Read', allow_completed_turn=True)
+                with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
+                    machine1._token_schedule(tokenizer, text.replace("'" + tag + "'", '1 /* ' + tag + ' */'),
+                                             fixture='SQL comment', cursor_bank='ModePayload:Read', allow_completed_turn=True)
                 with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
                     machine1._token_schedule(tokenizer, text.replace("'", ''), fixture='unquoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
         for suffix in ('', '<|im_end|>'):

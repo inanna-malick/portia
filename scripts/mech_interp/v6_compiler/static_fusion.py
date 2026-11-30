@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .types import StaticFusionReceipt
-from worker_common.banks import validate_mlp_bundle_tensors
+from worker_common.banks import validate_mlp_bundle_tensors, validate_mlp_slot_ownership
 
 _MAX_WIRE_LAYER_INDEX: int = 1024
 _ACTIVE_WRITE_L2_FLOOR: float = 1e-3
@@ -124,9 +124,8 @@ def _parse_and_validate(
     for b_name, l_map in groups:
         dst_lmap = parsed_perm if b_name == "__permanent_static__" else parsed_banks.setdefault(b_name, {})
         for l_str, entries in l_map.items():
-            if not isinstance(entries, (list, tuple)):
+            if not isinstance(entries, list):
                 raise ValueError(f"Entries for bank={b_name!r} layer={l_str!r} must be a list")
-            occupied: set[int] = set()
             raw_pairs: list[tuple[int, int, dict[str, Any]]] = []
             for ent in entries:
                 if not isinstance(ent, dict):
@@ -134,9 +133,6 @@ def _parse_and_validate(
                 lo, hi = ent.get("slot_lo"), ent.get("slot_hi")
                 if any(isinstance(x, bool) or not isinstance(x, int) for x in (lo, hi)) or lo < base_m or lo >= hi:  # type: ignore[operator]
                     raise ValueError(f"Invalid slot bounds [{lo!r}, {hi!r}) in bank={b_name!r} layer={l_str!r}")
-                if occupied.intersection(range(lo, hi)):  # type: ignore[arg-type]
-                    raise ValueError(f"Overlapping slots [{lo}, {hi}) in bank={b_name!r} layer={l_str!r}")
-                occupied.update(range(lo, hi))  # type: ignore[arg-type]
                 raw_pairs.append((int(lo), int(hi), ent))  # type: ignore[arg-type]
             dev_l = dev_by_layer[l_str]
             parsed_list = [
@@ -154,6 +150,7 @@ def _parse_and_validate(
                 dst_lmap[l_str] = parsed_list
     if total_entries == 0:
         raise ValueError("manifest['banks'] contains zero slot entries")
+    validate_mlp_slot_ownership(banks, perm_raw or {})
     return base_m, d_model, sorted_layers, parsed_banks, parsed_perm
 
 
@@ -360,6 +357,8 @@ def fuse_banks_into_static_manifest(
             if not i_bank:
                 raise ValueError(f'Static fusion: no on-bank rows for {bank_name} on layer {l_str}')
             i_cross = [i for i, b in enumerate(row_banks_list) if b != bank_name]
+            if not i_cross:
+                raise ValueError(f'Static fusion: no off-bank rows for {bank_name} on layer {l_str}')
             dh_bank_f32 = torch.zeros((n_rows, d_model), dtype=torch.float32, device=dev)
             for k_cols, wg_mat, wu_mat, wd_mat, raw_ent in ents:
                 if k_cols == 2 and bool(torch.equal(wg_mat[0], wg_mat[1])) and bool(torch.equal(wu_mat[0], wu_mat[1])) and float(wd_mat[:, 0].norm().item()) == float(wd_mat[:, 1].norm().item()):

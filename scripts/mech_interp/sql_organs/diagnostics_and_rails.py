@@ -123,14 +123,17 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
     ledges = {(ledge['bank_name'], ledge['name']) for group in ('shared_induction_ledges', 'step_zero_induction_ledges')
               for ledge in plan.get(group, ())}
     required.update(key for key in ledges if key[0].startswith('ModePayload:'))
+    explicit_ids = set(plan.get('required_payload_opener_ids', ()))
+    captured = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']}
     for row in rows:
         if (row['bank'], row['id']) in ledges and row['status'] == 'compiled' and (
                 type(row.get('cursor_offset')) is not int or row['cursor_offset'] != 0):
             row['status'] = 'wrong_cursor_offset'
-    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled'
-                and row.get('cursor_offset') in (None, 0)}
+    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled' and (
+        row.get('cursor_offset') == 0 or (row.get('cursor_offset') is None and row['id'] not in explicit_ids
+                                         and (row['bank'], row['id']) in captured))}
     known_ids = {oid for _, oid in required}
-    for oid in plan.get('required_payload_opener_ids', ()):
+    for oid in sorted(explicit_ids):
         if oid not in known_ids:
             declared = {ob['bank_name'] for ob in guard_meta['obligations'] if ob['obligation_id'] == oid
                         and ob['bank_name'].startswith('ModePayload:')}
@@ -160,6 +163,9 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
             run_interiors[name] = run_interiors.get(name, 0) + 1
     for row in rows:
         if row['status'] == 'compiled':
+            if (row['bank'], row['id']) in required and not row['positive_rows_checked']:
+                row['status'] = 'missing_guard_positive'
+                continue
             support = obligation_support.get((row['bank'], row['id']), run_interiors.get(row['bank'], 0))
             if not support:
                 raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
@@ -324,6 +330,8 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
                 failures.append(f"Missing Result fork: {row['id']}; check fork support and rebuild the dedicated Result diode")
             elif row['status'] == 'wrong_cursor_offset':
                 failures.append(f"Missing opener: {row['id']} is at offset {row.get('cursor_offset')}; recompile the opener at offset 0")
+            elif row['status'] == 'missing_guard_positive':
+                failures.append(f"No held-out positive support for opener {row['id']}; recapture this opener in a guard world")
             else:
                 failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):

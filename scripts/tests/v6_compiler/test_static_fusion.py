@@ -128,6 +128,17 @@ def _build_contaminated_layer_fixture(
 
 
 class StaticFusionTests(unittest.TestCase):
+    def test_source_slot_overlap_and_absent_off_bank_rows_fail_closed(self):
+        read = 'ModePayload:Read'
+        weights = dict(slot_lo=8, slot_hi=9, w_gate=[[0.]], w_up=[[0.]], w_down=[[0.]])
+        manifest = dict(base_intermediate_size=8, widened_slots=2, banks={read: {'0': [weights]}})
+        tensors = {'activations.0': torch.ones(2, 1)}
+        with self.assertRaisesRegex(ValueError, 'Permanent static and dynamic slots overlap on layer 0'):
+            fuse_banks_into_static_manifest(dict(manifest, permanent_static={'0': [weights]}), tensors, [read, 'Base'])
+        weights.update(w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        with self.assertRaisesRegex(ValueError, 'no off-bank rows for ModePayload:Read on layer 0'):
+            fuse_banks_into_static_manifest(manifest, tensors, [read, read])
+
     def test_packed_capacity_uses_worker_limit_not_dynamic_bank_maximum(self):
         for width in (64, 65, 66):
             entry = dict(slot_lo=8, slot_hi=8 + width, w_gate=[[0.]] * width, w_up=[[0.]] * width, w_down=[[0.] * width])

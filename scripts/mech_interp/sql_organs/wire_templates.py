@@ -8,6 +8,7 @@ from mech_interp.fisher_compiler.capture import _is_post_think_capture
 PRE_THINK_WIRE_STYLE = "pre_think_with_plan"
 POST_THINK_WIRE_STYLE = "post_think_direct"
 POST_THINK_SHORT_THOUGHT = "Check current state."
+QWEN_STOP_MARKERS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>')
 
 CAL_JOIN_SYNTH_SCHEMAS = (
     ("kiln_batches", "pyro_readings", "batch_no", "soak_deg", "lot_tag"),
@@ -32,15 +33,18 @@ def resolve_qwen_wire_style(*, wire_style=None, model_id=None, meta=None):
     return PRE_THINK_WIRE_STYLE
 
 
+def valid_warm_thought(text):
+    return isinstance(text, str) and bool(text.strip()) and not any(
+        marker in text.lower() for marker in (*QWEN_STOP_MARKERS, '<think', '</think', '\0'))
+
+
 def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought=POST_THINK_SHORT_THOUGHT, cold=False):
     style = resolve_qwen_wire_style(wire_style=wire_style)
     if style == PRE_THINK_WIRE_STYLE:
         return "<|im_start|>assistant\n<think>\n[MODE:"
     if cold:
         return "<|im_start|>assistant\n<think>\n\n</think>\n[MODE:"
-    if not isinstance(short_thought, str) or not short_thought.strip() or any(
-        bad in short_thought.lower() for bad in ("<|im_end|>", "<think", "</think", "\0")
-    ):
+    if not valid_warm_thought(short_thought):
         raise ValueError("invalid synthetic short_thought for PostThinkDirect router prefill")
     body = short_thought if short_thought.endswith("\n") else short_thought + "\n"
     return f"<|im_start|>assistant\n<think>\n{body}</think>\n[MODE:"

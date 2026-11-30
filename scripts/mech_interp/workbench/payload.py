@@ -107,11 +107,20 @@ def compute_payload_and_plan_cursor_silence(
                 int(r_w) for r_w in ob_w.get("positive_prompt_indices", [])
             )
 
-    for bname, b_obs in sorted(obs_by_bank.items()):
-        raw_ents = sorted(
-            ((banks.get(bname) or {}).get(str(target_layer)) or []),
+    entries_by_bank = {}
+    for bname, layer_map in banks.items():
+        if not bname.startswith(('ModePayload:', 'ModePlan:')):
+            continue
+        entries_by_bank[bname] = sorted(
+            ((layer_map or {}).get(str(target_layer)) or []),
             key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"])),
         )
+        for entry in entries_by_bank[bname]:
+            offset = entry.get('cursor_offset')
+            if offset is not None and type(offset) is not int:
+                raise ValueError(f"{bname} {entry.get('obligation_id')} slot {entry['slot_lo']}: cursor_offset must be an integer, got {offset!r}")
+    for bname, b_obs in sorted(obs_by_bank.items()):
+        raw_ents = entries_by_bank.get(bname, [])
         if not raw_ents:
             continue
         for ob in b_obs:
@@ -122,8 +131,8 @@ def compute_payload_and_plan_cursor_silence(
             for ent in grp_ents:
                 key_s = (int(ent["slot_lo"]), int(ent["slot_hi"]))
                 claimed_slots_by_bank.setdefault(bname, set()).add(key_s)
-            p_rows = [r for r in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("positive_prompt_indices", []))
-            n_rows_ob = [r for r in ob.get("negative_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("negative_prompt_indices", []))
+            p_rows = [r for r in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs]
+            n_rows_ob = [r for r in ob.get("negative_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs]
             if oid_str.startswith("payload_write_opener_") or oid_str == "plan_probe_post_catalog":
                 s0_exclude = step0_cursor_rows_by_bank.get(bname, set())
                 n_int_only = [r for r in n_rows_ob if r not in s0_exclude]
@@ -138,6 +147,7 @@ def compute_payload_and_plan_cursor_silence(
                     "id": oid_str,
                     "bank": bname,
                     "cursor_offset": offset,
+                    "positive_rows_checked": len(p_rows),
                     "status": "compiled",
                     "pos_gate_min": pg,
                     "interior_neg_gate_max": ng,
@@ -148,13 +158,7 @@ def compute_payload_and_plan_cursor_silence(
     # Audit unclaimed step-0 / Result pos=2 bank entries via capture_row_banks runs
     has_result_diode = False
     has_abstain_step0 = False
-    for bname, layer_map in sorted(banks.items()):
-        if bname in ("OrientTrunk", "Base") or bname.startswith("Prefill:"):
-            continue
-        raw_ents = sorted(
-            (layer_map.get(str(target_layer)) or []),
-            key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"])),
-        )
+    for bname, raw_ents in sorted(entries_by_bank.items()):
         claimed = claimed_slots_by_bank.get(bname, set())
         unclaimed = [e for e in raw_ents if (int(e["slot_lo"]), int(e["slot_hi"])) not in claimed]
         unclaimed_groups = _group_wdown_runs(unclaimed)
@@ -210,6 +214,7 @@ def compute_payload_and_plan_cursor_silence(
                 audit_rows.append({
                     "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
                     'cursor_offset': grp_ents[0].get('cursor_offset'),
+                    'positive_rows_checked': len(p_s0),
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,

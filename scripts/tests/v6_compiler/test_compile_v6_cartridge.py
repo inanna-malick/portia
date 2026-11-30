@@ -169,10 +169,10 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         e_read_18 = _make_diode_entry(base_m, d, 5, amp=0.05)
         e_read_18["w_gate"][0][4] = e_read_18["w_gate"][1][4] = -8.0
 
-        x_supp_18 = torch.zeros((10, d), dtype=torch.float32)
-        supp_banks = ["Prefill:ToolObs"] * 5 + ["ModePayload:Read"] * 5
+        x_supp_18 = torch.zeros((11, d), dtype=torch.float32)
+        supp_banks = ["Prefill:ToolObs"] * 5 + ["ModePayload:Read"] * 5 + ['Base']
         x_supp_18[:5, 4] = 2.0
-        x_supp_18[5:, 5] = 2.0
+        x_supp_18[5:10, 5] = 2.0
 
         manifest = {
             "base_intermediate_size": base_m,
@@ -187,13 +187,15 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         }
         tensors = {"activations.15": x_cap_15, "activations.22": x_cap_22}
         mixed = dict(tensors, **{'activations.18': torch.zeros_like(x_cap_15)})
-        self.assertEqual(compiler._supplemental_fusion_layers(manifest, mixed, row_banks), [18])
+        close = compiler.SupplementalFusionRows(['Base'], torch.zeros(1, d), (0,))
+        extra = {'15': close, '18': compiler.SupplementalFusionRows(supp_banks, x_supp_18, (10,)), '22': close}
+        self.assertEqual(compiler._supplemental_fusion_layers(manifest, mixed), [15, 18, 22])
         with patch.object(compiler, 'fuse_banks_into_static_manifest', wraps=compiler.fuse_banks_into_static_manifest) as fit:
-            fuse_v6_manifest_two_tier(manifest, mixed, row_banks, {'18': (supp_banks, x_supp_18)})
+            fuse_v6_manifest_two_tier(manifest, mixed, row_banks, extra)
         layer_call, = [call for call in fit.call_args_list if '18' in call.args[0]['permanent_static']]
         self.assertEqual(layer_call.args[2], row_banks + supp_banks)
         torch.testing.assert_close(layer_call.args[1]['activations.18'].cpu(), torch.cat((mixed['activations.18'], x_supp_18)))
-        fused = fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {"18": (supp_banks, x_supp_18)})
+        fused = fuse_v6_manifest_two_tier(manifest, tensors, row_banks, extra)
         stat = fused["static_manifest"]
         self.assertEqual(stat["banks"], {})
         self.assertEqual(sorted(stat["permanent_static"], key=int), ["15", "18", "22"])
@@ -201,21 +203,35 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertFalse(stat['header']['bf16_guard_receipt']['unhooked_forward_verified'])
         for absent_header in ({}, {'header': None}):
             source = {key: value for key, value in manifest.items() if key != 'header'} | absent_header
-            result = fuse_v6_manifest_two_tier(source, tensors, row_banks, {'18': (supp_banks, x_supp_18)})
+            result = fuse_v6_manifest_two_tier(source, tensors, row_banks, extra)
             self.assertEqual(result['bf16_guard_receipt']['total_columns_checked'], 12)
             self.assertEqual('header' in result['static_manifest'], bool(absent_header))
             self.assertIsNone(result['static_manifest'].get('header'))
         with self.assertRaisesRegex(ValueError, 'supplemental.*18'):
-            fuse_v6_manifest_two_tier(manifest, tensors, row_banks)
+            fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {'15': close, '22': close})
         with self.assertRaisesRegex(ValueError, 'no on-bank rows for ModePayload:Read on layer 18'):
-            fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {'18': (supp_banks[:5], x_supp_18[:5])})
+            fuse_v6_manifest_two_tier(manifest, tensors, row_banks, extra | {'18': compiler.SupplementalFusionRows(
+                ['Prefill:ToolObs', 'Base'], x_supp_18[[0, 10]], (1,))})
         self.assertLessEqual(fused["max_cross_bank_leak_l2_f32"], 0.03)
         self.assertLessEqual(fused["max_bisimulation_error_l2_bf16"], 0.08)
         # Verify disjoint slot packing on layer 18 and layer 22
         l18 = stat["permanent_static"]["18"]
         self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in l18], [(16, 18), (18, 20), (20, 22)])
-        only_permanent = fuse_v6_manifest_two_tier(dict(manifest, banks={}), tensors, row_banks, {'18': (supp_banks, x_supp_18)})
+        only_permanent = fuse_v6_manifest_two_tier(dict(manifest, banks={}), tensors, row_banks, extra)
         self.assertEqual(only_permanent['bf16_guard_receipt']['total_columns_checked'], 2)
+
+    def test_capture_with_all_banks_still_requires_sql_detach(self):
+        read = 'ModePayload:Read'
+        unit = dict(slot_lo=8, slot_hi=9, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        manifest = dict(base_intermediate_size=8, widened_slots=2, banks={read: {'0': [unit]}})
+        tensors = {'activations.0': torch.tensor([[1.], [0.]])}
+        labels = [read, 'Base']
+        with self.assertRaisesRegex(ValueError, 'supplemental fusion rows for layer 0'):
+            fuse_v6_manifest_two_tier(manifest, tensors, labels)
+        with self.assertRaisesRegex(ValueError, 'SQL detach boundary on layer 0'):
+            fuse_v6_manifest_two_tier(manifest, tensors, labels, {'0': compiler.SupplementalFusionRows(['Base'], torch.zeros(1, 1), ())})
+        with self.assertRaisesRegex(ValueError, 'Cross-bank f32 leak|Deployed bf16 bisimulation error'):
+            fuse_v6_manifest_two_tier(manifest, tensors, labels, {'0': compiler.SupplementalFusionRows(['Base'], torch.ones(1, 1), (0,))})
 
     def test_v6_9b_scale_config_and_postthink_supplemental_capture_without_modeplan(self) -> None:
         self.assertIn("9b", _SCALE_CONFIGS)
@@ -300,7 +316,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         }
         supp = _capture_supplemental_bank_rows(model, tokenizer, manifest, [26, 29])
         self.assertEqual(sorted(supp.keys()), ["26", "29"])
-        labels_26, act_26 = supp["26"]
+        labels_26, act_26 = supp['26'].labels, supp['26'].activations
         self.assertEqual(len(labels_26), int(act_26.shape[0]))
         self.assertFalse(any(lbl.startswith("ModePlan:") for lbl in labels_26))
         self.assertTrue({"Prefill:ToolObs", "Base", "OrientTrunk", "ModePayload:Read"} <= set(labels_26))
@@ -359,6 +375,10 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             compiler.fuse_banks_into_static_manifest(read_manifest, {'activations.26': collision}, labels_26)
         base = captured_ids('Base')
         self.assertEqual(sum(base[index:index + len(close)] == close for index in range(len(base))), n_closes)
+        self.assertEqual(len(supp['26'].sql_detach_rows), n_closes)
+        for index in supp['26'].sql_detach_rows:
+            self.assertEqual(labels_26[index], 'Base')
+            self.assertEqual(round(float(act_26[index, 0]) * 65536), close[0])
         cursor = encode('\n[MODE:')
         self.assertEqual(len(cursor), 1)
         self.assertEqual(captured_ids('OrientTrunk'), expected_routes)
