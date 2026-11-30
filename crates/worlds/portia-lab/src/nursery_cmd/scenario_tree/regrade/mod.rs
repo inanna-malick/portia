@@ -309,6 +309,7 @@ pub fn regrade_report_with_bank(
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
         for (index, rec) in ep.nodes.iter_mut().enumerate() {
+            rec.schema_archetype = rec.classic_archetype();
             if let NodeEvalVerdict::Failed { failure } = &rec.verdict {
                 if let Some(mut pkt) = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id)).cloned() {
                     pkt.failure = failure.clone();

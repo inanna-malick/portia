@@ -290,7 +290,9 @@ pub struct ScenarioNodeReceipt {
     pub act: portia_nursery::procedural_sql::NurseryAct,
     #[serde(default)]
     pub difficulty_tier: EvalDifficultyTier,
-    pub schema_archetype: portia_nursery::procedural_sql::SchemaArchetype,
+    /// The classic generator's schema archetype. Operational tasks carry their typed arc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_archetype: Option<SchemaArchetype>,
     pub persona: portia_nursery::procedural_sql::PersonaCard,
     pub modifiers: Vec<portia_nursery::procedural_sql::ModifierCard>,
     pub stance: portia_nursery::procedural_sql::BranchStance,
@@ -323,6 +325,13 @@ pub struct ScenarioNodeReceipt {
 }
 
 impl ScenarioNodeReceipt {
+    fn classic_archetype(&self) -> Option<SchemaArchetype> {
+        match self.task_kind {
+            portia_nursery::BranchTaskKind::Operational { .. } => None,
+            _ => self.schema_archetype,
+        }
+    }
+
     /// True when the node passed deterministic + colleague checks with `ColleagueReaction::Satisfied`
     /// (`0` `ProseFriction`).
     #[must_use]
@@ -414,10 +423,12 @@ impl StratifiedBucketAccumulator {
                 .or_default()
                 .record_receipt(rec, happy);
         }
-        self.by_archetype
-            .entry(rec.schema_archetype)
-            .or_default()
-            .record_receipt(rec, happy);
+        if let Some(archetype) = rec.classic_archetype() {
+            self.by_archetype
+                .entry(archetype)
+                .or_default()
+                .record_receipt(rec, happy);
+        }
         self.by_schema_trait
             .entry(rec.schema_trait.clone())
             .or_default()
@@ -475,7 +486,7 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub by_difficulty_tier: BTreeMap<String, BucketStats>,
     #[serde(default)]
     pub by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_archetype: BTreeMap<SchemaArchetype, BucketStats>,
     pub by_schema_trait: BTreeMap<String, BucketStats>,
     pub by_task_kind: BTreeMap<String, BucketStats>,

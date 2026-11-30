@@ -211,7 +211,12 @@ for line in sys.stdin:
     assert_eq!(rescue_rep.by_depth[&1].passed, 1);
     assert_eq!(rescue_rep.by_depth[&1].unbroken_passed, 0);
 
+    let archetype = rescue_bank.trees[0].schema_archetype;
+    assert_eq!(rescue_rep.by_archetype[&archetype].nodes, 2);
+    assert!(nodes.iter().all(|node| node.schema_archetype == Some(archetype)));
     let md = rescue_rep.render_markdown_appendix();
+    assert!(md.contains("By Schema Archetype"));
+    assert!(md.contains(archetype.slug()));
     assert!(md.contains("Perfect (S-Rank) / Cleared"));
     assert!(md.contains("Unbroken Run"));
     assert!(

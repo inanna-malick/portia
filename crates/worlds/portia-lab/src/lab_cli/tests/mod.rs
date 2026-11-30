@@ -434,13 +434,23 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     assert!(md_a.contains("## 2. Overall & By-Depth Pass Rate"));
     assert!(md_a.contains("## 3. Breakdown by Task Kind"));
     assert!(md_a.contains("By Roguelite Act (`Early Game | Main Game | X-Hard`)"));
-    assert!(md_a.contains(
-        "By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"
-    ));
+    assert!(md_a.contains("| Standard | dispatch_watermark |"));
+    assert!(!md_a.contains("By Schema Archetype"));
 
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
     assert_eq!(json["schema_version"], "portia-nursery-report-v3");
+    assert!(json.get("by_archetype").is_none());
+    let mut historical = json;
+    historical["by_archetype"] = serde_json::json!({"canonical_app": historical["overall"]});
+    for episode in historical["episodes"].as_array_mut().unwrap() {
+        for room in episode["nodes"].as_array_mut().unwrap() {
+            assert!(room.get("schema_archetype").is_none());
+            room["schema_archetype"] = "canonical_app".into();
+        }
+    }
+    let historical: crate::ProceduralTreeSweepReport = serde_json::from_value(historical).unwrap();
+    assert_eq!(historical.render_markdown_appendix(), md_a);
 }
 
 #[test]
@@ -490,7 +500,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter, NurseryActTier,
         ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     };
-    use portia_nursery::procedural_sql::{WorldPartition, XHardFlavor};
+    use portia_nursery::procedural_sql::{ArcTemplate, BranchTaskKind, WorldPartition, XHardFlavor};
 
     for (raw, expected) in [
         ("early", NurseryActFilter::Early),
@@ -533,7 +543,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(total_eval_nodes, 216);
 
     // 2. `--load-bank-json ... --self-check` runs the full 216-node portfolio and populates
-    //    `by_act`, `by_act_flavor`, `by_archetype`, and Markdown tables:
+    //    the observed act, flavor and operational-family score tables.
     let load_eval_cli = LabCli::try_parse_from([
         "portia-lab",
         "nursery",
@@ -561,20 +571,39 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(eval_rep.by_act[&NurseryActTier::XHard].nodes, 108);
     assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::CursedEnterprise].nodes, 54);
     assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::MechanicalDungeon].nodes, 54);
-    assert_eq!(eval_rep.structural_scores.as_ref().unwrap().operational.as_ref().unwrap().standard.as_ref().unwrap().by_family.len(), 6);
-    assert!(eval_rep
-        .episodes
-        .iter()
-        .flat_map(|ep| &ep.nodes)
-        .all(|n| !n.act.slug().is_empty()
-            && !n.schema_archetype.slug().is_empty()
-            && !n.persona.slug().is_empty()));
+    let standard = eval_rep
+        .structural_scores.as_ref().unwrap()
+        .operational.as_ref().unwrap()
+        .standard.as_ref().unwrap();
+    assert_eq!(standard.by_family.len(), ArcTemplate::REPORTED.len());
+    assert!(eval_rep.by_archetype.is_empty());
+    let inventory = &eval_rep.bank_identity.as_ref().unwrap().bank_inventory;
+    for episode in &eval_rep.episodes {
+        let family = inventory[&episode.tree_id].family.unwrap();
+        for node in &episode.nodes {
+            assert_eq!(node.schema_archetype, None);
+            assert!(
+                matches!(node.task_kind, BranchTaskKind::Operational { arc, .. } if arc == family)
+            );
+            assert!(!node.act.slug().is_empty() && !node.persona.slug().is_empty());
+        }
+    }
 
     let md = std::fs::read_to_string(&eval_md_path).unwrap();
     assert!(md.contains("Early Game (`early_game`)"));
     assert!(md.contains("Main Game (`main_game`)"));
     assert!(md.contains("X-Hard (`xhard`)"));
-    assert!(md.contains("CanonicalApp (`canonical_app`)"));
+    assert!(!md.contains("By Schema Archetype"));
+    for family in ArcTemplate::REPORTED {
+        let counts = &standard.by_family[&family];
+        for (population, expected) in [(&counts.rooms, 36), (&counts.unbroken_worlds, 12)] {
+            assert_eq!(population.passed, expected);
+            assert_eq!(population.fully_observed, expected);
+            assert_eq!(population.available, expected);
+        }
+        let row = format!("| Standard | {} | 36 / 36 | 12 / 12 | 12 / 12 | 0 |", family.slug());
+        assert!(md.contains(&row), "missing family row {row}");
+    }
 
     // 3. Filtering `--load-bank-json` with `--act xhard` selects strictly the 108 XHard nodes:
     let xhard_slice_cli = LabCli::try_parse_from([

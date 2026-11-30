@@ -158,6 +158,7 @@ pub(crate) fn render_archived_appendix(raw: &str) -> anyhow::Result<String> {
         serde_json::from_str(raw)?;
     Ok(report.render_appendix(
         false,
+        &report.by_archetype,
         report
             .episodes
             .iter()
@@ -182,7 +183,16 @@ impl ProceduralTreeSweepReport {
         let mut unbroken_cnt = 0usize;
         let mut live_after_rescue_cnt = 0usize;
         let mut rescued_here_cnt = 0usize;
+        // Older v3 reports counted a default archetype for operational rooms.
+        // Compute the classic-only table from the typed receipts, including mixed sweeps.
+        let mut archetypes = BTreeMap::<SchemaArchetype, BucketStats>::new();
         for node in self.episodes.iter().flat_map(|ep| &ep.nodes) {
+            if let Some(archetype) = node.classic_archetype() {
+                archetypes
+                    .entry(archetype)
+                    .or_default()
+                    .record_receipt(node, node.is_colleague_satisfied());
+            }
             match node.lineage {
                 LineageContinuity::Unbroken => unbroken_cnt += 1,
                 LineageContinuity::LiveAfterAncestorRescue | LineageContinuity::BrokenAncestor => {
@@ -193,6 +203,7 @@ impl ProceduralTreeSweepReport {
         }
         self.render_appendix(
             true,
+            &archetypes,
             true,
             Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt)),
             |node| node.verdict.is_pass() && node.lineage.unbroken(),
@@ -224,6 +235,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
     fn render_appendix(
         &self,
         colleague_recorded: bool,
+        archetypes: &BTreeMap<SchemaArchetype, BucketStats>,
         lineage_recorded: bool,
         lineage_counts: Option<(usize, usize, usize)>,
         passed_unbroken: impl Fn(&N) -> bool,
@@ -493,7 +505,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         }
 
         // Optional: By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)
-        if !self.by_archetype.is_empty() {
+        if !archetypes.is_empty() {
             let _ = writeln!(
                 out,
                 "## {next_sec}. By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"
@@ -505,7 +517,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 "| Schema Archetype | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
-            for (&arch, stats) in &self.by_archetype {
+            for (&arch, stats) in archetypes {
                 write_display_bucket_row(
                     &mut out,
                     format_archetype_display_label(arch),
@@ -520,13 +532,13 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         // By schema stress trait
         let _ = writeln!(
             out,
-            "## {next_sec}. Breakdown by Procedural Schema Stress Vector"
+            "## {next_sec}. Breakdown by Physical Schema Trait"
         );
         next_sec += 1;
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Schema Trait (`pk__quoting__numeric__topology__tables_cols_rows`) | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Physical schema trait | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut traits: Vec<(&String, &BucketStats)> = self.by_schema_trait.iter().collect();
