@@ -106,6 +106,8 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         capture_scope: None,
+        sibling_pairs: None,
+        oracle_decisions: Vec::new(),
         activations_safetensors: None,
         activations_safetensors_sha256: None,
         activations,
@@ -410,4 +412,185 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
         &dir.path().join("unused2.json"),
     )
     .is_err());
+}
+
+/// Run against an unchanged nursery JSON and its adjacent production sidecar.
+#[test]
+#[ignore = "requires a recorded diagnostic oracle capture in PORTIA_TEST_MATCHED_CAPTURE"]
+fn recorded_diagnostic_capture_hydrates_signed_lanes_without_becoming_publishable() {
+    use portia_compiler::cartridge_compile::{
+        compile_cartridge_with_plan_validator, hydrate_and_verify_sql_sidecar,
+    };
+
+    let path = PathBuf::from(std::env::var_os("PORTIA_TEST_MATCHED_CAPTURE").unwrap());
+    let original = std::fs::read(&path).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert!(!raw["sibling_pairs"]["records"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let out = tempfile::tempdir().unwrap();
+    let err = compile_cartridge_with_plan_validator(
+        &path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &out.path().join("manifest.json"),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("diagnostic capture"), "{err:#}");
+    assert!(!out.path().join("manifest.json").exists());
+    let mut spec: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
+    let receipt = hydrate_and_verify_sql_sidecar(&mut spec, &path, None)
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "Verified {} decisions, {} matched pairs on {} layers. Raw {} logical {}",
+        raw["oracle_decisions"].as_array().unwrap().len(),
+        raw["sibling_pairs"]["records"].as_array().unwrap().len(),
+        spec.activations.len(),
+        receipt.raw_safetensors_sha256,
+        receipt.logical_capture_sha256
+    );
+}
+
+#[test]
+fn verified_router_lanes_compile_and_bind_both_signs_to_raw_source_rows() {
+    use portia_compiler::cartridge_compile::{
+        compute_canonical_capture_sha256, hydrate_and_verify_sql_sidecar,
+    };
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    let sidecar = dir.path().join("lanes.safetensors");
+    let mut spec = build_sql_spec_fixture();
+    let mut matrices = BTreeMap::new();
+    // Supervision indices can be deduplicated. The lane always refers to the
+    // raw decision, even when a different row is its canonical positive.
+    for (layer, rows) in std::mem::take(&mut spec.activations) {
+        matrices.insert(
+            format!("sibling_pairs.post_pos_mean.{layer}"),
+            vec![rows[0].clone()],
+        );
+        matrices.insert(
+            format!("sibling_pairs.post_neg_mean.{layer}"),
+            vec![rows[2].clone()],
+        );
+        matrices.insert(format!("activations.{layer}"), rows);
+    }
+    for (layer, rows) in spec.residuals.take().unwrap() {
+        matrices.insert(format!("residuals.{layer}"), rows);
+    }
+    spec.background_activations = None;
+    spec.activations_safetensors = Some(sidecar.file_name().unwrap().into());
+    let mut meta = serde_json::to_value(spec).unwrap();
+    let routes = ["1".repeat(64), "2".repeat(64)];
+    let family = "a".repeat(64);
+    let pair_id = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(&family, &routes)).unwrap())
+    );
+    let warrants = [json!(["Read", null]), json!(["Ask", null])];
+    let arms = [
+        json!({"router_row":0, "world_id":42,"trajectory_id":routes[0],
+        "rule":"R3a_read_after_pragma","warranted":true,"warrant":warrants[0]}),
+        json!({"router_row":2, "world_id":42,"trajectory_id":routes[1],
+        "rule":"R6_ask_ambiguous_candidates","warranted":true,"warrant":warrants[1]}),
+    ];
+    let mut decisions = arms.clone();
+    for (i, decision) in decisions.iter_mut().enumerate() {
+        decision["expected_mode"] = warrants[i][0].clone();
+        decision["positive_router_row"] = json!(i * 2 + 1);
+    }
+    meta["oracle_decisions"] = json!(decisions);
+    meta["capture_row_banks"] = json!(vec!["OrientTrunk"; 8]);
+    meta["row_trajectory_ids"] = json!(vec![42; 8]);
+    meta["sibling_pairs"] = json!({"records":[{"pair_id":pair_id,"family_id":family,
+        "trajectories":routes,"original_arms":arms,"warrants":warrants}],"router_rows":[[0,2]],"world_ids":[42]});
+    let write = |tensors: &BTreeMap<String, Vec<Vec<f64>>>| {
+        write_f64_row_matrices_sidecar(
+            &sidecar,
+            &tensors
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_slice()))
+                .collect(),
+        )
+        .unwrap();
+    };
+    let hydrate = |value: &Value| -> anyhow::Result<_> {
+        let mut parsed: CompileCartridgeInputSpec = serde_json::from_value(value.clone())?;
+        let receipt = hydrate_and_verify_sql_sidecar(&mut parsed, &capture, None)?.unwrap();
+        Ok((receipt, compute_canonical_capture_sha256(&mut parsed)?))
+    };
+    write(&matrices);
+    let (binding, canonical) = hydrate(&meta).unwrap();
+    std::fs::write(&capture, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let (manifest, _) = compile_cartridge(
+        &capture,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &dir.path().join("manifest.json"),
+    )
+    .unwrap();
+    assert!(!manifest.banks.is_empty());
+
+    for (pointer, value) in [
+        ("/sibling_pairs/router_rows/0/0", json!(1)),
+        (
+            "/sibling_pairs/records/0/original_arms/1/router_row",
+            json!(3),
+        ),
+        ("/sibling_pairs/records/0/warrants/1", json!(["Read", null])),
+        ("/sibling_pairs/records/0/pair_id", json!("wrong")),
+        ("/oracle_decisions/1/warranted", json!(false)),
+        ("/capture_row_banks/2", json!("ModePayload:Ask")),
+        ("/row_trajectory_ids/2", json!(41)),
+        ("/sibling_pairs/world_ids", json!([])),
+        ("/sibling_pairs", Value::Null),
+    ] {
+        let mut wrong = meta.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        assert!(hydrate(&wrong).is_err(), "{pointer}");
+    }
+    for (sign, source) in [("pos", 0), ("neg", 2)] {
+        let key = format!("sibling_pairs.post_{sign}_mean.18");
+        let mut changed = matrices.clone();
+        changed.get_mut(&key).unwrap()[0][0] += 0.25;
+        write(&changed);
+        assert!(hydrate(&meta)
+            .unwrap_err()
+            .to_string()
+            .contains("raw activation row"));
+        changed.get_mut("activations.18").unwrap()[source][0] += 0.25;
+        write(&changed);
+        let (changed_binding, changed_capture) = hydrate(&meta).unwrap();
+        assert_ne!(
+            changed_binding.raw_safetensors_sha256,
+            binding.raw_safetensors_sha256
+        );
+        assert_ne!(
+            changed_binding.logical_capture_sha256,
+            binding.logical_capture_sha256
+        );
+        assert_ne!(changed_capture, canonical);
+        let mut incomplete = matrices.clone();
+        let rows = incomplete.remove(&key).unwrap();
+        write(&incomplete);
+        assert!(hydrate(&meta).is_err());
+        incomplete.insert(format!("sibling_pairs.post_{sign}_mean.018"), rows.clone());
+        write(&incomplete);
+        assert!(hydrate(&meta)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid layer suffix"));
+        incomplete.remove(&format!("sibling_pairs.post_{sign}_mean.018"));
+        incomplete.insert(format!("sibling_pairs.post_{sign}_average.18"), rows);
+        write(&incomplete);
+        assert!(hydrate(&meta)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected tensor key"));
+    }
 }
