@@ -125,3 +125,32 @@ pub(super) fn receiving(
         }
     }
 }
+
+pub(super) fn english_request(
+    model: &crate::procedural_sql::OperationalSqlWorld,
+    beat: StoryBeat,
+) -> Option<String> {
+    if (model.seed >> 8) % 2 == 0 || beat == StoryBeat::Resolution {
+        return None;
+    }
+    match model.state.projection {
+        DbProjectionOp::Dispatch { .. } => {
+            let tag = Tracer::from_world(model).tag;
+            Some(match beat {
+                StoryBeat::Opening => format!("I'm picking up the dispatch handover for Hub {tag}. How many carrier runs did we schedule on the shift 7 roster?"),
+                StoryBeat::Complication => format!("Looking back at that roster for Hub {tag}, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners."),
+                StoryBeat::Resolution => return None,
+            })
+        }
+        DbProjectionOp::Receiving { .. } => {
+            let t = Tracer::from_world(model);
+            let (tag, receipt) = (t.tag, t.receipt_a());
+            Some(match beat {
+                StoryBeat::Opening => format!("Could you give me the closing figures for PAL-{tag} at Bay {tag}? For shift 7 I need the pallet receipt count and the total units received."),
+                StoryBeat::Complication => format!("Before we retry receipt {receipt}, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."),
+                StoryBeat::Resolution => return None,
+            })
+        }
+        _ => None,
+    }
+}

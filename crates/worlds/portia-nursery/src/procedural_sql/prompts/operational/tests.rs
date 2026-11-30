@@ -399,6 +399,8 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
     let mut revisions = BTreeSet::new();
     for tree in bank {
         let family = match tree.world.operational().unwrap().state.projection {
+            DbProjectionOp::Dispatch { .. } => "dispatch",
+            DbProjectionOp::Receiving { .. } => "receiving",
             DbProjectionOp::Billing { .. } => "billing",
             DbProjectionOp::Cohort { .. } => "jobs",
             DbProjectionOp::CohortRollup { .. } => "audience",
@@ -421,7 +423,7 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
             }
         }
     }
-    assert_eq!(surfaces.len(), 30);
+    assert_eq!(surfaces.len(), 42);
     for (case, variants) in surfaces {
         assert!(variants.len() >= 2, "{case:?} reused a single request");
     }

@@ -103,7 +103,8 @@ pub fn render_operational_request(
     if lang == ScenarioLanguage::English {
         let variant = governance::english_request(model, turn.beat)
             .or_else(|| accounts::english_request(model, turn.beat))
-            .or_else(|| cohorts::english_request(model, turn.beat));
+            .or_else(|| cohorts::english_request(model, turn.beat))
+            .or_else(|| shipping::english_request(model, turn.beat));
         if let Some(variant) = variant {
             user_prompt = variant;
         } else if !ipc {
