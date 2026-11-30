@@ -3,11 +3,13 @@
 
 mod anti_echo;
 mod geometry;
+mod matched_lanes;
 mod qk_vectors;
 mod weights;
 pub mod wire_maps;
 
 pub use anti_echo::DownstreamMlpAntiEchoSpec;
+pub use matched_lanes::{CaptureSiblingPairs, CapturedRouterDecision};
 pub use geometry::{
     default_mean_natural_token_norm, CompilerWeightGeometrySpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
 };

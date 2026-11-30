@@ -78,6 +78,9 @@ pub fn hydrate_and_verify_sql_sidecar(
                 input_json.display()
             );
         }
+        if let Some(pairs) = &spec.sibling_pairs {
+            pairs.validate(spec, &spec.activations, &Default::default())?;
+        }
         canonicalize_capture_matrices_in_place(spec)?;
         return Ok(None);
     };
@@ -145,6 +148,7 @@ pub fn hydrate_and_verify_sql_sidecar(
         };
     receipt.sidecar_rel_path = rel_or_abs.to_string_lossy().into_owned();
 
+    let mut lanes: [LayerMap<Vec<Vec<f64>>>; 2] = Default::default();
     let mut sc_act: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_res: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_bg_layers: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
@@ -154,6 +158,10 @@ pub fn hydrate_and_verify_sql_sidecar(
     for (name, rows) in tensors {
         if name.starts_with("activations.") {
             sc_act.insert(parse_layer_suffix(&name, "activations.", &sidecar_path)?, rows);
+        } else if name.starts_with("sibling_pairs.post_pos_mean.") {
+            lanes[0].insert(parse_layer_suffix(&name, "sibling_pairs.post_pos_mean.", &sidecar_path)?, rows);
+        } else if name.starts_with("sibling_pairs.post_neg_mean.") {
+            lanes[1].insert(parse_layer_suffix(&name, "sibling_pairs.post_neg_mean.", &sidecar_path)?, rows);
         } else if name.starts_with("residuals.") {
             sc_res.insert(parse_layer_suffix(&name, "residuals.", &sidecar_path)?, rows);
         } else if name.starts_with("background_activations.") {
@@ -166,7 +174,7 @@ pub fn hydrate_and_verify_sql_sidecar(
         } else {
             bail!(
                 "unexpected tensor key `{name}` in SQL activation sidecar {} \
-                 (expected `activations.<layer>`, `residuals.<layer>`, `background_activations.<layer>`, or `geometry.*`)",
+                 (expected `activations.<layer>`, `residuals.<layer>`, `background_activations.<layer>`, `sibling_pairs.post_{{pos,neg}}_mean.<layer>`, or `geometry.*`)",
                 sidecar_path.display()
             );
         }
@@ -183,6 +191,12 @@ pub fn hydrate_and_verify_sql_sidecar(
             "activation sidecar {} contains no `activations.<layer>` tensors",
             sidecar_path.display()
         );
+    }
+
+    match &spec.sibling_pairs {
+        Some(pairs) => pairs.validate(spec, &sc_act, &lanes)?,
+        None if lanes.iter().any(|sign| !sign.is_empty()) => bail!("sibling lane tensors require verified pair records"),
+        None => {}
     }
 
     spec.activations = sc_act;

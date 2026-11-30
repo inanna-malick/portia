@@ -163,6 +163,10 @@ pub struct CompileCartridgeInputSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_trajectory_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_pairs: Option<input_specs::CaptureSiblingPairs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_decisions: Vec<input_specs::CapturedRouterDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowered_circuit_plan: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     pub model_family: Option<String>,

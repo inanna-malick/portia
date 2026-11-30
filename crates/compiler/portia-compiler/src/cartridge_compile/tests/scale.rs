@@ -109,6 +109,8 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         capture_scope: None,
+        sibling_pairs: None,
+        oracle_decisions: Vec::new(),
         activations_safetensors: None,
         activations_safetensors_sha256: None,
         activations: BTreeMap::from([(layer_idx, rows)]),
