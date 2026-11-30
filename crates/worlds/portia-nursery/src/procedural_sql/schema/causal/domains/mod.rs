@@ -20,6 +20,7 @@ pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
 pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
     match world.state.projection {
         DbProjectionOp::Billing { .. } => billing::ddl(world),
+        DbProjectionOp::BillingRemittance { .. } => billing::remittance::ddl(world),
         DbProjectionOp::Cohort { .. } => jobs::ddl(world),
         DbProjectionOp::CohortRollup { .. } => audience::ddl(world),
         DbProjectionOp::Rollup { .. } => rollup::ddl(world),
@@ -33,6 +34,7 @@ pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
 pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
     match world.state.projection {
         DbProjectionOp::Billing { retained_history } => billing::seed(world, retained_history),
+        DbProjectionOp::BillingRemittance { allocation } => billing::remittance::seed(world, allocation),
         DbProjectionOp::Cohort { unfinished_jobs } => jobs::seed(world, unfinished_jobs),
         DbProjectionOp::CohortRollup { window_scoped_cap } => {
             audience::seed(world, window_scoped_cap)
@@ -48,7 +50,7 @@ pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
 
 pub(crate) fn domain_slug(world: &OperationalSqlWorld) -> String {
     let family = match world.state.projection {
-        DbProjectionOp::Billing { .. } => billing::names(world).account[0],
+        DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => billing::names(world).account[0],
         DbProjectionOp::Cohort { .. } => jobs::names(world).release[0],
         DbProjectionOp::CohortRollup { .. } => audience::names(world).window[0],
         DbProjectionOp::Rollup { .. } => rollup::names(world).group[0],

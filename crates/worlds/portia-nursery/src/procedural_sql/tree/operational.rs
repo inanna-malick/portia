@@ -80,7 +80,7 @@ fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> 
     }
 }
 
-pub(super) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
+pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
     let turn = node.scenario.as_ref().context("missing operational turn")?;
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
@@ -201,6 +201,9 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         world, branch_factor, max_depth: 3, nodes,
     };
     super::calibration::append_operational_training_branches(&mut tree)?;
+    if matches!(tree.world.causal_state().map(|s| s.projection),Some(DbProjectionOp::BillingRemittance { .. })) {
+        crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
+    }
     tree.validate_topology()?;
     Ok(tree)
 }
@@ -227,6 +230,19 @@ pub fn calibration_schema_disclosure_pair(
     let projections = [OnStatement, InAccountDirectory]
         .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient });
     calibration_pair_for_projections(channel, seed, episode_index, operational_rows, projections)
+}
+
+/// Three remittance allocations for the same customer, reference, statements and physical fold.
+pub fn calibration_candidate_cardinality_triplet(
+    channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 3]> {
+    use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
+    let tree = |offset: usize, allocation| {
+        let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
+        let state = CausalWorldState { projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
+        try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
+    };
+    Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
 }
 
 /// Paired calibration trees for the same shift with and without an observed miss.

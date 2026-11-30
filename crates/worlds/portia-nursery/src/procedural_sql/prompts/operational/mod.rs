@@ -80,6 +80,7 @@ pub fn render_operational_request(
             lang,
             &mut anchors,
         ),
+        DbProjectionOp::BillingRemittance { .. } => accounts::billing(model, turn.beat, true, lang, &mut anchors),
         DbProjectionOp::Billing { retained_history } => {
             accounts::billing(model, turn.beat, retained_history, lang, &mut anchors)
         }

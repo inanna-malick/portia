@@ -134,7 +134,7 @@ impl OperationalSqlWorld {
                 tracers::seed_sql(self),
                 tracers::domain_slug(self),
             ),
-            DbProjectionOp::Billing { .. }
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. }
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
@@ -241,7 +241,7 @@ impl ProceduralSqlWorld {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
                 causal::tracers::verify_witnesses(world)
             }
-            DbProjectionOp::Billing { .. }
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. }
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }

@@ -270,6 +270,12 @@ fn build_verified_outcome_fact(
         } => {
             use crate::procedural_sql::CalibrationExercise;
             let blocker = match node.scenario.as_ref().and_then(|turn| turn.calibration_exercise) {
+                Some(CalibrationExercise::LocateRemittance { reference }) => {
+                    anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "remittance has matching statements");
+                    let model = world.operational().context("missing billing world")?;
+                    let account = crate::procedural_sql::schema::causal::domains::billing::names(model).focal;
+                    ColleagueBlockerFact::TargetRecordMissing { target_key: vec![SqlScalar::Text(account), SqlScalar::Int(reference)] }
+                }
                 Some(CalibrationExercise::MissingRecord { target_key }) => {
                     anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "missing record exists");
                     ColleagueBlockerFact::TargetRecordMissing { target_key: vec![SqlScalar::Int(target_key)] }
