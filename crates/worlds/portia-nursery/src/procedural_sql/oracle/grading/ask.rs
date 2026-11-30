@@ -73,7 +73,9 @@ fn different_answers(db: &SqlxMultiDbBackend, conflict: &DisclosedColumnConflict
             && col.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(column))) { return false; }
         let Ok(read) = db.query_readonly(sql, portia_sql::SqlExecutionBudget::default().into(), None) else { return false; };
         if read.limit_hit.is_some() { return false; }
-        let mut rows = read.rows;
+        let Ok(mut rows) = read.rows.into_iter().map(|r|
+            r.into_iter().map(SqlScalar::try_from).collect::<Result<Vec<_>, _>>()
+        ).collect::<Result<Vec<_>, _>>() else { return false; };
         rows.sort();
         answers.push(rows);
     }
