@@ -3,7 +3,7 @@ use crate::procedural_sql::schema::causal::domains::jobs::names;
 
 pub(super) fn node(w:&OperationalSqlWorld, unfinished:bool, beat:StoryBeat, coord:BranchNodeCoord, session:&SessionEnvelope, entering:&NodeWorldState)->ScenarioBranchNode {
     let b=names(w);let [d,did,tag,clock]=b.release;let [l,lid]=b.lease;let [r,rid,start,end]=b.run;
-    let k=b.key;let n=b.rows;let scope=&b.scope;let noun=b.noun;let batch=b.batch;
+    let k=b.key;let n=b.rows;let launches=b.launches;let scope=&b.scope;let noun=b.noun;let batch=b.batch;
     let joins=format!("{d} d JOIN {l} l ON l.{did}=d.{did} JOIN {r} r ON r.{lid}=l.{lid}");
     let target=format!("d.{tag}='{scope}'");
     let sql=|cols:&str| format!("SELECT {cols} FROM {joins} WHERE {target};");
@@ -41,8 +41,12 @@ pub(super) fn node(w:&OperationalSqlWorld, unfinished:bool, beat:StoryBeat, coor
         mutant(PredicateBoundary::MissingFilter,format!("UPDATE {r} SET {end}={start}+850 WHERE {lid}={k}+2;")),
         mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {start}={start}-240 WHERE {rid}={k}+{n}+1;")),
         mutant(PredicateBoundary::JoinFanout,format!("UPDATE {r} SET {lid}={k}+2 WHERE {rid}={k}+{n}+2;")),
-        mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+30 WHERE {rid}={k}+{n}+100;")),
+        mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+30 WHERE {rid}={k}+{n}+{launches};")),
     ];
+    if beat==StoryBeat::Resolution {
+        let other_duration=if unfinished {120}else{121};
+        turn.mutants.push(mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+{other_duration} WHERE {lid} IN (SELECT {lid} FROM {l} WHERE {did}={k});")));
+    }
     let mut node=ScenarioBranchNode::operational(coord,session,entering,turn,read(answer,&[d,l,r]),request);
     node.ask_reply=Some(reply);node
 }

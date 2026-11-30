@@ -42,6 +42,9 @@ pub(super) fn node(w:&OperationalSqlWorld,window_cap:bool, beat:StoryBeat,coord:
         mutant(PredicateBoundary::MissingFilter,format!("UPDATE {d} SET {count}=76 WHERE {eid}={k}+1 AND {day}='2026-10-30';")),
         mutant(PredicateBoundary::WindowBoundary,format!("INSERT INTO {r} VALUES ({k}+1,{k}+{n}+101);")),
     ];
+    if beat==StoryBeat::Resolution && window_cap {
+        turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,format!("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<20) INSERT INTO {r} SELECT {k}+1,{k}+{n}+150+x FROM seq; UPDATE {d} SET {count}=105 WHERE {eid}={k}+1 AND {day}='2026-10-31';")));
+    }
     let mut node=ScenarioBranchNode::operational(coord,session,entering,turn,read(answer,&tables),request);
     node.ask_reply=Some(reply);node
 }
