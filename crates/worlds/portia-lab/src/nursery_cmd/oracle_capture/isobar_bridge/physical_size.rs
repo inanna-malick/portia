@@ -1,6 +1,8 @@
 //! Measure the SQLite cost of a reproducing world and isolate each removed input.
 use anyhow::{Context, Result};
-use portia_nursery::procedural_sql::{CausalWorldState, ProceduralSqlWorld};
+use portia_nursery::procedural_sql::{CausalWorldState, OperationalAnswerModifier, ProceduralSqlWorld};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use serde::Serialize;
 
 /// Counts come from the physical SQLite catalog and exact base table populations.
@@ -11,11 +13,21 @@ pub(super) struct SqliteSize {
     columns: usize,
     nullable_columns: usize,
     foreign_keys: usize,
+    materialized_state_sha256: [u8; 32],
 }
 
 impl SqliteSize {
     pub(super) fn of(world: &ProceduralSqlWorld) -> Result<Self> {
+        let mut hash = Sha256::new();
+        hash.update(world.ddl_sql());
+        hash.update([0]);
+        hash.update(world.seed_sql());
+        if let Some(commit) = world.operational().and_then(|w| w.modifier_external_commit()) {
+            hash.update([0]);
+            hash.update(commit);
+        }
         let mut size = Self {
+            materialized_state_sha256: hash.finalize().into(),
             physical_rows: world
                 .operational_physical_rows()
                 .context("operational replay lacks exact row counts")?,
@@ -58,6 +70,8 @@ pub(super) struct AxisRestorations {
     nullable_facet: Option<SqliteSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     linked_history: Option<SqliteSize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    answer_modifiers: BTreeMap<OperationalAnswerModifier, SqliteSize>,
 }
 
 pub(super) fn measure_reduction(
@@ -105,6 +119,18 @@ pub(super) fn measure_reduction(
             return Ok(None);
         }
         restorations.linked_history = Some(restored);
+    }
+    for modifier in OperationalAnswerModifier::ALL {
+        if modifier.enabled(original.disturbances) && !modifier.enabled(candidate.disturbances) {
+            let mut state = candidate;
+            modifier.set(&mut state.disturbances, true);
+            let restored = restore(state)?;
+            // Coverage and external postings can change the answer without changing row counts.
+            if !size.no_larger_than(restored) || size.materialized_state_sha256 == restored.materialized_state_sha256 {
+                return Ok(None);
+            }
+            restorations.answer_modifiers.insert(modifier, restored);
+        }
     }
     Ok(Some(restorations))
 }

@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::{CausalWorldState, ModifierCard, OperationalDisturbances};
+use crate::procedural_sql::{CausalWorldState, ModifierCard, OperationalAnswerModifier, OperationalDisturbances};
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -222,6 +222,13 @@ pub fn smallest_reproducing_causal_pair<W, E>(
                 linked_history: true,
                 ..disturbances
             }));
+        }
+        for modifier in OperationalAnswerModifier::ALL {
+            if modifier.enabled(upper.1) && !modifier.enabled(disturbances) {
+                let mut next = disturbances;
+                modifier.set(&mut next, true);
+                queue.push_back((rows, next));
+            }
         }
         ControlFlow::Continue(())
     });

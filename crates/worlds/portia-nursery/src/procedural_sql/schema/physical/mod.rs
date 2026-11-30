@@ -155,6 +155,26 @@ pub(crate) fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> R
 }
 
 impl OperationalSqlWorld {
+    /// External correction committed before the second turn (and shared with shrink measurement).
+    pub fn modifier_external_commit(&self) -> Option<String> {
+        use causal::domains::{rollup, workspace};
+        if !self.state.disturbances.between_turn_drift { return None; }
+        match self.state.projection {
+            DbProjectionOp::Rollup { .. } => {
+                let b = rollup::names(self);
+                let [table, id, _, minutes, ..] = b.item;
+                let target = b.key + b.rows + 2;
+                Some(format!("UPDATE {table} SET {minutes}={minutes}+37 WHERE {id}={target};"))
+            }
+            DbProjectionOp::Workspace { open_invoice: true, .. } => {
+                let b = workspace::names(self);
+                let [table, id, amount, _] = b.bill;
+                let adjustment = workspace::Workspace::migration_adjustment(self);
+                Some(format!("UPDATE {table} SET {amount}={amount}+{adjustment} WHERE {id}={};", b.blocking_bill()))
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn disturbance_sql(&self) -> (String, String) {
         if self.state.disturbances.is_empty() {
             return (String::new(), String::new());
