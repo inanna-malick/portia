@@ -2,9 +2,9 @@
 //! soundness (`!WHERE 1 = 0` & non-matching `COUNT(*)` rekey guard), and `evidence::candidates`.
 use super::*;
 use crate::procedural_sql::{
-    qi, tree::push_synthesized_node, BranchNodeCoord, ClarifyAskKind, DiagnosticReadStyle,
-    NodeWorldState, PkStorageKind, ProceduralWorldSpec, QuotingStyle, ReadSelectShape,
-    RelationalTopology, SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnIntentSpec,
+    qi, ClarifyAskKind,
+    PkStorageKind, ProceduralWorldSpec, QuotingStyle, ReadSelectShape,
+    RelationalTopology, SchemaVisibility, SessionAccessMode, SessionEnvelope,
     WorldPartition,
 };
 
@@ -24,28 +24,7 @@ fn make_room(
     session: SessionEnvelope,
     task: BranchTaskKind,
 ) -> ScenarioBranchNode {
-    let mut nodes = Vec::new();
-    let starting = NodeWorldState::initial(world);
-    push_synthesized_node(
-        world,
-        &mut nodes,
-        BranchNodeCoord {
-            node_id: 0,
-            parent_node_id: None,
-            depth: 0,
-            branch_slot: 0,
-        },
-        session,
-        Vec::new(),
-        &starting,
-        &TurnIntentSpec {
-            task,
-            opening_hint: 0,
-            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            turn_hazards: Vec::new(),
-        },
-    );
-    nodes.pop().unwrap()
+    crate::procedural_sql::oracle::archived_test_rooms::for_case(world, &session, &task)
 }
 
 #[test]

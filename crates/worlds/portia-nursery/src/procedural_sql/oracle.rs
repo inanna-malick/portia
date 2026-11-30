@@ -18,6 +18,8 @@ pub use rubric::{
     ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
 };
+#[cfg(test)]
+mod archived_test_rooms;
 mod grading;
 mod trace;
 mod cluster_evidence;
