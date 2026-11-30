@@ -92,6 +92,7 @@ fn verify_twins(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
                     && same_twin_task(&node.task_kind, &peer.task_kind)
+                    && node.canonical_spec == peer.canonical_spec
                     && (tree.world.operational().is_none()
                         || (node.oracle == peer.oracle
                             && node.transition == peer.transition
@@ -473,6 +474,50 @@ mod tests {
         for path in [&human_path, &ipc_path] {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "previous bank");
         }
+    }
+
+    #[test]
+    fn standard_surface_balances_complete_arcs_and_checks_every_refusal() -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use portia_nursery::procedural_sql::{build_three_act_eval_portfolio, ScenarioLanguage};
+        let source = build_three_act_eval_portfolio(crate::nursery_cmd::DEFAULT_NURSERY_TREE_SEED, None);
+        let mut translated = source.clone();
+        let surface = ScenarioPromptSurface::parse("multilingual", Default::default())?;
+        let mut families: BTreeMap<_, BTreeMap<_, usize>> = BTreeMap::new();
+        let mut totals = BTreeMap::new();
+        let mut refusals = Vec::new();
+        for (index, (en, peer)) in source.iter().zip(&mut translated).enumerate() {
+            let language = surface.tree_language(peer)?;
+            let family = peer.world.operational().unwrap().story_arc();
+            *families.entry(family).or_default().entry(language).or_default() += 1;
+            *totals.entry(language).or_insert(0) += 1;
+            portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
+                peer, InteractionChannel::HumanColleague, language, surface.flavor)?;
+            assert_eq!(peer.nodes.len(), 3);
+            assert!(peer.nodes.iter().all(|n| n.language() == language));
+            for (turn, (a, b)) in en.nodes.iter().zip(&peer.nodes).enumerate() {
+                for (step, (x, y)) in a.reference_steps.iter().zip(&b.reference_steps).enumerate() {
+                    if x.mode == portia_core::Mode::Abstain {
+                        assert_ne!(x.payload, y.payload);
+                        refusals.push((index, turn, step));
+                    }
+                }
+            }
+        }
+        let locales: BTreeSet<_> = ScenarioLanguage::ALL[1..].iter().copied().collect();
+        assert_eq!(families.len(), 6);
+        assert_eq!(totals.keys().copied().collect::<BTreeSet<_>>(), locales);
+        assert!(totals.values().all(|n| (10..=11).contains(n)));
+        for counts in families.values() {
+            assert_eq!(counts.keys().copied().collect::<BTreeSet<_>>(), locales);
+            assert!(counts.values().all(|n| (1..=2).contains(n)));
+        }
+        assert_eq!(refusals.len(), 17);
+        verify_twins(&source, &translated, InteractionChannel::HumanColleague)?;
+        let (tree, turn, step) = refusals[0];
+        translated[tree].nodes[turn].reference_steps[step].payload.push_str(" altered");
+        assert!(verify_twins(&source, &translated, InteractionChannel::HumanColleague).is_err());
+        Ok(())
     }
 
     #[test]
