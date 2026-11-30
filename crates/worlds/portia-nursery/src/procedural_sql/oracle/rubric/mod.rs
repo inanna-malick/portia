@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
-        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true });
+        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true, staging_failure: false });
         let commit_node = tree
             .nodes
             .iter()

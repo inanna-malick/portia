@@ -29,8 +29,8 @@ fn operational_seeds_open_their_physical_database_on_every_entry_point() {
         DbProjectionOp::CohortRollup {
             window_scoped_cap: true,
         },
-        DbProjectionOp::Rollup { retry_fanout: true },
-        DbProjectionOp::Workspace { open_invoice: true },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
     ];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("operational.sqlite");
@@ -133,8 +133,8 @@ fn operational_identifiers_and_text_values_are_partition_disjoint() {
             DbProjectionOp::Billing { retained_history: enabled },
             DbProjectionOp::Cohort { unfinished_jobs: enabled },
             DbProjectionOp::CohortRollup { window_scoped_cap: enabled },
-            DbProjectionOp::Rollup { retry_fanout: enabled },
-            DbProjectionOp::Workspace { open_invoice: enabled },
+            DbProjectionOp::Rollup { retry_fanout: enabled, period_closed: false },
+            DbProjectionOp::Workspace { open_invoice: enabled, staging_failure: false },
         ]);
     }
     for evidence in [ReceiptEvidence::UnlinkedMovement, ReceiptEvidence::LinkedMissing,

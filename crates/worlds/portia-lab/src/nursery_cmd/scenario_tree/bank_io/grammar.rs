@@ -107,9 +107,11 @@ mod tests {
                 DbProjectionOp::CohortRollup {
                     window_scoped_cap: axis,
                 },
-                DbProjectionOp::Rollup { retry_fanout: axis },
-                DbProjectionOp::Workspace { open_invoice: axis },
             ]);
+            for other in [false, true] {
+                projections.push(DbProjectionOp::Rollup { retry_fanout: axis, period_closed: other });
+                projections.push(DbProjectionOp::Workspace { open_invoice: axis, staging_failure: other });
+            }
         }
         let checkpoint = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
             .map(|path| TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path)))

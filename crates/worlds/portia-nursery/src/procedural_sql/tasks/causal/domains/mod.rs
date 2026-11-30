@@ -40,7 +40,7 @@ pub(crate) fn node(
             audience::node(world, window_scoped_cap, beat, coord, session, entering)
         }
         DbProjectionOp::Rollup { .. } => rollup::node(world, beat, coord, session, entering),
-        DbProjectionOp::Workspace { open_invoice } => {
+        DbProjectionOp::Workspace { open_invoice, .. } => {
             workspace::node(world, open_invoice, beat, coord, session, entering)
         }
         DbProjectionOp::WorkspaceDirectory { .. } => workspace::node(world, false, beat, coord, session, entering),

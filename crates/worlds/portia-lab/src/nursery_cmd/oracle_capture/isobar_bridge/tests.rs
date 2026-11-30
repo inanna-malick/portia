@@ -267,7 +267,7 @@ fn dispatch_requires_one_changed_physical_input() {
         assert_eq!(a.differs_on_one_axis(b), valid);
         assert_eq!(b.differs_on_one_axis(a), valid);
     }
-    assert!(!a.differs_on_one_axis(DbProjectionOp::Workspace { open_invoice: true }));
+    assert!(!a.differs_on_one_axis(DbProjectionOp::Workspace { open_invoice: true, staging_failure: false }));
     let cap = DbProjectionOp::CohortRollup {
         window_scoped_cap: false,
     };

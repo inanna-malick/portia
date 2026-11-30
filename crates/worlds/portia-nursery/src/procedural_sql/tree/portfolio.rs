@@ -34,8 +34,8 @@ fn projection(arc: ArcTemplate, replicate: usize) -> DbProjectionOp {
         ArcTemplate::CensoredCohort if (replicate / 2).is_multiple_of(2) =>
             DbProjectionOp::Cohort { unfinished_jobs: on },
         ArcTemplate::CensoredCohort => DbProjectionOp::CohortRollup { window_scoped_cap: on },
-        ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on },
-        ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on },
+        ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on, period_closed: (replicate / 2) % 3 == 2 },
+        ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on, staging_failure: (replicate / 2) % 2 == 1 },
         ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene | ArcTemplate::ExternalTransfer =>
             unreachable!("controls are authored against a concrete physical projection"),
     }

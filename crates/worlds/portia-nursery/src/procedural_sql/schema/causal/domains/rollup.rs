@@ -4,6 +4,7 @@ pub(crate) struct Rollup {
     pub group: [&'static str; 3],
     pub source: [&'static str; 3],
     pub item: [&'static str; 7],
+    pub period: [&'static str; 5],
     pub attempt: [&'static str; 3],
     pub slow: String,
     pub peer: String,
@@ -88,6 +89,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         source,
         item,
         attempt,
+        period: match w.partition {
+            WorldPartition::CalibrationTrain => ["lane_reporting_periods","lane_month","starts_at_utc","ends_at_utc","closed_day"],
+            WorldPartition::HeldOutEval => ["route_statement_windows","billing_month","from_utc","until_utc","locked_on"],
+        },
         slow: format!("{a}-{}", w.seed),
         peer: format!("{b}-{}", w.seed),
         production,
@@ -108,12 +113,15 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [s, sid, origin] = b.source;
     let [i, iid, stamp, mins, status, voided, qa] = b.item;
     let [a, aid, outcome] = b.attempt;
+    let [period, month, from, until, closed] = b.period;
     format!("CREATE TABLE {g} ({gid} INTEGER PRIMARY KEY,{label} TEXT UNIQUE NOT NULL);
 CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{origin} TEXT UNIQUE NOT NULL);
 CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{gid} INTEGER NOT NULL REFERENCES {g}({gid}),{sid} INTEGER NOT NULL REFERENCES {s}({sid}),{stamp} DATETIME NOT NULL,{mins} INTEGER NOT NULL CHECK({mins}>=0),{status} TEXT,{voided} DATE,{qa} INTEGER NOT NULL CHECK({qa} IN(0,1)));
-CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{iid} INTEGER NOT NULL REFERENCES {i}({iid}),{outcome} TEXT NOT NULL);")
+CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{iid} INTEGER NOT NULL REFERENCES {i}({iid}),{outcome} TEXT NOT NULL);
+CREATE TABLE {period} ({gid} INTEGER NOT NULL REFERENCES {g}({gid}),{month} DATE NOT NULL,{from} DATETIME NOT NULL,{until} DATETIME NOT NULL,{closed} DATE,PRIMARY KEY({gid},{month}),CHECK({from}<{until}));
+CREATE TRIGGER protect_{qa} BEFORE UPDATE OF {qa} ON {i} WHEN NEW.{qa}<>OLD.{qa} AND EXISTS (SELECT 1 FROM {period} WHERE {gid}=OLD.{gid} AND OLD.{stamp}>={from} AND OLD.{stamp}<{until} AND {closed} IS NOT NULL) BEGIN SELECT RAISE(ABORT,'reporting period closed'); END;")
 }
-pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
+pub(super) fn seed(w: &OperationalSqlWorld, retries: bool, period_closed: bool) -> String {
     let b = names(w);
     let [g, _, _] = b.group;
     let [s, _, _] = b.source;
@@ -124,15 +132,20 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     let slot = ((w.seed >> 1) & 1) as i64;
     let slow_group = k + slot;
     let peer_group = k + 1 - slot;
+    let [period, ..] = b.period;
+    let (focal_close, peer_close) = if period_closed { ("'2026-11-02'","NULL") } else { ("NULL","'2026-11-02'") };
     let good = b.accepted;
     let unsuccessful = b.unsuccessful;
     let cancel = b.cancelled;
     let m = b.base_minutes;
     // Both logs contain the same number and kinds of receipts. Only the receipt's owner differs.
     // Two background deliveries have no receipt, balancing the two repeated scan entries.
-    let repeated_item = if retries { 1 } else { 7 };
+    let repeated_item = if retries { 6 } else { 7 };
     let retry = format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+{repeated_item},'{good}'),({k}+{n}+31,{k}+{n}+{repeated_item},'{unsuccessful}');");
     format!("INSERT INTO {g} VALUES({slow_group},'{}'),({peer_group},'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
+WITH RECURSIVE history(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM history WHERE x<{n})
+INSERT INTO {period} SELECT {k}+(x%2),date('2026-10-01','-'||x||' months'),strftime('%Y-%m-%dT07:00:00Z','2026-10-01','-'||x||' months'),strftime('%Y-%m-%dT07:00:00Z','2026-10-01','-'||(x-1)||' months'),date('2026-10-02','-'||(x-1)||' months') FROM history;
+INSERT INTO {period} VALUES({slow_group},'2026-10-01','2026-10-01T07:00:00Z','2026-11-01T07:00:00Z',{focal_close}),({peer_group},'2026-10-01','2026-10-01T07:00:00Z','2026-11-01T07:00:00Z',{peer_close});
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+(x%2),{k},'2026-10-20T12:00:00Z',{m}+(x%3),NULL,NULL,0 FROM seq;
 INSERT INTO {i} VALUES
@@ -141,7 +154,7 @@ INSERT INTO {i} VALUES
  ({k}+{n}+3,{slow_group},{k}+1,'2026-11-01T07:00:00Z',9500,NULL,NULL,0),
  ({k}+{n}+4,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9600,'{cancel}',NULL,0),
  ({k}+{n}+5,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9750,NULL,'2026-10-21',0),
- ({k}+{n}+6,{peer_group},{k}+1,'2026-10-20T00:00:00Z',20,NULL,NULL,0),
+ ({k}+{n}+6,{peer_group},{k},'2026-10-20T00:00:00Z',10500,NULL,NULL,0),
  ({k}+{n}+7,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
  ({k}+{n}+8,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
 INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i} WHERE {iid}>{k}+2 OR {iid}>{k}+{n};{retry}",b.slow,b.peer,b.production,b.test)

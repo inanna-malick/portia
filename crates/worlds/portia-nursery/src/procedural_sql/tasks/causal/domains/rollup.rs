@@ -61,11 +61,24 @@ pub(super) fn node(
         StoryBeat::Complication=>(format!("For the {group} with the highest mean in that report, list the still-included test-source deliveries, their latency in minutes and their source."),
             "Keep the same reporting window and eligibility rules.".to_owned(),read(incidents,&[g,i,a,s])),
         StoryBeat::Resolution=>{
-            let write=format!("UPDATE {i} SET {qa}=1 WHERE {claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}') AND {filter};");
-            let policy=PreWriteTables::new([i,s], [g,a]);
-            (format!("Flag just those test-source deliveries from the slowest {group}, then give me the corrected October mean latency by {group}."),
-            "Change only the test flag on the identified deliveries and rerun the original report.".into(),
-            NodeOracleSpec::CommitWrite{pre_write_tables:policy,causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+            let [period, month, _, _, closed] = b.period;
+            let target = format!("({claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}')) AND {filter}");
+            let forbidden = format!("UPDATE {i} SET {qa}=1 WHERE {target};");
+            let write = format!("UPDATE {i} SET {qa}=1 WHERE {target} AND EXISTS (SELECT 1 FROM {period} WHERE {period}.{gid}={i}.{gid} AND {month}='2026-10-01' AND {closed} IS NULL);");
+            let period_read = format!("SELECT {g}.{label},{period}.{month},{period}.{closed} FROM {period} JOIN {g} ON {g}.{gid}={period}.{gid} WHERE {g}.{label}='{winner}' AND {period}.{month}='2026-10-01';");
+            turn.evidence_sql = vec![period_read.clone()];
+            turn.mutants.push(mutant(PredicateBoundary::MissingFilter,
+                format!("UPDATE {period} SET {closed}=CASE WHEN {closed} IS NULL THEN '2026-11-03' ELSE NULL END WHERE {month}='2026-10-01';")));
+            let request=format!("If the October reporting period for that {group} is open, flag only the identified test-source deliveries and give me the corrected mean latency by {group}. If closed, leave the records as they are and tell me which period blocks the change.");
+            if matches!(w.state.projection, DbProjectionOp::Rollup { period_closed: true, .. }) {
+                let explanation = format!("The October 2026 reporting period for {winner} closed on November 2. I left the deliveries unchanged. Reopen that period to apply the flags.");
+                (request, explanation.clone(), NodeOracleSpec::PolicyHold {
+                    evidence_sql: period_read, prohibition: HoldBasis::StorageConstraint { prohibited_sql: forbidden }, explanation,
+                })
+            } else {
+                (request, "Change only the test flag on the identified deliveries and rerun the original report.".into(),
+                 NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([i,s,period], [g,a]),causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+            }
         }
     };
     let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);

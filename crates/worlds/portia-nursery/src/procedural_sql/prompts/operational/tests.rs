@@ -27,8 +27,8 @@ fn projections() -> Vec<DbProjectionOp> {
             DbProjectionOp::CohortRollup {
                 window_scoped_cap: flag,
             },
-            DbProjectionOp::Rollup { retry_fanout: flag },
-            DbProjectionOp::Workspace { open_invoice: flag },
+            DbProjectionOp::Rollup { retry_fanout: flag, period_closed: false },
+            DbProjectionOp::Workspace { open_invoice: flag, staging_failure: false },
         ]);
     }
     projections.extend(

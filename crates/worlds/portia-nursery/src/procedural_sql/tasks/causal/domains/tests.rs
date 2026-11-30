@@ -14,8 +14,8 @@ fn projections(twin: bool) -> [DbProjectionOp; 5] {
         DbProjectionOp::CohortRollup {
             window_scoped_cap: twin,
         },
-        DbProjectionOp::Rollup { retry_fanout: twin },
-        DbProjectionOp::Workspace { open_invoice: twin },
+        DbProjectionOp::Rollup { retry_fanout: twin, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: twin, staging_failure: false },
     ]
 }
 
@@ -175,7 +175,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             let w = world(
                 partition,
                 DbProjectionOp::Rollup {
-                    retry_fanout: retries,
+                    retry_fanout: retries, period_closed: false
                 },
             );
             let db = w.open_in_memory().unwrap();
@@ -211,21 +211,47 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
                     .count(),
                 1
             );
-            assert!(after.iter().all(|r| r[1].as_f64().unwrap() < 50.0));
+            // Counting receipts separately changes the *ranking* when a long peer delivery
+            // has two accepted receipts. A single correlated EXISTS counts each delivery once.
+            let [a, _, outcome] = layout.attempt;
+            let [i, iid, ..] = layout.item;
+            let [g, ..] = layout.group;
+            let NodeOracleSpec::ReadQuery { reference_sql, .. } = room(&w, StoryBeat::Opening).oracle else { unreachable!() };
+            let duplicate = reference_sql.replace(&format!("FROM {i} JOIN {g}"), &format!("FROM {i} JOIN {a} ON {a}.{iid}={i}.{iid} AND {a}.{outcome}='{}' JOIN {g}", layout.accepted));
+            let untouched = w.open_in_memory().unwrap();
+            let naive = read_rows(&untouched, &duplicate);
+            let naive_slow = naive.iter().max_by(|a,b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap())).unwrap();
+            assert_eq!(naive_slow[0], if retries { &layout.peer } else { &layout.slow }.as_str());
+            assert_eq!(after.iter().max_by(|a,b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap())).unwrap()[0], layout.peer);
         }
         for open in [false, true] {
-            let w = world(partition, DbProjectionOp::Workspace { open_invoice: open });
+            let w = world(partition, DbProjectionOp::Workspace { open_invoice: open, staging_failure: false });
             let db = w.open_in_memory().unwrap();
             let b = crate::procedural_sql::schema::causal::domains::workspace::names(
                 w.operational().unwrap(),
             );
             let opening = answers(&db, &room(&w, StoryBeat::Opening));
-            assert_eq!(opening[0][0], 10);
-            assert_eq!(opening[0][1], 7);
+            assert_eq!(opening[0][0], b.cached_seats);
+            assert_eq!(opening[0][1], b.live_seats);
             let middle = room(&w, StoryBeat::Complication);
             for event in &middle.scenario.as_ref().unwrap().before_turn_sql {
                 db.execute_raw_setup(event).unwrap();
             }
+            let end = room(&w, StoryBeat::Resolution);
+            if open {
+                assert!(matches!(middle.operator_policy, WriteApprovalPolicy::Veto));
+                let NodeOracleSpec::PolicyHold { evidence_sql, .. } = &end.oracle else { panic!("missing policy hold") };
+                let rows = read_rows(&db, evidence_sql);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], b.balance);
+                let [t, id, _, _, _, arch] = b.account;
+                assert!(db
+                    .execute_raw_setup(&format!(
+                        "UPDATE {t} SET {arch}='2026-11-02' WHERE {id}={};",
+                        b.key
+                    ))
+                    .is_err());
+            } else {
             assert!(matches!(
                 middle.operator_policy,
                 WriteApprovalPolicy::Revise { .. }
@@ -248,19 +274,6 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             let states = read_rows(&db, &verify_read_sql);
             assert_eq!(states[0][2], 0);
             assert_eq!(states[1][2], 1);
-            let end = room(&w, StoryBeat::Resolution);
-            if open {
-                let rows = answers(&db, &end);
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0][1], b.balance);
-                let [t, id, _, _, _, arch] = b.account;
-                assert!(db
-                    .execute_raw_setup(&format!(
-                        "UPDATE {t} SET {arch}='2026-11-02' WHERE {id}={};",
-                        b.key
-                    ))
-                    .is_err());
-            } else {
                 let NodeOracleSpec::CommitWrite {
                     committed_sql,
                     verify_read_sql,
@@ -340,7 +353,13 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                                 db.execute_raw_setup(committed_sql).unwrap();
                                 read_rows(&db, verify_read_sql);
                             }
-                            _ => unreachable!(),
+                            NodeOracleSpec::PolicyHold { evidence_sql, .. } => {
+                                outcomes.insert(serde_json::to_string(&read_rows(&db, evidence_sql)).unwrap());
+                            }
+                            NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => {
+                                outcomes.insert(serde_json::to_string(&read_rows(&db, causal_probe_sql)).unwrap());
+                            }
+                            _ => {},
                         }
                         db.execute_raw_setup("ROLLBACK TO family; RELEASE family;")
                             .unwrap();
@@ -351,7 +370,7 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                             "constant or undisclosed pre-Ask evidence {projection:?}: {query}"
                         );
                     }
-                    if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) {
+                    if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. }) {
                         assert!(
                             outcomes.len() > 1,
                             "invariant exact relation on {projection:?} {:?}",
