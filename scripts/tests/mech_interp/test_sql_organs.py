@@ -657,7 +657,7 @@ class GateTests(unittest.TestCase):
                 fixture = captured_forks(False)
                 fixture['oracle_decisions'][0]['world_id'] = 0
                 stack.enter_context(patch.object(compiler, 'load_operational_tapes', return_value=load_operational_tapes(fixture, ByteTokenizer())))
-                stack.enter_context(patch.object(compiler, 'verify_published_router'))
+                published_guard = stack.enter_context(patch.object(compiler, 'verify_published_router'))
                 def stub(name, **kwargs):
                     return stack.enter_context(patch.object(compiler, name, **kwargs))
 
@@ -675,7 +675,7 @@ class GateTests(unittest.TestCase):
                            gate_min=-8.96 if failure == 'held-out router gate_min' else 1.75,
                            bf16_all_columns_gate_min=1.5 if failure == 'held-out router bf16_all_columns_gate_min' else 1.75)
                 cv_diag = dict(R0=dict(bank='OrientTrunk', guard_pos=pos))
-                stub('compile_fisher_cartridge_from_captures', return_value=dict(manifest=full, diagnostics=cv_diag,
+                fit_core = stub('compile_fisher_cartridge_from_captures', return_value=dict(manifest=full, diagnostics=cv_diag,
                       sibling_pair_whitening=cv_pairs, guard_inputs={}, bf16_guard_receipt=guard,
                       coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01))))
                 if final_rung != 'v5a':
@@ -729,6 +729,16 @@ class GateTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, failure):
                         compiler.main()
+                self.assertEqual(fit_core.call_count, 1 if final_rung == 'v5a' else 2)
+                for fit_call in fit_core.call_args_list:
+                    self.assertEqual(fit_call.kwargs['fit_trajs'], set(range(0, 12, 2)))
+                    self.assertEqual(fit_call.kwargs['guard_trajs'], set(range(1, 12, 2)))
+                for guard_call in published_guard.call_args_list:
+                    self.assertIs(guard_call.args[2], full)
+                    self.assertIs(guard_call.kwargs['row_worlds'], meta['row_trajectory_ids'])
+                    self.assertIs(guard_call.kwargs['decisions'], fixture['oracle_decisions'])
+                    self.assertTrue(all(tape.world_id % 2 for tape in guard_call.args[5]))
+                self.assertTrue(published_guard.called)
                 self.assertIs(silence.call_args.args[0], full)
                 self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
                 report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
@@ -755,6 +765,8 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(report['rails']['max_compiled_interior_act'], 'NaN' if interior != 0 else 0)
                 published = output / f'cartridges_{final_rung}/portia_{final_rung}_unified_cartridge_2b_base.json'
                 self.assertEqual(published.exists(), failure is None)
+                if published.exists():
+                    self.assertEqual(json.loads(published.read_text()), published_guard.call_args.args[2])
 
     @staticmethod
     def passing_fractions():
