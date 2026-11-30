@@ -4,14 +4,14 @@ use anyhow::{ensure, Context, Result};
 use portia_sql::{
     bind_sql_for_dialect, session::LiveSqlSessionDriver, BoundSqlStatement, TableSchema,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlparser::{
     dialect::SQLiteDialect,
     keywords::Keyword,
     tokenizer::{Token, Tokenizer},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LexemeRange {
     bytes: [usize; 2],
     tokens: [usize; 2],
@@ -38,14 +38,14 @@ impl LexemeRange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct NamePosition {
     name: String,
     #[serde(flatten)]
     range: LexemeRange,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct BoundSqlTape {
     tables: Vec<String>,
     columns: Vec<(String, Option<String>)>,
@@ -155,7 +155,7 @@ fn sql_tokens(sql: &str) -> Result<Vec<(Token, usize, usize)>> {
         .collect())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DdlTable {
     table: String,
     #[serde(flatten)]

@@ -16,18 +16,30 @@ use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
     StdioQwenWorkerClient,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Per-tree recording state. Four matrix files are authenticated and attached by the
+/// checkpoint store. Everything else required to rebase and finalize the tree lives here.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
+#[serde(deny_unknown_fields)]
 pub(super) struct HarvesterShard {
     evidence: super::harvester::evidence::DecisionEvidence,
     turn_counter: usize,
     trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
-    aux_pre_rows: Vec<Vec<f64>>,
-    aux_res_rows: Vec<Vec<f64>>,
-    pre_rows: Vec<Vec<f64>>,
-    res_rows: Vec<Vec<f64>>,
+    #[serde(skip)]
+    pub(super) aux_pre_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) aux_res_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) pre_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) res_rows: portia_compiler::CaptureRows,
     row_trajectory_ids: Vec<u32>,
     row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
@@ -35,13 +47,76 @@ pub(super) struct HarvesterShard {
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     plan_probe_post_catalog_pos: Vec<usize>,
     plan_probe_post_catalog_neg: Vec<usize>,
-    payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
+    #[serde(serialize_with = "serialize_payload_groups", deserialize_with = "deserialize_payload_groups")]
+    payload_groups: PayloadGroups,
     payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     row_banks: Vec<WireBankKey>,
     row_token_ids: Vec<u32>,
     empty_result_pos2_indices: Vec<usize>,
     nonempty_result_pos2_indices: Vec<usize>,
     router_background_rows: Vec<usize>,
+}
+
+type PayloadGroups = BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>;
+
+fn serialize_payload_groups<S: serde::Serializer>(
+    groups: &PayloadGroups,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(groups.iter())
+}
+
+fn deserialize_payload_groups<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<PayloadGroups, D::Error> {
+    let entries = Vec::deserialize(deserializer)?;
+    let mut groups = PayloadGroups::new();
+    for (key, rows) in entries {
+        if groups.insert(key, rows).is_some() {
+            return Err(serde::de::Error::custom("duplicate payload group in capture shard"));
+        }
+    }
+    Ok(groups)
+}
+
+impl HarvesterShard {
+    pub(super) fn write_metadata(&self, dir: &Path) -> Result<()> {
+        let path = dir.join("metadata.json");
+        let mut output = BufWriter::new(File::create_new(&path)
+            .with_context(|| format!("creating shard metadata {}", path.display()))?);
+        serde_json::to_writer(&mut output, self)
+            .with_context(|| format!("serializing shard metadata {}", path.display()))?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        Ok(())
+    }
+
+    /// The recovery store verifies the committed file digests and attaches the matrix
+    /// files before canonical merge. A restored completed tree never resumes recording.
+    pub(super) fn read_metadata(dir: &Path) -> Result<Self> {
+        let path = dir.join("metadata.json");
+        let input = File::open(&path)
+            .with_context(|| format!("opening shard metadata {}", path.display()))?;
+        serde_json::from_reader(BufReader::new(input))
+            .with_context(|| format!("decoding shard metadata {}", path.display()))
+    }
+}
+
+#[test]
+fn roundtrip_preserves_compound_groups_and_excludes_matrix_bytes() -> Result<()> {
+    let mut shard = HarvesterShard::default();
+    shard.pre_rows.push(vec![0.5, -0.0]);
+    shard.row_token_ids.push(37);
+    shard.payload_groups.insert((Mode::Read, CaptureBoundary::CloseTag { subtoken_index: 2 }, 37), vec![(0, 4)]);
+    let dir = tempfile::tempdir()?;
+    shard.write_metadata(dir.path())?;
+    let restored = HarvesterShard::read_metadata(dir.path())?;
+    assert!(restored.pre_rows.is_empty());
+    assert_eq!(restored.row_token_ids, shard.row_token_ids);
+    assert_eq!(restored.payload_groups, shard.payload_groups);
+    assert_eq!(serde_json::to_vec(&restored)?, serde_json::to_vec(&shard)?);
+    assert!(shard.write_metadata(dir.path()).is_err());
+    Ok(())
 }
 
 pub(super) fn execute_work_unit_into_shard(

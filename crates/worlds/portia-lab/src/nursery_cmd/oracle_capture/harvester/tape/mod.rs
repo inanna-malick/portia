@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::Mode;
 use portia_runtime::{CalibrationTurnCapture, EpisodeSpanKind, EpisodeWireSpan};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,20 +12,20 @@ mod observation;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct Cursor {
     span: usize,
     token: usize,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct SpanRange {
     span: usize,
     bytes: [usize; 2],
     tokens: [usize; 2],
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct DecisionTape {
     history: usize,
     history_sha256: String,
@@ -35,7 +35,9 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     router: Cursor,
     payload: SpanRange,
     result_fork: Option<Cursor>,
-    #[serde(skip)]
+    // Needed until verification maps the original worker byte to its BPE cursor.
+    // Finalized public tapes expose only result_fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     result_selector_byte: Option<usize>,
     sql: Option<sql::BoundSqlTape>,
     capture_positions: CapturePositions,
@@ -44,7 +46,7 @@ pub(in crate::nursery_cmd) struct DecisionTape {
 
 /// Consecutive activation rows after the router, in harvester insertion order. Router
 /// background states follow their labeled token; plan and payload states precede it.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct CapturePositions {
     router_background_count: usize,
     plan_tokens: Option<[usize; 2]>,
@@ -52,7 +54,7 @@ struct CapturePositions {
     payload_offsets: Vec<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Prefix {
     parent: Option<usize>,
     span: usize,
@@ -62,7 +64,7 @@ struct Prefix {
     digest: [u8; 32],
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct OperationalTape {
     schema_version: u8,
     spans: Vec<EpisodeWireSpan>,
@@ -303,7 +305,9 @@ impl OperationalTape {
                 }
             }
         }
-        self.span_digests.extend(shard.span_digests);
+        // Interning maps and digest caches belong to the recording worker. Finished
+        // shards, including restored shards, only contribute immutable arena entries.
+        // Final verification uses their original bytes and token IDs.
         self.driver_replies.extend(shard.driver_replies);
         self.spans.extend(shard.spans);
         self.prefixes.extend(shard.prefixes);
@@ -390,16 +394,7 @@ impl OperationalTape {
                     "payload token range differs from measured payload bytes on row {}",
                     d.router_row
                 );
-                if let Some(byte) = t.result_selector_byte {
-                    ensure!(
-                        byte < t.payload.bytes[1],
-                        "result selector falls outside payload"
-                    );
-                    t.result_fork = Some(Cursor {
-                        span: t.payload.span,
-                        token: off.partition_point(|&b| b <= byte) - 1,
-                    });
-                }
+                t.project_result_selector(off)?;
                 if let Some(sql) = &mut t.sql {
                     sql.project(off)?;
                 }
@@ -410,6 +405,21 @@ impl OperationalTape {
 }
 
 impl DecisionTape {
+    fn project_result_selector(&mut self, offsets: &[usize]) -> Result<()> {
+        if let Some(byte) = self.result_selector_byte {
+            ensure!(
+                self.payload.bytes[0] <= byte && byte < self.payload.bytes[1],
+                "result selector falls outside payload"
+            );
+            self.result_fork = Some(Cursor {
+                span: self.payload.span,
+                token: offsets.partition_point(|&end| end <= byte) - 1,
+            });
+            self.result_selector_byte = None;
+        }
+        Ok(())
+    }
+
     fn check_capture_rows(&self, spans: &[EpisodeWireSpan], rows: &[u32]) -> Result<()> {
         let positions = &self.capture_positions;
         let router_ids = &spans[self.router.span].token_ids;
@@ -437,6 +447,63 @@ impl DecisionTape {
             rows == expected,
             "activation row labels do not match the worker-consumed token IDs"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shard_metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn restore_selector_before_projecting_the_original_bpe_and_keep_final_public_shape() -> Result<()> {
+        let recorded = json!({
+            "history": 0, "history_sha256": "h", "entry_prompt_sha256": "p",
+            "entry_prompt_turn": 0, "turn": [1, 2, 3, 4], "router": {"span": 1, "token": 1},
+            "payload": {"span": 3, "bytes": [0, 11], "tokens": [0, 2]},
+            "result_selector_byte": 7, "result_fork": null, "sql": null,
+            "capture_positions": {"router_background_count": 1, "plan_tokens": null, "payload_offsets": [1]},
+            "driver_reply": null
+        });
+        let mut restored: DecisionTape = serde_json::from_value(recorded.clone())?;
+        assert_eq!(serde_json::to_value(&restored)?, recorded);
+        // The second worker BPE spells " rows", crossing the distinguishing byte.
+        restored.project_result_selector(&[0, 6, 11])?;
+        let mut public = recorded;
+        public.as_object_mut().unwrap().remove("result_selector_byte");
+        public["result_fork"] = json!({"span": 3, "token": 1});
+        assert_eq!(serde_json::to_value(&restored)?, public);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_observation_arena_retains_wire_and_typed_receipt() -> Result<()> {
+        let wire = portia_core::ObservationWireChunk::from_tool_response_text(
+            Mode::Write, "UPDATE 2 (APPLIED)",
+        );
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
+        let hash = format!("{:x}", Sha256::digest(wire.as_str().as_bytes()));
+        let public = json!({
+            "schema_version": 2, "spans": [{
+                "kind": (EpisodeSpanKind::ToolObservation {
+                    turn_index: 0, event_id: "write-0".into(), route: portia_core::RouteTag::ToDatabase,
+                }),
+                "pen": "HarnessPen", "requested_bank": "Prefill:ToolObs", "resolved_bank": "Base",
+                "text": wire.as_str(), "token_ids": tokenizer.tokenize_str(wire.as_str())
+            }], "prefixes": [{
+                "parent": null, "span": 0, "observation": {
+                    "kind": "write", "rows_affected": 2, "visible_rows": 0,
+                    "complete": true, "operation": "UPDATE", "read_completeness": null,
+                    "wire_sha256": hash, "ddl": []
+                }
+            }], "driver_replies": {hash.as_str(): wire.as_str()}
+        });
+        let restored: OperationalTape = serde_json::from_value(public.clone())?;
+        let mut merged = OperationalTape::default();
+        merged.append(restored, &mut []);
+        merged.verify(&mut [], &tokenizer, &[])?;
+        assert_eq!(serde_json::to_value(&merged)?, public);
         Ok(())
     }
 }
