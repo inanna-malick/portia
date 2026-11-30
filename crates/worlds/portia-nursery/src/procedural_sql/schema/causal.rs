@@ -48,3 +48,22 @@ pub struct CausalWorldState {
     pub projection: DbProjectionOp,
     pub operational_rows: NonZeroU16,
 }
+
+/// Serialize a physical witness after checking every SQLite foreign key.
+pub(crate) fn sqlite_image(db: &portia_sql::SqlxMultiDbBackend) -> anyhow::Result<Vec<u8>> {
+    use portia_sql::LiveSqlxPool;
+    let LiveSqlxPool::Sqlite(p) = db.pool() else {
+        anyhow::bail!("witness requires SQLite");
+    };
+    db.block_on(async {
+        let mut conn = p.acquire().await?;
+        let violations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(&mut *conn)
+            .await?;
+        anyhow::ensure!(
+            violations == 0,
+            "witness projection violates {violations} foreign keys"
+        );
+        Ok(conn.serialize(None).await?.to_vec())
+    })
+}
