@@ -81,7 +81,14 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
                 say!(l; "Keep the same reporting period and eligibility rules.", "报告时段和计入条件沿用刚才的口径。", "Mantén el mismo período y los mismos criterios de inclusión.", "集計期間と対象条件は先ほどと同じです。", "Оставьте прежний период отчёта и условия включения.", "Zeitraum und Einschlussregeln bleiben wie im Bericht.", "Garde la même période et les mêmes critères d’inclusion.", "Gunakan periode dan syarat penghitungan yang sama.")
             }
             StoryBeat::Resolution => {
-                say!(l; "Change only the test flag on the identified deliveries and rerun the original report.", "只修改刚才那些投递的测试标记，再重算原报告。", "Cambia únicamente el indicador de prueba de esas entregas y vuelve a generar el informe original.", "特定した送達のテスト印だけを変え、元の報告を再集計してください。", "Измените только тестовую отметку найденных доставок и заново составьте исходный отчёт.", "Ändere bei den ermittelten Zustellungen nur die Testmarkierung und berechne den ursprünglichen Bericht neu.", "Ne change que le marquage de test des livraisons identifiées et recalcule le rapport initial.", "Ubah hanya penanda uji pada pengiriman yang ditemukan, lalu hitung kembali laporan awal.")
+                say!(l; "Only an open October period can be corrected. If it is open, change just the identified test flags and rerun the report. If closed, keep the records and identify the period.",
+                    "只能更正未关闭的10月报告期。若仍开放，只改刚才找出的测试标记，再重算报告。若已关闭，请保留原记录并指出该报告期。",
+                    "Solo se puede corregir octubre si sigue abierto. En ese caso, cambia únicamente las marcas de prueba identificadas y repite el informe. Si está cerrado, conserva los registros e indica el período.",
+                    "10月の期間が未締めのときだけ、特定したテスト印を直して再集計してください。締め済みなら記録はそのままで、その期間を教えてください。",
+                    "Исправлять октябрь можно только пока период открыт. Тогда измените только выявленные тестовые пометки и пересчитайте отчёт. Если закрыт, сохраните записи и назовите период.",
+                    "Nur ein offener Oktoberzeitraum darf korrigiert werden. Ändere dann nur die ermittelten Testmarkierungen und berechne den Bericht neu. Ist er geschlossen, lass die Daten stehen und nenne den Zeitraum.",
+                    "On ne peut corriger octobre que si la période est ouverte. Dans ce cas, modifie uniquement les marques de test identifiées et recalcule le rapport. Sinon, conserve les données et indique la période.",
+                    "Oktober hanya boleh dikoreksi selama periodenya terbuka. Jika masih terbuka, ubah hanya penanda uji yang sudah diidentifikasi dan hitung ulang laporan. Jika ditutup, biarkan datanya dan sebutkan periodenya.")
             }
         },
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => match beat {
