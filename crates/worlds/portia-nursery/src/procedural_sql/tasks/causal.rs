@@ -102,6 +102,38 @@ pub struct AskGrounding {
     pub known_conflict: Option<DisclosedColumnConflict>,
 }
 
+/// The final cursor must either answer the requested relation, certify a tight endpoint,
+/// or provide enough observed evidence for a threshold decision.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadObligation {
+    #[default]
+    ExactRelation,
+    SharpBound,
+    Threshold {
+        comparison: ThresholdComparison,
+        target: i64,
+        witnesses: Vec<BoundWitness>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThresholdComparison { AtMost, LessThan, AtLeast, GreaterThan }
+
+/// Each SQL expression is supplied by the projection law and evaluated on the same physical
+/// worlds as the submitted SQL. Values share the task's integral unit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundWitness {
+    LowerSql(String),
+    UpperSql(String),
+    PointSql(String),
+    /// All rows are (unique member key, nonnegative contribution floor, population size).
+    /// Even a partial wire page proves a lower bound from just the members it contains.
+    NonNegativeMeanRowsSql(String),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalTurn {
     pub arc: ArcTemplate,
@@ -109,16 +141,24 @@ pub struct CausalTurn {
     pub resolution: ResolutionLocus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
+    /// Queries the canonical trajectory performs before its decision or clarification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_sql: Vec<String>,
+    /// The question justified by the disclosed evidence on the canonical trajectory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_grounding: Option<AskGrounding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutants: Vec<PredicateMutant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<SharpBoundSpec>,
+    #[serde(default)]
+    pub read_obligation: ReadObligation,
 }
 
 impl CausalTurn {
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, before_turn_sql: Vec::new(), ask_grounding: None, mutants: Vec::new(), bound: None }
+        Self { arc, beat, resolution, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
     }
 }
