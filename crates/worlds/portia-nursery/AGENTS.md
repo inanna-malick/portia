@@ -18,6 +18,8 @@ Operational worlds persist only their partition, seed, and replayable database p
 
 The `schema/causal/domains/` modules define partition-specific physical relations, clocks and seed values. Their `tasks/causal/domains/` counterparts lower those same names and values into live read, clarification and governed-write scenarios.
 
+Carrier shift and receiving-ledger histories lower in `schema/causal/tracers/`; `certificate.rs` recomputes coverage or stock-conservation bounds against SQLite and compares serialized database images for both endpoint histories. Their three-turn tasks, read obligations, operator replies, and mutations live in `tasks/causal/tracers/`.
+
 All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
 
 ---

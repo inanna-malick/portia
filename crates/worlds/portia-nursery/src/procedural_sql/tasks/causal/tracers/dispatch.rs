@@ -1,0 +1,100 @@
+use super::{Tracer, Turn};
+use crate::procedural_sql::{
+    AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
+    ReadObligation, ResolutionLocus, SharpBoundSpec, StoryBeat, ThresholdComparison,
+};
+
+pub(super) fn turn(
+    t: &Tracer,
+    beat: StoryBeat,
+    frontier: DispatchFrontier,
+    observed: bool,
+) -> Turn {
+    let site = t.tag;
+    let n = t.rows;
+    let late_empty = frontier == DispatchFrontier::IngestLagging && !observed;
+    let locus = if beat == StoryBeat::Complication && late_empty {
+        ResolutionLocus::EvidenceStraddlesTarget
+    } else {
+        ResolutionLocus::DbSettled
+    };
+    let mut causal = CausalTurn::new(ArcTemplate::DispatchWatermark, beat, locus);
+    let mut reply = format!(
+        "Use the carrier's certified feed for Hub {site}, shift 7, from midnight to 06:00."
+    );
+    let filter = format!("r.$site={site} AND r.$shift=7 AND e.$source='carrier' AND e.$kind='miss' AND e.$valid_min>=0 AND e.$valid_min<360");
+    let observed_miss =
+        format!("EXISTS (SELECT 1 FROM $events e JOIN $runs r ON e.$run=r.$run WHERE {filter})");
+    let horizon = format!("$site={site} AND $shift=7 AND $source='carrier' AND $certified=1");
+    let evidence = format!("SELECT $through_min, {observed_miss} AS any_missed FROM $frontiers WHERE {horizon} ORDER BY $batch DESC LIMIT 1;");
+    let observed_sql = format!("SELECT {observed_miss} AS any_missed;");
+    let upper_sql = format!("SELECT CASE WHEN {observed_miss} THEN 1 WHEN (SELECT MAX($through_min) FROM $frontiers WHERE {horizon})>=360 THEN 0 ELSE 1 END AS any_missed;");
+    let (request, oracle) = match beat {
+        StoryBeat::Opening => (
+            format!("I'm handing off the carrier desk at Hub {site}. How many dispatches were on our shift 7 roster?"),
+            t.read(&format!("SELECT COUNT(*) AS scheduled_runs FROM $runs WHERE $site={site} AND $shift=7;"), &["runs"]),
+        ),
+        StoryBeat::Complication => {
+            causal.evidence_sql.push(t.sql(&evidence));
+            let lo = i64::from(t.dispatch_completion(false).any_miss());
+            let hi = i64::from(t.dispatch_completion(true).any_miss());
+            let law = AlgebraicBoundLaw::CertifiedAppendOnlyCoverage;
+            causal.bound = Some(if lo == hi { SharpBoundSpec::Point {value:lo,law} }
+                else { SharpBoundSpec::ClosedInterval {lo,hi,law} });
+            let answer = if late_empty {
+                causal.ask_grounding = Some(t.grounding(("frontiers","through_min",100),
+                    &["covered","cutoff","wait","partial","scope","01:40","certified slice"],"The log is append-only. Which reporting horizon do you mean?"));
+                causal.clarification_question = Some("The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?".into());
+                reply = "Report whether any dispatch missed in the covered slice only, from midnight through minute 100; do not sign off the whole shift.".into();
+                format!("SELECT EXISTS (SELECT 1 FROM $events e JOIN $runs r ON e.$run=r.$run WHERE {filter} AND e.$valid_min<=(SELECT MAX($through_min) FROM $frontiers WHERE {horizon})) AS any_missed;")
+            } else {
+                causal.read_obligation = ReadObligation::Threshold {
+                    comparison: ThresholdComparison::AtLeast, target:1,
+                    witnesses: vec![BoundWitness::LowerSql(t.sql(&observed_sql)),BoundWitness::UpperSql(t.sql(&upper_sql))],
+                };
+                // An observed miss is decisive even on the incomplete feed; a negative needs the horizon.
+                if observed { observed_sql.clone() } else { upper_sql.clone() }
+            };
+            (format!("For that Hub {site} roster, can we tell whether any carrier dispatch missed between midnight and 06:00 on shift 7? Test-scanner events don't count."),t.read(&answer, if observed { &["runs","events"][..] } else { &["runs","events","frontiers"][..] }))
+        }
+        StoryBeat::Resolution => {
+            // The new carrier batch and its certification are applied together before this turn.
+            let arrived = if late_empty { "miss" } else { "scan" };
+            causal.before_turn_sql.push(t.sql(&format!("INSERT INTO $events VALUES ({},{n},'carrier','{arrived}',240,410);",u32::from(n)+1)));
+            causal.before_turn_sql.push(t.sql(&format!("UPDATE $frontiers SET $through_min=360 WHERE {horizon};")));
+            let request = if late_empty { format!("We held the rest of the Hub {site} handoff. The carrier's closing batch has now landed. How many distinct runs from shift 7 need a missed-dispatch follow-up?") }
+                else if observed { format!("Route that Hub {site} miss to the follow-up desk. With the closing batch now posted, how many distinct runs from shift 7 need a callback?") }
+                else { format!("We signed off Hub {site} as clear. Recheck the closing batch: how many distinct runs from shift 7 need a missed-dispatch follow-up?") };
+            (request,t.read(&format!("SELECT COUNT(DISTINCT r.$run) AS callbacks FROM $events e JOIN $runs r ON e.$run=r.$run WHERE {filter};"),&["events","runs"]))
+        }
+    };
+    causal.mutants = if beat == StoryBeat::Opening {
+        vec![
+            t.mutant(
+                PredicateBoundary::MissingFilter,
+                &format!("UPDATE $runs SET $site={} WHERE $run={n};", t.peer()),
+            ),
+            t.mutant(
+                PredicateBoundary::WindowBoundary,
+                &format!("UPDATE $runs SET $shift=8 WHERE $run={n};"),
+            ),
+            t.mutant(PredicateBoundary::EmptyParent,
+                &format!("UPDATE $runs SET $shift=6 WHERE $site={site} AND $shift=7;")),
+            t.mutant(PredicateBoundary::MissingFilter,
+                &format!("INSERT INTO $runs VALUES ({},{site},7,360);", u32::from(n)+11)),
+        ]
+    } else {
+        vec![t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='test' WHERE $run={n};")),
+             t.mutant(PredicateBoundary::WindowBoundary,&format!("UPDATE $events SET $kind='miss',$valid_min=360 WHERE $run={n};")),
+             t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n}; UPDATE $runs SET $site={} WHERE $run={n};",t.peer())),
+             t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n};")),
+             t.mutant(PredicateBoundary::JoinFanout,&format!("INSERT INTO $events VALUES ({},{n},'carrier','miss',75,80);",u32::from(n)+2)),
+             t.mutant(PredicateBoundary::WindowBoundary,&format!("UPDATE $frontiers SET $through_min=50 WHERE {horizon}; UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n};"))]
+    };
+    Turn {
+        causal,
+        request,
+        oracle,
+        reply,
+    }
+}
