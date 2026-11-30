@@ -277,14 +277,9 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         }
         if let Some(identity) = &self.bank_identity {
             let _ = writeln!(out, "| **Bank SHA-256** | `{}` |", identity.bank_content_sha256);
-            let width = identity.bank_inventory.values().flat_map(|tree| {
-                let mut children = BTreeMap::new();
-                for parent in tree.nodes.iter().filter_map(|node| node.parent_node_id) {
-                    *children.entry(parent).or_insert(0usize) += 1;
-                }
-                children.into_values()
-            }).max().unwrap_or(0);
-            let _ = writeln!(out, "| **Maximum children per parent in source bank** | `{width}` |");
+            let shape = identity.source_tree_shape();
+            let _ = writeln!(out, "| **Maximum children per parent in source bank** | `{}` |", shape.max_children_per_parent);
+            let _ = writeln!(out, "| **Depth levels in source bank** | `{}` |", shape.depth_levels);
         }
         let happy_col_header = if self.self_check {
             "Reference responses accepted %"

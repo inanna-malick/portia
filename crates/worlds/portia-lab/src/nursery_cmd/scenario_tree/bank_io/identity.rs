@@ -2,7 +2,7 @@
 use super::{
     NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
-use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
+use crate::nursery_cmd::scenario_tree::{ProceduralTreeSweepReport, SourceTreeShape};
 use anyhow::{ensure, Context, Result};
 use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalDisturbances, OperationalWorldPurpose, WorldPartition};
 use serde::{Deserialize, Serialize};
@@ -265,12 +265,31 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
 }
 
 impl ScenarioBankIdentity {
+    pub(in crate::nursery_cmd::scenario_tree) fn source_tree_shape(&self) -> SourceTreeShape {
+        let mut shape = SourceTreeShape::default();
+        for tree in self.bank_inventory.values() {
+            let mut children = BTreeMap::new();
+            for node in &tree.nodes {
+                shape.depth_levels = shape.depth_levels.max(node.depth.saturating_add(1));
+                if let Some(parent) = node.parent_node_id {
+                    let count = children.entry(parent).or_insert(0usize);
+                    *count += 1;
+                    shape.max_children_per_parent = shape.max_children_per_parent.max(*count);
+                }
+            }
+        }
+        shape
+    }
+
     pub(in crate::nursery_cmd::scenario_tree) fn verify_report(
         &self,
         report: &ProceduralTreeSweepReport,
         bank: &NurseryScenarioBankJson,
     ) -> Result<()> {
         ensure!(self == &bank.content_identity()?, "report bank content SHA-256, partition or inventory does not match supplied scenario bank");
+        if let Some(shape) = report.source_tree_shape {
+            ensure!(shape == self.source_tree_shape(), "report source tree shape does not match bank inventory");
+        }
         ensure!(
             self.bank_partition != WorldPartition::CalibrationTrain,
             "calibration bank cannot regrade an evaluation report"

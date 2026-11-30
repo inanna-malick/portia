@@ -576,14 +576,9 @@ pub fn run_procedural_nursery_tree_sweep(
                 .as_ref()
                 .and_then(|b| b.rewriter_model.clone())
         });
-    let report_max_depth = if config.act_filter.is_some() || config.loaded_bank.is_some() {
-        max_depth.clamp(1, 7)
-    } else {
-        config.max_depth.clamp(1, 7)
-    };
-
     Ok(ProceduralTreeSweepReport {
         schema_version: super::ReportSchemaVersion::V3,
+        source_tree_shape: Some(bank_identity.source_tree_shape()),
         bank_identity: Some(bank_identity),
         channel: config.channel,
         model_id: normalize_model_identifier(&config.model),
@@ -595,7 +590,7 @@ pub fn run_procedural_nursery_tree_sweep(
         seed: config.seed,
         jobs,
         branch_factor: config.branch_factor.clamp(1, 4),
-        max_depth: report_max_depth,
+        max_depth: config.max_depth.clamp(1, 7),
         beam_width: config.beam_width.filter(|&k| k > 0),
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
