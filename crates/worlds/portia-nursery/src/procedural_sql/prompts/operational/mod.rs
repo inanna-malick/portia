@@ -7,7 +7,8 @@ use crate::procedural_sql::{
     ScenarioLanguage, SqlLiteralToken, StoryBeat, TargetCardinality, WorldPartition,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationalPromptFlavor {
     #[default]
     Plain,
@@ -134,3 +135,6 @@ pub fn render_operational_request(
 
 #[cfg(test)]
 mod tests;
+
+mod dialogue;
+pub use dialogue::{apply_operational_node_overlay, apply_operational_prompt_overlay};
