@@ -130,7 +130,7 @@ impl LiveSqlSessionDriver {
                         );
                     }
                     SessionInterruptReply::ReviseWrite { .. }
-                    | SessionInterruptReply::ClarifyAnswer(_)
+                    | SessionInterruptReply::ClarifyAnswer(_) | SessionInterruptReply::PartialClarification(_)
                     | SessionInterruptReply::PrematureAskNudge(_)
                     | SessionInterruptReply::YieldTerminalAsk => {
                         self.rollback_event_id();

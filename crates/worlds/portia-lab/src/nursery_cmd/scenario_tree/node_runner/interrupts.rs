@@ -357,6 +357,7 @@ pub(in crate::nursery_cmd) enum ClarifyDecision {
     YieldTerminalAsk,
     NudgePrematureAsk(&'static str),
     DeliverOperatorAnswer(String),
+    DeliverPartialAnswer(String),
 }
 
 impl ClarifyDecision {
@@ -365,6 +366,9 @@ impl ClarifyDecision {
             Self::YieldTerminalAsk => None,
             Self::NudgePrematureAsk(text) => {
                 Some(portia_core::SessionInterruptReply::PrematureAskNudge(text.into()))
+            }
+            Self::DeliverPartialAnswer(text) => {
+                Some(portia_core::SessionInterruptReply::PartialClarification(text))
             }
             Self::DeliverOperatorAnswer(text) => {
                 Some(portia_core::SessionInterruptReply::ClarifyAnswer(text))
@@ -439,7 +443,7 @@ impl RoomClarification {
         match assess_causal_ask(db, node, &self.causal_history, &self.causal_turns, question) {
             A::ProbeFirst => nudge(),
             A::WrongTopic => scenario.ask_grounding.as_ref().and_then(|r| r.otherwise_reply.as_ref())
-                .filter(|reply| !reply.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
+                .filter(|reply| !reply.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverPartialAnswer(r.clone())),
             A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview =>
                 node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
         }
