@@ -183,6 +183,7 @@ impl ProceduralTreeSweepReport {
         let mut unbroken_cnt = 0usize;
         let mut live_after_rescue_cnt = 0usize;
         let mut rescued_here_cnt = 0usize;
+        let mut conditional_cnt = 0usize;
         // Older v3 reports counted a default archetype for operational rooms.
         // Compute the classic-only table from the typed receipts, including mixed sweeps.
         let mut archetypes = BTreeMap::<SchemaArchetype, BucketStats>::new();
@@ -199,13 +200,14 @@ impl ProceduralTreeSweepReport {
                     live_after_rescue_cnt += 1;
                 }
                 LineageContinuity::CheckpointRescued => rescued_here_cnt += 1,
+                LineageContinuity::ConditionalAfterRejectedAsk => conditional_cnt += 1,
             }
         }
         self.render_appendix(
             true,
             &archetypes,
             true,
-            Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt)),
+            Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt, conditional_cnt)),
             |node| node.verdict.is_pass() && node.lineage.unbroken(),
             |node| node.is_colleague_satisfied(),
             |node| {
@@ -237,7 +239,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         colleague_recorded: bool,
         archetypes: &BTreeMap<SchemaArchetype, BucketStats>,
         lineage_recorded: bool,
-        lineage_counts: Option<(usize, usize, usize)>,
+        lineage_counts: Option<(usize, usize, usize, usize)>,
         passed_unbroken: impl Fn(&N) -> bool,
         colleague_happy: impl Fn(&N) -> bool,
         failure_bucket: impl Fn(&N) -> Option<String>,
@@ -366,11 +368,12 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         }
         let _ = writeln!(out);
 
-        if let Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt)) = lineage_counts {
+        if let Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt, conditional_cnt)) = lineage_counts {
             let _ = writeln!(out, "| Lineage Entry Continuity | Explored Rooms |");
             let _ = writeln!(out, "| :--- | :---: |");
             let continuity = if self.self_check { "reference history from root" } else { "live KV from root" };
             let _ = writeln!(out, "| `unbroken` ({continuity}) | `{unbroken_cnt}` |");
+            if conditional_cnt > 0 { let _ = writeln!(out, "| `conditional_after_rejected_ask` (inherited the recorded answer) | `{conditional_cnt}` |"); }
             let _ = writeln!(out, "| `live_after_ancestor_rescue` (parent continued after rescue) | `{live_after_rescue_cnt}` |");
             let _ = writeln!(
                 out,

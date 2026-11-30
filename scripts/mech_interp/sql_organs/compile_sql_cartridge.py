@@ -238,8 +238,9 @@ def _compile_rungs(args, rungs):
     if len(traj_ids) != len(x) or any(type(i) != int or i < 0 for i in traj_ids):
         raise ValueError('explicit capture world IDs required')
     worlds = set(traj_ids)
-    if wire_style == PRE_THINK_WIRE_STYLE and args.tag != '9b' and len(worlds) != (24 if args.tag == '08b' else 12):
-        raise ValueError(f'{args.tag}: unexpected CalibrationTrain world count: {len(worlds)}')
+    allowed_worlds = {'08b': (24,), '2b': (12, 24), '4b': (12, 24)}.get(args.tag)
+    if wire_style == PRE_THINK_WIRE_STYLE and allowed_worlds and len(worlds) not in allowed_worlds:
+        raise ValueError(f'{args.tag}: expected {allowed_worlds} CalibrationTrain worlds, got {len(worlds)}')
     if len(worlds) < 2:
         raise ValueError(f'{args.tag}: expected >= 2 CalibrationTrain worlds, got {len(worlds)}')
     fit = {i for i in worlds if i % 2 == 0}; guard = worlds - fit

@@ -299,6 +299,8 @@ pub struct CapturedPlanStepRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapturedPayloadBoundaryRow {
+    /// First unmasked candidate from the preceding checkpoint state.
+    pub unmasked_top_token_id: Option<u32>,
     pub boundary: CaptureBoundary,
     pub position: usize,
     pub target_token_id: u32,
@@ -339,6 +341,11 @@ pub struct CalibrationTurnCapture {
     pub router_background: Vec<RouterBackgroundStep>,
     pub plan_rows: Vec<CapturedPlanStepRow>,
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
+    /// Worker-consumed body within the third collapsed span; excludes both route tags.
+    pub payload_tokens: std::ops::Range<usize>,
+    /// First generated plan token inside the ModePlan span; absent in post-think framing.
+    pub plan_token_start: Option<usize>,
+    pub payload_bytes: std::ops::Range<usize>,
     pub full_turn_wire: String,
     pub spans: [EpisodeWireSpan; 4],
 }

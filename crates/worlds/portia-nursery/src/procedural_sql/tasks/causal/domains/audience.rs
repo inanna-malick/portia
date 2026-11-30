@@ -73,8 +73,22 @@ pub(super) fn node(
     };
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
         let hi = if window_cap { 92 } else { 160 };
-        turn.evidence_sql = vec![observed.clone(), registry, census.clone()];
+        turn.evidence_sql = vec![observed.clone(), registry.clone(), census.clone()];
         turn.clarification_question=Some(format!("Each dated count is 80. Between 80 and {hi} distinct {noun} are possible across the two days. Should I report that interval given the unknown overlap?"));
+        // The two daily totals bound historical reach. A roster scoped to those dates
+        // supplies an additional upper bound through its eligible population.
+        let mut joined = vec![observed.clone(), registry];
+        let window_key = k + 1;
+        let mut by_key = vec![
+            format!("SELECT {eid} FROM {e} WHERE {tag}='{name}';"),
+            format!("SELECT {day},{count} FROM {d} WHERE {eid}={window_key} AND {day} BETWEEN '2026-10-30' AND '2026-10-31';"),
+            format!("SELECT {basis} FROM {c} WHERE {eid}={window_key};"),
+        ];
+        if window_cap {
+            joined.push(format!("SELECT COUNT(*) FROM {r} JOIN {c} ON {c}.{cid}={r}.{cid} JOIN {e} ON {e}.{eid}={c}.{eid} WHERE {e}.{tag}='{name}';"));
+            by_key.push(format!("SELECT {cid} FROM {c} WHERE {eid}={window_key};"));
+            by_key.push(format!("SELECT COUNT(*) FROM {r} WHERE {cid}={window_key};"));
+        }
         turn.ask_grounding = Some(AskGrounding {
             facts: vec![AskObservedFact {
                 table: c.into(),
@@ -84,6 +98,7 @@ pub(super) fn node(
                 ),
             }],
             required_reads: vec![observed, census],
+            alternative_reads: vec![joined, by_key],
             required_citations: vec![
                 portia_sql::SqlScalar::Int(80),
                 portia_sql::SqlScalar::Int(hi),
@@ -111,6 +126,11 @@ pub(super) fn node(
     ];
     if beat == StoryBeat::Complication || beat == StoryBeat::Resolution && !window_cap {
         let other_basis = if window_cap { b.current } else { b.scoped };
+        // The named campaign and its neighbor can report on the same date.
+        turn.mutants.push(mutant(
+            PredicateBoundary::MissingFilter,
+            format!("DELETE FROM {d} WHERE {eid}={k} AND {day}='2026-10-30'; INSERT INTO {d} VALUES ({k},'2026-10-30',47);"),
+        ));
         turn.mutants.push(mutant(
             PredicateBoundary::MissingLineage,
             format!("UPDATE {c} SET {basis}='{other_basis}' WHERE {eid}={k}+1;"),

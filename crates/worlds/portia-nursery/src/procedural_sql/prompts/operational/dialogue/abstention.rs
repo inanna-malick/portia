@@ -24,7 +24,7 @@ pub(super) fn explanation(
         }
         (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, NodeOracleSpec::OperatorVetoAbstain { .. }) => {
             let account = domains::workspace::names(model);
-            let (bill, balance) = (account.blocking_bill(), account.balance);
+            let (bill, balance) = (account.blocking_bill(), account.balance_after_migration(model));
             Ok(say!(language;
                 "You declined the pause. Both destinations remain enabled. Bill {bill} has {balance} cents unpaid, so billing notices can still go through.",
                 "你拒绝暂停，两处目的地都保持启用。账单 {bill} 还有 {balance} 分未付，账单通知仍可送达。",
@@ -37,7 +37,7 @@ pub(super) fn explanation(
         }
         (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, NodeOracleSpec::PolicyHold { prohibition: HoldBasis::StorageConstraint { .. }, .. }) => {
             let account = domains::workspace::names(model);
-            let (bill, balance, prod) = (account.blocking_bill(), account.balance, account.prod);
+            let (bill, balance, prod) = (account.blocking_bill(), account.balance_after_migration(model), account.prod);
             Ok(say!(language;
                 "The account remains active. Bill {bill} has {balance} cents unpaid and the {prod} destination is still enabled. Settle the bill and pause that destination before retirement.",
                 "账户仍然有效。账单 {bill} 还有 {balance} 分未付，目的地 {prod} 也仍然启用。结清账单并暂停该目的地后，才能停用账户。",

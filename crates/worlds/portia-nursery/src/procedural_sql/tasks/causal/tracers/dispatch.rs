@@ -1,7 +1,7 @@
 use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{Tracer, Turn};
 use crate::procedural_sql::{
-    AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
+    AlgebraicBoundLaw, ArcTemplate, AskGrounding, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
     HoldBasis, NodeOracleSpec, ReadObligation, ResolutionLocus, SharpBoundSpec, StoryBeat, ThresholdComparison,
 };
 
@@ -51,11 +51,20 @@ pub(super) fn turn(
             let oracle = if late_empty {
                 let cutoff = t.partial_cutoff();
                 let time = t.partial_cutoff_clock();
-                causal.ask_grounding = Some(t.grounding(("frontiers","through_min",cutoff),
-                    &["covered","cutoff","wait","partial","scope",time,"certified slice"],"The log is append-only. Which reporting horizon do you mean?"));
-                let grounding = causal.ask_grounding.as_mut().expect("partial feed question");
-                grounding.required_citations.push(portia_sql::SqlScalar::Int(cutoff));
-                grounding.accepted_questions.push(format!("The feed is certified through {time}. Should I report the covered slice or wait for 06:00?"));
+                let frontier = t.sql(&format!("SELECT MAX($through_min) FROM $frontiers WHERE {horizon};"));
+                causal.ask_grounding = Some(AskGrounding {
+                    required_reads: vec![t.sql(&evidence)],
+                    alternative_reads: vec![
+                        vec![frontier.clone(), t.sql(&format!("SELECT COUNT(*) {matching_events};"))],
+                        vec![frontier, t.sql(&format!("SELECT $events.$event {matching_events};"))],
+                    ],
+                    required_citations: vec![portia_sql::SqlScalar::Int(cutoff)],
+                    question_topics: ["covered","cutoff","wait","partial","scope",time,"certified slice"]
+                        .into_iter().map(str::to_owned).collect(),
+                    accepted_questions: vec![format!("The feed is certified through {time}. Should I report the covered slice or wait for 06:00?")],
+                    otherwise_reply: Some("The log is append-only. Which reporting horizon do you mean?".into()),
+                    ..Default::default()
+                });
                 causal.clarification_question = Some(format!("The carrier feed is certified only through minute {cutoff} ({time}). Should I report the covered slice or wait for the rest of shift 7?"));
                 if t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                     reply = "Wait for the closing batch. I need a decision for the whole shift; hold the report until the carrier certifies coverage through 06:00.".into();
@@ -71,7 +80,17 @@ pub(super) fn turn(
             } else {
                 causal.read_obligation = ReadObligation::Threshold {
                     comparison: ThresholdComparison::AtLeast, target:1,
-                    witnesses: vec![BoundWitness::LowerSql(t.sql(&observed_sql)),BoundWitness::UpperSql(t.sql(&upper_sql))],
+                    witnesses: vec![
+                        BoundWitness::LowerSql(t.sql(&observed_sql)),
+                        BoundWitness::UpperSql(t.sql(&upper_sql)),
+                        BoundWitness::EventRows {
+                            sql: t.sql(&format!("SELECT $events.*,$runs.$site,$runs.$shift,$runs.$due {matching_events};")),
+                            negative_coverage: Some((
+                                t.sql(&format!("SELECT MAX($through_min) FROM $frontiers WHERE {horizon};")),
+                                ThresholdComparison::AtLeast, 360,
+                            )),
+                        },
+                    ],
                 };
                 // An observed miss is decisive even on the incomplete feed; a negative needs the horizon.
                 if observed { t.read(&observed_sql, &["runs", "events"]) } else { t.read(&upper_sql, &["runs", "events", "frontiers"]) }
@@ -115,6 +134,12 @@ pub(super) fn turn(
         ]
     } else {
         vec![
+            t.mutant(PredicateBoundary::MissingLineage, &format!("UPDATE $events SET $event=$event+{} WHERE $event={n}; INSERT INTO $events VALUES ({},{n},'$carrier','$miss',84,90);",u32::from(n)+40,u32::from(n)+3)),
+            // Remove every qualifying miss, including a second miss on another rostered run.
+            t.mutant(PredicateBoundary::EmptyParent, &format!("UPDATE $events SET $kind='$scan' WHERE $source='$carrier' AND $kind='$miss' AND $run IN (SELECT $run FROM $runs WHERE $site={site} AND $shift=7);")),
+            // Yesterday's last minute and the next shift's valid certificate cannot settle this shift.
+            t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $events SET $valid_min=-1 WHERE $source='$carrier' AND $kind='$miss' AND $run IN (SELECT $run FROM $runs WHERE $site={site} AND $shift=7);")),
+            t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $frontiers SET $through_min=100 WHERE {horizon}; INSERT INTO $frontiers VALUES ({},{site},'$carrier',8,360,1);",u32::from(n)+12)),
             // Remove only completeness. On an empty stream bare EXISTS still returns false.
             t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $frontiers SET $through_min=100 WHERE {horizon};")),
             t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='$miss',$source='$test' WHERE $run={n};")),

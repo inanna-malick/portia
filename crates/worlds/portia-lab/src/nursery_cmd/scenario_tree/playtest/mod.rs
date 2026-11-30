@@ -541,7 +541,7 @@ pub fn step_playtest_session_with_options<'a>(
     super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
     let reviews = super::node_runner::review::review_asks(
         &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
-        node.canonical_spec.as_deref(), state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(), official, None,
+        node.canonical_spec.as_deref(), state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(), official, None, false,
     )?;
     let verdict = evaluate_node_submission_with_reviewed_asks(
         &state.tree.world,

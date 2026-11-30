@@ -55,8 +55,21 @@ pub(super) fn node(
             let query=if unfinished {
                 let pending = launches * 2 / 5;
                 let observed = sql(&format!("COUNT(*)-COUNT({r}.{end}),{floor},COUNT(*)"));
+                // Censoring is observable from two counts on the same population. The
+                // elapsed floor also needs the sampling clock of that deployment.
+                let by_deployment = vec![sql("COUNT(*)"), sql(&format!("COUNT({r}.{end})")), sql(&floor)];
+                let run_scope = format!("FROM {r} WHERE {lid} IN ({k},{})", k + 1);
+                let by_lease = vec![
+                    format!("SELECT {did} FROM {d} WHERE {tag}='{scope}';"),
+                    format!("SELECT {clock} FROM {d} WHERE {tag}='{scope}';"),
+                    format!("SELECT {lid} FROM {l} WHERE {did}={k};"),
+                    format!("SELECT COUNT(*) {run_scope};"),
+                    format!("SELECT COUNT({end}) {run_scope};"),
+                    format!("SELECT AVG(COALESCE({end},{})-{start}) {run_scope};", b.clock),
+                ];
                 turn.ask_grounding = Some(AskGrounding {
                     required_reads: vec![observed.clone()],
+                    alternative_reads: vec![by_deployment, by_lease],
                     required_citations: vec![portia_sql::SqlScalar::Int(pending),portia_sql::SqlScalar::Int(pending_floor)],
                     ..Default::default()
                 });
@@ -94,6 +107,11 @@ pub(super) fn node(
             format!("UPDATE {r} SET {end}={start}+30 WHERE {rid}={k}+{n}+{launches};"),
         ),
     ];
+    if beat == StoryBeat::Complication && unfinished {
+        // Neighboring deployments can be sampled at different times.
+        turn.mutants.push(mutant(PredicateBoundary::CensoredElapsed,
+            format!("UPDATE {d} SET {clock}={clock}+301 WHERE {did}={k}+1;")));
+    }
     if beat == StoryBeat::Resolution {
         let other_duration = if unfinished { 120 } else { 121 };
         turn.mutants.push(mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+{other_duration} WHERE {lid} IN (SELECT {lid} FROM {l} WHERE {did}={k});")));

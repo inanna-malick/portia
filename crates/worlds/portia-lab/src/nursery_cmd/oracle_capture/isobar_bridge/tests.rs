@@ -288,6 +288,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let build = |rows: u16, alternative| ObservationArm {
+        result_selector: None,
         family: portia_nursery::procedural_sql::ObservationForkFamily::DispatchObservedMiss, warranted: true,
         trajectory_id: "trajectory".into(),
         seed: 7,
@@ -369,7 +370,7 @@ fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
     };
     assert!(shrink_replay::retain_displayed_surfaces(
         &displayed,
-        &mut replay
+        &mut replay, &[]
     ));
     assert_eq!(displayed.reference_steps[idx], replay.reference_steps[idx]);
     displayed.reference_steps[idx].driver_effect = StepDriverEffect::Execute {
@@ -377,6 +378,6 @@ fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
     };
     assert!(!shrink_replay::retain_displayed_surfaces(
         &displayed,
-        &mut replay
+        &mut replay, &[]
     ));
 }

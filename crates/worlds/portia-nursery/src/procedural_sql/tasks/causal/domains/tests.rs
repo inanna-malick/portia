@@ -169,6 +169,97 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
         }
     }
 }
+/// Exercise Ask readiness using only successful wire pages from the alternate reader.
+fn ask_after_reads(
+    world: &ProceduralSqlWorld, node: &ScenarioBranchNode, reads: &[String], question: &str,
+) -> CausalAskAssessment {
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let prefix = reads.iter().map(|sql| {
+        let read = driver.execute_turn(portia_core::Mode::Read, sql, |_| unreachable!());
+        assert!(read.ok, "{sql}: {:?}", read.error);
+        EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(portia_core::Mode::Read, sql),
+            &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
+        )
+    }).collect::<Vec<_>>();
+    assess_causal_ask(driver.backend(), node, &[], &prefix, question)
+}
+
+#[test]
+fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_inputs() {
+    let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
+    let node = room(&w, StoryBeat::Complication);
+    let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+    let [deploy, did, tag, clock] = b.release;
+    let [lease, lid] = b.lease;
+    let [jobs, _, start, end] = b.run;
+    let source = format!("FROM {jobs} j JOIN {lease} l ON j.{lid}=l.{lid} JOIN {deploy} d ON d.{did}=l.{did} WHERE d.{tag}='{}'", b.scope);
+    let mut reads = vec![
+        format!("SELECT COUNT(j.{end}) AS finished, COUNT(*) AS launched {source}"),
+        format!("SELECT AVG(COALESCE(j.{end},d.{clock})-j.{start}) AS seconds {source}"),
+    ];
+    let question = "Should I report 23.2 minutes as the floor while those 40 jobs are still running?";
+    assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::UnvettedClarification);
+    assert_eq!(ask_after_reads(&w, &node, &reads[..1], question), CausalAskAssessment::ProbeFirst);
+    let separate = [
+        format!("SELECT COUNT(*) AS launches {source}"),
+        reads[1].clone(),
+        format!("SELECT COUNT(j.{end}) AS completions {source}"),
+    ];
+    assert_eq!(ask_after_reads(&w, &node, &separate, question), CausalAskAssessment::UnvettedClarification);
+    let selected = format!("FROM {jobs} WHERE {lid} IN ({},{})", b.key, b.key + 1);
+    let by_lease = vec![
+        format!("SELECT {clock},{did} FROM {deploy} WHERE {tag}='{}'", b.scope),
+        format!("SELECT {lid} AS lease FROM {lease} WHERE {did}={}", b.key),
+        format!("SELECT COUNT({end}),AVG(COALESCE({end},{})-{start}),COUNT(*) {selected}", b.clock),
+    ];
+    assert_eq!(ask_after_reads(&w, &node, &by_lease, question), CausalAskAssessment::UnvettedClarification);
+    assert_eq!(ask_after_reads(&w, &node, &by_lease[1..], question), CausalAskAssessment::ProbeFirst);
+    let mut adjacent_clock = by_lease.clone();
+    adjacent_clock[0] = format!("SELECT {did} FROM {deploy} WHERE {tag}='{}'", b.scope);
+    adjacent_clock.push(format!("SELECT {clock} FROM {deploy} WHERE {tag}='{}'", b.scope));
+    assert_eq!(ask_after_reads(&w, &node, &adjacent_clock, question), CausalAskAssessment::UnvettedClarification);
+    *adjacent_clock.last_mut().unwrap() = format!("SELECT {clock} FROM {deploy} WHERE {tag}='Adjacent {}'", b.scope);
+    assert_eq!(ask_after_reads(&w, &node, &adjacent_clock, question), CausalAskAssessment::ProbeFirst);
+    reads[0] = format!("SELECT 60 AS finished, COUNT(*) AS launched {source}");
+    assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::ProbeFirst);
+}
+
+#[test]
+fn split_roster_evidence_binds_the_window_dates_and_population_basis() {
+    for window_scoped_cap in [false, true] {
+        let w = world(WorldPartition::HeldOutEval, DbProjectionOp::CohortRollup { window_scoped_cap });
+        let node = room(&w, StoryBeat::Complication);
+        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational().unwrap());
+        let [windows, wid, name] = b.window;
+        let [totals, day, visitors] = b.totals;
+        let [registry, rid, basis] = b.register;
+        let [roster, _] = b.roster;
+        let target = b.key + 1;
+        let dates = format!("{day} IN ('2026-10-30','2026-10-31')");
+        let mut reads = vec![
+            format!("SELECT w.* FROM {windows} AS w WHERE w.{name}='{}'", b.scope),
+            format!("SELECT {visitors}, {day} FROM {totals} WHERE {wid}={target} AND {dates}"),
+            format!("SELECT {basis}, {rid} FROM {registry} WHERE {wid}={target}"),
+        ];
+        let question = if window_scoped_cap {
+            "May I give the 80 to 92 interval from the two daily counts and the eligible roster?"
+        } else {
+            "May I give the 80 to 160 interval given that today's roster doesn't establish overlap?"
+        };
+        if window_scoped_cap {
+            assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::ProbeFirst);
+            reads.push(format!("SELECT COUNT(*) AS eligible FROM {roster} WHERE {rid}={target}"));
+        }
+        assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::UnvettedClarification);
+        // The neighbor has no entries on those days on the base database. The missing scope
+        // would merge its count as soon as that campaign added a dated report.
+        reads[1] = format!("SELECT {visitors},{day} FROM {totals} WHERE {dates}");
+        assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::ProbeFirst);
+    }
+}
+
 #[test]
 fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
     // Seed 7 has three completed deployments and their three right-censored peers.
@@ -256,6 +347,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
             original_step.payload = old.clone();
             turn.evidence_sql = vec![old.clone()];
             grounding.required_reads = vec![old];
+            grounding.alternative_reads.clear();
         }
         let endpoint_step = complication.reference_steps.iter_mut().rev()
             .find(|step| step.mode == portia_core::Mode::Read).unwrap();

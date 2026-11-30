@@ -2,7 +2,7 @@
 //! 1. Full 216-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
 //! 2. CLI `--channel colleague | subagent` bank save/load, playtest banner, and fail-closed mismatch checks.
 //! 3. `luna_rewriter` parent-LLM -> subagent IPC rewrite instructions, blind isolation, and paired sibling symmetry.
-//! 4. `oracle_capture` 19-rule `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
+//! 4. `oracle_capture` IPC `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
 
 use super::bank_distribution::assert_bank_distribution;
 use super::oracle_capture_tests::fixture::{
@@ -501,7 +501,7 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
 }
 
 #[test]
-fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payload()
+fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
 {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let ckpt_dir = temp_dir.path().join("synth_qwen35_ckpt");
@@ -510,6 +510,7 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
     let cmd = write_procedural_oracle_mock_worker_cmd_for_channel(
         InteractionChannel::SubagentIpc,
         &temp_dir.path().join("mock_subagent_w"),
+        &ckpt_dir,
         2,
         DEFAULT_ORACLE_CAPTURE_SEED,
     );
@@ -542,7 +543,7 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
             .contains_key(&EpistemicRuleTag::R0ChitchatAsk),
         "SubagentIpc must omit R0ChitchatAsk from calibration rules"
     );
-    assert_eq!(receipt.rule_positive_counts.len(), 19);
+    assert_eq!(receipt.rule_positive_counts.len(), EpistemicRuleTag::ALL.len() - 1);
     for rule in EpistemicRuleTag::ALL
         .into_iter()
         .filter(|r| *r != EpistemicRuleTag::R0ChitchatAsk)
@@ -579,13 +580,13 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
         let lo = ob["slot_lo"].as_u64().unwrap();
         let hi = ob["slot_hi"].as_u64().unwrap();
         assert_eq!(hi - lo, 2);
-        assert!((lo..hi).all(|slot| (32..72).contains(&slot) && slots.insert(slot)));
+        assert!((lo..hi).all(|slot| (32..32 + 2 * EpistemicRuleTag::ALL.len() as u64).contains(&slot) && slots.insert(slot)));
     }
-    assert_eq!(slots.len(), 38);
+    assert_eq!(slots.len(), 2 * (EpistemicRuleTag::ALL.len() - 1));
     let err = compile_cartridge_with_plan_validator(&capture_json_path,
         CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
-    ).expect_err("two independent IPC worlds are diagnostic even with all 19 IPC rules");
+    ).expect_err("two independent IPC worlds are diagnostic even with all IPC rules");
     assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
     assert!(!compiled_cartridge_path.exists());
 }

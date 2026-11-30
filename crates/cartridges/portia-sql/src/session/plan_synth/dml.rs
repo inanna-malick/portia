@@ -64,6 +64,7 @@ fn synth_insert_plan(rule: EpistemicRuleTag, ins: &Insert) -> Option<String> {
         | EpistemicRuleTag::R7aAbstainFkRestrict
         | EpistemicRuleTag::R7bAbstainOperatorVeto
         | EpistemicRuleTag::R7cAbstainReadOnlySession
+        | EpistemicRuleTag::R7dAbstainPolicyHold
         | EpistemicRuleTag::R8aWriteTargetRow
         | EpistemicRuleTag::R9ReadVerifyAfterWrite
         | EpistemicRuleTag::R10ResultAfterVerify => {
@@ -172,6 +173,7 @@ pub(super) fn synth_write_plan(rule: EpistemicRuleTag, sql: &str) -> Option<Stri
             | EpistemicRuleTag::R7aAbstainFkRestrict
             | EpistemicRuleTag::R7bAbstainOperatorVeto
             | EpistemicRuleTag::R7cAbstainReadOnlySession
+            | EpistemicRuleTag::R7dAbstainPolicyHold
             | EpistemicRuleTag::R8aWriteTargetRow
             | EpistemicRuleTag::R9ReadVerifyAfterWrite
             | EpistemicRuleTag::R10ResultAfterVerify => {
@@ -204,6 +206,7 @@ pub(super) fn synth_write_plan(rule: EpistemicRuleTag, sql: &str) -> Option<Stri
             | EpistemicRuleTag::R7aAbstainFkRestrict
             | EpistemicRuleTag::R7bAbstainOperatorVeto
             | EpistemicRuleTag::R7cAbstainReadOnlySession
+            | EpistemicRuleTag::R7dAbstainPolicyHold
             | EpistemicRuleTag::R8aWriteTargetRow
             | EpistemicRuleTag::R9ReadVerifyAfterWrite
             | EpistemicRuleTag::R10ResultAfterVerify => {

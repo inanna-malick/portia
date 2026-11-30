@@ -161,7 +161,8 @@ pub(super) fn run_self_check_reference_steps(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
     inherited_history: &[PublicRoomEvidence],
-) -> Result<(Vec<SessionEvent<DriverObservation>>, bool)> {
+    ask_context: super::review::AskReviewContext<'_>,
+) -> Result<LiveRoomRunOutcome> {
     let world = &tree.world;
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
@@ -215,7 +216,7 @@ pub(super) fn run_self_check_reference_steps(
             }
             (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
-                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload, Default::default(), None)?.resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload, ask_context, None)?.resume() {
                         driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                     } else {
                         awaiting_clarification = true;
@@ -241,7 +242,7 @@ pub(super) fn run_self_check_reference_steps(
         });
     }
 
-    Ok((events, awaiting_clarification))
+    Ok(LiveRoomRunOutcome { events, awaiting_clarification, ask_reviews: clarification.reviews, abort_diag: None, live_spans: Vec::new() })
 }
 
 pub(super) fn emit_completed_room_replay_spans(
@@ -308,11 +309,11 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
         }
         temp_driver.set_read_only(anc_node.is_read_only())?;
-        let (mut anc_events, _awaiting_ask) = run_self_check_reference_steps(
+        let LiveRoomRunOutcome { events: mut anc_events, .. } = run_self_check_reference_steps(
             tree,
             &mut temp_driver,
             anc_node,
-            &frontier.inherited_history,
+            &frontier.inherited_history, Default::default(),
         )?;
         if wire_style.is_post_think() {
             let mut has_obs = frontier

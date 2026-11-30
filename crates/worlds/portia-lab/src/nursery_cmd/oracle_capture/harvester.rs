@@ -2,6 +2,7 @@
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
 pub(in crate::nursery_cmd) mod evidence;
+pub(in crate::nursery_cmd) mod tape;
 use evidence::{DecisionEvidence, TeacherDecision};
 use portia_core::EpistemicRuleTag;
 #[cfg(test)]
@@ -78,31 +79,10 @@ pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<(
     Ok(())
 }
 
-pub(in crate::nursery_cmd) fn activation_key(row: &[f64]) -> Vec<u64> {
-    row.iter().map(|v| v.to_bits()).collect()
-}
-
-pub(in crate::nursery_cmd) fn distinct_rows(
-    pre_rows: &[Vec<f64>],
-    indices: impl Iterator<Item = usize>,
-) -> Vec<usize> {
-    let mut seen: BTreeSet<Vec<u64>> = BTreeSet::new();
-    indices
-        .filter_map(|idx| pre_rows.get(idx).map(|row| (idx, activation_key(row))))
-        .filter_map(|(idx, key)| seen.insert(key).then_some(idx))
-        .collect()
-}
-
-pub(in crate::nursery_cmd) fn distinct_suppression_rows(
-    pre_rows: &[Vec<f64>],
-    indices: impl Iterator<Item = usize>,
-    positive_keys: &BTreeSet<Vec<u64>>,
-) -> Vec<usize> {
-    let mut seen: BTreeSet<Vec<u64>> = BTreeSet::new();
-    indices
-        .filter_map(|idx| pre_rows.get(idx).map(|row| (idx, activation_key(row))))
-        .filter_map(|(idx, key)| (!positive_keys.contains(&key) && seen.insert(key)).then_some(idx))
-        .collect()
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct WorldActivation {
+    world: u32,
+    bits: Vec<u64>,
 }
 
 pub(in crate::nursery_cmd) fn execute_verified_driver_step(
@@ -223,12 +203,18 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     Ok(entries)
 }
 
+pub(super) struct RecordedRoom {
+    pub(super) history: Vec<CalibrationHistoryEntry>,
+    pub(super) evidence: portia_nursery::procedural_sql::PublicRoomEvidence,
+    pub(super) tool_receipts: tape::HistoryObservations,
+}
+
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub(super) evidence: DecisionEvidence,
-    pub(super) canonical_room_history: BTreeMap<usize, (Vec<CalibrationHistoryEntry>, portia_nursery::procedural_sql::PublicRoomEvidence)>,
+    pub(super) canonical_room_history: BTreeMap<usize, RecordedRoom>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
@@ -258,6 +244,29 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
+    pub(super) fn activation_key(&self, row: usize) -> WorldActivation {
+        WorldActivation {
+            world: self.row_trajectory_ids[row],
+            bits: self.pre_rows[row].iter().map(|value| value.to_bits()).collect(),
+        }
+    }
+
+    pub(super) fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
+        self.distinct_suppression_rows(indices, &BTreeSet::new())
+    }
+
+    pub(super) fn distinct_suppression_rows(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        positives: &BTreeSet<WorldActivation>,
+    ) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        indices.filter(|&row| {
+            let key = self.activation_key(row);
+            !positives.contains(&key) && seen.insert(key)
+        }).collect()
+    }
+
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
         worker: &'a mut StdioQwenWorkerClient,
         aux_layer: Option<usize>,
@@ -452,20 +461,20 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
-        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture| {
+        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| -> Result<_> {
             if let Some(source) = source {
                 let presence = match validated_payload {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(source, rule, rows, presence, &mut turn);
+                harvester.evidence.record(source, rule, rows, presence, selector, &mut turn)?;
             }
-            turn.into_history_entry()
+            Ok(turn.into_history_entry())
         };
         if source.is_some_and(|source| !source.warranted) {
             // Preserve the observed router row and history without supervising the premature action.
-            return Ok(finish(self, turn_cap));
+            return finish(self, turn_cap, None);
         }
         self.groups.entry(rule).or_default().push(row_idx);
 
@@ -525,6 +534,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             raw_plan_prefix.push_str(&row.token_piece);
         }
 
+        let mut selector = None;
         let result_fork_pos = if turn_cap.full_turn_wire.contains("<result>\nRETURN ") {
             1usize
         } else {
@@ -544,6 +554,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     if row.position == result_fork_pos
                         && !matches!(row.boundary, CaptureBoundary::CloseTag { .. })
                     {
+                        if row.position == 1 {
+                            selector = turn_cap.payload_rows.first().filter(|first| first.position == 0).map(|first|
+                                evidence::ResultSelector { result_payload_row: idx, return_token_id: first.target_token_id,
+                                    target_token_id: row.target_token_id, unmasked_top_token_id: row.unmasked_top_token_id });
+                        }
                         match presence {
                             ResultRowPresence::Empty => self.empty_result_pos2_indices.push(idx),
                             ResultRowPresence::NonEmpty => {
@@ -565,6 +580,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         }
 
-        Ok(finish(self, turn_cap))
+        finish(self, turn_cap, selector)
     }
 }

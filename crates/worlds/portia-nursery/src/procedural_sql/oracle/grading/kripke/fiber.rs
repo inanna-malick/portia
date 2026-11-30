@@ -1,6 +1,10 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
 //! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
 mod subset_mean;
+mod event_rows;
+mod projections;
+#[cfg(test)]
+mod physical_tests;
 
 use super::super::super::snapshot::sqlite_pool;
 use super::super::archive::SessionEpistemicLedger;
@@ -37,9 +41,9 @@ fn scalar(relation: &TypedRelation) -> Option<i64> {
 }
 
 /// Keep the on-wire value exact when testing a scalar witness against an integer target.
-fn numeric_witness(relation: &TypedRelation) -> Option<num_rational::BigRational> {
+fn number(cell: &SqlScalar) -> Option<num_rational::BigRational> {
     use num_rational::BigRational;
-    Some(match single_cell(relation)? {
+    Some(match cell {
         SqlScalar::Int(n) => BigRational::from_integer((*n).into()),
         SqlScalar::UInt(n) => BigRational::from_integer((*n).into()),
         SqlScalar::Bool(b) => BigRational::from_integer(i64::from(*b).into()),
@@ -94,7 +98,7 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
 }
 
 /// Published rooms retain their original reference steps for replay and hashing.
-fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
+pub(in crate::procedural_sql::oracle::grading) fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
     use crate::procedural_sql::AlgebraicBoundLaw::NonNegativeElapsedFloor;
     match turn.bound {
         Some(SharpBoundSpec::Point { law: NonNegativeElapsedFloor, .. }
@@ -133,7 +137,7 @@ fn member_floor<'a>(rows: impl Iterator<Item = &'a Vec<SqlScalar>>) -> Option<(i
         .then_some((contribution, i128::from(population)))
 }
 
-fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
+pub(in crate::procedural_sql::oracle::grading) fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
     if a.columns.len() != b.columns.len() || a.rows.len() != b.rows.len() {
         return false;
     }
@@ -156,7 +160,7 @@ fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool
     rows(a) == rows(b)
 }
 
-async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
+pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
     let stmt = conn.prepare(sql).await?;
     let columns = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
     let budget = portia_sql::SqlQueryBudget::default();
@@ -192,6 +196,11 @@ struct Candidate<'a> {
     /// Each member law retains just the earlier reads certified on every world so far.
     prior_candidates: Vec<Vec<usize>>,
     subset_projections: Vec<Option<String>>,
+    exact_projection: projections::Projections,
+    scalar_projections: Vec<projections::Projections>,
+    event_proofs: Vec<event_rows::EventProof>,
+    event_fields: Option<Vec<String>>,
+    coverage_seen: Vec<bool>,
     ordered: bool,
     alternate_projections: &'a [Vec<usize>],
 }
@@ -205,12 +214,23 @@ impl Candidate<'_> {
         surviving: &mut [bool],
     ) -> anyhow::Result<()> {
         let actual = query(conn, self.sql).await?;
+        if base {
+            self.event_fields = event_rows::fields(self.sql, &actual.columns);
+        }
+        let visible_matches = !self.visible.rows_truncated
+            && (actual.rows.is_empty() && self.visible.relation.rows.is_empty()
+                || physically_equal(&self.visible.relation, &actual, true));
         let reference = query(conn, self.reference).await?;
         let mut exact = physically_equal(&actual, &reference, self.ordered);
         match &self.turn.read_obligation {
             ReadObligation::ExactRelation => {
+                if matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) {
+                    if let Some(value) = single_cell(&reference) {
+                        exact = self.exact_projection.retain(projections::scalar(&actual, value));
+                    }
+                }
                 if base {
-                    exact &= !self.visible.rows_truncated;
+                    exact &= visible_matches;
                 }
                 for (eligible, columns) in surviving[1..].iter_mut().zip(self.alternate_projections) {
                     if !*eligible {
@@ -231,17 +251,27 @@ impl Candidate<'_> {
                             .map(|row| columns.iter().map(|&i| row[i].clone()).collect())
                             .collect(),
                     };
-                    *eligible = (!base || !self.visible.rows_truncated)
+                    *eligible = (!base || visible_matches)
                         && physically_equal(&actual, &selected, self.ordered);
                 }
             }
             ReadObligation::SharpBound => {
+                let bound = self.turn.bound.as_ref().ok_or_else(|| anyhow::anyhow!("missing sharp bound"))?;
+                exact = match reference.rows.as_slice() {
+                    [row] => match (bound, row.as_slice()) {
+                        (SharpBoundSpec::ClosedInterval { .. }, [lo, hi]) => {
+                            self.exact_projection.retain(projections::interval(&actual, lo, hi))
+                        }
+                        (SharpBoundSpec::LowerBoundedRay { .. } | SharpBoundSpec::Point { .. }, [v]) => {
+                            self.exact_projection.retain(projections::scalar(&actual, v))
+                        }
+                        _ => false,
+                    },
+                    [] => !base && actual.rows.is_empty(),
+                    _ => false,
+                };
                 if base {
-                    exact &= self
-                        .turn
-                        .bound
-                        .as_ref()
-                        .is_some_and(|b| is_sharp(b, &self.visible.relation));
+                    exact &= is_sharp(bound, &reference) && visible_matches;
                 }
             }
             ReadObligation::Threshold {
@@ -259,21 +289,22 @@ impl Candidate<'_> {
                     return Ok(());
                 };
                 // SQLite may expose a Boolean as INTEGER 0/1 or a typed BOOLEAN column.
-                exact = scalar(&actual).is_some()
-                    && scalar(&actual) == scalar(&reference)
-                    && matches!(scalar(&reference), Some(0 | 1));
+                exact = single_cell(&reference).is_some_and(|value| {
+                    matches!(integer(value), Some(0 | 1))
+                        && self.exact_projection.retain(projections::scalar(&actual, value))
+                });
                 if base {
                     anyhow::ensure!(
                         scalar(&reference) == Some(i64::from(decision)),
                         "threshold reference disagrees with the fiber"
                     );
-                    exact &= scalar(&self.visible.relation) == Some(i64::from(decision));
+                    exact &= visible_matches;
                 }
-                for (((eligible, law), prior_indices), projection) in surviving[1..]
+                for (index, (((eligible, law), prior_indices), projection)) in surviving[1..]
                     .iter_mut()
                     .zip(witnesses)
                     .zip(&mut self.prior_candidates)
-                    .zip(&self.subset_projections)
+                    .zip(&self.subset_projections).enumerate()
                 {
                     if !*eligible {
                         continue;
@@ -282,6 +313,22 @@ impl Candidate<'_> {
                         BoundWitness::LowerSql(sql) => (sql, Some(true)),
                         BoundWitness::UpperSql(sql) => (sql, Some(false)),
                         BoundWitness::PointSql(sql) => (sql, None),
+                        BoundWitness::EventRows { sql, .. } => {
+                            if *comparison != ThresholdComparison::AtLeast || *target != 1
+                                || !decision && !self.coverage_seen[index] || self.visible.rows_truncated {
+                                *eligible = false;
+                                continue;
+                            }
+                            let events = query(conn, sql).await?;
+                            if base && (events.rows.is_empty() == decision
+                                || !visible_matches) {
+                                *eligible = false;
+                                continue;
+                            }
+                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields.as_deref());
+                            *eligible = self.scalar_projections[index].retain(paths);
+                            continue;
+                        }
                         BoundWitness::NonNegativeMeanRowsSql(sql) => {
                             let members = query(conn, sql).await?;
                             if let Some(projection) = projection {
@@ -329,12 +376,14 @@ impl Candidate<'_> {
                         }
                     };
                     let support = query(conn, &witness_sql(self.turn, sql)).await?;
-                    *eligible = numeric_witness(&actual).is_some_and(|n| Some(n) == numeric_witness(&support));
+                    *eligible = single_cell(&support).is_some_and(|value| {
+                        self.scalar_projections[index].retain(projections::scalar(&actual, value))
+                    });
                     if base {
                         let target = num_rational::BigRational::from_integer((*target).into());
-                        let observed = numeric_witness(&self.visible.relation)
+                        let observed = single_cell(&support).and_then(number)
                             .and_then(|n| entailed(*comparison, direction, meets(*comparison, n.cmp(&target))));
-                        *eligible &= observed == Some(decision);
+                        *eligible &= observed == Some(decision) && visible_matches;
                     }
                 }
             }
@@ -346,7 +395,7 @@ impl Candidate<'_> {
 
 /// Validate each constituent DML statement before running the original batch on its savepoint.
 /// sqlparser's lexer keeps quoted semicolons, escaped identifiers, and comments together.
-fn validate_mutant(batch: &str) -> anyhow::Result<()> {
+pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -> anyhow::Result<()> {
     use sqlparser::{
         dialect::SQLiteDialect,
         tokenizer::{Token, Tokenizer},
@@ -387,61 +436,6 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compare an actual pre-Ask page with the authored aggregate on an isolated SQLite clone.
-/// The same candidate must agree before and after every independent perturbation.
-pub(in crate::procedural_sql::oracle::grading) fn equivalent_witness_read(
-    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
-) -> anyhow::Result<bool> {
-    if visible.relation.rows.is_empty() { return Ok(false); }
-    equivalent_diagnostic_read(db, turn, sql, visible, &witness_sql(turn, reference))
-}
-
-/// Missing targets can be proved by observing the correctly scoped empty relation.
-pub(in crate::procedural_sql::oracle::grading) fn equivalent_diagnostic_read(
-    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
-) -> anyhow::Result<bool> {
-    if visible.rows_truncated { return Ok(false); }
-    let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
-    if sources.is_empty() || !sources.is_subset(&read_tables(db, [sql]).map_err(anyhow::Error::msg)?) {
-        return Ok(false);
-    }
-    let schemas = db.discover_schemas_metadata()?;
-    let bind = |query| match portia_sql::bind_sql_for_dialect(query, db.dialect(), Some(&schemas))? {
-        portia_sql::BoundSqlStatement::Read(bound) => Ok(bound),
-        _ => anyhow::bail!("Ask evidence requires a read"),
-    };
-    let expected_sources = bind(reference)?;
-    let actual_sources = bind(sql)?;
-    if !expected_sources.column_refs.is_subset(&actual_sources.column_refs) {
-        return Ok(false);
-    }
-    let parse = |query: &str| sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, query);
-    let identical = parse(sql)? == parse(reference)?;
-    // An identical bound expression has the same behavior under all inputs. Alternate expressions
-    // need a witness on which the answer changes, in addition to agreement on every supplied world.
-    if identical { return Ok(true); }
-    for mutant in &turn.mutants { validate_mutant(&mutant.sql)?; }
-    let clone = db.clone_sqlite_isolated()?;
-    let pool = sqlite_pool(&clone)?;
-    clone.block_on(async {
-        let mut tx = pool.begin().await?;
-        let base_reference = query(&mut tx, reference).await?;
-        if !physically_equal(&base_reference, &visible.relation, false) { return Ok(false); }
-        let mut changes = false;
-        for mutant in &turn.mutants {
-            let mut sp = tx.begin().await?;
-            sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
-            let expected = query(&mut sp, reference).await?;
-            let actual = query(&mut sp, sql).await?;
-            sp.rollback().await?;
-            if !physically_equal(&actual, &expected, false) { return Ok(false); }
-            changes |= !physically_equal(&base_reference, &expected, false);
-        }
-        tx.rollback().await?;
-        Ok(changes)
-    })
-}
-
 pub(in crate::procedural_sql::oracle::grading) fn check(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
@@ -460,7 +454,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     {
         return Err(F::UngroundedReadRows);
     }
-    if source == ResultRowSource::ExplicitRows {
+    if matches!(source, ResultRowSource::ExplicitRows | ResultRowSource::LastReadCursor) {
         let reported = TypedRelation::try_from(payload.rows.as_slice())?;
         if !reported.cells_sequence_eq(&receipt.page.relation) {
             return Err(F::ResultMismatch);
@@ -487,13 +481,33 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         _ => &[],
     };
     validate_read(reference)?;
+    let negative_threshold = matches!((&turn.read_obligation, &turn.bound),
+        (ReadObligation::Threshold { comparison, target, .. }, Some(bound))
+            if fiber_decision(bound, *comparison, *target) == Some(false));
+    let mut coverage_seen = Vec::with_capacity(witnesses.len());
     for witness in witnesses {
+        let mut coverage = true;
         match witness {
+            BoundWitness::EventRows { sql, negative_coverage } => {
+                validate_read(sql)?;
+                if let Some((guard, comparison, cutoff)) = negative_coverage {
+                    validate_read(guard)?;
+                    if negative_threshold {
+                        let relation = crate::procedural_sql::query_sqlite_relation(db, guard)?;
+                        let target = num_rational::BigRational::from_integer((*cutoff).into());
+                        coverage = single_cell(&relation).and_then(number)
+                            .is_some_and(|n| meets(*comparison, n.cmp(&target)))
+                            && super::super::evidence::observed_relation(db, turn, &ledger.unmutated_reads_before(None), guard)?;
+                    }
+                }
+            }
+
             BoundWitness::LowerSql(sql)
             | BoundWitness::UpperSql(sql)
             | BoundWitness::PointSql(sql)
             | BoundWitness::NonNegativeMeanRowsSql(sql) => validate_read(sql)?,
         }
+        coverage_seen.push(coverage);
     }
     for mutant in &turn.mutants {
         validate_mutant(&mutant.sql)?;
@@ -519,6 +533,11 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         reference: &reference,
         sql: receipt.sql,
         visible: &receipt.page,
+        event_fields: None,
+        event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
+        exact_projection: Default::default(),
+        scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),
+        coverage_seen,
         ordered,
         alternate_projections,
         subset_projections: witnesses
@@ -559,6 +578,13 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         transaction.rollback().await?;
         anyhow::Ok(())
     })?;
+    surviving[0] &= candidate.exact_projection.unambiguous();
+    for (i, witness) in witnesses.iter().enumerate() {
+        surviving[i + 1] &= candidate.scalar_projections[i].unambiguous();
+        if matches!(witness, BoundWitness::EventRows { .. }) {
+            surviving[i + 1] &= candidate.event_proofs[i].contrasted();
+        }
+    }
     OracleCheck::require(surviving.into_iter().any(|s| s), F::ResultMismatch)
 }
 

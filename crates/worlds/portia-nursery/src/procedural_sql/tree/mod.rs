@@ -7,7 +7,7 @@ pub(crate) mod operational;
 mod portfolio;
 pub use operational::{
     calibration_candidate_cardinality_triplet, calibration_observation_pair,
-    calibration_schema_disclosure_pair, operational_tree, try_operational_tree,
+    calibration_schema_disclosure_pair, discovery_tables, operational_tree, try_operational_tree,
 };
 
 pub use calibration::DEFAULT_CALIBRATION_WORLD_COUNT;
@@ -216,6 +216,10 @@ impl ScenarioBranchNode {
                         "node {id} training exercise in held-out world");
                     anyhow::ensure!(match (exercise, &self.oracle) {
                         (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
+                        (Exercise::ReconcileReceipt { receipt }, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::CommitWrite { .. }
+                            | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                            world.operational().is_some_and(|w| matches!(w.state.projection, super::DbProjectionOp::Receiving { .. })
+                                && super::schema::causal::tracers::Tracer::from_world(w).receipt_a() == receipt),
                         (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
                         | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
                         | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })

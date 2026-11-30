@@ -16,8 +16,8 @@ use portia_runtime::CaptureBoundary;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
 
 #[test]
-fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
-    assert_eq!(EpistemicRuleTag::ALL.len(), 20);
+fn oracle_rule_enum_wire_serde_is_bijective_over_all_rules() {
+    assert_eq!(EpistemicRuleTag::ALL.len(), 21);
     assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
     assert_eq!(
         OracleCaptureHarvestConfig::default().seed,
@@ -287,6 +287,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     use super::harvester::OnPolicyOracleHarvester;
     use super::obligations::assemble_oracle_obligations;
     use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
+    use portia_compiler::cartridge_compile::SlotRange;
     use portia_sql::recipes::ModelScaleTier;
     use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
@@ -329,6 +330,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     // ModePayload(Read) CloseTag[0] with duplicate activation_key rows (`p0` == `p1_dup`):
     let pay_pos = vec![0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let p0 = push(pay_pos.clone(), CanonicalPrimary, CartridgeBank::ModePayload(Mode::Read));
+    let p_guard = push(pay_pos.clone(), CanonicalPrimary, CartridgeBank::ModePayload(Mode::Read));
     let p1_dup = push(pay_pos, WarmMemoryDirectCommit, CartridgeBank::ModePayload(Mode::Read));
     let p_neg = push(
         vec![0.0, -2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -338,16 +340,18 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.payload_scope_rows
         .entry(Mode::Read)
         .or_default()
-        .extend([p0, p1_dup, p_neg]);
+        .extend([p0, p_guard, p1_dup, p_neg]);
     h.payload_groups
         .insert((Mode::Read, CaptureBoundary::CloseTag { subtoken_index: 0 }, TOKEN_NEWLINE), vec![
             (p0, 501),
+            (p_guard, 502),
             (p1_dup, 777),
         ]);
 
     // ModePlan(Read) close with duplicate activation_key rows (`m0` == `m1_dup`):
     let plan_pos = vec![0.0, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0];
     let m0 = push(plan_pos.clone(), CanonicalPrimary, CartridgeBank::ModePlan(Mode::Read));
+    let m_guard = push(plan_pos.clone(), CanonicalPrimary, CartridgeBank::ModePlan(Mode::Read));
     let m1_dup = push(plan_pos, WarmMemoryDirectCommit, CartridgeBank::ModePlan(Mode::Read));
     let m_neg = push(
         vec![0.0, 0.0, -4.0, 5.0, 0.0, 0.0, 0.0, 0.0],
@@ -357,9 +361,12 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.plan_scope_rows
         .entry(Mode::Read)
         .or_default()
-        .extend([m0, m1_dup, m_neg]);
+        .extend([m0, m_guard, m1_dup, m_neg]);
     h.plan_positive_rows
-        .insert(Mode::Read, vec![(m0, Some(601)), (m1_dup, Some(888))]);
+        .insert(Mode::Read, vec![(m0, Some(601)), (m_guard, Some(602)), (m1_dup, Some(888))]);
+    h.row_trajectory_ids[p_guard] = 1;
+    h.row_trajectory_ids[m_guard] = 1;
+    h.router_background_rows.extend([p0, p1_dup, p_guard]);
 
     let assembled = assemble_oracle_obligations(
         &h,
@@ -393,11 +400,14 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         .iter()
         .find(|o| o.obligation_id.starts_with("payload_read_"))
         .unwrap();
+    assert_eq!(r3b_ob.background_prompt_indices, [p0, p_guard]);
+    assert_eq!(pay_ob.positive_prompt_indices, [p0, p_guard]);
+    assert_eq!(pay_ob.negative_prompt_indices, [p_neg]);
     let pay_rc = pay_ob.readout_contrast.as_ref().unwrap();
     assert!(pay_rc.suppress_token_ids.is_empty());
     assert_eq!(
         pay_rc.competitor_by_row,
-        std::collections::BTreeMap::from([(p0, TokenId::new(501))])
+        std::collections::BTreeMap::from([(p0, TokenId::new(501)), (p_guard, TokenId::new(502))])
     );
 
     let plan_ob = assembled
@@ -409,8 +419,38 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     assert!(plan_rc.suppress_token_ids.is_empty());
     assert_eq!(
         plan_rc.competitor_by_row,
-        std::collections::BTreeMap::from([(m0, TokenId::new(601))])
+        std::collections::BTreeMap::from([(m0, TokenId::new(601)), (m_guard, TokenId::new(602))])
     );
+
+    // A physical capture reserves a 21st router pair for the discretionary policy hold.
+    let hold = EpistemicRuleTag::R7dAbstainPolicyHold;
+    let physical_hold = assembled.obligations.iter()
+        .find(|o| o.obligation_id == hold.as_str()).unwrap();
+    assert_eq!(physical_hold.slots, SlotRange::pair(32 + 40));
+    assert_eq!(pay_ob.slots, SlotRange::pair(32 + 42));
+    assert_eq!(plan_ob.slots, SlotRange::pair(32 + 42));
+
+    // A classic capture has no policy hold and must fit its payload and plan in the old 42 slots.
+    h.evidence.has_classic = true;
+    h.groups.remove(&hold);
+    let classic = assemble_oracle_obligations(
+        &h, portia_nursery::InteractionChannel::HumanColleague, 22, 32, 42,
+        ModelScaleTier::Mid4B, std::path::Path::new("unused_on_mid4b_tier.json"),
+    ).expect("assemble all classic router, payload and plan obligations");
+    assert_eq!(classic.obligations.len(), 22);
+    assert_eq!(classic.rule_positive_counts.len(), 20);
+    assert!(!classic.rule_positive_counts.contains_key(&hold));
+    for obligation in &classic.obligations {
+        if obligation.obligation_id == pay_ob.obligation_id
+            || obligation.obligation_id == plan_ob.obligation_id
+        {
+            assert_eq!(obligation.slots, SlotRange::pair(32 + 40));
+        } else {
+            let physical = assembled.obligations.iter()
+                .find(|o| o.obligation_id == obligation.obligation_id).unwrap();
+            assert_eq!(obligation.slots, physical.slots);
+        }
+    }
 }
 
 #[test]

@@ -167,10 +167,14 @@ pub enum ObservationForkFamily {
     DispatchObservedMiss,
     SchemaDisclosure,
     CandidateCardinality,
+    RestrictedMutation,
+    ConditionalMutation,
+    ResultPresence,
 }
 
 impl ObservationForkFamily {
-    pub const ALL: [Self; 3] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality];
+    pub const ALL: [Self; 6] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality,
+        Self::RestrictedMutation, Self::ConditionalMutation, Self::ResultPresence];
 }
 
 /// Index of the reference SQL whose reply is intended to separate matched worlds.
@@ -213,6 +217,11 @@ pub struct AskGrounding {
     /// Complete physical relations required before the operator may disclose the missing fact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_reads: Vec<String>,
+    /// Each inner list is a sufficient conjunction of independently observed relations.
+    /// For example, a population, its completed count and its elapsed floor support the
+    /// same clarification as a single pending-count census.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternative_reads: Vec<Vec<String>>,
     /// These scalars must have been disclosed and cited before an authored question grants the final answer. Other grounded wording goes to independent review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_citations: Vec<portia_sql::SqlScalar>,
@@ -255,6 +264,13 @@ pub enum BoundWitness {
     /// All rows are (unique member key, nonnegative contribution floor, population size).
     /// Even a partial wire page proves a lower bound from just the members it contains.
     NonNegativeMeanRowsSql(String),
+    /// Complete physical rows matching the event. A negative can additionally require
+    /// a verified scalar observation, its comparison and the coverage cutoff.
+    EventRows {
+        sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_coverage: Option<(String, ThresholdComparison, i64)>,
+    },
 }
 
 /// Counterfactual training turns on the story's actual records and constraints.
@@ -266,6 +282,7 @@ pub enum CalibrationExercise {
     RecoverWrite,
     MissingRecord { target_key: i64 },
     LocateRemittance { reference: i64 },
+    ReconcileReceipt { receipt: u32 },
     RestrictedParent { target_key: i64 },
     Veto,
     ReadOnly,

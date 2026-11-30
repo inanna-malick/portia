@@ -1,6 +1,6 @@
 //! Genuine On-Policy Procedural Counterfactual Oracle Capture Harvester
-//! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling a 20-rule unimodal `OrientTrunk`
-//! (`40` slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
+//! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling the unimodal `OrientTrunk`
+//! (paired slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
 pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};
@@ -218,9 +218,11 @@ pub(super) fn run_oracle_capture_harvest_with_units(
 struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
+    operational_tape: harvester::tape::OperationalTape,
     oracle_decisions: Vec<evidence::OracleDecision>,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
+    room_counts_by_depth: BTreeMap<usize, usize>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
     sibling_pairs: evidence::VerifiedPairs,
@@ -234,6 +236,7 @@ fn capture_scope(
     config: &OracleCaptureHarvestConfig, units: &[procedural::ProceduralHarvestWorkUnit],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
+    support: &BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
 ) -> CaptureScope {
     use portia_sql::recipes::ModelScaleTier;
     let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
@@ -243,19 +246,19 @@ fn capture_scope(
         return scope;
     }
     scope.reasons.extend(sibling_pairs.coverage_gaps());
+    scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel));
     if harvester.evidence.has_classic {
         scope.reasons.push("mixed operational and classic calibration worlds".into());
     }
     let tier = ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim);
-    let exact = match (tier, setup.wire_style.is_post_think()) {
-        (ModelScaleTier::Sub1B, false) => Some(24),
-        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false) => Some(12),
+    let required = match (tier, setup.wire_style.is_post_think(), worlds.len()) {
+        (ModelScaleTier::Sub1B, false, count) if count != 24 => Some("24"),
+        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false, count)
+            if !matches!(count, 12 | 24) => Some("12 or 24"),
         _ => None,
     };
-    if let Some(required) = exact {
-        if worlds.len() != required {
-            scope.reasons.push(format!("requires {required} independent worlds for {:?}; captured {}", tier, worlds.len()));
-        }
+    if let Some(required) = required {
+        scope.reasons.push(format!("requires {required} independent worlds for {tier:?}; captured {}", worlds.len()));
     }
     if scope.fit_worlds == 0 || scope.guard_worlds == 0 {
         scope.reasons.push("both independent fit and guard folds are required".into());
@@ -315,7 +318,10 @@ pub(super) fn finalize_oracle_capture_harvest(
     for decision in &mut harvester.evidence.decisions {
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
-    let support = evidence::rule_support(&harvester.evidence.decisions);
+    harvester.evidence.tape.verify(&mut harvester.evidence.decisions,
+        &lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&setup.checkpoint_dir.join("tokenizer.json"))?,
+        &harvester.row_token_ids)?;
+    let support = evidence::rule_support(&harvester.evidence.decisions, units)?;
     let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
     if config.shrink_failures && !sibling_pairs.records.is_empty() {
         let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;
@@ -337,7 +343,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             }
         }
     }
-    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs);
+    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
     let sidecar_file_name = activation_sidecar_name(output_path)?;
@@ -381,7 +387,14 @@ pub(super) fn finalize_oracle_capture_harvest(
         )
         .context("failed elaborating multi-scale SQL circuit plan")?;
 
+    let mut room_counts_by_depth = BTreeMap::new();
+    for unit in units {
+        for id in &unit.node_ids {
+            *room_counts_by_depth.entry(unit.tree.nodes[*id].depth()).or_default() += 1;
+        }
+    }
     let bundle_json = OracleCaptureBundleJson {
+        room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
             capture_scope: Some(scope),
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
@@ -402,6 +415,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             ..CompileCartridgeInputSpec::default()
         },
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
+        operational_tape: harvester.evidence.tape,
         oracle_decisions: harvester.evidence.decisions,
         router_mode_first_tokens: portia_core::bpe::qwen35_mode_first_tokens().map(|(id, token)| (id, token.mode)).collect(),
         rule_support: support.clone(),

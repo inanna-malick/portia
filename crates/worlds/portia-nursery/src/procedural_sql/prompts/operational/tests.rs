@@ -562,3 +562,24 @@ fn translated_commissions_use_the_local_business_terms() {
         }
     }
 }
+
+#[test]
+fn localized_dispatch_dialogue_cites_the_measured_frontier() {
+    use crate::procedural_sql::OperationalDisturbances;
+    for (lagging_frontier, clock, minute) in [(false, "01:40", "100"), (true, "01:20", "80")] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
+            disturbances: OperationalDisturbances {lagging_frontier, ..Default::default()},
+            operational_rows: 25.try_into().unwrap(),
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 179, state);
+        let node = operational_node(&world, StoryBeat::Complication);
+        for language in ScenarioLanguage::ALL {
+            let mut localized = node.clone();
+            crate::procedural_sql::tree::operational::hydrate_reference(&world, &mut localized).unwrap();
+            apply_operational_node_overlay(&world, &mut localized, InteractionChannel::HumanColleague, language, OperationalPromptFlavor::Plain).unwrap();
+            let question = &localized.reference_steps.iter().find(|s| s.mode == portia_core::Mode::Ask).unwrap().payload;
+            assert!(question.contains(clock) && question.contains(minute), "{language:?}: {question}");
+        }
+    }
+}

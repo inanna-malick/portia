@@ -189,7 +189,7 @@ pub fn regrade_report_with_bank(
             let mut visible_node = node.clone();
             visible_node.user_prompt.clone_from(&rec.user_prompt);
             let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
-                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()))?;
+                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()), true)?;
             rec.spec_reviews = reviews;
             let raw_verdict = evaluate_node_submission_with_reviewed_asks(
                 &tree.world,
@@ -306,6 +306,9 @@ pub fn regrade_report_with_bank(
             .map(|r| r.node_id)
             .collect();
 
+        let rejected: BTreeSet<_> = ep.nodes.iter()
+            .filter(|r| r.spec_reviews.iter().any(super::spec_defect::SpecDefectReview::rejected_deferred_ask))
+            .map(|r| r.node_id).collect();
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
         for (index, rec) in ep.nodes.iter_mut().enumerate() {
@@ -322,8 +325,17 @@ pub fn regrade_report_with_bank(
                 .all(|anc| usable_by_nid.get(&anc.node_id()) == Some(&true));
             let unbroken =
                 ancestors_usable && lineage.iter().all(|n| !rescued.contains(&n.node_id()));
-            rec.lineage =
-                super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken);
+            // A checkpoint genuinely replayed its ancestors. All other children retain
+            // the SQLite snapshot and wire history they actually inherited. A later
+            // judgment changes the score of that path, never its physical replay.
+            let conditional = lineage.iter().rev().skip(1)
+                .find(|ancestor| rejected.contains(&ancestor.node_id()) || rescued.contains(&ancestor.node_id()))
+                .is_some_and(|ancestor| rejected.contains(&ancestor.node_id()));
+            rec.lineage = if conditional && !rescued.contains(&rec.node_id) {
+                super::LineageContinuity::ConditionalAfterRejectedAsk
+            } else {
+                super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken)
+            };
 
             if index < scored_count {
                 ep_passed += usize::from(rec.verdict.is_pass());
@@ -356,6 +368,7 @@ pub fn regrade_report_with_bank(
     report.by_task_kind = buckets.by_task_kind;
     report.by_language = buckets.by_language;
     report.by_depth = buckets.by_depth;
+    report.by_lineage = buckets.by_lineage;
     report.retained_failures = new_failures;
 
     let happy_summary_label = if report.self_check {
