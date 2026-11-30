@@ -694,4 +694,5 @@ class _SolveManifest:
             "n_trajectories": max(self.traj_ids) + 1 if self.traj_ids else 0,
             "n_stage_pairs_whitened": self.n_stage_pairs,
             "sibling_pair_whitening": self.sibling_pair_diagnostics,
+            **({"oracle_fit_support": self.oracle_fit_report} if self.oracle_fit_report is not None else {}),
         }
