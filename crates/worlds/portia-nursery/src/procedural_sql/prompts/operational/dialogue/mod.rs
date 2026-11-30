@@ -73,6 +73,12 @@ pub fn apply_operational_node_overlay(
     }
     node.session.channel = channel;
     node.session.actor.language = lang;
+    if channel.is_subagent() {
+        node.session.actor.persona = crate::procedural_sql::PersonaCard::DirectEngineer;
+        node.session.actor.actor_traits.clear();
+        node.session.actor.schema_visibility =
+            crate::procedural_sql::SchemaVisibility::BlindDomainConcepts;
+    }
     node.user_prompt = prompt.user_prompt;
     node.canonical_spec = Some(prompt.canonical_spec);
     node.prompt_contract = prompt.prompt_contract;
