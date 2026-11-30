@@ -4,6 +4,7 @@ mod billing;
 mod jobs;
 mod audience;
 mod rollup;
+mod workspace;
 
 pub(super) fn read(sql: String, tables: &[&str]) -> NodeOracleSpec {
     NodeOracleSpec::ReadQuery { reference_sql: sql, ordered: true, required_tables: tables.iter().map(|s| (*s).to_owned()).collect() }
@@ -20,6 +21,7 @@ pub(crate) fn node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNod
         DbProjectionOp::Cohort { unfinished_jobs } => jobs::node(world, unfinished_jobs, beat, coord, session, entering),
         DbProjectionOp::CohortRollup { window_scoped_cap } => audience::node(world, window_scoped_cap, beat, coord, session, entering),
         DbProjectionOp::Rollup { .. } => rollup::node(world,beat,coord,session,entering),
-        _ => unreachable!("non-billing projection delegated to billing domain"),
+        DbProjectionOp::Workspace {open_invoice} => workspace::node(world,open_invoice,beat,coord,session,entering),
+        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..} => unreachable!("handled by tracer domains"),
     }
 }

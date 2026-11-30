@@ -4,6 +4,7 @@ pub(crate) mod billing;
 pub(crate) mod jobs;
 pub(crate) mod audience;
 pub(crate) mod rollup;
+pub(crate) mod workspace;
 
 pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
     let partition = match world.partition {
@@ -19,7 +20,8 @@ pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::Cohort { .. } => jobs::ddl(world),
         DbProjectionOp::CohortRollup { .. } => audience::ddl(world),
         DbProjectionOp::Rollup { .. } => rollup::ddl(world),
-        _ => unreachable!("non-billing projection delegated to billing domain"),
+        DbProjectionOp::Workspace { .. } => workspace::ddl(world),
+        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..} => unreachable!("handled by tracer domains"),
     }
 }
 
@@ -29,6 +31,19 @@ pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::Cohort { unfinished_jobs } => jobs::seed(world, unfinished_jobs),
         DbProjectionOp::CohortRollup { window_scoped_cap } => audience::seed(world, window_scoped_cap),
         DbProjectionOp::Rollup { retry_fanout } => rollup::seed(world,retry_fanout),
-        _ => unreachable!("non-billing projection delegated to billing domain"),
+        DbProjectionOp::Workspace { open_invoice } => workspace::seed(world,open_invoice),
+        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..} => unreachable!("handled by tracer domains"),
     }
+}
+
+pub(crate) fn domain_slug(world:&OperationalSqlWorld)->String {
+    let family=match world.state.projection{
+        DbProjectionOp::Billing {..}=>billing::names(world).account[0],
+        DbProjectionOp::Cohort {..}=>jobs::names(world).release[0],
+        DbProjectionOp::CohortRollup {..}=>audience::names(world).window[0],
+        DbProjectionOp::Rollup {..}=>rollup::names(world).group[0],
+        DbProjectionOp::Workspace {..}=>workspace::names(world).account[0],
+        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..}=>unreachable!("handled by tracer domains"),
+    };
+    format!("{family}_{}",world.seed)
 }
