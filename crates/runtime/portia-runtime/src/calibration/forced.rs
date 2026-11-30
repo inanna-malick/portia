@@ -10,6 +10,7 @@ use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, NonEmptyLiterals, P
 
 pub(super) struct ForcedStepRecord {
     pub(super) target_token_id: u32,
+    pub(super) unmasked_top_token_id: Option<u32>,
     pub(super) competitor_token_id: u32,
     pub(super) preceding_layers: LayerMap<CapturedLayerState>,
 }
@@ -115,6 +116,7 @@ fn step_pre_tokenized<W: WorkerTransport + ?Sized>(
     let samp_tid = sampled.as_ref().map_or(target_tid, |s| s.token_id);
     let rec = ForcedStepRecord {
         target_token_id: target_tid,
+        unmasked_top_token_id: top.first().copied(),
         competitor_token_id: select_competitor_token_id(top, samp_tid, target_tid),
         preceding_layers: prev_layers.clone(),
     };
@@ -163,6 +165,7 @@ fn force_literal_span<W: WorkerTransport + ?Sized>(
         let top = if !prev_top_ids.is_empty() { prev_top_ids.as_slice() } else { sampled.top_token_ids.as_slice() };
         steps.push(ForcedStepRecord {
             target_token_id: sampled.token_id,
+            unmasked_top_token_id: prev_top_ids.first().copied(),
             competitor_token_id: select_competitor_token_id(top, sampled.token_id, sampled.token_id),
             preceding_layers: prev_layers.clone(),
         });
