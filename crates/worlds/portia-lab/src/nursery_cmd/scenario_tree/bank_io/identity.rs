@@ -1,5 +1,7 @@
 //! Canonical content and coordinates of the immutable bank supplied to a sweep.
-use super::{NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V4};
+use super::{
+    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
+};
 use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
 use anyhow::{ensure, Context, Result};
 use portia_nursery::procedural_sql::{BranchNodeCoord, WorldPartition};
@@ -12,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BankTreeInventory {
     pub episode_index: usize,
     pub domain_slug: String,
-    pub domain_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_index: Option<usize>,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -33,10 +36,39 @@ fn canonical_digest(value: &mut Value) -> Result<String> {
 }
 
 impl NurseryScenarioBankJson {
+    pub(in crate::nursery_cmd::scenario_tree) fn verify_distinct_worlds(
+        &self,
+        checked: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        for tree in &self.trees {
+            if let Some(world) = tree.world.operational() {
+                // The complete physical world recipe includes partition, seed, and projection choices.
+                if checked.insert(serde_json::to_vec(world)?) {
+                    tree.world.verify_witnesses().with_context(|| {
+                        format!("verifying physical witnesses for tree {}", tree.tree_id)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn materialized_value(&self) -> Result<Value> {
-        let mut value = serde_json::to_value(self)?;
+        // Invoke the derived material-only serializer. The public Serialize impl
+        // adds publication metadata after hashing these fields.
+        let mut value = Self::serialize(self, serde_json::value::Serializer)?;
         // Re-publication of a readable v3 input uses the current format.
         value["schema_version"] = NURSERY_SCENARIO_BANK_SCHEMA_V4.into();
+        // Operational world descriptors keep the projection recipe and seed.
+        // Bind the exact DDL (including empty tables/views) and ordered seed SQL
+        // that the live driver would execute under this version of the projector.
+        let mut physical = BTreeMap::new();
+        for tree in &self.trees {
+            let mut hash = Sha256::new();
+            serde_json::to_writer(&mut hash, &(tree.world.ddl_sql(), tree.world.seed_sql()))?;
+            physical.insert(&tree.tree_id, format!("{:x}", hash.finalize()));
+        }
+        value["materialized_sql_sha256_by_tree"] = serde_json::to_value(physical)?;
         Ok(value)
     }
 
@@ -53,7 +85,7 @@ impl NurseryScenarioBankJson {
                 tree.tree_id
             );
             ensure!(
-                tree.world.spec.partition == self.partition
+                tree.world.partition() == self.partition
                     && tree.channel == self.channel
                     && tree
                         .nodes
@@ -62,6 +94,18 @@ impl NurseryScenarioBankJson {
                 "tree {} disagrees with the bank partition or channel",
                 tree.tree_id
             );
+            for node in &tree.nodes {
+                use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
+                if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+                {
+                    ensure!(
+                        node.transition.entering.focused_primary().is_some(),
+                        "tree {} anaphoric node {} requires a live primary referent",
+                        tree.tree_id,
+                        node.node_id()
+                    );
+                }
+            }
             ensure!(
                 episode_indices.insert(tree.episode_index),
                 "duplicate bank episode index {}",
@@ -73,8 +117,11 @@ impl NurseryScenarioBankJson {
                         tree.tree_id.clone(),
                         BankTreeInventory {
                             episode_index: tree.episode_index,
-                            domain_slug: tree.world.domain_slug.clone(),
-                            domain_index: tree.world.spec.domain_index,
+                            domain_slug: tree.world.domain_slug().to_owned(),
+                            domain_index: tree
+                                .world
+                                .classic()
+                                .map(|classic| classic.spec.domain_index),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -120,35 +167,65 @@ impl NurseryScenarioBankJson {
     }
 }
 
+impl Serialize for NurseryScenarioBankJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::ser::Error::custom)?;
+        self.published_document()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NurseryScenarioBankJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = portia_core::exo::tml_v0::deserialize_strict_json_value(deserializer)?;
+        let bank = Self::deserialize(&raw).map_err(serde::de::Error::custom)?;
+        validate_published_document(raw, &bank).map_err(serde::de::Error::custom)?;
+        bank.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::de::Error::custom)?;
+        Ok(bank)
+    }
+}
+
 // Remove only the publication metadata. Unknown fields in the saved material must
 // also invalidate its fingerprint, even when an older typed reader would ignore them.
-pub(super) fn validate_published_document(raw: &str, bank: &NurseryScenarioBankJson) -> Result<()> {
-    let mut raw_value: Value = serde_json::from_str(raw)?;
-    let object = raw_value
-        .as_object_mut()
-        .context("invalid materialized bank")?;
+fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -> Result<()> {
+    let object = raw.as_object_mut().context("invalid materialized bank")?;
     let metadata = ["bank_content_sha256", "bank_inventory", "bank_partition"];
-    if bank.schema_version != NURSERY_SCENARIO_BANK_SCHEMA_V4 {
+    if bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3 {
+        // Reading historical v3 material for a new sweep cannot supply provenance
+        // for an old run. The fresh report binds the upgraded material.
         ensure!(
-            metadata.iter().all(|key| !object.contains_key(*key)),
+            metadata.iter().all(|key| !object.contains_key(*key))
+                && !object.contains_key("materialized_sql_sha256_by_tree"),
             "bank identity metadata requires the current publication format"
         );
         bank.inventory()?;
-        // Historical v3 files predate bank seals. Reading their material for a new
-        // sweep binds the new report; it cannot establish provenance for an old run.
         return Ok(());
     }
+    ensure!(
+        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V4,
+        "unsupported scenario bank version {}",
+        bank.schema_version
+    );
+    let mut header = serde_json::Map::new();
+    for key in metadata {
+        header.insert(
+            key.into(),
+            object
+                .remove(key)
+                .context("missing bank identity metadata")?,
+        );
+    }
     let recorded: ScenarioBankIdentity =
-        serde_json::from_str(raw).context("missing or invalid bank identity")?;
+        serde_json::from_value(Value::Object(header)).context("invalid bank identity")?;
     ensure!(
         recorded == bank.content_identity()?,
         "scenario bank content SHA-256, partition or inventory mismatch"
     );
-    for key in metadata {
-        object.remove(key);
-    }
     ensure!(
-        canonical_digest(&mut raw_value)? == recorded.bank_content_sha256,
+        canonical_digest(&mut raw)? == recorded.bank_content_sha256,
         "scenario bank contains unrecognized material or a stale content SHA-256"
     );
     Ok(())
@@ -194,9 +271,9 @@ impl ScenarioBankIdentity {
             );
             let material = material_by_id[ep.tree_id.as_str()];
             ensure!(
-                ep.table_count == material.world.spec.table_count
-                    && ep.columns_per_table == material.world.spec.columns_per_table
-                    && ep.schema_trait == material.world.spec.schema_trait_slug(),
+                ep.table_count == material.world.table_count()
+                    && ep.columns_per_table == material.world.columns_per_table()
+                    && ep.schema_trait == material.world.schema_trait_slug(),
                 "mismatched report world {}",
                 ep.tree_id
             );
