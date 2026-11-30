@@ -292,6 +292,23 @@ fn receiving_bays_replay_the_saved_physical_naming_scheme() {
 }
 
 #[test]
+fn signed_9d_receiving_world_rematerializes_its_original_sql() {
+    use sha2::{Digest, Sha256};
+    // Original 9d7964d7 standard colleague bank, held_out_eval_pallet_reconciliation_570a41be738a2df0_1.
+    let saved: ProceduralSqlWorld = serde_json::from_value(serde_json::json!({
+        "operational": {
+            "partition": "held_out_eval", "purpose": "standard", "seed": 0x570a_41be_738a_2df0u64,
+            "state": {
+                "disturbances": {"linked_history": true, "nullable_facet": false},
+                "operational_rows": 530, "projection": {"receiving": {"evidence": "linked_posted"}}
+            }
+        }
+    })).unwrap();
+    let physical = serde_json::to_vec(&(saved.ddl_sql(), saved.seed_sql())).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(physical)), "54c90b1e91be6881de287b87254cfbcc1b9e496cb14780ff470741c8769d7ff9");
+}
+
+#[test]
 fn public_labels_replay_unversioned_sqlite_records_and_survive_shrinking() {
     use crate::procedural_sql::schema::causal::domains;
     let seed = 5_106_535_459_602_277_645;
