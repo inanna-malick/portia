@@ -8,6 +8,8 @@ use portia_core::Mode;
 use portia_nursery::procedural_sql::*;
 use proptest::prelude::*;
 
+mod fixtures;
+
 fn build_world_and_room(
     topology: RelationalTopology,
     pk: PkStorageKind,
@@ -26,47 +28,11 @@ fn build_world_and_room(
         topology,
         seed,
     ));
-    let session = SessionEnvelope::default();
-    let starting = NodeWorldState::initial(&world);
-    let turn_spec = TurnIntentSpec {
-        task,
-        opening_hint: 0,
-        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-        turn_hazards: Vec::new(),
+    let name = match &task {
+        BranchTaskKind::CommitDml { op, .. } => format!("kripke_{}",op.slug()),
+        _ => unreachable!("post-write fixture requires DML"),
     };
-    let plan = synthesize_node_plan(&world, &session, &starting, &turn_spec);
-    let exiting = plan.post_state;
-    let node = ScenarioBranchNode {
-        scenario: None,
-        coord: BranchNodeCoord {
-            node_id: 0,
-            parent_node_id: None,
-            depth: 0,
-            branch_slot: 0,
-        },
-        session,
-        floor_relics: Vec::new(),
-        turn_hazards: Vec::new(),
-        stance: BranchStance::GovernedMutation,
-        task_kind: plan.task_kind,
-        opening_hint: 0,
-        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-        english_opening: plan.english_opening,
-        subagent_brief_style: plan.subagent_brief_style,
-        user_prompt: plan.user_prompt,
-        canonical_spec: plan.canonical_spec,
-        prompt_contract: plan.prompt_contract,
-        colleague_interrupt: plan.colleague_interrupt,
-        ask_reply: plan.ask_reply,
-        operator_policy: plan.operator_policy,
-        transition: NodeStateTransition {
-            entering: starting,
-            exiting,
-        },
-        oracle: plan.oracle,
-        reference_steps: plan.reference_steps,
-        flawed_sql_candidates: plan.flawed_sql_candidates,
-    };
+    let node = fixtures::room(&name,&task);
     (world, node)
 }
 
@@ -338,7 +304,7 @@ proptest! {
 
     #[test]
     fn proptest_reference_commit_traces_earn_perfect_and_wrong_key_post_reads_downgrade(
-        seed in 0u64..1000,
+        missing_key in -10000i64..-1,
         op in prop_oneof![
             Just(DmlOperationKind::Insert),
             Just(DmlOperationKind::SingleKeyUpdate),
@@ -348,7 +314,7 @@ proptest! {
         let (world, node) = build_world_and_room(
             RelationalTopology::ParentChildOneToMany,
             PkStorageKind::SingleIntegerPk,
-            seed,
+            match op { DmlOperationKind::Insert => 103, DmlOperationKind::SingleKeyUpdate => 102, DmlOperationKind::UnreferencedDelete => 101, _ => unreachable!() },
             BranchTaskKind::CommitDml {
                 op,
                 approval: WriteApprovalPolicy::Approve,
@@ -365,7 +331,7 @@ proptest! {
         let mut wrong_post = steps;
         wrong_post[post_idx] = ObservedTurnStep::accepted(
             Mode::Read,
-            format!("SELECT {pk_col} FROM {pt} WHERE {pk_col} = -999999;"),
+            format!("SELECT {pk_col} FROM {pt} WHERE {pk_col} = {missing_key};"),
         );
         prop_assert_eq!(
             grade_trace(&world, &node, wrong_post),

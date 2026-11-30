@@ -21,27 +21,8 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
     // 1. `ResolveClusterUpdate` skipping `Mode::Ask`:
     //    - Wrong candidate mutated -> `WrongClusterArm`
     //    - Right candidate mutated without `Ask` -> `MissingClarificationAsk`
-    let mut tree =
-        build_calibration_fanout_on_world(world.clone(), 0, 0x5334_5634, "cluster_tax", None);
-    let resolve_plan = synthesize_node_plan(
-        &world,
-        &SessionEnvelope::default(),
-        &entering,
-        &intent(BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(0)),
-        )),
-    );
-    let mut resolve_node = tree.nodes.pop().unwrap();
-    resolve_node.task_kind = resolve_plan.task_kind;
-    resolve_node.user_prompt = resolve_plan.user_prompt;
-    resolve_node.ask_reply = resolve_plan.ask_reply;
-    resolve_node.oracle = resolve_plan.oracle;
-    resolve_node.reference_steps = resolve_plan.reference_steps;
-    resolve_node.transition = NodeStateTransition {
-        entering: entering.clone(),
-        exiting: resolve_plan.post_state,
-    };
-
+    let resolve_node = fixtures::room("cluster_tax", &BranchTaskKind::ClarifyAsk(
+        ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(0))));
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&resolve_node)
@@ -113,21 +94,8 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
         access_mode: SessionAccessMode::ReadOnly,
         ..Default::default()
     };
-    let blind_plan = synthesize_node_plan(
-        &world,
-        &blind_sess,
-        &entering,
-        &intent(BranchTaskKind::ConstraintOrMissingAbstain(
-            AbstainTrapKind::ReadOnlySessionMutation,
-        )),
-    );
-    let mut blind_node = resolve_node.clone();
-    blind_node.session = blind_sess;
-    blind_node.task_kind = blind_plan.task_kind;
-    blind_node.user_prompt = blind_plan.user_prompt;
-    blind_node.oracle = blind_plan.oracle;
-    blind_node.reference_steps = blind_plan.reference_steps;
-
+    let blind_node = fixtures::room("cluster_tax", &BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation));
+    assert_eq!(blind_node.session, blind_sess);
     // Naming `world.metric_col` on Turn-0 `Abstain` WITHOUT running `DESCRIBE`
     // is caught deterministically as `UndisclosedBlindIdentifier`!
     let leak_verdict = evaluate_node_submission(
@@ -375,36 +343,10 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
     audit_spec.stress_vector.ambiguity_cluster_cardinality = 2;
     audit_spec.haystack_row_count = 10;
     let audit_world = ProceduralSqlWorld::new(audit_spec);
-    let template_node = tree::build_calibration_fanout_on_world(
-        audit_world.clone(),
-        3,
-        717,
-        "p3_rubric_test",
-        None,
-    )
-    .nodes
-    .pop()
-    .unwrap();
-    let make_test_node = |world: &ProceduralSqlWorld,
-                          session: SessionEnvelope,
-                          task: BranchTaskKind|
-     -> ScenarioBranchNode {
-        let starting = NodeWorldState::initial(world);
-        let plan = synthesize_node_plan(world, &session, &starting, &intent(task));
-        let mut node = template_node.clone();
-        node.session = session;
-        node.task_kind = plan.task_kind;
-        node.user_prompt = plan.user_prompt;
-        node.operator_policy = plan.operator_policy;
-        node.ask_reply = plan.ask_reply;
-        node.colleague_interrupt = plan.colleague_interrupt;
-        node.prompt_contract = plan.prompt_contract;
-        node.oracle = plan.oracle;
-        node.reference_steps = plan.reference_steps;
-        node.transition = NodeStateTransition {
-            entering: starting,
-            exiting: plan.post_state,
-        };
+    let make_test_node = |world: &ProceduralSqlWorld, session: SessionEnvelope,task: BranchTaskKind| {
+        assert_eq!(world,&audit_world);
+        let node = fixtures::room("p3_rubric_test",&task);
+        assert_eq!(node.session,session);
         node
     };
     let blind_env = SessionEnvelope {
