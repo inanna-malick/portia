@@ -129,6 +129,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         && !ask_answered_in_task
                                         && (task_phase == DiscoveryPhase::TaskStart
                                             || task_phase == DiscoveryPhase::DataObserved
+                                            || has_probed
                                             || pending_write != PendingWriteObligation::None);
                                     assert_eq!(
                                         modes.contains(&Mode::Ask),

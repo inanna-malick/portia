@@ -115,7 +115,7 @@ impl EvalDifficultyTier {
     ) -> Self {
         use super::super::{ReadObligation, ResolutionLocus};
         use super::{NodeOracleSpec, WriteApprovalPolicy};
-        use Self::{Easy, Hard, Medium, XHard};
+        use EvalDifficultyTier::{Easy, Hard, Medium, XHard};
 
         let unresolved = turn.resolution != ResolutionLocus::DbSettled;
         match oracle {
