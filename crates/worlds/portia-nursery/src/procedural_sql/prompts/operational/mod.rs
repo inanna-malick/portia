@@ -172,7 +172,16 @@ fn apply_shift_handoff(
         DbProjectionOp::Transfer { .. } => return,
     };
     let choice = Sha256::digest(case.as_bytes())[0];
-    if StoryBeat::ALL[usize::from(choice % 3)] != beat {
+    let mut placement = StoryBeat::ALL[usize::from(choice % 3)];
+    // Date-role controls compare their deliberately precise or ambiguous middle request
+    // with its literal source. Put any handoff for that turn at the end of the episode.
+    use crate::procedural_sql::{OperationalWorldPurpose, ScenarioControl};
+    if matches!(model.purpose, OperationalWorldPurpose::Control(control) if control != ScenarioControl::ContextSwitchHygiene)
+        && placement == StoryBeat::Complication
+    {
+        placement = StoryBeat::Resolution;
+    }
+    if placement != beat {
         return;
     }
     let alternate = choice & 0x80 != 0;
