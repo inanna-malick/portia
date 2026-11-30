@@ -8,6 +8,19 @@ use crate::procedural_sql::schema::{qi, sql_str};
 use portia_sql::{candidate_removal_matches, CandidateRemovalEffect};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn operational_read(
+    node: &ScenarioBranchNode, db: &SqlxMultiDbBackend, ledger: &SessionEpistemicLedger<'_>,
+    before_step: Option<usize>, reference: &str,
+) -> Check {
+    let turn = node.scenario.as_ref().ok_or(F::MissingDiagnosticWitness)?;
+    for (sql, page) in ledger.unmutated_reads_before(before_step) {
+        if kripke::fiber::equivalent_diagnostic_read(db, turn, sql, page, reference)? {
+            return Ok(OracleCheck::default());
+        }
+    }
+    Err(F::MissingDiagnosticWitness)
+}
+
 pub(super) fn candidates(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,

@@ -177,6 +177,7 @@ pub enum ColleagueBlockerFact {
         target_key: Option<Vec<SqlScalar>>,
     },
     VetoedByYou,
+    StoredRestriction { evidence: portia_sql::TypedRelation },
 }
 
 /// Closed 6-variant ground-truth outcome slip (`0` internal `BranchTaskKind` compiler slugs).
@@ -189,6 +190,7 @@ pub enum OutcomeFact {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidates: Vec<AmbiguousCandidateFact>,
     },
+    AwaitingCoverage { evidence: portia_sql::TypedRelation },
     EmptyQueryResult,
     NonEmptyQueryResult {
         row_count: usize,

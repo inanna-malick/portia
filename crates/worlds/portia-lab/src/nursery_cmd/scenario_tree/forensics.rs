@@ -245,6 +245,7 @@ pub(super) fn extract_reference_sql(node: &ScenarioBranchNode) -> Vec<String> {
             causal_probe_sql,
             proposed_write_sql,
         } => vec![causal_probe_sql.clone(), proposed_write_sql.clone()],
+        NodeOracleSpec::PolicyHold { evidence_sql, .. } => vec![evidence_sql.clone()],
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
             ..
