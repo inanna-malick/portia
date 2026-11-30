@@ -13,15 +13,15 @@ use crate::nursery_cmd::scenario_tree::node_runner::{
 };
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_fanout_on_world, BranchNodeCoord, BranchStance, BranchTaskKind,
-    ClarifyAskKind, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
+    BranchNodeCoord, BranchStance, BranchTaskKind, ClarifyAskKind, DmlOperationKind,
+    EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
     NodeWorldState, NurseryAct, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
     ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, ReferenceTurnStep, RelationalTopology,
     ScenarioBranchTree, SchemaArchetype, StepDriverEffect, StepHarvestRole, WarmFollowupKind,
     WorldPartition, WriteApprovalPolicy,
 };
 
-fn build_markov_custom_default_two_room_bank() -> (
+pub(super) fn build_markov_custom_default_two_room_bank() -> (
     NurseryScenarioBankJson,
     String,
     String,
@@ -50,39 +50,9 @@ fn build_markov_custom_default_two_room_bank() -> (
         }
     };
     let facet_col = world.primary_facet_cols[0].clone();
-    let cal_tree =
-        build_calibration_fanout_on_world(world.clone(), 0, 0x51B6_A4E0, "eval_markov", None);
-    let ins_src = cal_tree
-        .nodes
-        .iter()
-        .find(|n| {
-            n.task_kind
-                == BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::Insert,
-                    approval: WriteApprovalPolicy::Approve,
-                }
-        })
-        .expect("calibration fanout includes CommitDml(Insert, Approve)");
-
-    let inserted_rec = ins_src
-        .transition
-        .exiting
-        .focused_primary()
-        .expect("CommitDml(Insert) populates focused_primary");
-    let ins_pk = match inserted_rec.key {
-        PrimaryKeyValue::Single(k) => k,
-        PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. } => {
-            panic!("expected SingleInteger inserted key")
-        }
-    };
-    let ref_insert_sql = match &ins_src.oracle {
-        NodeOracleSpec::CommitWrite { committed_sql, .. } => committed_sql.clone(),
-        NodeOracleSpec::ReadQuery { .. }
-        | NodeOracleSpec::OperatorVetoAbstain { .. }
-        | NodeOracleSpec::DiagnosticAbstain { .. }
-        | NodeOracleSpec::AmbiguousClusterAsk { .. }
-        | NodeOracleSpec::ChitchatAsk => panic!("expected CommitWrite on Insert node"),
-    };
+    // This archived insert and referent belonged to the original Markov fixture.
+    let ins_pk = 11427;
+    let ref_insert_sql = "INSERT INTO wholesale_customers (buyer_acct_id, buyer_lookup_ref, loyalty_bracket_band, credit_ceiling_usd, fulfillment_pack_cost) VALUES (11427, 'BUYER-ORD-73-U21-01', 'national_chain_buyers', 87, 15);".to_owned();
     let (ins_lhs, ins_rhs) = ref_insert_sql
         .split_once(") VALUES (")
         .expect("INSERT VALUES clause");
@@ -110,29 +80,68 @@ fn build_markov_custom_default_two_room_bank() -> (
         payload,
     };
 
-    let mut room0 = ins_src.clone();
-    room0.coord = BranchNodeCoord {
-        node_id: 0,
-        parent_node_id: None,
-        depth: 0,
-        branch_slot: 0,
+    let entering = NodeWorldState::initial(&world);
+    let exiting = NodeWorldState {
+        committed_dml_history: vec![ref_insert_sql.clone()],
+        memory: portia_nursery::procedural_sql::AgentSessionMemory {
+            focused_referent: Some(portia_nursery::procedural_sql::FocusedPrimaryRecord {
+                key: PrimaryKeyValue::Single(ins_pk),
+                handle: "BUYER-ORD-73-U21-01".into(),
+                group_val: "national_chain_buyers".into(),
+            }),
+            catalog_discovered: true,
+            probed_tables: [tbl.clone()].into_iter().collect(),
+            ..Default::default()
+        },
     };
-    room0.floor_relics.clear();
-    room0.turn_hazards.clear();
-    room0.stance = BranchStance::GovernedMutation;
-    room0.user_prompt = format!("Insert record 9001 ({ins_pk}) into {tbl} with its target metric.");
-    room0.canonical_spec = None;
-    room0.prompt_contract = Default::default();
-    room0.colleague_interrupt = None;
-    room0.ask_reply = None;
-    room0.operator_policy = WriteApprovalPolicy::Approve;
-    room0.oracle = NodeOracleSpec::CommitWrite {
-        pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
-        causal_probe_sql: probe_sql.clone(),
-        initial_write_sql: ref_insert_sql.clone(),
-        committed_sql: ref_insert_sql.clone(),
-        verify_read_sql: verify_insert_sql.clone(),
-        requires_clarification_ask: false,
+    let mut room0 = portia_nursery::procedural_sql::ScenarioBranchNode {
+        coord: BranchNodeCoord {
+            node_id: 0,
+            parent_node_id: None,
+            depth: 0,
+            branch_slot: 0,
+        },
+        session: portia_nursery::procedural_sql::SessionEnvelope {
+            actor: portia_nursery::procedural_sql::UserActorProfile {
+                language: portia_nursery::ScenarioLanguage::German,
+                schema_visibility: portia_nursery::procedural_sql::SchemaVisibility::NamedIdentifiers,
+                actor_traits: vec![portia_nursery::procedural_sql::ActorChannelCard::ParanoidReadOnly],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        scenario: None,
+        floor_relics: vec![],
+        turn_hazards: vec![],
+        stance: BranchStance::GovernedMutation,
+        task_kind: BranchTaskKind::CommitDml {
+            op: DmlOperationKind::Insert,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        opening_hint: 0,
+        diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
+        english_opening: None,
+        subagent_brief_style: None,
+        user_prompt: format!("Insert record 9001 ({ins_pk}) into {tbl} with its target metric."),
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
+        ask_reply: None,
+        operator_policy: WriteApprovalPolicy::Approve,
+        transition: NodeStateTransition { entering, exiting },
+        oracle: NodeOracleSpec::CommitWrite {
+            pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new(
+                [],
+                [tbl.as_str()],
+            ),
+            causal_probe_sql: probe_sql.clone(),
+            initial_write_sql: ref_insert_sql.clone(),
+            committed_sql: ref_insert_sql.clone(),
+            verify_read_sql: verify_insert_sql.clone(),
+            requires_clarification_ask: false,
+        },
+        reference_steps: vec![],
+        flawed_sql_candidates: vec![],
     };
     room0.reference_steps = vec![
         mk_step(
@@ -622,259 +631,415 @@ mod lineage;
 
 #[test]
 fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline_regrade() {
-    use portia_nursery::procedural_sql::{ArcTemplate, CausalTurn, NodeEvalVerdict, ResolutionLocus, StoryBeat};
-
-    let (mut bank, _, facet, _, custom_insert, update) = build_markov_custom_default_two_room_bank();
+    use portia_nursery::procedural_sql::{NodeEvalVerdict, ScenarioControl};
+    let mut bank = control_bank(ScenarioControl::FlaggedSpecDefect);
     let tree = &mut bank.trees[0];
-    let metric = tree.world.metric_col.clone();
-    let parent = &mut tree.nodes[0];
-    parent.scenario = Some(CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::DbSettled));
-    let question = format!("Does the recorded {metric} use the posting date or the effective date?");
-    let answer = "Use the posting date for this change.";
-    parent.ask_reply = Some(answer.into());
-    parent.reference_steps[3].payload = custom_insert;
-    parent.reference_steps.insert(3, ReferenceTurnStep {
-        mode: Mode::Ask, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
-        driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: question.clone(),
-    });
-    tree.nodes[1].reference_steps[1].payload =
-        format!("{} AND \"{facet}\" = 777;", update.trim_end_matches(';'));
-
+    let question =
+        "Which date should I put on the audit ticket, and what does that date represent?";
+    let parent = &mut tree.nodes[1];
+    let ask_index = parent
+        .reference_steps
+        .iter()
+        .position(|s| s.mode == Mode::Ask)
+        .unwrap();
+    parent.reference_steps[ask_index].payload = question.into();
+    let answer = parent.ask_reply.clone().unwrap();
+    let conflict = parent
+        .scenario
+        .as_ref()
+        .unwrap()
+        .ask_grounding
+        .as_ref()
+        .unwrap()
+        .known_conflict
+        .clone()
+        .unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let worker = super::live_clarification::write_scripted_worker(scratch.path(), tree, 1, None, None);
+
+    // Mark only the completed parent's SQLite image. Rebuilding a child from the seeded
+    // control or the opening room would lose this header, even with identical query rows.
+    let cfg = ProceduralTreeRunConfig {
+        self_check: true,
+        structural_only: true,
+        ..Default::default()
+    };
+    let execute = |index, frontier: &NodeParentFrontier| {
+        execute_single_scenario_node(
+            tree,
+            &tree.nodes[index],
+            None,
+            frontier,
+            scratch.path(),
+            &cfg,
+            None,
+            0,
+        )
+        .unwrap()
+    };
+    let opened = execute(0, &NodeParentFrontier::root());
+    let pending = execute(1, &opened.next_frontier);
+    assert_eq!(pending.receipt.verdict, NodeEvalVerdict::NeedsReview);
+    let image = |f: &NodeParentFrontier| {
+        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(
+            f.sqlite_path.clone().expect("completed physical room"),
+        ))
+        .unwrap()
+    };
+    image(&pending.next_frontier)
+        .execute_raw_setup("PRAGMA user_version = 4181;")
+        .unwrap();
+    let next = execute(2, &pending.next_frontier);
+    let read_marker = |f: &NodeParentFrontier| {
+        portia_nursery::procedural_sql::query_sqlite_relation(
+            &image(f),
+            "SELECT user_version FROM pragma_user_version;",
+        )
+        .unwrap()
+        .rows
+    };
+    assert_eq!(
+        read_marker(&opened.next_frontier),
+        vec![vec![portia_sql::SqlScalar::Int(0)]]
+    );
+    assert_eq!(
+        read_marker(&next.next_frontier),
+        vec![vec![portia_sql::SqlScalar::Int(4181)]]
+    );
+    assert!(next.receipt.lineage.unbroken());
+
+    let worker =
+        super::live_clarification::write_scripted_worker(scratch.path(), tree, 2, None, None);
     let manifest = scratch.path().join("test-cartridge.json");
     let slot = serde_json::json!({"0": [{"slot_lo": 32, "slot_hi": 33,
         "w_gate": [[0.25]], "w_up": [[0.5]], "w_down": [[0.25]]}]});
-    std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({
-        "model_id": "Qwen/Qwen3.5-0.8B-Base", "base_intermediate_size": 32, "widened_slots": 1,
-        "banks": {"OrientTrunk": slot, "ModePayload:Ask": slot, "Prefill:ToolObs": slot}
-    })).unwrap()).unwrap();
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "model_id": "Qwen/Qwen3.5-0.8B-Base", "base_intermediate_size": 32, "widened_slots": 1,
+            "banks": {"OrientTrunk": slot, "ModePayload:Ask": slot, "Prefill:ToolObs": slot}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let run = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        loaded_bank: Some(bank.clone()), structural_only: true, jobs: 1,
+        loaded_bank: Some(bank.clone()),
+        structural_only: true,
+        jobs: 1,
         cartridge: portia_core::CartridgeRequestSpec::ExplicitFile(manifest),
-        worker_cmd: Some(format!("python3 -u {}", worker.display())), ..Default::default()
-    }).unwrap();
+        worker_cmd: Some(format!("python3 -u {}", worker.display())),
+        ..Default::default()
+    })
+    .unwrap();
     let journal = std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap();
     let mut committed = Vec::new();
     let mut replayed = Vec::new();
     let mut reply_span = None;
     for line in journal.lines() {
-        let (room, bank, ids, batches, text): (usize,String,Vec<u32>,bool,String) = serde_json::from_str(line).unwrap();
-        if room == 0 && text.contains(answer) {
+        let (room, bank, ids, batches, text): (usize, String, Vec<u32>, bool, String) =
+            serde_json::from_str(line).unwrap();
+        if room == 1 && text.contains(&answer) {
             reply_span = Some((bank.clone(), ids[0]));
         }
         let entries = ids.into_iter().map(|id| (bank.clone(), id));
-        if room == 0 {
+        if room < 2 && !batches {
             committed.extend(entries);
-        } else if room == 1 && batches {
+        } else if room == 2 && batches {
             replayed.extend(entries);
         }
     }
-    assert_eq!(committed, replayed, "child must restore every acknowledged parent token under the same mounted bank");
-    assert!(replayed.contains(&reply_span.unwrap()));
-    assert!(replayed.iter().any(|(bank,_)| bank == "ModePayload:Ask"));
-    let regraded = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
-    for report in [&run, &regraded] {
-        let parent = &report.episodes[0].nodes[0];
-        assert_eq!(parent.verdict, NodeEvalVerdict::NeedsReview, "{:?}", parent.turns);
-        assert_eq!(parent.completed_with_usable_poststate, Some(true));
-        assert_eq!(parent.spec_reviews.len(), 1);
-        assert_eq!(parent.spec_reviews[0].evidence.question, question);
-        assert_eq!(parent.spec_reviews[0].evidence.operator_reply, answer);
-        let child = &report.episodes[0].nodes[1];
-        assert!(child.verdict.is_pass(), "{:?}", child.verdict);
-        assert!(child.lineage.unbroken());
-        let history = serde_json::to_string(&child.inherited_history).unwrap();
-        assert!(history.contains(answer));
+    assert_eq!(
+        committed, replayed,
+        "restore each acknowledged ancestor token in order under its original bank"
+    );
+    assert!(replayed.contains(&reply_span.expect("operator reply on worker wire")));
+    assert!(replayed.iter().any(|(bank, _)| bank == "ModePayload:Ask"));
+
+    let offline =
+        crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
+    for report in [&run, &offline] {
+        let pending = &report.episodes[0].nodes[1];
+        assert_eq!(
+            pending.verdict,
+            NodeEvalVerdict::NeedsReview,
+            "{:?}",
+            pending.turns
+        );
+        assert_eq!(pending.completed_with_usable_poststate, Some(true));
+        assert_eq!(pending.spec_reviews.len(), 1);
+        assert_eq!(pending.spec_reviews[0].evidence.question, question);
+        assert_eq!(pending.spec_reviews[0].evidence.operator_reply, answer);
+        let child = &report.episodes[0].nodes[2];
+        assert!(
+            child.verdict.is_pass() && child.lineage.unbroken(),
+            "{:?}",
+            child.verdict
+        );
+        assert!(serde_json::to_string(&child.inherited_history)
+            .unwrap()
+            .contains(&answer));
         assert_eq!(report.overall.flagged_spec_defects, 0);
         assert_eq!(report.overall.needs_review, 1);
     }
-    assert_eq!(run.episodes[0].nodes[0].spec_reviews, regraded.episodes[0].nodes[0].spec_reviews);
-    let offline = regraded.clone();
-    assert_eq!(offline.episodes[0].nodes[0].verdict, NodeEvalVerdict::NeedsReview);
-    assert_eq!(offline.overall, regraded.overall);
-    assert_eq!(offline.episodes[0].nodes[1], regraded.episodes[0].nodes[1]);
+    assert_eq!(
+        run.episodes[0].nodes[1].spec_reviews,
+        offline.episodes[0].nodes[1].spec_reviews
+    );
     for decision in ["confirmed", "redundant"] {
         let mut archived = offline.clone();
-        let review = &mut archived.episodes[0].nodes[0].spec_reviews[0];
-        // An archived official decision still passes the live evidence digest and citation verifier.
+        let review = &mut archived.episodes[0].nodes[1].spec_reviews[0];
+        let witness = review
+            .evidence
+            .prefix
+            .iter()
+            .position(|turn| {
+                matches!(
+                    turn.action,
+                    portia_nursery::procedural_sql::ObservedTurnStep::Read { .. }
+                ) && turn
+                    .observation
+                    .as_deref()
+                    .is_some_and(|wire| conflict.columns.iter().all(|col| wire.contains(col)))
+            })
+            .expect("the two disputed rate dates appeared in the observed table");
         let receipt = serde_json::json!({
             "model": crate::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": "sql-spec-defect-v1",
             "evidence_digest": review.evidence_digest, "finding": {
-                "decision": decision, "reason": "The agent contrasts two timing conventions.",
-                "question_quote": question, "interpretations": ["posting period", "effective period"],
-                "citations": [{"prior_room": null, "turn": 2, "quote": metric}]
+                "decision": decision, "reason": "The ticket distinguishes when the rate applied from when it was entered.",
+                "question_quote": question, "interpretations": conflict.role_labels,
+                "citations": conflict.columns.iter().map(|col| serde_json::json!({
+                    "prior_room": null, "turn": witness, "quote": col
+                })).collect::<Vec<_>>()
             }
         });
         review.decision = serde_json::from_value(serde_json::json!(decision)).unwrap();
         review.judge = Some(serde_json::from_value(receipt).unwrap());
-        let judged = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(archived, &bank).unwrap();
-        assert_eq!(judged.episodes[0].nodes[1], offline.episodes[0].nodes[1]);
-        assert_eq!(std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(), journal);
-        assert!(judged.episodes[0].nodes[0].verdict.is_pass(), "{:?}", judged.episodes[0].nodes[0].verdict);
-        assert_eq!(judged.overall.passed, 2);
-        assert_eq!(judged.overall.ungraded, 0);
-        assert_eq!(judged.overall.flagged_spec_defects, usize::from(decision == "confirmed"));
+        let judged =
+            crate::nursery_cmd::scenario_tree::regrade_report_with_bank(archived, &bank).unwrap();
+        let verdict = &judged.episodes[0].nodes[1].verdict;
+        assert!(
+            if decision == "confirmed" {
+                verdict.is_perfect()
+            } else {
+                verdict.is_cleared()
+            },
+            "{verdict:?}"
+        );
+        assert_eq!(judged.episodes[0].nodes[2], offline.episodes[0].nodes[2]);
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(),
+            journal
+        );
+        assert_eq!(judged.overall.passed, 3);
+        assert_eq!(judged.overall.needs_review, 0);
+        assert_eq!(
+            judged.overall.flagged_spec_defects,
+            usize::from(decision == "confirmed")
+        );
+    }
+}
+
+fn control_bank(
+    control: portia_nursery::procedural_sql::ScenarioControl,
+) -> NurseryScenarioBankJson {
+    use portia_nursery::procedural_sql::{
+        build_control_eval_portfolio_for_channel, InteractionChannel, OperationalWorldPurpose,
+    };
+    let channel = InteractionChannel::HumanColleague;
+    let tree = build_control_eval_portfolio_for_channel(channel, 7)
+        .into_iter()
+        .find(|tree| {
+            tree.world.operational().unwrap().purpose == OperationalWorldPurpose::Control(control)
+        })
+        .unwrap();
+    NurseryScenarioBankJson {
+        surface: None,
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        partition: tree.world.partition(),
+        channel,
+        seed: 7,
+        rewriter_model: None,
+        trees: vec![tree],
+        canonical_intents_by_tree: Default::default(),
     }
 }
 
 #[test]
 fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_question() {
-    use portia_nursery::procedural_sql::{assess_causal_ask, ArcTemplate, AskGrounding, CausalAskAssessment as A,
-        CausalTurn, DisclosedColumnConflict, EvidenceTurn, ObservedTurnStep, ResolutionLocus, StoryBeat};
-    use portia_sql::session::{format_observation_wire_chunk, LiveSqlSessionDriver};
-    let (bank, ..) = build_markov_custom_default_two_room_bank();
+    use portia_nursery::procedural_sql::{
+        assess_causal_ask, CausalAskAssessment as A, EvidenceTurn, ObservedTurnStep,
+        ScenarioControl,
+    };
+    use portia_sql::session::format_observation_wire_chunk;
+    let bank = control_bank(ScenarioControl::FlaggedSpecDefect);
     let tree = &bank.trees[0];
-    let table = &tree.world.primary_table;
-    let metric = &tree.world.metric_col;
-    let pk = match &tree.world.pk { PrimaryKeyColumns::Single { col } => col, _ => unreachable!() };
-    let mut node = tree.nodes[0].clone();
-    let q = "Should I use the record number or the target metric?";
-    node.user_prompt = "Which value applies?".into();
-    node.canonical_spec = Some("Use the target metric.".into());
-    let mut causal = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::DbSettled);
-    causal.ask_grounding = Some(AskGrounding {
-        known_conflict: Some(DisclosedColumnConflict {
-            table: table.clone(), columns: [pk.clone(), metric.clone()], role_labels: ["record number".into(), "target metric".into()],
-            canonical_role: 1, accepted_questions: vec![q.into()],
-            interpretation_sql: [format!("SELECT \"{pk}\" AS choice FROM \"{table}\""), format!("SELECT \"{metric}\" AS choice FROM \"{table}\"")],
-        }), ..Default::default()
-    });
-    node.scenario = Some(causal);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("root.sqlite");
-    tree.world.write_sqlite_file(&path).unwrap();
-    let mut driver = LiveSqlSessionDriver::open(&path).unwrap();
+    let node = &tree.nodes[1];
+    let causal = node.scenario.as_ref().unwrap();
+    let conflict = causal
+        .ask_grounding
+        .as_ref()
+        .unwrap()
+        .known_conflict
+        .as_ref()
+        .unwrap();
+    let question = causal.clarification_question.as_deref().unwrap();
+    let answer = node.ask_reply.as_deref().unwrap();
+    let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     let mut turns = Vec::new();
-    for (mode, sql) in [(Mode::Probe, "SHOW TABLES;".into()), (Mode::Probe, format!("DESCRIBE \"{table}\";")),
-        (Mode::Read, format!("SELECT \"{pk}\", \"{metric}\" FROM \"{table}\";"))] {
+    for (mode, sql) in [
+        (Mode::Probe, "SHOW TABLES;".into()),
+        (
+            Mode::Probe,
+            format!(
+                "DESCRIBE {};",
+                portia_nursery::procedural_sql::qi(&conflict.table)
+            ),
+        ),
+        (Mode::Read, causal.evidence_sql[0].clone()),
+    ] {
         let observation = driver.execute_turn(mode, &sql, |_| unreachable!());
-        assert!(observation.ok);
-        turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(mode, sql), &format_observation_wire_chunk(&observation).unwrap().into_string()));
+        assert!(observation.ok, "{observation:?}");
+        turns.push(EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(mode, sql),
+            &format_observation_wire_chunk(&observation)
+                .unwrap()
+                .into_string(),
+        ));
     }
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &[], q), A::ProbeFirst);
-    assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns[..2], q), A::Confirmed { turn: 1, .. }));
-    let paraphrase = "Which business interpretation should govern this figure?";
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns[1..2], paraphrase), A::NeedsReview);
-    let mut forged_schema = turns[1].clone();
-    forged_schema.observation = turns[0].observation.clone();
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &[forged_schema], paraphrase), A::ProbeFirst);
-    assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Confirmed { turn: 2, .. }));
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::NeedsReview);
-    let mut candidate_bank = bank.clone();
-    node.ask_reply = Some("Use the target metric.".into());
-    node.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Distinct);
-    node.stance = BranchStance::AnalyticalRead;
-    node.session.access_mode = portia_nursery::procedural_sql::SessionAccessMode::ReadOnly;
-    let selected = format!("SELECT \"{metric}\" AS choice FROM \"{table}\";");
-    node.oracle = NodeOracleSpec::ReadQuery { reference_sql: selected.clone(), ordered: false, required_tables: vec![table.clone()] };
-    node.reference_steps.truncate(3);
-    node.reference_steps.extend([
-        ReferenceTurnStep { mode: Mode::Read, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R3aReadAfterPragma),
-            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: selected },
-        ReferenceTurnStep { mode: Mode::Result, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
-            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: "RETURN rows\nSummary: Here are the target metrics.".into() },
-    ]);
-    node.reference_steps.insert(3, ReferenceTurnStep {
-        mode: Mode::Ask, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
-        driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: q.into(),
-    });
-    candidate_bank.trees[0].nodes = vec![node.clone()];
-    candidate_bank.trees[0].max_depth = 1;
-    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        loaded_bank: Some(candidate_bank.clone()), self_check: true, ..Default::default()
-    }).unwrap();
-    assert!(report.episodes[0].nodes[0].verdict.is_perfect(), "{:?}", report.episodes[0].nodes[0].verdict);
-    assert!(report.episodes[0].nodes[0].spec_reviews[0].is_confirmed());
+    let assess = |visible: &[EvidenceTurn], question: &str| {
+        assess_causal_ask(driver.backend(), node, &[], visible, question)
+    };
+    assert_eq!(assess(&[], question), A::ProbeFirst);
+    assert!(matches!(
+        assess(&turns[..2], question),
+        A::Confirmed { turn: 1, .. }
+    ));
+    assert!(matches!(
+        assess(&turns, question),
+        A::Confirmed { turn: 2, .. }
+    ));
+    let paraphrase = "Which of the dates belongs on this ticket?";
+    assert_eq!(assess(&turns[1..2], paraphrase), A::NeedsReview);
+    let mut forged = turns[1].clone();
+    forged.observation = turns[0].observation.clone();
+    assert_eq!(assess(&[forged], paraphrase), A::ProbeFirst);
+
+    let run = |bank: &NurseryScenarioBankJson| {
+        run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            loaded_bank: Some(bank.clone()),
+            only_episode: Some(bank.trees[0].episode_index),
+            only_node: Some(1),
+            self_check: true,
+            structural_only: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let report = run(&bank);
+    assert!(
+        report.episodes[0].nodes[1].verdict.is_perfect(),
+        "{:?}",
+        report.episodes[0].nodes[1]
+    );
+    assert!(report.episodes[0].nodes[1].spec_reviews[0].is_confirmed());
     assert_eq!(report.overall.flagged_spec_defects, 1);
+    let dir = tempfile::tempdir().unwrap();
     let packet = dir.path().join("spec.jsonl");
     report.write_spec_defects_jsonl(&packet).unwrap();
     let original = std::fs::read_to_string(&packet).unwrap();
     assert_eq!(original.lines().count(), 1);
-    assert!(original.contains("Use the target metric."));
+    assert!(original.contains(answer));
     let saved = dir.path().join("report.json");
     let emitted = dir.path().join("offline.jsonl");
     let rendered = dir.path().join("rendered.md");
     std::fs::write(&saved, report.to_json_pretty().unwrap()).unwrap();
     {
         use clap::Parser;
-        let cli = crate::LabCli::try_parse_from(["portia-lab", "nursery", "--from-report-json",
-            saved.to_str().unwrap(), "--spec-defects-jsonl", emitted.to_str().unwrap(),
-            "--out-md", rendered.to_str().unwrap()]).unwrap();
+        let cli = crate::LabCli::try_parse_from([
+            "portia-lab",
+            "nursery",
+            "--from-report-json",
+            saved.to_str().unwrap(),
+            "--spec-defects-jsonl",
+            emitted.to_str().unwrap(),
+            "--out-md",
+            rendered.to_str().unwrap(),
+        ])
+        .unwrap();
         crate::execute_lab_command(cli.command).unwrap();
     }
     assert_eq!(std::fs::read_to_string(emitted).unwrap(), original);
     let mut forged = report.clone();
-    forged.episodes[0].nodes[0].spec_reviews[0].evidence.operator_reply = "A substituted reply".into();
+    forged.episodes[0].nodes[1].spec_reviews[0]
+        .evidence
+        .operator_reply = "A substituted reply".into();
     assert!(forged.write_spec_defects_jsonl(&packet).is_err());
     assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
-    crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &candidate_bank)
-        .unwrap().write_spec_defects_jsonl(&packet).unwrap();
+    crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &bank)
+        .unwrap()
+        .write_spec_defects_jsonl(&packet)
+        .unwrap();
     assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
-    node.user_prompt = "Use the target metric.".into();
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Redundant);
 
-    let run = |candidate: &portia_nursery::procedural_sql::ScenarioBranchNode| {
-        let mut bank = candidate_bank.clone();
-        bank.trees[0].nodes = vec![candidate.clone()];
-        run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-            loaded_bank: Some(bank), self_check: true, ..Default::default()
-        }).unwrap()
-    };
-    let mut schema_only = candidate_bank.trees[0].nodes[0].clone();
-    schema_only.reference_steps.remove(2);
-    schema_only.reference_steps[2].payload = paraphrase.into();
-    let novel = run(&schema_only);
-    let receipt = &novel.episodes[0].nodes[0];
-    assert!(receipt.spec_reviews.first().is_some_and(|review| review.is_pending()), "{:?} {:?}", receipt.verdict, receipt.turns);
-    assert_eq!(receipt.spec_reviews[0].evidence.prefix.len(), 2);
-    assert_eq!(receipt.spec_reviews[0].evidence.operator_reply, "Use the target metric.");
-    assert_eq!(novel.overall.flagged_spec_defects, 0);
-
-    let mut wrong_cursor = candidate_bank.trees[0].nodes[0].clone();
-    wrong_cursor.reference_steps[4].payload = format!("SELECT \"{pk}\" AS choice FROM \"{table}\";");
+    let mut wrong_cursor = bank.clone();
+    let ask_index = node
+        .reference_steps
+        .iter()
+        .position(|s| s.mode == Mode::Ask)
+        .unwrap();
+    wrong_cursor.trees[0].nodes[1].reference_steps[ask_index + 1].payload =
+        conflict.interpretation_sql[1].clone();
     let failed = run(&wrong_cursor);
-    assert!(!failed.episodes[0].nodes[0].verdict.is_pass());
+    assert!(!failed.episodes[0].nodes[1].verdict.is_pass());
     assert_eq!(failed.overall.flagged_spec_defects, 1);
-    failed.write_spec_defects_jsonl(&packet).unwrap();
-    assert_eq!(std::fs::read_to_string(&packet).unwrap().lines().count(), 1);
+    let mut schema_only = bank.clone();
+    let steps = &mut schema_only.trees[0].nodes[1].reference_steps;
+    steps[ask_index].payload = paraphrase.into();
+    steps.remove(ask_index - 1);
+    let reviewed = run(&schema_only);
+    let review = &reviewed.episodes[0].nodes[1].spec_reviews[0];
+    assert!(review.is_pending());
+    assert_eq!(review.evidence.operator_reply, answer);
+    assert_eq!(reviewed.overall.flagged_spec_defects, 0);
 
-    let redundant = run(&node);
-    assert!(redundant.episodes[0].nodes[0].verdict.is_cleared());
-    assert_eq!(redundant.overall.flagged_spec_defects, 0);
-    node.reference_steps.remove(3);
-    let direct = run(&node);
-    assert!(direct.episodes[0].nodes[0].verdict.is_perfect());
-    assert_eq!(direct.overall.flagged_spec_defects, 0);
-
-    let mut scenario = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::HumanIntentChoice);
-    let observed_value = portia_nursery::procedural_sql::query_sqlite_relation(driver.backend(),
-        &format!("SELECT \"{pk}\" FROM \"{table}\" ORDER BY \"{pk}\" LIMIT 1")).unwrap().rows[0][0].clone();
-    scenario.ask_grounding = Some(AskGrounding {
-        facts: vec![portia_nursery::procedural_sql::AskObservedFact { table: table.clone(), column: pk.clone(), value: observed_value }],
-        question_topics: vec!["record number".into(), "target metric".into()],
-        otherwise_reply: Some("The records have arrived. Which value are you asking about?".into()),
-        ..Default::default()
-    });
-    node.scenario = Some(scenario);
-    node.user_prompt = "Which value applies?".into();
-    let direct = run(&node);
-    assert!(!direct.episodes[0].nodes[0].verdict.is_pass());
-    node.reference_steps.insert(3, candidate_bank.trees[0].nodes[0].reference_steps[3].clone());
-    let choice = run(&node);
-    assert!(choice.episodes[0].nodes[0].verdict.is_perfect());
-    assert!(choice.episodes[0].nodes[0].spec_reviews.is_empty());
-    node.reference_steps[3].payload = "Did these records arrive?".into();
-    let wrong = run(&node);
-    assert!(!wrong.episodes[0].nodes[0].verdict.is_pass());
-    assert!(wrong.episodes[0].nodes[0].turns[3].observation.contains("records have arrived"));
-    assert!(!wrong.episodes[0].nodes[0].turns[3].observation.contains("target metric"));
-    node.reference_steps.insert(4, candidate_bank.trees[0].nodes[0].reference_steps[3].clone());
-    let retried = run(&node);
-    assert!(retried.episodes[0].nodes[0].verdict.is_pass(), "{:?}", retried.episodes[0].nodes[0]);
-    candidate_bank.trees[0].nodes = vec![node];
-    let (live, replies) = super::live_clarification::play_script(&candidate_bank.trees[0], 0, None, None);
-    assert!(live[0].verdict.is_pass(), "{:?}", live[0]);
-    assert_eq!(replies, [(0, "The records have arrived. Which value are you asking about?".into()),
-        (0, "Use the target metric.".into())]);
+    let mut redundant = control_bank(ScenarioControl::RedundantAsk);
+    assert!(run(&redundant).episodes[0].nodes[1].verdict.is_cleared());
+    redundant.trees[0].nodes[1]
+        .reference_steps
+        .retain(|s| s.mode != Mode::Ask);
+    assert!(run(&redundant).episodes[0].nodes[1].verdict.is_perfect());
+    let mut choice = control_bank(ScenarioControl::HumanIntentChoice);
+    let (live, replies) = super::live_clarification::play_script(&choice.trees[0], 1, None, None);
+    assert!(live.last().unwrap().verdict.is_perfect());
+    assert!(live.last().unwrap().spec_reviews.is_empty());
+    assert_eq!(replies, [(1, answer.to_owned())]);
+    let mut retry = choice.trees[0].clone();
+    let node = &mut retry.nodes[1];
+    let at = node
+        .reference_steps
+        .iter()
+        .position(|step| step.mode == Mode::Ask)
+        .unwrap();
+    let mut incomplete = node.reference_steps[at].clone();
+    incomplete.payload = "2026?".into();
+    node.reference_steps.insert(at, incomplete);
+    let partial_reply = node.scenario.as_ref().unwrap()
+        .ask_grounding.as_ref().unwrap()
+        .otherwise_reply.clone().unwrap();
+    let (live, replies) = super::live_clarification::play_script(&retry, 1, None, None);
+    assert!(
+        live.last().unwrap().verdict.is_pass(),
+        "{:?}",
+        live.last().unwrap()
+    );
+    assert_eq!(
+        replies,
+        [
+            (1, partial_reply),
+            (1, answer.to_owned())
+        ]
+    );
+    choice.trees[0].nodes[1]
+        .reference_steps
+        .retain(|s| s.mode != Mode::Ask);
+    assert!(!run(&choice).episodes[0].nodes[1].verdict.is_pass());
 }

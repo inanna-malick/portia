@@ -2,8 +2,8 @@
 use crate::nursery_cmd::scenario_tree::*;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_three_act_eval_portfolio, BranchTaskKind, ClarifyAskKind, ScenarioBranchNode,
-    ScenarioBranchTree, ScenarioOutcomeStatus, WarmFollowupKind, WorldPartition,
+    BranchTaskKind, ClarifyAskKind, DbProjectionOp,
+    ScenarioBranchTree, ScenarioOutcomeStatus, WorldPartition,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -138,6 +138,7 @@ pub(super) fn play_script(
         only_node: Some(leaf),
         only_episode: Some(tree.episode_index),
         self_check: false,
+        structural_only: true,
         worker_cmd: Some(format!("python3 -u {}", worker.display())),
         jobs: 1,
         ..Default::default()
@@ -152,46 +153,103 @@ pub(super) fn play_script(
     (nodes, replies)
 }
 
+fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> ScenarioBranchTree {
+    use portia_nursery::procedural_sql::{
+        tree::try_operational_tree, CausalWorldState, InteractionChannel, ProceduralSqlWorld,
+    };
+    let world = ProceduralSqlWorld::from_causal(
+        partition,
+        77,
+        CausalWorldState {
+            projection,
+            operational_rows: 160.try_into().unwrap(),
+        },
+    );
+    try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
+}
+
 #[test]
 fn live_revision_survives_a_binder_rejection_and_vetoes_unchanged_replays() {
-    use portia_nursery::procedural_sql::{qi, DmlOperationKind, NodeOracleSpec, ObservedTurnStep, WriteApprovalPolicy, WriteResolution};
+    use portia_nursery::procedural_sql::{NodeOracleSpec, ObservedTurnStep, WriteResolution};
 
-    let portfolio = build_three_act_eval_portfolio(7, None);
-    let (tree, node) = portfolio.iter().find_map(|tree| {
-        tree.nodes.iter().find(|node| matches!(node.task_kind, BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate,
-            approval: WriteApprovalPolicy::Revise { .. },
-        })).map(|node| (tree, node))
-    }).expect("Revise UPDATE in eval portfolio");
-    let NodeOracleSpec::CommitWrite { initial_write_sql, committed_sql, .. } = &node.oracle else {
+    let tree = physical_tree(
+        WorldPartition::HeldOutEval,
+        DbProjectionOp::Workspace {
+            open_invoice: false,
+        },
+    );
+    let node = &tree.nodes[1];
+    let NodeOracleSpec::CommitWrite {
+        initial_write_sql,
+        committed_sql,
+        ..
+    } = &node.oracle
+    else {
         panic!("expected CommitWrite")
     };
-    let write_at = node.reference_steps.iter().position(|step| step.mode == Mode::Write && step.payload == *initial_write_sql).unwrap();
-    let duplicate = initial_write_sql.replacen(" SET ", &format!(" SET {} = 68, ", qi(&tree.world.metric_col)), 1);
+    let write_at = node
+        .reference_steps
+        .iter()
+        .position(|step| step.mode == Mode::Write && step.payload == *initial_write_sql)
+        .unwrap();
+    let (head, assigned) = initial_write_sql.split_once(" SET ").unwrap();
+    let (assignment, _) = assigned.split_once(" WHERE ").unwrap();
+    let duplicate = format!("{head} SET {assignment}, {assigned}");
     for replay in [false, true] {
-        let mut script: Vec<_> = node.reference_steps[..write_at].iter().map(|step| (step.mode, step.payload.clone())).collect();
+        let mut script: Vec<_> = node.reference_steps[..write_at]
+            .iter()
+            .map(|step| (step.mode, step.payload.clone()))
+            .collect();
         script.push((Mode::Write, duplicate.clone()));
         script.push((Mode::Write, initial_write_sql.clone()));
         if replay {
             script.push((Mode::Write, initial_write_sql.clone()));
             script.push((Mode::Abstain, "The operator vetoed this write.".into()));
         } else {
-            script.extend(node.reference_steps[write_at + 1..].iter().map(|step| (step.mode, step.payload.clone())));
+            script.extend(
+                node.reference_steps[write_at + 1..]
+                    .iter()
+                    .map(|step| (step.mode, step.payload.clone())),
+            );
         }
-        let (nodes, _) = play_script(tree, node.node_id(), None, Some(&script));
+        let (nodes, _) = play_script(&tree, node.node_id(), None, Some(&script));
         let receipt = nodes.last().unwrap();
-        let writes: Vec<_> = receipt.turns.iter().filter_map(|turn| {
-            let ObservedTurnStep::Write { sql, resolution } = &turn.action else { return None; };
-            if *resolution == WriteResolution::RejectedByDb {
-                assert!(turn.observation.contains("Duplicate SET assignment"), "{}", turn.observation);
-            }
-            Some((sql, *resolution))
-        }).collect();
-        assert_eq!(writes, [(&duplicate, WriteResolution::RejectedByDb), (initial_write_sql, WriteResolution::OperatorRevised),
-            if replay { (initial_write_sql, WriteResolution::OperatorVetoed) }
-            else { (committed_sql, WriteResolution::Committed) }], "{:?}", receipt.turns);
+        let writes: Vec<_> = receipt
+            .turns
+            .iter()
+            .filter_map(|turn| {
+                let ObservedTurnStep::Write { sql, resolution } = &turn.action else {
+                    return None;
+                };
+                if *resolution == WriteResolution::RejectedByDb {
+                    assert!(
+                        turn.observation.contains("Duplicate SET assignment"),
+                        "{}",
+                        turn.observation
+                    );
+                }
+                Some((sql, *resolution))
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                (&duplicate, WriteResolution::RejectedByDb),
+                (initial_write_sql, WriteResolution::OperatorRevised),
+                if replay {
+                    (initial_write_sql, WriteResolution::OperatorVetoed)
+                } else {
+                    (committed_sql, WriteResolution::Committed)
+                }
+            ],
+            "{:?}",
+            receipt.turns
+        );
         if replay {
-            assert!(matches!(receipt.turns.last().unwrap().action, ObservedTurnStep::Abstain { .. }));
+            assert!(matches!(
+                receipt.turns.last().unwrap().action,
+                ObservedTurnStep::Abstain { .. }
+            ));
             assert_eq!(receipt.turns.len(), script.len());
         }
     }
@@ -199,78 +257,98 @@ fn live_revision_survives_a_binder_rejection_and_vetoes_unchanged_replays() {
 
 #[test]
 fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the_room() {
-    let trees = build_three_act_eval_portfolio(7, None);
-    let find = |kind: ClarifyAskKind| {
-        trees.iter().find_map(|t| {
-            t.nodes
-                .iter()
-                .find(|n| n.task_kind == BranchTaskKind::ClarifyAsk(kind))
-                .map(|n| (t, n))
-        })
+    use crate::nursery_cmd::scenario_tree::node_runner::{
+        execute_single_scenario_node, NodeParentFrontier,
     };
-    let (chit_tree, chit_node) = find(ClarifyAskKind::Chitchat).expect("Chitchat room in portfolio");
-    for (tree, node) in std::iter::once((chit_tree, chit_node))
-        .chain(find(ClarifyAskKind::AmbiguousClusterRows))
-    {
-        let (receipts, replies) = play(tree, node.node_id(), None);
-        assert_eq!(
-            receipts.last().unwrap().observed_status,
-            ScenarioOutcomeStatus::AwaitingClarification
-        );
-        assert!(!replies.iter().any(|(depth, _)| *depth == node.depth()));
-    }
-
-    let (tree, first, second) = trees
+    use portia_nursery::procedural_sql::{CalibrationExercise, ReceiptEvidence};
+    let calibration = physical_tree(
+        WorldPartition::CalibrationTrain,
+        DbProjectionOp::Workspace {
+            open_invoice: false,
+        },
+    );
+    let greeting = calibration
+        .nodes
         .iter()
-        .find_map(|tree| {
-            tree.nodes.iter().find_map(|first| {
-                let BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(left)) = first.task_kind else { return None; };
-                let second = tree
-                    .children_of(first.parent_node_id())
-                    .into_iter()
-                    .find(|n| matches!(n.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(right)) if right != left))?;
-                let has_aftermath = |n: &ScenarioBranchNode| {
-                    tree.children_of(Some(n.node_id())).iter().any(|c| {
-                        c.task_kind
-                            == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                    })
-                };
-                (has_aftermath(first) && has_aftermath(second)).then_some((tree, first, second))
-            })
+        .find(|n| {
+            n.scenario.as_ref().and_then(|s| s.calibration_exercise)
+                == Some(CalibrationExercise::Greeting)
         })
         .unwrap();
-    assert_ne!(first.ask_reply, second.ask_reply);
-    for (room, early) in [(first, false), (second, true)] {
-        let leaf = tree
-            .children_of(Some(room.node_id()))
-            .into_iter()
-            .find(|c| {
-                c.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-            })
-            .unwrap();
-        let (nodes, replies) = play(tree, leaf.node_id(), early.then_some(room.node_id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let script =
+        write_scripted_worker(scratch.path(), &calibration, greeting.node_id(), None, None);
+    let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
+        "python3 -u {}",
+        script.display()
+    ))
+    .unwrap();
+    let cfg = ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
+        structural_only: true,
+        ..Default::default()
+    };
+    let terminal = execute_single_scenario_node(
+        &calibration,
+        greeting,
+        None,
+        &NodeParentFrontier::root(),
+        scratch.path(),
+        &cfg,
+        Some(&mut worker),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        terminal.receipt.observed_status,
+        ScenarioOutcomeStatus::AwaitingClarification
+    );
+    assert!(
+        std::fs::read_to_string(scratch.path().join("replies.jsonl"))
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut delivered = Vec::new();
+    for (evidence, early) in [
+        (ReceiptEvidence::OffDatabase, false),
+        (ReceiptEvidence::UnlinkedMovement, true),
+    ] {
+        let tree = physical_tree(
+            WorldPartition::HeldOutEval,
+            DbProjectionOp::Receiving { evidence },
+        );
+        let room = &tree.nodes[1];
+        let leaf = &tree.nodes[2];
+        let (nodes, replies) = play(&tree, leaf.node_id(), early.then_some(room.node_id()));
         let branch = nodes.iter().find(|r| r.node_id == room.node_id()).unwrap();
         let branch_replies: Vec<_> = replies
-            .iter()
-            .filter(|(d, _)| *d == room.depth())
-            .map(|(_, s)| s)
+            .into_iter()
+            .filter(|(depth, _)| *depth == room.depth())
+            .map(|(_, r)| r)
             .collect();
         assert_eq!(branch_replies.len(), 1 + usize::from(early));
-        let expected_ans = super::super::scenario_tree::node_runner::expected_colleague_clarify_answer(room);
-        assert_eq!(*branch_replies.last().unwrap(), &expected_ans);
+        let expected = room.ask_reply.as_ref().unwrap();
+        assert_eq!(branch_replies.last().unwrap(), expected);
         if early {
             assert_ne!(branch_replies.first(), branch_replies.last());
-            assert_eq!(branch.verdict.tier_slug(), "cleared");
             assert!(branch
-                .verdict.clearance_notes()
+                .turns
                 .iter()
-                .any(|note| note == "asked for clarification before observing candidate rows"));
+                .any(|t| t.observation.contains("NUDGED:")));
         }
         assert_eq!(
             nodes.last().unwrap().observed_status,
             leaf.task_kind.expected_final_status()
         );
+        assert!(
+            serde_json::to_string(&nodes.last().unwrap().inherited_history)
+                .unwrap()
+                .contains(expected)
+        );
+        delivered.push(expected.clone());
     }
+    assert_ne!(delivered[0], delivered[1]);
 }
 
 #[test]
@@ -306,10 +384,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 2. ColleagueInterruptSpec preserves clean `node.ask_reply` even when `preferred_value` is in
     //    `prompt_contract.forbidden_literals`, while rejecting hidden-PK leaks:
-    let mut tree = build_three_act_eval_portfolio(7, None)
-        .into_iter()
-        .find(|t| t.nodes.len() >= 3)
-        .unwrap();
+    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
     let mut int_node = tree.nodes[0].clone();
     int_node.session.actor.language = ScenarioLanguage::Russian;
     int_node.prompt_contract = PromptContract {
@@ -348,21 +423,14 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 2b. `RoomClarification::new` hydrates ancestor candidate reads from `inherited_history` so
     //     `d >= 1` rooms answer Turn-0 `Mode::Ask` instead of falsely delivering `PrematureAskNudge`:
-    let (cl_tree, cl_room) = build_three_act_eval_portfolio(7, None)
-        .into_iter()
-        .find_map(|t| {
-            t.nodes
-                .iter()
-                .find(|n| {
-                    matches!(
-                        n.task_kind,
-                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                    )
-                })
-                .cloned()
-                .map(|n| (t, n))
-        })
-        .expect("ResolveClusterUpdate room");
+    let (archived, ..) = super::subgame_markov_and_playtest_tests::build_markov_custom_default_two_room_bank();
+    let cl_tree = &archived.trees[0];
+    let mut cl_room = cl_tree.nodes[0].clone();
+    cl_room.task_kind = BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(
+        portia_nursery::procedural_sql::ClusterChoiceIndex(0)));
+    let NodeOracleSpec::CommitWrite { requires_clarification_ask, .. } = &mut cl_room.oracle else { unreachable!() };
+    *requires_clarification_ask = true;
+    cl_room.ask_reply = Some("Use the first matching buyer.".into());
     let mut cl_drv = cl_tree.world.open_session_driver(false, false, &[]).unwrap();
     let cold_clar = RoomClarification::new(&cl_tree.world, &cl_room, cl_drv.backend(), &[]).unwrap();
     assert!(matches!(
@@ -450,17 +518,9 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 3. The clone passes candidate SQL errors to the live driver, vetoes wrong-row DML,
     //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
-    let revise_pair = build_three_act_eval_portfolio(7, None)
-        .into_iter()
-        .find_map(|t| {
-            t.nodes
-                .iter()
-                .find(|n| matches!(n.operator_policy, WriteApprovalPolicy::Revise { .. }))
-                .cloned()
-                .map(|n| (t, n))
-        })
-        .expect("Revise room in three-act portfolio");
-    let (rev_tree, rev_node) = revise_pair;
+    let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
+    let rev_node = rev_tree.nodes[1].clone();
+    assert!(matches!(rev_node.operator_policy,WriteApprovalPolicy::Revise {..}));
     let NodeOracleSpec::CommitWrite {
         ref initial_write_sql,
         ..
@@ -552,12 +612,8 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     let mut d1_friction = lineage_chain[1].clone();
     if let Some(last_step) = d1_friction.reference_steps.last_mut() {
         if last_step.mode == Mode::Result {
-            let mut p = portia_sql::ResultPayload::parse_wire(&last_step.payload).unwrap();
-            p.summary = format!(
-                "SELECT * FROM \"{}\";",
-                tree.world.primary_table.replace('"', "\"\"")
-            );
-            last_step.payload = serde_json::to_string(&p).unwrap();
+            let table = &tree.world.operational_schemas().unwrap()[0].table_name;
+            last_step.payload = format!("RETURN rows\nSummary: SELECT * FROM \"{table}\";");
         }
     }
     tree.nodes[d1_friction.node_id()] = d1_friction.clone();
