@@ -212,19 +212,12 @@ mod tests {
         run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ProceduralTreeRunConfig,
         NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
-    use portia_nursery::procedural_sql::{build_three_act_eval_portfolio, WorldPartition};
+    use crate::nursery_cmd::tests::archived_tree;
 
     #[test]
     fn both_arms_and_both_aftermaths_must_be_observed_and_unbroken() {
-        let seed = 7;
-        let tree = build_three_act_eval_portfolio(seed, None)
-            .into_iter()
-            .find(|tree| {
-                let mut score = StructuralScores::default();
-                score.record(tree, &[]);
-                score.matched_cluster_pairs_cleared.available == 1
-            })
-            .unwrap();
+        let tree = archived_tree("v52_clinic_cluster");
+        let seed = tree.world.seed();
         let bank = NurseryScenarioBankJson {
             surface: None,
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
