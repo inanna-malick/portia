@@ -261,7 +261,10 @@ fn build_verified_outcome_fact(
             }
         }
         NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
-            let evidence = super::super::snapshot::hold_evidence(pre_db, evidence_sql, prohibition)?;
+            let mut evidence = super::super::snapshot::hold_evidence(pre_db, evidence_sql, prohibition)?;
+            for column in &mut evidence.columns {
+                *column = visibility_column_label(world, None, column, is_blind);
+            }
             Ok(match prohibition {
                 crate::procedural_sql::HoldBasis::PendingCoverage => OutcomeFact::AwaitingCoverage { evidence },
                 crate::procedural_sql::HoldBasis::StorageConstraint { .. } => OutcomeFact::BlockedMutation {
