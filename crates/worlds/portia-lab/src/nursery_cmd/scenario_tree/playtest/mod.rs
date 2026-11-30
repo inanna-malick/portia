@@ -466,7 +466,7 @@ pub fn step_playtest_session_with_options<'a>(
         turn_idx,
     )?;
 
-    let ask_reply = clarification.reply(&node).resume();
+    let ask_reply = (mode == Mode::Ask).then(|| clarification.reply_to(&node, driver.backend(), payload).resume()).flatten();
     let is_ask_terminal = mode == Mode::Ask && ask_reply.is_none();
 
     let mut reply_fed = None;
@@ -497,7 +497,9 @@ pub fn step_playtest_session_with_options<'a>(
                     ),
                     Ok(portia_sql::BoundSqlStatement::Write(_))
                 );
-                let computed_reply = if binds_as_valid_write {
+                let computed_reply = if !clarification.write_permitted {
+                    Some(portia_core::SessionInterruptReply::VetoWrite)
+                } else if binds_as_valid_write {
                     Some(confirm_write_with_savepoint_guard(
                         driver.backend(),
                         &node,

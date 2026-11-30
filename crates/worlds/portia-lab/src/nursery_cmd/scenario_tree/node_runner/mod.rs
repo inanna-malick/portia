@@ -168,13 +168,13 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 ..
             } => match widget {
                 AskWidgetKind::WriteSqlConfirm { sql } => {
-                    let reply = confirm_write_with_savepoint_guard(
+                    let reply = if clarification.write_permitted { confirm_write_with_savepoint_guard(
                         driver.backend(),
                         node,
                         &operator,
                         driver.task_epistemic_phase().has_committed_write,
                         &sql,
-                    )?;
+                    )? } else { portia_core::SessionInterruptReply::VetoWrite };
                     match machine.resume_ask_reply(driver, worker, &reply) {
                         Ok(obs) if obs.ok && matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. })) => {
                             operator.confirm();
@@ -191,7 +191,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                     }
                 }
                 AskWidgetKind::ConversationalClarify => {
-                    if let Some(reply) = clarification.reply(node).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &completed_turn.payload).resume() {
                         if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
                             let err = anyhow::Error::from(err);
                             if is_unavoidable_worker_fatal_error(&err) {

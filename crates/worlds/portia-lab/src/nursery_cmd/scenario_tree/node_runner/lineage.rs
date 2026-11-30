@@ -208,14 +208,16 @@ pub(super) fn run_self_check_reference_steps(
             }
             (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
-                    if let Some(reply) = clarification.reply(node).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload).resume() {
                         driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                     } else {
                         awaiting_clarification = true;
                         driver.chitchat_ask_observation(idx)
                     }
                 } else {
-                    let reply = portia_core::SessionInterruptReply::ApproveWrite;
+                    let reply = if step.mode == Mode::Write && !clarification.write_permitted {
+                        portia_core::SessionInterruptReply::VetoWrite
+                    } else { portia_core::SessionInterruptReply::ApproveWrite };
                     driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                 }
             }
