@@ -58,7 +58,7 @@ pub use schema::{
 };
 pub use tasks::{
     AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind,
-    ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, NodeOracleSpec,
+    ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape,
     ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind, StepDriverEffect, StepHarvestRole,
     VetoedDeleteSpec, WarmFollowupKind, WriteApprovalPolicy,

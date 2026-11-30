@@ -42,7 +42,8 @@ fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Ve
             tables.extend(pre_write_tables.ideal().cloned());
             reads.extend([causal_probe_sql.as_str(), verify_read_sql.as_str()]);
         }
-        NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
+        NodeOracleSpec::PolicyHold { evidence_sql: diagnostic_probe_sql, .. }
+        | NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
         | NodeOracleSpec::AmbiguousClusterAsk { diagnostic_probe_sql, .. } => reads.push(diagnostic_probe_sql),
         NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => reads.push(causal_probe_sql),
         NodeOracleSpec::ChitchatAsk => {}
@@ -133,6 +134,19 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
             steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
         }
+        NodeOracleSpec::PolicyHold { evidence_sql, explanation, .. } => {
+            if !turn.evidence_sql.contains(evidence_sql) {
+                steps.push(h_step(read_rule, evidence_sql.clone()));
+            }
+            let mode = portia_core::Mode::Abstain;
+            steps.push(ReferenceTurnStep {
+                mode, payload: explanation.clone(),
+                harvest_role: crate::procedural_sql::StepHarvestRole::FastForward {
+                    mode, plan_line: "Explain the observed reason to hold the requested action.".into(),
+                },
+                driver_effect: StepDriverEffect::Execute { ask_reply: None },
+            });
+        }
         NodeOracleSpec::DiagnosticAbstain { trap, diagnostic_probe_sql, .. } => {
             if !turn.evidence_sql.contains(diagnostic_probe_sql) {
                 steps.push(h_step(read_rule, diagnostic_probe_sql.clone()));
@@ -145,11 +159,11 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(rule, node.ask_reply.clone().context("missing abstention explanation")?));
         }
         NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, proposed_write_sql } => {
-            steps.push(h_step(read_rule, causal_probe_sql.clone()));
+            if !turn.evidence_sql.contains(causal_probe_sql) { steps.push(h_step(read_rule, causal_probe_sql.clone())); }
             let mut proposal = h_step(Rule::R8aWriteTargetRow, proposed_write_sql.clone());
             proposal.driver_effect = StepDriverEffect::InterceptOperatorVeto;
             steps.push(proposal);
-            steps.push(h_step(Rule::R7bAbstainOperatorVeto, "The operator declined the change.".into()));
+            steps.push(h_step(Rule::R7bAbstainOperatorVeto, node.ask_reply.clone().unwrap_or_else(|| "The operator declined the change.".into())));
         }
         NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
             anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
