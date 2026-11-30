@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission_with_ancestry, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
+    evaluate_node_submission_with_reviewed_asks, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
     ObservedTurnStep, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_runtime::TurnCycleDetector;
@@ -78,6 +78,7 @@ fn parse_mode_cli(raw: &str) -> Result<Mode> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_rehydrated_driver_and_cycles<'tree>(
     tree: &'tree ScenarioBranchTree,
     pre_sqlite_path: &Path,
@@ -86,6 +87,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     ancestor_probes: &[String],
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
+    archived: &[super::rubric::spec_defect::SpecDefectReview],
 ) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification<'tree>)> {
     let world = &tree.world;
     if pre_sqlite_path.exists() {
@@ -124,6 +126,11 @@ fn open_rehydrated_driver_and_cycles<'tree>(
             driver.write_confirm_state(),
             idx,
         )?;
+        if let Some(review) = archived.iter().find(|r| r.ask_turn_index() == idx && r.basis.before_reply()) {
+            ensure!(step_mode == Mode::Ask, "counterparty review must identify an actual Ask");
+            let decision = clarification.reply_to(node, driver.backend(), step_payload, Default::default(), Some(review))?;
+            ensure!(decision.resume() == t.reply_fed, "archived counterparty decision differs from the reply sent");
+        }
         let obs = if step_mode == Mode::Ask && t.reply_fed.is_none() {
             driver.chitchat_ask_observation(idx)
         } else {
@@ -314,7 +321,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         root_node,
         &state.ancestor_probes,
         &state.inherited_history,
-        &[],
+        &[], &[],
     )?;
     let banner = format_room_banner(&state, &mut driver)?;
     drop(driver);
@@ -442,14 +449,14 @@ pub fn step_playtest_session_with_options<'a>(
         .context("missing active node")?
         .clone();
 
-    let (mut driver, mut cycles, clarification) = open_rehydrated_driver_and_cycles(
+    let (mut driver, mut cycles, mut clarification) = open_rehydrated_driver_and_cycles(
         &state.tree,
         &pre_sqlite_path,
         &sqlite_path,
         &node,
         &state.ancestor_probes,
         &state.inherited_history,
-        &state.room_turns,
+        &state.room_turns, state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(),
     )?;
     let legal = driver.legal_modes()?;
     if !legal.as_slice().contains(&mode) {
@@ -470,7 +477,17 @@ pub fn step_playtest_session_with_options<'a>(
         turn_idx,
     )?;
 
-    let ask_reply = (mode == Mode::Ask).then(|| clarification.reply_to(&node, driver.backend(), payload).resume()).flatten();
+    let effective_self_check = state.self_check || self_check;
+    let grading_mode = super::rubric::GradingMode::sweep(effective_self_check, false);
+    let official = matches!(grading_mode, super::rubric::GradingMode::Official);
+    let ask_reply = if mode == Mode::Ask {
+        let context = super::node_runner::review::AskReviewContext { official, ..Default::default() };
+        let decision = clarification.reply_to(&node, driver.backend(), payload, context, None)?;
+        if let Some(review) = clarification.reviews.last().filter(|r| r.ask_turn_index() == turn_idx) {
+            state.ask_reviews.entry(nid).or_default().push(review.clone());
+        }
+        decision.resume()
+    } else { None };
     let is_ask_terminal = mode == Mode::Ask && ask_reply.is_none();
 
     let mut reply_fed = None;
@@ -558,7 +575,12 @@ pub fn step_playtest_session_with_options<'a>(
 
     drop(driver);
     let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
-    let verdict = evaluate_node_submission_with_ancestry(
+    super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
+    let reviews = super::node_runner::review::review_asks(
+        &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
+        node.canonical_spec.as_deref(), state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(), official, None,
+    )?;
+    let verdict = evaluate_node_submission_with_reviewed_asks(
         &state.tree.world,
         &node,
         NodeSubmission::TurnTrace {
@@ -567,20 +589,13 @@ pub fn step_playtest_session_with_options<'a>(
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
-        &state.tree.ancestors_of(node.node_id())?,
+        &state.tree.ancestors_of(node.node_id())?, &super::node_runner::review::reviewed_replies(&reviews),
     );
 
-    let effective_self_check = state.self_check || self_check;
-    super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
-    let mode = super::rubric::GradingMode::sweep(effective_self_check, false);
-    let reviews = super::node_runner::review::review_asks(
-        &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
-        node.canonical_spec.as_deref(), &[], matches!(mode, super::rubric::GradingMode::Official), None,
-    )?;
     let data_passed = verdict.is_pass();
     let (verdict, record) = super::rubric::grade(
         verdict,
-        mode,
+        grading_mode,
         &state.tree.world,
         &node,
         evidence,
@@ -638,7 +653,7 @@ pub fn step_playtest_session_with_options<'a>(
             next_node,
             &state.ancestor_probes,
             &state.inherited_history,
-            &[],
+            &[], &[],
         )?;
         let banner = format_room_banner(&state, &mut next_drv)?;
         out.push_str(&format!("\n\n{banner}"));
