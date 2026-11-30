@@ -30,7 +30,7 @@ impl BusinessEntity {
             ),
             DbProjectionOp::Receiving { .. } => Self::new(
                 [&t.name("bins"), &t.name("bin"), &t.name("label")],
-                &t.name("movements"), "receiving bay", "inventory movements", t.tag.into(), "cycle_count",
+                &t.name("movements"), "receiving bay", "inventory movements", t.site.into(), "cycle_count",
             ),
             _ => unreachable!("Tracer only holds dispatch and receiving projections"),
         }

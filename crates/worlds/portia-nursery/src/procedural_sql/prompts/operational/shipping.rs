@@ -64,7 +64,7 @@ pub(super) fn receiving(
     l: ScenarioLanguage,
     anchors: &mut Vec<SqlLiteralToken>,
 ) -> String {
-    let bay = format!("Bay {}", t.tag);
+    let bay = format!("Bay {}", t.site);
     let sku = format!("PAL-{}", t.tag);
     if beat != StoryBeat::Complication {
         anchors.extend([
@@ -152,12 +152,12 @@ pub(super) fn english_request(
         }
         DbProjectionOp::Receiving { .. } => {
             let t = Tracer::from_world(model);
-            let (tag, receipt) = (t.tag, t.receipt_a());
+            let (tag, bay, receipt) = (t.tag, t.site, t.receipt_a());
             if (tag >> 7).is_multiple_of(2) { return None }
             Some(match beat {
-                StoryBeat::Opening if ipc => format!("Reconcile PAL-{tag} receipts at Bay {tag} for shift 7. Return the pallet receipt count and total units received."),
+                StoryBeat::Opening if ipc => format!("Reconcile PAL-{tag} receipts at Bay {bay} for shift 7. Return the pallet receipt count and total units received."),
                 StoryBeat::Complication if ipc => format!("Receipt {receipt} lacks scanner acknowledgment. Check whether the stock ledger establishes that its 12 units were posted before a retry."),
-                StoryBeat::Opening => format!("Could you give me the closing figures for PAL-{tag} at Bay {tag}? For shift 7 I need the pallet receipt count and the total units received."),
+                StoryBeat::Opening => format!("Could you give me the closing figures for PAL-{tag} at Bay {bay}? For shift 7 I need the pallet receipt count and the total units received."),
                 StoryBeat::Complication => format!("Before we retry receipt {receipt}, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."),
                 StoryBeat::Resolution => return None,
             })

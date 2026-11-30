@@ -33,6 +33,9 @@ pub(crate) struct Tracer {
     pub disturbances: crate::procedural_sql::OperationalDisturbances,
     pub rows: u16,
     pub tag: u32,
+    /// Numeric physical site key (a hub for dispatch, a bay for receiving).
+    pub site: u32,
+    peer_site: u32,
     prefix: &'static str,
     hidden_upper: bool,
     pub dispatch_policy: DispatchReportPolicy,
@@ -47,6 +50,18 @@ impl Tracer {
             state.projection,
             state.operational_rows.get(),
         );
+        if matches!(state.projection, DbProjectionOp::Receiving { .. }) && world.uses_business_names() {
+            // The low bit selects the hidden receipt history. Both completions unload
+            // at the same dock. The public bay ranges are disjoint across partitions.
+            let first_bay = match world.partition {
+                WorldPartition::CalibrationTrain => 1,
+                WorldPartition::HeldOutEval => 25,
+            };
+            let dock = crate::procedural_sql::lexicon::mix64(world.seed >> 1, 0x4241_59);
+            let offset = (dock % 24) as u32;
+            tracer.site = first_bay + offset;
+            tracer.peer_site = first_bay + (offset + 1) % 24;
+        }
         tracer.disturbances = state.disturbances;
         tracer
     }
@@ -70,13 +85,16 @@ impl Tracer {
             }
             _ => unreachable!("this family uses a different projection"),
         };
+        // Adjacent seeds select distinct hidden histories for the same public shipment.
+        let tag = tag_base + ((seed % DispatchReportPolicy::SITE_CYCLE) >> 1) as u32;
         // Four event roles and one distractor must remain on even the smallest shrink.
         Self {
             projection,
             disturbances: Default::default(),
             rows: rows.max(5),
-            // Adjacent seeds select distinct hidden histories of exactly the same public site.
-            tag: tag_base + ((seed % DispatchReportPolicy::SITE_CYCLE) >> 1) as u32,
+            tag,
+            site: tag,
+            peer_site: tag + 1_000_000,
             hidden_upper: seed & 1 != 0,
             dispatch_policy: DispatchReportPolicy::from_seed(seed),
             prefix,
@@ -90,7 +108,7 @@ impl Tracer {
         format!("{}{suffix}", self.prefix)
     }
     pub fn peer(&self) -> u32 {
-        self.tag + 1_000_000
+        self.peer_site
     }
     pub fn receipt_a(&self) -> u32 {
         self.tag * 10
@@ -201,6 +219,9 @@ pub(crate) fn domain_slug(world: &OperationalSqlWorld) -> String {
     let t = Tracer::from_world(world);
     let kind = match t.projection {
         DbProjectionOp::Dispatch { .. } => "hub",
+        DbProjectionOp::Receiving { .. } if world.uses_business_names() => {
+            return t.name(&format!("bay_{}_pallet_{}", t.site, t.tag));
+        }
         DbProjectionOp::Receiving { .. } => "bay",
         _ => unreachable!(),
     };

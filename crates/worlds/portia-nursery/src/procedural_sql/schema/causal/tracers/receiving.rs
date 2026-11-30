@@ -14,7 +14,7 @@ pub(super) fn seed(t: &Tracer, history: ReceiptHistory) -> String {
         unreachable!()
     };
     let mut sql = String::new();
-    let bin = t.tag;
+    let bin = t.site;
     let peer = t.peer();
     let target_order = t.tag;
     let n = t.rows;

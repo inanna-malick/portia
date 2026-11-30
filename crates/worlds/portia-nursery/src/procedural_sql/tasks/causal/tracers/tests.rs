@@ -429,7 +429,7 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
             };
             exists.clone()
         } else {
-            t.sql(&format!("SELECT COUNT(*) AS pallets,SUM($units) AS received_units FROM $receipts WHERE $bin={} AND $shift=7;",t.tag))
+            t.sql(&format!("SELECT COUNT(*) AS pallets,SUM($units) AS received_units FROM $receipts WHERE $bin={} AND $shift=7;",t.site))
         };
         if projection == absent {
             // A prior scoped closing certificate plus an empty stream proves no misses.

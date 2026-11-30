@@ -195,7 +195,7 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     let t = Tracer::from_world(missing.world.operational().unwrap());
     let scope = t.sql(&format!(
         "FROM $movements WHERE $order_id={} AND $bin={} AND $shift=7",
-        t.tag, t.tag
+        t.tag, t.site
     ));
     let receipt = t.name("receipt");
     let matched = format!(
@@ -394,8 +394,8 @@ fn empty_receipts_have_zero_received_units_under_sku_diversion() {
     steps.insert(last_probe + 1, bin_probe);
 
     let source = t.sql(&format!(
-        "FROM $receipts r JOIN $orders o ON o.$order_id=r.$order_id JOIN $bins b ON b.$bin=r.$bin WHERE o.$sku='PAL-{0}' AND b.$label='Bay {0}' AND r.$shift=7",
-        t.tag
+        "FROM $receipts r JOIN $orders o ON o.$order_id=r.$order_id JOIN $bins b ON b.$bin=r.$bin WHERE o.$sku='PAL-{0}' AND b.$label='Bay {1}' AND r.$shift=7",
+        t.tag, t.site
     ));
     let units = t.name("units");
     let total = format!("SELECT COUNT(*), COALESCE(SUM(r.{units}),0) AS units_received {source}");
