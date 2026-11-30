@@ -339,8 +339,13 @@ fn copy_last_read(driver: &LiveSqlSessionDriver, summary: &str) -> Result<String
     let selector = match driver.task_epistemic_phase().prior_read {
         PriorReadState::Read(ResultRowPresence::Empty) => "empty",
         PriorReadState::Read(ResultRowPresence::NonEmpty) => "rows",
+        PriorReadState::Unread
+            if driver.task().last_read.is_some() || driver.task().invalidated_read_version.is_some() =>
+        {
+            bail!("The database changed or its version could not be verified. Read the current rows before copying them.")
+        }
         PriorReadState::Unread | PriorReadState::OnlyAbortedBeforeFirstRow => {
-            bail!("Read the current rows before copying them into a Result.")
+            bail!("This room has no successful Read to copy.")
         }
     };
     Ok(format!("RETURN {selector}\nSummary: {summary}"))
@@ -407,13 +412,6 @@ pub fn step_playtest_session_with_options<'a>(
         &state.inherited_history,
         &state.room_turns, state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(),
     )?;
-    let legal = driver.legal_modes()?;
-    if !legal.as_slice().contains(&mode) {
-        bail!(
-            "illegal mode {mode:?} at current phase; legal modes are {:?}",
-            legal.as_slice()
-        );
-    }
     let copied;
     let payload = match input.into() {
         PlaytestPayload::Literal(text) => text,
@@ -423,6 +421,13 @@ pub fn step_playtest_session_with_options<'a>(
             copied.as_str()
         }
     };
+    let legal = driver.legal_modes()?;
+    if !legal.as_slice().contains(&mode) {
+        bail!(
+            "illegal mode {mode:?} at current phase; legal modes are {:?}",
+            legal.as_slice()
+        );
+    }
     let _ = TypedTurnAction::parse_for_mode(mode, payload)
         .with_context(|| format!("payload wire-contract error for {mode:?}"))?;
 
