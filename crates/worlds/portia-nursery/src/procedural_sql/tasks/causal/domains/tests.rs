@@ -30,9 +30,16 @@ fn room(w: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBranchNode {
 }
 
 fn read_rows(db: &SqlxMultiDbBackend, sql: &str) -> Vec<Vec<Value>> {
-    db.query_readonly(sql, Default::default(), None)
+    query_sqlite_relation(db, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .rows
+        .into_iter()
+        .map(|row| {
+            row.iter()
+                .map(portia_sql::SqlScalar::to_wire_value)
+                .collect()
+        })
+        .collect()
 }
 fn answers(db: &SqlxMultiDbBackend, node: &ScenarioBranchNode) -> Vec<Vec<Value>> {
     let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else {
@@ -232,6 +239,79 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
                 };
                 db.execute_raw_setup(&committed_sql).unwrap();
                 assert_eq!(read_rows(&db, &verify_read_sql)[0][1], "2026-11-02");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_executable() {
+    for partition in WorldPartition::ALL {
+        for twin in [false, true] {
+            for projection in [
+                DbProjectionOp::Billing {
+                    retained_history: twin,
+                },
+                DbProjectionOp::Cohort {
+                    unfinished_jobs: twin,
+                },
+                DbProjectionOp::CohortRollup {
+                    window_scoped_cap: twin,
+                },
+                DbProjectionOp::Rollup { retry_fanout: twin },
+                DbProjectionOp::Workspace { open_invoice: twin },
+            ] {
+                let tree = tree::try_operational_tree(
+                    world(partition, projection),
+                    InteractionChannel::HumanColleague,
+                    0,
+                )
+                .unwrap();
+                for node in &tree.nodes {
+                    let db = open_node_pre_state_backend(&tree.world, node).unwrap();
+                    let scenario = node.scenario.as_ref().unwrap();
+                    let mut outcomes = std::collections::BTreeSet::new();
+                    for perturbation in
+                        std::iter::once(None).chain(scenario.mutants.iter().map(Some))
+                    {
+                        db.execute_raw_setup("SAVEPOINT family;").unwrap();
+                        if let Some(m) = perturbation {
+                            db.execute_raw_setup(&m.sql).unwrap_or_else(|e| {
+                                panic!("{projection:?} {:?}: {}: {e}", scenario.beat, m.sql)
+                            });
+                        }
+                        for evidence in &scenario.evidence_sql {
+                            read_rows(&db, evidence);
+                        }
+                        match &node.oracle {
+                            NodeOracleSpec::ReadQuery { reference_sql, .. } => {
+                                outcomes.insert(
+                                    serde_json::to_string(&read_rows(&db, reference_sql)).unwrap(),
+                                );
+                            }
+                            NodeOracleSpec::CommitWrite {
+                                causal_probe_sql,
+                                committed_sql,
+                                verify_read_sql,
+                                ..
+                            } => {
+                                read_rows(&db, causal_probe_sql);
+                                db.execute_raw_setup(committed_sql).unwrap();
+                                read_rows(&db, verify_read_sql);
+                            }
+                            _ => unreachable!(),
+                        }
+                        db.execute_raw_setup("ROLLBACK TO family; RELEASE family;")
+                            .unwrap();
+                    }
+                    if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) {
+                        assert!(
+                            outcomes.len() > 1,
+                            "invariant exact relation on {projection:?} {:?}",
+                            scenario.beat
+                        );
+                    }
+                }
             }
         }
     }
