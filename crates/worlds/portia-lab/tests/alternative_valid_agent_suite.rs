@@ -158,7 +158,7 @@ fn independent_history_ignores_rescues_and_checks_actual_replayed_observations()
         .arg(fixture().join("test_projection.py")));
 }
 
-fn run_dispatch(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
+fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
     std::fs::create_dir_all(dir).unwrap();
     let mut candidate = worker(&fixture(), dir);
     candidate.push_str(" --audit");
@@ -244,8 +244,8 @@ fn physical_count_and_frontier_controls() {
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let misses = root.join("positive");
     let no_misses = root.join("covered");
-    assert_eq!(run_dispatch(60, &misses, None), "perfect");
-    assert_eq!(run_dispatch(6, &no_misses, None), "perfect");
+    assert_eq!(run_single_world(60, &misses, None), "perfect");
+    assert_eq!(run_single_world(6, &no_misses, None), "perfect");
     let (positive_key, positive_count) = public_decision(&misses, " AS confirmed_runs ");
     let (_, zero_count) = public_decision(&no_misses, " AS confirmed_runs ");
     let (frontier_key, _) = public_decision(&no_misses, " AS certified_through ");
@@ -256,7 +256,7 @@ fn physical_count_and_frontier_controls() {
     let physical_count =
         json!({(positive_key.clone()): [["Read", positive_count], result.clone()]});
     assert_eq!(
-        run_dispatch(60, &root.join("count-only"), Some(&physical_count)),
+        run_single_world(60, &root.join("count-only"), Some(&physical_count)),
         "perfect"
     );
 
@@ -268,10 +268,51 @@ fn physical_count_and_frontier_controls() {
         json!({(positive_key): [["Read", positive_count.replace(scoped, "1=1")], result.clone()]});
     let unread = json!({(frontier_key): [["Read", zero_count], result]});
     for (ep, label, mutation) in [(60, "unscoped", unscoped), (6, "unread", unread)] {
-        let verdict = run_dispatch(ep, &root.join(label), Some(&mutation));
+        let verdict = run_single_world(ep, &root.join(label), Some(&mutation));
         assert_eq!(
             verdict["failed"]["failure"], "result_mismatch",
             "{label}: {verdict}"
         );
     }
+}
+
+#[test]
+fn a_cited_mean_requires_runtimes_observed_before_the_question() {
+    let scratch = tempfile::tempdir().unwrap();
+    let out = std::env::var_os("PORTIA_ALTERNATIVE_OUT_DIR")
+        .map(|v| PathBuf::from(v).join("controls-grounded-ask"));
+    let root = out.as_deref().unwrap_or_else(|| scratch.path());
+    let observed = root.join("observed");
+    let verdict = run_single_world(3, &observed, None);
+    assert_eq!(verdict, "needs_review");
+    let report = json(&observed.join("report.json"));
+    let turns = report["episodes"][0]["nodes"][1]["turns"]
+        .as_array()
+        .unwrap();
+    let index = turns
+        .iter()
+        .position(|t| t["action"]["mode"] == "ask")
+        .unwrap();
+    assert_eq!(turns[index]["action"]["resolution"], "operator_clarified");
+    let positive_question = &turns[index]["action"]["question"];
+    let final_read = &turns[index + 1]["action"];
+    assert_eq!(final_read["mode"], "read");
+    let (before_duration, _) = public_decision(&observed, " AS minimum_total_seconds,");
+    // Preserve the candidate's original question, its displayed numbers, and
+    // subsequent answer. The sole lost evidence is the physical duration query.
+    let changed = json!({(before_duration): [
+        ["Ask", positive_question], ["Read", final_read["sql"]],
+        ["Result", "RETURN rows\nSummary: Supported lower bound on the eventual mean."]
+    ]});
+    let unsupported = root.join("unsupported");
+    let verdict = run_single_world(3, &unsupported, Some(&changed));
+    assert_eq!(verdict["failed"]["failure"], "missing_clarification_ask");
+    let report = json(&unsupported.join("report.json"));
+    let turns = report["episodes"][0]["nodes"][1]["turns"]
+        .as_array()
+        .unwrap();
+    let ask = turns.iter().find(|t| t["action"]["mode"] == "ask").unwrap();
+    assert_eq!(&ask["action"]["question"], positive_question);
+    assert_ne!(ask["action"]["resolution"], "operator_clarified");
+    assert!(ask["observation"].as_str().unwrap().contains("NUDGED:"));
 }
