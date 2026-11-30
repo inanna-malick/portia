@@ -1,4 +1,5 @@
 import unittest
+from hashlib import sha256
 from types import SimpleNamespace
 
 import torch
@@ -10,17 +11,20 @@ from mech_interp.sql_organs.operational_replay import _BYTE_ALPHABET, load_opera
 class ByteTokenizer:
     alphabet = {byte: token for token, byte in _BYTE_ALPHABET.items()}
 
+    special = {"RETURN": 256, " rows": 257, " empty": 258}
+
     def __len__(self):
-        return 256
+        return 259
 
     def get_added_vocab(self):
-        return {}
+        return self.special
 
     def convert_ids_to_tokens(self, token):
         return self.alphabet[token]
 
     def decode(self, ids, **kwargs):
-        return bytes(ids).decode()
+        reverse = {v: k.encode() for k, v in self.special.items()}
+        return b"".join(reverse[i] if i in reverse else bytes([i]) for i in ids).decode()
 
 
 def native_capture(post):
@@ -51,6 +55,63 @@ def native_capture(post):
                 oracle_decisions=[decision], capture_row_banks=banks + ['ModePayload:Abstain'] * 2)
 
 
+def captured_forks(post):
+    """Address both selector and refusal logits from measured token partitions."""
+    import copy
+    data = native_capture(post)
+    raw = data['operational_tape']
+    dec = data['oracle_decisions'][0]
+    dec.update(language='en', world_id=1)
+    for entry in ('cold', 'warm'):
+        current = copy.deepcopy(dec)
+        current.update(expected_mode='Result', entry=entry, router_row=len(data['oracle_decisions']) * 4)
+        current['tape']['turn'] = []
+        for raw_i in dec['tape']['turn']:
+            span = copy.deepcopy(raw['spans'][raw_i])
+            idx = len(raw['spans'])
+            span['requested_bank'] = span['requested_bank'].replace('Abstain', 'Result')
+            span['text'] = span['text'].replace('ABSTAIN', 'RESULT').replace('to_user', 'result')
+            span['token_ids'] = list(span['text'].encode())
+            if raw_i == dec['tape']['router']['span']:
+                current['tape']['router']['span'] = idx
+            if raw_i == dec['tape']['payload']['span']:
+                span['text'] = span['text'].replace('不明', 'RETURN rows')
+                head, tail = span['text'].split('RETURN rows')
+                n = len(head.encode())
+                span['token_ids'] = [*head.encode(), 256, 257, *tail.encode()]
+                current['tape']['payload'] = dict(span=idx, tokens=[n, n + 2], bytes=[n, n + len(b'RETURN rows')])
+                current['tape']['result_fork'] = dict(span=idx, token=n + 1)
+            raw['spans'].append(span)
+            current['tape']['turn'].append(idx)
+        if entry == 'warm':
+            # An actual preceding completed turn in the bytes of this inherited test decision.
+            for span_id in dec['tape']['turn']:
+                raw['prefixes'].append(dict(parent=len(raw['prefixes']) - 1, span=span_id))
+            raw['prefixes'].append(dict(parent=len(raw['prefixes']) - 1, span=0))
+            current['tape']['history'] = len(raw['prefixes']) - 1
+        data['oracle_decisions'].append(current)
+    return data
+
+
+def observation_capture(post):
+    import copy
+    data = native_capture(post)
+    raw = data['operational_tape']
+    template = data['oracle_decisions'][0]
+    data['oracle_decisions'] = []
+    for idx, (kind, body) in enumerate([('catalog', '-- jobs'), ('describe', 'CREATE TABLE jobs(id INT);'), ('read', '1')]):
+        text = '<|im_start|>user\n<tool_response>\n' + body + '\n</tool_response><|im_end|>\n'
+        span = dict(kind={'ToolObservation': {'turn_index': 0, 'event_id': '', 'route': 'ToDatabase'}},
+                    requested_bank='Prefill:ToolObs', resolved_bank='Base', pen='HarnessPen', text=text, token_ids=list(text.encode()))
+        raw['spans'].append(span)
+        raw['prefixes'].append(dict(parent=0, span=len(raw['spans']) - 1, observation=dict(kind=kind, visible_rows=1, complete=True, wire_sha256=sha256(text.encode()).hexdigest())))
+        dec = copy.deepcopy(template)
+        dec['reference_step'] = idx
+        dec['tape']['history'] = len(raw['prefixes']) - 1
+        data['oracle_decisions'].append(dec)
+    return data
+
+
 class OperationalReplayTests(unittest.TestCase):
     def test_exact_bpe_and_distinct_english_ledge_scopes(self):
         for post in (False, True):
@@ -79,6 +140,7 @@ class OperationalReplayTests(unittest.TestCase):
         foreign = measure()
         self.assertEqual((foreign['positive_rows_checked'], foreign['localized_negative_openers_checked']), (0, 1))
         self.assertGreater(foreign['interior_act_max'], .02)
+        self.assertGreater(foreign['localized_opener_bf16_act_max'], .02)
         meta['oracle_decisions'][0]['language'] = 'en'
         english = measure()
         self.assertEqual((english['positive_rows_checked'], english['localized_negative_openers_checked']), (1, 0))
@@ -104,6 +166,22 @@ class OperationalReplayTests(unittest.TestCase):
                         dec['generated_plan_line'] = 'unrecorded'
                 with self.subTest(post=post, change=change), self.assertRaises(ValueError):
                     load_operational_tapes(meta, ByteTokenizer())
+
+    def test_wire_receipt_and_activation_rows_must_match_worker_tokens(self):
+        meta = observation_capture(False)
+        meta['operational_tape']['prefixes'][-1]['observation']['wire_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'receipt differs'):
+            load_operational_tapes(meta, ByteTokenizer())
+        meta = native_capture(False)
+        dec = meta['oracle_decisions'][0]
+        dec['tape']['capture_positions'] = dict(router_background_count=1, plan_tokens=[2, 3], payload_offsets=[0])
+        meta['capture_row_banks'] = ['OrientTrunk', 'OrientTrunk', 'ModePlan:Abstain', 'ModePayload:Abstain']
+        meta['row_trajectory_ids'] = [0] * 4
+        meta['capture_row_token_ids'] = [ord(' '), ord(' '), ord('l'), '不'.encode()[0]]
+        self.assertEqual(len(load_operational_tapes(meta, ByteTokenizer())), 1)
+        meta['capture_row_token_ids'][-1] += 1
+        with self.assertRaisesRegex(ValueError, 'activation row'):
+            load_operational_tapes(meta, ByteTokenizer())
 
     def test_replay_remounts_recorded_requests_with_contiguous_kv(self):
         class Model(torch.nn.Module):

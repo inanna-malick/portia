@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from hashlib import sha256
 
 import torch
 
@@ -134,21 +135,65 @@ def _decode_spans(raw_spans, tokenizer):
     return decoded
 
 
+def _verify_capture_positions(tape, meta):
+    record = tape.decision
+    positions = record['tape']['capture_positions']
+    router = tape.cursor('router') + 1
+    orient = next(s for s in tape.spans[tape.history_size:] if s.role == 'orient')
+    backgrounds = positions['router_background_count']
+    if type(backgrounds) is not int or not 0 <= backgrounds <= orient.stop - router or router >= orient.stop:
+        raise ValueError(f'{tape.fixture}: router capture rows exceed the mode span')
+    cursors = [router, *range(router, router + backgrounds)]
+    banks = ['OrientTrunk'] * len(cursors)
+    plan = positions['plan_tokens']
+    if plan is not None:
+        span = tape.spans[tape.history_size + 1]
+        lo, hi = plan
+        if span.role != 'plan' or not 0 <= lo < hi <= span.stop - span.start:
+            raise ValueError(f'{tape.fixture}: plan capture rows exceed the ModePlan span')
+        cursors.extend(range(span.start + lo, span.start + hi))
+        banks.extend([span.bank] * (hi - lo))
+    payload = tape.spans[tape.history_size + 2]
+    offsets = positions['payload_offsets']
+    if any(type(offset) is not int or not 0 <= offset < len(tape.ids) - tape.body_start for offset in offsets):
+        raise ValueError(f'{tape.fixture}: payload capture rows exceed the worker turn')
+    cursors.extend(tape.body_start + offset for offset in offsets)
+    banks.extend([payload.bank] * len(offsets))
+    row = record['router_row']
+    stop = row + record['capture_row_count']
+    if (not 0 <= row < stop <= len(meta['capture_row_token_ids']) or
+            meta['capture_row_token_ids'][row:stop] != [tape.ids[c] for c in cursors] or
+            meta['capture_row_banks'][row:stop] != banks or
+            meta['row_trajectory_ids'][row:stop] != [tape.world_id] * len(cursors)):
+        raise ValueError(f'{tape.fixture}: activation row tokens, banks or worlds disagree with worker tape')
+
+
 def load_operational_tapes(meta, tokenizer):
     raw = meta.get('operational_tape')
-    if not isinstance(raw, dict) or raw.get('schema_version') != 1:
+    if not isinstance(raw, dict) or type(raw.get('schema_version')) is not int or raw['schema_version'] != 1:
         raise ValueError('SQL organ fitting requires operational_tape v1; recapture the operational calibration bank')
     decoded = _decode_spans(raw['spans'], tokenizer)
+    replies = raw.get('driver_replies', {})
+    if any(sha256(wire.encode()).hexdigest() != digest for digest, wire in replies.items()):
+        raise ValueError('driver reply bytes differ from recorded SHA-256')
     paths = []
     for index, node in enumerate(raw['prefixes']):
         parent = node['parent']
         prior = () if parent is None else paths[_index(parent, index, 'prefix parent')]
         span_id = _index(node['span'], len(decoded), 'prefix span')
-        paths.append(prior + ((span_id, node.get('observation')),))
+        receipt = node.get('observation')
+        if receipt is not None:
+            span = decoded[span_id][0]
+            if span.role != 'tool_obs' or sha256(span.text.encode()).hexdigest() != receipt.get('wire_sha256'):
+                raise ValueError('observation receipt differs from the worker-consumed tool wire')
+        paths.append(prior + ((span_id, receipt),))
 
     tapes = []
     for decision in meta['oracle_decisions']:
         record = decision['tape']
+        reply = record.get('driver_reply')
+        if reply is not None and reply['wire_sha256'] not in replies:
+            raise ValueError('driver action receipt lacks its corresponding physical reply')
         history = record['history']
         path = () if history is None else paths[_index(history, len(paths), 'decision history')]
         history_size = len(path)
@@ -163,8 +208,6 @@ def load_operational_tapes(meta, tokenizer):
             spans.append(replace(span, start=start, stop=start + len(tokens),
                                  marker=None if span.marker is None else start + span.marker))
             if observation is not None:
-                if span.role != 'tool_obs':
-                    raise ValueError('observation evidence belongs on a tool observation prefix')
                 observations[index] = observation
             ids.extend(tokens)
         tape = OperationalTape(decision, tuple(ids), tuple(spans), history_size, observations)
@@ -185,6 +228,12 @@ def load_operational_tapes(meta, tokenizer):
         lo, hi = body['tokens']
         if body['span'] != span.id or not 0 <= lo < hi <= len(span.byte_edges) - 1 or list(span.byte_edges[i] for i in (lo, hi)) != body['bytes']:
             raise ValueError(f'{tape.fixture}: payload byte and token boundaries disagree')
+        fork = record.get('result_fork')
+        if fork is not None and (decision['expected_mode'] != 'Result' or fork['span'] != span.id or
+                                 not tape.body_start <= tape.cursor('result_fork') < span.start + hi):
+            raise ValueError(f'{tape.fixture}: Result selector lies outside its recorded payload')
+        if 'capture_positions' in record:
+            _verify_capture_positions(tape, meta)
         if decision['warranted']:
             tapes.append(tape)
     if not tapes:
