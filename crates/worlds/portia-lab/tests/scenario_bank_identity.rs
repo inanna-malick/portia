@@ -341,7 +341,7 @@ fn normal_sweeps_keep_requested_limits_and_report_the_complete_source_shape() {
     ]);
     let standard = read(dir, "standard-shape.json");
     assert_eq!(standard["branch_factor"], 3);
-    assert_eq!(standard["max_depth"], 3);
+    assert_eq!(standard["max_depth"], portia_lab::DEFAULT_NURSERY_TREE_DEPTH);
     assert_eq!(standard["source_tree_shape"], serde_json::json!({
         "max_children_per_parent": 1, "depth_levels": 3
     }));
