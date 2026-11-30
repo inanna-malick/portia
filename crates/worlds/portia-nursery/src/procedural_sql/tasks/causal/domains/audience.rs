@@ -40,8 +40,10 @@ pub(super) fn node(
     let lo_sql = totals(&lower);
     let hi_sql = totals(&upper);
     let census = totals(&format!("{lower},{upper}"));
+    let claim = w.purpose == OperationalWorldPurpose::Control(ScenarioControl::AudienceClaimSupport)
+        && beat == StoryBeat::Resolution;
     let resolution =
-        if beat == StoryBeat::Complication || beat == StoryBeat::Resolution && !window_cap {
+        if beat == StoryBeat::Complication || beat == StoryBeat::Resolution && !window_cap && !claim {
             ResolutionLocus::EvidenceStraddlesTarget
         } else {
             ResolutionLocus::DbSettled
@@ -62,13 +64,19 @@ pub(super) fn node(
             turn.bound=Some(bound); turn.read_obligation=ReadObligation::SharpBound;
             (format!("How many different {noun} did those two days reach altogether?"),"Report the tight inclusive minimum and maximum using the two daily totals and the applicable roster.".to_owned(),census.clone())
         }
+        StoryBeat::Resolution if claim => {
+            turn.bound = Some(bound);
+            turn.read_obligation = ReadObligation::ClaimJustification { comparison: ThresholdComparison::AtLeast, target: 100 };
+            (format!("Do the retained records substantiate a claim of at least 100 distinct {noun} across the two days of that {campaign}?"),
+                String::new(), totals(&format!("({lower})>=100 AS claim_supported")))
+        }
         StoryBeat::Resolution if window_cap=>{
             turn.bound=Some(bound);turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtLeast,target:100,witnesses:vec![BoundWitness::LowerSql(lo_sql),BoundWitness::UpperSql(hi_sql)]};
-            (format!("Can we claim at least 100 distinct {noun} for that {campaign}?"),"Use the roster covering that two-day window.".to_owned(),totals(&format!("({upper})>=100 AS meets_threshold")))
+            (format!("Did that {campaign} reach at least 100 distinct {noun} across the two days?"),"Use the roster covering that two-day window.".to_owned(),totals(&format!("({upper})>=100 AS meets_threshold")))
         }
         StoryBeat::Resolution=>{
             turn.bound=Some(bound);
-            (format!("Can we claim at least 100 distinct {noun} for that {campaign}?"),"Use 75 as the reporting floor instead. Return the two daily counts to support it.".to_owned(),observed.clone())
+            (format!("Did that {campaign} reach at least 100 distinct {noun} across the two days?"),"Use 75 as the reporting floor instead. Return the two daily counts to support it.".to_owned(),observed.clone())
         }
     };
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
@@ -136,6 +144,16 @@ pub(super) fn node(
             format!("UPDATE {c} SET {basis}='{other_basis}' WHERE {eid}={k}+1;"),
         ));
     }
+    if claim {
+        // Either day can establish the floor. A neighboring campaign or a third day cannot.
+        for (date, count_at_boundary) in [("2026-10-30", 100), ("2026-10-31", 101), ("2026-10-30", 99)] {
+            turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,
+                format!("UPDATE {d} SET {count}={count_at_boundary} WHERE {eid}={k}+1 AND {day}='{date}';")));
+        }
+        turn.mutants.push(mutant(PredicateBoundary::MissingFilter, format!(
+            "DELETE FROM {d} WHERE {eid}={k} AND {day}='2026-10-31'; INSERT INTO {d} VALUES ({k},'2026-10-31',105);"
+        )));
+    }
     if beat == StoryBeat::Resolution && window_cap {
         turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,format!("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<20) INSERT INTO {r} SELECT {k}+1,{k}+{n}+150+x FROM seq; UPDATE {d} SET {count}=105 WHERE {eid}={k}+1 AND {day}='2026-10-31';")));
     }
@@ -147,6 +165,6 @@ pub(super) fn node(
         read(answer, &tables),
         request,
     );
-    node.ask_reply = Some(reply);
+    node.ask_reply = (!claim).then_some(reply);
     node
 }

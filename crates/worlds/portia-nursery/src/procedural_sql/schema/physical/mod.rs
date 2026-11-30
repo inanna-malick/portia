@@ -28,6 +28,7 @@ pub enum ScenarioControl {
     FlaggedSpecDefect,
     RedundantAsk,
     HumanIntentChoice,
+    AudienceClaimSupport,
 }
 
 impl OperationalWorldPurpose {
@@ -265,9 +266,14 @@ impl ProceduralSqlWorld {
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
-        ensure!(!matches!(operational.purpose, OperationalWorldPurpose::Control(_))
-            || matches!(operational.state.projection, DbProjectionOp::Billing { retained_history: true }),
-            "billing controls require retained price history");
+        if let OperationalWorldPurpose::Control(control) = operational.purpose {
+            let projection = match control {
+                ScenarioControl::AudienceClaimSupport => DbProjectionOp::CohortRollup { window_scoped_cap: false },
+                ScenarioControl::ContextSwitchHygiene | ScenarioControl::FlaggedSpecDefect
+                | ScenarioControl::RedundantAsk | ScenarioControl::HumanIntentChoice => DbProjectionOp::Billing { retained_history: true },
+            };
+            ensure!(operational.state.projection == projection, "control requires {projection:?}");
+        }
         ensure!((operational.purpose == OperationalWorldPurpose::Transfer) == operational.transfer_dataset().is_some(),
             "external source projections are reserved for sealed transfer evaluation");
         if let Some(dataset) = operational.transfer_dataset() {

@@ -202,14 +202,19 @@ pub fn build_development_eval_portfolio_for_channel(channel: InteractionChannel,
 }
 
 /// The three clarification controls share the same public rates and rows. Only the request
-/// and its intended resolution differ. The topic-switch arc is reported independently.
+/// and its intended resolution differ. The topic switch and the audience claim-support arcs are scored separately.
 pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
     use crate::procedural_sql::ScenarioControl::*;
-    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice].into_iter()
+    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice, AudienceClaimSupport].into_iter()
         .enumerate().map(|(episode, control)| {
             let purpose = OperationalWorldPurpose::Control(control);
-            let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
-            let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(world_seed), projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let (seed_index, projection) = match control {
+                AudienceClaimSupport => (episode, DbProjectionOp::CohortRollup { window_scoped_cap: false }),
+                ContextSwitchHygiene => (0, DbProjectionOp::Billing { retained_history: true }),
+                FlaggedSpecDefect | RedundantAsk | HumanIntentChoice => (1, DbProjectionOp::Billing { retained_history: true }),
+            };
+            let world_seed = sampled_seed(purpose, seed, seed_index);
+            let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(world_seed), projection, operational_rows: operational_rows(world_seed, None) };
             let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
             super::operational_tree(world, channel, episode)
         }).collect()
