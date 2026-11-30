@@ -77,7 +77,8 @@ pub struct ProceduralTreeRunConfig {
     pub act_filter: Option<NurseryActFilter>,
     pub loaded_bank: Option<NurseryScenarioBankJson>,
     pub load_bank_path: Option<PathBuf>,
-    pub(crate) review_bank_sha256: Option<String>,
+    /// Bound by the scheduler when it resolves the effective bank.
+    pub review_bank_sha256: Option<String>,
     pub episodes: usize,
     pub only_episode: Option<usize>,
     pub only_node: Option<usize>,

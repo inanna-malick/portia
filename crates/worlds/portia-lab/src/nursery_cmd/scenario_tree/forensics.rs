@@ -354,3 +354,53 @@ pub(super) fn write_failures_jsonl(path: &Path, packets: &[ForensicFailurePacket
     }
     writer.flush().context("failed flushing failures JSONL")
 }
+
+/// An independent finding can coexist with any final agent verdict.
+#[derive(Serialize)]
+pub struct SpecDefectPacket<'a> {
+    pub bank_content_sha256: &'a str,
+    pub bank_partition: portia_nursery::WorldPartition,
+    pub seed: u64,
+    pub model_id: &'a str,
+    pub cartridge_sha256: Option<&'a str>,
+    pub episode_index: usize,
+    pub lineage: super::LineageContinuity,
+    pub verdict: &'a portia_nursery::procedural_sql::NodeEvalVerdict,
+    pub review: &'a super::spec_defect::SpecDefectReview,
+}
+
+impl super::ProceduralTreeSweepReport {
+    pub fn write_spec_defects_jsonl(&self, path: &Path) -> Result<()> {
+        use std::collections::BTreeMap;
+        let identity = self.bank_identity.as_ref().context("archived report lacks spec-defect bank binding")?;
+        let mut packets = BTreeMap::new();
+        for room in self.episodes.iter().flat_map(|ep| &ep.nodes) {
+            for review in room.spec_reviews.iter().filter(|review| review.is_confirmed()) {
+                anyhow::ensure!(review.evidence.bank_content_sha256.as_ref() == Some(&identity.bank_content_sha256)
+                    && review.evidence.tree_id == room.tree_id && review.evidence.node_id == room.node_id,
+                    "spec defect does not match its room or bank");
+                let key = (&room.tree_id, room.node_id, review.ask_turn_index());
+                let packet = SpecDefectPacket {
+                    bank_content_sha256: &identity.bank_content_sha256,
+                    bank_partition: identity.bank_partition, seed: self.seed, model_id: &self.model_id,
+                    cartridge_sha256: self.cartridge_sha256.as_deref(), episode_index: room.episode_index,
+                    lineage: room.lineage, verdict: &room.verdict, review,
+                };
+                let bytes = serde_json::to_vec(&packet)?;
+                if let Some(previous) = packets.insert(key, bytes.clone()) {
+                    anyhow::ensure!(previous == bytes, "conflicting spec defect receipts at the same coordinate");
+                }
+            }
+        }
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        for packet in packets.values() {
+            tmp.write_all(packet)?;
+            tmp.write_all(b"\n")?;
+        }
+        tmp.flush()?;
+        tmp.persist(path).context("publishing spec defect packets")?;
+        Ok(())
+    }
+}
