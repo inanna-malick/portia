@@ -494,7 +494,7 @@ class CompilerSeams(unittest.TestCase):
             values = torch.arange(1_048_579, dtype=torch.float64) / 17
             ids = torch.tensor([2**24 + 1], dtype=torch.int64)
             save_file({"acts": values, "sibling_pairs.world_ids": ids}, sidecar)
-            with patch("mech_interp.fisher_compiler.safetensors_load_bytes", side_effect=AssertionError("bulk load")):
+            with patch("mech_interp.activation_sidecar.safetensors_load_bytes", side_effect=AssertionError("bulk load")):
                 meta, tensors = load_capture_bundle(capture)
                 verified, retained = _read_capture_bundle(capture, keep_tensors=False)
             self.assertEqual(meta, verified)
@@ -509,6 +509,82 @@ class CompilerSeams(unittest.TestCase):
             self.assertEqual(tensors["sibling_pairs.world_ids"].item(), ids.item())
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 _verify_preloaded_bundle_provenance(capture, meta, tensors)
+
+    @unittest.skipUnless(Path("/dev/fd").is_dir(), "requires fd-addressable reads")
+    def test_positional_sidecar_preserves_numpy_digest_and_bounds_wide_rows(self):
+        from mech_interp import activation_sidecar as sidecars
+        from safetensors.numpy import load
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp) / "capture.safetensors"
+            save_file({
+                "a": torch.tensor([0x7c01, 0x7e03, -0x3ff], dtype=torch.int16).view(torch.float16),
+                "z": torch.tensor(0.25, dtype=torch.float64),
+                "empty": torch.empty((0, 3), dtype=torch.int32),
+                "wide": torch.ones((2, (1 << 20) + 1)),
+                "sibling_pairs.world_ids": torch.tensor([2**31 + 1], dtype=torch.uint32),
+            }, sidecar)
+            raw = sidecar.read_bytes()
+            expected = {k: torch.from_numpy(np.asarray(a, dtype=None if k == "sibling_pairs.world_ids" else np.float32))
+                        for k, a in load(raw).items()}
+            for keep in (True, False):
+                with patch.object(sidecars.os, "pread", wraps=sidecars.os.pread) as reads:
+                    tensors, _, raw_digest, logical = sidecars.read_activation_sidecar(
+                        sidecar, None, keep_tensors=keep, native_keys={"sibling_pairs.world_ids"})
+                self.assertLessEqual(max(call.args[1] for call in reads.call_args_list), 1 << 22)
+                self.assertEqual(sum(call.args[1] for call in reads.call_args_list),
+                                 len(raw) - 8 - int.from_bytes(raw[:8], "little"))
+                self.assertEqual(raw_digest, hashlib.sha256(raw).hexdigest())
+                self.assertEqual(logical, sidecars.tensors_content_sha256(expected))
+                self.assertEqual(tensors.keys(), expected.keys() if keep else {"sibling_pairs.world_ids"})
+
+    @unittest.skipUnless(Path("/dev/fd").is_dir(), "requires fd-addressable reads")
+    def test_same_inode_truncation_and_rewrite_cannot_mix_sidecar_digests(self):
+        from mech_interp import activation_sidecar as sidecars
+        from safetensors import safe_open, SafetensorError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp) / "capture.safetensors"
+            save_file({"a": torch.ones(2), "z": torch.ones(2, dtype=torch.float64)}, sidecar)
+            raw = sidecar.read_bytes()
+            def truncate(*args, **kwargs):
+                self.assertEqual(kwargs.get("backend"), "pread")
+                reader = safe_open(*args, **kwargs)
+                sidecar.write_bytes(b"")
+                return reader
+            with patch.object(sidecars, "safe_open", side_effect=truncate):
+                with self.assertRaises((SafetensorError, ValueError, OSError)):
+                    sidecars.read_activation_sidecar(sidecar, None, keep_tensors=True, native_keys=set())
+
+            sidecar.write_bytes(raw)
+            replacement = sidecar.with_name("new.safetensors")
+            save_file({"a": torch.full((2,), 9.)}, replacement)
+            def replace_path(*args, **kwargs):
+                replacement.replace(sidecar)
+                return safe_open(*args, **kwargs)
+            # Even a path swap with identical stat timestamps resolves through the opened descriptor.
+            stat = sidecar.stat()
+            with patch.object(sidecars, "safe_open", side_effect=replace_path), \
+                    patch.object(sidecars.os, "fstat", return_value=stat):
+                tensors, _, raw_hash, _ = sidecars.read_activation_sidecar(
+                    sidecar, None, keep_tensors=True, native_keys=set())
+            self.assertEqual(raw_hash, hashlib.sha256(raw).hexdigest())
+            self.assertEqual(tensors["a"].tolist(), [1., 1.])
+
+            sidecar.write_bytes(raw)
+            def rewrite_then_read(source, start, end):
+                with sidecar.open("r+b") as writer:
+                    writer.seek(-4, 2)
+                    writer.write(bytes(4))
+                yield from blocks(source, start, end)
+            blocks = sidecars._tensor_blocks
+            stat = sidecar.stat()
+            # A long-lived shared writable mapping can change dirty pages without a fresh mtime.
+            with patch.object(sidecars.os, "fstat", return_value=stat), \
+                    patch.object(sidecars, "_tensor_blocks", side_effect=rewrite_then_read):
+                with self.assertRaisesRegex(ValueError, "bytes changed"):
+                    sidecars.read_activation_sidecar(sidecar, None, keep_tensors=False, native_keys=set())
 
     def test_pair_ids_are_nullable_u32_across_metadata_sources(self):
         with tempfile.TemporaryDirectory() as tmp:

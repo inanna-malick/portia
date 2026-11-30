@@ -26,8 +26,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from safetensors import safe_open
-from safetensors.numpy import load as safetensors_load_bytes
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
