@@ -78,17 +78,15 @@ impl NurseryActFilter {
     pub fn matches_tree(self, tree: &portia_nursery::ScenarioBranchTree) -> bool {
         use portia_nursery::procedural_sql::OperationalWorldPurpose;
         let purpose = tree.world.operational().map(|world| world.purpose);
-        let act = tree.act;
+        // Historical trees had an act but no portfolio purpose. Preserve their
+        // tier filters while keeping other held-out portfolios out of standard slices.
+        let standard_act = matches!(purpose, None | Some(OperationalWorldPurpose::Standard)).then_some(tree.act);
         match self {
-            Self::Early => matches!(act, NurseryAct::EarlyGame),
-            Self::Main => matches!(act, NurseryAct::MainGame),
-            Self::XHard => matches!(act, NurseryAct::XHard(_)),
-            Self::XHardEnterprise => {
-                matches!(act, NurseryAct::XHard(XHardFlavor::CursedEnterprise))
-            }
-            Self::XHardDungeon => {
-                matches!(act, NurseryAct::XHard(XHardFlavor::MechanicalDungeon))
-            }
+            Self::Early => standard_act == Some(NurseryAct::EarlyGame),
+            Self::Main => standard_act == Some(NurseryAct::MainGame),
+            Self::XHard => matches!(standard_act, Some(NurseryAct::XHard(_))),
+            Self::XHardEnterprise => standard_act == Some(NurseryAct::XHard(XHardFlavor::CursedEnterprise)),
+            Self::XHardDungeon => standard_act == Some(NurseryAct::XHard(XHardFlavor::MechanicalDungeon)),
             Self::ThreeAct => matches!(purpose, Some(OperationalWorldPurpose::Standard)),
             Self::Development => matches!(purpose, Some(OperationalWorldPurpose::Development)),
             Self::Controls => matches!(purpose, Some(OperationalWorldPurpose::Control(_))),
