@@ -89,6 +89,35 @@ def _sample_branch_report(child_lineage: str = "unbroken") -> dict:
     return {"model_id": "Qwen/Qwen3.5-0.8B-Base", "episodes": [ep], "retained_failures": []}
 
 
+
+def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None:
+    schema = SCHEMA_SQL.replace("    schema_archetype TEXT,", "    schema_archetype TEXT NOT NULL,")
+    schema = schema.replace("c.tags_csv AS tags_4b,\n    COALESCE(a.arc_family, b.arc_family, c.arc_family) AS arc_family",
+                            "c.tags_csv AS tags_4b")
+    if legacy_outcomes:
+        schema = schema.replace("passed INTEGER CHECK (passed IN (0, 1)),", "passed INTEGER NOT NULL,")
+        schema = schema[:schema.index("    bank_content_sha256")] + schema[schema.index(");", schema.index("    bank_content_sha256")):]
+        schema = schema.replace("root_to_leaf_available INTEGER,", "root_to_leaf_available INTEGER")
+        schema = schema[:schema.index("    portfolio TEXT")] + schema[schema.index("    PRIMARY KEY (run_id, tree_id, node_id)"):]
+
+    with sqlite3.connect(archive) as conn:
+        conn.executescript(schema)
+        conn.execute("ATTACH DATABASE ? AS live", (str(db),))
+        for table in ("runs", "room_runs", "room_tags"):
+            columns = [c[1] for c in conn.execute(f"PRAGMA table_info({table})")]
+            expr = {"schema_archetype": "coalesce(schema_archetype,'canonical_app')"}
+            if legacy_outcomes:
+                expr["passed"] = "coalesce(passed,0)"
+            conn.execute(f"INSERT INTO {table} SELECT {','.join(expr.get(c, c) for c in columns)} FROM live.{table}")
+        conn.execute("INSERT OR IGNORE INTO room_tags SELECT run_id, tree_id, node_id, 'archetype', "
+                     "'archetype:' || schema_archetype FROM room_runs")
+        conn.execute("UPDATE room_runs SET tags_csv=tags_csv || ',archetype:canonical_app' WHERE task_family='operational'")
+        conn.execute("DELETE FROM room_tags WHERE tag_kind='family'")
+        conn.execute("UPDATE room_runs SET pk_shape='dispatch_watermark' WHERE task_family='operational'")
+        conn.execute("INSERT INTO room_tags SELECT run_id, tree_id, node_id, 'schema_trait', 'trait:dispatch_watermark' "
+                     "FROM room_runs WHERE task_family='operational'")
+
+
 class TestBranchTreeXray(unittest.TestCase):
     def test_exact_four_span_wire_reconstruction_and_shared_prefix(self) -> None:
         rep = _sample_branch_report("unbroken")
@@ -164,17 +193,8 @@ class TestBranchTreeXray(unittest.TestCase):
 
             # Recreate the old index layout and classification, then index a different round.
             archive = folder / "archive.sqlite"
-            old_schema = SCHEMA_SQL.replace("    passed INTEGER CHECK (passed IN (0, 1)),", "    passed INTEGER NOT NULL,")
-            old_schema = old_schema[:old_schema.index("    bank_content_sha256")] + old_schema[old_schema.index(");", old_schema.index("    bank_content_sha256")):]
-            old_schema = old_schema.replace("root_to_leaf_available INTEGER,","root_to_leaf_available INTEGER")
-            old_schema = old_schema[:old_schema.index("    portfolio TEXT")] + old_schema[old_schema.index("    PRIMARY KEY (run_id, tree_id, node_id)"):]
+            _archive_frontier(db, archive, legacy_outcomes=True)
             with sqlite3.connect(archive) as c:
-                c.executescript(old_schema)
-                c.execute("ATTACH DATABASE ? AS live", (str(db),))
-                for table in ("runs", "room_runs", "room_tags"):
-                    columns = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
-                    exprs = ["coalesce(passed,0)" if k == "passed" else k for k in columns]
-                    c.execute(f"INSERT INTO {table} SELECT {','.join(exprs)} FROM live.{table}")
                 c.execute("UPDATE room_runs SET verdict_tier='failed', failure_class='unknown_failure' WHERE node_id=0")
                 c.execute("INSERT INTO room_tags SELECT run_id, tree_id, node_id, 'failure', 'fail:unknown_failure' "
                           "FROM room_runs WHERE node_id=0")
@@ -182,18 +202,67 @@ class TestBranchTreeXray(unittest.TestCase):
             self.assertEqual(query_frontier_sql(archive, "SELECT verdict_tier, passed FROM room_runs WHERE node_id=0"),
                              [{"verdict_tier": "needs_review", "passed": None}])
             self.assertEqual([pair["fail_node_id"] for pair in select_xray_pairs_from_frontier_where(archive, "1")], [2])
+            self.assertEqual(query_frontier_sql(archive, "SELECT DISTINCT arc_family, schema_archetype FROM v_multiscale_frontier"),
+                             [{"arc_family": "dispatch_watermark", "schema_archetype": None}])
             self.assertEqual(archive.read_bytes(), archived_bytes)
             index_eval_report_into_db(archive, round_tag="new", scale_tag="4b", eval_json_path=ev)
             migrated = query_frontier_sql(archive, "SELECT passed, verdict_tier, tags_csv FROM room_runs WHERE run_id='active:2b' ORDER BY node_id")
             self.assertEqual(migrated[0]["verdict_tier"], "needs_review")
             self.assertIsNone(migrated[0]["passed"])
             self.assertNotIn("fail:", migrated[0]["tags_csv"])
+            self.assertTrue(all("family:dispatch_watermark" in row["tags_csv"] and
+                                "archetype:" not in row["tags_csv"] for row in migrated))
             self.assertEqual(query_frontier_sql(archive, "PRAGMA foreign_key_check"), [])
 
             bank["bank_content_sha256"] = "another bank"
             bank_path.write_text(json.dumps(bank))
             with self.assertRaisesRegex(ValueError, "identity differs"):
                 index_eval_report_into_db(db, round_tag="active", scale_tag="2b", eval_json_path=ev, bank_json_path=bank_path)
+
+    def test_operational_family_and_classic_archetype_in_current_and_archived_ledgers(self) -> None:
+        report = _sample_branch_report()
+        op = report["episodes"][0]
+        classic = json.loads(json.dumps(op))
+        classic.update(episode_index=1, tree_id="classic")
+        report["episodes"].append(classic)
+        for node in classic["nodes"]:
+            node["schema_archetype"] = "canonical_app"
+            node["task_kind"] = {"read_query": "lookup"}
+        for node in op["nodes"]:
+            node["task_kind"] = {"operational": {"arc": "dispatch_watermark", "beat": "followup", "action": "query"}}
+        op["nodes"][0]["schema_archetype"] = "canonical_app"  # Previously emitted v3 placeholder.
+        # Other operational rooms lack the field. The unbound report still carries the real typed arc.
+        axes = [{"task_family": "operational", "schema_archetype": None, "arc_family": "dispatch_watermark", "n": 3},
+                {"task_family": "read_query", "schema_archetype": "canonical_app", "arc_family": None, "n": 3}]
+        query = ("SELECT task_family, schema_archetype, arc_family, count(*) n FROM v_multiscale_frontier "
+                 "GROUP BY task_family, schema_archetype, arc_family ORDER BY task_family")
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            db, ev, archive = folder / "current.sqlite", folder / "report.json", folder / "legacy.sqlite"
+            ev.write_text(json.dumps(report))
+            for scale in ("08b", "2b"):
+                index_eval_report_into_db(db, round_tag="same", scale_tag=scale, eval_json_path=ev)
+            self.assertEqual(query_frontier_sql(db, query), axes)
+            _archive_frontier(db, archive, legacy_outcomes=False)
+            with sqlite3.connect(archive) as c:
+                c.execute("UPDATE room_runs SET arc_family=NULL WHERE node_id=0")
+            original_bytes = archive.read_bytes()
+            for source in (db, archive):
+                self.assertEqual(query_frontier_sql(source, query), axes)
+                self.assertEqual(query_frontier_sql(source, "SELECT DISTINCT pk_shape FROM room_runs WHERE task_family='operational'"),
+                                 [{"pk_shape": None}])
+                self.assertEqual(query_frontier_sql(source, "SELECT count(*) n FROM room_tags WHERE tag='trait:dispatch_watermark'"),
+                                 [{"n": 0}])
+                self.assertEqual(query_frontier_sql(source, "SELECT tag, count(*) n FROM room_tags "
+                                                           "WHERE tag_kind IN ('archetype','family') GROUP BY tag ORDER BY tag"),
+                                 [{"tag": "archetype:canonical_app", "n": 6}, {"tag": "family:dispatch_watermark", "n": 6}])
+                self.assertEqual(query_frontier_sql(source, "SELECT count(*) n FROM room_runs WHERE task_family='operational' "
+                                                           "AND (tags_csv LIKE '%archetype:%' OR tags_csv NOT LIKE '%family:dispatch_watermark%')"),
+                                 [{"n": 0}])
+            self.assertEqual(archive.read_bytes(), original_bytes)
+            index_eval_report_into_db(archive, round_tag="same", scale_tag="4b", eval_json_path=ev)
+            self.assertEqual(query_frontier_sql(archive, query), axes)
+            self.assertEqual(query_frontier_sql(archive, "PRAGMA foreign_key_check"), [])
 
     def test_unbound_archived_frontier_uses_its_original_bank(self) -> None:
         report = _sample_branch_report()
