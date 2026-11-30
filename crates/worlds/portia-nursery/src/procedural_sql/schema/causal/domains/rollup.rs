@@ -12,6 +12,7 @@ pub(crate) struct Rollup {
     pub category: &'static str,
     pub noun: &'static str,
     pub accepted: &'static str,
+    pub unsuccessful: &'static str,
     pub cancelled: &'static str,
     pub key: i64,
     pub rows: i64,
@@ -19,53 +20,68 @@ pub(crate) struct Rollup {
 }
 pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
     let (key, rows) = dimensions(w);
-    let (group, source, item, attempt, a, b, production, test, category, noun, accepted, cancelled) =
-        match w.partition {
-            WorldPartition::CalibrationTrain => (
-                ["carrier_lanes", "lane_no", "lane_name"],
-                ["booking_sources", "booking_no", "booking_origin"],
-                [
-                    "parcel_transits",
-                    "parcel_no",
-                    "arrived_utc",
-                    "transit_minutes",
-                    "exception_code",
-                    "voided_utc",
-                    "exclude_test",
-                ],
-                ["scan_attempts", "scan_no", "scan_outcome"],
-                "Air",
-                "Rail",
-                "dispatch_desk",
-                "qa_booking",
-                "carrier lane",
-                "delivered parcels",
-                "accepted",
-                "cancelled",
-            ),
-            WorldPartition::HeldOutEval => (
-                ["message_routes", "route_key", "route_tag"],
-                ["sender_profiles", "sender_key", "traffic_class"],
-                [
-                    "callback_deliveries",
-                    "delivery_key",
-                    "delivered_utc",
-                    "delivery_minutes",
-                    "resolution_code",
-                    "withdrawn_at",
-                    "synthetic_flag",
-                ],
-                ["delivery_attempts", "attempt_key", "delivery_result"],
-                "Interactive",
-                "Batch",
-                "tenant",
-                "load_generator",
-                "route",
-                "delivered callbacks",
-                "confirmed",
-                "withdrawn",
-            ),
-        };
+    let (
+        group,
+        source,
+        item,
+        attempt,
+        a,
+        b,
+        production,
+        test,
+        category,
+        noun,
+        accepted,
+        cancelled,
+        unsuccessful,
+    ) = match w.partition {
+        WorldPartition::CalibrationTrain => (
+            ["carrier_lanes", "lane_no", "lane_name"],
+            ["booking_sources", "booking_no", "booking_origin"],
+            [
+                "parcel_transits",
+                "parcel_no",
+                "arrived_utc",
+                "transit_minutes",
+                "exception_code",
+                "voided_utc",
+                "exclude_test",
+            ],
+            ["scan_attempts", "scan_no", "scan_outcome"],
+            "Air",
+            "Rail",
+            "dispatch_desk",
+            "qa_booking",
+            "carrier lane",
+            "delivered parcels",
+            "accepted",
+            "cancelled",
+            "awaiting_rescan",
+        ),
+        WorldPartition::HeldOutEval => (
+            ["message_routes", "route_key", "route_tag"],
+            ["sender_profiles", "sender_key", "traffic_class"],
+            [
+                "callback_deliveries",
+                "delivery_key",
+                "delivered_utc",
+                "delivery_minutes",
+                "resolution_code",
+                "withdrawn_at",
+                "synthetic_flag",
+            ],
+            ["delivery_attempts", "attempt_key", "delivery_result"],
+            "Interactive",
+            "Batch",
+            "tenant",
+            "load_generator",
+            "route",
+            "delivered callbacks",
+            "confirmed",
+            "withdrawn",
+            "scheduled_for_retry",
+        ),
+    };
     Rollup {
         group,
         source,
@@ -78,6 +94,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         category,
         noun,
         accepted,
+        unsuccessful,
         cancelled,
         key,
         rows: (rows - 8).max(1),
@@ -92,7 +109,7 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [a, aid, outcome] = b.attempt;
     format!("CREATE TABLE {g} ({gid} INTEGER PRIMARY KEY,{label} TEXT UNIQUE NOT NULL);
 CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{origin} TEXT UNIQUE NOT NULL);
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{gid} INTEGER NOT NULL REFERENCES {g}({gid}),{sid} INTEGER NOT NULL REFERENCES {s}({sid}),{stamp} TEXT NOT NULL,{mins} INTEGER NOT NULL CHECK({mins}>=0),{status} TEXT,{voided} TEXT,{qa} INTEGER NOT NULL CHECK({qa} IN(0,1)));
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{gid} INTEGER NOT NULL REFERENCES {g}({gid}),{sid} INTEGER NOT NULL REFERENCES {s}({sid}),{stamp} DATETIME NOT NULL,{mins} INTEGER NOT NULL CHECK({mins}>=0),{status} TEXT,{voided} DATE,{qa} INTEGER NOT NULL CHECK({qa} IN(0,1)));
 CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{iid} INTEGER NOT NULL REFERENCES {i}({iid}),{outcome} TEXT NOT NULL);")
 }
 pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
@@ -104,10 +121,11 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     let k = b.key;
     let n = b.rows;
     let good = b.accepted;
+    let unsuccessful = b.unsuccessful;
     let cancel = b.cancelled;
     let m = b.base_minutes;
     let retry = if retries {
-        format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+1,'{good}'),({k}+{n}+31,{k}+{n}+1,'retry');")
+        format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+1,'{good}'),({k}+{n}+31,{k}+{n}+1,'{unsuccessful}');")
     } else {
         String::new()
     };
@@ -123,5 +141,5 @@ INSERT INTO {i} VALUES
  ({k}+{n}+6,{k}+1,{k}+1,'2026-10-20T00:00:00Z',20,NULL,NULL,0),
  ({k}+{n}+7,{k},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
  ({k}+{n}+8,{k},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
-INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN 'retry' ELSE '{good}' END FROM {i};{retry}",b.slow,b.peer,b.production,b.test)
+INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i};{retry}",b.slow,b.peer,b.production,b.test)
 }

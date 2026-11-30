@@ -86,13 +86,18 @@ pub(super) fn node(
             format!("INSERT INTO {r} VALUES ({k},'2026-11-01','2026-10-31',{price}-42);"),
         ),
     ];
-    if retained && beat != StoryBeat::Opening {
+    if beat == StoryBeat::Resolution || retained && beat == StoryBeat::Complication {
         turn.mutants.push(mutant(PredicateBoundary::EffectiveTime,
             format!("UPDATE {r} SET {cost}={cost}-3 WHERE {pid}={k} AND {valid}='2026-10-30' AND {posted}='2026-11-02';")));
-        turn.mutants.push(mutant(
-            PredicateBoundary::MissingLineage,
-            format!("UPDATE {h} SET {pid}={k}+1 WHERE {aid}={k} AND {from}='2026-01-01';"),
-        ));
+        if retained {
+            turn.mutants.push(mutant(
+                PredicateBoundary::MissingLineage,
+                format!("UPDATE {h} SET {pid}={k}+1 WHERE {aid}={k} AND {from}='2026-01-01';"),
+            ));
+        } else {
+            turn.mutants.push(mutant(PredicateBoundary::EffectiveTime,
+                format!("UPDATE {r} SET {cost}={cost}+4 WHERE {pid}={k}+1 AND {valid}='2026-10-30' AND {posted}='2026-11-02';")));
+        }
     } else if beat == StoryBeat::Complication && !retained {
         turn.mutants = vec![
             mutant(

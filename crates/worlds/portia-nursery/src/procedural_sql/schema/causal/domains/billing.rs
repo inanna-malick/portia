@@ -87,9 +87,9 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [i, iid, day, issue, qty, charged] = b.bill;
     format!("CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{label} TEXT NOT NULL UNIQUE);
 CREATE TABLE {p} ({pid} INTEGER PRIMARY KEY,{tier} TEXT NOT NULL UNIQUE);
-CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} TEXT NOT NULL, {to} TEXT, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
-CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} TEXT NOT NULL,{entered} TEXT NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} TEXT NOT NULL,{issue} TEXT NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
+CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} DATE NOT NULL, {to} DATE, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
+CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} DATE NOT NULL,{entered} DATE NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} DATE NOT NULL,{issue} DATE NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
 }
 
 pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
