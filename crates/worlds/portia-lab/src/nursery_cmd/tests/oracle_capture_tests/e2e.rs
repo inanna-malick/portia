@@ -113,9 +113,21 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let mut observed_replies = std::collections::BTreeSet::new();
     let mut executed_replies = std::collections::BTreeSet::new();
     let mut seen_ddl = false;
+    let source_trees = portia_nursery::procedural_sql::calibration_corpus_for_channel(
+        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None,
+    );
+    let source_languages: std::collections::BTreeMap<_, _> = source_trees.iter().flat_map(|tree|
+        tree.nodes.iter().map(move |node|
+            ((tree.tree_id.as_str(), node.node_id()), node.language().iso_code())
+        )
+    ).collect();
+    let mut observed_languages = std::collections::BTreeSet::new();
     for decision in raw_cap["oracle_decisions"].as_array().unwrap() {
         let tape = &decision["tape"];
-        assert_eq!(decision["language"], "en");
+        let node = (decision["tree_id"].as_str().unwrap(), decision["node_id"].as_u64().unwrap() as usize);
+        let language = decision["language"].as_str().unwrap();
+        assert_eq!(language, source_languages[&node]);
+        observed_languages.insert(language);
         assert_eq!(tape["entry_prompt_turn"].as_u64().unwrap() == 0, decision["entry"] == "cold");
         assert_eq!(tape["entry_prompt_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(tape["history_sha256"].as_str().unwrap().len(), 64);
@@ -171,6 +183,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     }
     assert!(!observed_replies.is_disjoint(&executed_replies));
     assert!(seen_ddl);
+    assert!(observed_languages.len() > 1, "expected multilingual calibration decisions");
     assert!(history_span_count > prefixes.len() * 2);
     assert_eq!(next_row, receipt.total_captured_states);
     assert!(receipt.rule_support.values().all(|r| r.worlds > 0 && r.trajectories >= r.worlds));
