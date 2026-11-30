@@ -1,22 +1,14 @@
-//! Idiomatic `tokio` + `futures` pre-warmed worker pool and runtime execution helpers (`portia-lab`).
-//!
-//! Replaces bespoke `std::thread::scope` + multi-`Mutex` queues across `nursery` scenario-tree
-//! evaluation, `oracle-capture` parallel harvesting, and `synth_user` 3-stance sampling with:
-//! 1. **Concurrent Pre-Warm Barrier ([`prewarm_workers`]):** Spawns all `0..jobs` worker slots in
-//!    parallel via [`tokio::task::spawn_blocking`] + [`futures::stream::StreamExt::buffered`] and
-//!    fails fast before any work item runs — preventing fast-booting slots from solo-draining the
-//!    queue while sibling GPU workers are still loading weights.
-//! 2. **RAII Async Checkout Pool ([`run_with_prewarmed_workers`]):** Leases an idle `(slot, W)`
-//!    worker over `tokio::sync::mpsc`, runs blocking episode I/O on Tokio's blocking pool, returns
-//!    the worker on drop, and preserves exact `0..items.len()` canonical order via
-//!    [`futures::stream::StreamExt::buffered`] + [`futures::stream::TryStreamExt::try_collect`].
+//! Prewarm all lab worker slots before dispatch, refill on completion, and return fixed-list
+//! outputs in canonical order. The same pool supports dynamically released scenario nodes
+//! and fault-isolated gym attempts. Blocking work returns its worker lease even on panic.
 
 use anyhow::{anyhow, Context, Result};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 fn shared_lab_runtime() -> Result<&'static tokio::runtime::Runtime> {
     static LAB_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
@@ -97,7 +89,7 @@ where
         return Ok(Vec::new());
     }
     let spawn_slot = Arc::new(spawn_slot);
-    stream::iter(0..jobs)
+    let mut workers: Vec<_> = stream::iter(0..jobs)
         .map(|slot| {
             let spawn_slot = Arc::clone(&spawn_slot);
             async move {
@@ -107,13 +99,81 @@ where
                 Ok::<(usize, W), anyhow::Error>((slot, worker))
             }
         })
-        .buffered(jobs)
+        .buffer_unordered(jobs)
         .try_collect()
-        .await
+        .await?;
+    workers.sort_unstable_by_key(|(slot, _)| *slot);
+    Ok(workers)
 }
 
-/// Execute `items` across `workers` (`jobs = workers.len()`) with bounded concurrency, returning
-/// `(ordered_outputs, returned_workers_sorted_by_slot)`.
+/// Drive a ready queue to exhaustion. Each completion returns its slot to the pool and lets
+/// the caller release new work. The dispatch index identifies static inputs even when
+/// completions arrive out of order. A callback error stops further dispatch.
+pub async fn run_with_ready_workers<W, In, Out>(
+    workers: Vec<(usize, W)>,
+    mut ready: VecDeque<In>,
+    work_fn: impl Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
+    mut on_complete: impl FnMut(usize, Result<Out>, &mut VecDeque<In>) -> Result<()>,
+) -> Result<Vec<(usize, W)>>
+where
+    W: Send + 'static,
+    In: Send + 'static,
+    Out: Send + 'static,
+{
+    let jobs = workers.len();
+    if jobs == 0 || ready.is_empty() {
+        return Ok(workers);
+    }
+    let (tx, mut idle) = mpsc::unbounded_channel();
+    for entry in workers {
+        tx.send(entry)
+            .map_err(|_| anyhow!("worker pool closed during initialization"))?;
+    }
+    let work_fn = Arc::new(work_fn);
+    let mut pending = FuturesUnordered::new();
+    let mut dispatch_index = 0;
+    loop {
+        while pending.len() < jobs {
+            let Some(item) = ready.pop_front() else { break };
+            let entry = idle
+                .try_recv()
+                .context("completed worker did not return its slot")?;
+            let mut lease = CheckedOutWorker {
+                entry: Some(entry),
+                return_tx: tx.clone(),
+            };
+            let execute = Arc::clone(&work_fn);
+            let index = dispatch_index;
+            dispatch_index += 1;
+            let handle = tokio::task::spawn_blocking(move || {
+                let (slot, worker) = lease.entry.as_mut().expect("worker is checked out");
+                execute(worker, *slot, item)
+            });
+            pending.push(async move {
+                (
+                    index,
+                    handle
+                        .await
+                        .context("worker execution task panicked")
+                        .and_then(|r| r),
+                )
+            });
+        }
+
+        let Some((index, result)) = pending.next().await else {
+            break;
+        };
+        on_complete(index, result, &mut ready)?;
+    }
+    let mut returned = Vec::with_capacity(jobs);
+    while let Ok(entry) = idle.try_recv() {
+        returned.push(entry);
+    }
+    returned.sort_by_key(|(slot, _)| *slot);
+    Ok(returned)
+}
+
+/// Execute a fixed list, refilling slots in completion order and returning outputs in input order.
 pub async fn run_with_prewarmed_workers<W, In, Out, WorkFn>(
     workers: Vec<(usize, W)>,
     items: Vec<In>,
@@ -125,67 +185,20 @@ where
     Out: Send + 'static,
     WorkFn: Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
 {
-    let jobs = workers.len();
-    if items.is_empty() || jobs == 0 {
-        return Ok((Vec::new(), workers));
-    }
-
-    let (tx, rx) = mpsc::unbounded_channel::<(usize, W)>();
-    for entry in workers {
-        tx.send(entry)
-            .map_err(|_| anyhow!("worker checkout channel closed during initialization"))?;
-    }
-    let rx = Arc::new(Mutex::new(rx));
-    let work_fn = Arc::new(work_fn);
-
-    let outputs: Vec<Out> = stream::iter(items)
-        .map(|item| {
-            let rx = Arc::clone(&rx);
-            let tx = tx.clone();
-            let work_fn = Arc::clone(&work_fn);
-            async move {
-                let entry = rx
-                    .lock()
-                    .await
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow!("worker checkout pool closed unexpectedly"))?;
-                let mut lease = CheckedOutWorker {
-                    entry: Some(entry),
-                    return_tx: tx,
-                };
-                let (returned_lease, result) = tokio::task::spawn_blocking(move || {
-                    let (slot, worker) = lease
-                        .entry
-                        .as_mut()
-                        .expect("checked-out worker slot must be populated");
-                    let res = work_fn(worker, *slot, item);
-                    (lease, res)
-                })
-                .await
-                .context("worker execution task panicked")?;
-                drop(returned_lease);
-                result
-            }
-        })
-        .buffered(jobs)
-        .try_collect()
-        .await?;
-
-    drop(tx);
-    let mut rx_guard = rx.lock().await;
-    let mut returned = Vec::with_capacity(jobs);
-    while let Ok(entry) = rx_guard.try_recv() {
-        returned.push(entry);
-    }
-    returned.sort_by_key(|(slot, _)| *slot);
-    Ok((outputs, returned))
+    let mut outputs = Vec::with_capacity(items.len());
+    let workers = run_with_ready_workers(workers, items.into(), work_fn, |index, result, _| {
+        outputs.push((index, result?));
+        Ok(())
+    })
+    .await?;
+    outputs.sort_unstable_by_key(|(index, _)| *index);
+    Ok((
+        outputs.into_iter().map(|(_, output)| output).collect(),
+        workers,
+    ))
 }
 
-/// Execute `items` across `workers` (`jobs = workers.len()`) with fault-isolated bounded
-/// concurrency (`futures::stream::StreamExt::buffer_unordered`), invoking `on_item_complete`
-/// immediately as each `(idx, Result<Out, anyhow::Error>)` completes and NEVER aborting sibling
-/// tasks when one task errors or panics.
+/// Execute a fixed list, delivering errors and panics to the callback without aborting siblings.
 pub async fn run_with_prewarmed_workers_isolated<W, In, Out, WorkFn, OnComplete>(
     workers: Vec<(usize, W)>,
     items: Vec<In>,
@@ -199,73 +212,15 @@ where
     WorkFn: Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
     OnComplete: FnMut(usize, &Result<Out>) -> Result<()>,
 {
-    let jobs = workers.len();
-    if items.is_empty() || jobs == 0 {
-        return Ok((Vec::new(), workers));
-    }
-
-    let total_items = items.len();
-    let (tx, rx) = mpsc::unbounded_channel::<(usize, W)>();
-    for entry in workers {
-        tx.send(entry)
-            .map_err(|_| anyhow!("worker checkout channel closed during initialization"))?;
-    }
-    let rx = Arc::new(Mutex::new(rx));
-    let work_fn = Arc::new(work_fn);
-
-    let mut unordered = stream::iter(items.into_iter().enumerate())
-        .map(|(idx, item)| {
-            let rx = Arc::clone(&rx);
-            let tx = tx.clone();
-            let work_fn = Arc::clone(&work_fn);
-            async move {
-                let Some(entry) = rx.lock().await.recv().await else {
-                    return (
-                        idx,
-                        Err(anyhow!("worker checkout pool closed unexpectedly")),
-                    );
-                };
-                let mut lease = CheckedOutWorker {
-                    entry: Some(entry),
-                    return_tx: tx,
-                };
-                let res = match tokio::task::spawn_blocking(move || {
-                    let (slot, worker) = lease
-                        .entry
-                        .as_mut()
-                        .expect("checked-out worker slot must be populated");
-                    let out = work_fn(worker, *slot, item);
-                    (lease, out)
-                })
-                .await
-                {
-                    Ok((returned_lease, out)) => {
-                        drop(returned_lease);
-                        out
-                    }
-                    Err(join_err) => Err(anyhow!("worker execution task panicked: {join_err}")),
-                };
-                (idx, res)
-            }
-        })
-        .buffer_unordered(jobs);
-
-    let mut collected = Vec::with_capacity(total_items);
-    while let Some((idx, res)) = unordered.next().await {
-        on_item_complete(idx, &res)?;
-        collected.push((idx, res));
-    }
-    drop(unordered);
-    collected.sort_by_key(|(idx, _)| *idx);
-
-    drop(tx);
-    let mut rx_guard = rx.lock().await;
-    let mut returned = Vec::with_capacity(jobs);
-    while let Ok(entry) = rx_guard.try_recv() {
-        returned.push(entry);
-    }
-    returned.sort_by_key(|(slot, _)| *slot);
-    Ok((collected, returned))
+    let mut outputs = Vec::with_capacity(items.len());
+    let workers = run_with_ready_workers(workers, items.into(), work_fn, |index, result, _| {
+        on_item_complete(index, &result)?;
+        outputs.push((index, result));
+        Ok(())
+    })
+    .await?;
+    outputs.sort_unstable_by_key(|(index, _)| *index);
+    Ok((outputs, workers))
 }
 
 #[cfg(test)]
@@ -310,5 +265,46 @@ mod tests {
             .map(|(slot, state)| *state - slot * 100)
             .sum();
         assert_eq!(total_processed, 12);
+    }
+    #[test]
+    fn blocked_first_item_leaves_other_slot_free_to_drain_the_queue() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let (outputs, workers) = run_on_lab_runtime(run_with_prewarmed_workers(
+            vec![(0, Vec::new()), (1, Vec::new())],
+            vec![0, 1, 2, 3],
+            move |seen, _, item| {
+                if item == 0 {
+                    gate.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+                } else if item == 3 {
+                    release.send(())?;
+                }
+                seen.push(item);
+                Ok(item)
+            },
+        ))
+        .unwrap();
+        assert_eq!(outputs, [0, 1, 2, 3]);
+        assert_eq!(workers, [(0, vec![0]), (1, vec![1, 2, 3])]);
+    }
+
+    #[test]
+    fn isolated_pool_returns_the_panicking_slot_and_continues() {
+        let (outputs, workers) = run_on_lab_runtime(run_with_prewarmed_workers_isolated(
+            vec![(0, 0)],
+            vec![0, 1],
+            |state, _, item| {
+                *state += 1;
+                if item == 0 {
+                    panic!("deliberate worker failure")
+                }
+                Ok(item)
+            },
+            |_, _| Ok(()),
+        ))
+        .unwrap();
+        assert!(outputs[0].1.is_err());
+        assert_eq!(outputs[1].1.as_ref().unwrap(), &1);
+        assert_eq!(workers, [(0, 2)]);
     }
 }
