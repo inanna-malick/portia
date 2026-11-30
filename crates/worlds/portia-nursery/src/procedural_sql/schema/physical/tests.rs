@@ -240,6 +240,58 @@ fn physical_row_counts_measure_shrink_progress_after_materialization() {
 mod disturbances;
 
 #[test]
+fn receiving_bays_replay_the_saved_physical_naming_scheme() {
+    use crate::procedural_sql::schema::causal::tracers::Tracer;
+
+    let projection = DbProjectionOp::Receiving { evidence: ReceiptEvidence::UnlinkedMovement };
+    for partition in WorldPartition::ALL {
+        let seed = 42;
+        let current = ProceduralSqlWorld::from_causal(partition, seed, state(projection));
+        let lookup = |world: &ProceduralSqlWorld| {
+            let t = Tracer::from_world(world.operational().unwrap());
+            let sql = t.sql(&format!(
+                "SELECT b.$label,o.$sku,r.$units FROM $receipts r JOIN $bins b ON b.$bin=r.$bin JOIN $orders o ON o.$order_id=r.$order_id WHERE r.$receipt={};",
+                t.receipt_a()
+            ));
+            let rows = query_sqlite_relation(&world.open_in_memory().unwrap(), &sql).unwrap().rows;
+            use portia_sql::SqlScalar::{Int, Text};
+            assert_eq!(rows, [[Text(format!("Bay {}", t.site)), Text(format!("PAL-{}", t.tag)), Int(12)]]);
+            (t.site, t.tag)
+        };
+        let (bay, pallet) = lookup(&current);
+        let range = match partition {
+            WorldPartition::CalibrationTrain => 1..=24,
+            WorldPartition::HeldOutEval => 25..=48,
+        };
+        assert!(range.contains(&bay));
+        assert_ne!(bay, pallet);
+        let other_completion = ProceduralSqlWorld::from_causal(partition, seed + 1, state(projection));
+        assert_eq!(lookup(&other_completion), (bay, pallet));
+        // The pallet number repeats after the site cycle, independently of the dock.
+        let next_cycle = seed + crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy::SITE_CYCLE;
+        let repeated = ProceduralSqlWorld::from_causal(partition, next_cycle, state(projection));
+        let (second_bay, repeated_pallet) = lookup(&repeated);
+        assert_eq!(pallet, repeated_pallet);
+        assert_ne!(bay, second_bay);
+
+        // Historical banks omitted the label scheme entirely. Their receipts and bay
+        // rows must still have the same keys so recorded SQL and SQLite seals replay.
+        let mut old = serde_json::to_value(&current).unwrap();
+        old["operational"].as_object_mut().unwrap().remove("public_labels").unwrap();
+        let archived: ProceduralSqlWorld = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(lookup(&archived), (pallet, pallet));
+        assert_eq!(serde_json::to_value(&archived).unwrap(), old);
+        for (world, expected) in [(&archived, (pallet, pallet)), (&current, (bay, pallet))] {
+            let mut reduced = state(projection);
+            reduced.operational_rows = 5.try_into().unwrap();
+            let shrunk = world.with_causal_state(reduced).unwrap();
+            assert_eq!(lookup(&shrunk), expected);
+            shrunk.verify_witnesses().unwrap();
+        }
+    }
+}
+
+#[test]
 fn public_labels_replay_unversioned_sqlite_records_and_survive_shrinking() {
     use crate::procedural_sql::schema::causal::domains;
     let seed = 5_106_535_459_602_277_645;
