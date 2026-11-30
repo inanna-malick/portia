@@ -601,7 +601,10 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
             assert_eq!(population.fully_observed, expected);
             assert_eq!(population.available, expected);
         }
-        let row = format!("| Standard | {} | 36 / 36 | 12 / 12 | 12 / 12 | 0 |", family.slug());
+        let row = format!(
+            "| Standard | {} | 36 / 36 (100.0%) | 36 / 36 | 12 / 12 (100.0%) | 12 / 12 | 0 |",
+            family.slug()
+        );
         assert!(md.contains(&row), "missing family row {row}");
     }
 

@@ -383,7 +383,7 @@ mod tests {
         );
         assert!(report
             .render_markdown_appendix()
-            .contains("| Development | All | 3 / 3 | 1 / 1 |"));
+            .contains("| Development | All | 3 / 3 (100.0%) | 3 / 3 | 1 / 1 (100.0%) | 1 / 1 | 0 |"));
         use super::super::scoreboard::ArcFirstBreak;
         let seed = selected.world.seed();
         let arc = &dev.by_world_seed[&seed].first_break_by_arc[&selected.tree_id];
