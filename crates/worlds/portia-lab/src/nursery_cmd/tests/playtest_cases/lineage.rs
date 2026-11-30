@@ -368,17 +368,19 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
 #[test]
 fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database() {
     use portia_nursery::procedural_sql::{
-        query_sqlite_relation, BranchTreeConfig, ObservedTurnStep, PublicRoomEvidence,
+        query_sqlite_relation, tree::try_operational_tree, CausalWorldState, DbProjectionOp,
+        InteractionChannel, ObservedTurnStep, ProceduralSqlWorld, PublicRoomEvidence, WorldPartition,
     };
     use portia_sql::{DbTarget, SqlxMultiDbBackend};
 
-    // The workspace migration activates a failing production webhook between beats.
-    // The operator revises the initial proposal to pause only that destination.
-    let tree = BranchTreeConfig {
-        episode_index: 5,
-        ..Default::default()
-    }
-    .materialize();
+    // A settled invoice permits the operator to revise the proposal down to the
+    // failing production webhook while its healthy staging peer remains enabled.
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
+        projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
+        operational_rows: std::num::NonZeroU16::new(160).unwrap(),
+        disturbances: Default::default(),
+    });
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
     let middle = &tree.nodes[1];
     let NodeOracleSpec::CommitWrite {
         committed_sql,
