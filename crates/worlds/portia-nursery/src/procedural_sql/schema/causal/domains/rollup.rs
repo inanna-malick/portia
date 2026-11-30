@@ -100,7 +100,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         attempt,
         period: match w.partition {
             WorldPartition::CalibrationTrain => ["lane_reporting_periods","lane_month","starts_at_utc","ends_at_utc","closed_day"],
-            WorldPartition::HeldOutEval => ["route_statement_windows","billing_month","from_utc","until_utc","locked_on"],
+            WorldPartition::HeldOutEval => ["route_statement_windows","statement_month_key","from_utc","until_utc","locked_on"],
         },
         slow: format!("{a}-{}", w.seed),
         peer: format!("{b}-{}", w.seed),
