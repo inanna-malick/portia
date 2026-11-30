@@ -19,10 +19,11 @@ use crate::roguelite_lattice::IdentifierSwarm;
 use super::lexicon::{self, domain_pack, mix64};
 
 mod build;
-mod causal;
+pub(crate) mod causal;
 mod catalog;
 mod ddl;
 mod inventory;
+mod physical;
 mod seed;
 mod spec;
 
@@ -32,6 +33,7 @@ pub use catalog::{
     AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, TableBlueprint, ViewBlueprint,
     WorldCatalog,
 };
+pub use physical::{OperationalSqlWorld, ProceduralSqlWorld};
 pub use spec::*;
 use ddl::{append_fk_columns_def, append_fk_constraint};
 
@@ -52,10 +54,8 @@ const fn default_has_metric_check() -> bool {
 /// Hamming-distance [`IdentifierSwarm`] haystack rows, distractor tables, decoy sentinel columns,
 /// and partition-isolated identifiers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProceduralSqlWorld {
+pub struct ClassicSqlWorld {
     pub spec: ProceduralWorldSpec,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub causal: Option<CausalWorldState>,
     pub domain_slug: String,
     pub domain_concept: String,
     pub primary_metric_concept: String,
@@ -127,29 +127,32 @@ pub fn format_real_sql(val: f64) -> String {
 impl ProceduralSqlWorld {
     /// Whether `primary_table` carries `CHECK (metric_col > 0)` (`~40%` of worlds).
     #[must_use]
-    pub const fn has_metric_check_constraint(&self) -> bool {
-        self.has_metric_check
+    pub fn has_metric_check_constraint(&self) -> bool {
+        self.classic().is_some_and(|world| world.has_metric_check)
     }
 
     pub fn child_schema(&self) -> Option<&ChildTableSchema> {
-        self.catalog.graph.child()
+        self.classic()?.catalog.graph.child()
     }
     pub fn star_schema(&self) -> Option<&StarChainSchema> {
-        self.catalog.graph.star()
+        self.classic()?.catalog.graph.star()
     }
     pub fn junction(&self) -> Option<&JunctionSchema> {
-        self.catalog.graph.junction()
+        self.classic()?.catalog.graph.junction()
     }
     pub fn audit(&self) -> Option<&AuditTrailSchema> {
-        self.catalog.graph.audit()
+        self.classic()?.catalog.graph.audit()
     }
     pub fn summary_view(&self) -> Option<&ViewBlueprint> {
-        self.catalog.views.first()
+        self.classic()?.catalog.views.first()
     }
 
     /// Ordered list of all user table and view names in DDL creation order.
     #[must_use]
     pub fn all_table_names(&self) -> Vec<String> {
+        if let Some(schemas) = self.operational_schemas() {
+            return schemas.iter().map(|schema| schema.table_name.clone()).collect();
+        }
         self.catalog
             .tables
             .iter()
@@ -162,7 +165,7 @@ impl ProceduralSqlWorld {
     /// All decoy sentinel column names present across the world's tables.
     #[must_use]
     pub fn decoy_columns(&self) -> &[String] {
-        &self.primary_decoy_cols
+        self.classic().map_or(&[], |world| world.primary_decoy_cols.as_slice())
     }
 
     /// Open a fresh in-memory `SqlxMultiDbBackend` populated with [`Self::setup_sql`].

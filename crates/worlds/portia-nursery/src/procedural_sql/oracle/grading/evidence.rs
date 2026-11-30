@@ -668,6 +668,10 @@ pub(super) fn diagnostic(
     is_trace: bool,
 ) -> Check {
     let trap = match node.task_kind {
+        BranchTaskKind::Operational { .. } => match &node.oracle {
+            crate::procedural_sql::NodeOracleSpec::DiagnosticAbstain { trap, .. } => *trap,
+            _ => return Err(F::MissingDiagnosticWitness),
+        },
         BranchTaskKind::ConstraintOrMissingAbstain(trap) => trap,
         BranchTaskKind::ReadSelect(_)
         | BranchTaskKind::CommitDml { .. }

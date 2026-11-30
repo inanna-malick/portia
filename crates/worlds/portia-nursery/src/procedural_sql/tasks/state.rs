@@ -239,6 +239,10 @@ impl BranchTaskKind {
         access: SessionAccessMode,
         state: &NodeWorldState,
     ) -> bool {
+        if let Self::Operational { arc, action, .. } = self {
+            return world.causal_state().is_some_and(|w| w.projection.arc() == *arc)
+                && (!access.is_read_only() || *action != super::OperationalAction::Mutate);
+        }
         let live = LiveWorldState::open(world, state);
         self.is_inhabited_with_live(world, access, state, &live)
     }
@@ -252,8 +256,10 @@ impl BranchTaskKind {
     ) -> bool {
         let writable = !access.is_read_only();
         let related = world.child_schema().is_some() || world.star_schema().is_some();
-        let alpha_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
+        let alpha_key = || &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
         match self {
+            Self::Operational { arc, action, .. } => world.causal_state().is_some_and(|w| w.projection.arc() == *arc)
+                && (writable || *action != super::OperationalAction::Mutate),
             Self::ReadSelect(shape) => match shape {
                 ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => {
                     world.junction().is_some()
@@ -268,7 +274,7 @@ impl BranchTaskKind {
                     world.star_schema().is_some()
                 }
                 ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => {
-                    related && live.is_active_primary(alpha_key)
+                    related && live.is_active_primary(alpha_key())
                 }
                 ReadSelectShape::NullableCoalesce
                 | ReadSelectShape::EmptySubgroupCoalesce

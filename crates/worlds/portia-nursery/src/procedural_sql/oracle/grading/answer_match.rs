@@ -49,6 +49,7 @@ pub(super) fn rollup_spec_for_read_task<'a>(
 ) -> Result<RollupTaskSpec<'a>, F> {
     let mut sources = Vec::new();
     let changes = match task_kind {
+        BranchTaskKind::Operational { .. } => Vec::new(),
         BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) => {
             let child = world.child_schema().ok_or(F::MissingTableRead)?;
             let table = db.dialect().quote_ident(&child.table_name);

@@ -145,6 +145,7 @@ pub(super) fn collect_rose_slugs(tree: &RoseTree<TurnIntentSpec>, out: &mut BTre
 
 fn task_shrink_rank(task: &BranchTaskKind) -> (u8, String) {
     let tier = match task {
+        BranchTaskKind::Operational { beat, .. } => *beat as u8,
         BranchTaskKind::ReadSelect(ReadSelectShape::Point) => 0,
         BranchTaskKind::ReadSelect(_) => 1,
         BranchTaskKind::WarmFollowup(_) => 2,
@@ -191,6 +192,7 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
     use ReadSelectShape as R;
     match act {
         NurseryAct::EarlyGame => match task {
+            T::Operational { .. } => 0,
             T::ReadSelect(shape) => match shape {
                 R::Point => 52,
                 R::OrderLimit | R::Distinct | R::GroupByHaving | R::LeftJoinZeroCount => 38,
@@ -247,6 +249,7 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
             ) => 28,
         },
         NurseryAct::MainGame | NurseryAct::XHard(_) => match task {
+            T::Operational { .. } => 0,
             T::ReadSelect(shape) => match shape {
                 R::ThreeTableJoin | R::LeftJoinEmptyChild | R::CompositeJoinMismatch => 56,
                 R::LeftJoinZeroCount

@@ -1,5 +1,8 @@
 //! Contracts carried by live scenario nodes and their recorded reference trajectories.
 
+pub(crate) mod domains;
+pub(crate) mod tracers;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -16,6 +19,19 @@ pub enum ArcTemplate {
 }
 
 impl ArcTemplate {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DispatchWatermark => "dispatch_watermark",
+            Self::PalletReconciliation => "pallet_reconciliation",
+            Self::BitemporalBilling => "bitemporal_billing",
+            Self::CensoredCohort => "censored_cohort",
+            Self::RollupCleanup => "rollup_cleanup",
+            Self::GovernedRemediation => "governed_remediation",
+            Self::LivingDatabase => "living_database",
+            Self::ContextSwitchHygiene => "context_switch_hygiene",
+        }
+    }
+
     pub const REPORTED: [Self; 6] = [
         Self::DispatchWatermark, Self::PalletReconciliation, Self::BitemporalBilling,
         Self::CensoredCohort, Self::RollupCleanup, Self::GovernedRemediation,
@@ -29,6 +45,10 @@ pub enum StoryBeat { Opening, Complication, Resolution }
 impl StoryBeat {
     pub const ALL: [Self; 3] = [Self::Opening, Self::Complication, Self::Resolution];
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalAction { Query, Mutate, Abstain, Clarify }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +92,68 @@ pub struct PredicateMutant {
     pub sql: String,
 }
 
+/// A cell in a physical column whose value must have reached the agent before it asks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AskObservedFact {
+    pub table: String,
+    pub column: String,
+    pub value: portia_sql::SqlScalar,
+}
+
+/// The canonical request picks one of two roles. Both columns must be disclosed and differ
+/// in the same observed row before this omission can be confirmed without a semantic judge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisclosedColumnConflict {
+    pub table: String,
+    pub columns: [String; 2],
+    pub role_labels: [String; 2],
+    pub canonical_role: usize,
+    pub accepted_questions: Vec<String>,
+}
+
+/// Public topics can be localized independently from the spellings in physical rows.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AskGrounding {
+    pub facts: Vec<AskObservedFact>,
+    pub question_topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_conflict: Option<DisclosedColumnConflict>,
+}
+
+/// The final cursor must either answer the requested relation, certify a tight endpoint,
+/// or provide enough observed evidence for a threshold decision.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadObligation {
+    #[default]
+    ExactRelation,
+    SharpBound,
+    Threshold {
+        comparison: ThresholdComparison,
+        target: i64,
+        witnesses: Vec<BoundWitness>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThresholdComparison { AtMost, LessThan, AtLeast, GreaterThan }
+
+/// Each SQL expression is supplied by the projection law and evaluated on the same physical
+/// worlds as the submitted SQL. Values share the task's integral unit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundWitness {
+    LowerSql(String),
+    UpperSql(String),
+    PointSql(String),
+    /// All rows are (unique member key, nonnegative contribution floor, population size).
+    /// Even a partial wire page proves a lower bound from just the members it contains.
+    NonNegativeMeanRowsSql(String),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalTurn {
     pub arc: ArcTemplate,
@@ -79,14 +161,24 @@ pub struct CausalTurn {
     pub resolution: ResolutionLocus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
+    /// Queries the canonical trajectory performs before its decision or clarification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_sql: Vec<String>,
+    /// The question justified by the disclosed evidence on the canonical trajectory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_grounding: Option<AskGrounding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutants: Vec<PredicateMutant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<SharpBoundSpec>,
+    #[serde(default)]
+    pub read_obligation: ReadObligation,
 }
 
 impl CausalTurn {
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, before_turn_sql: Vec::new(), mutants: Vec::new(), bound: None }
+        Self { arc, beat, resolution, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
     }
 }
