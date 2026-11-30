@@ -1,8 +1,13 @@
 """Machine 2: the factored NoPE relational JOIN bus and OV copy-head opener."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import lru_cache
+from string import ascii_lowercase, ascii_uppercase
+import json
 from typing import Any
 
+import duckdb
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -13,14 +18,224 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
-from .machine1_deltanet_eyelid import encode_probe_wire
-from .wire_templates import (
-    CAL_JOIN_SYNTH_SCHEMAS,
-    at_char,
-    contained_tokens,
-    machine2_wire,
-    resolve_qwen_wire_style,
-)
+from .operational_replay import replay_tape
+
+
+@dataclass(frozen=True)
+class ReadCursors:
+    """Absolute positions on a captured READ tape, including its preceding DESCRIBE results."""
+
+    ddl_tokens: tuple[int, ...]
+    column_edges: tuple[tuple[int, int, tuple[int, ...]], ...]
+    select: int
+    join: int | None
+    end: int
+    payload_span: int
+
+
+_SQLITE_NAME_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def _name(value):
+    return value.translate(_SQLITE_NAME_CASE)
+
+
+@lru_cache(maxsize=512)
+def _column_occurrences(sql):
+    """Locate column expressions in their own SELECT scope. Unresolved names supply no training edge."""
+    serialized = duckdb.sql("SELECT json_serialize_sql(?)", params=[sql]).fetchall()[0][0]
+    ast = json.loads(serialized)
+    if ast["error"]:
+        # Rust's SQLite binder remains authoritative. Keep only occurrences whose location is corroborated.
+        return ()
+    found = []
+
+    def visit(node, aliases, ctes, output_aliases):
+        if isinstance(node, list):
+            for child in node:
+                visit(child, aliases, ctes, output_aliases)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "SELECT_NODE":
+            aliases = {}
+            ctes = ctes | {_name(item['key']) for item in node['cte_map']['map']}
+            output_aliases = {_name(expr['alias']) for expr in node['select_list'] if expr.get('alias')}
+
+            def sources(source):
+                if source.get('type') == 'BASE_TABLE':
+                    table = _name(source['table_name'])
+                    if table not in ctes:
+                        aliases[_name(source.get('alias') or table)] = table
+                elif source.get('type') == 'JOIN':
+                    sources(source['left'])
+                    sources(source['right'])
+
+            sources(node.get('from_table') or {})
+        if node.get("class") == "COLUMN_REF":
+            parts = [_name(part) for part in node["column_names"]]
+            if len(parts) == 1:
+                tables = () if parts[0] in output_aliases else tuple(aliases.values())
+            else:
+                owner = aliases.get(parts[-2])
+                tables = (owner,) if owner is not None else ()
+            found.append((node["query_location"], node["query_location_length"], parts[-1], tables))
+        for child in node.values():
+            visit(child, aliases, ctes, output_aliases)
+
+    visit(ast["statements"], {}, set(), set())
+    return tuple(found)
+
+
+def _recorded_range(span, record, name):
+    lo, hi = record['bytes']
+    if type(lo) is not int or type(hi) is not int or lo >= hi:
+        raise ValueError("invalid byte range on recorded SQL lexeme")
+    start, end = span.token_at_byte(lo), span.token_at_byte(hi - 1) + 1
+    if [start - span.start, end - span.start] != record['tokens']:
+        raise ValueError("SQL lexeme byte range disagrees with recorded token IDs")
+    spelling = span.text.encode()[lo:hi].decode()
+    if spelling[0] in ('"', "`", '['):
+        closer = ']' if spelling[0] == '[' else spelling[0]
+        if spelling[-1] != closer:
+            raise ValueError("unterminated quoted SQL lexeme in native capture")
+        spelling = spelling[1:-1].replace(closer * 2, closer)
+    if _name(spelling) != _name(name):
+        raise ValueError(f"native SQL lexeme {name!r} disagrees with its recorded bytes {spelling!r}")
+    return start, end
+
+
+def _read_cursors(tape, *, match_columns=True):
+    record = tape.decision['tape']
+    sql = record.get('sql')
+    if sql is None:
+        raise ValueError(f'{tape.fixture}: READ decision lacks native SQL bindings')
+    p = tape.history_size + 2
+    span = tape.spans[p]
+    body_lo, body_hi = record['payload']['bytes']
+    raw = span.text.encode()[body_lo:body_hi]
+    select = [_recorded_range(span, loc, 'SELECT')[0] for loc in sql['select']]
+    join = [_recorded_range(span, loc, 'JOIN')[0] for loc in sql['join']]
+    if not select:
+        return None
+    trimmed = raw.rstrip()
+    if trimmed.endswith(b';'):
+        end = span.token_at_byte(body_lo + len(trimmed) - 1)
+    else:
+        end = span.token_at_byte(body_lo + len(trimmed) - 1) + 1
+    start = min(select)
+    if end <= start or any(not start < j < end for j in join):
+        raise ValueError(f'{tape.fixture}: invalid READ cursor range')
+
+    ddl_positions, columns = set(), {}
+    for index, obs in tape.observations.items():
+        for table in obs.get('ddl', ()):
+            _recorded_range(tape.spans[index], table, table['table'])
+            for col in table['columns']:
+                first, final = _recorded_range(tape.spans[index], col, col['name'])
+                ddl_positions.update(range(first, final))
+                columns[(_name(table['table']), _name(col['name']))] = final - 1
+    if not columns:
+        return None
+    edges = []
+    if match_columns:
+        bound = {(_name(t), _name(col)) for t, col in sql['columns'] if col is not None}
+        lexemes = {(ident['bytes'][1] - body_lo, _name(ident['name'])): _recorded_range(span, ident, ident['name'])
+                   for ident in sql['identifiers']}
+        for offset, length, name, tables in _column_occurrences(raw.decode()):
+            owners = {(table, name) for table in tables} & bound
+            token_range = lexemes.get((offset + length, name))
+            if len(owners) != 1 or token_range is None:
+                continue
+            owner, = owners
+            source = columns.get(owner)
+            # For induction the READ receiver must precede the first byte/token of the identifier.
+            cursor = token_range[0] - 1
+            decoys = tuple(value for (table, col), value in columns.items() if table == owner[0] and col != name)
+            if source is not None and decoys and cursor >= start:
+                edges.append((source, cursor, decoys))
+    return ReadCursors(tuple(sorted(ddl_positions)), tuple(edges), start, min(join, default=None), end, p)
+
+
+@dataclass
+class ReadRows:
+    ddl: torch.Tensor
+    ddl_off: torch.Tensor
+    query: torch.Tensor
+    query_off: torch.Tensor
+    edges: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    identifier_ids: set[int]
+    select_ids: set[int]
+    worlds: set[int]
+    join_reads: int
+    single_reads: int
+
+
+def _read_rows(model, manifest, layer, tapes, *, full_select, match_columns):
+    # Preserve one authentic context per physical world and query kind. Order by length
+    # to bound replay cost; duplicate visits to the same tree cannot upweight a world.
+    selected = {}
+    for tape in sorted(tapes, key=lambda t: (len(t.ids), t.fixture)):
+        if tape.decision['expected_mode'] != 'Read':
+            continue
+        if all((tape.world_id, is_join) in selected for is_join in (True, False)):
+            continue
+        cursors = _read_cursors(tape, match_columns=match_columns)
+        if cursors is None:
+            continue
+        start = cursors.select if full_select else cursors.join
+        if match_columns and start is not None and not any(start <= cursor < cursors.end for _, cursor, _ in cursors.column_edges):
+            continue
+        selected.setdefault((tape.world_id, cursors.join is not None), (tape, cursors))
+    results = []
+    captured = []
+    layer_mlp = _get_layers(model)[layer].mlp
+    with CartridgeBankMounter(model, manifest) as mounter, layer_mlp.register_forward_pre_hook(
+            lambda _, inp: captured.append(inp[0][0].detach().float().cpu())):
+        for parity in (0, 1):
+            ddl, ddl_off, query, query_off, edges = [], [], [], [], []
+            identifier_ids, select_ids, worlds = set(), set(), set()
+            join_reads = single_reads = 0
+            for (world, is_join), (tape, cur) in sorted(selected.items()):
+                if world % 2 != parity:
+                    continue
+                captured.clear()
+                replay_tape(model, mounter, manifest, tape)
+                x = torch.cat(captured)
+                if len(x) != len(tape.ids):
+                    raise ValueError(f"{tape.fixture}: READ activations and captured token IDs differ in length")
+                ddl.append(x[list(cur.ddl_tokens)])
+                identifier_ids.update(tape.ids[pos] for pos in cur.ddl_tokens)
+                select_ids.add(tape.ids[cur.select])
+                marked = set(cur.ddl_tokens)
+                off = [pos for span in tape.spans[:cur.payload_span] if span.bank == 'Prefill:ToolObs'
+                       for pos in range(span.start, span.stop) if pos not in marked]
+                if off:
+                    ddl_off.append(x[off])
+                span = tape.spans[cur.payload_span]
+                start = cur.select if full_select else cur.join
+                if start is None:
+                    query_off.append(x[span.start:span.stop].clone())
+                else:
+                    query.append(x[start:cur.end].clone())
+                    query_off.append(torch.cat((x[span.start:start], x[cur.end:span.stop])))
+                    edges.extend((x[src].clone(), x[dest].clone(), x[list(decoys)])
+                                 for src, dest, decoys in cur.column_edges if start <= dest < cur.end)
+                worlds.add(world)
+                join_reads += int(is_join)
+                single_reads += int(not is_join)
+            if not (join_reads and single_reads and ddl_off and query_off):
+                raise ValueError(f"split {parity} lacks operational JOIN, single-table or off-cursor support")
+            results.append(ReadRows(torch.cat(ddl), torch.cat(ddl_off), torch.cat(query), torch.cat(query_off),
+                                    edges, identifier_ids, select_ids, worlds, join_reads, single_reads))
+    return tuple(results)
+
+
+def _fit_rows(tensors, meta, layer, kind):
+    values = tensors.get(f'{kind}.{layer}')
+    if values is None:
+        return None
+    return values[[idx for idx, world in enumerate(meta['row_trajectory_ids']) if world % 2 == 0]].float()
 
 
 @torch.no_grad()
@@ -31,9 +246,8 @@ def compile_machine2_nope_relational_join_bus(
     *,
     target_layer: int,
     model: nn.Module,
-    tokenizer: Any,
     guard_rows: dict,
-    wire_style: str | None = None,
+    tapes,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Fit the NoPE[64:256] factored JOIN bus with the upstream v5b banks mounted.
 
@@ -85,17 +299,23 @@ def compile_machine2_nope_relational_join_bus(
     _, S_f, Vh_f = torch.linalg.svd(forb_mat, full_matrices=False)
     Q_wv_wu = Vh_f[: min(int((S_f > 1e-5 * float(S_f[0].item())).sum().item()), d - 32)]
 
+    fit, guard = _read_rows(model, v5b_manifest, up_l, tapes, full_select=False, match_columns=False)
     w_u, gamma_f = _get_unembedding_and_final_norm(model)
-    w_u_eff = w_u.float().cpu() * gamma_f.float().cpu().unsqueeze(0)
-    cal_col_tids = [tokenizer.encode(col_s, add_special_tokens=False)[0] for col_s in ("batch_no", "job_no", "well_no", "soak_deg")]
-    decoy_tid = tokenizer.encode("SELECT", add_special_tokens=False)[0]
+    # These IDs are the checkpoint tokens actually consumed at the disclosed identifiers.
+    # Materialize only these vocabulary rows, including each context-dependent SELECT spelling.
+    def effective_rows(ids):
+        indices = torch.tensor(sorted(ids), device=w_u.device)
+        return w_u.index_select(0, indices).detach().float().cpu() * gamma_f.detach().float().cpu()
+
+    id_rows = effective_rows(fit.identifier_ids)
+    decoy = effective_rows(fit.select_ids).mean(dim=0)
     head_ov_scores = []
     for h in range(num_q_h):
         kv_h = h // grp
         wo_h = wo[:, h * hd : (h + 1) * hd]
         wv_g = wv[kv_h * hd : (kv_h + 1) * hd] * gamma_in.unsqueeze(0)
-        sc_h = sum(float(((w_u_eff[tid] - w_u_eff[decoy_tid]) @ (wo_h @ (wv_g @ F.normalize(w_u_eff[tid], dim=0)))).item()) for tid in cal_col_tids)
-        head_ov_scores.append((sc_h, h))
+        copied = (F.normalize(id_rows, dim=1) @ wv_g.T) @ wo_h.T
+        head_ov_scores.append((float(((id_rows - decoy) * copied).sum()), h))
     head_ov_scores.sort(reverse=True)
     copy_heads = [h for _, h in head_ov_scores[: min(3, num_q_h)]]
     active_kv_heads = sorted({h // grp for h in copy_heads})
@@ -123,79 +343,26 @@ def compile_machine2_nope_relational_join_bus(
     wv_leak_key = float((wv_scaled.float() @ u_key_stamp).norm().item())
     wv_leak_qry = float((wv_scaled.float() @ u_query_read).norm().item())
 
-    eff_style = resolve_qwen_wire_style(wire_style=wire_style, meta=meta)
-    ddl_col_pos, ddl_other_neg, join_qry_pos, sql_close_and_other_neg = [], [], [], []
-    nonjoin_read_rows = []
-    captured: list[torch.Tensor] = []
-    h_pre = layers[up_l].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
-    try:
-        # Sequential `f >=> g`: harvest `up_l` residuals with `v5b`'s upstream `Prefill:ToolObs` mounted!
-        with CartridgeBankMounter(model, v5b_manifest) as mounter:
-            for schema in CAL_JOIN_SYNTH_SCHEMAS:
-                mounter.mount("Prefill:ToolObs")
-                chat_join, ddl_span = machine2_wire(schema, wire_style=eff_style)
-                fixture = f'{schema[0]}/{schema[1]} JOIN'
-                ids, offsets = encode_probe_wire(tokenizer, chat_join, wire_style=eff_style, fixture=fixture, with_offsets=True)
-                obs2_lo, obs2_hi = contained_tokens(offsets, *ddl_span)
-                captured.clear()
-                model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
-                seq_act = captured[0][0]
+    Xp_ddl, Xn_ddl, Xp_jq, Xn_jq = fit.ddl, fit.ddl_off, fit.query, fit.query_off
+    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = guard.ddl_off
+    guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = guard.query_off
+    background = _fit_rows(tensors, meta, up_l, 'activations')
+    background = Xn_ddl if background is None else background
+    Xb_all = background[::max(1, len(background) // 768)][:768]
+    guard_rows.setdefault(f'activations.{up_l}', torch.cat((guard.ddl, guard.query, guard.query_off)))
 
-                if len(seq_act) != len(ids):
-                    raise ValueError("Machine2 activation/token count mismatch")
-                ddl_col_pos.extend(seq_act[obs2_lo:obs2_hi])
-                ddl_other_neg.extend(seq_act[:obs2_lo])
-                ddl_other_neg.extend(seq_act[obs2_hi:at_char(offsets, chat_join.rindex("</tool_response>"), 'DDL close', fixture) + 1])
-                mounter.mount("ModePayload:Read")
-                captured.clear()
-                model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
-                seq_act = captured[0][0]
-                sql_open_pos = at_char(offsets, chat_join.rindex("SELECT "), 'SELECT', fixture)
-                join_kw_pos = at_char(offsets, chat_join.rindex(" JOIN ") + 1, 'JOIN', fixture)
-                semi_close_pos = at_char(offsets, chat_join.rindex(";\n</sql>"), 'SQL terminator', fixture)
-                join_qry_pos.extend(seq_act[join_kw_pos:semi_close_pos])
-                sql_close_and_other_neg.extend(seq_act[sql_open_pos:join_kw_pos])
-                sql_close_and_other_neg.extend(seq_act[semi_close_pos:])
-                nonjoin, _ = machine2_wire(schema, join=False, wire_style=eff_style)
-                ids, offsets = encode_probe_wire(tokenizer, nonjoin, wire_style=eff_style, fixture=f'{schema[0]} non-JOIN', with_offsets=True)
-                captured.clear()
-                model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
-                start = at_char(offsets, nonjoin.rindex('SELECT '), 'SELECT', f'{schema[0]} non-JOIN')
-                nonjoin_read_rows.append(captured[0][0][start:])
-    finally:
-        h_pre.remove()
-
-    if len(ddl_col_pos) < 4 or len(join_qry_pos) < 4:
-        raise ValueError("Machine2: insufficient DDL or JOIN tokens")
-
-    Xp_ddl, Xn_ddl = torch.stack(ddl_col_pos, dim=0), torch.stack(ddl_other_neg, dim=0)
-    Xp_jq, Xn_jq = torch.stack(join_qry_pos, dim=0), torch.stack(sql_close_and_other_neg, dim=0)
-    X_nonjoin = torch.cat(nonjoin_read_rows, dim=0) if nonjoin_read_rows else Xn_jq[:0]
-    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = Xn_ddl
-    guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = torch.cat((Xn_jq, X_nonjoin))
-    if f"activations.{up_l}" in tensors:
-        X_cap_up = tensors[f"activations.{up_l}"].float()
-        Xb_all = X_cap_up[:: max(1, X_cap_up.shape[0] // 768)][:768]
-    else:
-        Xb_all = Xn_ddl[::max(1, len(Xn_ddl) // 512)][:512]
-
-    guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_ddl, Xp_jq, Xn_jq, X_nonjoin, Xb_all[:512])))
     wg_k, wu_k = solve_fisher_reverse_bias_slot_pair(
         Xp_ddl, [Xn_ddl], Xb_all, [Xp_ddl, Xn_ddl],
         pos_weight=220.0, neg_weight=280.0, bg_weight=240.0, within_weight=35.0, pair_weight=0.0,
         lam=50.0, g_pos=4.6, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.0,
     )
-    jq_negs = [Xn_jq, X_nonjoin] if len(X_nonjoin) else [Xn_jq]
     wg_q, wu_q = solve_fisher_reverse_bias_slot_pair(
-        Xp_jq, jq_negs, Xb_all, [Xp_jq, *jq_negs],
+        Xp_jq, [Xn_jq], Xb_all, [Xp_jq, Xn_jq],
         pos_weight=220.0, neg_weight=300.0, bg_weight=270.0, within_weight=35.0, pair_weight=0.0,
         lam=52.0, g_pos=4.5, g_neg=-9.8, u_pos=1.0, irls_steps=7, irls_neg_thresh=-5.4, irls_neg_mult=3.5, irls_bg_thresh=-8.2,
     )
-    r_t_med = (
-        float(tensors[f"residuals.{target_layer}"].float().norm(dim=-1).median().item())
-        if f"residuals.{target_layer}" in tensors
-        else float(Xp_jq.norm(dim=-1).median().item())
-    )
+    fit_residuals = _fit_rows(tensors, meta, target_layer, 'residuals')
+    r_t_med = (fit_residuals if fit_residuals is not None else Xp_jq).norm(dim=-1).median().item()
     width_scale = max(float((d / 1024.0) ** 0.5), r_t_med / 15.0)
     act_k = max(0.5, float((F.silu(Xp_ddl @ wg_k) * (Xp_ddl @ wu_k)).mean().item()))
     act_q = max(0.5, float((F.silu(Xp_jq @ wg_q) * (Xp_jq @ wu_q)).mean().item()))
@@ -212,22 +379,27 @@ def compile_machine2_nope_relational_join_bus(
         "w_up": torch.stack([wu_q, wu_q], dim=0).tolist(),
         "w_down": torch.stack([0.5 * wd_q, 0.5 * wd_q], dim=1).tolist(),
     }
-    off_target_read = torch.cat([Xn_jq, *nonjoin_read_rows])
+    off_target_read = guard.query_off
     off_target_gate = off_target_read @ wg_q
     metrics = {
         "gqa_layer": int(gqa_l),
         "upstream_layer": int(up_l),
         "nope_slice": [int(rot_d), int(hd)],
-        "ddl_positive_tokens": len(ddl_col_pos),
-        "join_positive_tokens": len(join_qry_pos),
-        "background_source": "capture" if f"activations.{up_l}" in tensors else "same_layer_synthetic",
+        "ddl_positive_tokens": len(fit.ddl),
+        "join_positive_tokens": len(fit.query),
+        "background_source": "capture" if f"activations.{up_l}" in tensors else "operational_replay",
         "factored_axes": {"pk_fk_edge_dims": 64, "table_slot_dims": 32, "col_type_dims": int(pass_d - 96)},
         "copy_heads": [int(h) for h in copy_heads],
         "wv_linear_leakage_key": round(wv_leak_key, 7),
         "wv_linear_leakage_query": round(wv_leak_qry, 7),
-        "nonjoin_read_tokens": sum(len(rows) for rows in nonjoin_read_rows),
+        "fit_worlds": sorted(fit.worlds),
+        "guard_worlds": sorted(guard.worlds),
+        "fit_single_reads": fit.single_reads,
+        "guard_single_reads": guard.single_reads,
+        "fit_join_reads": fit.join_reads,
+        "guard_join_reads": guard.join_reads,
         "off_target_read_act_max": (F.silu(off_target_gate) * (off_target_read @ wu_q)).abs().max().item(),
-        "off_target_boundary_grazing_count": _count_grazing(off_target_gate) + _count_grazing(Xn_ddl @ wg_k),
+        "off_target_boundary_grazing_count": _count_grazing(off_target_gate) + _count_grazing(guard.ddl_off @ wg_k),
         "close_and_bg_gate_max": round(float(max((Xn_jq @ wg_q).max().item(), (Xb_all @ wg_q).max().item())), 2),
     }
     return str(up_l), [toolobs_entry], [read_payload_entry], metrics
