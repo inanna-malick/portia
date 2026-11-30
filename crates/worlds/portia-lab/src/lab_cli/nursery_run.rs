@@ -475,7 +475,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     act_filter,
                     scale_band,
                     episodes,
-                    only_episode,
+                    if save_bank_json.is_none() && act_filter.is_some() { None } else { only_episode },
                     eval_seed,
                     branch_factor,
                     max_depth,
