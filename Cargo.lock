@@ -4195,6 +4195,7 @@ dependencies = [
  "recursion",
  "serde",
  "serde_json",
+ "sqlparser",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",

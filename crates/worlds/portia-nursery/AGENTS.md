@@ -4,7 +4,11 @@
 
 ---
 
+For causal reads, `tasks/causal.rs` declares the requested relation, sharp endpoint or threshold and its physical support queries. `oracle/grading/kripke/fiber.rs` checks the SQL that produced the final verified cursor against the effective prestate and each independent SQLite mutant. A threshold can use a weaker one-sided bound, including distinct members across multiple visible pages. Every contributing page must retain a physical witness on every mutant. Rubric citations retain signed unit counts, booleans and NULL as typed values.
+
 Canonical reference results use `RETURN rows\nSummary: ` or `RETURN empty\nSummary: `. Both cursor branches preserve the driver's resolved payload, including `verified_sql`, in the trace; provenance is not part of answer matching. `TraceSteps::Recorded` grades target-room tool observations just like ancestor receipts: an absent or aborted read supplies no rows. Only `TraceSteps::Synthetic` requests shadow execution without wire evidence. A recorded `SHOW TABLES` discloses only actual entries, visible key metadata, and the named columns of table/view previews (not omitted columns or DESCRIBE provenance), never identifiers echoed in pagination hints.
+
+`oracle/grading/commit_and_veto/timeline.rs` checks the table, row key, and changed columns after every intermediate commit, including trigger effects. The grader executes intercepted revision proposals on disposable copies of the database at the point of interception.
 
 `ScenarioBranchTree` is a session forest: roots have no parent and depth zero. IDs are dense; a child's parent precedes it and has depth one less. Deserialization validates the forest, and `lineage_to` checks the requested ancestry because callers can modify public nodes in memory.
 

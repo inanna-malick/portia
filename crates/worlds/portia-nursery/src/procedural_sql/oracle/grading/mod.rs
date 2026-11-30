@@ -223,6 +223,7 @@ fn grade(
     };
 
     let mut commits: Vec<(usize, &str)> = Vec::new();
+    let mut intermediate_commit_deltas = Vec::new();
     let mut noop_writes: Vec<&str> = Vec::new();
     let mut pre_first_commit_reads: Option<Vec<(Option<usize>, &str, TypedRelation)>> = None;
 
@@ -274,14 +275,18 @@ fn grade(
                 if rows_affected == 0 && snap_after_step == snap_before_step {
                     noop_writes.push(clean);
                 } else {
+                    if !commits.is_empty() {
+                        intermediate_commit_deltas.push(before.diff(&snap_before_step));
+                    }
                     commits.push((index, clean));
                     ledger.on_current_commit(&candidate);
                 }
             }
             ObservedTurnStep::Write {
+                sql,
                 resolution: WriteResolution::OperatorRevised,
-                ..
             } => {
+                commit_and_veto::validate_revised_proposal(&candidate, &schemas, sql)?;
                 if let Some(turns) = recorded {
                     ledger.record_operator_reply(&turns[index]);
                 } else if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
@@ -469,6 +474,7 @@ fn grade(
         candidate: &candidate,
         schemas: &schemas,
         before: &before,
+        intermediate_commit_deltas: &intermediate_commit_deltas,
         replayed: &replayed,
         changed,
         steps: &steps,
@@ -477,23 +483,18 @@ fn grade(
     };
 
     check.and(match &node.oracle {
-        NodeOracleSpec::ReadQuery {
-            reference_sql,
-            ordered,
-            required_tables,
-        } => grade_read_query(
-            world,
-            node,
-            &db,
-            &candidate,
-            &schemas,
-            &ledger,
-            last,
-            is_trace,
-            reference_sql,
-            *ordered,
-            required_tables,
-        ),
+        NodeOracleSpec::ReadQuery { reference_sql, ordered, required_tables } => {
+            if let Some(turn) = &node.scenario {
+                let ObservedTurnStep::Result { payload, row_source } = last else {
+                    return Err(F::InvalidCompletion);
+                };
+                kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
+                    recorded.is_some(), reference_sql, *ordered)
+            } else {
+                grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
+                    is_trace, reference_sql, *ordered, required_tables)
+            }
+        }
         NodeOracleSpec::CommitWrite {
             committed_sql,
             verify_read_sql,

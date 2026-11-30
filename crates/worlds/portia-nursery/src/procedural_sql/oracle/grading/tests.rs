@@ -996,3 +996,100 @@ fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_f
         }
     );
 }
+
+#[test]
+fn causal_read_mutants_require_the_verified_final_cursor() {
+    use crate::procedural_sql::{ArcTemplate, CausalTurn, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat};
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
+    let table = qi(&world.primary_table);
+    let key = qi(world.pk.names()[0]);
+    let reference = format!("SELECT COUNT({key}) AS count FROM {table}");
+    let mut turn = CausalTurn::new(ArcTemplate::DispatchWatermark, StoryBeat::Opening, ResolutionLocus::DbSettled);
+    turn.mutants.push(PredicateMutant {kind: PredicateBoundary::MissingFilter,
+        sql: format!("DELETE FROM {table} WHERE {key} = (SELECT MAX({key}) FROM {table})")});
+    node.oracle = NodeOracleSpec::ReadQuery { reference_sql: reference.clone(), ordered: false, required_tables: vec![world.primary_table.clone()] };
+    node.scenario = Some(turn);
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let answer = recorded_db_turn(&mut driver, Mode::Read, &reference);
+    let result_wire = "RETURN rows\nSummary: This is the current count.";
+    let payload = *driver.execute_turn(Mode::Result, result_wire, |_| unreachable!()).resolved_result.unwrap();
+    let good = EvidenceTurn::from_recorded(ObservedTurnStep::resolved_result(result_wire, payload.clone()), "");
+    assert!(grade_recording(&world, &node, &[answer.clone(), good.clone()]).is_pass());
+    let count = query_sqlite_relation(driver.backend(), &reference).unwrap().rows[0][0].to_wire_value();
+    let impostor = format!("SELECT {count} AS count FROM {table} LIMIT 1");
+    let attack = recorded_db_turn(&mut driver, Mode::Read, &impostor);
+    let alt = |mut p: ResultPayload, sql: &str| { p.verified_sql = Some(sql.into()); EvidenceTurn::from_recorded(ObservedTurnStep::resolved_result(result_wire, p), "") };
+    assert_eq!(grade_recording(&world, &node, &[answer.clone(), attack.clone(), alt(payload.clone(), &impostor)]),
+        NodeEvalVerdict::Failed {failure: F::ResultMismatch});
+    assert_eq!(grade_recording(&world, &node, &[answer.clone(), attack, good]),
+        NodeEvalVerdict::Failed {failure: F::UngroundedReadRows});
+    let unverified = alt(payload, "");
+    assert_eq!(grade_recording(&world, &node, &[answer, unverified]), NodeEvalVerdict::Failed {failure: F::UngroundedReadRows});
+}
+
+#[test]
+fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_require_the_endpoint() {
+    use crate::procedural_sql::{AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, PredicateBoundary, PredicateMutant,
+        ReadObligation, ResolutionLocus, SharpBoundSpec, StoryBeat, ThresholdComparison};
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
+    let table = qi(&world.primary_table);
+    let key = qi(world.pk.names()[0]);
+    let metric = qi(&world.metric_col);
+    let db = world.open_in_memory().unwrap();
+    let support = format!("SELECT {key} AS member, ABS({metric}) AS floor, (SELECT COUNT({key}) FROM {table}) AS population FROM {table}");
+    let total_sql = format!("SELECT SUM(ABS({metric})) / COUNT({key}) FROM {table}");
+    let threshold_sql = format!("SELECT (SUM(ABS({metric})) / COUNT({key}) <= 1) AS decision FROM {table}");
+    let point = query_sqlite_relation(&db, &total_sql).unwrap().rows[0][0].to_wire_value().as_i64().unwrap();
+    assert!(point > 1);
+    let mut turn = CausalTurn::new(ArcTemplate::CensoredCohort, StoryBeat::Resolution, ResolutionLocus::DbSettled);
+    turn.bound = Some(SharpBoundSpec::LowerBoundedRay { lo: point, law: AlgebraicBoundLaw::NonNegativeElapsedFloor });
+    turn.mutants.push(PredicateMutant {kind:PredicateBoundary::CensoredElapsed, sql:format!("UPDATE {table} SET {metric} = 1")});
+    let one_member = format!("{support} ORDER BY ABS({metric}) DESC LIMIT 1");
+    let coarse = format!("SELECT MAX(ABS({metric})) / COUNT({key}) FROM {table}");
+    turn.read_obligation = ReadObligation::Threshold {comparison:ThresholdComparison::AtMost, target:1,
+        witnesses:vec![BoundWitness::NonNegativeMeanRowsSql(support.clone()), BoundWitness::LowerSql(coarse.clone())]};
+    node.oracle = NodeOracleSpec::ReadQuery {reference_sql:threshold_sql.clone(), ordered:false, required_tables:vec![world.primary_table.clone()]};
+    node.scenario=Some(turn.clone());
+    for sql in [&threshold_sql, &one_member, &coarse] {
+        let verdict = evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(sql));
+        assert!(verdict.is_pass(), "{sql}: {verdict:?}");
+    }
+    let fake_member = format!("SELECT {key}, ABS({metric})+1, 1 FROM {table} LIMIT 1");
+    assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&fake_member)).is_pass());
+    let guessed = format!("SELECT 0 FROM {table} LIMIT 1");
+    assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&guessed)).is_pass());
+    // Two genuinely different wire pages may settle the decision together. Replaying
+    // the first row under another alias cannot double its contribution to the cohort.
+    let max_fraction = format!("SELECT (MAX(ABS({metric}))+COUNT({key})-1) / COUNT({key}) FROM {table}");
+    let threshold = query_sqlite_relation(&db, &max_fraction).unwrap().rows[0][0].to_wire_value().as_i64().unwrap();
+    let reference_sql = format!("SELECT SUM(ABS({metric})) / COUNT({key}) <= {threshold} FROM {table}");
+    node.oracle = NodeOracleSpec::ReadQuery {reference_sql, ordered:false, required_tables:vec![world.primary_table.clone()]};
+    turn.read_obligation = ReadObligation::Threshold {comparison:ThresholdComparison::AtMost, target:threshold,
+        witnesses:vec![BoundWitness::NonNegativeMeanRowsSql(support.clone())]};
+    node.scenario = Some(turn.clone());
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let first_sql = format!("{support} ORDER BY ABS({metric}) DESC, {key} LIMIT 1");
+    let second_sql = format!("{support} ORDER BY ABS({metric}) DESC, {key} LIMIT 1 OFFSET 1");
+    let first = recorded_db_turn(&mut driver, Mode::Read, &first_sql);
+    let duplicate = recorded_db_turn(&mut driver, Mode::Read, &first_sql.replace("AS member","AS same_member"));
+    let wire = "RETURN rows\nSummary: This is the observed lower bound.";
+    let result = |driver: &mut portia_sql::LiveSqlSessionDriver| {
+        let payload = *driver.execute_turn(Mode::Result, wire, |_| unreachable!()).resolved_result.unwrap();
+        EvidenceTurn::from_recorded(ObservedTurnStep::resolved_result(wire, payload), "")
+    };
+    assert!(!grade_recording(&world, &node, &[first.clone(), duplicate, result(&mut driver)]).is_pass());
+    let second = recorded_db_turn(&mut driver, Mode::Read, &second_sql);
+    let finish = result(&mut driver);
+    assert!(!grade_recording(&world, &node, &[second.clone(), finish.clone()]).is_pass());
+    let combined = grade_recording(&world, &node, &[first, second, finish]);
+    assert!(combined.is_pass(), "{combined:?}");
+    turn.read_obligation=ReadObligation::SharpBound;
+    node.scenario=Some(turn);
+    node.oracle=NodeOracleSpec::ReadQuery {reference_sql:total_sql.clone(), ordered:false, required_tables:vec![world.primary_table.clone()]};
+    assert!(evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&total_sql)).is_pass());
+    assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&coarse)).is_pass());
+}
