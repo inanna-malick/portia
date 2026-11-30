@@ -35,6 +35,60 @@ pub(in crate::nursery_cmd) struct ToolOutcome {
     pub(super) wire_sha256: String,
 }
 
+impl ToolOutcome {
+    /// Independently re-read the public wire before publishing any incoming or outgoing label.
+    pub(super) fn verify_wire(&self, wire: &str) -> Result<()> {
+        ensure!(
+            self.wire_sha256 == format!("{:x}", Sha256::digest(wire.as_bytes())),
+            "driver receipt wire hash mismatch"
+        );
+        let parsed = parse_sql_tool_response_wire(wire).map_err(anyhow::Error::msg)?;
+        let valid = match parsed {
+            ParsedSqlToolResponse::ReadOk {
+                relation,
+                rows_truncated,
+                ..
+            } => {
+                self.kind == ToolKind::Read
+                    && self.visible_rows == relation.rows.len()
+                    && self.visible_rows <= self.rows_affected
+                    && self.read_completeness.is_some_and(|read| {
+                        read.returned_rows() == self.rows_affected
+                            && self.complete == (read.is_complete() && !rows_truncated)
+                    })
+                    && (!self.complete || self.rows_affected == self.visible_rows)
+            }
+            ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. } => {
+                self.kind == ToolKind::Read
+                    && !self.complete
+                    && self.visible_rows == 0
+                    && self.rows_affected == 0
+            }
+            ParsedSqlToolResponse::WriteOk { rows_affected, .. } => {
+                self.kind == ToolKind::Write && self.complete && self.rows_affected == rows_affected
+            }
+            ParsedSqlToolResponse::WriteRejectedByOperator
+            | ParsedSqlToolResponse::WriteRejectedWithFeedback { .. } => {
+                self.kind == ToolKind::Rollback && self.rows_affected == 0
+            }
+            ParsedSqlToolResponse::AskClarified { .. }
+            | ParsedSqlToolResponse::AskNudged { .. } => self.kind == ToolKind::Ask,
+            ParsedSqlToolResponse::ProbeOk { .. } => {
+                matches!(self.kind, ToolKind::Catalog | ToolKind::Describe)
+            }
+            ParsedSqlToolResponse::Error { .. } => {
+                !self.complete && matches!(self.kind, ToolKind::Rollback | ToolKind::Error)
+            }
+            ParsedSqlToolResponse::TerminalOk => false,
+        };
+        ensure!(
+            valid,
+            "typed tool receipt disagrees with the physical public observation"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::nursery_cmd) struct ToolReceipt {
     #[serde(flatten)]
@@ -136,5 +190,28 @@ impl ToolReceipt {
             table.project(offsets)?;
         }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn one_row_wire_rejects_zero_visible_rows_and_an_invented_driver_total() {
+        let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 rows)\n</tool_response><|im_end|>\n";
+        let mut receipt = ToolOutcome {
+            kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
+            read_completeness: Some(ReadCompleteness::CompleteRows { count: NonZeroUsize::new(1).unwrap() }),
+            operation: None, wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
+        };
+        receipt.verify_wire(wire).unwrap();
+        receipt.visible_rows = 0;
+        assert!(receipt.verify_wire(wire).is_err());
+        receipt.visible_rows = 1;
+        receipt.rows_affected = 2;
+        assert!(receipt.verify_wire(wire).is_err());
     }
 }
