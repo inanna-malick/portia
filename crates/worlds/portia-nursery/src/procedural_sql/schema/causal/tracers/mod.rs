@@ -10,6 +10,22 @@ mod receiving;
 #[cfg(test)]
 mod tests;
 
+/// A reporting instruction revealed only after the operator sees a grounded question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DispatchReportPolicy {
+    CoveredSlice,
+    AwaitClosingBatch,
+}
+
+impl DispatchReportPolicy {
+    // One cycle preserves the physical hub and the independent closing event bit.
+    pub(crate) const SITE_CYCLE: u64 = 180_000;
+
+    pub(crate) const fn from_seed(seed: u64) -> Self {
+        if (seed / Self::SITE_CYCLE) & 1 == 0 { Self::CoveredSlice } else { Self::AwaitClosingBatch }
+    }
+}
+
 /// Names and dimensions used by both schema and story lowering. '$' introduces a
 /// partition-scoped identifier or dispatch code in these static templates.
 pub(crate) struct Tracer {
@@ -19,6 +35,7 @@ pub(crate) struct Tracer {
     pub tag: u32,
     prefix: &'static str,
     hidden_upper: bool,
+    pub dispatch_policy: DispatchReportPolicy,
 }
 
 impl Tracer {
@@ -59,8 +76,9 @@ impl Tracer {
             disturbances: Default::default(),
             rows: rows.max(5),
             // Adjacent seeds select distinct hidden histories of exactly the same public site.
-            tag: tag_base + ((seed >> 1) % 90_000) as u32,
+            tag: tag_base + ((seed % DispatchReportPolicy::SITE_CYCLE) >> 1) as u32,
             hidden_upper: seed & 1 != 0,
+            dispatch_policy: DispatchReportPolicy::from_seed(seed),
             prefix,
         }
     }

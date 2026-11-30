@@ -1,3 +1,4 @@
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::*;
 use crate::procedural_sql::{DispatchFrontier, ReceiptEvidence};
 
@@ -36,6 +37,8 @@ pub(super) fn dispatch(
         StoryBeat::Resolution => {
             let handoff = if observed {
                 say!(l; "The earlier check found a missed departure.", "上次核查发现有班次漏发。", "En la revisión anterior detectamos una salida perdida.", "先ほどの確認で、出発できなかった便が見つかりました。", "Предыдущая проверка выявила пропущенный рейс.", "Bei der letzten Prüfung ist eine ausgefallene Fahrt aufgefallen.", "Le contrôle précédent a relevé un départ manqué.", "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.")
+            } else if frontier == DispatchFrontier::IngestLagging && t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
+                say!(l; "We held the whole report until the carrier certified the shift.", "我们按约定暂缓了整班报告，等承运商确认全班记录。", "Dejamos pendiente el informe de todo el turno hasta que el transportista certificara la cobertura.", "運送会社がシフト全体の記録を確定するまで、報告を保留していました。", "Мы отложили весь отчёт до подтверждения данных перевозчиком за полную смену.", "Wir haben den gesamten Bericht zurückgestellt, bis der Spediteur die vollständigen Schichtdaten bestätigt hat.", "On a suspendu le rapport complet en attendant la certification de tout le service par le transporteur.", "Kita menunda seluruh laporan sampai pengangkut mengesahkan data sif lengkap.")
             } else if frontier == DispatchFrontier::IngestLagging {
                 say!(l; "We kept the rest of the handoff open.", "上次交班时，后半段还留待确认。", "Dejamos pendiente el resto del relevo.", "残りの時間帯は引き継ぎ保留でした。", "По остальной части смены мы оставили вопрос открытым.", "Den Rest der Übergabe hatten wir offengelassen.", "On avait laissé la fin du service en suspens.", "Sisa laporan serah terima tadi masih tertunda.")
             } else {
@@ -123,5 +126,37 @@ pub(super) fn receiving(
                 "Bukukan palet {sku} yang belum tercatat di {bay} pada sif 7 ke bukti penerimaan yang masih terbuka. Pastikan hanya satu kali meski diulang. Gunakan nomor pergerakan {movement} dan cocokkan total sif.");
             format!("{basis} {request}")
         }
+    }
+}
+
+pub(super) fn english_request(
+    model: &crate::procedural_sql::OperationalSqlWorld,
+    beat: StoryBeat,
+) -> Option<String> {
+    if beat == StoryBeat::Resolution {
+        return None;
+    }
+    match model.state.projection {
+        DbProjectionOp::Dispatch { .. } => {
+            let tag = Tracer::from_world(model).tag;
+            // The same public roster can precede different future events and operator decisions.
+            if (tag >> 7) % 2 == 0 { return None }
+            Some(match beat {
+                StoryBeat::Opening => format!("I'm picking up the dispatch handover for Hub {tag}. How many carrier runs did we schedule on the shift 7 roster?"),
+                StoryBeat::Complication => format!("Looking back at that roster for Hub {tag}, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners."),
+                StoryBeat::Resolution => return None,
+            })
+        }
+        DbProjectionOp::Receiving { .. } => {
+            let t = Tracer::from_world(model);
+            let (tag, receipt) = (t.tag, t.receipt_a());
+            if (tag >> 7) % 2 == 0 { return None }
+            Some(match beat {
+                StoryBeat::Opening => format!("Could you give me the closing figures for PAL-{tag} at Bay {tag}? For shift 7 I need the pallet receipt count and the total units received."),
+                StoryBeat::Complication => format!("Before we retry receipt {receipt}, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."),
+                StoryBeat::Resolution => return None,
+            })
+        }
+        _ => None,
     }
 }
