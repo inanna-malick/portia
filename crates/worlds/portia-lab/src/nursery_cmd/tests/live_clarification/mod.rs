@@ -796,18 +796,27 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
 
         let turn = frame.evidence.prefix.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
             && t.observation.as_ref().is_some_and(|wire| wire.contains(&movement))).unwrap();
-        for version in ["sql-public-clarification-v3", "sql-public-clarification-v4"] {
+        for version in ["sql-public-clarification-v3", "sql-public-clarification-v4", "sql-public-clarification-v5"] {
             let mut adjudicated = pending.clone();
             let review = &mut adjudicated.episodes[0].nodes[1].spec_reviews[0];
             review.decision = finding;
+            let citation = if version == "sql-public-clarification-v5" {
+                let input = review.evidence.blind_ask_input();
+                let line = input["pre_ask_wire_observations"].as_array().unwrap().iter()
+                    .filter(|o| o["prior_room"].is_null() && o["turn"] == turn)
+                    .flat_map(|o| o["lines"].as_array().unwrap()).find(|l| l["text"].as_str().unwrap().contains(&movement)).unwrap();
+                json!({"prior_room":null, "turn":turn, "quote":line["text"], "line_id":line["line_id"]})
+            } else {
+                json!({"prior_room":null, "turn":turn, "quote":movement})
+            };
             review.judge = Some(serde_json::from_value(json!({
                 "model": crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": version,
                 "evidence_digest": review.evidence_digest, "finding": { "decision": finding,
                     "reason": "Compared receipt provenance and arrival order.", "question_quote": question,
-                    "interpretations": [], "citations": [{"prior_room":null, "turn":turn, "quote":movement}] }
+                    "interpretations": [], "citations": [citation] }
             })).unwrap());
             let allowed = review.grading_decision();
-            if version == "sql-public-clarification-v3" {
+            if version != "sql-public-clarification-v5" {
                 assert_eq!(allowed, SpecDefectDecision::NeedsReview);
             }
             let graded = regrade_report_with_bank(adjudicated, &bank).unwrap();
@@ -827,7 +836,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
                 assert_eq!(graded.structural_scores, pending.structural_scores);
             } else {
                 assert_eq!(allowed, finding);
-                assert_eq!(version, "sql-public-clarification-v4");
+                assert_eq!(version, "sql-public-clarification-v5");
                 assert_eq!(checked.verdict, if confirmed { NodeEvalVerdict::Perfect } else {
                     NodeEvalVerdict::Failed { failure: OracleFailure::MissingClarificationAsk }
                 });

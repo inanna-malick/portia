@@ -17,7 +17,7 @@ pub(in crate::nursery_cmd) struct AskReviewContext<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_ask(
+pub(in crate::nursery_cmd::scenario_tree) fn prepare_ask(
     tree_id: &str, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
     prefix: &[EvidenceTurn], question: &str, operator_reply: &str, basis: SpecDefectBasis,
     context: AskReviewContext<'_>,
@@ -73,22 +73,24 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
         let prior = archived.iter().find(|r| r.ask_turn_index() == index);
-        let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
-            CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic => continue,
-            CausalAskAssessment::Required if prior.is_none() && node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,
-            // A later recognizer may understand the archived question. Keep its original
-            // nonfinal reply: improvement to today's counterparty cannot authorize yesterday's write.
-            CausalAskAssessment::Required | CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
-                before_reply: prior.is_some_and(|r| r.basis.before_reply()),
+        // A recorded suspension keeps its pre-reply basis when the current recognizer changes.
+        let suspension = prior.filter(|r| r.basis.before_reply());
+        let assessment = suspension.is_none().then(||
+            assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors));
+        let basis = match assessment {
+            Some(CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic) => continue,
+            Some(CausalAskAssessment::Required) if prior.is_none() && node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,
+            None | Some(CausalAskAssessment::Required | CausalAskAssessment::UnvettedClarification) => SpecDefectBasis::ExpectedClarification {
+                before_reply: suspension.is_some(),
                 deferred: prior.is_some_and(|r| r.basis.deferred()),
                 locus: scenario.resolution,
                 authored_question: scenario.clarification_question.clone(),
             },
-            CausalAskAssessment::Confirmed { claim, prior_room, turn } => SpecDefectBasis::Verified {
+            Some(CausalAskAssessment::Confirmed { claim, prior_room, turn }) => SpecDefectBasis::Verified {
                 claim, witness_turns: vec![SpecWitnessTurn { prior_room, turn }],
             },
-            CausalAskAssessment::NeedsReview => SpecDefectBasis::Unresolved,
-            CausalAskAssessment::Redundant => SpecDefectBasis::Resolved {
+            Some(CausalAskAssessment::NeedsReview) => SpecDefectBasis::Unresolved,
+            Some(CausalAskAssessment::Redundant) => SpecDefectBasis::Resolved {
                 reason: "The question raises no unresolved distinction supported by the disclosed evidence.".into(),
             },
         };
@@ -97,7 +99,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         if review.basis.before_reply() {
             review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
             if offline_regrade && review.basis.deferred() && review.grading_decision() == super::super::rubric::spec_defect::SpecDefectDecision::NeedsReview {
-                review.adjudicate(prior, official)?;
+                let mut current = SpecDefectReview::prepare(review.evidence.clone(), review.basis.clone())?;
+                current.adjudicate(prior, official)?;
+                // Missing current evidence leaves the original delivery receipt intact.
+                // Its historical decision cannot bypass the current grading gate.
+                if current.judge.is_some() { review = current; }
             }
         } else {
             review.adjudicate(prior, official)?;
