@@ -240,20 +240,21 @@ impl NurseryCommandMode {
         // Transfer fixtures embed their revision and data hashes. Every caller authenticates
         // the same corpus, regardless of an evaluation's random seed.
         let seed = if explicit_act == Some(NurseryActFilter::Transfer) { Some(0) } else { seed };
-        use portia_nursery::procedural_sql::{prompts::OperationalPromptFlavor, ScenarioLanguage};
+        use portia_nursery::procedural_sql::prompts::OperationalPromptFlavor;
         let surface = if language.is_some() || flavor.is_some() || save_surface_twin_json.is_some() {
-            let language = language.as_deref().map(|raw| ScenarioLanguage::parse_flexible(raw)
-                .ok_or_else(|| anyhow::anyhow!("unknown SQL surface language {raw:?}"))).transpose()?.unwrap_or_default();
-            let flavor = match flavor.as_deref().unwrap_or(if save_surface_twin_json.is_some() { "shift-handoff" } else { "plain" }) {
+            let language = language.as_deref().unwrap_or("en");
+            let default_flavor = if save_surface_twin_json.is_some() && language != "multilingual" { "shift-handoff" } else { "plain" };
+            let flavor = match flavor.as_deref().unwrap_or(default_flavor) {
                 "plain" => OperationalPromptFlavor::Plain,
                 "shift-handoff" | "shift_handoff" => OperationalPromptFlavor::ShiftHandoff,
                 raw => bail!("unknown --flavor {raw:?}; expected plain or shift-handoff"),
             };
             ensure!(app_filter == NurseryAppFilter::Sql && !build_calibration_bank && oracle_capture_out.is_none() && from_report_json.is_none() && playtest_dir.is_none(),
                 "SQL surface flags require an evaluation bank or sweep");
-            ensure!(!parsed_channel.is_subagent() || (language == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain),
+            let surface = crate::nursery_cmd::ScenarioPromptSurface::parse(language, flavor)?;
+            ensure!(!parsed_channel.is_subagent() || surface == Default::default(),
                 "subagent surfaces use plain English; select --channel colleague to render a human variant");
-            Some(crate::nursery_cmd::ScenarioPromptSurface { language, flavor })
+            Some(surface)
         } else { None };
         if let Some(path) = &save_surface_twin_json {
             ensure!(save_bank_json.is_some() && !parsed_channel.is_subagent(), "--save-surface-twin-json requires --save-bank-json and a human channel");

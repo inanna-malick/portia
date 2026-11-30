@@ -38,16 +38,25 @@ For a read-only interactive session, run `./target/release/portia-cli tui --db e
 
 ## SQL scenario banks
 
-The development bank contains four three-turn workflows. The standard bank samples twelve independent SQLite worlds for each of six families, including dispatch handoffs, pallet reconciliation and billing history. Each follow-up runs against the database and conversation inherited from its parent. The score reports individual rooms and complete, unbroken world arcs. Use the signed bank with its report when comparing models or regrading a run. The repository ships the [216-room evaluation bank](artifacts/nursery_bank/eval_standard_216n.json) and the [24-world calibration bank](artifacts/nursery_bank/calibration_operational_24w.json).
+The standard portfolio contains twelve independent SQLite worlds in each of six families. Each world has three turns. The English colleague, English subagent and multilingual colleague banks share the same 72 databases, requests' intended meanings, evidence obligations, and consent decisions. Each multilingual world uses one language across all three turns. French, Japanese, Spanish, German, Russian, Chinese and Indonesian each appear in one or two worlds per family.
+
+| Portfolio | Colleague | Subagent |
+| --- | --- | --- |
+| Standard English, 216 rooms | [English colleague](artifacts/nursery_bank/eval_standard_216n.json) | [English subagent](artifacts/nursery_bank/eval_standard_subagent_216n.json) |
+| Standard multilingual, 216 rooms | [Multilingual colleague](artifacts/nursery_bank/eval_multilingual_colleague_216n.json) | |
+| Transfer, 36 rooms on Chinook and Sakila | [Transfer colleague](artifacts/nursery_bank/eval_transfer_colleague_36n.json) | [Transfer subagent](artifacts/nursery_bank/eval_transfer_subagent_36n.json) |
+| Clarification controls, 12 rooms | [Controls](artifacts/nursery_bank/eval_controls_12n.json) | |
+| Development, 12 rooms | [Development](artifacts/nursery_bank/eval_development_12n.json) | |
+| Calibration, 24 physical world seeds | [Calibration colleague](artifacts/nursery_bank/calibration_operational_24w_colleague.json) | [Calibration subagent](artifacts/nursery_bank/calibration_operational_24w_subagent.json) |
+
+Replay the exact bank used by a model when grading its report. The bank seal binds the full tree inventory, materialized SQL and public surface. The room score includes all scheduled rooms, while the complete-world score requires three successful turns on the same unbroken history.
 
 ```sh
 ./target/release/portia-lab nursery --load-bank-json artifacts/nursery_bank/eval_standard_216n.json --self-check --out-md /tmp/reference.md
-./target/release/portia-lab nursery --load-bank-json artifacts/nursery_bank/eval_standard_216n.json --model 2b-base --out-json /tmp/agent.json
+./target/release/portia-lab nursery --channel subagent --load-bank-json artifacts/nursery_bank/eval_standard_subagent_216n.json --model 2b-base --out-json /tmp/agent.json
 ```
 
-The self-check runs the authored SQL and dialogue on SQLite. The last command runs the model. Separate `--act controls` and `--act transfer` portfolios cover clarification behavior and public Chinook and Sakila data. A saved `NeedsReview` records the question and its evidence while the agent continues. Use `--from-report-json` with the matching `--load-bank-json` to adjudicate saved evidence.
-
-On the shipped evaluation seed, SQLite reference replay passed all 216 rooms on each channel. All 144 follow-ups per channel inherited the parent's state, and offline regrading reproduced every room's verdict and lineage. On each 24-world calibration bank, the harvester verified 36 observation forks across 12 fit and 12 guard worlds using the checkpoint tokenizer and a deterministic CPU worker.
+The reference gate replays SQL and operator dialogue on SQLite. The independent-agent gate requires 216 successful rooms on each English arm, offline adjudication of novel clarification questions, and zero passes on invalid controls. For headless runs, use `--structural-only` and then `--from-report-json` with the same sealed bank to adjudicate recorded evidence. Calibration captures use twelve fit and twelve guard worlds. The compiler checks the held-out router margins before publishing a cartridge.
 
 ## Interactive flight microscope for coding episodes
 

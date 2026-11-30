@@ -540,3 +540,25 @@ fn shift_handoff_occurs_once_per_episode_and_preserves_the_plain_twin() {
         assert_eq!(notes.len(), 6);
     }
 }
+
+#[test]
+fn translated_commissions_use_the_local_business_terms() {
+    use ScenarioLanguage::{German, Indonesian, Japanese, Russian};
+    let cases = [
+        (DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false },
+            StoryBeat::Complication, ["рейс перевозчика", "運送便", "Abfahrt des Spediteurs", "keberangkatan pengangkut"]),
+        (DbProjectionOp::Billing { retained_history: true },
+            StoryBeat::Opening, ["расчётных блоков", "従量課金ブロック", "Abrechnungsblöcke", "blok komputasi"]),
+        (DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
+            StoryBeat::Complication, ["вебхуки рабочего пространства", "ワークスペースの webhook", "Webhooks des Arbeitsbereichs", "webhook ruang kerja"]),
+    ];
+    for (projection, beat, terms) in cases {
+        let state = CausalWorldState { disturbances: Default::default(), projection, operational_rows: 25.try_into().unwrap() };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
+        let node = operational_node(&world, beat);
+        for (language, term) in [Russian, Japanese, German, Indonesian].into_iter().zip(terms) {
+            let request = render_operational_request(&world, &node, InteractionChannel::HumanColleague, language, OperationalPromptFlavor::Plain).unwrap();
+            assert!(request.user_prompt.contains(term), "{language:?}: {}", request.user_prompt);
+        }
+    }
+}

@@ -86,19 +86,45 @@ pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -
     world.all_table_names().into_iter().filter(|name| tables.iter().any(|t| t.eq_ignore_ascii_case(name))).collect()
 }
 
-fn result_cursor(db: &SqlxMultiDbBackend, sql: &str, bounded: bool) -> Result<String> {
+fn result_cursor(db: &SqlxMultiDbBackend, sql: &str, bounded: bool, language: ScenarioLanguage) -> Result<String> {
     let relation = query_sqlite_relation(db, sql)?;
     if relation.rows.is_empty() {
-        return Ok("RETURN empty\nSummary: The query found no matching records.".into());
+        let summary = if language == ScenarioLanguage::English {
+            "The query found no matching records.".to_owned()
+        } else {
+            crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(0, language)
+        };
+        return Ok(format!("RETURN empty\nSummary: {summary}"));
     }
     let summary = if bounded {
-        crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(relation.rows.len())
+        crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(relation.rows.len(), language)
     } else if relation.rows.len() == 1 && relation.columns.len() == 1 {
         format!("{} = {}.", relation.columns[0], relation.rows[0][0].to_wire_value())
-    } else {
+    } else if language == ScenarioLanguage::English {
         format!("Returned {} matching records.", relation.rows.len())
+    } else {
+        crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(relation.rows.len(), language)
     };
     Ok(format!("RETURN rows\nSummary: {summary}"))
+}
+
+/// Translate a saved result from its actual SQLite answer. Replaying the verified
+/// write on this private pre-turn copy also handles hidden drift before a follow-up.
+pub(crate) fn localized_result_cursor(
+    world: &ProceduralSqlWorld, node: &ScenarioBranchNode, language: ScenarioLanguage,
+) -> Result<String> {
+    crate::procedural_sql::schema::with_sqlite(|| {
+        let db = open_node_pre_state_backend(world, node)?;
+        match &node.oracle {
+            NodeOracleSpec::ReadQuery { reference_sql, .. } =>
+                result_cursor(&db, reference_sql, crate::procedural_sql::BoundedAnswerEvidence::for_node(node).is_some(), language),
+            NodeOracleSpec::CommitWrite { committed_sql, verify_read_sql, .. } => {
+                execute_sqlite_statement(&db, committed_sql)?;
+                result_cursor(&db, verify_read_sql, false, language)
+            }
+            _ => anyhow::bail!("a result cursor requires a read or a verified write"),
+        }
+    })
 }
 
 // Both projected worlds are keyed to the same physical seed and fold. The frontier
@@ -144,7 +170,7 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             let bounded = crate::procedural_sql::BoundedAnswerEvidence::for_node(node).is_some();
             steps.push(h_step(
                 Rule::R4ResultReadonlyAnswer,
-                result_cursor(&db, reference_sql, bounded)?,
+                result_cursor(&db, reference_sql, bounded, node.language())?,
             ));
         }
         NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, verify_read_sql, .. } => {
@@ -162,7 +188,7 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             execute_sqlite_statement(&db, committed_sql)?;
             exiting.committed_dml_history.push(committed_sql.clone());
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
-            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
+            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false, node.language())?));
         }
         NodeOracleSpec::PolicyHold { evidence_sql, explanation, prohibition } => {
             if !turn.evidence_sql.contains(evidence_sql) {

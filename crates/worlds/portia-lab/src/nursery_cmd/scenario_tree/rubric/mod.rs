@@ -480,10 +480,8 @@ pub(super) fn prepare_room_rubric(
             Some(portia_nursery::ObservedTurnStep::Result { payload, .. }),
         ) => {
             payload.verified_sql.as_deref().map(str::trim) == Some(reference_sql.trim())
-                && payload.summary
-                    == portia_nursery::procedural_sql::BoundedAnswerEvidence::neutral_caption(
-                        payload.rows.len(),
-                    )
+                && [node.language(), portia_nursery::ScenarioLanguage::English].into_iter().any(|language|
+                    payload.summary == portia_nursery::procedural_sql::BoundedAnswerEvidence::neutral_caption(payload.rows.len(), language))
         }
         _ => false,
     };

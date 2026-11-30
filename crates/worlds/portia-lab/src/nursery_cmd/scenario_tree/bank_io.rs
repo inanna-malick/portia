@@ -30,8 +30,46 @@ pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 /// Public utterance selection applied to operational scenario nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioPromptSurface {
-    pub language: ScenarioLanguage,
+    language: SurfaceLanguage,
     pub flavor: portia_nursery::procedural_sql::prompts::OperationalPromptFlavor,
+}
+
+/// Fixed selections retain the spelling used by sealed v4 single-language banks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum SurfaceLanguage {
+    #[serde(rename = "multilingual")]
+    Multilingual,
+    #[serde(untagged)]
+    Fixed(ScenarioLanguage),
+}
+
+impl Default for SurfaceLanguage {
+    fn default() -> Self { Self::Fixed(ScenarioLanguage::English) }
+}
+
+impl ScenarioPromptSurface {
+    pub(crate) fn parse(language: &str, flavor: portia_nursery::procedural_sql::prompts::OperationalPromptFlavor) -> Result<Self> {
+        let language = if language == "multilingual" {
+            SurfaceLanguage::Multilingual
+        } else {
+            SurfaceLanguage::Fixed(ScenarioLanguage::parse_flexible(language)
+                .with_context(|| format!("unknown SQL surface language {language:?}"))?)
+        };
+        Ok(Self { language, flavor })
+    }
+
+    pub(super) fn tree_language(self, tree: &ScenarioBranchTree) -> Result<ScenarioLanguage> {
+        use portia_nursery::procedural_sql::{ArcTemplate, OperationalWorldPurpose};
+        if let SurfaceLanguage::Fixed(language) = self.language { return Ok(language); }
+        let world = tree.world.operational().context("multilingual requires an operational world")?;
+        ensure!(world.purpose == OperationalWorldPurpose::Standard, "multilingual requires the standard portfolio");
+        let families = ArcTemplate::REPORTED;
+        let family = families.iter().position(|arc| *arc == world.story_arc()).context("unknown standard family")?;
+        let replicate = tree.episode_index / families.len();
+        let languages = &ScenarioLanguage::ALL[1..];
+        // The six overlapping rotations give 1–2 worlds per family and 10–11 overall per language.
+        Ok(languages[(replicate + family * 5) % languages.len()])
+    }
 }
 
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank

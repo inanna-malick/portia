@@ -103,6 +103,11 @@ impl NurseryScenarioBankJson {
         let mut inventory = BTreeMap::new();
         let mut episode_indices = BTreeSet::new();
         for tree in &self.trees {
+            if let Some(surface) = self.surface {
+                let language = surface.tree_language(tree)?;
+                ensure!(tree.nodes.iter().all(|n| n.language() == language),
+                    "tree {} disagrees with the bank surface language", tree.tree_id);
+            }
             tree.validate_topology()
                 .with_context(|| format!("invalid topology for tree {}", tree.tree_id))?;
             ensure!(
