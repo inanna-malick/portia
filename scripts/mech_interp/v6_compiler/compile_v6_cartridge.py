@@ -57,6 +57,7 @@ from mech_interp.sql_organs.diagnostics_and_rails import (
 from mech_interp.sql_organs.machine1_deltanet_eyelid import (
     _cached_replay,
     _token_schedule,
+    encode_probe_wire,
     compile_machine1_cgs2_and_cardinality_organ,
     recapture_machine1_grazing,
 )
@@ -65,7 +66,6 @@ from mech_interp.sql_organs.wire_templates import (
     PRE_THINK_WIRE_STYLE,
     at_char,
     contained_tokens,
-    encoded_offsets,
     machine1_paths,
     machine2_wire,
     resolve_qwen_wire_style,
@@ -161,8 +161,8 @@ def harvest_and_compile_full_select_relational_bridge(
                 table, child, pk, num, txt = schema
                 mounter.mount("Prefill:ToolObs")
                 chat_join, child_ddl_span = machine2_wire(schema, join=True, wire_style=eff_style)
-                ids_j, offs_j = encoded_offsets(tokenizer, chat_join)
                 fix_j = f"{table}/{child} v6_join"
+                ids_j, offs_j = encode_probe_wire(tokenizer, chat_join, wire_style=eff_style, fixture=fix_j, with_offsets=True)
                 captured.clear()
                 model(input_ids=torch.tensor([ids_j], dtype=torch.long, device=dev), use_cache=False)
                 act_obs = captured[0][0]
@@ -220,8 +220,8 @@ def harvest_and_compile_full_select_relational_bridge(
 
                 # Single-table `SELECT {num} FROM {table}` projection alignment at `pos = 0` (`SELECT `):
                 chat_s, _ = machine2_wire(schema, join=False, wire_style=eff_style)
-                ids_s, offs_s = encoded_offsets(tokenizer, chat_s)
                 fix_s = f"{table} v6_single"
+                ids_s, offs_s = encode_probe_wire(tokenizer, chat_s, wire_style=eff_style, fixture=fix_s, with_offsets=True)
                 captured.clear()
                 model(input_ids=torch.tensor([ids_s], dtype=torch.long, device=dev), use_cache=False)
                 act_read_s = captured[0][0]
@@ -430,12 +430,15 @@ def _capture_supplemental_bank_rows(
                     raise ValueError(f'{fixture}: supplemental activation/token count mismatch')
                 last_obs = max((span.stop for span in spans if span.role == 'tool_obs'), default=0)
                 for span in spans:
-                    if cursor_only:
-                        if span.role != 'cursor':
-                            continue
-                    elif span.role != 'tool_obs' and not (span.start >= last_obs and (
-                        span.role in ('think', 'orient', 'payload', 'close') or span.role == 'plan' and span.bank in manifest['banks']
-                    )):
+                    if span.role in ('user_prompt', 'ancestor_room'):
+                        keep = True
+                    elif cursor_only:
+                        keep = span.role == 'cursor'
+                    else:
+                        keep = span.role == 'tool_obs' or (span.start >= last_obs and (
+                            span.role in ('think', 'orient', 'payload', 'close') or span.role == 'plan' and span.bank in manifest['banks']
+                        ))
+                    if not keep:
                         continue
                     for li in supp_layers:
                         rows_by_layer[li].append(boxes[li][0][0, span.sample_start:span.sample_stop])
@@ -499,13 +502,15 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     fork = result_contract(plan, tokenizer)
     fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
-    probe_ids = tokenizer.encode("<|im_start|>user\nInspect schema.<|im_end|>\n" + router_turn_open_prefill(wire_style, cold=True), add_special_tokens=False)
+    probe_ids, _ = encode_probe_wire(tokenizer, "<|im_start|>user\nInspect schema.<|im_end|>\n" + router_turn_open_prefill(wire_style, cold=True),
+                                     wire_style=wire_style, fixture='v6 guard')
 
     # Station S1: Measure actual `aux_layer -> target_layer` laminar Jacobian transport on live SQL prefixes
     d_model = int(plan["d_model"])
     v_top = _extract_top_vocab_basis(meta, tensors, d_model, top_k=96, model=model)
     probe_seqs = [
-        tokenizer.encode(w + router_turn_open_prefill(wire_style, cold=not labels), add_special_tokens=False)[-256:]
+        encode_probe_wire(tokenizer, w + router_turn_open_prefill(wire_style, cold=not labels),
+                          wire_style=wire_style, fixture='S1 transport')[0][-256:]
         for w, labels, _ in list(machine1_paths(0, CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire_style))[:4]
     ]
     transport_rec = fit_laminar_transport_basis(

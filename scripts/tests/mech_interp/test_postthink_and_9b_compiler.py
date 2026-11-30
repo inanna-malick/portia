@@ -383,7 +383,12 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             guard = dict(dtype='bfloat16', total_columns_checked=len(banks), banks=banks,
                          unhooked_forward_verified=True, recursive_hook_count_after=0)
             failures = rails.assess_rails(dict(banks=banks), guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
-            self.assertTrue(any(result_oid in failure and 'recapture' in failure for failure in failures))
+            self.assertTrue(any(result_oid in failure and 'remove' in failure and 'before recapture' in failure for failure in failures))
+        del banks[result]
+        silence = rails.v5_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
+                                   dict(fork_token_offset=1), None)
+        failures = rails.assess_rails(dict(banks=banks), guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
+        self.assertTrue(any(result + '[fork=1]' in failure and 'rebuild the dedicated Result diode' in failure for failure in failures))
 
     def test_refreshed_guard_checks_live_final_negatives_for_eyelid_only(self):
         router = dict(slot_lo=4, slot_hi=5, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
@@ -412,18 +417,23 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         plan = dict(shared_induction_ledges=[dict(bank_name=abstain, name=ledge)],
                     required_payload_opener_ids=[first, second, absent])
         meta = dict(obligations=list(map(obligation, (first, second, closer))), capture_row_banks=[write] * 2 + [result] * 3)
-        for other in (second, 'unrelated'):
-            manifest = dict(banks={write: {'0': [entry(0, other, -1.), entry(1, closer, 1.)]},
+        for other, offset in ((second, 0), (second, 2), ('unrelated', 0)):
+            manifest = dict(banks={write: {'0': [dict(entry(0, other, -1.), cursor_offset=offset), entry(1, closer, 1.)]},
                                    result: {'0': [entry(0, 'fork', 1.)]}})
             silence = rails.v5_silence(manifest, meta, {'activations.0': torch.zeros(5, 2)}, [0] * 5, {0},
                 dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [2], 2: [3]}, [4]), plan=plan)
             missing = {row['id'] for row in silence['rows'] if row['status'] != 'compiled'}
             self.assertTrue({first, absent, ledge, abstain + '[pos=0_MISSING]'} <= missing)
-            self.assertEqual(second in missing, other != second)
+            self.assertEqual(second in missing, other != second or offset != 0)
+            if other == second:
+                self.assertEqual([(row['cursor_offset'], row['status']) for row in silence['rows'] if row['id'] == second],
+                                 [(offset, 'wrong_cursor_offset' if offset else 'compiled')])
             guard = dict(dtype='bfloat16', total_columns_checked=3, banks=manifest['banks'],
                          unhooked_forward_verified=True, recursive_hook_count_after=0)
             failures = rails.assess_rails(manifest, guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
-            self.assertTrue(all(any(oid in failure and 'recapture' in failure for failure in failures) for oid in missing))
+            for oid in missing:
+                guidance = 'recompile the opener at offset 0' if oid == other and offset else 'recapture'
+                self.assertTrue(any(oid in failure and guidance in failure for failure in failures))
 
     def test_cold_turn_is_one_base_chunk_until_first_observation(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
@@ -443,6 +453,21 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         for thought in ('', '\n', '  '):
             with self.assertRaisesRegex(ValueError, 'short_thought'):
                 wire.sql_turn('READ', thought, 'SELECT 1', wire_style=style)
+
+    def test_partial_result_body_cannot_consume_detach(self):
+        tokenizer = fixture_tokenizer()
+        full = '<|im_start|>user\nInspect.<|im_end|>\n' + wire.assistant_turn(
+            'RESULT', '', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE, cold=True)
+        def schedule(text):
+            return machine1._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
+        body = full.split('\n</result>')[0]
+        self.assertEqual(schedule(body)[1][-1].bank, 'ModePayload:Result')
+        for suffix in ('', '<|im_end|>'):
+            with self.assertRaisesRegex(machine1.Machine1ReplayError, 'complete ChatML turn suffix'):
+                schedule(body + '\n</result>' + suffix)
+        ids, spans = schedule(full)
+        self.assertEqual(spans[-1].bank, 'Base')
+        self.assertEqual(ids[spans[-1].start], tokenizer.encode('\n</result>', add_special_tokens=False)[-1])
 
     def test_shadow_and_scrub_forward_exact_postthink_ids(self):
         from mech_interp.fisher_compiler import compile_toolobs_decay_scrub

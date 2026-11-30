@@ -134,8 +134,17 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
                 rows.append(dict(bank='ModePayload:*', id=oid, status='ambiguous_opener', banks=sorted(candidates)))
             else:
                 required.add((next(iter(candidates), 'ModePayload:*'), oid))
-    for name, oid in sorted(required - reported):
-        rows.append(dict(bank=name, id=oid, status='uncompiled_gap'))
+    missing = required - reported
+    misplaced = set()
+    for row in rows:
+        key = (row['bank'], row['id'])
+        if key in missing and row['status'] == 'compiled':
+            row['status'] = 'wrong_cursor_offset'
+            misplaced.add(key)
+    for name, oid in sorted(missing - misplaced):
+        status = 'invalid_result_obligation' if name == bank and any(
+            ob['bank_name'] == bank and ob['obligation_id'] == oid for ob in guard_meta['obligations']) else 'uncompiled_gap'
+        rows.append(dict(bank=name, id=oid, status=status))
     obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
                           for ob in guard_meta['obligations']}
     run_interiors = {}
@@ -152,7 +161,7 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
     layer = str(meta['obligations'][0]['layer'])
     entries = result_layers.get(layer)
     if not entries:
-        rows.append(dict(bank=bank, id=f"{bank}[fork={fork['fork_token_offset']}]", status='uncompiled_gap'))
+        rows.append(dict(bank=bank, id=f"{bank}[fork={fork['fork_token_offset']}]", status='missing_result_fork'))
         return dict(diag, rows=rows)
     classes, interior = fork_rows
     positives, empty = ([i for i in sorted(classes[token]) if world_ids[i] in guard]
@@ -302,7 +311,14 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     failures = []
     for row in silence.get('rows', []):
         if row['bank'].startswith('ModePayload:') and row['status'] != 'compiled':
-            failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
+            if row['status'] == 'invalid_result_obligation':
+                failures.append(f"Invalid Result capture obligation: {row['id']}; remove it from capture obligations before recapture")
+            elif row['status'] == 'missing_result_fork':
+                failures.append(f"Missing Result fork: {row['id']}; check fork support and rebuild the dedicated Result diode")
+            elif row['status'] == 'wrong_cursor_offset':
+                failures.append(f"Missing payload opener: {row['id']} is at offset {row['cursor_offset']}; recompile the opener at offset 0")
+            else:
+                failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
         failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
     if not math.isfinite(interior) or interior >= .02:

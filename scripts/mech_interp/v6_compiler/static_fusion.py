@@ -356,7 +356,9 @@ def fuse_banks_into_static_manifest(
 
         for bank_name, ents in bank_ents:
             banks_fused_set.add(bank_name)
-            i_bank = [i for i, b in enumerate(row_banks_list) if b == bank_name]
+            i_bank = rows_by_bank.get(bank_name)
+            if not i_bank:
+                raise ValueError(f'Static fusion: no on-bank rows for {bank_name} on layer {l_str}')
             i_cross = [i for i, b in enumerate(row_banks_list) if b != bank_name]
             dh_bank_f32 = torch.zeros((n_rows, d_model), dtype=torch.float32, device=dev)
             for k_cols, wg_mat, wu_mat, wd_mat, raw_ent in ents:

@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import unittest
+from bisect import bisect_right
+from contextlib import ExitStack
+from itertools import accumulate
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,6 +21,9 @@ from mech_interp.v6_compiler import (
 )
 from mech_interp.v6_compiler.propagator import _build_model_forward_caller
 from mech_interp.sql_organs import wire_templates as wire
+from mech_interp.sql_organs import machine2_nope_join_bus as machine2
+from mech_interp.sql_organs.machine1_deltanet_eyelid import _token_schedule
+from mech_interp.v6_compiler import compile_v6_cartridge as compiler
 from tests.mech_interp.test_sql_organs import fixture_tokenizer
 
 
@@ -36,6 +44,88 @@ def _make_diode_entry(lo: int, d: int, dir_idx: int, amp: float = 0.25) -> dict:
 
 
 class TestCompileV6CartridgeOrchestration(unittest.TestCase):
+    def test_transport_receives_scheduled_token_ids(self):
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
+        tokenizer.add_tokens([']\n', ';\n'])
+        model_id = 'Qwen/Qwen3.5-9B'
+        meta = dict(model_family=model_id, _opened_sidecar_bytes_sha256='fixture', row_trajectory_ids=[0, 1],
+                    obligations=[dict(layer=30)], checkpoint_revision='fixture')
+        with ExitStack() as stack:
+            for name, result in dict(load_capture_bundle=(meta, {}), freeze_plan=dict(aux_layer=23, d_model=32),
+                                     load_qwen_for_mech_interp=(None, tokenizer, None), result_contract={}, result_rows={},
+                                     calibration_audit=({}, {}), _extract_top_vocab_basis=torch.zeros(0, 32)).items():
+                stack.enter_context(patch.object(compiler, name, return_value=result))
+            stack.enter_context(patch('transformers.utils.cached_file', return_value='fixture/config.json'))
+            transport = stack.enter_context(patch.object(compiler, 'fit_laminar_transport_basis', side_effect=RuntimeError('transport input')))
+            with self.assertRaisesRegex(RuntimeError, 'transport input'):
+                compiler._run_v6_pipeline(SimpleNamespace(tag='9b', model=model_id, captures=None, out_root=Path('.'), plan_source='embedded'))
+        sequences = transport.call_args.args[3]
+        paths = list(wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire.POST_THINK_WIRE_STYLE))[:4]
+        different = False
+        for seq, (chat, labels, _) in zip(sequences, paths, strict=True):
+            chat += wire.router_turn_open_prefill(wire.POST_THINK_WIRE_STYLE, cold=not labels)
+            self.assertEqual(seq, _token_schedule(tokenizer, chat, fixture='transport')[0][-256:])
+            different |= seq != tokenizer.encode(chat, add_special_tokens=False)[-256:]
+        self.assertTrue(different)
+
+    def test_relational_fit_rows_follow_forwarded_ids(self):
+        tokenizer = fixture_tokenizer()
+        tokenizer.add_tokens([']\n', ';\n', 'SELECT', 'CREATE TABLE', 'INTEGER', ' JOIN', '</tool_response>'])
+        width = 40
+        probe = nn.Module()
+        mlp = nn.Identity()
+        mlp.down_proj = nn.Linear(width, width)
+        attn = SimpleNamespace(q_proj=nn.Linear(width, 256), k_proj=nn.Linear(width, 256), v_proj=nn.Linear(width, 256),
+                               o_proj=nn.Linear(256, width), q_norm=nn.LayerNorm(256), k_norm=nn.LayerNorm(256))
+        probe.mlp, probe.layers = mlp, [SimpleNamespace(mlp=mlp), SimpleNamespace(self_attn=attn, input_layernorm=None)]
+        probe.config = SimpleNamespace(partial_rotary_factor=.25)
+        calls = []
+        def forward(input_ids, use_cache):
+            calls.append(input_ids[0].tolist())
+            hidden = torch.zeros(1, input_ids.size(1), width)
+            hidden[0, :, 0], hidden[0, :, 1] = input_ids[0], torch.arange(input_ids.size(1))
+            return mlp(hidden)
+        probe.forward = forward
+        schema = wire.CAL_JOIN_SYNTH_SCHEMAS[0]
+        style = wire.POST_THINK_WIRE_STYLE
+        join, ddl = wire.machine2_wire(schema, wire_style=style)
+        single, _ = wire.machine2_wire(schema, join=False, wire_style=style)
+        expected, spans = _token_schedule(tokenizer, join, fixture='JOIN', allow_completed_turn=True)
+        single_ids = _token_schedule(tokenizer, single, fixture='single', allow_completed_turn=True)[0]
+        self.assertNotEqual(expected, tokenizer.encode(join, add_special_tokens=False))
+        ends = list(accumulate(len(tokenizer.decode([token], clean_up_tokenization_spaces=False)) for token in expected))
+        def token_at(char):
+            return bisect_right(ends, char)
+        child_start = token_at(ddl[0])
+        payload = next(span for span in spans if span.bank == 'ModePayload:Read')
+        semi = expected.index(tokenizer.encode(';', add_special_tokens=False)[0], payload.start)
+        for module, fn, solver, extras in [(machine2, machine2.compile_machine2_nope_relational_join_bus, 'solve_fisher_reverse_bias_slot_pair', {}),
+                (compiler, compiler.harvest_and_compile_full_select_relational_bridge, 'compile_rank_r_nope_relational_bridge', dict(rank_r=1, full_select_from_pos0=True))]:
+            guard = {}
+            calls.clear()
+            with self.subTest(module=module.__name__), ExitStack() as stack:
+                stack.enter_context(patch.object(module, 'CAL_JOIN_SYNTH_SCHEMAS', (schema,)))
+                stack.enter_context(patch.object(module, 'CartridgeBankMounter'))
+                stack.enter_context(patch.object(module, '_extract_top_vocab_basis', return_value=torch.zeros(0, width)))
+                if module is machine2:
+                    stack.enter_context(patch.object(module, '_get_norm_multiplier', side_effect=lambda norm, dim, *args, **kw: torch.ones(dim)))
+                    stack.enter_context(patch.object(module, '_get_unembedding_and_final_norm', return_value=(torch.zeros(len(tokenizer), width), torch.ones(width))))
+                fit = stack.enter_context(patch.object(module, solver, side_effect=RuntimeError('end capture')))
+                with self.assertRaisesRegex(RuntimeError, 'end capture'):
+                    fn({}, {}, {'banks': {}}, target_layer=1, model=probe, tokenizer=tokenizer, guard_rows=guard, wire_style=style, **extras)
+                self.assertEqual(calls, [expected, expected, single_ids])
+                off_ddl = set(guard['negative_rows.Prefill:ToolObs.0'][:, 1].tolist())
+                self.assertIn(child_start - 1, off_ddl)
+                self.assertNotIn(child_start, off_ddl)
+                if module is compiler:
+                    self.assertEqual(guard['negative_rows.ModePayload:Read.0'][0, :2].tolist(), [expected[semi], semi])
+                    child_dot = join.index(schema[1] + '.', join.rindex('SELECT ')) + len(schema[1])
+                    self.assertEqual(int(fit.call_args.args[2][0].x_qry_pos[1]), token_at(child_dot))
+                else:
+                    self.assertEqual(fit.call_args.args[0][0, :2].tolist(), [expected[child_start], child_start])
+                    negatives = guard['negative_rows.ModePayload:Read.0']
+                    self.assertIn([expected[semi], semi], negatives[:, :2].tolist())
+
     def test_build_orient_ablation_slices_isolates_aux_machine1_and_eyelid_without_touching_core_router(self) -> None:
         d = 8
         manifest = {
@@ -110,6 +200,8 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             self.assertIsNone(result['static_manifest'].get('header'))
         with self.assertRaisesRegex(ValueError, 'supplemental.*18'):
             fuse_v6_manifest_two_tier(manifest, tensors, row_banks)
+        with self.assertRaisesRegex(ValueError, 'no on-bank rows for ModePayload:Read on layer 18'):
+            fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {'18': (supp_banks[:5], x_supp_18[:5])})
         self.assertLessEqual(fused["max_cross_bank_leak_l2_f32"], 0.03)
         self.assertLessEqual(fused["max_bisimulation_error_l2_bf16"], 0.08)
         # Verify disjoint slot packing on layer 18 and layer 22
@@ -131,7 +223,8 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertEqual(cfg_post["d_model"], 4096)
 
         tokenizer = fixture_tokenizer()
-        tokenizer.add_tokens([']\n', ';\n', '\n[MODE:', '<tool_response>', '</tool_response>'])
+        tokenizer.add_tokens([']\n', ';\n', '\n[MODE:', '<tool_response>', '</tool_response>', '<|im_start|>user\nJoin ', 'SELECT'])
+        user_token, read_token = tokenizer.convert_tokens_to_ids(['<|im_start|>user\nJoin ', 'SELECT'])
         d = 8
 
         class _SuppMlp(nn.Module):
@@ -172,6 +265,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
                         h = h.clone()
                         h[..., 0] = input_ids / 65536.
                         h[..., 1], h[..., 2] = observed, oriented
+                        h[..., 3] = (input_ids == user_token) | (input_ids == read_token)
                     h = blk(h)
                 out_h = h[:, -logits_to_keep:, :] if logits_to_keep is not None else h
                 if use_cache:
@@ -219,6 +313,15 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             expected_prefix.extend([(len(observations), 3 * len(encode('\n[MODE: PROBE]')) + len(encode('\n[MODE: READ]')))] * len(read_ids))
         self.assertEqual(captured_ids('Prefill:ToolObs'), expected_obs)
         self.assertEqual(captured_ids('ModePayload:Read'), expected_reads)
+        self.assertEqual(captured_ids('Prefill:User').count(user_token), 3)
+        self.assertEqual(captured_ids('ModePayload:Read').count(read_token), 3)
+        collision = act_26[:, 3:4]
+        unit = dict(slot_lo=16, slot_hi=17, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        read_manifest = dict(base_intermediate_size=16, widened_slots=2, banks={'ModePayload:Read': {'26': [unit]}})
+        nonuser = [index for index, label in enumerate(labels_26) if label != 'Prefill:User']
+        compiler.fuse_banks_into_static_manifest(read_manifest, {'activations.26': collision[nonuser]}, [labels_26[index] for index in nonuser])
+        with self.assertRaisesRegex(ValueError, 'Cross-bank f32 leak|Deployed bf16 bisimulation error'):
+            compiler.fuse_banks_into_static_manifest(read_manifest, {'activations.26': collision}, labels_26)
         close = encode('\n</sql>')[-1:] + encode('<|im_end|>\n')
         base = captured_ids('Base')
         self.assertEqual(sum(base[index:index + len(close)] == close for index in range(len(base))), 3)

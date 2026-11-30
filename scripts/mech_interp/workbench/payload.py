@@ -129,16 +129,21 @@ def compute_payload_and_plan_cursor_silence(
                 n_int_only = [r for r in n_rows_ob if r not in s0_exclude]
                 if n_int_only:
                     n_rows_ob = n_int_only
-            pg, ng, am, wm = _eval_pair(p_rows, n_rows_ob, grp_ents)
-            audit_rows.append({
-                "id": oid_str,
-                "bank": bname,
-                "status": "compiled",
-                "pos_gate_min": pg,
-                "interior_neg_gate_max": ng,
-                "interior_act_max": am,
-                "interior_write_l2_max": wm,
-            })
+            by_offset = {}
+            for ent in grp_ents:
+                by_offset.setdefault(ent.get('cursor_offset'), []).append(ent)
+            for offset, entries in by_offset.items():
+                pg, ng, am, wm = _eval_pair(p_rows, n_rows_ob, entries)
+                audit_rows.append({
+                    "id": oid_str,
+                    "bank": bname,
+                    "cursor_offset": offset,
+                    "status": "compiled",
+                    "pos_gate_min": pg,
+                    "interior_neg_gate_max": ng,
+                    "interior_act_max": am,
+                    "interior_write_l2_max": wm,
+                })
 
     # Audit unclaimed step-0 / Result pos=2 bank entries via capture_row_banks runs
     has_result_diode = False

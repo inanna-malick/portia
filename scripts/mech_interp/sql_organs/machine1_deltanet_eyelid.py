@@ -498,7 +498,7 @@ def _validate_sql_close(body, fixture):
         raise Machine1ReplayError(f'{fixture}: SQL close missing outside literals or premature route delimiter')
 
 
-def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cursor_bank=None):
+def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cursor_bank=None, offsets=None):
     """Encode each Rust calibration literal separately; collapse only same-bank steps."""
     spans = _segment_wire_text_into_spans(chat, cursor_bank=cursor_bank or 'OrientTrunk')
     if not spans or spans[0].span_role != 'user_prompt':
@@ -506,12 +506,31 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
     if ''.join(span.text for span in spans) != chat:
         raise Machine1ReplayError(f'{fixture}: span segmentation changed the wire')
     ids, schedule = [], []
-    def exact(literal, tokens):
+    chunk_start = 0
+    def exact(literal, tokens, edges=None):
+        nonlocal chunk_start
         if not tokens or tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != literal:
             raise Machine1ReplayError(f'{fixture}: empty or lossy replay encoding for {literal[:80]!r}')
+        if offsets is not None:
+            if len(edges) != len(tokens) or not chat.startswith(literal, chunk_start):
+                raise Machine1ReplayError(f'{fixture}: misaligned chunk at character {chunk_start}')
+            offsets.extend((chunk_start + lo, chunk_start + hi) for lo, hi in edges)
+            chunk_start += len(literal)
         return tokens
     def encode(literal):
+        if offsets is not None:
+            return exact(literal, *encoded_offsets(tokenizer, literal))
         return exact(literal, tokenizer.encode(literal, add_special_tokens=False))
+    def header(mode):
+        try:
+            tokens = resolve_qwen35_header(tokenizer, mode)
+        except ValueError as error:
+            raise Machine1ReplayError(f'{fixture}: {error}') from error
+        if offsets is not None:
+            for token in tokens:
+                piece = tokenizer.decode([token], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                exact(piece, [token], [(0, len(piece))])
+        return tokens
     def append(span, tokens, marker=None, *, sample_start=0, sample_stop=None):
         start = len(ids)
         if not tokens or marker is not None and not 0 <= marker < len(tokens):
@@ -527,7 +546,6 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
     post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING} {mode.upper()}]': mode for mode in route_tags}
     sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
     mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
-    cursor_tokens = encode(TURN_OPEN_PREFILL)
     def suffix_start(literal, suffix):
         _, offsets = encoded_offsets(tokenizer, literal)
         return sum(lo < len(literal) - len(suffix) for lo, _ in offsets)
@@ -536,7 +554,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
         open_body = encode(opener) + encode(body)
         close_literal = f'\n</{tag}>'
         close_ids, edges = encoded_offsets(tokenizer, close_literal)
-        exact(close_literal, close_ids)
+        exact(close_literal, close_ids, edges)
         append(payload, open_body + close_ids[:-1], sample_start=suffix_start(opener, f'\n<{tag}>\n'),
                sample_stop=len(open_body) + sum(hi <= 1 for _, hi in edges[:-1]))
         append(close, close_ids[-1:] + encode(suffix))
@@ -569,11 +587,8 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                     close.text != sql_close[1:] + suffix):
                 raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
             _validate_sql_close(body, fixture)
-            try:
-                header_ids = resolve_qwen35_header(tokenizer, mode)
-            except ValueError as error:
-                raise Machine1ReplayError(f'{fixture}: {error}') from error
-            append(span, cursor_tokens + header_ids, len(cursor_tokens) - 1, sample_start=cursor_start)
+            cursor_tokens = encode(TURN_OPEN_PREFILL)
+            append(span, cursor_tokens + header(mode), len(cursor_tokens) - 1, sample_start=cursor_start)
             append(plan, encode('\nPlan:') + encode(plan_body))
             append_payload(payload, close, sql_open, body, 'sql')
             index += len(turn)
@@ -611,13 +626,11 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
             if payload.requested_bank != f'ModePayload:{mode}' or not payload.text.startswith(opener):
                 raise Machine1ReplayError(f'{fixture}: mismatched {mode} payload at {char}')
             body = payload.text[len(opener):]
-            try:
-                header_ids = resolve_qwen35_header(tokenizer, mode)
-            except ValueError as error:
-                raise Machine1ReplayError(f'{fixture}: {error}') from error
             append(span, think_ids)
-            append(orient_sp, post_cursor_ids + header_ids, len(post_cursor_ids) - 1)
+            append(orient_sp, post_cursor_ids + header(mode), len(post_cursor_ids) - 1)
             if partial:
+                if f'\n</{tag}>' in body or '<|im_end|>' in body:
+                    raise Machine1ReplayError(f'{fixture}: route close requires the complete ChatML turn suffix')
                 append(payload, encode(opener) + (encode(body) if body else []))
             else:
                 close = turn[-1]
@@ -633,6 +646,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
             char += sum(len(part.text) for part in turn)
             continue
         if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
+            cursor_tokens = encode(TURN_OPEN_PREFILL)
             append(span, cursor_tokens, len(cursor_tokens) - 1, sample_start=cursor_start)
         elif span.span_role in ('user_prompt', 'ancestor_room'):
             append(span, encode(span.text))
@@ -653,14 +667,25 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                 marker = at_char(edges, size - len(OBS_CLOSE) + 1, f'observation close at tool_obs[{index}]', fixture)
             except ValueError as error:
                 raise Machine1ReplayError(str(error)) from error
-            append(span, exact(span.text, tokens), marker)
+            append(span, exact(span.text, tokens, edges), marker)
         else:
             raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
         char += len(span.text)
         index += 1
     if not previous_user and spans[-1].span_role != 'cursor' and not allow_completed_turn:
         raise Machine1ReplayError(f'{fixture}: calibration history must end on a user role before the cursor')
+    if offsets is not None and (len(offsets) != len(ids) or chunk_start != len(chat)):
+        raise Machine1ReplayError(f'{fixture}: offsets do not cover the scheduled wire')
     return ids, schedule
+
+
+def encode_probe_wire(tokenizer, chat, *, wire_style, fixture, with_offsets=False):
+    """PostThinkDirect probes use calibration request boundaries for IDs and character anchors alike."""
+    if wire_style == PRE_THINK_WIRE_STYLE:
+        return encoded_offsets(tokenizer, chat) if with_offsets else (tokenizer.encode(chat, add_special_tokens=False), None)
+    offsets = [] if with_offsets else None
+    ids, _ = _token_schedule(tokenizer, chat, fixture=fixture, allow_completed_turn=True, offsets=offsets)
+    return ids, offsets
 
 
 def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=None):

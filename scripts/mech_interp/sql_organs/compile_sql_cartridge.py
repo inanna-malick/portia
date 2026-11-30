@@ -43,7 +43,7 @@ from .diagnostics_and_rails import (
     _sync_manifest_guard_header, assess_rails, calibration_audit, freeze_plan,
     render_v5_card, v5_shadow, v5_silence,
 )
-from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
+from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, encode_probe_wire, recapture_machine1_grazing
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
 from .wire_templates import (
     POST_THINK_WIRE_STYLE,
@@ -258,7 +258,8 @@ def _compile_rungs(args, rungs):
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style, cold=True), add_special_tokens=False)
+    ids, _ = encode_probe_wire(tokenizer, '<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style, cold=True),
+                               wire_style=wire_style, fixture='v5 guard')
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
