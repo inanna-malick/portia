@@ -411,6 +411,52 @@ fn aggregate_receipts(reads: Reads<'_>, names: &[&str]) -> Vec<(String, WireVisi
     operands
 }
 
+/// A complete zero count on the scoped population entails the empty relation.
+/// Keep the original FROM and WHERE, and replay that count on every mutant,
+/// including worlds where a previously settled bill becomes an open balance.
+fn empty_from_count(
+    db: &SqlxMultiDbBackend,
+    turn: &CausalTurn,
+    reads: Reads<'_>,
+    reference: &Query,
+) -> Result<bool> {
+    let mut counted = reference.clone();
+    let SetExpr::Select(s) = counted.body.as_mut() else {
+        return Ok(false);
+    };
+    if s.projection.is_empty()
+        || !s.projection.iter().all(|item| {
+            matches!(
+                expression(item),
+                Some(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            )
+        })
+        || s.distinct.is_some()
+        || s.having.is_some()
+        || counted.limit.is_some()
+        || counted.offset.is_some()
+        || counted.fetch.is_some()
+        || !matches!(&s.group_by, GroupByExpr::Expressions(groups, _) if groups.is_empty())
+    {
+        return Ok(false);
+    }
+    let counts = aggregate_receipts(reads, &["COUNT"]);
+    let zero = portia_sql::SqlScalar::Int(0);
+    let observed: Vec<_> = counts.iter()
+        .filter(|(_, p)| matches!(p.relation.rows.as_slice(), [row] if matches!(row.as_slice(), [n] if n.key_eq(&zero))))
+        .map(|(sql, page)| (sql.as_str(), page)).collect();
+    if observed.is_empty() {
+        return Ok(false);
+    }
+    let projection = parse("SELECT COUNT(*)").expect("static COUNT projection");
+    s.projection = select(&projection)
+        .expect("static SELECT")
+        .projection
+        .clone();
+    counted.order_by = None;
+    observed_query(db, turn, &observed, &counted.to_string(), None)
+}
+
 /// Inputs are authenticated wire pages retained in the ledger's current epoch.
 /// Only read SQL already observed by the agent is compared with the declared physical fact.
 pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
@@ -423,9 +469,12 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     if observed_query(db, turn, reads, &reference, None)? {
         return Ok(true);
     }
-    let Some(syntax) = parse(&reference) else { return Ok(false) };
+    let Some(syntax) = parse(&reference) else {
+        return Ok(false);
+    };
     let Some([total, count, population]) = mean_components(&syntax) else {
-        return join::observed(db, turn, reads, &syntax);
+        return Ok(empty_from_count(db, turn, reads, &syntax)?
+            || join::observed(db, turn, reads, &syntax)?);
     };
     let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
     let counts = aggregate_receipts(reads, &["COUNT"]);

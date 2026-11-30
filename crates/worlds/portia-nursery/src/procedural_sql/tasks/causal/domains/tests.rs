@@ -673,6 +673,37 @@ fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_
 }
 
 #[test]
+fn empty_unpaid_population_licenses_the_proposal_after_inspection() -> anyhow::Result<()> {
+    for episode_index in [11, 23] {
+        let tree = tree::BranchTreeConfig { episode_index, ..Default::default() }.materialize();
+        let b = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational().unwrap());
+        let [workspace, key, slug, ..] = b.account;
+        let [bill, _, amount, paid] = b.bill;
+        let scope = format!("FROM {bill} i JOIN {workspace} w ON w.{key}=i.{key} WHERE w.{slug}='{}' AND i.{paid} IS NULL AND i.{amount}>0", b.name);
+        for (query, valid) in [
+            (format!("SELECT COUNT(*) AS open_count,COALESCE(SUM(i.{amount}),0) AS balance {scope}"), true),
+            (format!("SELECT COUNT(*) {scope} AND 1=0"), false),
+            (format!("SELECT COUNT(*) {}",scope.replace(&b.name,&format!("Peer {}",b.name))), false),
+            (format!("SELECT COUNT(i.{paid}) {scope}"), false),
+            (format!("SELECT 0 AS open_count {scope}"), false),
+        ] {
+            let mut attempt = tree.clone();
+            let node = &mut attempt.nodes[1];
+            let debt = &node.scenario.as_ref().unwrap().evidence_sql[1];
+            let step = node.reference_steps.iter_mut().find(|s| &s.payload == debt).unwrap();
+            step.payload = query.clone();
+            let replay = replay_lineage_on_live_driver(&attempt, 1)?;
+            let grade = evaluate_node_submission(&tree.world,&tree.nodes[1],NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps), pre_sqlite_path: None, post_sqlite_path: None,
+            });
+            assert_eq!(grade.is_perfect(),valid,"{query}: {grade:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_executable() {
     for partition in WorldPartition::ALL {
         for twin in [false, true] {
