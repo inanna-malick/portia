@@ -26,18 +26,39 @@ impl EventColumns {
         sql: &str,
         width: usize,
         ledger: &super::SessionEpistemicLedger<'_>,
+        witnesses: &[super::BoundWitness],
     ) -> anyhow::Result<Self> {
         if width < 2 {
             return Ok(Self::Ordinary);
         }
         let tables = super::read_tables(db, [sql]).map_err(anyhow::Error::msg)?;
+        let guards = witnesses
+            .iter()
+            .filter_map(|w| match w {
+                super::BoundWitness::EventRows {
+                    negative_coverage: Some((sql, _, _)),
+                    ..
+                } => super::covered_slice::parsed(sql),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let frontiers = guards
+            .iter()
+            .filter_map(|q| super::covered_slice::frontier_field(q))
+            .collect::<Vec<_>>();
         let mut physical = vec![false; width];
         for table in tables {
             for (slot, origin) in physical
                 .iter_mut()
                 .zip(portia_sql::projected_origins(db, sql, &table)?)
             {
-                *slot |= origin.is_some();
+                // A certified frontier is itself a claimed value. Its physical column
+                // identifies its role; only a scoped counterfactual verifies its value.
+                *slot |= origin.is_some_and(|column| {
+                    !frontiers.iter().any(|(source, field)| {
+                        source.eq_ignore_ascii_case(&table) && field.eq_ignore_ascii_case(&column)
+                    })
+                });
             }
         }
         if physical.iter().filter(|direct| !**direct).count() > 1 {
@@ -89,7 +110,10 @@ fn probe_pair(
                 && function.filter.is_none()
                 && matches!(&function.args, FunctionArguments::List(args)
                     if args.duplicate_treatment.is_none() && args.clauses.is_empty()
-                    && matches!(args.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]))
+                    && matches!(args.args.as_slice(), [FunctionArg::Unnamed(
+                        FunctionArgExpr::Wildcard | FunctionArgExpr::Expr(Expr::Identifier(_)
+                            | Expr::CompoundIdentifier(_) | Expr::Value(Value::Number(_, _)
+                            | Value::SingleQuotedString(_) | Value::Boolean(_))))]))
             {
                 found = true;
                 let literal = |k: usize| Expr::Value(Value::Number(k.to_string(), false));

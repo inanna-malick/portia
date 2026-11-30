@@ -581,7 +581,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         event_columns: if matches!(&turn.read_obligation, ReadObligation::Threshold {
             comparison: ThresholdComparison::AtLeast, target: 1, ..
         }) && witnesses.iter().any(|w| matches!(w, BoundWitness::EventRows { .. })) {
-            event_rows::EventColumns::inspect(db, receipt.sql, receipt.page.relation.columns.len(), ledger)?
+            event_rows::EventColumns::inspect(db, receipt.sql, receipt.page.relation.columns.len(), ledger, witnesses)?
         } else { Default::default() },
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
         exact_projection: Default::default(),
