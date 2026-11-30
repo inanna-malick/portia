@@ -18,6 +18,7 @@ pub(crate) struct Tracer {
     pub tag: u32,
     prefix: &'static str,
     hidden_upper: bool,
+    pub wait_for_dispatch_close: bool,
 }
 
 impl Tracer {
@@ -57,6 +58,9 @@ impl Tracer {
             // Adjacent seeds select distinct hidden histories of exactly the same public site.
             tag: tag_base + ((seed >> 1) % 90_000) as u32,
             hidden_upper: seed & 1 != 0,
+            // One full cycle preserves both the site and the closing event. Use the
+            // next digit for the operator's reporting preference in both partitions.
+            wait_for_dispatch_close: (seed / 180_000) & 1 != 0,
             prefix,
         }
     }
