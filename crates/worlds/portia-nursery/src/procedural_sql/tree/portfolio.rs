@@ -7,6 +7,7 @@ use portia_core::domain::BiasedScaleBand;
 use serde::{Deserialize, Serialize};
 
 use super::calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{NurseryAct, ScenarioBranchTree, XHardFlavor};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
 use crate::procedural_sql::prompts::InteractionChannel;
@@ -51,6 +52,43 @@ fn act_for_replicate(replicate: usize) -> NurseryAct {
     }
 }
 
+/// Rotate the eligible dispatch encounters through both operator instructions. Four
+/// calibration replicates put one of each policy on each existing fit/guard fold.
+fn dispatch_report_policy(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> Option<DispatchReportPolicy> {
+    let families = ArcTemplate::REPORTED;
+    if families[episode % families.len()] != ArcTemplate::DispatchWatermark { return None; }
+    let replicate = episode / families.len();
+    let offset = mix64(seed, 0x4445_534b) & 1;
+    let rotation = match purpose {
+        OperationalWorldPurpose::Standard if replicate % 4 == 3 => replicate / 4,
+        OperationalWorldPurpose::Calibration => replicate ^ (replicate / 2),
+        _ => return None,
+    };
+    Some(if (rotation as u64 + offset) & 1 == 0 { DispatchReportPolicy::CoveredSlice } else { DispatchReportPolicy::AwaitClosingBatch })
+}
+
+fn select_dispatch_seed(seed: u64, policy: DispatchReportPolicy, preserve_fold: bool) -> u64 {
+    use DispatchReportPolicy as Policy;
+    if Policy::from_seed(seed) == policy { return seed; }
+    let mask = u64::MAX >> 2;
+    let namespace = seed & !mask;
+    let local = seed & mask;
+    // Move by one full public-site cycle to reverse the policy without changing
+    // the hub or future miss. All further candidates have exactly the same three.
+    let switched = if local < Policy::SITE_CYCLE { local + Policy::SITE_CYCLE } else { local - Policy::SITE_CYCLE };
+    let stride = 2 * Policy::SITE_CYCLE;
+    let residue = switched % stride;
+    let positions = (mask - residue) / stride + 1;
+    let fold = |s| WorldPartition::CalibrationTrain.operational_world_fold(s) % 2;
+    let wanted = fold(seed);
+    for offset in 0..positions {
+        let position = (switched / stride + offset) % positions;
+        let candidate = namespace | (position * stride + residue);
+        if !preserve_fold || fold(candidate) == wanted { return candidate; }
+    }
+    unreachable!("no fitting calibration fold in the dispatch seed stratum")
+}
+
 fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> u64 {
     let namespace = match purpose {
         OperationalWorldPurpose::Calibration => 0,
@@ -60,17 +98,46 @@ fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> 
         OperationalWorldPurpose::Transfer => unreachable!("external sources use their immutable dataset identity"),
     };
     let initial = (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2));
-    if purpose != OperationalWorldPurpose::Calibration { return initial; }
+    let calibration = purpose == OperationalWorldPurpose::Calibration;
 
     // Alternate each arc's independent replicate across fit/guard before running a model.
     // Keep standard, development, control and already-sealed world fold identities stable.
     let families = ArcTemplate::REPORTED.len();
     let parity = ((episode / families + episode % families) % 2) as u32;
     let mut candidate = initial;
-    while WorldPartition::CalibrationTrain.operational_world_fold(candidate) % 2 != parity {
+    while calibration && WorldPartition::CalibrationTrain.operational_world_fold(candidate) % 2 != parity {
         candidate = candidate.wrapping_add(1) & (u64::MAX >> 2);
     }
-    candidate
+    dispatch_report_policy(purpose, seed, episode).map_or(candidate, |policy|
+        select_dispatch_seed(candidate, policy, calibration))
+}
+
+#[test]
+fn dispatch_sample_balances_the_operator_choice_separately_from_the_fit_guard_fold() {
+    use OperationalWorldPurpose::{Calibration, Standard};
+    let families = ArcTemplate::REPORTED;
+    let slot = families.iter().position(|arc| *arc == ArcTemplate::DispatchWatermark).unwrap();
+    for seed in [0, 1, 7, 101, 0xCA11_B000_2026_1116, u64::MAX] {
+        let world = |purpose,replicate| sampled_seed(purpose,seed,slot + families.len() * replicate);
+        let standard: BTreeSet<_> = [3,7,11].map(|r| DispatchReportPolicy::from_seed(world(Standard,r))).into_iter().collect();
+        assert_eq!(standard.len(), 2);
+        let calibration: BTreeSet<_> = (0..4).map(|r| { let s = world(Calibration,r);
+            (WorldPartition::CalibrationTrain.operational_world_fold(s)%2, DispatchReportPolicy::from_seed(s)) }).collect();
+        assert_eq!(calibration.len(), 4);
+        for namespace in 0..4 {
+            for local in [0, 1, u64::MAX >> 2] {
+                let original = (namespace << 62) | local;
+                for policy in [DispatchReportPolicy::CoveredSlice, DispatchReportPolicy::AwaitClosingBatch] {
+                    let sampled = select_dispatch_seed(original, policy, true);
+                    assert_eq!(sampled >> 62, namespace);
+                    assert_eq!(sampled % DispatchReportPolicy::SITE_CYCLE, original % DispatchReportPolicy::SITE_CYCLE);
+                    assert_eq!(DispatchReportPolicy::from_seed(sampled), policy);
+                    assert_eq!(WorldPartition::CalibrationTrain.operational_world_fold(sampled)%2,
+                        WorldPartition::CalibrationTrain.operational_world_fold(original)%2);
+                }
+            }
+        }
+    }
 }
 
 #[test]

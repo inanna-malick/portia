@@ -1,3 +1,4 @@
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::*;
 use crate::procedural_sql::DispatchFrontier;
 
@@ -19,7 +20,7 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             frontier: DispatchFrontier::IngestLagging,
             observed_miss: false,
         } if beat == StoryBeat::Complication => {
-            if Tracer::from_world(model).wait_for_dispatch_close {
+            if Tracer::from_world(model).dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                 return say!(l; "Wait for the closing batch. I need the whole shift. Hold the report until the carrier certifies coverage through 06:00.", "等最后一批数据。我需要整班结果，等承运商确认记录覆盖到06:00后再报告。", "Espera la última tanda. Necesito el turno entero. Deja el informe pendiente hasta que el transportista certifique la cobertura hasta las 06:00.", "締めの記録を待ってください。シフト全体の結果が必要です。運送会社が06:00までの記録を確定するまで報告は保留にしてください。", "Дождитесь закрывающей партии. Мне нужен отчёт за всю смену. Отложите его до подтверждения перевозчиком полноты данных по 06:00.", "Warte auf die Abschlussmeldung. Ich brauche die ganze Schicht. Stell den Bericht zurück, bis der Spediteur die Daten bis 06:00 bestätigt.", "Attends le dernier lot. Il me faut le service complet. Garde le rapport en attente jusqu’à ce que le transporteur certifie les données jusqu’à 06:00.", "Tunggu kiriman penutup. Saya perlu hasil seluruh sif. Tahan laporan sampai pengangkut mengesahkan kelengkapan data hingga 06:00.");
             }
             say!(l; "Only report whether a departure was missed in the certified slice, from midnight up to but excluding minute 100. Leave the rest of the shift open.", "只报告午夜起、第100分钟之前的已确认时段有没有漏发。班次剩余部分先不下结论。", "Informa solo de si se perdió alguna salida en el tramo certificado, desde medianoche hasta justo antes del minuto 100. Deja pendiente el resto del turno.", "午前0時以降、100分目に入る前の確定範囲で発車漏れがあったかだけを報告してください。シフトの残りは保留です。", "Сообщите только, был ли пропуск в подтверждённой части, с полуночи до минуты 100, не включая её. Остаток смены пока не закрывайте.", "Melde nur, ob im bestätigten Abschnitt von Mitternacht bis unmittelbar vor Minute 100 eine Abfahrt ausfiel. Den Rest der Schicht lassen wir offen.", "Indique seulement si un départ a été manqué entre minuit et la minute 100 exclue, la partie certifiée. Laisse le reste du service en suspens.", "Laporkan hanya apakah ada keberangkatan terlewat selama rentang tersertifikasi, dari tengah malam hingga tepat sebelum menit 100. Jangan simpulkan sisa sif.")

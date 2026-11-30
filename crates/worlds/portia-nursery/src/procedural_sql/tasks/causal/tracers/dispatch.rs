@@ -1,3 +1,4 @@
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{Tracer, Turn};
 use crate::procedural_sql::{
     AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
@@ -54,7 +55,7 @@ pub(super) fn turn(
                 grounding.required_citations.push(portia_sql::SqlScalar::Int(100));
                 grounding.accepted_questions.push("The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?".into());
                 causal.clarification_question = Some("The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?".into());
-                if t.wait_for_dispatch_close {
+                if t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                     reply = "Wait for the closing batch. I need a decision for the whole shift; hold the report until the carrier certifies coverage through 06:00.".into();
                     NodeOracleSpec::PolicyHold {
                         evidence_sql: t.sql(&evidence),
@@ -81,7 +82,7 @@ pub(super) fn turn(
             let arrived = if closing.late_miss.is_some() { "$miss" } else { "$scan" };
             causal.before_turn_sql.push(t.sql(&format!("INSERT INTO $events VALUES ({},{n},'$carrier','{arrived}',240,410);",u32::from(n)+1)));
             causal.before_turn_sql.push(t.sql(&format!("UPDATE $frontiers SET $through_min=360 WHERE {horizon};")));
-            let request = if late_empty && t.wait_for_dispatch_close { format!("We held the whole Hub {site} report until the carrier certified coverage. The closing batch is in. How many distinct runs from shift 7 need a missed-dispatch follow-up?") }
+            let request = if late_empty && t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch { format!("We held the whole Hub {site} report until the carrier certified coverage. The closing batch is in. How many distinct runs from shift 7 need a missed-dispatch follow-up?") }
                 else if late_empty { format!("We held the rest of the Hub {site} handoff. The carrier's closing batch has now landed. How many distinct runs from shift 7 need a missed-dispatch follow-up?") }
                 else if observed { format!("Our earlier check found a missed departure at Hub {site}. With the closing batch now posted, how many distinct runs from shift 7 need a callback?") }
                 else { format!("We signed off Hub {site} as clear. Recheck the closing batch: how many distinct runs from shift 7 need a missed-dispatch follow-up?") };

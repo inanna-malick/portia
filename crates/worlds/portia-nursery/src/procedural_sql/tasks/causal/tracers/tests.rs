@@ -272,7 +272,7 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
         for wait in [false, true] {
             for late_miss in [false, true] {
                 let seed = 62 + u64::from(late_miss) + u64::from(wait) * 180_000;
-                let state = CausalWorldState { projection: lag, operational_rows: 21.try_into().unwrap() };
+                let state = CausalWorldState { disturbances: Default::default(), projection: lag, operational_rows: 21.try_into().unwrap() };
                 let world = ProceduralSqlWorld::try_from_causal(partition, seed, state).unwrap();
                 let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
                 let node = &tree.nodes[1];
