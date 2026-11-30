@@ -1,18 +1,9 @@
-//! Scoped game-world actor, connection, floor-relic (`relics.rs`), and unified modifier types
-//! + composable `proptest` combinators (`< 570` LOC; turn-level hazards live in `turn_hazards.rs`).
+//! Session metadata carried by authored scenarios and archived banks.
 
-mod relics;
-
-pub use relics::*;
-
-use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
-
-use super::acts::{NurseryAct, XHardFlavor};
-use super::turn_hazards::TurnHazardCard;
-use super::{draw_strategy, seeded_test_runner};
-pub use crate::partition::InteractionChannel;
-use crate::partition::ScenarioLanguage;
+use crate::partition::{InteractionChannel, ScenarioLanguage};
+use super::{FloorRelic, TurnHazardCard};
+use crate::procedural_sql::tree::{NurseryAct, XHardFlavor};
 
 /// Whether the human user knows raw SQL table/column identifiers in a conversation session.
 #[derive(
@@ -139,29 +130,6 @@ impl PersonaCard {
         }
     }
 
-    #[must_use]
-    pub fn sample(seed: u64) -> Self {
-        let mut runner = seeded_test_runner(seed ^ 0x9E25_04A1);
-        draw_strategy(&mut runner, arb_persona_card())
-    }
-
-    #[must_use]
-    pub fn sample_for_language(language: ScenarioLanguage, seed: u64) -> Self {
-        let mut runner = seeded_test_runner(seed ^ 0x9E25_04A1);
-        draw_strategy(&mut runner, arb_persona_card_for_language(language))
-    }
-}
-
-pub fn arb_persona_card() -> impl Strategy<Value = PersonaCard> {
-    prop::sample::select(PersonaCard::ALL.to_vec())
-}
-
-pub fn arb_persona_card_for_language(language: ScenarioLanguage) -> BoxedStrategy<PersonaCard> {
-    let pool: Vec<PersonaCard> = PersonaCard::ALL
-        .into_iter()
-        .filter(|c| c.is_compatible_with_language(language))
-        .collect();
-    prop::sample::select(pool).boxed()
 }
 
 /// Persistent user device, communication medium, or register carried invariant across every turn
@@ -345,116 +313,6 @@ impl ActorChannelCard {
     }
 }
 
-fn dedup_non_conflicting_actor_traits(raw: Vec<ActorChannelCard>) -> Vec<ActorChannelCard> {
-    let mut out: Vec<ActorChannelCard> = Vec::with_capacity(raw.len());
-    for card in raw {
-        if !out.iter().any(|&prev| prev == card || prev.conflicts_with(card)) {
-            out.push(card);
-        }
-    }
-    out
-}
-
-/// Balanced session-persistent [`ActorChannelCard`] draw keeping every actor card `<= 30%` in `XHard`,
-/// preserving `~35-40%` plain / `MAIN_POOL` sessions in `XHard`, and inhabiting all `MAIN_POOL` traits in `MainGame`.
-pub fn arb_actor_traits_for_session(
-    act: NurseryAct,
-    language: ScenarioLanguage,
-) -> BoxedStrategy<Vec<ActorChannelCard>> {
-    match act {
-        NurseryAct::EarlyGame => {
-            let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
-                .into_iter()
-                .filter(|c| c.is_compatible_with_language(language))
-                .collect();
-            prop::sample::subsequence(pool, 0..=1)
-                .prop_map(dedup_non_conflicting_actor_traits)
-                .boxed()
-        }
-        NurseryAct::MainGame => {
-            let main_weight = |card: ActorChannelCard| match card {
-                ActorChannelCard::TechSpanglishCodeSwitch => 12,
-                ActorChannelCard::HungoverPhoneThumbs
-                | ActorChannelCard::ThreeAmIncidentPanic
-                | ActorChannelCard::VoiceToTextHomophones => 4,
-                ActorChannelCard::PastedSlackThread | ActorChannelCard::PoliteHedger => 2,
-                ActorChannelCard::PoliteCasual
-                | ActorChannelCard::TerseCli
-                | ActorChannelCard::ParanoidReadOnly => 1,
-                ActorChannelCard::CellPhone2Of3Misspelled
-                | ActorChannelCard::HostileSlackCrossTalk
-                | ActorChannelCard::AllCapsExecEscalation => 0,
-            };
-            let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
-                .into_iter()
-                .chain(ActorChannelCard::MAIN_POOL)
-                .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, main_weight(c)))
-                .collect();
-            prop_oneof![
-                1 => Just(Vec::new()),
-                2 => prop::sample::select(pool).prop_map(|c| vec![c]),
-            ]
-            .boxed()
-        }
-        NurseryAct::XHard(_) => {
-            let xh_weight = |card: ActorChannelCard| match card {
-                ActorChannelCard::HostileSlackCrossTalk => 2,
-                _ => 1,
-            };
-            let xh_pool: Vec<ActorChannelCard> = ActorChannelCard::XHARD_POOL
-                .into_iter()
-                .filter(|c| c.is_eligible_in(act) && c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, xh_weight(c)))
-                .collect();
-            let lower_pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
-                .into_iter()
-                .chain(ActorChannelCard::MAIN_POOL)
-                .filter(|c| c.is_eligible_in(act) && c.is_compatible_with_language(language))
-                .collect();
-
-            let plain = Just(Vec::new()).boxed();
-            let single_lower = if lower_pool.is_empty() {
-                Just(Vec::new()).boxed()
-            } else {
-                prop::sample::select(lower_pool.clone())
-                    .prop_map(|c| vec![c])
-                    .boxed()
-            };
-
-            if xh_pool.is_empty() {
-                return prop_oneof![1 => plain, 2 => single_lower].boxed();
-            }
-
-            let xh_branch = prop::sample::select(xh_pool)
-                .prop_flat_map(move |anchor| {
-                    let rest: Vec<ActorChannelCard> = lower_pool
-                        .iter()
-                        .copied()
-                        .filter(|&c| c != anchor && !c.conflicts_with(anchor))
-                        .collect();
-                    if rest.is_empty() {
-                        Just(vec![anchor]).boxed()
-                    } else {
-                        prop_oneof![
-                            2 => Just(vec![anchor]),
-                            1 => prop::sample::select(rest).prop_map(move |sec| vec![anchor, sec]),
-                        ]
-                        .boxed()
-                    }
-                })
-                .boxed();
-
-            prop_oneof![
-                1 => plain,
-                2 => single_lower,
-                5 => xh_branch,
-            ]
-            .boxed()
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct UserActorProfile {
     pub language: ScenarioLanguage,
@@ -550,14 +408,4 @@ impl ModifierCard {
             Self::Turn(c) => c.luna_directive(),
         }
     }
-}
-
-#[must_use]
-pub fn roll_actor_traits(
-    act: NurseryAct,
-    language: ScenarioLanguage,
-    seed: u64,
-) -> Vec<ActorChannelCard> {
-    let mut runner = seeded_test_runner(seed ^ 0xD3C4_C330);
-    draw_strategy(&mut runner, arb_actor_traits_for_session(act, language))
 }

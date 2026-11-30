@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 use proptest::strategy::{NewTree, Strategy, ValueTree};
-use proptest::test_runner::TestRunner;
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 use crate::roguelite_lattice::model::dimensions::{
     arb_biased_three_band_range, RogueliteDimension, NUM_ROGUELITE_DIMENSIONS,
@@ -63,4 +63,26 @@ pub fn dimension_biased_strategy(dim: RogueliteDimension) -> BoxedStrategy<usize
 /// Canonical `proptest` strategy for [`RogueliteStressVector`].
 pub fn roguelite_stress_vector_strategy() -> RogueliteStressStrategy {
     RogueliteStressStrategy
+}
+
+/// Build a deterministic `ChaCha` [`TestRunner`] from a 64-bit seed so CLI benchmark sweeps and
+/// `proptest!` property suites execute the exact same [`Strategy`] combinators.
+#[must_use]
+pub fn seeded_test_runner(seed: u64) -> TestRunner {
+    let mut seed_bytes = [0u8; 32];
+    for (idx, chunk) in seed_bytes.chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(&crate::procedural_sql::mix64(seed, 0x9E37_0000 + idx as u64).to_le_bytes());
+    }
+    TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &seed_bytes),
+    )
+}
+
+/// Draw one value from a constructive (rejection-free) `proptest` [`Strategy`] using `runner`.
+pub fn draw_strategy<S: Strategy>(runner: &mut TestRunner, strategy: S) -> S::Value {
+    strategy
+        .new_tree(runner)
+        .expect("constructive proptest combinator cannot reject")
+        .current()
 }

@@ -1,10 +1,8 @@
 //! End-to-end `H = 0` verification and `proptest` suite for `portia_nursery::procedural_sql`:
 //! 1. Strict `{}` empty identifier & slug intersection across `CalibrationTrain`, `HeldOutEval`,
 //!    and all `examples/*.sqlite` fixtures.
-//! 2. Full 20-rule (`R0..R10`) counterfactual calibration replay through `LiveSqlSessionDriver`
-//!    with disjoint ChatML `prefix_wire`s, all 3 DML verb starters, 8 languages, and 9 English openings.
-//! 3. `O(b^d)` (`10^2..10^3+` node) multi-turn scenario-tree evaluation, shadow-SQLite grading,
-//!    and 100% rejection of adversarial flawed SQL mutations.
+//! 2. Graded SQLite lineage replay across all 216 scored operational rooms.
+//! 3. Independently sampled development rooms, paired IPC, and bounded calibration trees.
 
 use portia_nursery::procedural_sql::PrimaryEntityId;
 use portia_nursery::InteractionChannel;
@@ -16,67 +14,26 @@ use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use portia_core::{GrammarCartridgeSpec, Mode};
 use portia_nursery::procedural_sql::{
-    arb_actor_traits_for_session, arb_eval_encounter, arb_eval_language,
-    arb_floor_relics_for_topology, arb_nursery_act, arb_persona_card, arb_procedural_sql_world,
-    arb_scenario_branch_tree, arb_schema_archetype, arb_turn_hazards, build_act_eval_suite,
+    arb_procedural_sql_world, arb_scenario_branch_tree, build_act_eval_suite,
     build_three_act_eval_portfolio, domains_for_archetype, evaluate_node_submission,
     execute_sqlite_statement, parse_scale_band_flexible, qi, query_sqlite_relation,
-    reference_submission_from_node, replay_lineage_on_live_driver, seeded_test_runner,
-    stratified_world_spec_for_band, synthesize_node_plan, write_node_pre_state_sqlite_file,
-    AbstainTrapKind, BranchNodeCoord, BranchStance, BranchTaskKind, ClarifyAskKind,
-    DiagnosticReadStyle, DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic,
-    ModifierCard, NodeOracleSpec, NodeStateTransition, NodeSubmission, NodeWorldState, NurseryAct,
-    ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
-    ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology, RogueliteStressVector,
-    ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage, ScenarioOutcomeStatus,
-    SchemaArchetype, SchemaVisibility, SelfRepairKind, SessionAccessMode, SessionEnvelope,
-    SqlPromptLexemeScanner, StepHarvestRole, TargetCardinality, TraceSteps, TurnHazardContext,
-    TurnIntentSpec, UserActorProfile, WarmFollowupKind, WorldIdentifierInventory, WorldPartition,
-    WriteApprovalPolicy, XHardFlavor, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
+    replay_lineage_on_live_driver, stratified_world_spec_for_band, BranchNodeCoord, BranchTaskKind,
+    DmlOperationKind, NodeSubmission, NurseryAct, ObservedTurnStep, PkStorageKind,
+    PrimaryKeyIsomorphism, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, ReadSelectShape,
+    RelationalTopology, RogueliteStressVector, ScenarioBranchTree, ScenarioLanguage,
+    SchemaArchetype, TraceSteps, WorldIdentifierInventory, WorldPartition, WriteApprovalPolicy,
+    XHardFlavor, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
 };
 use portia_nursery::roguelite_lattice::char_hamming_distance;
 use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::schema::TableSchema;
-use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use portia_sql::SqlxMultiDbBackend;
 use proptest::prelude::*;
-use proptest::strategy::{Strategy, ValueTree};
 
 fn shared_eval_portfolio() -> &'static [ScenarioBranchTree] {
     static PORTFOLIO: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
     PORTFOLIO.get_or_init(|| build_three_act_eval_portfolio(0x2026_1120, None))
-}
-
-fn explicit_classic_fanout() -> &'static [ScenarioBranchTree] {
-    static FIXTURES: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
-    FIXTURES.get_or_init(|| {
-        let mut trees: Vec<_> = (0..8).map(calibration::calibration_fixture).collect();
-        for (id, topology) in RelationalTopology::ALL.into_iter().enumerate() {
-            let spec = ProceduralWorldSpec::new(
-                WorldPartition::CalibrationTrain,
-                id,
-                4,
-                12,
-                2,
-                PkStorageKind::CompositeTwoColWithoutRowid,
-                QuotingStyle::CleanSnakeCase,
-                true,
-                topology,
-                id as u64 + 121,
-            )
-            .with_act(NurseryAct::MainGame);
-            trees.push(
-                portia_nursery::procedural_sql::build_calibration_fanout_on_world(
-                    ProceduralSqlWorld::new(spec),
-                    id,
-                    id as u64,
-                    "classic_shape",
-                    Some(SchemaVisibility::BlindDomainConcepts),
-                ),
-            );
-        }
-        trees
-    })
 }
 
 fn ensure_shared_portfolio_audited() {
