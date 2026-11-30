@@ -34,7 +34,7 @@ pub(super) fn node(w:&OperationalSqlWorld, unfinished:bool, beat:StoryBeat, coor
             if !unfinished {witnesses.push(BoundWitness::PointSql(sql(&floor)));}
             turn.bound=Some(bound);
             turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtMost,target:120,witnesses};
-            (format!("Does the whole {batch} meet our 120-second mean runtime target?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*)")))
+            (format!("Does the whole {batch} meet our mean runtime target of 120 seconds?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*)")))
         }
     };
     turn.mutants=vec![
