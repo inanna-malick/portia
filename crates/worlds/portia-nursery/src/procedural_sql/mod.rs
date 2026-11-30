@@ -70,7 +70,7 @@ pub use tree::{
     build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel,
     BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
-    DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+    DEFAULT_CALIBRATION_WORLD_COUNT,
 };
 
 /// `proptest` strategy sampling [`WorldPartition`].

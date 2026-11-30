@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use portia_core::domain::BiasedScaleBand;
 use serde::{Deserialize, Serialize};
 
-use super::calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
+use super::calibration::DEFAULT_CALIBRATION_WORLD_COUNT;
 use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{NurseryAct, ScenarioBranchTree, XHardFlavor};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
@@ -400,7 +400,7 @@ impl BranchTreeConfig {
 
 }
 
-/// Build the stratified `CalibrationTrain` corpus (`DEFAULT_CALIBRATION_V2_WORLD_COUNT = 24` worlds).
+/// Build the stratified `CalibrationTrain` corpus (`DEFAULT_CALIBRATION_WORLD_COUNT = 24` worlds).
 #[must_use]
 pub fn calibration_corpus(
     band: Option<BiasedScaleBand>,
@@ -417,7 +417,7 @@ pub fn calibration_corpus(
     )
 }
 
-/// Build the stratified `CalibrationTrain` corpus under `channel` (`DEFAULT_CALIBRATION_V2_WORLD_COUNT = 24` worlds).
+/// Build the stratified `CalibrationTrain` corpus under `channel` (`DEFAULT_CALIBRATION_WORLD_COUNT = 24` worlds).
 #[must_use]
 pub fn calibration_corpus_for_channel(
     channel: InteractionChannel,
@@ -427,7 +427,7 @@ pub fn calibration_corpus_for_channel(
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
     let count = if world_count == 0 {
-        DEFAULT_CALIBRATION_V2_WORLD_COUNT
+        DEFAULT_CALIBRATION_WORLD_COUNT
     } else {
         world_count
     };

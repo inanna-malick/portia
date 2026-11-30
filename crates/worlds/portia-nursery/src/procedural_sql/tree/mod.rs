@@ -10,7 +10,7 @@ pub use operational::{
     calibration_schema_disclosure_pair, operational_tree, try_operational_tree,
 };
 
-pub use calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
+pub use calibration::DEFAULT_CALIBRATION_WORLD_COUNT;
 pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,

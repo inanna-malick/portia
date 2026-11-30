@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    InteractionChannel, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+    InteractionChannel, ScenarioBranchTree, DEFAULT_CALIBRATION_WORLD_COUNT,
 };
 use portia_runtime::CaptureBoundary;
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ impl Default for OracleCaptureHarvestConfig {
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             checkpoint_dir: None,
-            episodes: DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+            episodes: DEFAULT_CALIBRATION_WORLD_COUNT,
             channel: InteractionChannel::HumanColleague,
             seed: DEFAULT_ORACLE_CAPTURE_SEED,
             scale_band: None,
