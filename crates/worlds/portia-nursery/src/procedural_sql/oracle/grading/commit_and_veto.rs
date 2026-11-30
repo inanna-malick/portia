@@ -200,7 +200,7 @@ pub(super) fn grade_commit_write(
     }) = obligation
     {
         let cursor = env.ledger.current_cursor().ok_or(F::MissingTableRead)?;
-        if !cursor.step_idx.is_some_and(|read| read > last_commit_idx) {
+        if cursor.step_idx.is_none_or(|read| read <= last_commit_idx) {
             return Err(F::MissingTableRead);
         }
         let turn = env.node.scenario.as_ref().ok_or_else(|| {
