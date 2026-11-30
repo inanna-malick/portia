@@ -14,7 +14,7 @@ Regrade validates a saved catalog against the requested page and a saved DESCRIB
 
 ## Single-World Rule (Do Not Plant Parallel SQL or Category Worlds)
 
-Operational worlds carry their replayable database projection in `procedural_sql/schema/causal.rs`. Their real scenario nodes carry the three-turn arc, resolution locus, and predicate witnesses from `procedural_sql/tasks/causal.rs`. The same scenario tree feeds bank export, live SQLite, grading, and calibration.
+Operational worlds persist only their partition, seed, and replayable database projection in `procedural_sql/schema/causal.rs`. The constructor and bank deserializer in `procedural_sql/schema/physical/` materialize the SQLite schema and seed rows, check foreign keys, and derive physical catalog metadata and inventory. Use the world getters for shared code. The maximum physical relation width supplies the report’s columns-per-table statistic. Their real scenario nodes carry the three-turn arc, resolution locus, and predicate witnesses from `procedural_sql/tasks/causal.rs`. The same scenario tree feeds bank export, live SQLite, grading, and calibration.
 
 All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
 

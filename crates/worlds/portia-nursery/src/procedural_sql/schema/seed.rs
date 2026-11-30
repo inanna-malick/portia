@@ -9,6 +9,9 @@ impl ProceduralSqlWorld {
     /// non-zero values across all operational facet and distractor columns.
     #[must_use]
     pub fn seed_sql(&self) -> String {
+        if let Some(sql) = self.operational_seeds() {
+            return sql.to_owned();
+        }
         let mut sql = String::new();
         let part = self.spec.partition;
         let mut p_cols: Vec<String> = self.pk.names().into_iter().map(qi).collect();
