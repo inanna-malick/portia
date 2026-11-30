@@ -1,7 +1,7 @@
 //! Three-beat operational turns lowered into the ordinary live SQL node and evidence ledger.
 use crate::procedural_sql::schema::causal::tracers::Tracer;
 use crate::procedural_sql::{
-    AskGrounding, AskObservedFact, BranchNodeCoord, CausalTurn, DbProjectionOp, NodeOracleSpec,
+    AskObservedFact, BranchNodeCoord, CausalTurn, DbProjectionOp, NodeOracleSpec,
     NodeWorldState, PredicateBoundary, PredicateMutant, ProceduralSqlWorld, ScenarioBranchNode,
     SessionEnvelope, StoryBeat,
 };
@@ -43,14 +43,7 @@ impl Tracer {
         }
     }
 
-    fn grounding(&self, key: (&str, &str, i64), topics: &[&str], fallback: &str) -> AskGrounding {
-        AskGrounding {
-            facts: vec![self.fact(key.0, key.1, SqlScalar::Int(key.2))],
-            question_topics: topics.iter().map(|&s| s.to_owned()).collect(),
-            otherwise_reply: Some(fallback.to_owned()),
-            ..Default::default()
-        }
-    }
+
 }
 
 pub(crate) fn node(

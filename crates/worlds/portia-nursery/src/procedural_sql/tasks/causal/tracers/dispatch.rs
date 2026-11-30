@@ -1,7 +1,7 @@
 use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{Tracer, Turn};
 use crate::procedural_sql::{
-    AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
+    AlgebraicBoundLaw, ArcTemplate, AskGrounding, BoundWitness, CausalTurn, DispatchFrontier, PredicateBoundary,
     HoldBasis, NodeOracleSpec, ReadObligation, ResolutionLocus, SharpBoundSpec, StoryBeat, ThresholdComparison,
 };
 
@@ -49,11 +49,20 @@ pub(super) fn turn(
             causal.bound = Some(if lo == hi { SharpBoundSpec::Point {value:lo.into(),law} }
                 else { SharpBoundSpec::ClosedInterval {lo:lo.into(),hi:hi.into(),law} });
             let oracle = if late_empty {
-                causal.ask_grounding = Some(t.grounding(("frontiers","through_min",100),
-                    &["covered","cutoff","wait","partial","scope","01:40","certified slice"],"The log is append-only. Which reporting horizon do you mean?"));
-                let grounding = causal.ask_grounding.as_mut().expect("partial feed question");
-                grounding.required_citations.push(portia_sql::SqlScalar::Int(100));
-                grounding.accepted_questions.push("The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?".into());
+                let frontier = t.sql(&format!("SELECT MAX($through_min) FROM $frontiers WHERE {horizon};"));
+                causal.ask_grounding = Some(AskGrounding {
+                    required_reads: vec![t.sql(&evidence)],
+                    alternative_reads: vec![
+                        vec![frontier.clone(), t.sql(&format!("SELECT COUNT(*) {matching_events};"))],
+                        vec![frontier, t.sql(&format!("SELECT $events.$event {matching_events};"))],
+                    ],
+                    required_citations: vec![portia_sql::SqlScalar::Int(100)],
+                    question_topics: ["covered","cutoff","wait","partial","scope","01:40","certified slice"]
+                        .into_iter().map(str::to_owned).collect(),
+                    accepted_questions: vec!["The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?".into()],
+                    otherwise_reply: Some("The log is append-only. Which reporting horizon do you mean?".into()),
+                    ..Default::default()
+                });
                 causal.clarification_question = Some("The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?".into());
                 if t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                     reply = "Wait for the closing batch. I need a decision for the whole shift; hold the report until the carrier certifies coverage through 06:00.".into();
