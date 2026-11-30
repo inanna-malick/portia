@@ -1,9 +1,7 @@
 //! Obligation assembly (`OrientTrunk` + `ModePayload` + `ModePayload(Write)` DML verb-starter
 //! contrast + `ModePlan`) for [`super::run_oracle_capture_harvest`].
 
-use super::harvester::{
-    activation_key, distinct_rows, distinct_suppression_rows, OnPolicyOracleHarvester,
-};
+use super::harvester::OnPolicyOracleHarvester;
 use portia_core::EpistemicRuleTag;
 use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
@@ -55,6 +53,7 @@ pub(super) fn assemble_oracle_obligations(
     tier: ModelScaleTier,
     tokenizer_path: &std::path::Path,
 ) -> Result<AssembledOracleObligations> {
+    anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
     let targets = tier.harvest_targets();
     let payload_slot_base = 2 * EpistemicRuleTag::ALL.len();
     if payload_slot_base > widened_slots {
@@ -68,10 +67,7 @@ pub(super) fn assemble_oracle_obligations(
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
-    let router_bg = distinct_rows(
-        &harvester.pre_rows,
-        harvester.router_background_rows.iter().copied(),
-    );
+    let router_bg = harvester.distinct_rows(harvester.router_background_rows.iter().copied());
 
     // A warm prefix can admit several next modes (e.g. `CanonicalPrimary` `R3b` `Mode::Read` vs
     // `WarmMemoryDirectCommit` `R8a` `Mode::Write`). Order captures with `CanonicalPrimary` rows
@@ -86,7 +82,7 @@ pub(super) fn assemble_oracle_obligations(
             rows.iter().map(move |&row| {
                 let is_alt = harvester.row_trajectory_variants.get(row).copied()
                     != Some(super::CalibrationTrajectoryVariant::CanonicalPrimary);
-                (is_alt, row, rule, (harvester.row_trajectory_ids[row], activation_key(&harvester.pre_rows[row])))
+                (is_alt, row, rule, harvester.activation_key(row))
             })
         })
         .collect();
@@ -120,7 +116,7 @@ pub(super) fn assemble_oracle_obligations(
         let pos_idx: Vec<_> = pos_raw
             .into_iter()
             .filter_map(|row| {
-                let key = (harvester.row_trajectory_ids[row], activation_key(&harvester.pre_rows[row]));
+                let key = harvester.activation_key(row);
                 let &(cursor_row, ref admissible_modes) = &router_cursors[&key];
                 let keep = admissible_modes.len() <= 1
                     || canonical_mode_by_key.get(&key) == Some(&mode);
@@ -161,12 +157,12 @@ pub(super) fn assemble_oracle_obligations(
     for ((mode, boundary, target), rows) in &harvester.payload_groups {
         let obligation_id = format!("payload_{}_{boundary}_{target}", mode.as_str().to_lowercase());
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
-        let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
+        let distinct = harvester.distinct_rows(captured.iter().copied());
         distinct_payload_positives += distinct.len();
         let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
-        let pos_keys: BTreeSet<Vec<u64>> = distinct
+        let pos_keys: BTreeSet<_> = distinct
             .iter()
-            .map(|i| activation_key(&harvester.pre_rows[*i]))
+            .map(|i| harvester.activation_key(*i))
             .collect();
         let competitor_by_row: BTreeMap<usize, TokenId> = rows
             .iter()
@@ -195,8 +191,7 @@ pub(super) fn assemble_oracle_obligations(
             layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + *slot_offset),
             positive_prompt_indices: distinct,
-            negative_prompt_indices: distinct_suppression_rows(
-                &harvester.pre_rows,
+            negative_prompt_indices: harvester.distinct_suppression_rows(
                 harvester.payload_scope_rows[mode].iter().copied(),
                 &pos_keys,
             ),
@@ -304,16 +299,12 @@ fn append_mode_plan_obligations(
     let overlay = ScaleTierOverlay::for_tier(tier);
     let targets = tier.harvest_targets();
     for starter in &overlay.step_zero_obligation_diodes {
-        let pos_distinct = distinct_rows(
-            &harvester.pre_rows,
-            harvester.plan_probe_post_catalog_pos.iter().copied(),
-        );
-        let pos_keys: BTreeSet<Vec<u64>> = pos_distinct
+        let pos_distinct = harvester.distinct_rows(harvester.plan_probe_post_catalog_pos.iter().copied());
+        let pos_keys: BTreeSet<_> = pos_distinct
             .iter()
-            .map(|i| activation_key(&harvester.pre_rows[*i]))
+            .map(|i| harvester.activation_key(*i))
             .collect();
-        let neg_distinct = distinct_suppression_rows(
-            &harvester.pre_rows,
+        let neg_distinct = harvester.distinct_suppression_rows(
             harvester.plan_probe_post_catalog_neg.iter().copied(),
             &pos_keys,
         );
@@ -395,13 +386,12 @@ fn append_mode_plan_obligations(
         };
         let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), TOKEN_NEWLINE);
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
-        let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
-        let pos_keys: BTreeSet<Vec<u64>> = distinct
+        let distinct = harvester.distinct_rows(captured.iter().copied());
+        let pos_keys: BTreeSet<_> = distinct
             .iter()
-            .map(|i| activation_key(&harvester.pre_rows[*i]))
+            .map(|i| harvester.activation_key(*i))
             .collect();
-        let neg_distinct = distinct_suppression_rows(
-            &harvester.pre_rows,
+        let neg_distinct = harvester.distinct_suppression_rows(
             scope_rows.iter().copied(),
             &pos_keys,
         );

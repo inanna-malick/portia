@@ -78,31 +78,10 @@ pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<(
     Ok(())
 }
 
-pub(in crate::nursery_cmd) fn activation_key(row: &[f64]) -> Vec<u64> {
-    row.iter().map(|v| v.to_bits()).collect()
-}
-
-pub(in crate::nursery_cmd) fn distinct_rows(
-    pre_rows: &[Vec<f64>],
-    indices: impl Iterator<Item = usize>,
-) -> Vec<usize> {
-    let mut seen: BTreeSet<Vec<u64>> = BTreeSet::new();
-    indices
-        .filter_map(|idx| pre_rows.get(idx).map(|row| (idx, activation_key(row))))
-        .filter_map(|(idx, key)| seen.insert(key).then_some(idx))
-        .collect()
-}
-
-pub(in crate::nursery_cmd) fn distinct_suppression_rows(
-    pre_rows: &[Vec<f64>],
-    indices: impl Iterator<Item = usize>,
-    positive_keys: &BTreeSet<Vec<u64>>,
-) -> Vec<usize> {
-    let mut seen: BTreeSet<Vec<u64>> = BTreeSet::new();
-    indices
-        .filter_map(|idx| pre_rows.get(idx).map(|row| (idx, activation_key(row))))
-        .filter_map(|(idx, key)| (!positive_keys.contains(&key) && seen.insert(key)).then_some(idx))
-        .collect()
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct WorldActivation {
+    world: u32,
+    bits: Vec<u64>,
 }
 
 pub(in crate::nursery_cmd) fn execute_verified_driver_step(
@@ -258,6 +237,29 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
+    pub(super) fn activation_key(&self, row: usize) -> WorldActivation {
+        WorldActivation {
+            world: self.row_trajectory_ids[row],
+            bits: self.pre_rows[row].iter().map(|value| value.to_bits()).collect(),
+        }
+    }
+
+    pub(super) fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
+        self.distinct_suppression_rows(indices, &BTreeSet::new())
+    }
+
+    pub(super) fn distinct_suppression_rows(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        positives: &BTreeSet<WorldActivation>,
+    ) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        indices.filter(|&row| {
+            let key = self.activation_key(row);
+            !positives.contains(&key) && seen.insert(key)
+        }).collect()
+    }
+
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
         worker: &'a mut StdioQwenWorkerClient,
         aux_layer: Option<usize>,
