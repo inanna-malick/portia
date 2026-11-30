@@ -57,6 +57,7 @@ pub enum NurseryActFilter {
     ThreeAct,
     Development,
     Controls,
+    Transfer,
 }
 
 impl NurseryActFilter {
@@ -71,6 +72,7 @@ impl NurseryActFilter {
             Self::ThreeAct => "standard",
             Self::Development => "development",
             Self::Controls => "controls",
+            Self::Transfer => "transfer",
         }
     }
 
@@ -90,6 +92,7 @@ impl NurseryActFilter {
             Self::ThreeAct => matches!(purpose, Some(OperationalWorldPurpose::Standard)),
             Self::Development => matches!(purpose, Some(OperationalWorldPurpose::Development)),
             Self::Controls => matches!(purpose, Some(OperationalWorldPurpose::Control(_))),
+            Self::Transfer => matches!(purpose, Some(OperationalWorldPurpose::Transfer)),
         }
     }
 }
@@ -123,6 +126,7 @@ impl FromStr for NurseryActFilter {
             "standard" | "three-act" | "three_act" | "all-acts" | "all_acts" => Ok(Self::ThreeAct),
             "development" | "dev" => Ok(Self::Development),
             "controls" => Ok(Self::Controls),
+            "transfer" => Ok(Self::Transfer),
             other => bail!(
                 "unrecognized --act {other:?}; expected `early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `standard` (`three-act`), `development`, or `controls`"
             ),

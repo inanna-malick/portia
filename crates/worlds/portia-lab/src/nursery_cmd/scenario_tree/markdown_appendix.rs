@@ -362,7 +362,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 let _ = writeln!(out, "### Operational portfolios\n");
                 let _ = writeln!(out, "| Portfolio | Family | Rooms passed / graded | Unbroken worlds passed / graded | Graded / available worlds | Pending rooms |");
                 let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: |");
-                let cohorts = [("Standard", &portfolios.standard), ("Development", &portfolios.development), ("Calibration", &portfolios.calibration)];
+                let cohorts = [("Standard", &portfolios.standard), ("Development", &portfolios.development), ("Calibration", &portfolios.calibration), ("External transfer", &portfolios.transfer)];
                 for (label, portfolio) in cohorts.into_iter().filter_map(|(k,v)| v.as_ref().map(|v| (k.to_owned(),v)))
                     .chain(portfolios.controls.iter().map(|(k,v)| (format!("Control ({k:?})"),v))) {
                     for (family, count) in std::iter::once(("All", &portfolio.total)).chain(portfolio.by_family.iter().map(|(k,v)| (k.slug(),v))) {
