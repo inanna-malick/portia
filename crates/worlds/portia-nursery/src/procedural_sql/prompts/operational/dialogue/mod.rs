@@ -88,7 +88,13 @@ pub fn apply_operational_node_overlay(
         for language in ScenarioLanguage::ALL {
             let version = clarification::render(model, turn, language)?;
             accepted.insert(version.question);
-            accepted.insert(version.paraphrase);
+            if turn
+                .ask_grounding
+                .as_ref()
+                .is_some_and(|rule| rule.required_citations.is_empty())
+            {
+                accepted.insert(version.paraphrase);
+            }
         }
     }
     let question = clarify.as_ref().map(|c| c.question.as_str());

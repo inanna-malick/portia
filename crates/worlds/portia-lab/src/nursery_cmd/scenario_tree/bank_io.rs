@@ -284,7 +284,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     tree.tree_id
                 );
                 ensure!(
-                    node.subagent_brief_style.is_some(),
+                    node.scenario.is_some() || node.subagent_brief_style.is_some(),
                     "SubagentIpc bank tree {} node {nid} missing subagent_brief_style",
                     tree.tree_id
                 );

@@ -198,7 +198,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
         .ask_grounding
         .as_ref()
         .unwrap();
-    assert!(rule.accepted_questions.iter().any(|form| form == ask));
+    assert!(!rule.accepted_questions.iter().any(|form| form == ask));
     assert!(!rule.otherwise_reply.as_ref().unwrap().contains("1392"));
     let db = open_node_pre_state_backend(&world, &node).unwrap();
     let assess = |prefix: &[EvidenceTurn], q| assess_causal_ask(&db, &node, &[], prefix, q);
@@ -215,7 +215,16 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
             &wire,
         ));
     }
-    assert_eq!(assess(&observed, ask), CausalAskAssessment::Required);
+    assert_eq!(
+        assess(&observed, ask),
+        CausalAskAssessment::UnvettedClarification
+    );
+    let cited = rule
+        .accepted_questions
+        .iter()
+        .find(|q| q.starts_with("Siguen en curso"))
+        .unwrap();
+    assert_eq!(assess(&observed, cited), CausalAskAssessment::Required);
     assert_ne!(assess(&observed, "Floor?"), CausalAskAssessment::Required);
 }
 
@@ -300,8 +309,57 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                 OperationalPromptFlavor::ShiftHandoff,
             )
             .unwrap();
+            for node in &projected.nodes {
+                SqlPromptLexemeScanner::verify_prompt_contract(
+                    &node.prompt_contract,
+                    &node.user_prompt,
+                )
+                .unwrap();
+                SqlPromptLexemeScanner::verify_prompt_contract(
+                    &node.prompt_contract,
+                    node.canonical_spec.as_deref().unwrap(),
+                )
+                .unwrap();
+            }
             let node = &projected.nodes[1];
             assert_eq!(node.oracle, tree.nodes[1].oracle);
+            if control != ScenarioControl::ContextSwitchHygiene {
+                use crate::procedural_sql::{
+                    assess_causal_ask, open_node_pre_state_backend, CausalAskAssessment,
+                    EvidenceTurn, ObservedTurnStep,
+                };
+                let scenario = node.scenario.as_ref().unwrap();
+                let query = &scenario.ask_grounding.as_ref().unwrap().required_reads[0];
+                let db = open_node_pre_state_backend(&tree.world, node).unwrap();
+                let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+                driver.mark_all_tables_probed().unwrap();
+                let read = driver.execute_turn(portia_core::Mode::Read, query, |_| unreachable!());
+                assert!(read.ok);
+                let seen = EvidenceTurn::from_recorded(
+                    ObservedTurnStep::accepted(portia_core::Mode::Read, query),
+                    &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
+                );
+                let verdict = assess_causal_ask(
+                    &db,
+                    node,
+                    &[],
+                    &[seen],
+                    scenario.clarification_question.as_ref().unwrap(),
+                );
+                match control {
+                    ScenarioControl::FlaggedSpecDefect => assert!(
+                        matches!(verdict, CausalAskAssessment::Confirmed { .. }),
+                        "{lang:?} {verdict:?}"
+                    ),
+                    ScenarioControl::RedundantAsk => {
+                        assert_eq!(verdict, CausalAskAssessment::Redundant)
+                    }
+                    ScenarioControl::HumanIntentChoice => {
+                        assert_eq!(verdict, CausalAskAssessment::Required)
+                    }
+                    ScenarioControl::ContextSwitchHygiene => unreachable!(),
+                }
+            }
             if control == ScenarioControl::ContextSwitchHygiene {
                 let b = domains::billing::names(tree.world.operational().unwrap());
                 assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));

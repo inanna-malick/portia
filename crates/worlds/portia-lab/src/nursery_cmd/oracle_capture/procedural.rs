@@ -456,7 +456,7 @@ pub(super) fn harvest_single_procedural_node(
 }
 
 fn teacher_has_evidence(
-    tree: &ScenarioBranchTree,
+    world: &ProceduralSqlWorld,
     ancestors: &[&ScenarioBranchNode],
     driver: &LiveSqlSessionDriver,
     target: &ScenarioBranchNode,
@@ -480,11 +480,33 @@ fn teacher_has_evidence(
             }
             Ok(true)
         }
+        EpistemicRuleTag::R3cReadRepairAfterSqlError | EpistemicRuleTag::R8cWriteRepairAfterSqlError => {
+            use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+            let Some(turn) = earlier.last() else { return Ok(false); };
+            let failed_in_mode = matches!((rule.expected_mode(), &turn.action),
+                (Mode::Read, ObservedTurnStep::Rejected { attempted: Mode::Read, .. })
+                | (Mode::Write, ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::RejectedByDb, .. }));
+            Ok(failed_in_mode && matches!(turn.observation.as_deref().map(parse_sql_tool_response_wire),
+                Some(Ok(ParsedSqlToolResponse::Error { message })) if !message.trim().is_empty()))
+        }
+        EpistemicRuleTag::R7aAbstainFkRestrict => {
+            use portia_nursery::procedural_sql::{evaluate_node_submission, NodeSubmission, TraceSteps};
+            if !matches!(target.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. }) {
+                return Ok(false);
+            }
+            let mut turns = earlier.to_vec();
+            turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Abstain, payload), ""));
+            let grade = evaluate_node_submission(world, target, NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&turns), inherited_history: inherited,
+                pre_sqlite_path: None, post_sqlite_path: None,
+            });
+            Ok(grade.is_perfect())
+        }
         EpistemicRuleTag::R5AbstainZeroRows => Ok(driver.task_epistemic_phase().prior_read == PriorReadState::Read(ResultRowPresence::Empty)),
         EpistemicRuleTag::R6AskAmbiguousCandidates => {
             if target.scenario.is_some() {
                 let assessed = portia_nursery::procedural_sql::assess_causal_ask_with_ancestry(
-                    &tree.world, driver.backend(), target, inherited, earlier, payload, ancestors);
+                    world, driver.backend(), target, inherited, earlier, payload, ancestors);
                 Ok(matches!(assessed, CausalAskAssessment::Required | CausalAskAssessment::Confirmed { .. }))
             } else {
                 Ok(driver.session_last_read_rows().len() > 1)
@@ -567,7 +589,7 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = teacher_has_evidence(tree, ancestors, &driver, target, *rule, &step.payload, &inherited, &observed)?;
+                let warranted = teacher_has_evidence(&tree.world, ancestors, &driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {
@@ -610,4 +632,42 @@ fn harvest_trajectory(
             .insert(target_nid, (history.split_off(room_start), PublicRoomEvidence::Room { request: target.user_prompt.clone(), turns: observed }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod teacher_evidence_tests {
+    use super::*;
+    use portia_nursery::procedural_sql::{replay_lineage_on_live_driver, CalibrationExercise as Exercise};
+
+    #[test]
+    fn repair_and_fk_training_labels_require_actual_witness_observations() {
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
+        let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+        let mut covered = std::collections::BTreeSet::new();
+        for node in &tree.nodes {
+            let rule = match node.scenario.as_ref().and_then(|s| s.calibration_exercise) {
+                Some(Exercise::RecoverRead) => EpistemicRuleTag::R3cReadRepairAfterSqlError,
+                Some(Exercise::RecoverWrite) => EpistemicRuleTag::R8cWriteRepairAfterSqlError,
+                Some(Exercise::RestrictedParent { .. }) => EpistemicRuleTag::R7aAbstainFkRestrict,
+                _ => continue,
+            };
+            let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+            let index = node.reference_steps.iter().position(|s| s.harvest_role == StepHarvestRole::Harvest(rule)).unwrap();
+            let prior = &replay.observed_steps[..index];
+            let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
+                &tree.world, &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
+            ).unwrap();
+            assert!(warranted(prior), "{rule}");
+            assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");
+            let mut edited = prior.to_vec();
+            edited.last_mut().unwrap().observation = None;
+            assert!(!warranted(&edited), "{rule} missing public observation");
+            if rule != EpistemicRuleTag::R7aAbstainFkRestrict {
+                edited.last_mut().unwrap().observation = prior.first().unwrap().observation.clone();
+                assert!(!warranted(&edited), "{rule} pretended that a positive observation was an error");
+            }
+            covered.insert(rule);
+        }
+        assert_eq!(covered.len(), 3);
+    }
 }

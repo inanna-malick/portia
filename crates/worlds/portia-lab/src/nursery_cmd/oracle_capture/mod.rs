@@ -229,6 +229,7 @@ struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
     oracle_decisions: Vec<evidence::OracleDecision>,
+    router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
@@ -370,6 +371,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         },
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
         oracle_decisions: harvester.evidence.decisions,
+        router_mode_first_tokens: portia_core::bpe::qwen35_mode_first_tokens().map(|(id, token)| (id, token.mode)).collect(),
         rule_support: support.clone(),
         observation_fork_arms: harvester.evidence.candidates,
         sibling_pairs,

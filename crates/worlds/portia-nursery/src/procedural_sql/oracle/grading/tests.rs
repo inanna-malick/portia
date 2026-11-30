@@ -1150,3 +1150,66 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     assert_eq!(ask(&node, &real, question), A::ProbeFirst);
     assert_eq!(query_sqlite_relation(driver.backend(), "SELECT COUNT(*) FROM moves").unwrap().rows, vec![vec![SqlScalar::Int(3)]]);
 }
+
+#[test]
+fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
+    use crate::procedural_sql::{apply_turn_world_events, calibration_corpus_for_channel, CalibrationExercise, InteractionChannel};
+    let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 137, None).remove(0);
+    let calibration = tree.nodes.iter().find(|n| n.scenario.as_ref().and_then(|s| s.calibration_exercise) == Some(CalibrationExercise::Revise)).unwrap();
+    let NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, .. } = &calibration.oracle else { panic!() };
+    let mut root = tree.nodes[0].clone();
+    let mut next = tree.nodes[1].clone();
+    let mut current = tree.nodes[2].clone();
+    root.scenario.as_mut().unwrap().before_turn_sql = vec![initial_write_sql.clone()];
+    next.scenario.as_mut().unwrap().before_turn_sql = vec![committed_sql.clone()];
+    current.scenario.as_mut().unwrap().before_turn_sql.clear();
+
+    let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+    apply_turn_world_events(&mut driver, &root).unwrap();
+    let mut first = Vec::new();
+    for step in calibration.reference_steps.iter().take_while(|step| step.mode == Mode::Probe) {
+        first.push(recorded_db_turn(&mut driver, Mode::Probe, &step.payload));
+    }
+    first.push(recorded_db_turn(&mut driver, Mode::Read, causal_probe_sql));
+    driver.begin_new_task();
+    apply_turn_world_events(&mut driver, &next).unwrap();
+    let second = recorded_db_turn(&mut driver, Mode::Read, causal_probe_sql);
+    let history = vec![
+        PublicRoomEvidence::Room { request: root.user_prompt.clone(), turns: first.clone() },
+        PublicRoomEvidence::Room { request: next.user_prompt.clone(), turns: vec![second.clone()] },
+    ];
+    let ancestors = [&root, &next];
+    let db = driver.backend();
+    let ledger = archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &history, db, Some(&ancestors)).unwrap();
+    assert_eq!(ledger.all_session_observed_relations().len(), 2);
+    assert_eq!(ledger.prior_reads().len(), 1);
+    assert_eq!(ledger.prior_reads()[0].history_coordinate, Some((1, 0)));
+    assert_eq!(ledger.unmutated_reads_before(None).len(), 1);
+    assert!(ledger.all_session_observed_relations().iter().any(|(_, rows)| rows.rows.iter().flatten().any(|cell| matches!(cell, SqlScalar::Text(value) if value.ends_with(" East")))));
+    assert!(!ledger.unmutated_reads_before(None).iter().any(|(_, page)| page.relation.rows.iter().flatten().any(|cell| matches!(cell, SqlScalar::Text(value) if value.ends_with(" East")))));
+
+    // This page matches the child's database yet did not exist when the root issued the read.
+    let mut forged = history.clone();
+    first.last_mut().unwrap().observation = second.observation;
+    forged[0] = PublicRoomEvidence::Room { request: root.user_prompt.clone(), turns: first };
+    let rejected = archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &forged, db, Some(&ancestors)).unwrap();
+    assert_eq!(rejected.all_session_observed_relations().len(), 1);
+    assert_eq!(rejected.prior_reads()[0].history_coordinate, Some((1, 0)));
+    assert!(archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &forged, db, Some(&ancestors[..1])).is_err());
+
+    // A real agent commit changes the historical shadow only when its observed verb and row count agree.
+    apply_turn_world_events(&mut driver, &root).unwrap();
+    let commit = driver.execute_turn(Mode::Write, committed_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+    assert!(commit.ok, "{commit:?}");
+    let mut history_with_commit = history;
+    let PublicRoomEvidence::Room { turns, .. } = &mut history_with_commit[0] else { unreachable!() };
+    turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Write, committed_sql), &format_observation_wire_chunk(&commit).unwrap()));
+    let ledger = archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &history_with_commit,
+        driver.backend(), Some(&ancestors)).unwrap();
+    assert_eq!(ledger.all_session_observed_relations().len(), 2);
+    let PublicRoomEvidence::Room { turns, .. } = &mut history_with_commit[0] else { unreachable!() };
+    turns.last_mut().unwrap().observation = None;
+    assert!(archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &history_with_commit,
+        driver.backend(), Some(&ancestors)).is_err());
+
+}
