@@ -5,6 +5,7 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_core::Mode;
 use portia_runtime::{CalibrationTurnCapture, EpisodeSpanKind, EpisodeWireSpan};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
 mod observation;
@@ -26,7 +27,10 @@ pub(in crate::nursery_cmd) struct SpanRange {
 
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct DecisionTape {
-    history: Option<usize>,
+    history: usize,
+    history_sha256: String,
+    entry_prompt_sha256: String,
+    entry_prompt_turn: usize,
     turn: [usize; 4],
     router: Cursor,
     payload: SpanRange,
@@ -54,6 +58,8 @@ struct Prefix {
     span: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     observation: Option<ToolReceipt>,
+    #[serde(skip)]
+    digest: [u8; 32],
 }
 
 #[derive(Serialize)]
@@ -66,17 +72,20 @@ pub(in crate::nursery_cmd) struct OperationalTape {
     span_ids: HashMap<Vec<u8>, usize>,
     #[serde(skip)]
     prefix_ids: HashMap<(Option<usize>, usize), Vec<usize>>,
+    #[serde(skip)]
+    span_digests: Vec<[u8; 32]>,
 }
 
 impl Default for OperationalTape {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             spans: Vec::new(),
             prefixes: Vec::new(),
             driver_replies: BTreeMap::new(),
             span_ids: HashMap::new(),
             prefix_ids: HashMap::new(),
+            span_digests: Vec::new(),
         }
     }
 }
@@ -89,11 +98,17 @@ impl OperationalTape {
         span.captured_layers.clear();
         span.captured_sites.clear();
         let key = serde_json::to_vec(&span)?;
-        Ok(*self.span_ids.entry(key).or_insert_with(|| {
-            let i = self.spans.len();
-            self.spans.push(span);
-            i
-        }))
+        if let Some(index) = self.span_ids.get(&key) {
+            return Ok(*index);
+        }
+        let mut canonical = serde_json::to_value(&span)?;
+        canonical.sort_all_objects();
+        self.span_digests
+            .push(Sha256::digest(serde_json::to_vec(&canonical)?).into());
+        let index = self.spans.len();
+        self.spans.push(span);
+        self.span_ids.insert(key, index);
+        Ok(index)
     }
 
     pub(in crate::nursery_cmd) fn record(
@@ -102,9 +117,26 @@ impl OperationalTape {
         observations: &HistoryObservations,
         bindings: Option<&sql::BoundSource>,
         warranted: bool,
+        trajectory: &super::evidence::CaptureTrajectory,
+        reference_step: usize,
     ) -> Result<DecisionTape> {
         let mut history = None;
+        let mut entry_prompt = Sha256::new();
+        let mut actor_turns = 0;
+        let mut saw_prompt = false;
         for span in &capture.history_spans {
+            match span.kind {
+                EpisodeSpanKind::UserPromptSegment { turn_index, .. }
+                    if turn_index == trajectory.entry_prompt_turn =>
+                {
+                    entry_prompt.update(span.text.as_bytes());
+                    saw_prompt = true;
+                }
+                EpisodeSpanKind::AssistantCollapsedSpan {
+                    collapsed_index: 0, ..
+                } => actor_turns += 1,
+                _ => {}
+            }
             let receipt = if let EpisodeSpanKind::ToolObservation { turn_index, .. } = span.kind {
                 let receipt = observations
                     .get(&turn_index)
@@ -128,7 +160,14 @@ impl OperationalTape {
                     *id
                 } else {
                     let id = self.prefixes.len();
+                    let parent = history.map_or([0; 32], |i| self.prefixes[i].digest);
+                    let digest = Sha256::new()
+                        .chain_update(parent)
+                        .chain_update(self.span_digests[span])
+                        .finalize()
+                        .into();
                     self.prefixes.push(Prefix {
+                        digest,
                         parent: history,
                         span,
                         observation: receipt.cloned(),
@@ -138,6 +177,26 @@ impl OperationalTape {
                 },
             );
         }
+        let history = history.context("operational turn has no worker history")?;
+        ensure!(
+            saw_prompt
+                && format!("{:x}", entry_prompt.finalize()) == trajectory.entry_prompt_sha256,
+            "worker prefix does not contain the original framed task prompt"
+        );
+        ensure!(
+            actor_turns == trajectory.entry_prompt_turn + reference_step,
+            "worker history has {actor_turns} previous turns at entry {} step {reference_step}",
+            trajectory.entry_prompt_turn
+        );
+        let history_sha256 = format!(
+            "{:x}",
+            Sha256::new()
+                .chain_update(b"portia-operational-history-v1\0")
+                .chain_update(trajectory.trajectory_id.as_bytes())
+                .chain_update((reference_step as u64).to_le_bytes())
+                .chain_update(self.prefixes[history].digest)
+                .finalize()
+        );
         let mut turn = [0; 4];
         for (dst, span) in turn.iter_mut().zip(&capture.spans) {
             *dst = self.intern_span(span)?;
@@ -173,6 +232,9 @@ impl OperationalTape {
         };
         Ok(DecisionTape {
             history,
+            history_sha256,
+            entry_prompt_turn: trajectory.entry_prompt_turn,
+            entry_prompt_sha256: trajectory.entry_prompt_sha256.clone(),
             turn,
             router: Cursor {
                 span: turn[router],
@@ -230,7 +292,7 @@ impl OperationalTape {
         }
         for decision in decisions {
             if let Some(t) = &mut decision.tape {
-                t.history = t.history.map(|i| i + prefixes);
+                t.history += prefixes;
                 for i in &mut t.turn {
                     *i += spans;
                 }
@@ -241,6 +303,7 @@ impl OperationalTape {
                 }
             }
         }
+        self.span_digests.extend(shard.span_digests);
         self.driver_replies.extend(shard.driver_replies);
         self.spans.extend(shard.spans);
         self.prefixes.extend(shard.prefixes);
@@ -280,11 +343,38 @@ impl OperationalTape {
         }
         for prefix in &mut self.prefixes {
             if let Some(obs) = &mut prefix.observation {
+                obs.outcome.verify_wire(&self.spans[prefix.span].text)?;
                 obs.locate(&offsets[prefix.span])?;
             }
         }
         for d in decisions {
             if let Some(t) = &mut d.tape {
+                if let Some(reply) = &t.driver_reply {
+                    let wire = self
+                        .driver_replies
+                        .get(&reply.wire_sha256)
+                        .context("outgoing driver receipt is missing")?;
+                    reply.verify_wire(wire)?;
+                }
+                if let Some(trace) = &d.post_think {
+                    let span = &self.spans[t.turn[0]];
+                    ensure!(
+                        trace.text == span.text
+                            && trace.token_ids == span.token_ids
+                            && trace.teacher_forced == trace.model_emission.is_none(),
+                        "thinking trace does not match worker span or ownership"
+                    );
+                    if let Some(emission) = &trace.model_emission {
+                        let [lo, hi] = emission
+                            .span_tokens
+                            .context("model emission lacks worker positions")?;
+                        let prefix = portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
+                        ensure!(offsets[t.turn[0]].get(lo) == Some(&prefix.len()) && span.text.starts_with(prefix)
+                            && span.token_ids.get(lo..hi) == Some(emission.token_ids.as_slice())
+                            && trie.decode(&emission.token_ids) == emission.text.as_bytes(),
+                            "model emission is not the exact sampled data following the worker prefill");
+                    }
+                }
                 t.check_capture_rows(
                     &self.spans,
                     &row_tokens[d.router_row..d.router_row + d.capture_row_count],

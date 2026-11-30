@@ -575,7 +575,7 @@ fn harvest_trajectory(
     history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
     validate_calibration_history(&history)?;
 
-    let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant)?;
+    let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant, room_start / 2)?;
     let mut observed = Vec::with_capacity(steps.len());
     let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
     for (step_index, step) in steps.iter().enumerate() {
