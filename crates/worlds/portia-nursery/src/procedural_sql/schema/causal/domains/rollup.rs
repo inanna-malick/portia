@@ -125,6 +125,7 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     let cancel = b.cancelled;
     let m = b.base_minutes;
     // Both logs contain the same number and kinds of receipts. Only the receipt's owner differs.
+    // Two background deliveries have no receipt, balancing the two repeated scan entries.
     let repeated_item = if retries { 1 } else { 7 };
     let retry = format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+{repeated_item},'{good}'),({k}+{n}+31,{k}+{n}+{repeated_item},'{unsuccessful}');");
     format!("INSERT INTO {g} VALUES({k},'{}'),({k}+1,'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
@@ -139,5 +140,5 @@ INSERT INTO {i} VALUES
  ({k}+{n}+6,{k}+1,{k}+1,'2026-10-20T00:00:00Z',20,NULL,NULL,0),
  ({k}+{n}+7,{k},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
  ({k}+{n}+8,{k},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
-INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i};{retry}",b.slow,b.peer,b.production,b.test)
+INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i} WHERE {iid}>{k}+2 OR {iid}>{k}+{n};{retry}",b.slow,b.peer,b.production,b.test)
 }
