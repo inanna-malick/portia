@@ -1,6 +1,7 @@
 //! Sealed `DriverObservation` envelope, typed operation tags (`ObservationOperation`),
 //! and plain-text `<tool_response>` wire serialization (`format_observation_wire_chunk`).
 
+mod column_sketch;
 mod envelope;
 mod ops;
 mod psql_wire;
