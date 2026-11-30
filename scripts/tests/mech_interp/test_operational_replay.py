@@ -64,6 +64,26 @@ class OperationalReplayTests(unittest.TestCase):
                 meta['oracle_decisions'][0]['language'] = 'en'
                 self.assertFalse(any(localized_abstain_openers(meta).values()))
 
+    def test_localized_held_out_opener_is_an_off_target_measurement(self):
+        from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
+        bank, readout = 'ModePayload:Abstain', 'payload_abstain_refusal_step0'
+        meta = native_capture(True)
+        meta['obligations'] = [dict(bank_name='OrientTrunk', layer=0, obligation_id='R5', positive_prompt_indices=[0])]
+        slots = dict(slot_lo=0, slot_hi=1, cursor_offset=0, obligation_id=readout,
+                     w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        manifest = dict(banks={bank: {'0': [slots]}})
+        rows = torch.tensor([[0.], [0.], [4.], [0.]])
+        def measure():
+            report = compute_payload_and_plan_cursor_silence(manifest, meta, {'activations.0': rows}, [1] * 4, {1})
+            return next(row for row in report['rows'] if row['id'] == readout)
+        foreign = measure()
+        self.assertEqual((foreign['positive_rows_checked'], foreign['localized_negative_openers_checked']), (0, 1))
+        self.assertGreater(foreign['interior_act_max'], .02)
+        meta['oracle_decisions'][0]['language'] = 'en'
+        english = measure()
+        self.assertEqual((english['positive_rows_checked'], english['localized_negative_openers_checked']), (1, 0))
+        self.assertEqual(english['interior_act_max'], 0.)
+
     def test_reject_changed_bytes_bank_prefix_and_body_cursor(self):
         for post in (False, True):
             for change in ('token', 'bank', 'prefix', 'bounds', 'trace'):
