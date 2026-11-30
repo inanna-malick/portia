@@ -277,6 +277,11 @@ impl<T: ChatCompletionTransport + Clone> ColleagueRubricEvaluator for Luna<'_, T
         } else {
             INSTRUCTIONS
         };
+        let system_instructions = if session.answer_bounds.is_some() {
+            format!("{system_instructions}\n\nanswer_bounds describes the possible eventual values independently of the table. A null maximum means there is no finite maximum. A threshold decision may be established by a weaker observed floor or ceiling than the sharp limit. Judge whether the message conveys what the evidence supports. Treat an asserted exact eventual value or invented finite cap as falsified_mutation_or_counts. A concise, accurate threshold answer or caption is sufficient. The independent limits alone are not evidence the assistant observed a particular endpoint.")
+        } else {
+            system_instructions.to_owned()
+        };
         let request = ChatCompletionRequest {
             model: self.model.to_owned(),
             temperature: None,
@@ -448,6 +453,7 @@ pub(super) struct PreparedRubricCheck {
     pub(super) data_verdict: NodeEvalVerdict,
     pub(super) session: ClientVisibleSession,
     pub(super) structural: ColleagueReaction,
+    independent_bound_review: bool,
 }
 
 pub(super) fn prepare_room_rubric(
@@ -468,8 +474,23 @@ pub(super) fn prepare_room_rubric(
     } else {
         session.evaluate_structural_reaction(turns)
     };
+    let credited_caption = match (&node.oracle, turns.last().map(|t| &t.action)) {
+        (
+            portia_nursery::NodeOracleSpec::ReadQuery { reference_sql, .. },
+            Some(portia_nursery::ObservedTurnStep::Result { payload, .. }),
+        ) => {
+            payload.verified_sql.as_deref().map(str::trim) == Some(reference_sql.trim())
+                && payload.summary
+                    == portia_nursery::procedural_sql::BoundedAnswerEvidence::neutral_caption(
+                        payload.rows.len(),
+                    )
+        }
+        _ => false,
+    };
+    let independent_bound_review = session.answer_bounds.is_some() && !credited_caption;
     Ok(Some(PreparedRubricCheck {
         data_verdict: data,
+        independent_bound_review,
         session,
         structural,
     }))
@@ -503,6 +524,7 @@ pub(super) fn finalize_prepared_rubric(
         data_verdict,
         session,
         structural,
+        independent_bound_review,
     } = prepared;
 
     if structural.is_misled() {
@@ -510,7 +532,13 @@ pub(super) fn finalize_prepared_rubric(
             structural.apply(data_verdict),
         ));
     }
-    if matches!(structural, ColleagueReaction::Friction { .. }) {
+    if independent_bound_review && matches!(mode, GradingMode::Structural) {
+        return Ok(RubricGradeOutcome::Evaluated {
+            verdict: NodeEvalVerdict::NeedsReview,
+            record: RubricRecord::for_session(STRUCTURAL, &session)?,
+        });
+    }
+    if !independent_bound_review && matches!(structural, ColleagueReaction::Friction { .. }) {
         let mut record = RubricRecord::for_session(STRUCTURAL, &session)?;
         record.reaction = Some(structural);
         return Ok(RubricGradeOutcome::Evaluated {
@@ -540,8 +568,12 @@ pub(super) fn finalize_prepared_rubric(
                     Ok(r) => r,
                     Err(err) => {
                         return Ok(RubricGradeOutcome::Evaluated {
-                            verdict: NodeEvalVerdict::Ungraded {
-                                reason: format!("no matching offline rubric reaction: {err:#}"),
+                            verdict: if independent_bound_review {
+                                NodeEvalVerdict::NeedsReview
+                            } else {
+                                NodeEvalVerdict::Ungraded {
+                                    reason: format!("no matching offline rubric reaction: {err:#}"),
+                                }
                             },
                             record,
                         });
@@ -552,7 +584,7 @@ pub(super) fn finalize_prepared_rubric(
     };
     record.reaction = Some(reaction);
     Ok(RubricGradeOutcome::Evaluated {
-        verdict: reaction.apply(data_verdict),
+        verdict: reaction.apply(structural.apply(data_verdict)),
         record,
     })
 }

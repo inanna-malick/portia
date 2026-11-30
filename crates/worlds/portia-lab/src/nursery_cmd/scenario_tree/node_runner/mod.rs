@@ -384,6 +384,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
         canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official), cfg.review_bank_sha256.as_deref())?;
+    let data_passed = data_verdict.is_pass();
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
         grading_mode,
@@ -394,7 +395,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &inherited_history,
     )?
     .into_verdict_and_record();
-    let completed_with_usable_poststate = verdict.is_pass() && abort_diag.is_none();
+    let completed_with_usable_poststate = data_passed && abort_diag.is_none()
+        && (verdict.is_pass() || matches!(verdict, NodeEvalVerdict::NeedsReview));
     let verdict = review::apply_reviews(verdict, &spec_reviews);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let schema_trait = tree.world.schema_trait_slug();
