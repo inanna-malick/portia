@@ -15,6 +15,11 @@ pub(crate) struct Workspace {
     pub key: i64,
     pub rows: i64,
     pub balance: i64,
+    pub live_seats: i64,
+    pub cached_seats: i64,
+}
+impl Workspace {
+    pub(crate) fn blocking_bill(&self) -> i64 { self.key + self.rows + 1 }
 }
 pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
     let (key, rows) = dimensions(w);
@@ -78,6 +83,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
             "staging",
         ),
     };
+    let live_seats = 4 + (w.seed.rotate_right(7) % 6) as i64;
+    let drift = 1 + (w.seed.rotate_left(17) % 3) as i64;
     Workspace {
         account,
         seat,
@@ -94,6 +101,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
         stage,
         key,
         rows: (rows - 5).max(1),
+        live_seats,
+        cached_seats: if w.seed & 1 == 0 { live_seats - drift } else { live_seats + drift },
         balance: 300 + (w.seed % 7500) as i64,
     }
 }
@@ -127,6 +136,8 @@ pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
     let [i, iid, amount, paid_day] = b.bill;
     let k = b.key;
     let n = b.rows;
+    let live = b.live_seats;
+    let cache = b.cached_seats;
     let name = b.name;
     let prod = b.prod;
     let stage = b.stage;
@@ -142,9 +153,9 @@ pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
             format!("UPDATE {i} SET {recipient}={id};"),
         _ => String::new(),
     };
-    format!("INSERT INTO {t} VALUES({k},'{name}',10,'https://tenant-{k}.invalid/notify',NULL),({k}+1,'Peer {name}',2,'https://peer-{k}.invalid/notify',NULL);
-WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<7) INSERT INTO {s} SELECT {k}+x,{k},NULL FROM seq;
-INSERT INTO {s} VALUES({k}+8,{k},'2026-10-30'),({k}+9,{k}+1,NULL),({k}+10,{k}+1,NULL);
+    format!("INSERT INTO {t} VALUES({k},'{name}',{cache},'https://tenant-{k}.invalid/notify',NULL),({k}+1,'Peer {name}',2,'https://peer-{k}.invalid/notify',NULL);
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{live}) INSERT INTO {s} SELECT {k}+x,{k},NULL FROM seq;
+INSERT INTO {s} VALUES({k}+{live}+1,{k},'2026-10-30'),({k}+{live}+2,{k}+1,NULL),({k}+{live}+3,{k}+1,NULL);
 INSERT INTO {h} VALUES({k},{k},'{prod}',0,0),({k}+1,{k},'{stage}',1,0),({k}+2,{k}+1,'{prod}',1,14);
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n}) INSERT INTO {i} ({iid},{id},{amount},{paid_day}) SELECT {k}+x,{k}+1,0,'2026-10-28' FROM seq;
 INSERT INTO {i} ({iid},{id},{amount},{paid_day}) VALUES({k}+{n}+1,{k},{balance},{paid}),({k}+{n}+2,{k},0,NULL),({k}+{n}+3,{k}+1,900,NULL),({k}+{n}+4,{k},0,'2026-10-30'),({k}+{n}+5,{k}+1,{other_balance},{other_paid});\n{fill}")

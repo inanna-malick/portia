@@ -41,8 +41,8 @@ pub enum DbProjectionOp {
     BillingRemittance { allocation: RemittanceAllocation },
     Cohort { unfinished_jobs: bool },
     CohortRollup { window_scoped_cap: bool },
-    Rollup { retry_fanout: bool },
-    Workspace { open_invoice: bool },
+    Rollup { retry_fanout: bool, #[serde(default)] period_closed: bool },
+    Workspace { open_invoice: bool, #[serde(default)] staging_failure: bool },
     WorkspaceDirectory { statement_recipient: StatementRecipientStorage },
 }
 
@@ -59,8 +59,8 @@ impl DbProjectionOp {
             Self::Billing { retained_history } => matches!(other, Self::Billing { retained_history: h } if h != retained_history),
             Self::Cohort { unfinished_jobs } => matches!(other, Self::Cohort { unfinished_jobs: u } if u != unfinished_jobs),
             Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
-            Self::Rollup { retry_fanout } => matches!(other, Self::Rollup { retry_fanout: r } if r != retry_fanout),
-            Self::Workspace { open_invoice } => matches!(other, Self::Workspace { open_invoice: i } if i != open_invoice),
+            Self::Rollup { retry_fanout, period_closed } => matches!(other, Self::Rollup { retry_fanout: r, period_closed: p } if (r != retry_fanout) ^ (p != period_closed)),
+            Self::Workspace { open_invoice, staging_failure } => matches!(other, Self::Workspace { open_invoice: i, staging_failure: p } if (i != open_invoice) ^ (p != staging_failure)),
             Self::WorkspaceDirectory { statement_recipient } => matches!(other, Self::WorkspaceDirectory { statement_recipient: r } if r != statement_recipient),
         }
     }
@@ -75,8 +75,8 @@ impl DbProjectionOp {
             Self::Billing { .. } => Self::Billing { retained_history: false },
             Self::Cohort { .. } => Self::Cohort { unfinished_jobs: false },
             Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
-            Self::Rollup { .. } => Self::Rollup { retry_fanout: false },
-            Self::Workspace { .. } => Self::Workspace { open_invoice: false },
+            Self::Rollup { .. } => Self::Rollup { retry_fanout: false, period_closed: false },
+            Self::Workspace { .. } => Self::Workspace { open_invoice: false, staging_failure: false },
             Self::WorkspaceDirectory { .. } => Self::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
         }
     }
