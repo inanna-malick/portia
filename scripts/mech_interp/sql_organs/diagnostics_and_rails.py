@@ -321,7 +321,8 @@ def _held_out_router_rail(plan, obligations, diagnostics):
 
 
 @torch.no_grad()
-def verify_published_router(rails, model, manifest, plan, obligations, guard_tapes, *, row_worlds=None, decisions=None):
+def verify_published_router(rails, model, manifest, plan, obligations, guard_tapes, *, row_worlds=None,
+                            decisions=None, permanent_router_slice=None):
     """Replay every supervised guard decision and reconcile it with the Rust positive-row inventory."""
     if rails['failures']:
         rails['deployed_held_out_router'] = dict(status='skipped_after_failed_rail')
@@ -362,7 +363,12 @@ def verify_published_router(rails, model, manifest, plan, obligations, guard_tap
         signed[row] = decision
 
     layer = plan['target_layer']
-    entries = manifest['banks'].get('OrientTrunk', {}).get(str(layer), [])
+    if permanent_router_slice is None:
+        entries = manifest['banks'].get('OrientTrunk', {}).get(str(layer), [])
+    else:
+        if manifest['banks']:
+            raise ValueError('a fused static router must have no switchable banks')
+        entries = manifest['permanent_static'].get(str(layer), [])[permanent_router_slice]
     last = None
 
     def capture(_, args):
@@ -413,9 +419,16 @@ def verify_published_router(rails, model, manifest, plan, obligations, guard_tap
 
     report, failures = _held_out_router_rail(plan, obligations, diagnostics)
     failures.extend(incomplete)
-    report['scope'] = 'candidate banks replayed through each warranted physical guard-world router cursor'
+    report['scope'] = ('candidate banks replayed through each warranted physical guard-world router cursor'
+                       if permanent_router_slice is None else
+                       'permanent static candidate replayed through each warranted physical guard-world router cursor')
     report['status'] = 'failed' if failures else 'passed'
     report['coverage'] = coverage
+    if permanent_router_slice is not None:
+        report['permanent_router_slots'] = {
+            rule: [[entry['slot_lo'], entry['slot_hi']] for entry in entries if entry.get('obligation_id') == rule]
+            for rule in sorted(expected)
+        }
     report['canonical_positive_rows'] = {rule: rows['replayed_canonical_rows'] for rule, rows in coverage.items()}
     rails['deployed_held_out_router'] = report
     rails['failures'].extend(failures)
