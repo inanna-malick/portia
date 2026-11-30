@@ -35,7 +35,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         }
         let ObservedTurnStep::Ask { question, resolution: AskResolution::OperatorClarified } = &turn.action else { continue };
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
-            .map(parse_sql_tool_response_wire).transpose()? else { continue; };
+            .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
         ensure!(node.ask_reply.as_deref() == Some(clarification.as_str()), "settled Ask receipt contains a different operator reply");
         let basis = match assess_causal_ask(&db, &visible, inherited, &turns[..index], question) {
             CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic | CausalAskAssessment::Required => continue,
