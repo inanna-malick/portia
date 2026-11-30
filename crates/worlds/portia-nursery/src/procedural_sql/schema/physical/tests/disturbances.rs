@@ -277,7 +277,7 @@ fn two_posting_modifiers_compose_and_reject_naive_sums_on_sqlite() -> Result<()>
             let [_,account,..] = b.account;
             let [journal,_,exception] = billing::posting_columns(world).unwrap();
             let naive = format!("SELECT SUM({bill}.{qty}),SUM({bill}.{cents}) FROM {bill} JOIN {journal} ON {journal}.{id}={bill}.{id} WHERE {bill}.{account}={} AND {bill}.{day}='2026-10-31' AND COALESCE({journal}.{exception},'')<>'void';", b.key);
-            let null_wrong = reference_sql.replace(&format!("COALESCE({journal}.{exception},'')"), &format!("{journal}.{exception}"));
+            let null_wrong = reference_sql.replace(&format!("({journal}.{exception} IS NULL OR {journal}.{exception}<>'void')"), &format!("{journal}.{exception}<>'void'"));
             for wrong in [naive, null_wrong] {
                 assert_ne!(query_sqlite_relation(&db,&wrong)?.rows, rows);
                 assert!(!evaluate_node_submission(&tree.world,room,NodeSubmission::SingleSql(&wrong)).is_pass());

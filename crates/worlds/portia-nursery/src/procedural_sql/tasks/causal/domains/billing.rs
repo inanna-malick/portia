@@ -25,7 +25,7 @@ pub(super) fn node(
     let mut scope = format!("{a}.{label}='{name}' AND {i}.{day}='2026-10-31'");
     let postings = crate::procedural_sql::schema::causal::domains::billing::posting_columns(world);
     if let Some([journal, _, exception]) = postings {
-        scope.push_str(&format!(" AND EXISTS (SELECT 1 FROM {journal} WHERE {journal}.{iid}={i}.{iid} AND COALESCE({journal}.{exception},'')<>'void')"));
+        scope.push_str(&format!(" AND EXISTS (SELECT 1 FROM {journal} WHERE {journal}.{iid}={i}.{iid} AND ({journal}.{exception} IS NULL OR {journal}.{exception}<>'void'))"));
     }
     let original=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<={i}.{issued} ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
     let revised=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<='2026-11-02' ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
