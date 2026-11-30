@@ -9,6 +9,7 @@ from portia_schemas._json import Field, read_json_object
 from portia_schemas.capture_and_plan import capture_sidecar_path
 
 from .. import fisher_compiler as _pkg
+from .capture import require_compilable_capture
 from .ribbon import _guarded_carry_gate, _stage_carry_deltas
 
 
@@ -34,6 +35,7 @@ class _SolveGeometry:
             self.meta = _pkg._verify_preloaded_bundle_provenance(cpath, cached_meta, self.tensors)
         else:
             self.meta, self.tensors = _pkg.load_capture_bundle(cpath)
+        require_compilable_capture(self.meta)
         self.capture_sha256 = self.meta["_opened_capture_bytes_sha256"]
         self.opened_sidecar_sha = self.meta.get("_opened_sidecar_bytes_sha256")
         raw_plan = _pkg.resolve_lowered_circuit_plan(
@@ -89,6 +91,8 @@ class _SolveGeometry:
         if self.fit_trajs is not None:
             self.fit_trajs = self.fit_trajs.intersection(self.traj_ids)
         self.ep_ids = _pkg.segment_capture_episodes(self.meta, self.n_rows, world_ids=self.traj_ids)
+        self.meta, excluded_pairs, self.oracle_fit_report = self.oracle_fit.select(
+            self.meta, self.tensors, self.traj_ids, self.fit_trajs)
 
         # Constant-angle geodesic scaling (`rot_sod`): scale residual writes by measured
         # `median(||R_target||_2) / 21.55` (`0.46` on 0.8B `L22`, `1.41` on 2B `L22`, `2.46` on 4B
@@ -108,7 +112,7 @@ class _SolveGeometry:
         self.sibling_pair_diagnostics = {}
         g_sib_pair, n_sib_pairs = _pkg.fit_sibling_pair_g_pair_whitener(
             self.tensors, self.layer, self.d, fit_trajs=self.fit_trajs, meta=self.meta,
-            diagnostics=self.sibling_pair_diagnostics,
+            diagnostics=self.sibling_pair_diagnostics, excluded_pairs=excluded_pairs,
         )
         if g_sib_pair is not None and n_sib_pairs > 0:
             G_pair = G_pair + g_sib_pair

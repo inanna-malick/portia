@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 import torch
 
 from mech_interp.fisher_compiler import (
+    OracleFitPolicy,
     _solve_two_factor_span_diode, _unwrap_sql_circuit_plan, _verify_preloaded_bundle_provenance,
     compile_fisher_cartridge_from_captures, fit_sibling_pair_g_pair_whitener, load_capture_bundle,
     resolve_lowered_circuit_plan, segment_capture_trajectories,
@@ -21,6 +22,77 @@ from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bund
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_oracle_fit_counts_supported_trajectories_and_preserves_guard_and_shared_positives(self):
+        worlds = [0, 0, 0, 0, 1, 0]
+        rule = 'R6_ask_ambiguous_candidates'
+        other = 'R8a_write_target_row'
+        def decision(row, canonical, agrees, trajectory, label=rule):
+            return dict(router_row=row, positive_router_row=canonical, model_agrees=agrees, warranted=True,
+                        world_id=worlds[row], trajectory_id=f'{trajectory:064x}', rule=label)
+        decisions = [
+            decision(0, 0, False, 1), decision(1, 0, True, 2), decision(2, 2, False, 3),
+            decision(3, 0, None, 2), decision(4, 4, False, 4), decision(5, 5, True, 5, other),
+        ]
+        obligation = dict(obligation_id=rule, bank_name='OrientTrunk', positive_prompt_indices=[0, 2, 4],
+                          negative_prompt_indices=[5], background_prompt_indices=[])
+        meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds,
+                    obligations=[obligation, dict(obligation, obligation_id=other, positive_prompt_indices=[5])],
+                    sibling_pairs=dict(router_rows=[[0, 5], [1, 5]], world_ids=[0, 0]))
+        tensors = {'sibling_pairs.post_pos_mean.22': torch.eye(2), 'sibling_pairs.post_neg_mean.22': torch.zeros(2, 2)}
+        policy = OracleFitPolicy(exclude_warranted_disagreements=True, min_fit_worlds_per_rule=1,
+                                 min_fit_trajectories_per_rule=1)
+        selected, excluded, report = policy.select(meta, tensors, worlds, {0})
+        self.assertEqual(report['rules'][rule], dict(fit_positive_rows=1, fit_worlds=1, fit_trajectories=1))
+        self.assertEqual(excluded, {0})
+        self.assertEqual(selected['obligations'][0]['positive_prompt_indices'], [0, 4])
+        self.assertEqual(selected['obligations'][0]['negative_prompt_indices'], [5])
+        self.assertEqual(meta['obligations'][0]['positive_prompt_indices'], [0, 2, 4])
+        _, used = fit_sibling_pair_g_pair_whitener(tensors, 22, 2, meta=selected, fit_trajs={0}, excluded_pairs=excluded)
+        self.assertEqual(used, 1)
+        for strict in (OracleFitPolicy(min_fit_worlds_per_rule=2),
+                       OracleFitPolicy(exclude_warranted_disagreements=True, min_fit_trajectories_per_rule=2)):
+            with self.assertRaisesRegex(ValueError, rule + ': insufficient fit support'):
+                strict.select(meta, tensors, worlds, {0})
+        for changed in (dict(oracle_decisions=decisions[:-1]),
+                        dict(oracle_decisions=[dict(decisions[0], world_id=1), *decisions[1:]]),
+                        dict(oracle_decisions=[dict(decisions[0], positive_router_row=4), *decisions[1:]]),
+                        dict(capture_row_banks=['ModePayload:Read'] * len(worlds)),
+                        dict(sibling_pairs=dict(router_rows=[[0, 4], [1, 5]], world_ids=[0, 0]))):
+            with self.assertRaises(ValueError):
+                policy.select(meta | changed, tensors, worlds, {0})
+        old = {key: value for key, value in meta.items() if key != 'oracle_decisions'}
+        self.assertIs(OracleFitPolicy().select(old, tensors, worlds, {0})[0], old)
+        with self.assertRaisesRegex(ValueError, 'oracle_decisions'):
+            policy.select(old, tensors, worlds, {0})
+
+    def test_compiler_reports_only_fit_worlds_for_opt_in_oracle_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-2B-Base', 6144)
+            data['oracle_decisions'] = [
+                dict(router_row=i, positive_router_row=i, world_id=data['row_trajectory_ids'][i],
+                     trajectory_id=f'{i:064x}', rule=ob['obligation_id'], warranted=True, model_agrees=None)
+                for ob in data['obligations'] if ob['bank_name'] == 'OrientTrunk'
+                for i in ob['positive_prompt_indices']
+            ]
+            capture.write_text(json.dumps(data))
+            policy = OracleFitPolicy(min_fit_trajectories_per_rule=1, min_fit_worlds_per_rule=1)
+            result = compile_fisher_cartridge_from_captures(capture, oracle_fit=policy, guard_trajs={1}, router_only=True)
+            self.assertEqual(result['oracle_fit_support']['rules']['R1_probe_catalog_initial'],
+                             dict(fit_worlds=1, fit_trajectories=1, fit_positive_rows=1))
+
+    def test_diagnostic_capture_is_readable_but_never_compiled_even_if_preloaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / 'capture.json'
+            sidecar = Path(tmp) / 'capture.safetensors'
+            save_file({'activations.22': torch.ones(2, 2)}, sidecar)
+            capture.write_text(json.dumps(dict(status='diagnostic_activations', activations_safetensors=sidecar.name)))
+            bundle = load_capture_bundle(capture)
+            self.assertEqual(bundle[0]['status'], 'diagnostic_activations')
+            for preload in (bundle, None):
+                with self.subTest(preloaded=preload is not None), self.assertRaisesRegex(ValueError, 'diagnostic_activations'):
+                    compile_fisher_cartridge_from_captures(capture, preloaded_bundle=preload)
+
     def test_opener_offsets_are_validated_before_grouping_and_require_guard_positives(self):
         bank, opener = 'ModePayload:Write', 'payload_write_opener_update'
         entry = dict(w_gate=[[0.]], w_up=[[0.]], w_down=[[1.]], obligation_id=opener)

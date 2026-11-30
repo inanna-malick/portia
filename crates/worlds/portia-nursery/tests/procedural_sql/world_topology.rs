@@ -284,7 +284,8 @@ fn topology_signature_rooms_move_across_portfolio_seeds() {
                 .map(|n| match n.task_kind {
                     BranchTaskKind::ReadSelect(shape) => Some(shape.slug()),
                     BranchTaskKind::CommitDml { op, .. } => Some(op.slug()),
-                    BranchTaskKind::ClarifyAsk(_)
+                    BranchTaskKind::Operational { .. }
+                    | BranchTaskKind::ClarifyAsk(_)
                     | BranchTaskKind::ConstraintOrMissingAbstain(_)
                     | BranchTaskKind::WarmFollowup(_)
                     | BranchTaskKind::SqlErrorSelfRepair(_) => None,

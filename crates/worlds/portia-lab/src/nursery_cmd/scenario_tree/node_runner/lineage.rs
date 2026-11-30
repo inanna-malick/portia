@@ -182,6 +182,11 @@ pub(super) fn run_self_check_reference_steps(
         let plan = step.grounded_plan_line();
 
         let obs = match (&step.harvest_role, &step.driver_effect) {
+            _ if step.mode == Mode::Write && !clarification.write_permitted => {
+                driver.execute_turn(Mode::Write, &step.payload, |_| {
+                    Ok(portia_core::SessionInterruptReply::VetoWrite)
+                })
+            }
             (_, StepDriverEffect::ChitchatYield) => {
                 awaiting_clarification = true;
                 driver.chitchat_ask_observation(idx)
@@ -208,15 +213,16 @@ pub(super) fn run_self_check_reference_steps(
             }
             (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
-                    if let Some(reply) = clarification.reply(node).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload).resume() {
                         driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                     } else {
                         awaiting_clarification = true;
                         driver.chitchat_ask_observation(idx)
                     }
                 } else {
-                    let reply = portia_core::SessionInterruptReply::ApproveWrite;
-                    driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
+                    driver.execute_turn(step.mode, &step.payload, |_| {
+                        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+                    })
                 }
             }
         };
@@ -270,6 +276,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
         target_nid,
         bank_policy,
         portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+        None,
     )
 }
 
@@ -278,6 +285,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
     wire_style: portia_core::QwenTurnWireStyle,
+    snapshot: Option<&std::path::Path>,
 ) -> Result<NodeParentFrontier> {
     let lineage = tree.lineage_to(target_nid)?;
     let ancestor_count = lineage.len().saturating_sub(1);
@@ -292,6 +300,10 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
     for (wave_idx, anc_node) in lineage[..ancestor_count].iter().enumerate() {
         if wave_idx > 0 {
             temp_driver.begin_new_task();
+        }
+        if anc_node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty()) {
+            temp_driver.set_read_only(false)?;
+            portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
         }
         temp_driver.set_read_only(anc_node.is_read_only())?;
         let (mut anc_events, _awaiting_ask) = run_self_check_reference_steps(
@@ -344,6 +356,20 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             request: anc_node.user_prompt.clone(),
             turns,
         });
+    }
+    if let Some(path) = snapshot {
+        // Historical rooms declare their canonical checkpoint in entering.committed_dml_history.
+        // External beats instead need the replayed epoch, including each intervening operator event.
+        if !lineage[..ancestor_count].iter().any(|node| node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty())) {
+            portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(&tree.world, lineage[ancestor_count], path)?;
+            frontier.sqlite_path = Some(path.to_path_buf());
+            return Ok(frontier);
+        }
+        let scratch = tempfile::NamedTempFile::new_in(path.parent().context("checkpoint snapshot has no directory")?)?;
+        temp_driver.backend().vacuum_into(scratch.path())?;
+        scratch.persist(path)?;
+        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(path, lineage[ancestor_count])?;
+        frontier.sqlite_path = Some(path.to_path_buf());
     }
     Ok(frontier)
 }

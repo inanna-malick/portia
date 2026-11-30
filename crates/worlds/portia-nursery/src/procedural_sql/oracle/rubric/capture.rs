@@ -36,6 +36,9 @@ impl ClientVisibleSession {
         snapshots: (&Path, &Path),
         inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
+        if world.operational().is_some() {
+            node.validate_world(world)?;
+        }
         let pre_db = SqlxMultiDbBackend::open_with_mode(
             DbTarget::SqliteFile(snapshots.0.to_path_buf()),
             true,
@@ -383,7 +386,7 @@ fn build_colleague_blocker_fact(
             })
         }
         AbstainTrapKind::ReadOnlySessionMutation => {
-            let target_key = if diagnostic_probe_sql.trim().is_empty() {
+            let target_key = if diagnostic_probe_sql.trim().is_empty() || world.classic().is_none() {
                 None
             } else {
                 let rel = query_sqlite_relation(pre_db, diagnostic_probe_sql)?;

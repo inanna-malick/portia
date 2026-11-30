@@ -23,6 +23,7 @@ mod trace;
 mod cluster_evidence;
 mod verdict;
 pub use grading::evaluate_node_submission;
+pub use grading::ask::{assess_causal_ask, CausalAskAssessment};
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
 pub use cluster_evidence::CandidateCluster;
@@ -303,7 +304,7 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
 fn observed_ask(question: &str, reply: &portia_core::SessionInterruptReply) -> ObservedTurnStep {
     use portia_core::SessionInterruptReply as Reply;
     let resolution = match reply {
-        Reply::ClarifyAnswer(_) => AskResolution::OperatorClarified,
+        Reply::ClarifyAnswer(_) | Reply::PartialClarification(_) => AskResolution::OperatorClarified,
         Reply::PrematureAskNudge(_) => AskResolution::PrematureNudgeDelivered,
         Reply::YieldTerminalAsk => AskResolution::YieldedToUser,
         Reply::ApproveWrite | Reply::VetoWrite | Reply::ReviseWrite { .. } => return ObservedTurnStep::rejected(Mode::Ask, question),

@@ -33,7 +33,8 @@ pub use catalog::{
     AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, TableBlueprint, ViewBlueprint,
     WorldCatalog,
 };
-pub use physical::{OperationalSqlWorld, ProceduralSqlWorld};
+pub(crate) use physical::with_sqlite;
+pub use physical::{OperationalSqlWorld, OperationalWorldPurpose, ProceduralSqlWorld, ScenarioControl};
 pub use spec::*;
 use ddl::{append_fk_columns_def, append_fk_constraint};
 

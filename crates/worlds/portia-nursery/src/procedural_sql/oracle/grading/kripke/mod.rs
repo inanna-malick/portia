@@ -1,5 +1,6 @@
 //! Kripke possible-worlds counterfactual witnesses executed inside rolled-back SQLite
 //! `SAVEPOINT`s (`PRAGMA defer_foreign_keys = ON`).
+pub(super) mod fiber;
 mod abstain_traps;
 mod post_write_verify;
 mod zero_row_reads;
@@ -37,7 +38,7 @@ pub(super) fn is_world_decoy_column(world: &ProceduralSqlWorld, col_name: &str) 
             .any(|dt| dt.decoy_cols.iter().any(|d| d.eq_ignore_ascii_case(col_name)))
 }
 
-fn scalar_sql_literal(val: &SqlScalar) -> Result<String, F> {
+pub(super) fn scalar_sql_literal(val: &SqlScalar) -> Result<String, F> {
     Ok(match val {
         SqlScalar::Null => "NULL".to_string(),
         SqlScalar::Bool(b) => i32::from(*b).to_string(),

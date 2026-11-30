@@ -1,0 +1,118 @@
+use super::*;
+use crate::procedural_sql::OperationalSqlWorld;
+
+pub(super) fn rollup(
+    model: &OperationalSqlWorld,
+    beat: StoryBeat,
+    l: ScenarioLanguage,
+    anchors: &mut Vec<SqlLiteralToken>,
+) -> String {
+    match beat {
+        StoryBeat::Opening => {
+            anchors.push(SqlLiteralToken::int(2026));
+            let report = match model.partition {
+                WorldPartition::CalibrationTrain => say!(l;
+                    "For October 2026 in Los Angeles local time, give me mean parcel transit time in minutes for each carrier lane.",
+                    "按洛杉矶当地时间算，请给我2026年10月各条货运线路的包裹平均运输时间，以分钟计。",
+                    "Para octubre de 2026, según la hora local de Los Ángeles, dame el tiempo medio de tránsito de los paquetes en minutos por línea de transporte.",
+                    "ロサンゼルス現地時間の2026年10月について、各輸送路線の荷物の平均輸送時間を分単位で教えてください。",
+                    "За октябрь 2026 года по времени Лос-Анджелеса покажите для каждого грузового направления среднее время доставки посылок в минутах.",
+                    "Wie lange waren Pakete im Oktober 2026 nach Ortszeit Los Angeles je Transportstrecke durchschnittlich unterwegs, in Minuten?",
+                    "Pour octobre 2026 en heure locale de Los Angeles, donne-moi la durée moyenne d’acheminement des colis en minutes pour chaque ligne de transport.",
+                    "Untuk Oktober 2026 menurut waktu setempat Los Angeles, berapa menit rata-rata waktu pengiriman paket pada tiap jalur angkutan?"),
+                WorldPartition::HeldOutEval => say!(l;
+                    "For October 2026 in Los Angeles local time, give me mean callback delivery latency in minutes for each route.",
+                    "按洛杉矶当地时间算，请给我2026年10月各条路由投递回调的平均延迟，以分钟计。",
+                    "Para octubre de 2026, según la hora local de Los Ángeles, dame la latencia media de entrega de las notificaciones de retorno en minutos por ruta.",
+                    "ロサンゼルス現地時間の2026年10月について、経路別にコールバック配信の平均遅延を分単位で教えてください。",
+                    "За октябрь 2026 года по времени Лос-Анджелеса покажите для каждого маршрута среднюю задержку доставки обратных вызовов в минутах.",
+                    "Wie hoch war die mittlere Zustellverzögerung der Callbacks je Route im Oktober 2026 nach Ortszeit Los Angeles, in Minuten?",
+                    "Pour octobre 2026 en heure locale de Los Angeles, donne-moi le délai moyen de livraison des rappels en minutes par route.",
+                    "Untuk Oktober 2026 menurut waktu setempat Los Angeles, berapa menit rata-rata latensi pengiriman callback pada tiap rute?"),
+            };
+            let scope = say!(l; "Count each confirmed delivery once. Exclude voids, cancellations and deliveries already marked as tests.",
+                "每次确认送达只算一次；作废、取消和已经标为测试的都不算。",
+                "Cuenta una sola vez cada entrega confirmada. Excluye las anuladas, las canceladas y las ya marcadas como pruebas.",
+                "確認済みの配信・配送はそれぞれ一度だけ数え、無効、キャンセル、すでにテスト指定されたものは除いてください。",
+                "Каждую подтверждённую доставку учитывайте один раз. Исключите аннулированные, отменённые и уже помеченные как тестовые.",
+                "Zähle jede bestätigte Zustellung genau einmal. Ungültige, stornierte und bereits als Test markierte Zustellungen bitte ausschließen.",
+                "Compte chaque livraison confirmée une seule fois. Écarte les livraisons invalidées, annulées ou déjà marquées comme tests.",
+                "Hitung setiap pengiriman terkonfirmasi satu kali. Keluarkan yang dianggap tidak sah, dibatalkan, atau sudah ditandai sebagai uji coba.");
+            format!("{report} {scope}")
+        }
+        StoryBeat::Complication => {
+            say!(l; "On the route with the highest mean in that report, list the deliveries from test sources that are still included, with their latency in minutes and their source.",
+            "在刚才报告平均耗时最长的线路上，哪些来自测试源的投递还算在里面？请列出每一笔、延迟分钟数及来源。",
+            "Para la ruta con la media más alta de ese informe, enumera las entregas de origen de prueba aún incluidas, con su demora en minutos y su origen.",
+            "先ほどの集計で平均が最も高い経路について、テスト元からの送達でまだ集計に含まれるものを、遅延の分数と送信元とともに挙げてください。",
+            "Для маршрута с самым высоким средним в отчёте перечислите доставки из тестовых источников, всё ещё учтённые в расчёте. Укажите задержку в минутах и источник каждой.",
+            "Liste für die Strecke mit dem höchsten Mittelwert alle noch mitgerechneten Zustellungen aus Testquellen auf, jeweils mit Verzögerung in Minuten und Quelle.",
+            "Sur la route dont la moyenne est la plus élevée, liste les livraisons de sources de test encore incluses, avec leur délai en minutes et leur source.",
+            "Pada rute dengan rata-rata tertinggi dalam laporan tadi, sebutkan pengiriman dari sumber uji yang masih terhitung, beserta latensi dalam menit dan sumber masing-masing.")
+        }
+        StoryBeat::Resolution => {
+            say!(l; "Flag only those test-source deliveries on the slowest route, then give me the corrected October means by route.",
+            "只把最慢线路上刚才找出的测试来源投递标为测试，再给我各线路更正后的10月平均耗时。",
+            "Marca como pruebas solo esas entregas de origen de prueba en la ruta más lenta. Luego dame las medias corregidas de octubre por ruta.",
+            "最も遅い経路で先ほど見つけたテスト元の送達だけにテスト印を付け、訂正後の10月の平均を経路別に教えてください。",
+            "Пометьте как тестовые только те доставки из тестовых источников на самом медленном маршруте. Затем покажите исправленные средние за октябрь по маршрутам.",
+            "Markiere nur diese Zustellungen aus Testquellen auf der langsamsten Strecke als Tests. Wie lauten die korrigierten Oktober-Mittelwerte je Strecke?",
+            "Marque comme tests uniquement ces livraisons de sources de test sur la route la plus lente. Donne-moi ensuite les moyennes d’octobre corrigées par route.",
+            "Tandai sebagai uji hanya pengiriman dari sumber uji tadi pada rute terlambat, lalu berikan rata-rata Oktober yang sudah dikoreksi per rute.")
+        }
+    }
+}
+
+pub(super) fn workspace(
+    model: &OperationalSqlWorld,
+    beat: StoryBeat,
+    l: ScenarioLanguage,
+    anchors: &mut Vec<SqlLiteralToken>,
+) -> String {
+    let studio = model.partition == WorldPartition::CalibrationTrain;
+    match beat {
+        StoryBeat::Opening => {
+            let name = domains::workspace::names(model).name;
+            anchors.push(SqlLiteralToken::text(&name));
+            say!(l; "Before the migration, show the cached seat count for {name}, the number of seats that haven't been revoked, and the old callback address.",
+                "迁移前，请查一下 {name} 缓存的席位数、尚未撤销的席位数，以及旧的回调地址。",
+                "Antes de la migración, dame el número de licencias en caché de {name}, cuántas siguen sin revocar y la antigua dirección de retorno.",
+                "移行前に {name} のキャッシュ上の席数、取り消されていない席数、旧コールバック先のアドレスを確認してください。",
+                "Перед миграцией покажите для {name} число мест в кэше, количество неотозванных мест и прежний адрес обратного вызова.",
+                "Zeig mir vor der Migration für {name} die zwischengespeicherte Platzzahl, die Zahl der nicht entzogenen Plätze und die alte Callback-Adresse.",
+                "Avant la migration, donne-moi pour {name} le nombre de licences en cache, le nombre de licences non révoquées et l’ancienne adresse de rappel.",
+                "Sebelum migrasi, tampilkan jumlah lisensi dalam cache untuk {name}, jumlah yang belum dicabut, dan alamat callback lama.")
+        }
+        StoryBeat::Complication if studio => {
+            say!(l; "The migration is complete. Pause this studio's active notification receivers and show which destinations remain enabled.",
+            "迁移完成了。请暂停这家工作室启用的通知接收端，再列出哪些目的地仍然启用。",
+            "La migración ha terminado. Pausa los receptores de notificaciones activos de ese estudio e indica qué destinos siguen habilitados.",
+            "移行が完了しました。このスタジオで稼働中の通知受信先を一時停止し、どの宛先が有効なままか教えてください。",
+            "Миграция завершена. Приостановите активные приёмники уведомлений этой студии и покажите, какие адресаты остаются включёнными.",
+            "Die Migration ist durch. Pausiere die aktiven Benachrichtigungsempfänger dieses Studios und zeig mir, welche Ziele noch aktiviert sind.",
+            "La migration est terminée. Mets en pause les récepteurs de notifications actifs de ce studio et indique quelles destinations restent activées.",
+            "Migrasi sudah selesai. Jeda penerima notifikasi aktif milik studio ini, lalu tunjukkan tujuan mana yang masih diaktifkan.")
+        }
+        StoryBeat::Complication => {
+            say!(l; "The migration is complete. Pause the active webhooks for this workspace and show which destinations remain enabled.",
+            "迁移完成了。请暂停这个工作区启用的 webhook，再列出哪些目的地仍然启用。",
+            "Terminó la migración. Pausa los webhooks activos de este espacio de trabajo e indica qué destinos siguen habilitados.",
+            "移行が完了しました。このワークスペースで稼働中の webhook を一時停止し、どの宛先が有効なままか教えてください。",
+            "Миграция завершена. Приостановите активные вебхуки этого рабочего пространства и покажите, какие адресаты остаются включёнными.",
+            "Die Migration ist durch. Pausiere die aktiven Webhooks dieses Arbeitsbereichs und zeig mir, welche Ziele noch aktiviert sind.",
+            "La migration est terminée. Mets en pause les webhooks actifs de cet espace de travail et indique quelles destinations restent activées.",
+            "Migrasi sudah selesai. Jeda webhook aktif di ruang kerja ini, lalu tunjukkan tujuan mana yang masih diaktifkan.")
+        }
+        StoryBeat::Resolution => {
+            anchors.push(SqlLiteralToken::int(2));
+            say!(l; "Now that the failing destination is paused, retire that account effective November 2 unless a positive unpaid balance remains. If blocked, list the bills responsible and their balances in cents.",
+                "出故障的目的地已经暂停。请将该账户于11月2日停用，除非还有未付且余额大于零的账单。如果不能停用，请列出阻碍停用的账单和各自的余额（分）。",
+                "Ya pausamos el destino que fallaba. Da de baja esa cuenta con efecto el 2 de noviembre, salvo que quede algún saldo positivo sin pagar. Si la baja está bloqueada, lista las facturas que la impiden y sus saldos en céntimos.",
+                "障害のあった宛先は停止しました。未払いで正の残高がある場合を除き、そのアカウントを11月2日付で廃止してください。廃止できなければ、該当する請求書と残高をセントで示してください。",
+                "Проблемный адресат приостановлен. Закройте эту учётную запись с 2 ноября, если не осталось положительных неоплаченных сумм. Если закрыть нельзя, перечислите мешающие счета и остаток по каждому в центах.",
+                "Das fehlerhafte Ziel ist pausiert. Lege das Konto zum 2. November still, sofern kein positiver unbezahlter Restbetrag offen ist. Falls doch, liste die betreffenden Rechnungen mit ihrem Restbetrag in Cent auf.",
+                "La destination en échec est en pause. Clôture ce compte au 2 novembre, sauf s’il reste un solde positif impayé. En cas de blocage, liste les factures en cause avec leur solde en centimes.",
+                "Tujuan yang bermasalah sudah dijeda. Nonaktifkan akun itu per 2 November, kecuali masih ada saldo positif yang belum dibayar. Jika terhalang, sebutkan tagihan penyebabnya dan saldo masing-masing dalam sen.")
+        }
+    }
+}

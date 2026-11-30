@@ -6,7 +6,7 @@ use crate::procedural_sql::oracle::{
     insert_matches_explicit_columns_with_custom_defaults, open_node_effective_pre_state_backend,
     query_sqlite_relation, read_tables, verify_decoy_sentinel_preservation, AskResolution,
     BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
-    ScenarioBranchNode, TypedDbSnapshot, WriteResolution,
+    ScenarioBranchNode, TypedDbDiff, TypedDbSnapshot, WriteResolution,
 };
 use portia_core::Mode;
 use portia_sql::{SqlScalar, TypedRelation};
@@ -15,6 +15,26 @@ use portia_sql::session::strip_markdown_code_fence;
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
 use std::path::Path;
+
+mod timeline;
+
+pub(super) fn validate_revised_proposal(
+    candidate: &SqlxMultiDbBackend,
+    schemas: &[TableSchema],
+    sql: &str,
+) -> Result<(), F> {
+    let sql = strip_markdown_code_fence(sql);
+    if !matches!(
+        bind_sql_for_dialect(sql, candidate.dialect(), Some(schemas)),
+        Ok(BoundSqlStatement::Write(_))
+    ) {
+        return Err(F::InvalidSql);
+    }
+    let proposal = portia_sql::clone_backend_to_temp(candidate)
+        .map_err(|error| F::Evaluation(error.to_string()))?;
+    execute_sqlite_statement(&proposal, sql).map_err(|_| F::InvalidSql)?;
+    Ok(())
+}
 
 pub(super) struct WriteEvalEnv<'a> {
     pub world: &'a ProceduralSqlWorld,
@@ -25,6 +45,7 @@ pub(super) struct WriteEvalEnv<'a> {
     pub candidate: &'a SqlxMultiDbBackend,
     pub schemas: &'a [TableSchema],
     pub before: &'a TypedDbSnapshot,
+    pub intermediate_commit_deltas: &'a [TypedDbDiff],
     pub replayed: &'a TypedDbSnapshot,
     pub changed: bool,
     pub steps: &'a [ObservedTurnStep],
@@ -81,6 +102,13 @@ pub(super) fn grade_commit_write(
         }
         result = result.downgrade_unless(false, ClearanceCode::CustomDefaults);
     }
+
+    timeline::check_intermediate_commits(
+        env.before,
+        &expected,
+        env.intermediate_commit_deltas,
+        env.schemas,
+    )?;
 
     if env.is_trace {
         let pre = &env.steps[..first_idx];

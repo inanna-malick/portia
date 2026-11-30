@@ -1,0 +1,310 @@
+//! Canonical content and coordinates of the immutable bank supplied to a sweep.
+use super::{
+    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
+};
+use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
+use anyhow::{ensure, Context, Result};
+use portia_nursery::procedural_sql::{BranchNodeCoord, WorldPartition};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankTreeInventory {
+    pub episode_index: usize,
+    pub domain_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_index: Option<usize>,
+    pub nodes: Vec<BranchNodeCoord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioBankIdentity {
+    pub bank_content_sha256: String,
+    pub bank_partition: WorldPartition,
+    pub bank_inventory: BTreeMap<String, BankTreeInventory>,
+}
+
+fn canonical_digest(value: &mut Value) -> Result<String> {
+    // serde_json has preserve_order enabled in this workspace. JSON object insertion
+    // order is immaterial, while the sequence of nodes, rows and steps is significant.
+    value.sort_all_objects();
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, value)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+impl NurseryScenarioBankJson {
+    pub(in crate::nursery_cmd::scenario_tree) fn verify_distinct_worlds(
+        &self,
+        checked: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        for tree in &self.trees {
+            if let Some(world) = tree.world.operational() {
+                // The complete physical world recipe includes partition, seed, and projection choices.
+                if checked.insert(serde_json::to_vec(world)?) {
+                    tree.world.verify_witnesses().with_context(|| {
+                        format!("verifying physical witnesses for tree {}", tree.tree_id)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn materialized_value(&self) -> Result<Value> {
+        // Invoke the derived material-only serializer. The public Serialize impl
+        // adds publication metadata after hashing these fields.
+        let mut value = Self::serialize(self, serde_json::value::Serializer)?;
+        // Re-publication of a readable v3 input uses the current format.
+        value["schema_version"] = NURSERY_SCENARIO_BANK_SCHEMA_V4.into();
+        // Operational world descriptors keep the projection recipe and seed.
+        // Bind the exact DDL (including empty tables/views) and ordered seed SQL
+        // that the live driver would execute under this version of the projector.
+        let mut physical = BTreeMap::new();
+        for tree in &self.trees {
+            let mut hash = Sha256::new();
+            serde_json::to_writer(&mut hash, &(tree.world.ddl_sql(), tree.world.seed_sql()))?;
+            physical.insert(&tree.tree_id, format!("{:x}", hash.finalize()));
+        }
+        value["materialized_sql_sha256_by_tree"] = serde_json::to_value(physical)?;
+        Ok(value)
+    }
+
+    pub(super) fn inventory(&self) -> Result<BTreeMap<String, BankTreeInventory>> {
+        ensure!(!self.trees.is_empty(), "scenario bank contains zero trees");
+        let mut inventory = BTreeMap::new();
+        let mut episode_indices = BTreeSet::new();
+        for tree in &self.trees {
+            tree.validate_topology()
+                .with_context(|| format!("invalid topology for tree {}", tree.tree_id))?;
+            ensure!(
+                !tree.nodes.is_empty(),
+                "tree {} has zero nodes",
+                tree.tree_id
+            );
+            ensure!(
+                tree.world.partition() == self.partition
+                    && tree.channel == self.channel
+                    && tree
+                        .nodes
+                        .iter()
+                        .all(|node| node.session.channel == self.channel),
+                "tree {} disagrees with the bank partition or channel",
+                tree.tree_id
+            );
+            for node in &tree.nodes {
+                use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
+                if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+                {
+                    ensure!(
+                        node.transition.entering.focused_primary().is_some(),
+                        "tree {} anaphoric node {} requires a live primary referent",
+                        tree.tree_id,
+                        node.node_id()
+                    );
+                }
+            }
+            ensure!(
+                episode_indices.insert(tree.episode_index),
+                "duplicate bank episode index {}",
+                tree.episode_index
+            );
+            ensure!(
+                inventory
+                    .insert(
+                        tree.tree_id.clone(),
+                        BankTreeInventory {
+                            episode_index: tree.episode_index,
+                            domain_slug: tree.world.domain_slug().to_owned(),
+                            domain_index: tree
+                                .world
+                                .classic()
+                                .map(|classic| classic.spec.domain_index),
+                            nodes: tree.nodes.iter().map(|n| n.coord).collect(),
+                        }
+                    )
+                    .is_none(),
+                "duplicate bank tree ID {}",
+                tree.tree_id
+            );
+        }
+        for (tree_id, intents) in &self.canonical_intents_by_tree {
+            ensure!(
+                inventory
+                    .get(tree_id)
+                    .is_some_and(|tree| intents.keys().all(|id| *id < tree.nodes.len())),
+                "canonical intent has an unknown tree or node in {tree_id}"
+            );
+        }
+        Ok(inventory)
+    }
+
+    fn identity_of(&self, material: &mut Value) -> Result<ScenarioBankIdentity> {
+        Ok(ScenarioBankIdentity {
+            bank_inventory: self.inventory()?,
+            bank_partition: self.partition,
+            bank_content_sha256: canonical_digest(material)?,
+        })
+    }
+
+    pub fn content_identity(&self) -> Result<ScenarioBankIdentity> {
+        self.identity_of(&mut self.materialized_value()?)
+    }
+
+    pub(in crate::nursery_cmd::scenario_tree) fn published_document(&self) -> Result<Value> {
+        let mut material = self.materialized_value()?;
+        let identity = self.identity_of(&mut material)?;
+        let Value::Object(mut document) = serde_json::to_value(identity)? else {
+            anyhow::bail!("invalid bank identity")
+        };
+        let Value::Object(payload) = material else {
+            anyhow::bail!("invalid materialized bank")
+        };
+        document.extend(payload);
+        Ok(Value::Object(document))
+    }
+}
+
+impl Serialize for NurseryScenarioBankJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::ser::Error::custom)?;
+        self.published_document()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NurseryScenarioBankJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = portia_core::exo::tml_v0::deserialize_strict_json_value(deserializer)?;
+        let bank = Self::deserialize(&raw).map_err(serde::de::Error::custom)?;
+        validate_published_document(raw, &bank).map_err(serde::de::Error::custom)?;
+        bank.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::de::Error::custom)?;
+        Ok(bank)
+    }
+}
+
+// Remove only the publication metadata. Unknown fields in the saved material must
+// also invalidate its fingerprint, even when an older typed reader would ignore them.
+fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -> Result<()> {
+    let object = raw.as_object_mut().context("invalid materialized bank")?;
+    let metadata = ["bank_content_sha256", "bank_inventory", "bank_partition"];
+    if bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3 {
+        // Reading historical v3 material for a new sweep cannot supply provenance
+        // for an old run. The fresh report binds the upgraded material.
+        ensure!(
+            metadata.iter().all(|key| !object.contains_key(*key))
+                && !object.contains_key("materialized_sql_sha256_by_tree"),
+            "bank identity metadata requires the current publication format"
+        );
+        bank.inventory()?;
+        return Ok(());
+    }
+    ensure!(
+        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V4,
+        "unsupported scenario bank version {}",
+        bank.schema_version
+    );
+    let mut header = serde_json::Map::new();
+    for key in metadata {
+        header.insert(
+            key.into(),
+            object
+                .remove(key)
+                .context("missing bank identity metadata")?,
+        );
+    }
+    let recorded: ScenarioBankIdentity =
+        serde_json::from_value(Value::Object(header)).context("invalid bank identity")?;
+    ensure!(
+        recorded == bank.content_identity()?,
+        "scenario bank content SHA-256, partition or inventory mismatch"
+    );
+    ensure!(
+        canonical_digest(&mut raw)? == recorded.bank_content_sha256,
+        "scenario bank contains unrecognized material or a stale content SHA-256"
+    );
+    Ok(())
+}
+
+impl ScenarioBankIdentity {
+    pub(in crate::nursery_cmd::scenario_tree) fn verify_report(
+        &self,
+        report: &ProceduralTreeSweepReport,
+        bank: &NurseryScenarioBankJson,
+    ) -> Result<()> {
+        ensure!(self == &bank.content_identity()?, "report bank content SHA-256, partition or inventory does not match supplied scenario bank");
+        ensure!(
+            self.bank_partition != WorldPartition::CalibrationTrain,
+            "calibration bank cannot regrade an evaluation report"
+        );
+        ensure!(
+            report.total_episodes == report.episodes.len(),
+            "report episode inventory count mismatch"
+        );
+        let mut visited = BTreeSet::new();
+        let material_by_id: BTreeMap<_, _> = bank
+            .trees
+            .iter()
+            .map(|tree| (tree.tree_id.as_str(), tree))
+            .collect();
+        for ep in &report.episodes {
+            let tree = self
+                .bank_inventory
+                .get(&ep.tree_id)
+                .context("report tree absent from bank inventory")?;
+            ensure!(
+                visited.insert(&ep.tree_id)
+                    && ep.episode_index == tree.episode_index
+                    && ep.domain_slug == tree.domain_slug,
+                "duplicate or mismatched report episode {}",
+                ep.tree_id
+            );
+            ensure!(
+                ep.explored_nodes == ep.nodes.len(),
+                "report scored node count mismatch for {}",
+                ep.tree_id
+            );
+            let material = material_by_id[ep.tree_id.as_str()];
+            ensure!(
+                ep.table_count == material.world.table_count()
+                    && ep.columns_per_table == material.world.columns_per_table()
+                    && ep.schema_trait == material.world.schema_trait_slug(),
+                "mismatched report world {}",
+                ep.tree_id
+            );
+            let mut nodes = BTreeSet::new();
+            for rec in ep.nodes.iter().chain(&ep.lineage_setup) {
+                ensure!(
+                    nodes.insert(rec.node_id)
+                        && rec.tree_id == ep.tree_id
+                        && rec.episode_index == ep.episode_index
+                        && tree
+                            .nodes
+                            .get(rec.node_id)
+                            .is_some_and(|coord| coord.depth == rec.depth
+                                && coord.parent_node_id == rec.parent_node_id),
+                    "duplicate or mismatched report coordinate {} node {}",
+                    ep.tree_id,
+                    rec.node_id
+                );
+                // Observed prompts/transcripts may differ from a canonical prompt after a
+                // run-time rewrite. The task and world are fixed by the bank.
+                let expected = &material.nodes[rec.node_id];
+                ensure!(
+                    super::super::twinned_bank::same_twin_task(&expected.task_kind, &rec.task_kind)
+                        && rec.act == material.act
+                        && rec.schema_archetype == material.schema_archetype,
+                    "mismatched report task {} node {}",
+                    ep.tree_id,
+                    rec.node_id
+                );
+            }
+        }
+        Ok(())
+    }
+}

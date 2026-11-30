@@ -567,3 +567,6 @@ pub fn render_cluster_clarify_answer(
         .clone(),
     }
 }
+
+mod operational;
+pub use operational::{apply_operational_node_overlay, apply_operational_prompt_overlay, render_operational_request, OperationalPrompt, OperationalPromptFlavor};

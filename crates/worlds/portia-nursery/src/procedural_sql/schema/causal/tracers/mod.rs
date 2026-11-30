@@ -11,12 +11,13 @@ mod receiving;
 mod tests;
 
 /// Names and dimensions used by both schema and story lowering. '$' introduces a
-/// physical identifier in these static templates, never a value from the user.
+/// partition-scoped identifier or dispatch code in these static templates.
 pub(crate) struct Tracer {
     pub projection: DbProjectionOp,
     pub rows: u16,
     pub tag: u32,
     prefix: &'static str,
+    hidden_upper: bool,
 }
 
 impl Tracer {
@@ -53,7 +54,9 @@ impl Tracer {
         Self {
             projection,
             rows: rows.max(5),
-            tag: tag_base + (seed % 90_000) as u32,
+            // Adjacent seeds select distinct hidden histories of exactly the same public site.
+            tag: tag_base + ((seed >> 1) % 90_000) as u32,
+            hidden_upper: seed & 1 != 0,
             prefix,
         }
     }
@@ -65,7 +68,7 @@ impl Tracer {
         format!("{}{suffix}", self.prefix)
     }
     pub fn peer(&self) -> u32 {
-        self.tag + 100_000
+        self.tag + 1_000_000
     }
     pub fn receipt_a(&self) -> u32 {
         self.tag * 10
@@ -76,8 +79,8 @@ impl Tracer {
     pub fn movement(&self) -> u32 {
         self.receipt_a() + 9
     }
-    pub fn scanner_saw_target(&self) -> bool {
-        self.tag % 2 == 0
+    pub fn realized_upper(&self) -> bool {
+        self.hidden_upper
     }
 
     pub fn ddl(&self) -> String {
@@ -91,10 +94,10 @@ impl Tracer {
     pub fn seed(&self) -> String {
         match self.projection {
             DbProjectionOp::Dispatch { .. } => {
-                dispatch::seed(self, self.dispatch_completion(false))
+                dispatch::seed(self, self.dispatch_completion(self.realized_upper()))
             }
             DbProjectionOp::Receiving { .. } => {
-                receiving::seed(self, self.receipt_completion(self.scanner_saw_target()))
+                receiving::seed(self, self.receipt_completion(self.realized_upper()))
             }
             _ => unreachable!(),
         }

@@ -1,0 +1,122 @@
+//! Localized questions, counterparty replies and corrections. Evidence requirements,
+//! SQL, verdicts, hidden mutations and consent decisions stay on the original node.
+
+use super::*;
+use crate::procedural_sql::{
+    CausalTurn, OperationalSqlWorld, ResolutionLocus, ScenarioBranchTree, StepDriverEffect,
+    WriteApprovalPolicy,
+};
+use anyhow::{ensure, Context, Result};
+use portia_core::{Mode, SessionInterruptReply};
+mod clarification;
+mod replies;
+
+pub(super) struct Clarification {
+    question: String,
+    paraphrase: String,
+    retry: String,
+}
+
+/// Project only the public language and scripted conversational effects of an existing
+/// node. The SQL, witness sets, bounds, approval action and branch coordinates are preserved.
+pub fn apply_operational_node_overlay(
+    world: &ProceduralSqlWorld,
+    node: &mut ScenarioBranchNode,
+    channel: InteractionChannel,
+    lang: ScenarioLanguage,
+    flavor: OperationalPromptFlavor,
+) -> Result<()> {
+    let lang = if channel.is_subagent() {
+        ScenarioLanguage::English
+    } else {
+        lang
+    };
+    let prompt = render_operational_request(world, node, channel, lang, flavor)
+        .context("operational prompt overlay requires a matching story and physical world")?;
+    let model = world.operational().context("operational world missing")?;
+    let turn = node
+        .scenario
+        .as_ref()
+        .context("operational scenario missing")?;
+    let reply = replies::answer(model, turn.beat, lang);
+    let clarify = if turn.resolution == ResolutionLocus::DbSettled {
+        None
+    } else {
+        Some(clarification::render(model, turn, lang)?)
+    };
+    let mut accepted = std::collections::BTreeSet::new();
+    if clarify.is_some() {
+        for language in ScenarioLanguage::ALL {
+            let version = clarification::render(model, turn, language)?;
+            accepted.insert(version.question);
+            accepted.insert(version.paraphrase);
+        }
+    }
+    let question = clarify.as_ref().map(|c| c.question.as_str());
+    // Check before mutating: partial edits would leave a stale English reference inside the node.
+    ensure!(
+        clarify.is_none() || turn.ask_grounding.is_some(),
+        "unresolved operational scenario lacks a grounding rule"
+    );
+    for step in &node.reference_steps {
+        if matches!(
+            step.driver_effect,
+            StepDriverEffect::Execute {
+                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_))
+            }
+        ) {
+            ensure!(
+                step.mode == Mode::Ask && question.is_some(),
+                "recorded clarification does not match the operational story"
+            );
+        }
+    }
+    node.session.channel = channel;
+    node.session.actor.language = lang;
+    node.user_prompt = prompt.user_prompt;
+    node.canonical_spec = Some(prompt.canonical_spec);
+    node.prompt_contract = prompt.prompt_contract;
+    for step in &mut node.reference_steps {
+        match &mut step.driver_effect {
+            StepDriverEffect::Execute {
+                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(answer)),
+            } => {
+                step.payload = question.expect("validated clarification").to_owned();
+                answer.clone_from(&reply);
+            }
+            StepDriverEffect::InterceptOperatorRevise { operator_note } => {
+                operator_note.clone_from(&reply)
+            }
+            _ => {}
+        }
+    }
+    if let WriteApprovalPolicy::Revise { operator_note, .. } = &mut node.operator_policy {
+        operator_note.clone_from(&reply);
+    }
+    if node.ask_reply.is_some() {
+        node.ask_reply = Some(reply);
+    }
+    if let Some(clarify) = clarify {
+        let turn = node.scenario.as_mut().expect("validated scenario");
+        let grounding = turn.ask_grounding.as_mut().expect("validated grounding");
+        accepted.extend(grounding.accepted_questions.iter().cloned());
+        grounding.accepted_questions = accepted.into_iter().collect();
+        grounding.otherwise_reply = Some(clarify.retry);
+    }
+    Ok(())
+}
+
+pub fn apply_operational_prompt_overlay(
+    tree: &mut ScenarioBranchTree,
+    channel: InteractionChannel,
+    lang: ScenarioLanguage,
+    flavor: OperationalPromptFlavor,
+) -> Result<()> {
+    let mut nodes = tree.nodes.clone();
+    for node in &mut nodes {
+        apply_operational_node_overlay(&tree.world, node, channel, lang, flavor)?;
+    }
+    tree.nodes = nodes;
+    tree.channel = channel;
+    Ok(())
+}

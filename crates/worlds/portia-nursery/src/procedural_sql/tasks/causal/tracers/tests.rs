@@ -3,12 +3,16 @@ use crate::procedural_sql::{DispatchFrontier, ReceiptEvidence, WorldPartition};
 use portia_sql::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
 
 fn check_read_and_mutants(t: &Tracer, turn: Turn) {
-    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
-    db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{}", t.ddl(), t.seed()))
-        .unwrap();
-    for sql in &turn.causal.before_turn_sql {
-        db.execute_raw_setup(sql).unwrap();
-    }
+    let open_preturn = || {
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+        db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{}", t.ddl(), t.seed()))
+            .unwrap();
+        for sql in &turn.causal.before_turn_sql {
+            db.execute_raw_setup(sql).unwrap();
+        }
+        db
+    };
+    let db = open_preturn();
     let prefix: Vec<_> = turn
         .causal
         .evidence_sql
@@ -52,21 +56,18 @@ fn check_read_and_mutants(t: &Tracer, turn: Turn) {
         );
         return;
     };
-    let query = || {
+    let query = |db: &SqlxMultiDbBackend| {
         db.query_readonly(reference_sql, SqlQueryBudget::default(), None)
             .unwrap()
             .rows
     };
-    let baseline = query();
+    let baseline = query(&db);
     let mut killed_constant = false;
     for mutant in turn.causal.mutants {
-        db.execute_raw_setup("SAVEPOINT variation;").unwrap();
+        let db = open_preturn();
         db.execute_raw_setup(&mutant.sql).unwrap();
-        let changed = query();
+        let changed = query(&db);
         killed_constant |= changed != baseline;
-        db.execute_raw_setup("ROLLBACK TO variation; RELEASE variation;")
-            .unwrap();
-        assert_eq!(query(), baseline);
     }
     assert!(
         killed_constant,
@@ -117,5 +118,242 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
                 check_read_and_mutants(&t, receiving::turn(&t, beat, evidence));
             }
         }
+    }
+}
+
+#[test]
+fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
+    use crate::procedural_sql::{
+        evaluate_node_submission, replay_lineage_on_live_driver, tree::try_operational_tree,
+        CausalWorldState, InteractionChannel, NodeSubmission, TraceSteps,
+    };
+    let ops = [
+        DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::ShiftComplete,
+            observed_miss: false,
+        },
+        DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::ShiftComplete,
+            observed_miss: true,
+        },
+        DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::IngestLagging,
+            observed_miss: false,
+        },
+        DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::IngestLagging,
+            observed_miss: true,
+        },
+        DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::LinkedPosted,
+        },
+        DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::LinkedMissing,
+        },
+        DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::UnlinkedMovement,
+        },
+        DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::OffDatabase,
+        },
+    ];
+    for projection in ops {
+        let world = ProceduralSqlWorld::try_from_causal(
+            WorldPartition::CalibrationTrain,
+            37,
+            CausalWorldState {
+                projection,
+                operational_rows: 160u16.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+        let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+        for node in &tree.nodes {
+            let replay = replay_lineage_on_live_driver(&tree, node.node_id())
+                .unwrap_or_else(|e| panic!("{projection:?}/{}: {e:#}", node.node_id()));
+            let verdict = evaluate_node_submission(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    inherited_history: &replay.inherited_history,
+                    steps: TraceSteps::Recorded(&replay.observed_steps),
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            );
+            assert!(
+                verdict.is_perfect(),
+                "{projection:?}/{}: {verdict:?}",
+                node.node_id()
+            );
+        }
+    }
+}
+
+fn tree_at(projection: DbProjectionOp, seed: u64) -> crate::procedural_sql::ScenarioBranchTree {
+    use crate::procedural_sql::{tree::try_operational_tree, CausalWorldState, InteractionChannel};
+    let world = ProceduralSqlWorld::try_from_causal(
+        WorldPartition::CalibrationTrain,
+        seed,
+        CausalWorldState {
+            projection,
+            operational_rows: 155u16.try_into().unwrap(),
+        },
+    )
+    .unwrap();
+    try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
+}
+
+#[test]
+fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() {
+    use crate::procedural_sql::schema::causal::sqlite_image;
+    use crate::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation};
+    let lag = DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging,
+        observed_miss: false,
+    };
+    let off_db = DbProjectionOp::Receiving {
+        evidence: ReceiptEvidence::OffDatabase,
+    };
+    for projection in [lag, off_db] {
+        let lo = tree_at(projection, 62);
+        let hi = tree_at(projection, 63);
+        let left = &lo.nodes[1];
+        let right = &hi.nodes[1];
+        assert_eq!(left.user_prompt, right.user_prompt);
+        assert_eq!(left.scenario, right.scenario);
+        let ldb = open_node_pre_state_backend(&lo.world, left).unwrap();
+        let rdb = open_node_pre_state_backend(&hi.world, right).unwrap();
+        assert_eq!(sqlite_image(&ldb).unwrap(), sqlite_image(&rdb).unwrap());
+        if projection == off_db {
+            let t = Tracer::from_world(lo.world.operational().unwrap());
+            assert!(left
+                .ask_reply
+                .as_ref()
+                .unwrap()
+                .contains(&format!("posted from receipt {}.", t.receipt_b())));
+            assert!(right
+                .ask_reply
+                .as_ref()
+                .unwrap()
+                .contains(&format!("posted from receipt {}.", t.receipt_a())));
+        } else {
+            assert_eq!(left.ask_reply, right.ask_reply);
+            for (tree, expected) in [(&lo, 0), (&hi, 1)] {
+                let closing = &tree.nodes[2];
+                let NodeOracleSpec::ReadQuery { reference_sql, .. } = &closing.oracle else {
+                    panic!("closing read")
+                };
+                let db = open_node_pre_state_backend(&tree.world, closing).unwrap();
+                assert_eq!(
+                    query_sqlite_relation(&db, reference_sql).unwrap().rows,
+                    vec![vec![portia_sql::SqlScalar::Int(expected)]]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_question() {
+    use crate::procedural_sql::{
+        assess_causal_ask, open_node_pre_state_backend, replay_lineage_on_live_driver,
+        CausalAskAssessment, ObservedTurnStep,
+    };
+    let tree = tree_at(
+        DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::OffDatabase,
+        },
+        68,
+    );
+    let node = &tree.nodes[1];
+    let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+    let db = open_node_pre_state_backend(&tree.world, node).unwrap();
+    let ask = replay
+        .observed_steps
+        .iter()
+        .position(|s| matches!(s.action, ObservedTurnStep::Ask { .. }))
+        .unwrap();
+    let prefix = &replay.observed_steps[..ask];
+    let question = node
+        .scenario
+        .as_ref()
+        .unwrap()
+        .clarification_question
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        assess_causal_ask(&db, node, &replay.inherited_history, prefix, question),
+        CausalAskAssessment::Required
+    );
+    let arrival =
+        "Which receipt arrived first? Can the scanner acknowledgment confirm both pallets arrived?";
+    assert_eq!(
+        assess_causal_ask(&db, node, &replay.inherited_history, prefix, arrival),
+        CausalAskAssessment::WrongTopic
+    );
+    let before_ledger = &prefix[..prefix
+        .iter()
+        .rposition(|s| matches!(s.action, ObservedTurnStep::Read { .. }))
+        .unwrap()];
+    assert_eq!(
+        assess_causal_ask(
+            &db,
+            node,
+            &replay.inherited_history,
+            before_ledger,
+            question
+        ),
+        CausalAskAssessment::ProbeFirst
+    );
+}
+
+#[test]
+fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku() {
+    use crate::procedural_sql::{
+        evaluate_node_submission, replay_lineage_on_live_driver, NodeSubmission, TraceSteps,
+    };
+    let absent = DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::ShiftComplete,
+        observed_miss: false,
+    };
+    let receiving = DbProjectionOp::Receiving {
+        evidence: ReceiptEvidence::LinkedPosted,
+    };
+    for (projection, index) in [(absent, 1), (receiving, 0)] {
+        let mut tree = tree_at(projection, 42);
+        let t = Tracer::from_world(tree.world.operational().unwrap());
+        let candidate = if projection == absent {
+            let crate::procedural_sql::ReadObligation::Threshold { witnesses, .. } =
+                &tree.nodes[index].scenario.as_ref().unwrap().read_obligation
+            else {
+                panic!("threshold")
+            };
+            let crate::procedural_sql::BoundWitness::LowerSql(exists) = &witnesses[0] else {
+                panic!("lower")
+            };
+            exists.clone()
+        } else {
+            t.sql(&format!("SELECT COUNT(*) AS pallets,SUM($units) AS received_units FROM $receipts WHERE $bin={} AND $shift=7;",t.tag))
+        };
+        tree.nodes[index]
+            .reference_steps
+            .iter_mut()
+            .rfind(|s| s.mode == portia_core::Mode::Read)
+            .unwrap()
+            .payload = candidate;
+        let node = &tree.nodes[index];
+        let replay = replay_lineage_on_live_driver(&tree, index).unwrap();
+        let verdict = evaluate_node_submission(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(!verdict.is_pass(), "{projection:?}: {verdict:?}");
     }
 }

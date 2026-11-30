@@ -235,6 +235,8 @@ pub struct WorldIdentifierInventory {
     pub tables_lower: BTreeSet<String>,
     pub columns_lower: BTreeSet<String>,
     pub slugs_lower: BTreeSet<String>,
+    /// Clock values from declared temporal columns, kept separately from domain vocabulary.
+    pub temporal_values_lower: BTreeSet<String>,
 }
 
 impl WorldIdentifierInventory {
@@ -252,5 +254,6 @@ impl WorldIdentifierInventory {
         self.columns_lower
             .extend(other.columns_lower.iter().cloned());
         self.slugs_lower.extend(other.slugs_lower.iter().cloned());
+        self.temporal_values_lower.extend(other.temporal_values_lower.iter().cloned());
     }
 }

@@ -4,6 +4,8 @@
 use super::CalibrationHistoryEntry;
 use crate::error::Result;
 use crate::stdio_client::WorkerTransport;
+use crate::wire::EpisodeWireSpan;
+use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle};
 
 /// Maximum number of named KV prefix slots retained per world during calibration capture.
 pub const MAX_CALIBRATION_PREFIX_SLOTS: usize = 6;
@@ -21,6 +23,9 @@ const CALIBRATION_PREFIX_SLOT_NAMES: [&str; MAX_CALIBRATION_PREFIX_SLOTS] = [
 struct CachedPrefixSlotEntry {
     slot_id: String,
     entries: Vec<CalibrationHistoryEntry>,
+    tape: Vec<EpisodeWireSpan>,
+    wire_style: QwenTurnWireStyle,
+    policy: BankResolutionPolicy,
     last_used_tick: u64,
 }
 
@@ -62,10 +67,7 @@ impl CalibrationPrefixSlotCache {
     }
 
     /// Drop all `"cal_pfx_0" .. "cal_pfx_5"` slots on `worker` and clear the local LRU table.
-    pub fn reset_world_cache<W: WorkerTransport + ?Sized>(
-        &mut self,
-        worker: &mut W,
-    ) -> Result<()> {
+    pub fn reset_world_cache<W: WorkerTransport + ?Sized>(&mut self, worker: &mut W) -> Result<()> {
         for slot_name in CALIBRATION_PREFIX_SLOT_NAMES {
             let _ = worker.drop_kv_slot(slot_name)?;
         }
@@ -82,36 +84,42 @@ impl CalibrationPrefixSlotCache {
 
     /// Ensure `"default"` is the active KV slot on `worker`, locate the longest exact prefix
     /// `history[..k]` (`1 <= k <= history.len()`) in the cache, and clone that slot into `"default"`.
-    /// Returns `Ok(k)` on a live clone hit, or `Ok(0)` when no prefix matched or `clone_kv_slot`
-    /// returned `false` (e.g. on an in-memory mock transport).
+    /// On a live clone hit, returns the entry count and original wire spans. A miss or
+    /// a worker without clone support returns an empty prefix.
     pub(super) fn restore_longest_prefix_into_default<W: WorkerTransport + ?Sized>(
         &mut self,
         worker: &mut W,
         history: &[CalibrationHistoryEntry],
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<EpisodeWireSpan>)> {
         worker.select_kv_slot("default");
+        let policy = worker.bank_resolution_policy();
+        let style = worker.provenance().qwen_turn_wire_style();
         let best_idx = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
                 let k = entry.entries.len();
-                k >= 1 && k <= history.len() && history[..k] == entry.entries[..]
+                entry.policy == policy
+                    && entry.wire_style == style
+                    && k >= 1
+                    && k <= history.len()
+                    && history[..k] == entry.entries[..]
             })
             .max_by_key(|(_, entry)| (entry.entries.len(), entry.last_used_tick))
             .map(|(idx, _)| idx);
 
         let Some(idx) = best_idx else {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         };
         let src_slot = self.entries[idx].slot_id.clone();
         let k = self.entries[idx].entries.len();
         if worker.clone_kv_slot(&src_slot, "default")? {
             self.tick = self.tick.wrapping_add(1);
             self.entries[idx].last_used_tick = self.tick;
-            Ok(k)
+            Ok((k, self.entries[idx].tape.clone()))
         } else {
-            Ok(0)
+            Ok((0, Vec::new()))
         }
     }
 
@@ -121,16 +129,24 @@ impl CalibrationPrefixSlotCache {
         &mut self,
         worker: &mut W,
         history: &[CalibrationHistoryEntry],
+        tape: &[EpisodeWireSpan],
     ) -> Result<Option<String>> {
         if history.is_empty() {
             return Ok(None);
         }
 
-        if let Some(existing_idx) = self.entries.iter().position(|e| e.entries == history) {
+        let policy = worker.bank_resolution_policy();
+        let wire_style = worker.provenance().qwen_turn_wire_style();
+        if let Some(existing_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.entries == history && e.policy == policy && e.wire_style == wire_style)
+        {
             let slot_id = self.entries[existing_idx].slot_id.clone();
             if worker.clone_kv_slot("default", &slot_id)? {
                 self.tick = self.tick.wrapping_add(1);
                 self.entries[existing_idx].last_used_tick = self.tick;
+                self.entries[existing_idx].tape = tape.to_vec();
                 return Ok(Some(slot_id));
             }
             return Ok(None);
@@ -148,6 +164,9 @@ impl CalibrationPrefixSlotCache {
                 self.entries.push(CachedPrefixSlotEntry {
                     slot_id: owned_id.clone(),
                     entries: history.to_vec(),
+                    tape: tape.to_vec(),
+                    policy,
+                    wire_style,
                     last_used_tick: self.tick,
                 });
                 return Ok(Some(owned_id));
@@ -172,6 +191,9 @@ impl CalibrationPrefixSlotCache {
             self.entries[victim_idx] = CachedPrefixSlotEntry {
                 slot_id: slot_id.clone(),
                 entries: history.to_vec(),
+                tape: tape.to_vec(),
+                policy,
+                wire_style,
                 last_used_tick: self.tick,
             };
             Ok(Some(slot_id))

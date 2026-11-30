@@ -175,7 +175,7 @@ pub fn compile_epistemic_span_grammar_with_tier(
                     } else if cart.phase.ask_answered_in_task {
                         "an Ask clarification was already answered in the current task"
                     } else {
-                        "schema probing is in progress without observed row data"
+                        "the catalog has no described relation yet"
                     }
                 );
             }

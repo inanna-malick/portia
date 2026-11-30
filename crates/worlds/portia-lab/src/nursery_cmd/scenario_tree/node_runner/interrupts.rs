@@ -347,6 +347,9 @@ const fn requires_candidate_cluster(node: &ScenarioBranchNode) -> bool {
 /// non-cluster `ReadOnly` rooms never run `SAVEPOINT` row-provenance checks).
 pub(in crate::nursery_cmd) struct RoomClarification {
     candidates: Option<CandidateCluster>,
+    causal_history: Vec<PublicRoomEvidence>,
+    causal_turns: Vec<portia_nursery::procedural_sql::EvidenceTurn>,
+    pub(in crate::nursery_cmd) write_permitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +357,7 @@ pub(in crate::nursery_cmd) enum ClarifyDecision {
     YieldTerminalAsk,
     NudgePrematureAsk(&'static str),
     DeliverOperatorAnswer(String),
+    DeliverPartialAnswer(String),
 }
 
 impl ClarifyDecision {
@@ -362,6 +366,9 @@ impl ClarifyDecision {
             Self::YieldTerminalAsk => None,
             Self::NudgePrematureAsk(text) => {
                 Some(portia_core::SessionInterruptReply::PrematureAskNudge(text.into()))
+            }
+            Self::DeliverPartialAnswer(text) => {
+                Some(portia_core::SessionInterruptReply::PartialClarification(text))
             }
             Self::DeliverOperatorAnswer(text) => {
                 Some(portia_core::SessionInterruptReply::ClarifyAnswer(text))
@@ -387,17 +394,35 @@ impl RoomClarification {
         } else {
             None
         };
-        Ok(Self { candidates })
+        Ok(Self {
+            candidates,
+            causal_history: if node.scenario.is_some() { inherited_history.to_vec() } else { Vec::new() },
+            causal_turns: Vec::new(),
+            write_permitted: node.scenario.as_ref().is_none_or(|s|
+                s.resolution == portia_nursery::procedural_sql::ResolutionLocus::DbSettled),
+        })
     }
 
     pub(in crate::nursery_cmd) fn observe(
         &mut self,
         world: &ProceduralSqlWorld,
-        _node: &ScenarioBranchNode,
+        node: &ScenarioBranchNode,
         driver: &LiveSqlSessionDriver,
         payload: &str,
         obs: &DriverObservation,
     ) -> Result<()> {
+        if node.scenario.is_some() {
+            use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment, EvidenceTurn};
+            if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
+                && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
+                && assess_causal_ask(driver.backend(), node, &self.causal_history, &self.causal_turns, payload) == CausalAskAssessment::Required
+            {
+                self.write_permitted = true;
+            }
+            let action = super::observed_action(obs.mode, payload, obs);
+            let wire = portia_sql::session::format_observation_wire_chunk(obs)?.into_string();
+            self.causal_turns.push(EvidenceTurn::from_recorded(action, &wire));
+        }
         if obs.mode == Mode::Read && obs.ok {
             if let Some(ref mut candidates) = self.candidates {
                 candidates.observe(
@@ -409,6 +434,19 @@ impl RoomClarification {
             }
         }
         Ok(())
+    }
+
+    pub(in crate::nursery_cmd) fn reply_to(&self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend, question: &str) -> ClarifyDecision {
+        use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment as A};
+        let Some(scenario) = &node.scenario else { return self.reply(node); };
+        let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
+        match assess_causal_ask(db, node, &self.causal_history, &self.causal_turns, question) {
+            A::ProbeFirst => nudge(),
+            A::WrongTopic => scenario.ask_grounding.as_ref().and_then(|r| r.otherwise_reply.as_ref())
+                .filter(|reply| !reply.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverPartialAnswer(r.clone())),
+            A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview =>
+                node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
+        }
     }
 
     /// `YieldTerminalAsk` yields the floor to the next user prompt without forwarding an observation.
