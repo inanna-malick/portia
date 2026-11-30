@@ -288,6 +288,11 @@ impl<T: ChatCompletionTransport + Clone> ColleagueRubricEvaluator for Luna<'_, T
         } else {
             system_instructions.to_owned()
         };
+        let system_instructions = if session.answer_bounds.as_ref().is_some_and(|bounds|
+            matches!(bounds.question, portia_nursery::procedural_sql::BoundedQuestion::ClaimJustification { .. }))
+        {
+            format!("{system_instructions} For claim_justification, the user asks whether the evidence authorizes the claim. If the bounds straddle the threshold, an answer that the claim cannot be established is correct. An assertion that the underlying threshold was definitely met or definitely missed contradicts those bounds.")
+        } else { system_instructions };
         let request = ChatCompletionRequest {
             model: self.model.to_owned(),
             temperature: None,

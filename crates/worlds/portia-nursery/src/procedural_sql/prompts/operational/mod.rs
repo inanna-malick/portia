@@ -39,6 +39,8 @@ macro_rules! say {
 }
 
 mod accounts;
+mod archived_audience;
+pub(crate) use archived_audience::archived_audience_claim;
 mod cohorts;
 mod governance;
 mod shipping;

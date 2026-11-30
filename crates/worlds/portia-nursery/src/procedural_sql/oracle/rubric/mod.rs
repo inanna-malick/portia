@@ -228,6 +228,11 @@ pub struct BoundedAnswerEvidence {
 #[serde(rename_all = "snake_case")]
 pub enum BoundedQuestion {
     SharpEndpoints,
+    /// Whether the evidence licenses the claim, even if the underlying fact is undecided.
+    ClaimJustification {
+        comparison: crate::procedural_sql::ThresholdComparison,
+        target: i64,
+    },
     Threshold {
         comparison: crate::procedural_sql::ThresholdComparison,
         target: i64,
@@ -235,6 +240,39 @@ pub enum BoundedQuestion {
 }
 
 impl BoundedAnswerEvidence {
+    pub(crate) fn for_archived_claim(
+        world: &crate::procedural_sql::ProceduralSqlWorld,
+        node: &ScenarioBranchNode,
+    ) -> Option<Self> {
+        use crate::procedural_sql::{
+            AlgebraicBoundLaw, ReadObligation, ResolutionLocus, SharpBoundSpec, ThresholdComparison,
+        };
+        let turn = node.scenario.as_ref()?;
+        let SharpBoundSpec::ClosedInterval {
+            lo,
+            hi,
+            law: AlgebraicBoundLaw::EligiblePopulation,
+        } = *turn.bound.as_ref()?
+        else {
+            return None;
+        };
+        if turn.resolution != ResolutionLocus::EvidenceStraddlesTarget
+            || turn.read_obligation != ReadObligation::ExactRelation
+            || !matches!(node.oracle, NodeOracleSpec::ReadQuery { .. })
+            || !crate::procedural_sql::prompts::archived_audience_claim(world, node)
+        {
+            return None;
+        }
+        Some(Self {
+            minimum_possible: lo,
+            maximum_possible: Some(hi),
+            question: BoundedQuestion::ClaimJustification {
+                comparison: ThresholdComparison::AtLeast,
+                target: 100,
+            },
+        })
+    }
+
     pub fn for_node(node: &ScenarioBranchNode) -> Option<Self> {
         use crate::procedural_sql::{ReadObligation, SharpBoundSpec};
         let turn = node.scenario.as_ref()?;

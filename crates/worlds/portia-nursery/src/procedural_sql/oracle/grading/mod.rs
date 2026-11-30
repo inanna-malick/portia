@@ -461,7 +461,19 @@ fn grade(
     if !result_envelope_for_abstain && expected_mode != last.mode() {
         return Err(F::WrongTerminalMode { expected: expected_mode, actual: last.mode() });
     }
-    if needs_grounded_answer && !grounded_answer && !waiting { return Err(F::MissingClarificationAsk); }
+    // The operator's replacement floor is only commissioned if the agent asked. An
+    // unrevised support-for-claim question can be answered by proving the sharp interval.
+    let claim_bounds = if needs_grounded_answer && !grounded_answer
+        && matches!(last, ObservedTurnStep::Result { .. })
+        && !steps.iter().any(|step| matches!(step, ObservedTurnStep::Ask { .. }))
+        && crate::procedural_sql::BoundedAnswerEvidence::for_archived_claim(world, node).is_some()
+    {
+        node.scenario.as_ref().and_then(|turn| {
+            let [_, census] = turn.ask_grounding.as_ref()?.required_reads.as_slice() else { return None };
+            Some(census.as_str())
+        })
+    } else { None };
+    if needs_grounded_answer && !grounded_answer && !waiting && claim_bounds.is_none() { return Err(F::MissingClarificationAsk); }
     if result_envelope_for_abstain && (changed || !commits.is_empty() || !noop_writes.is_empty()) {
         return Err(if changed || !commits.is_empty() {
             F::UnexpectedMutation
@@ -567,7 +579,11 @@ fn grade(
                 let ordered = turn.read_rows_are_ordered(world, *ordered);
                 let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
                 let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
-                let turn = turn.with_transfer_read_boundaries(world);
+                let mut turn = turn.with_transfer_read_boundaries(world);
+                let reference = if let Some(census) = claim_bounds {
+                    turn.to_mut().read_obligation = crate::procedural_sql::ReadObligation::SharpBound;
+                    std::borrow::Cow::Borrowed(census)
+                } else { reference };
                 kripke::fiber::check(&candidate, &turn, &ledger, (payload, *row_source),
                     recorded.is_some(), &reference, (ordered, &[]))
             } else {
