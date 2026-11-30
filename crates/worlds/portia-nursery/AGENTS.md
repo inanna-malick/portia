@@ -4,6 +4,8 @@
 
 ---
 
+For a two-day distinct-population bound, `oracle/grading/evidence/relations/population.rs` authenticates separate maximum and sum reads over the declared dated relation and the applicable roster basis and cardinality.
+
 A joined singleton can also be established by complete, separately observed SQL rows. `oracle/grading/evidence/relations/join.rs` reconstructs the join using physical column origins and explicit equality-bound keys, then checks it on the effective prestate and every predicate mutant.
 
 For causal reads, `tasks/causal.rs` declares the requested relation, sharp endpoint or threshold and its physical support queries. `oracle/grading/kripke/fiber.rs` checks the SQL that produced the final verified cursor against the effective prestate and each independent SQLite mutant. A threshold can use a weaker one-sided bound, including distinct members across multiple visible pages. Every contributing page must retain a physical witness on every mutant. Rubric citations retain signed unit counts, booleans and NULL as typed values. Elapsed means use SQLite AVG. A fractional endpoint retains its exact numerator and denominator in the serialized bound, while integral endpoints retain the original integer encoding. Threshold decisions compare the elapsed sum against the target times the full population. The grader replays published integer-division reference aggregates with real division when the declared elapsed-mean law applies, preserving the original SQL in the stored record and the submitted SQL on the wire.
