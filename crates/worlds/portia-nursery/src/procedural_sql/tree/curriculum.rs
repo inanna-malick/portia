@@ -140,7 +140,10 @@ impl EvalDifficultyTier {
                     Medium
                 }
             }
-            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } => Hard,
+            NodeOracleSpec::PolicyHold { .. } if unresolved => XHard,
+            NodeOracleSpec::PolicyHold { .. }
+            | NodeOracleSpec::OperatorVetoAbstain { .. }
+            | NodeOracleSpec::DiagnosticAbstain { .. } => Hard,
             NodeOracleSpec::AmbiguousClusterAsk { .. } => Medium,
             NodeOracleSpec::ChitchatAsk => Easy,
         }
