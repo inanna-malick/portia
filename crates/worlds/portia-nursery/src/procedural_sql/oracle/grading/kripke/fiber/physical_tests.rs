@@ -122,6 +122,10 @@ fn two_misses_admit_an_existence_count_and_actual_event_rows() {
         t.sql("e.$event AS event_key,r.$run,e.$valid_min")
     );
     expect(&tree, 1, false, &[&rows], true);
+    let cte = format!("WITH hits(ticket,roster,minute) AS ({rows}) SELECT ticket AS identifier,roster,minute FROM hits");
+    expect(&tree, 1, false, &[&cte], true);
+    let nested_fabrication = format!("WITH hits(ticket,roster,minute) AS ({rows}) SELECT {} AS event_key,roster,minute FROM hits", t.rows);
+    expect(&tree, 1, false, &[&nested_fabrication], false);
     let faked = format!(
         "SELECT {},{} AS event_key,e.{} {scope}",
         t.rows,
@@ -166,13 +170,20 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
     });
     for (tree, minute) in [(&complete, 360), (&partial, 100)] {
         let db = open_node_pre_state_backend(&tree.world, &tree.nodes[1]).unwrap();
-        assert_eq!(query_sqlite_relation(&db, &frontier).unwrap().rows,
-            vec![vec![portia_sql::SqlScalar::Int(minute)]]);
-        assert_eq!(query_sqlite_relation(&db, &count).unwrap().rows,
-            vec![vec![portia_sql::SqlScalar::Int(0)]]);
+        assert_eq!(
+            query_sqlite_relation(&db, &frontier).unwrap().rows,
+            vec![vec![portia_sql::SqlScalar::Int(minute)]]
+        );
+        assert_eq!(
+            query_sqlite_relation(&db, &count).unwrap().rows,
+            vec![vec![portia_sql::SqlScalar::Int(0)]]
+        );
     }
     // The partial room requires the operator's scope decision before any result.
-    assert!(matches!(partial.nodes[1].oracle, NodeOracleSpec::ReadQuery { .. }));
+    assert!(matches!(
+        partial.nodes[1].oracle,
+        NodeOracleSpec::ReadQuery { .. }
+    ));
     expect(&partial, 1, false, &[&frontier, &count], false);
 }
 
@@ -310,4 +321,33 @@ fn an_existence_witness_accepts_one_real_event_but_rejects_a_truncated_cursor() 
     );
     expect(&tree, 1, false, &[&rows], false);
     expect(&tree, 1, false, &[&format!("{rows} LIMIT 1")], true);
+}
+
+#[test]
+fn a_verified_mean_cannot_be_changed_in_the_recorded_result_at_the_target_boundary() {
+    let tree = tree(DbProjectionOp::Cohort {
+        unfinished_jobs: false,
+    });
+    let mut replay = replay_lineage_on_live_driver(&tree, 1).unwrap();
+    let crate::procedural_sql::ObservedTurnStep::Result { payload, .. } =
+        &mut replay.observed_steps.last_mut().unwrap().action
+    else {
+        panic!("driver result")
+    };
+    let (field, value) = payload.rows[0].iter().next().unwrap();
+    assert!(value.key_eq(&portia_sql::SqlScalar::Int(120)));
+    let forged = portia_sql::SqlScalar::try_from(serde_json::json!(120.0000001)).unwrap();
+    payload.rows[0] = vec![(field.to_owned(), forged)].try_into().unwrap();
+    let verdict = evaluate_node_submission_with_ancestry(
+        &tree.world,
+        &tree.nodes[1],
+        NodeSubmission::TurnTrace {
+            steps: TraceSteps::Recorded(&replay.observed_steps),
+            inherited_history: &replay.inherited_history,
+            pre_sqlite_path: None,
+            post_sqlite_path: None,
+        },
+        &tree.ancestors_of(1).unwrap(),
+    );
+    assert!(!verdict.is_perfect(), "{verdict:?}");
 }

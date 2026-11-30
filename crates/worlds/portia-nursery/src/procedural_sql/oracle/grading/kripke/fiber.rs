@@ -199,7 +199,7 @@ struct Candidate<'a> {
     exact_projection: projections::Projections,
     scalar_projections: Vec<projections::Projections>,
     event_proofs: Vec<event_rows::EventProof>,
-    event_fields: Option<Vec<String>>,
+    event_fields: Vec<Option<Vec<String>>>,
     coverage_seen: Vec<bool>,
     ordered: bool,
     alternate_projections: &'a [Vec<usize>],
@@ -214,9 +214,6 @@ impl Candidate<'_> {
         surviving: &mut [bool],
     ) -> anyhow::Result<()> {
         let actual = query(conn, self.sql).await?;
-        if base {
-            self.event_fields = event_rows::fields(self.sql, &actual.columns);
-        }
         let visible_matches = !self.visible.rows_truncated
             && (actual.rows.is_empty() && self.visible.relation.rows.is_empty()
                 || physically_equal(&self.visible.relation, &actual, true));
@@ -325,7 +322,7 @@ impl Candidate<'_> {
                                 *eligible = false;
                                 continue;
                             }
-                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields.as_deref());
+                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref());
                             *eligible = self.scalar_projections[index].retain(paths);
                             continue;
                         }
@@ -436,6 +433,18 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// RETURN rows preserves the driver's output names and exact observed cell values, even when a
+/// recorder has changed the order of fields in a JSON object.
+fn copies_cursor(payload: &ResultPayload, page: &WireVisiblePage) -> bool {
+    let names = portia_sql::session::allocate_unique_json_column_keys(&page.relation.columns);
+    payload.rows.len() == page.relation.rows.len()
+        && payload.rows.iter().zip(&page.relation.rows).all(|(reported, observed)| {
+            reported.iter().len() == names.len()
+                && names.iter().zip(observed).all(|(name, value)|
+                    reported.iter().any(|(reported_name, cell)| reported_name == name && cell.key_eq(value)))
+        })
+}
+
 pub(in crate::procedural_sql::oracle::grading) fn check(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
@@ -454,7 +463,10 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     {
         return Err(F::UngroundedReadRows);
     }
-    if matches!(source, ResultRowSource::ExplicitRows | ResultRowSource::LastReadCursor) {
+    if source == ResultRowSource::LastReadCursor && !copies_cursor(payload, &receipt.page) {
+        return Err(F::ResultMismatch);
+    }
+    if source == ResultRowSource::ExplicitRows {
         let reported = TypedRelation::try_from(payload.rows.as_slice())?;
         if !reported.cells_sequence_eq(&receipt.page.relation) {
             return Err(F::ResultMismatch);
@@ -485,11 +497,14 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         (ReadObligation::Threshold { comparison, target, .. }, Some(bound))
             if fiber_decision(bound, *comparison, *target) == Some(false));
     let mut coverage_seen = Vec::with_capacity(witnesses.len());
+    let mut event_fields = Vec::with_capacity(witnesses.len());
     for witness in witnesses {
         let mut coverage = true;
+        let mut fields = None;
         match witness {
             BoundWitness::EventRows { sql, negative_coverage } => {
                 validate_read(sql)?;
+                fields = event_rows::fields(db, receipt.sql, sql)?;
                 if let Some((guard, comparison, cutoff)) = negative_coverage {
                     validate_read(guard)?;
                     if negative_threshold {
@@ -508,6 +523,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
             | BoundWitness::NonNegativeMeanRowsSql(sql) => validate_read(sql)?,
         }
         coverage_seen.push(coverage);
+        event_fields.push(fields);
     }
     for mutant in &turn.mutants {
         validate_mutant(&mutant.sql)?;
@@ -533,7 +549,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         reference: &reference,
         sql: receipt.sql,
         visible: &receipt.page,
-        event_fields: None,
+        event_fields,
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
         exact_projection: Default::default(),
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),
