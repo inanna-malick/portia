@@ -177,6 +177,7 @@ fn live_revision_survives_a_binder_rejection_and_vetoes_unchanged_replays() {
         WorldPartition::HeldOutEval,
         DbProjectionOp::Workspace {
             open_invoice: false,
+            staging_failure: false,
         },
     );
     let node = &tree.nodes[1];
@@ -266,6 +267,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         WorldPartition::CalibrationTrain,
         DbProjectionOp::Workspace {
             open_invoice: false,
+            staging_failure: false,
         },
     );
     let greeting = calibration
