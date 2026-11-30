@@ -37,10 +37,96 @@ fn expression(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
+// On a single physical table SQLite labels every wildcard field by its real column.
+// The ledger already authenticated those labels and the complete visible page.
+fn expand_wildcard(q: &mut Query, columns: &[String]) {
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return;
+    };
+    let [source] = s.from.as_slice() else { return };
+    if q.with.is_some()
+        || !source.joins.is_empty()
+        || !matches!(
+            source.relation,
+            sqlparser::ast::TableFactor::Table { args: None, .. }
+        )
+        || !matches!(
+            s.projection.as_slice(),
+            [SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)]
+        )
+    {
+        return;
+    }
+    s.projection = columns
+        .iter()
+        .map(|col| {
+            SelectItem::UnnamedExpr(Expr::Identifier(sqlparser::ast::Ident::new(col.clone())))
+        })
+        .collect();
+}
+
 fn aggregate(expr: &Expr) -> bool {
     matches!(expr, Expr::Function(f) if f.over.is_none()
         && ["count", "avg", "sum", "min", "max", "total"].iter()
             .any(|name| f.name.to_string().eq_ignore_ascii_case(name)))
+}
+
+/// SQLite resolves a qualified column on a single physical table identically through
+/// that table's alias. Stop at a nested query, which introduces a new name scope.
+struct SingleTableColumns(String);
+
+impl sqlparser::ast::VisitorMut for SingleTableColumns {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Break(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> std::ops::ControlFlow<()> {
+        let column = match expr {
+            Expr::Identifier(column) => Some(column),
+            Expr::CompoundIdentifier(names) => match names.as_mut_slice() {
+                [table, column] if table.value.eq_ignore_ascii_case(&self.0) => Some(column),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(column) = column {
+            *expr = Expr::Identifier(sqlparser::ast::Ident::new(
+                column.value.to_ascii_lowercase(),
+            ));
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn normalize_single_table(s: &mut Select) -> bool {
+    let [from] = s.from.as_mut_slice() else {
+        return true;
+    };
+    if !from.joins.is_empty() {
+        return true;
+    }
+    let sqlparser::ast::TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &mut from.relation
+    else {
+        return true;
+    };
+    let [table] = name.0.as_mut_slice() else {
+        return true;
+    };
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return false;
+    }
+    let qualifier = alias
+        .take()
+        .map_or_else(|| table.value.clone(), |a| a.name.value);
+    *table = sqlparser::ast::Ident::new(table.value.to_ascii_lowercase());
+    sqlparser::ast::VisitMut::visit(s, &mut SingleTableColumns(qualifier)).is_continue()
 }
 
 // Structural shortcut for unaliased, unbounded scopes where dropping other select items
@@ -73,6 +159,9 @@ fn scoped_projection(q: &Query, index: usize) -> Option<Query> {
     }
     s.projection = vec![SelectItem::UnnamedExpr(expr)];
     q.order_by = None;
+    if q.with.is_none() && !normalize_single_table(s) {
+        return None;
+    }
     Some(q)
 }
 
@@ -253,14 +342,18 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     if sources.is_empty() {
         return Ok(false);
     }
-    if reads.iter().any(|(sql,page)| !page.rows_truncated && sql.trim() == reference.trim()) {
+    if reads
+        .iter()
+        .any(|(sql, page)| !page.rows_truncated && sql.trim() == reference.trim())
+    {
         return Ok(true);
     }
     let schemas = db.discover_schemas_metadata()?;
-    let bind = |s: &str| match portia_sql::bind_sql_for_dialect(s, db.dialect(), Some(&schemas)).ok()? {
-        BoundSqlStatement::Read(read) => Some(read),
-        _ => None,
-    };
+    let bind =
+        |s: &str| match portia_sql::bind_sql_for_dialect(s, db.dialect(), Some(&schemas)).ok()? {
+            BoundSqlStatement::Read(read) => Some(read),
+            _ => None,
+        };
     let Some(required) = bind(&reference) else {
         return Ok(false);
     };
@@ -282,11 +375,14 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
         if page.rows_truncated {
             continue;
         }
-        let Some(actual) = parse(sql) else { continue };
+        let Some(mut actual) = parse(sql) else {
+            continue;
+        };
         // Identical parsed reads on verified wire pages entail the same relation on any world.
         if actual == syntax {
             return Ok(true);
         }
+        expand_wildcard(&mut actual, &page.relation.columns);
         let actual_sources = read_tables(db, [sql]).map_err(anyhow::Error::msg)?;
         let Some(bound) = bind(sql) else { continue };
         let supported: Vec<_> = requirements
