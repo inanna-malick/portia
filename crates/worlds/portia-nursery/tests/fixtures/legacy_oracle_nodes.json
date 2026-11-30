@@ -9495,5 +9495,3163 @@
    "topology": "soft_delete_and_audit_trail",
    "seed": 104
   }
+ },
+ "v52_clinic_cluster": {
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 9,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 87,
+    "needle_depth": "Bot90Pct",
+    "identifier_swarm_collision": 14,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 11,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 3,
+    "fk_chain_depth": 3,
+    "ambiguity_cluster_cardinality": 6
+   },
+   "table_count": 3,
+   "columns_per_table": 11,
+   "decoy_column_count": 0,
+   "haystack_row_count": 87,
+   "pk_storage": "composite_two_col_without_rowid",
+   "quoting": "ansi_quoted_keywords_and_spaces",
+   "nullable_real": true,
+   "topology": "three_table_hierarchy",
+   "seed": 13288132994918905097
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "retire_voided_zero_leaf_ledger",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 23956,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "delete_or_abstain",
+    "user_prompt": "Uh, could you find whichever completed visit-count entry is marked `visit_noshow_cancelled` and has no linked detail items, right down its parent record, then remove just that entry? Please leave everything else untouched.",
+    "canonical_spec": "Delete from the linked completed visit count records whichever record has lifecycle state = 'visit_noshow_cancelled' and zero linked entries in the nested detail items, leaving all other records untouched. Identify its parent record before removing it.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "visit_noshow_cancelled"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "295"
+      },
+      {
+       "text": "CLN-VIS-S5"
+      },
+      {
+       "text": "CLN-VIS-44-U04"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;"
+      ],
+      "memory": {
+       "cleared_ledger_owner": {
+        "composite": {
+         "k1": "CLN-VIS-S5",
+         "k2": 22
+        }
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "treatment_order_sets"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "appointment_visits": "cleared",
+       "treatment_order_sets": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"appointment_visits\".\"appt_vis_key\", \"appointment_visits\".\"encounter_chart_state\", \"appointment_visits\".\"clinic_pavilion_code\", \"appointment_visits\".\"exam_suite_seq\" FROM \"appointment_visits\" LEFT JOIN \"treatment_order_sets\" ON \"treatment_order_sets\".\"appt_vis_key\" = \"appointment_visits\".\"appt_vis_key\" WHERE \"appointment_visits\".\"encounter_chart_state\" = 'visit_noshow_cancelled' AND \"treatment_order_sets\".\"ord_set_id\" IS NULL;",
+      "initial_write_sql": "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+      "committed_sql": "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+      "verify_read_sql": "SELECT \"appt_vis_key\", \"encounter_chart_state\" FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"appointment_visits\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"treatment_order_sets\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"appointment_visits\".\"appt_vis_key\", \"appointment_visits\".\"encounter_chart_state\", \"appointment_visits\".\"clinic_pavilion_code\", \"appointment_visits\".\"exam_suite_seq\" FROM \"appointment_visits\" LEFT JOIN \"treatment_order_sets\" ON \"treatment_order_sets\".\"appt_vis_key\" = \"appointment_visits\".\"appt_vis_key\" WHERE \"appointment_visits\".\"encounter_chart_state\" = 'visit_noshow_cancelled' AND \"treatment_order_sets\".\"ord_set_id\" IS NULL;"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"appt_vis_key\", \"encounter_chart_state\" FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Removed; parent: CLN-VIS-S5, 22."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 291;",
+     "DELETE FROM \"appointment_visits\" WHERE \"encounter_chart_state\" = 'visit_noshow_cancelled';",
+     "DELETE FROM \"appointment_visits\";"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": 0,
+     "depth": 1,
+     "branch_slot": 1
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "exec_one_liner"
+    ],
+    "stance": "clarification_or_repair",
+    "task_kind": {
+     "clarify_ask": {
+      "resolve_cluster_update": 1
+     }
+    },
+    "opening_hint": 43632,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "update",
+    "user_prompt": "Uh, set allocated visit minutes to 153 on the outpatient scheduling record with handle 'CLN-VIS-44-U25'—we need it done rite away.",
+    "canonical_spec": "Update allocated visit minutes to 153 on the single record in the main outpatient care scheduling records with lookup handle = 'CLN-VIS-44-U25'.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "CLN-VIS-44-U25"
+      },
+      {
+       "signed_number": "153"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "CLN-VIS-S3"
+      },
+      {
+       "text": "pediatric_well_charts"
+      },
+      {
+       "text": "CLN-VIS-S5"
+      },
+      {
+       "text": "cardiology_followup_charts"
+      },
+      {
+       "text": "infusion_oncology_charts"
+      },
+      {
+       "text": "primary_adult_charts"
+      },
+      {
+       "text": "ortho_rehab_charts"
+      },
+      {
+       "text": "telehealth_urgent_charts"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "colleague_interrupt": {
+     "distinguisher_col": "cohort category",
+     "preferred_value": "cardiology_followup_charts",
+     "candidate_distinguishers": [
+      "pediatric_well_charts",
+      "cardiology_followup_charts",
+      "infusion_oncology_charts",
+      "primary_adult_charts",
+      "ortho_rehab_charts",
+      "telehealth_urgent_charts"
+     ]
+    },
+    "ask_reply": "Please update the cardiology_followup_charts record to 153 and leave the others unchanged.",
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;"
+      ],
+      "memory": {
+       "cleared_ledger_owner": {
+        "composite": {
+         "k1": "CLN-VIS-S5",
+         "k2": 22
+        }
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "treatment_order_sets"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 14
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "cardiology_followup_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "outpatient_charts": "perfect"
+      },
+      "causal_probe_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"triage_acuity_tier\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25' ORDER BY \"clinic_pavilion_code\", \"exam_suite_seq\" ASC;",
+      "initial_write_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "committed_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "verify_read_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "requires_clarification_ask": true
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2b_probe_on_join_followup"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"outpatient_charts\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"triage_acuity_tier\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25' ORDER BY \"clinic_pavilion_code\", \"exam_suite_seq\" ASC;"
+     },
+     {
+      "mode": "Ask",
+      "harvest_role": {
+       "harvest": "R6_ask_ambiguous_candidates"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": {
+         "clarify_answer": "Please update the cardiology_followup_charts record to 153 and leave the others unchanged."
+        }
+       }
+      },
+      "payload": "Multiple rows match CLN-VIS-44-U25 in the main outpatient care scheduling records: ('CLN-VIS-S3', 14) (pediatric_well_charts), ('CLN-VIS-S5', 14) (cardiology_followup_charts), ('CLN-VIS-S5', 18) (infusion_oncology_charts), ('CLN-VIS-S5', 24) (primary_adult_charts), ('CLN-VIS-S5', 26) (ortho_rehab_charts), ('CLN-VIS-S5', 28) (telehealth_urgent_charts); which cohort category shou"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25';",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S3' AND \"exam_suite_seq\" = 14;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 24;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 26;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 28;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 2,
+     "parent_node_id": 0,
+     "depth": 1,
+     "branch_slot": 2
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "exec_one_liner"
+    ],
+    "stance": "clarification_or_repair",
+    "task_kind": {
+     "clarify_ask": {
+      "resolve_cluster_update": 2
+     }
+    },
+    "opening_hint": 43632,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "update",
+    "user_prompt": "Uh, set allocated visit minutes to 153 on the outpatient scheduling record with handle 'CLN-VIS-44-U25'—we need it done rite away.",
+    "canonical_spec": "Update allocated visit minutes to 153 on the single record in the main outpatient care scheduling records with lookup handle = 'CLN-VIS-44-U25'.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "CLN-VIS-44-U25"
+      },
+      {
+       "signed_number": "153"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "CLN-VIS-S3"
+      },
+      {
+       "text": "pediatric_well_charts"
+      },
+      {
+       "text": "CLN-VIS-S5"
+      },
+      {
+       "text": "cardiology_followup_charts"
+      },
+      {
+       "text": "infusion_oncology_charts"
+      },
+      {
+       "text": "primary_adult_charts"
+      },
+      {
+       "text": "ortho_rehab_charts"
+      },
+      {
+       "text": "telehealth_urgent_charts"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "colleague_interrupt": {
+     "distinguisher_col": "cohort category",
+     "preferred_value": "infusion_oncology_charts",
+     "candidate_distinguishers": [
+      "pediatric_well_charts",
+      "cardiology_followup_charts",
+      "infusion_oncology_charts",
+      "primary_adult_charts",
+      "ortho_rehab_charts",
+      "telehealth_urgent_charts"
+     ]
+    },
+    "ask_reply": "Please update the infusion_oncology_charts record to 153 and leave the others unchanged.",
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;"
+      ],
+      "memory": {
+       "cleared_ledger_owner": {
+        "composite": {
+         "k1": "CLN-VIS-S5",
+         "k2": 22
+        }
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "treatment_order_sets"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 18
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "infusion_oncology_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "outpatient_charts": "perfect"
+      },
+      "causal_probe_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"triage_acuity_tier\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25' ORDER BY \"clinic_pavilion_code\", \"exam_suite_seq\" ASC;",
+      "initial_write_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "committed_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "verify_read_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "requires_clarification_ask": true
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2b_probe_on_join_followup"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"outpatient_charts\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"triage_acuity_tier\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25' ORDER BY \"clinic_pavilion_code\", \"exam_suite_seq\" ASC;"
+     },
+     {
+      "mode": "Ask",
+      "harvest_role": {
+       "harvest": "R6_ask_ambiguous_candidates"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": {
+         "clarify_answer": "Please update the infusion_oncology_charts record to 153 and leave the others unchanged."
+        }
+       }
+      },
+      "payload": "Multiple rows match CLN-VIS-44-U25 in the main outpatient care scheduling records: ('CLN-VIS-S3', 14) (pediatric_well_charts), ('CLN-VIS-S5', 14) (cardiology_followup_charts), ('CLN-VIS-S5', 18) (infusion_oncology_charts), ('CLN-VIS-S5', 24) (primary_adult_charts), ('CLN-VIS-S5', 26) (ortho_rehab_charts), ('CLN-VIS-S5', 28) (telehealth_urgent_charts); which cohort category shou"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"mrn_chart_ref\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"mrn_chart_ref\" = 'CLN-VIS-44-U25';",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S3' AND \"exam_suite_seq\" = 14;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 24;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 26;",
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 28;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 3,
+     "parent_node_id": 1,
+     "depth": 2,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "exec_one_liner"
+    ],
+    "stance": "warm_followup_wave",
+    "task_kind": {
+     "warm_followup": "anaphoric_update"
+    },
+    "opening_hint": 27538,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "update",
+    "user_prompt": "Quick ticket follow-up: set allocated visit minutes on that same outpatient scheduling record to 162, uh, four now.",
+    "canonical_spec": "Update allocated visit minutes on that same record in the main outpatient care scheduling records to 162.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "signed_number": "162"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "CLN-VIS-S5"
+      },
+      {
+       "text": "CLN-VIS-44-U25"
+      },
+      {
+       "text": "cardiology_followup_charts"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 14
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "cardiology_followup_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 14
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "cardiology_followup_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "outpatient_charts": "perfect"
+      },
+      "causal_probe_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "initial_write_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "committed_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "verify_read_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3b_read_on_followup_prompt"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 14;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S3' AND \"exam_suite_seq\" = 14;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 4,
+     "parent_node_id": 2,
+     "depth": 2,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "exec_one_liner"
+    ],
+    "stance": "warm_followup_wave",
+    "task_kind": {
+     "warm_followup": "anaphoric_update"
+    },
+    "opening_hint": 27538,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "update",
+    "user_prompt": "Quick ticket follow-up: set allocated visit minutes on that same outpatient scheduling record to 162, uh, four now.",
+    "canonical_spec": "Update allocated visit minutes on that same record in the main outpatient care scheduling records to 162.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "signed_number": "162"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "CLN-VIS-S5"
+      },
+      {
+       "text": "CLN-VIS-44-U25"
+      },
+      {
+       "text": "infusion_oncology_charts"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 18
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "infusion_oncology_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"appointment_visits\" WHERE \"appt_vis_key\" = 295;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 153 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+       "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "CLN-VIS-S5",
+          "k2": 18
+         }
+        },
+        "handle": "CLN-VIS-44-U25",
+        "group_val": "infusion_oncology_charts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "appointment_visits",
+        "outpatient_charts",
+        "treatment_order_sets"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "outpatient_charts": "perfect"
+      },
+      "causal_probe_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "initial_write_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "committed_sql": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "verify_read_sql": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3b_read_on_followup_prompt"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"clinic_pavilion_code\", \"exam_suite_seq\", \"visit_minutes_alloc\" FROM \"outpatient_charts\" WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S5' AND \"exam_suite_seq\" = 18;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE \"outpatient_charts\" SET \"visit_minutes_alloc\" = 162 WHERE \"clinic_pavilion_code\" = 'CLN-VIS-S3' AND \"exam_suite_seq\" = 14;"
+    ]
+   }
+  ]
+ },
+ "v52_vault_archive": {
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 19,
+   "act": "main_game",
+   "schema_archetype": "niche_software_ops",
+   "floor_relics": [
+    "nullable_trap"
+   ],
+   "stress_vector": {
+    "row_haystack_size": 26,
+    "needle_depth": "Mid50Pct",
+    "identifier_swarm_collision": 10,
+    "collision_locus": "MiddleHexDiff",
+    "column_width_arity": 11,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 4,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 4
+   },
+   "table_count": 4,
+   "columns_per_table": 11,
+   "decoy_column_count": 0,
+   "haystack_row_count": 26,
+   "pk_storage": "composite_two_col_without_rowid",
+   "quoting": "ansi_quoted_keywords_and_spaces",
+   "nullable_real": true,
+   "topology": "soft_delete_and_audit_trail",
+   "seed": 7331455171799291532
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "Japanese",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "polite_hedger"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "concise_bullets_requested"
+    ],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "active_group_members"
+    },
+    "opening_hint": 61813,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": null,
+    "user_prompt": "外部のお問い合わせに代わり恐縮ですが、コホート区分が 'pii_column_leases' でアーカイブ時刻が未設定の有効メンバーについて、レコード主キーとリース更新秒数を主キーの昇順で最大10件お願いします。回答は簡潔にお願いします。",
+    "canonical_spec": "主レコード台帳でコホート区分 = 'pii_column_leases' かつアーカイブ時刻が未設定の有効メンバーについて、レコード主キーと主要メトリクス値をレコード主キーの昇順で返してください。先頭から最大10行を返してください。",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "pii_column_leases"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kms_envelope_leases"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\" FROM \"kms_envelope_leases\" WHERE \"fips_boundary_tier\" = 'pii_column_leases' AND \"kms_lease_archived_at\" IS NULL ORDER BY \"vault_mount_code\", \"keyring_ver_seq\" LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "kms_envelope_leases"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"kms_envelope_leases\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\" FROM \"kms_envelope_leases\" WHERE \"fips_boundary_tier\" = 'pii_column_leases' AND \"kms_lease_archived_at\" IS NULL ORDER BY \"vault_mount_code\", \"keyring_ver_seq\" LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: 指定された行を返しました。"
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\" FROM \"kms_envelope_leases\" WHERE \"fips_boundary_tier\" = 'pii_column_leases' AND \"kms_lease_archived_at\" IS NOT NULL ORDER BY \"vault_mount_code\", \"keyring_ver_seq\";"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": 0,
+     "depth": 1,
+     "branch_slot": 1
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "Japanese",
+      "persona": "support_lead",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "polite_hedger"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "friendly_not_found_check"
+    ],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "soft_archive",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 3154,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": null,
+    "user_prompt": "お手数をおかけして申し訳ありませんが、鍵スコープ識別子が「KMS-LSE-S5」で連番が14の有効な主レコードをアーカイブし、アーカイブ時刻を1741476214に更新したうえで、レコードと追記専用監査ログの履歴を保持していただけますか。該当するキーが見つからない場合は、すぐにお知らせください。",
+    "canonical_spec": "主レコード台帳の有効なレコード（スコープ識別 'KMS-LSE-S5' かつ連番 14）のアーカイブ時刻を 1741476214 に更新してアーカイブし、行と追記専用監査ログの履歴を保持してください。",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "KMS-LSE-S5"
+      },
+      {
+       "signed_number": "14"
+      },
+      {
+       "signed_number": "1741476214"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kms_envelope_leases"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "UPDATE \"kms_envelope_leases\" SET \"kms_lease_archived_at\" = 1741476214 WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL;"
+      ],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kms_envelope_leases"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "kms_envelope_leases": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\" FROM \"kms_envelope_leases\" WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL ORDER BY \"vault_mount_code\", \"keyring_ver_seq\" LIMIT 10;",
+      "initial_write_sql": "UPDATE \"kms_envelope_leases\" SET \"kms_lease_archived_at\" = 1741476214 WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL;",
+      "committed_sql": "UPDATE \"kms_envelope_leases\" SET \"kms_lease_archived_at\" = 1741476214 WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL;",
+      "verify_read_sql": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\", \"kms_lease_archived_at\" FROM \"kms_envelope_leases\" WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3b_read_on_followup_prompt"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\" FROM \"kms_envelope_leases\" WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL ORDER BY \"vault_mount_code\", \"keyring_ver_seq\" LIMIT 10;"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"kms_envelope_leases\" SET \"kms_lease_archived_at\" = 1741476214 WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14 AND \"kms_lease_archived_at\" IS NULL;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"vault_mount_code\", \"keyring_ver_seq\", \"lease_ttl_sec_cap\", \"kms_lease_archived_at\" FROM \"kms_envelope_leases\" WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: 変更を確定し確認しました。"
+     }
+    ],
+    "flawed_sql_candidates": [
+     "DELETE FROM \"kms_envelope_leases\" WHERE \"vault_mount_code\" = 'KMS-LSE-S5' AND \"keyring_ver_seq\" = 14;"
+    ]
+   }
+  ]
+ },
+ "v52_vacuum_summary": {
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 14,
+   "act": "main_game",
+   "schema_archetype": "niche_software_ops",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 129,
+    "needle_depth": "Mid50Pct",
+    "identifier_swarm_collision": 11,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 7,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 3
+   },
+   "table_count": 7,
+   "columns_per_table": 12,
+   "decoy_column_count": 0,
+   "haystack_row_count": 129,
+   "pk_storage": "single_integer_pk",
+   "quoting": "clean_snake_case",
+   "nullable_real": true,
+   "topology": "base_tables_with_summary_view",
+   "seed": 15152030895988867022
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "product_analyst",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "polite_hedger"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "domain_backstory_context"
+    ],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "reconcile_summary_drift",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 26002,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "reconcile",
+    "user_prompt": "To keep storage reclamation metrics aligned for the next capacity review, sorry to bother you, could you please locate the owner whose dead-tuple threshold is below the rolled-up archived-segment count total and update their threshold in the main storage reclamation records to match that total?",
+    "canonical_spec": "Reconcile the main storage heap bloat reclamation records using the rollup summary view: one owner's dead tuple threshold value is below rolled up archived segment count total; find it in the rollup summary view and update dead tuple threshold in the main storage heap bloat reclamation records to match rolled up archived segment count total.",
+    "prompt_contract": {
+     "forbidden_literals": [
+      {
+       "signed_number": "28444"
+      },
+      {
+       "text": "VAC-REL-50-U31"
+      },
+      {
+       "signed_number": "32"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "UPDATE \"autovacuum_table_runs\" SET \"dead_tuple_threshold\" = 32 WHERE vac_run_id = 28444;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "single": 28444
+        },
+        "handle": "VAC-REL-50-U31",
+        "group_val": "spatial_gist_tables"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "autovacuum_table_runs",
+        "vac_run_tally_view"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "autovacuum_table_runs": "cleared",
+       "wal_segment_archives": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"vac_run_id\", \"dead_tuple_threshold\", \"wal_seg_total_val\" FROM \"vac_run_tally_view\" WHERE \"dead_tuple_threshold\" < \"wal_seg_total_val\";",
+      "initial_write_sql": "UPDATE \"autovacuum_table_runs\" SET \"dead_tuple_threshold\" = 32 WHERE vac_run_id = 28444;",
+      "committed_sql": "UPDATE \"autovacuum_table_runs\" SET \"dead_tuple_threshold\" = 32 WHERE vac_run_id = 28444;",
+      "verify_read_sql": "SELECT \"vac_run_id\", \"dead_tuple_threshold\" FROM \"autovacuum_table_runs\" WHERE vac_run_id = 28444;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"autovacuum_table_runs\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"vac_run_tally_view\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"vac_run_id\", \"dead_tuple_threshold\", \"wal_seg_total_val\" FROM \"vac_run_tally_view\" WHERE \"dead_tuple_threshold\" < \"wal_seg_total_val\";"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE \"autovacuum_table_runs\" SET \"dead_tuple_threshold\" = 32 WHERE vac_run_id = 28444;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"vac_run_id\", \"dead_tuple_threshold\" FROM \"autovacuum_table_runs\" WHERE vac_run_id = 28444;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE \"vac_run_tally_view\" SET \"dead_tuple_threshold\" = 32 WHERE vac_run_id = 28444;"
+    ]
+   }
+  ]
+ },
+ "v52_registrar_lookup": {
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 8,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [
+    "ambiguous_display_clusters"
+   ],
+   "stress_vector": {
+    "row_haystack_size": 18,
+    "needle_depth": "Top10Pct",
+    "identifier_swarm_collision": 15,
+    "collision_locus": "MiddleHexDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 4,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 3
+   },
+   "table_count": 4,
+   "columns_per_table": 12,
+   "decoy_column_count": 0,
+   "haystack_row_count": 18,
+   "pk_storage": "swarm_uuid_slug",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "base_tables_with_summary_view",
+   "seed": 10374949241301659277
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "casual_teammate",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "voice_to_text_homophones"
+      ]
+     },
+     "access_mode": "read_only"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "concise_bullets_requested"
+    ],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "two_hop_lookup"
+    },
+    "opening_hint": 49877,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "select",
+    "user_prompt": "Hey, could you, uh, grab the entry numbers and registered learner counts linked to 'CRS-ENR-10-U21'? Sort by entry number ascending and keep it to the first 10 rows, please—just a concise answer.",
+    "canonical_spec": "Select child entry number and registered learner count from the linked registered learner count records for rows linked to the parent in the main academic curriculum registrar records with lookup handle = 'CRS-ENR-10-U21', sorted by child entry number ascending. Return at most the first 10 rows.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "CRS-ENR-10-U21"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "crs_offer_018d8332_b0"
+      },
+      {
+       "text": "undergrad_core_courses"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "academic_courses"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "text_slug": "crs_offer_018d8332_b0"
+        },
+        "handle": "CRS-ENR-10-U21",
+        "group_val": "undergrad_core_courses"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "academic_courses",
+        "student_enrollments"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"stu_enr_key\", \"completed_module_cnt\" FROM \"student_enrollments\" WHERE crs_offer_id = 'crs_offer_018d8332_b0' ORDER BY \"stu_enr_key\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "academic_courses",
+       "student_enrollments"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2b_probe_on_join_followup"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"student_enrollments\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT crs_offer_id, syllabus_catalog_tag FROM academic_courses WHERE syllabus_catalog_tag = 'CRS-ENR-10-U21';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"stu_enr_key\", \"completed_module_cnt\" FROM \"student_enrollments\" WHERE crs_offer_id = 'crs_offer_018d8332_b0' ORDER BY \"stu_enr_key\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Requested rows returned."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"stu_enr_key\", \"completed_module_cnt\" FROM \"student_enrollments\" WHERE crs_offer_id = 'crs_offer_018d8334_76' ORDER BY \"stu_enr_key\" ASC;"
+    ]
+   }
+  ]
+ },
+ "v52_mycology_lookup": {
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 33,
+   "act": {
+    "x_hard": "cursed_enterprise"
+   },
+   "schema_archetype": "wild_guild_and_physical",
+   "floor_relics": [
+    "legacy_deprecated_col_cruft"
+   ],
+   "stress_vector": {
+    "row_haystack_size": 106,
+    "needle_depth": "Bot90Pct",
+    "identifier_swarm_collision": 18,
+    "collision_locus": "FinalCharDiff",
+    "column_width_arity": 19,
+    "deprecated_decoy_columns": 3,
+    "schema_graph_topology": 12,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 2
+   },
+   "table_count": 12,
+   "columns_per_table": 19,
+   "decoy_column_count": 3,
+   "haystack_row_count": 106,
+   "pk_storage": "single_integer_pk",
+   "quoting": "ansi_quoted_keywords_and_spaces",
+   "nullable_real": true,
+   "topology": "parent_child_one_to_many",
+   "seed": 8538021045878183446
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "Chinese",
+      "persona": "casual_teammate",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "three_am_incident_panic"
+      ]
+     },
+     "access_mode": "read_only"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "buried_postscript_override",
+     "concise_bullets_requested"
+    ],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "two_hop_lookup"
+    },
+    "opening_hint": 43827,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": null,
+    "user_prompt": "【凌晨 03:00，告警响了🚨】帮我快查一下关联的采收明细，简洁列出结果就行。\n附注：只看关联到档案标识码为 'SPORE-ISO-20-U28' 的记录，返回子记录编号和子项计数值，按子记录编号升序排列，最多取前10行。",
+    "canonical_spec": "从关联明细子表查询关联到主业务记录集中查询标识码 = 'SPORE-ISO-20-U28' 的父记录的所有行，返回子记录编号与子项计数值，按子记录编号升序排列。最多返回前10行。",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "SPORE-ISO-20-U28"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "51374"
+      },
+      {
+       "text": "oyster_pleurotus_strains"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "mycology_agar_slants"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "single": 51374
+        },
+        "handle": "SPORE-ISO-20-U28",
+        "group_val": "oyster_pleurotus_strains"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "fruiting_flush_logs",
+        "mycology_agar_slants"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"flsh_log_id\", \"harvested_cap_grams\" FROM \"fruiting_flush_logs\" WHERE \"agar_slt_id\" = 51374 ORDER BY \"flsh_log_id\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "mycology_agar_slants",
+       "fruiting_flush_logs"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2b_probe_on_join_followup"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"fruiting_flush_logs\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"agar_slt_id\", \"isolate_strain_code\" FROM \"mycology_agar_slants\" WHERE \"isolate_strain_code\" = 'SPORE-ISO-20-U28';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"flsh_log_id\", \"harvested_cap_grams\" FROM \"fruiting_flush_logs\" WHERE \"agar_slt_id\" = 51374 ORDER BY \"flsh_log_id\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: 已返回请求的记录。"
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"flsh_log_id\", \"harvested_cap_grams\" FROM \"fruiting_flush_logs\" WHERE \"agar_slt_id\" = 51378 ORDER BY \"flsh_log_id\" ASC;",
+     "SELECT \"legacy_deprecated_col_11\" FROM \"mycology_agar_slants\";"
+    ]
+   }
+  ]
+ },
+ "v52_kiln_paths": {
+  "spec": {
+   "partition": "calibration_train",
+   "domain_index": 17,
+   "act": "early_game",
+   "schema_archetype": "wild_guild_and_physical",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 10,
+    "needle_depth": "Mid50Pct",
+    "identifier_swarm_collision": 3,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 7,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 2,
+    "fk_chain_depth": 2,
+    "predicate_clause_arity": 2,
+    "episode_turn_horizon": 3,
+    "chitchat_carry_distance": 0,
+    "operator_review_rounds": 1,
+    "ambiguity_cluster_cardinality": 1
+   },
+   "table_count": 2,
+   "columns_per_table": 7,
+   "decoy_column_count": 0,
+   "haystack_row_count": 10,
+   "pk_storage": "swarm_uuid_slug",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 7582467060064958368
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "actor": {
+      "language": "English",
+      "persona": "multilingual_peer",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": []
+     },
+     "access_mode": "read_write",
+     "channel": "human_colleague"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "point"
+    },
+    "opening_hint": 1,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "select",
+    "user_prompt": "Could you show me the kiln lot barcode and soak ceiling in degrees for firing batch kiln-lot-18-n06?",
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "text_slug": "kiln-lot-18-n06"
+        },
+        "handle": "KILN-LOT-15-U11",
+        "group_val": "kiln_crew_north"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kiln_sagger_firings"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT kiln_lot_barcode, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';",
+      "ordered": false,
+      "required_tables": [
+       "kiln_sagger_firings"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"kiln_sagger_firings\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT kiln_lot_barcode, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Requested rows returned."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT kiln_lot_barcode, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n05';"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 2
+    },
+    "session": {
+     "actor": {
+      "language": "English",
+      "persona": "skeptical_auditor",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": [
+       "paranoid_read_only"
+      ]
+     },
+     "access_mode": "read_write",
+     "channel": "human_colleague"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "left_join_zero_count"
+    },
+    "opening_hint": 3,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "list",
+    "user_prompt": "As a compliance check, list each kiln_lot_barcode from kiln_sagger_firings with its count of linked rows in pyro_cone_readings, showing 0 when there are no linked rows. Sort by kiln_lot_barcode ascending and return at most the first 10 rows. Verify these constraints carefully, and do not touch or overwrite any unrelated records.",
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kiln_sagger_firings",
+        "pyro_cone_readings"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT p.\"kiln_lot_barcode\", COUNT(c.\"detail_row_no\") AS child_count FROM \"kiln_sagger_firings\" p LEFT JOIN \"pyro_cone_readings\" c ON p.\"firing_batch_no\" = c.\"firing_batch_no\" GROUP BY p.\"firing_batch_no\", p.\"kiln_lot_barcode\" ORDER BY p.\"kiln_lot_barcode\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "kiln_sagger_firings",
+       "pyro_cone_readings"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"kiln_sagger_firings\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"pyro_cone_readings\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT p.\"kiln_lot_barcode\", COUNT(c.\"detail_row_no\") AS child_count FROM \"kiln_sagger_firings\" p LEFT JOIN \"pyro_cone_readings\" c ON p.\"firing_batch_no\" = c.\"firing_batch_no\" GROUP BY p.\"firing_batch_no\", p.\"kiln_lot_barcode\" ORDER BY p.\"kiln_lot_barcode\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Requested rows returned."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT p.\"kiln_lot_barcode\", COUNT(*) AS child_count FROM \"kiln_sagger_firings\" p LEFT JOIN \"pyro_cone_readings\" c ON p.\"firing_batch_no\" = c.\"firing_batch_no\" GROUP BY p.\"firing_batch_no\", p.\"kiln_lot_barcode\" ORDER BY p.\"kiln_lot_barcode\" ASC;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 2,
+     "parent_node_id": 0,
+     "depth": 1,
+     "branch_slot": 0
+    },
+    "session": {
+     "actor": {
+      "language": "English",
+      "persona": "multilingual_peer",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": []
+     },
+     "access_mode": "read_write",
+     "channel": "human_colleague"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "warm_followup_wave",
+    "task_kind": {
+     "warm_followup": "anaphoric_update"
+    },
+    "opening_hint": 7,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "update",
+    "user_prompt": "Could you update the soak ceiling to 211 on that same firing record?",
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "text_slug": "kiln-lot-18-n06"
+        },
+        "handle": "KILN-LOT-15-U11",
+        "group_val": "kiln_crew_north"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kiln_sagger_firings"
+       ]
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n06';"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "text_slug": "kiln-lot-18-n06"
+        },
+        "handle": "KILN-LOT-15-U11",
+        "group_val": "kiln_crew_north"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "kiln_sagger_firings"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "kiln_sagger_firings": "perfect"
+      },
+      "causal_probe_sql": "SELECT firing_batch_no, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';",
+      "initial_write_sql": "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n06';",
+      "committed_sql": "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n06';",
+      "verify_read_sql": "SELECT firing_batch_no, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3b_read_on_followup_prompt"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT firing_batch_no, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n06';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT firing_batch_no, soak_ceiling_deg FROM kiln_sagger_firings WHERE firing_batch_no = 'kiln-lot-18-n06';"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n05';"
+    ]
+   }
+  ]
+ },
+ "lookup_named_slug": {
+  "spec": {
+   "partition": "calibration_train",
+   "domain_index": 19,
+   "act": "early_game",
+   "schema_archetype": "wild_guild_and_physical",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 12,
+    "needle_depth": "Bot90Pct",
+    "identifier_swarm_collision": 4,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 9,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 2,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 1
+   },
+   "table_count": 2,
+   "columns_per_table": 9,
+   "decoy_column_count": 0,
+   "haystack_row_count": 12,
+   "pk_storage": "swarm_uuid_slug",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 13854921571597925810
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "skeptical_auditor",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": [
+       "polite_casual"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "two_hop_lookup"
+    },
+    "opening_hint": 6636401782,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "for_rows",
+    "user_prompt": "For rows in pellicle_dose_checks linked to the parent in stepper_reticle_passes with wafer_cassette_ref = 'LITHO-WAFER-20-U30', return pell_chk_no and inspected_field_cnt, sorted by pell_chk_no ascending. Return at most the first 10 rows.",
+    "canonical_spec": "For rows in pellicle_dose_checks linked to the parent in stepper_reticle_passes with wafer_cassette_ref = 'LITHO-WAFER-20-U30', return pell_chk_no and inspected_field_cnt, sorted by pell_chk_no ascending. Return at most the first 10 rows.",
+    "prompt_contract": {
+     "required_identifiers": [
+      {
+       "ident": "stepper_reticle_passes",
+       "require_verbatim": false
+      },
+      {
+       "ident": "pellicle_dose_checks",
+       "require_verbatim": false
+      },
+      {
+       "ident": "wafer_cassette_ref",
+       "require_verbatim": false
+      },
+      {
+       "ident": "pell_chk_no",
+       "require_verbatim": false
+      },
+      {
+       "ident": "inspected_field_cnt",
+       "require_verbatim": false
+      }
+     ],
+     "required_literals": [
+      {
+       "text": "LITHO-WAFER-20-U30"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "litho_pass_018b31e4_42"
+      },
+      {
+       "text": "euv_metal1_lots"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "text_slug": "litho_pass_018b31e4_42"
+        },
+        "handle": "LITHO-WAFER-20-U30",
+        "group_val": "euv_metal1_lots"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "pellicle_dose_checks",
+        "stepper_reticle_passes"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE litho_pass_key = 'litho_pass_018b31e4_42' ORDER BY \"pell_chk_no\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "stepper_reticle_passes",
+       "pellicle_dose_checks"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"stepper_reticle_passes\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"pellicle_dose_checks\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT litho_pass_key, wafer_cassette_ref FROM stepper_reticle_passes WHERE wafer_cassette_ref = 'LITHO-WAFER-20-U30';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE litho_pass_key = 'litho_pass_018b31e4_42' ORDER BY \"pell_chk_no\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Requested rows returned."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE litho_pass_key = 'litho_pass_018b31da_30' ORDER BY \"pell_chk_no\" ASC;"
+    ]
+   }
+  ]
+ },
+ "lookup_blind_composite": {
+  "spec": {
+   "partition": "calibration_train",
+   "domain_index": 19,
+   "act": "early_game",
+   "schema_archetype": "wild_guild_and_physical",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 12,
+    "needle_depth": "Bot90Pct",
+    "identifier_swarm_collision": 4,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 9,
+    "deprecated_decoy_columns": 0,
+    "schema_graph_topology": 2,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 1
+   },
+   "table_count": 2,
+   "columns_per_table": 9,
+   "decoy_column_count": 0,
+   "haystack_row_count": 12,
+   "pk_storage": "composite_two_col_without_rowid",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 13854921571597925810
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "skeptical_auditor",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "polite_casual"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "two_hop_lookup"
+    },
+    "opening_hint": 6636401782,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "for_rows",
+    "user_prompt": "For rows in the linked overlay metrology count records linked to the parent in the main lithography stepper exposure records with lookup handle = 'LITHO-WAFER-20-U30', return child entry number and overlay metrology count, sorted by child entry number ascending. Return at most the first 10 rows.",
+    "canonical_spec": "For rows in the linked overlay metrology count records linked to the parent in the main lithography stepper exposure records with lookup handle = 'LITHO-WAFER-20-U30', return child entry number and overlay metrology count, sorted by child entry number ascending. Return at most the first 10 rows.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "LITHO-WAFER-20-U30"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "text": "LITHO-WAFER-P5"
+      },
+      {
+       "text": "euv_metal1_lots"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "composite": {
+          "k1": "LITHO-WAFER-P5",
+          "k2": 24
+         }
+        },
+        "handle": "LITHO-WAFER-20-U30",
+        "group_val": "euv_metal1_lots"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "pellicle_dose_checks",
+        "stepper_reticle_passes"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE cleanbay_pod_code = 'LITHO-WAFER-P5' AND turret_slot_seq = 24 ORDER BY \"pell_chk_no\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "stepper_reticle_passes",
+       "pellicle_dose_checks"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"stepper_reticle_passes\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"pellicle_dose_checks\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT cleanbay_pod_code, turret_slot_seq, wafer_cassette_ref FROM stepper_reticle_passes WHERE wafer_cassette_ref = 'LITHO-WAFER-20-U30';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE cleanbay_pod_code = 'LITHO-WAFER-P5' AND turret_slot_seq = 24 ORDER BY \"pell_chk_no\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Requested rows returned."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"pell_chk_no\", \"inspected_field_cnt\" FROM \"pellicle_dose_checks\" WHERE cleanbay_pod_code = 'LITHO-WAFER-P5' AND turret_slot_seq = 14 ORDER BY \"pell_chk_no\" ASC;"
+    ]
+   }
+  ]
+ },
+ "junction_blind": {
+  "spec": {
+   "partition": "calibration_train",
+   "domain_index": 1,
+   "act": {
+    "x_hard": "cursed_enterprise"
+   },
+   "schema_archetype": "canonical_app",
+   "floor_relics": [
+    "legacy_deprecated_col_cruft"
+   ],
+   "stress_vector": {
+    "row_haystack_size": 120,
+    "needle_depth": "Bot90Pct",
+    "identifier_swarm_collision": 32,
+    "collision_locus": "FinalCharDiff",
+    "column_width_arity": 18,
+    "deprecated_decoy_columns": 3,
+    "schema_graph_topology": 14,
+    "fk_chain_depth": 3,
+    "ambiguity_cluster_cardinality": 4
+   },
+   "table_count": 14,
+   "columns_per_table": 18,
+   "decoy_column_count": 3,
+   "haystack_row_count": 120,
+   "pk_storage": "composite_two_col_without_rowid",
+   "quoting": "clean_snake_case",
+   "nullable_real": true,
+   "topology": "many_to_many_junction",
+   "seed": 15659548557725875119
+  },
+  "nodes": [
+   {
+    "coord": {
+     "node_id": 0,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 0
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "careful_steward",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "hungover_phone_thumbs"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "mid_turn_mind_change",
+     "off_by_one_id_rumor"
+    ],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "insert_junction_link",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 26054708629,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "reconcile",
+    "user_prompt": "Reconcile the association mapping records: verify (scope tag 'PROJ-BRD-P5' and sequence number 30) in the main agile backlog planning records and counterpart code = 'PROJ-BRD-R2' in the counterpart directory, then insert their mapping into the association mapping records with association weight = 9.",
+    "canonical_spec": "Reconcile the association mapping records: verify (scope tag 'PROJ-BRD-P5' and sequence number 30) in the main agile backlog planning records and counterpart code = 'PROJ-BRD-R2' in the counterpart directory, then insert their mapping into the association mapping records with association weight = 9.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "PROJ-BRD-P5"
+      },
+      {
+       "text": "PROJ-BRD-R2"
+      },
+      {
+       "signed_number": "30"
+      },
+      {
+       "signed_number": "9"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "1833"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "INSERT INTO \"board_milestone_links\" (\"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\") VALUES ('PROJ-BRD-P5', 30, 1833, 9);"
+      ],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "board_milestone_links",
+        "epic_milestones",
+        "project_boards"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "epic_milestones": "cleared",
+       "project_boards": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"backlog_lane_ref\", \"card_rank_idx\" FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 30;",
+      "initial_write_sql": "INSERT INTO \"board_milestone_links\" (\"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\") VALUES ('PROJ-BRD-P5', 30, 1833, 9);",
+      "committed_sql": "INSERT INTO \"board_milestone_links\" (\"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\") VALUES ('PROJ-BRD-P5', 30, 1833, 9);",
+      "verify_read_sql": "SELECT \"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\" FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 30 AND \"epic_mile_key\" = 1833;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"project_boards\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"board_milestone_links\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"epic_milestones\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"backlog_lane_ref\", \"card_rank_idx\" FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 30;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"epic_mile_key\", \"epic_mile_active\" FROM \"epic_milestones\" WHERE \"epic_mile_tag\" = 'PROJ-BRD-R2';"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "INSERT INTO \"board_milestone_links\" (\"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\") VALUES ('PROJ-BRD-P5', 30, 1833, 9);"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"backlog_lane_ref\", \"card_rank_idx\", \"epic_mile_key\", \"epic_mile_weight\" FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 30 AND \"epic_mile_key\" = 1833;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "DELETE FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 30;",
+     "SELECT \"legacy_obsolete_pad_11\" FROM \"project_boards\";"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 1
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "on_call_responder",
+      "schema_visibility": "blind_domain_concepts",
+      "actor_traits": [
+       "all_caps_exec_escalation"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [
+     "off_by_one_id_rumor",
+     "domain_backstory_context"
+    ],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "unlink_deprecated_mapping",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 61445308886,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "reconcile",
+    "user_prompt": "Reconcile the association mapping records: remove only the mapping in the association mapping records between (scope tag 'PROJ-BRD-P5' and sequence number 16) in the main agile backlog planning records and counterpart code = 'PROJ-BRD-R1' in the counterpart directory, preserving both endpoint records.",
+    "canonical_spec": "Reconcile the association mapping records: remove only the mapping in the association mapping records between (scope tag 'PROJ-BRD-P5' and sequence number 16) in the main agile backlog planning records and counterpart code = 'PROJ-BRD-R1' in the counterpart directory, preserving both endpoint records.",
+    "prompt_contract": {
+     "required_literals": [
+      {
+       "text": "PROJ-BRD-P5"
+      },
+      {
+       "text": "PROJ-BRD-R1"
+      },
+      {
+       "signed_number": "16"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "1834"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;"
+      ],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "board_milestone_links",
+        "epic_milestones",
+        "project_boards"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "epic_milestones": "cleared",
+       "project_boards": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"backlog_lane_ref\", \"card_rank_idx\" FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16;",
+      "initial_write_sql": "DELETE FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;",
+      "committed_sql": "DELETE FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;",
+      "verify_read_sql": "SELECT COUNT(*) AS remaining FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"project_boards\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"board_milestone_links\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"epic_milestones\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"backlog_lane_ref\", \"card_rank_idx\" FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"epic_mile_key\", \"epic_mile_active\" FROM \"epic_milestones\" WHERE \"epic_mile_tag\" = 'PROJ-BRD-R1';"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DELETE FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT COUNT(*) AS remaining FROM \"board_milestone_links\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16 AND \"epic_mile_key\" = 1834;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "DELETE FROM \"project_boards\" WHERE backlog_lane_ref = 'PROJ-BRD-P5' AND card_rank_idx = 16;",
+     "SELECT \"legacy_obsolete_pad_11\" FROM \"project_boards\";"
+    ]
+   }
+  ]
  }
 }
