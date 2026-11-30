@@ -10,12 +10,21 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::nursery_cmd) enum CaptureEntry {
+    Cold,
+    Warm,
+}
+
 #[derive(Clone)]
 pub(in crate::nursery_cmd) struct CaptureTrajectory {
     world_id: u32,
+    episode_index: usize,
     tree_id: String,
     trajectory_id: String,
     node_id: usize,
+    entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     fork: Option<NominatedFork>,
     pub(super) operational: bool,
@@ -34,6 +43,18 @@ fn identity(value: &impl Serialize) -> anyhow::Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+/// Preserve legacy classic episode folds. Operational siblings can occupy different
+/// episode slots, but must always split together on their originating physical seed.
+pub(in crate::nursery_cmd) fn world_fold(tree: &ScenarioBranchTree) -> anyhow::Result<u32> {
+    if tree.world.causal_state().is_none() {
+        return Ok(u32::try_from(tree.episode_index)?);
+    }
+    let key = serde_json::to_vec(&(tree.world.partition(), tree.world.seed()))?;
+    let digest = Sha256::digest(key);
+    let low = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    Ok(low | (1 << 31))
+}
+
 impl CaptureTrajectory {
     pub(in crate::nursery_cmd) fn new(
         tree: &ScenarioBranchTree,
@@ -41,7 +62,8 @@ impl CaptureTrajectory {
         variant: CalibrationTrajectoryVariant,
     ) -> anyhow::Result<Self> {
         let projection = tree.world.causal_state().copied().map(|world| world.projection);
-        let world_id = u32::try_from(tree.episode_index)?;
+        let world_id = world_fold(tree)?;
+        let entry = if node.parent_node_id().is_some() { CaptureEntry::Warm } else { CaptureEntry::Cold };
         let physical = (
             world_id,
             tree.world.seed(),
@@ -49,6 +71,7 @@ impl CaptureTrajectory {
             &tree.tree_id,
             projection,
             node.node_id(),
+            entry,
             variant,
         );
         let nominated = node
@@ -79,6 +102,7 @@ impl CaptureTrajectory {
                     tree.world.causal_state().copied().map(|w| w.operational_rows),
                     turn.arc,
                     turn.beat,
+                    entry,
                     node.node_id(),
                     step,
                 ))?;
@@ -88,9 +112,11 @@ impl CaptureTrajectory {
         };
         Ok(Self {
             world_id,
+            episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
             trajectory_id: identity(&physical)?,
             node_id: node.node_id(),
+            entry,
             variant,
             fork,
             operational: node.scenario.is_some(),
@@ -103,9 +129,11 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
     pub(in crate::nursery_cmd) positive_router_row: Option<usize>,
     world_id: u32,
+    episode_index: usize,
     tree_id: String,
     trajectory_id: String,
     node_id: usize,
+    entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     reference_step: usize,
     rule: EpistemicRuleTag,
@@ -116,13 +144,14 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     post_think: Option<CalibrationThinkingTrace>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) router_row: usize,
     pub(in crate::nursery_cmd) trajectory_id: String,
     pub(in crate::nursery_cmd) state: CausalWorldState,
     pub(in crate::nursery_cmd) seed: u64,
     pub(in crate::nursery_cmd) node_id: usize,
+    pub(in crate::nursery_cmd) entry: CaptureEntry,
     pub(in crate::nursery_cmd) target_sql_step: usize,
     pub(in crate::nursery_cmd) sql: String,
     pub(in crate::nursery_cmd) rule: EpistemicRuleTag,
@@ -130,6 +159,7 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) warrant: (Mode, Option<ResultRowPresence>),
     pub(in crate::nursery_cmd) history_spans: Vec<EpisodeWireSpan>,
     pub(in crate::nursery_cmd) world_id: u32,
+    pub(in crate::nursery_cmd) episode_index: usize,
 }
 
 #[derive(Default)]
@@ -158,9 +188,11 @@ impl DecisionEvidence {
             router_row,
             positive_router_row: None,
             world_id: trajectory.world_id,
+            episode_index: trajectory.episode_index,
             tree_id: trajectory.tree_id.clone(),
             trajectory_id: trajectory.trajectory_id.clone(),
             node_id: trajectory.node_id,
+            entry: trajectory.entry,
             variant: trajectory.variant,
             reference_step: step,
             rule,
@@ -177,7 +209,9 @@ impl DecisionEvidence {
                     .or_default()
                     .push(ObservationArm {
                         router_row,
+                        entry: trajectory.entry,
                         world_id: trajectory.world_id,
+                        episode_index: trajectory.episode_index,
                         state: nominated.state, seed: nominated.seed, node_id: trajectory.node_id,
                         target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), rule, model_mode,
                         trajectory_id: trajectory.trajectory_id.clone(),
@@ -208,6 +242,7 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     pair_id: String,
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
+    original_arms: [ObservationArm; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::nursery_cmd) shrunk: Option<isobar_bridge::ShrunkPairWitness>,
     #[serde(flatten)]
@@ -266,6 +301,7 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                     pair_id: identity(&(family, &trajectories))?,
                     family_id: family.clone(),
                     trajectories,
+                    original_arms: [(*left).clone(), (**right).clone()],
                     shrunk: None,
                     fork,
                 });

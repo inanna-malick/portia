@@ -99,9 +99,10 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     layer = int(meta["obligations"][0]["layer"])
     X_all = tensors[f"activations.{layer}"]
     traj_ids = segment_capture_trajectories(meta, X_all.shape[0])
-    n_trajs = max(traj_ids) + 1
-    fit_split = {t for t in range(n_trajs) if t % 2 == 0}
-    guard_split = {t for t in range(n_trajs) if t % 2 == 1}
+    worlds = set(traj_ids)
+    n_trajs = len(worlds)
+    fit_split = {world for world in worlds if world % 2 == 0}
+    guard_split = worlds - fit_split
     print(f"[mech-interp] Segmented {X_all.shape[0]} rows into {n_trajs} trajectories (fit={len(fit_split)}, guard={len(guard_split)})")
 
     model, tokenizer, _ = load_qwen_for_mech_interp(args.model, device="cuda" if torch.cuda.is_available() else "cpu")

@@ -1,7 +1,7 @@
 //! Opt-in diagnostic replay on a disposable harvester. Its rows are never merged into fit input.
 use super::super::{
     harvester::{
-        evidence::{ObservationArm, VerifiedPairs},
+        evidence::{CaptureEntry, ObservationArm, VerifiedPairs},
         OnPolicyOracleHarvester,
     },
     procedural::harvest_single_procedural_node,
@@ -23,7 +23,8 @@ use std::num::NonZeroU16;
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct ShrunkPairWitness {
     seed: u64,
-    episode_index: u32,
+    world_id: u32,
+    episode_indices: [usize; 2],
     channel: InteractionChannel,
     original_operational_rows: NonZeroU16,
     fork: VerifiedObservationFork,
@@ -34,6 +35,7 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
 struct ReplayArm {
     state: CausalWorldState,
     node_id: usize,
+    entry: CaptureEntry,
     beat: StoryBeat,
     target_sql_step: usize,
     sql: String,
@@ -59,7 +61,9 @@ fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
 /// being diagnosed, including the SQL actually submitted, must stay fixed.
 pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
     if original.world_id != regenerated.world_id
+        || original.episode_index != regenerated.episode_index
         || original.node_id != regenerated.node_id
+        || original.entry != regenerated.entry
         || original.seed != regenerated.seed
         || original.state.projection != regenerated.state.projection
         || original.target_sql_step != regenerated.target_sql_step
@@ -111,7 +115,7 @@ impl ReplayWorker<'_> {
         ensure!(
             tree.world.partition() == WorldPartition::CalibrationTrain
                 && tree.channel == self.config.channel
-                && tree.episode_index == original.world_id as usize
+                && tree.episode_index == original.episode_index
                 && tree.world.seed() == original.seed
                 && tree.world.causal_state().copied() == Some(state),
             "isobar rebuild changed the requested world or channel"
@@ -173,6 +177,7 @@ impl ReplayWorker<'_> {
         Ok(Some(ReplayArm {
             state: arm.state,
             node_id: arm.node_id,
+            entry: arm.entry,
             beat: story.beat,
             target_sql_step: arm.target_sql_step,
             sql: arm.sql,
@@ -225,7 +230,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         let replay = |states: [CausalWorldState; 2]| -> Result<Option<[ReplayArm; 2]>> {
             let mut one = |i: usize| {
                 let arm = source[i];
-                let tree = build(states[i], arm.seed, arm.world_id as usize)?;
+                let tree = build(states[i], arm.seed, arm.episode_index)?;
                 driver.replay(&tree, arm, states[i])
             };
             let Some(left) = one(0)? else { return Ok(None) };
@@ -254,7 +259,8 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         )? {
             pair.shrunk = Some(ShrunkPairWitness {
                 seed: source[0].seed,
-                episode_index: source[0].world_id,
+                world_id: source[0].world_id,
+                episode_indices: source.map(|arm| arm.episode_index),
                 channel: config.channel,
                 original_operational_rows: original[0].operational_rows,
                 fork: result.fork,

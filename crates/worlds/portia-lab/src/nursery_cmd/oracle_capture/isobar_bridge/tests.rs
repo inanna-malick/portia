@@ -281,7 +281,7 @@ fn dispatch_requires_one_changed_physical_input() {
 
 #[test]
 fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure() {
-    use super::super::harvester::evidence::ObservationArm;
+    use super::super::harvester::evidence::{CaptureEntry, ObservationArm};
     use portia_core::EpistemicRuleTag;
     use portia_nursery::procedural_sql::{DbProjectionOp, DispatchFrontier};
     use std::num::NonZeroU16;
@@ -290,7 +290,9 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         trajectory_id: "trajectory".into(),
         seed: 7,
         world_id: 9,
+        episode_index: 3,
         node_id: 2,
+        entry: CaptureEntry::Warm,
         target_sql_step: 2,
         sql: LOOKUP.into(),
         router_row: 4,

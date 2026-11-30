@@ -2,7 +2,7 @@
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
 use super::harvester::{
-    execute_verified_driver_step, validate_calibration_payload,
+    evidence::world_fold, execute_verified_driver_step, validate_calibration_payload,
     OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
@@ -82,7 +82,14 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
     let train_episodes = trees.len();
     let mut total_nodes = 0usize;
     let mut units = Vec::with_capacity(train_episodes);
+    // A u32 is required by the capture ABI. Detect any two different physical seeds
+    // that truncate to the same fold before launching the calibration workers.
+    let mut folds = std::collections::BTreeMap::new();
     for tree in trees {
+        let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
+        if let Some(previous) = folds.insert(world_fold(&tree)?, key) {
+            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        }
         let node_count = tree.nodes.len();
         total_nodes += node_count;
         units.push(ProceduralHarvestWorkUnit {
@@ -388,7 +395,7 @@ pub(super) fn harvest_single_procedural_node(
     tree: &ScenarioBranchTree,
     node_id: usize,
 ) -> Result<()> {
-    harvester.active_trajectory_id = u32::try_from(tree.episode_index)?;
+    harvester.active_trajectory_id = world_fold(tree)?;
     let lineage = tree.lineage_to(node_id)?;
     let Some((&target, ancestors)) = lineage.split_last() else {
         bail!("node_id {node_id} missing from calibration tree {}", tree.tree_id);

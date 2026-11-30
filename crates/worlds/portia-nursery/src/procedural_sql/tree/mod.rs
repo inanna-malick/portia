@@ -10,7 +10,7 @@ mod calibration;
 mod calibration_warm;
 mod operational;
 mod portfolio;
-pub use operational::{operational_tree, try_operational_tree};
+pub use operational::{calibration_observation_pair, operational_tree, try_operational_tree};
 pub(crate) use operational::operational_plan;
 
 pub use calibration::{
