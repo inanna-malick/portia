@@ -316,3 +316,46 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
         }
     }
 }
+
+#[test]
+fn matched_projections_have_identical_catalog_descriptions_and_unfiltered_previews() {
+    use portia_sql::session::{
+        render_describe_table_ddl_sketch, render_show_tables_catalog_sql, MAX_WIRE_OBSERVATION_ROWS,
+    };
+    for partition in WorldPartition::ALL {
+        for [left, right] in [
+            [false, true].map(|retained_history| DbProjectionOp::Billing { retained_history }),
+            [false, true].map(|unfinished_jobs| DbProjectionOp::Cohort { unfinished_jobs }),
+            [false, true]
+                .map(|window_scoped_cap| DbProjectionOp::CohortRollup { window_scoped_cap }),
+            [false, true].map(|retry_fanout| DbProjectionOp::Rollup { retry_fanout }),
+            [false, true].map(|open_invoice| DbProjectionOp::Workspace { open_invoice }),
+        ] {
+            let [a, b] = [left, right].map(|p| world(partition, p).open_in_memory().unwrap());
+            let [schemas_a, schemas_b] = [&a, &b].map(|db| db.discover_schemas().unwrap());
+            assert_eq!(
+                render_show_tables_catalog_sql(&schemas_a),
+                render_show_tables_catalog_sql(&schemas_b),
+                "{left:?}"
+            );
+            for (sa, sb) in schemas_a.iter().zip(&schemas_b) {
+                assert_eq!(
+                    render_describe_table_ddl_sketch(Some(&a), sa),
+                    render_describe_table_ddl_sketch(Some(&b), sb),
+                    "DESCRIBE {} in {left:?}",
+                    sa.table_name
+                );
+                let sql = format!(
+                    "SELECT * FROM {} LIMIT {MAX_WIRE_OBSERVATION_ROWS}",
+                    qi(&sa.table_name)
+                );
+                assert_eq!(
+                    read_rows(&a, &sql),
+                    read_rows(&b, &sql),
+                    "preview {} in {left:?}",
+                    sa.table_name
+                );
+            }
+        }
+    }
+}

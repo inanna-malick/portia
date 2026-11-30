@@ -70,6 +70,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
 
     for partition in WorldPartition::ALL {
+        let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
                 projection,
@@ -102,6 +103,14 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
                         translations.insert(plain.user_prompt.clone()),
                         "{projection:?} {beat:?}: duplicate translation for {lang:?}"
                     );
+                    // Before the evidence has been read or the counterparty has clarified,
+                    // indistinguishable business requests must have identical surfaces.
+                    if beat != StoryBeat::Resolution {
+                        let key = (std::mem::discriminant(&projection), beat, lang);
+                        if let Some(peer) = blind_twins.insert(key, plain.clone()) {
+                            assert_eq!(plain, peer, "hidden projection affected {lang:?} {beat:?}");
+                        }
+                    }
                     for flavor in [Plain, ShiftHandoff] {
                         let human =
                             render_operational_request(&world, &node, HumanColleague, lang, flavor)
