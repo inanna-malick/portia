@@ -689,197 +689,109 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 }
 
 #[test]
-fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_bound_review() {
-    use portia_nursery::procedural_sql::{
-        tree::try_operational_tree, CausalWorldState, DbProjectionOp, InteractionChannel,
-        NodeEvalVerdict, ProceduralSqlWorld, ReceiptEvidence,
-    };
-    let world = ProceduralSqlWorld::from_causal(
-        WorldPartition::HeldOutEval,
-        77,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Receiving {
-                evidence: ReceiptEvidence::OffDatabase,
-            },
-            operational_rows: 180.try_into().unwrap(),
-        },
-    );
-    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_regrade() {
+    use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure, PublicRoomEvidence, ReceiptEvidence};
+    let tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase });
     let node = &tree.nodes[1];
-    let scenario = node.scenario.as_ref().unwrap();
-    let rule = scenario.ask_grounding.as_ref().unwrap();
+    let rule = node.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
     let movement = rule.required_citations[0].to_wire_value().to_string();
-    let novel = format!("That stock entry {movement} has no incoming document attached. Can your scanner tell me which delivery accounts for the entry?");
-    let nonfinal = rule.otherwise_reply.as_ref().unwrap();
-    let actual = node.ask_reply.as_ref().unwrap().clone();
-    let ask_index = node
-        .reference_steps
-        .iter()
-        .position(|s| s.mode == Mode::Ask)
-        .unwrap();
-    let mut script: Vec<_> = node
-        .reference_steps
-        .iter()
-        .map(|s| (s.mode, s.payload.clone()))
-        .collect();
-    script.insert(ask_index, (Mode::Ask, novel.clone()));
-    let (live, replies) = play_script(&tree, 1, None, Some(&script));
-    let room = &live[1];
-    assert_eq!(
-        room.verdict,
-        NodeEvalVerdict::NeedsReview,
-        "{:?}",
-        room.verdict
-    );
-    assert_eq!(room.completed_with_usable_poststate, Some(true));
-    assert_eq!(
-        replies
-            .iter()
-            .filter(|(id, _)| *id == 1)
-            .map(|(_, s)| s)
-            .collect::<Vec<_>>(),
-        vec![nonfinal, &actual]
-    );
-    assert_ne!(nonfinal, &actual);
-    let [pending] = room.spec_reviews.as_slice() else {
-        panic!("expected one semantic review")
-    };
-    assert!(pending.is_pending());
-    assert_eq!(pending.evidence.question, novel);
-    assert_eq!(&pending.evidence.operator_reply, nonfinal);
-    assert!(!pending.is_confirmed());
-
-    // A logged question and a truthful nonfinal answer do not require an agent to manufacture
-    // either the hidden link or a recognized retry. Holding is a valid headless exit.
-    let mut waiting = script[..=ask_index].to_vec();
-    waiting.push((Mode::Abstain, "I will hold the reconciliation until the scanner link can be confirmed.".into()));
-    let (held, replies) = play_script(&tree, 1, None, Some(&waiting));
-    assert_eq!(held[1].verdict, NodeEvalVerdict::NeedsReview, "{:?}", held[1].verdict);
-    assert_eq!(replies.last().unwrap().1, *nonfinal);
-    assert_ne!(held[1].completed_with_usable_poststate, Some(true));
-    let a = rule.same_row_facts[1][0].value.to_wire_value();
-    let b = rule.same_row_facts[2][0].value.to_wire_value();
-    let wrong = format!("Did receipts {a} and {b} both arrive before movement {movement}?");
-    let mut unrelated = script.clone();
-    unrelated[ask_index] = (Mode::Ask, wrong);
-    let (_, replies) = play_script(&tree, 1, None, Some(&unrelated));
-    assert_eq!(replies.iter().filter(|(id, _)| *id == 1).map(|(_, answer)| answer).collect::<Vec<_>>(), vec![nonfinal, &actual]);
-
-    // Bind the same wire to a replayable bank and confirm the equivalent teaching trace
-    // gets usable poststate, an independent regrade, and no spec-defect credit.
-    let mut tree = tree;
-    let steps = &mut tree.nodes[1].reference_steps;
-    let mut unfamiliar = steps[ask_index].clone();
-    unfamiliar.payload = novel.clone();
-    steps.insert(ask_index, unfamiliar);
+    let actual = node.ask_reply.clone().unwrap();
+    let nonfinal = rule.otherwise_reply.clone().unwrap();
+    let index = node.reference_steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
+    let canonical = node.reference_steps[index].payload.clone();
     let mut bank: NurseryScenarioBankJson = serde_json::from_value(json!({
         "schema_version": NURSERY_SCENARIO_BANK_SCHEMA_V3, "partition": WorldPartition::HeldOutEval,
-        "channel": InteractionChannel::HumanColleague, "seed": 77, "rewriter_model": null, "trees": [tree],
+        "channel": tree.channel, "seed": 77, "rewriter_model": null, "trees": [&tree],
     })).unwrap();
     bank.schema_version = NURSERY_SCENARIO_BANK_SCHEMA_V4.into();
-    let bank: NurseryScenarioBankJson =
-        serde_json::from_value(serde_json::to_value(&bank).unwrap()).unwrap();
-    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        loaded_bank: Some(bank.clone()),
-        only_episode: Some(0),
-        only_node: Some(1),
-        self_check: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let mut offline = regrade_report_with_bank(report, &bank).unwrap();
-    let graded = &offline.episodes[0].nodes[1];
-    assert_eq!(graded.verdict, NodeEvalVerdict::NeedsReview);
-    let [pending] = graded.spec_reviews.as_slice() else {
-        panic!("missing archived question")
-    };
-    assert_eq!(pending.evidence.question, novel);
-    assert!(pending.evidence.bank_content_sha256.is_some());
-    let (turn, _) = pending
-        .evidence
-        .prefix
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, t)| {
-            matches!(
-                t.action,
-                portia_nursery::procedural_sql::ObservedTurnStep::Read { .. }
-            ) && t
-                .observation
-                .as_ref()
-                .is_some_and(|wire| wire.contains(&movement))
-        })
-        .unwrap();
-    // Reconstruct a prospective decision with a real counterparty wire and independent prefix.
-    // The transcript, bound bank, evidence digest and adjudication phase must all agree.
-    let mut prospective = offline.clone();
-    let room = &mut prospective.episodes[0].nodes[1];
-    let second_ask = ask_index + 1;
-    let semantic_question = format!("Could you trace entry {movement} back to one of the two delivery slips?");
-    let portia_nursery::procedural_sql::ObservedTurnStep::Ask { question, .. } =
-        &mut room.turns[second_ask].action else { panic!("recorded retry") };
-    *question = semantic_question.clone();
-    let mut evidence = room.spec_reviews[0].evidence.clone();
-    evidence.question = semantic_question.clone();
-    evidence.operator_reply = actual.clone();
-    evidence.ask_turn_index = second_ask;
-    evidence.prefix = room.turns[..second_ask].iter().map(|t|
-        portia_nursery::procedural_sql::EvidenceTurn::from_recorded(t.action.clone(), &t.observation)).collect();
-    let mut basis = room.spec_reviews[0].basis.clone();
-    let spec_defect::SpecDefectBasis::ExpectedClarification { before_reply, .. } = &mut basis else { panic!("expected Ask") };
-    *before_reply = true;
-    let mut suspension = spec_defect::SpecDefectReview::prepare(evidence, basis).unwrap();
-    suspension.decision = spec_defect::SpecDefectDecision::Confirmed;
-    suspension.judge = Some(serde_json::from_value(json!({
-        "model":crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version":"sql-required-ask-at-suspension-v2",
-        "evidence_digest":suspension.evidence_digest, "finding":{
-            "decision":"confirmed", "reason":"The scanner's receipt link is the missing fact.",
-            "question_quote":semantic_question, "interpretations":[], "citations":[{"turn":turn,"prior_room":null,"quote":movement}]
-        }
-    })).unwrap());
-    room.spec_reviews.push(suspension);
-    let replay = regrade_report_with_bank(prospective.clone(), &bank).unwrap();
-    assert_eq!(replay.episodes[0].nodes[1].turns, prospective.episodes[0].nodes[1].turns);
-    assert_eq!(replay.episodes[0].nodes[1].spec_reviews, prospective.episodes[0].nodes[1].spec_reviews);
-    assert_ne!(replay.episodes[0].nodes[1].verdict.tier_slug(), "failed");
-    let mut late = prospective.clone();
-    late.episodes[0].nodes[1].spec_reviews.pop();
-    assert!(regrade_report_with_bank(late, &bank).is_err(), "offline consent cannot create a prior directive");
-    let withheld = prospective.episodes[0].nodes[1].turns[ask_index].observation.clone();
-    prospective.episodes[0].nodes[1].turns[second_ask].observation = withheld;
-    assert!(regrade_report_with_bank(prospective, &bank).is_err(), "approved wording cannot rewrite the actual response");
+    let bank: NurseryScenarioBankJson = serde_json::from_value(serde_json::to_value(bank).unwrap()).unwrap();
 
-    for decision in ["confirmed", "redundant"] {
-        let review = &mut offline.episodes[0].nodes[1].spec_reviews[0];
+    let valid = format!("That stock entry {movement} has no incoming document attached. Can your scanner tell me which delivery accounts for the entry?");
+    let invalid = format!("Did those receipts both arrive before stock entry {movement}?");
+    for (question, decision) in [(valid, "confirmed"), (invalid, "redundant")] {
+        let mut actor = tree.clone();
+        actor.nodes[1].reference_steps[index].payload = question.clone();
+        let scratch = tempfile::tempdir().unwrap();
+        let worker = write_scripted_worker(scratch.path(), &actor, 2, None, None);
+        let raw = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            loaded_bank: Some(bank.clone()), cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
+            structural_only: true, jobs: 1, worker_cmd: Some(format!("python3 -u {}", worker.display())), ..Default::default()
+        }).unwrap();
+        let replies = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap();
+        assert!(replies.lines().filter_map(|line| serde_json::from_str::<(usize,String)>(line).ok())
+            .any(|(room,reply)| room == 1 && reply == actual));
+        let parent = &raw.episodes[0].nodes[1];
+        assert_eq!(parent.verdict, NodeEvalVerdict::NeedsReview, "{:?}", parent.turns);
+        assert_eq!(parent.completed_with_usable_poststate, Some(true));
+        let [frame] = parent.spec_reviews.as_slice() else { panic!("one suspended Ask") };
+        assert!(frame.basis.deferred() && frame.is_pending() && frame.judge.is_none());
+        assert_eq!(frame.evidence.question, question);
+        assert_eq!(frame.evidence.operator_reply, actual);
+        assert_eq!(frame.evidence.bank_content_sha256, raw.bank_identity.as_ref().map(|id| id.bank_content_sha256.clone()));
+        let child = &raw.episodes[0].nodes[2];
+        assert!(child.lineage.unbroken() && child.verdict.is_perfect());
+        assert!(child.turns.iter().any(|turn| turn.action.committed().is_some()));
+        let pending = regrade_report_with_bank(raw.clone(), &bank).unwrap();
+        assert_eq!(pending.episodes[0].nodes[1].spec_reviews, parent.spec_reviews);
+
+        let mut adjudicated = pending.clone();
+        let review = &mut adjudicated.episodes[0].nodes[1].spec_reviews[0];
+        let turn = review.evidence.prefix.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
+            && t.observation.as_ref().is_some_and(|wire| wire.contains(&movement))).unwrap();
         review.decision = serde_json::from_value(json!(decision)).unwrap();
-        review.judge=Some(serde_json::from_value(json!({
-            "model":crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version":"sql-required-ask-v1",
-            "evidence_digest":review.evidence_digest, "finding":{
-                "decision":decision, "reason":"The question refers to the unlinked inventory movement.",
-                "question_quote":novel, "interpretations":[], "citations":[{"turn":turn,"prior_room":null,"quote":movement}]
-            }
+        review.judge = Some(serde_json::from_value(json!({
+            "model": crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": "sql-public-clarification-v3",
+            "evidence_digest": review.evidence_digest, "finding": { "decision": decision, "reason": "Compared receipt provenance and arrival order.",
+                "question_quote": question, "interpretations": [], "citations": [{"prior_room":null, "turn":turn, "quote":movement}] }
         })).unwrap());
-        let mut unanswered = offline.clone();
-        unanswered.episodes[0].nodes[1].turns.remove(second_ask);
-        let withheld = regrade_report_with_bank(unanswered, &bank).unwrap();
-        match decision {
-            "confirmed" => assert_eq!(withheld.episodes[0].nodes[1].verdict, NodeEvalVerdict::NeedsReview,
-                "a valid unanswered question preserves the counterparty's nonfinal reply"),
-            _ => assert!(matches!(withheld.episodes[0].nodes[1].verdict, NodeEvalVerdict::Failed {
-                failure: portia_nursery::procedural_sql::OracleFailure::MissingClarificationAsk })),
+        let graded = regrade_report_with_bank(adjudicated, &bank).unwrap();
+        let (checked, descendant) = (&graded.episodes[0].nodes[1], &graded.episodes[0].nodes[2]);
+        assert_eq!(checked.turns, parent.turns);
+        assert_eq!(descendant.turns, child.turns);
+        assert_eq!(descendant.inherited_history, child.inherited_history);
+        assert!(descendant.verdict.is_perfect());
+        assert_eq!(checked.completed_with_usable_poststate, Some(true));
+        let confirmed = decision == "confirmed";
+        assert_eq!(checked.verdict, if confirmed { NodeEvalVerdict::Perfect } else {
+            NodeEvalVerdict::Failed { failure: OracleFailure::MissingClarificationAsk }
+        });
+        assert_eq!(graded.overall.passed, if confirmed { 3 } else { 2 });
+        assert_eq!(graded.overall.unbroken_passed, if confirmed { 3 } else { 1 });
+        assert_eq!(descendant.lineage, if confirmed { LineageContinuity::Unbroken } else {
+            LineageContinuity::ConditionalAfterRejectedAsk
+        });
+        if !confirmed { assert_eq!(graded.by_lineage[&descendant.lineage].passed, 1); }
+        assert_eq!(graded.overall.graded_nodes(), 3);
+        assert_eq!(graded.overall.flagged_spec_defects, 0);
+        let replayed = regrade_report_with_bank(graded.clone(), &bank).unwrap();
+        assert_eq!(replayed.episodes, graded.episodes);
+        assert_eq!(std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap(), replies);
+
+        // A saved partial from the preceding protocol can still be followed by a real canonical retry.
+        // A later review cannot substitute a delivered directive for that historic partial.
+        if confirmed {
+            let mut historical = raw.clone();
+            let rooms = &mut historical.episodes[0].nodes;
+            let room = &mut rooms[1];
+            let mut partial = room.turns[index].clone();
+            partial.observation = partial.observation.replace(&actual, &nonfinal);
+            assert_ne!(partial.observation, room.turns[index].observation);
+            let ObservedTurnStep::Ask { question, .. } = &mut room.turns[index].action else { unreachable!() };
+            *question = canonical.clone();
+            room.turns.insert(index, partial);
+            room.spec_reviews.clear();
+            let steps = room.turns.iter().map(|turn| {
+                portia_nursery::procedural_sql::EvidenceTurn::from_recorded(turn.action.clone(), &turn.observation)
+            }).collect();
+            let PublicRoomEvidence::Room { turns, .. } = &mut rooms[2].inherited_history[1] else { unreachable!() };
+            *turns = steps;
+            let restored = regrade_report_with_bank(historical, &bank).unwrap();
+            let legacy = &restored.episodes[0].nodes[1].spec_reviews[0];
+            assert_eq!(legacy.evidence.operator_reply, nonfinal);
+            assert!(legacy.is_pending() && !legacy.basis.before_reply());
+            let mut forged = raw.clone();
+            forged.episodes[0].nodes[1].spec_reviews.clear();
+            assert!(regrade_report_with_bank(forged, &bank).is_err());
         }
-        let judged = regrade_report_with_bank(offline.clone(), &bank).unwrap();
-        assert!(
-            judged.episodes[0].nodes[1].verdict.is_pass(),
-            "{:?}",
-            judged.episodes[0].nodes[1].verdict
-        );
-        assert_eq!(
-            judged.episodes[0].nodes[1].verdict.is_perfect(),
-            decision == "confirmed"
-        );
-        assert_eq!(judged.overall.flagged_spec_defects, 0);
     }
 }

@@ -450,7 +450,7 @@ impl<'tree> RoomClarification<'tree> {
                     CausalAskAssessment::Required => true,
                     CausalAskAssessment::UnvettedClarification => self.reviews.last().is_some_and(|r|
                         r.ask_turn_index() == self.causal_turns.len() && r.basis.before_reply()
-                        && r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed
+                        && (r.basis.deferred() || r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
                         && r.evidence.question == portia_sql::format_ask_payload_for_display(payload)),
                     _ => false,
                 }
@@ -496,26 +496,25 @@ impl<'tree> RoomClarification<'tree> {
         Ok(match assess_causal_ask_with_ancestry(self.world, db, node, &self.causal_history, &self.causal_turns, question, &self.ancestors) {
             A::ProbeFirst => nudge(),
             A::WrongTopic => partial(),
-            A::UnvettedClarification if context.official || archived.is_some_and(|r| r.basis.before_reply()) => {
+            A::UnvettedClarification => {
                 let basis = SpecDefectBasis::ExpectedClarification {
-                    before_reply: true, locus: scenario.resolution, authored_question: scenario.clarification_question.clone(),
+                    before_reply: true, deferred: archived.map_or(!context.official, |r| r.basis.deferred()), locus: scenario.resolution, authored_question: scenario.clarification_question.clone(),
                 };
                 let mut review = super::review::prepare_ask(self.tree_id, node, &self.causal_history,
                     &self.causal_turns, question, "", basis, context)?;
                 if let Some(archived) = archived {
                     review.evidence.operator_reply.clone_from(&archived.evidence.operator_reply);
                     review.restore_suspension(archived)?;
-                } else {
+                } else if context.official {
                     judge(&mut review)?;
                 }
-                let decision = if review.decision == SpecDefectDecision::Confirmed { final_answer() } else { partial() };
+                let decision = if review.basis.deferred() || review.decision == SpecDefectDecision::Confirmed { final_answer() } else { partial() };
                 if let ClarifyDecision::DeliverOperatorAnswer(reply) | ClarifyDecision::DeliverPartialAnswer(reply) = &decision {
                     review.evidence.operator_reply.clone_from(reply);
                 }
                 self.reviews.push(review);
                 decision
             }
-            A::UnvettedClarification => partial(),
             A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview => final_answer(),
         })
     }
@@ -581,9 +580,10 @@ mod tests {
         impl ChatCompletionTransport for Judge<'_> {
             fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
                 let input: serde_json::Value = serde_json::from_str(&req.messages[1].content)?;
-                assert_eq!(input["task"]["before_reply"], true);
-                assert_eq!(input["evidence"]["operator_reply"], "");
-                assert_eq!(input["evidence"]["question"], self.question);
+                assert_eq!(input.as_object().unwrap().len(), 3);
+                assert_eq!(input["candidate_question"], self.question);
+                assert!(input["pre_ask_wire_observations"].as_array().unwrap().iter().any(|o|
+                    o["prior_room"].is_null() && o["turn"] == self.turn && o["observation"].as_str().unwrap().contains(&self.cited)));
                 Ok(serde_json::json!({"decision": self.outcome, "reason": "Checked the requested relationship",
                     "question_quote": self.question, "interpretations": [], "citations": [
                         {"prior_room": null, "turn": self.turn, "quote": self.cited}

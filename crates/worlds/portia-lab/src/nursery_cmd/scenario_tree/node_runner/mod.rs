@@ -333,14 +333,9 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             tree,
             &mut driver,
             node,
-            &inherited_history,
+            &inherited_history, ask_context,
         ) {
-            Ok((events, awaiting_clarification)) => LiveRoomRunOutcome {
-                events,
-                awaiting_clarification,
-                abort_diag: None,
-                live_spans: Vec::new(), ask_reviews: Vec::new(),
-            },
+            Ok(outcome) => outcome,
             Err(err) => LiveRoomRunOutcome::aborted(&err),
         },
     };
@@ -368,7 +363,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .collect::<Result<_>>()?;
     let evidence: Vec<_> = compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect();
     let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
-        ask_context.canonical_intent, &ask_reviews, ask_context.official, ask_context.bank_sha256)?;
+        ask_context.canonical_intent, &ask_reviews, ask_context.official, ask_context.bank_sha256, false)?;
     let raw_verdict = evaluate_node_submission_with_reviewed_asks(
         &tree.world,
         node,

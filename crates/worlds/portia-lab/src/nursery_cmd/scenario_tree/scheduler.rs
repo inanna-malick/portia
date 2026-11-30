@@ -605,6 +605,7 @@ pub fn run_procedural_nursery_tree_sweep(
         by_task_kind: buckets.by_task_kind,
         by_language: buckets.by_language,
         by_depth: buckets.by_depth,
+        by_lineage: buckets.by_lineage,
         episodes,
         retained_failures,
         coroner_diagnoses,
