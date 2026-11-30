@@ -396,7 +396,7 @@ impl ClientVisibleSession {
                 | OutcomeFact::ClarificationNeededForAmbiguousRecords { .. },
                 None,
             ) => Mode::Ask,
-            (OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
+            (OutcomeFact::AwaitingCoverage { .. } | OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
         }
     }
 
