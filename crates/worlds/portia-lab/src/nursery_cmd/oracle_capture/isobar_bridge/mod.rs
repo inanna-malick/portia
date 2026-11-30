@@ -112,10 +112,35 @@ pub(in crate::nursery_cmd) enum ForkRejection {
     SameWarrant,
     IncompleteHistory,
     InvalidSqlFrame,
+    InvalidWarrantedSqlPayload,
     PriorSpanDiffers { span: usize },
     InvalidRecordedTokens { span: usize },
     SameObservation,
     DifferenceOutsideObservationBody,
+}
+
+/// Reassemble the exact routed SQL; closing pieces may cross the payload/base mount boundary.
+fn recorded_sql(turn: &[EpisodeWireSpan; 4]) -> Option<String> {
+    let route = RouteTag::ToDatabase;
+    if turn[2].inferred_mode?.route_tag() != route { return None; }
+    let wire: String = turn.iter().map(|span| span.text.as_str()).collect();
+    let assistant = wire.strip_prefix("<|im_start|>assistant\n")?
+        .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?.strip_suffix(route.close_tag())?;
+    let (_, sql) = assistant.rsplit_once(route.open_tag())?;
+    let sql = sql.trim();
+    (!sql.is_empty()).then(|| sql.to_owned())
+}
+
+pub(super) fn verify_next_sql_payload(
+    tokenizer: &TokenizerHarness, warranted_mode: Mode, next: Option<&super::harvester::evidence::WarrantedSqlPayload>,
+) -> bool {
+    if warranted_mode.route_tag() != RouteTag::ToDatabase { return next.is_none(); }
+    let Some(next) = next else { return false };
+    next.spans[2].inferred_mode == Some(warranted_mode)
+        && next.spans.iter().enumerate().all(|(i, span)|
+            matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == i)
+            && ids_decode_to_recorded_bytes(span, tokenizer))
+        && recorded_sql(&next.spans).is_some_and(|sql| sql == next.sql.trim())
 }
 
 /// The observation index identifies the SQL step chosen by the producer. A later
@@ -155,21 +180,7 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
     }
 
     let last_turn = prefix.last_chunk::<4>().ok_or(IncompleteHistory)?;
-    let sql_route = RouteTag::ToDatabase;
-    if last_turn[2].inferred_mode.ok_or(InvalidSqlFrame)?.route_tag() != sql_route {
-        return Err(InvalidSqlFrame);
-    }
-    // Close-tag tokens (and their leading newline) can cross the payload/base
-    // bank boundary. Check the concatenated wire without retokenizing it.
-    let target_turn: String = last_turn.iter().map(|s| s.text.as_str()).collect();
-    let framed_body = target_turn
-        .strip_prefix("<|im_start|>assistant\n").ok_or(InvalidSqlFrame)?
-        .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX).ok_or(InvalidSqlFrame)?
-        .strip_suffix(sql_route.close_tag()).ok_or(InvalidSqlFrame)?;
-    let (_, sql) = framed_body.rsplit_once(sql_route.open_tag()).ok_or(InvalidSqlFrame)?;
-    if sql.trim().is_empty() {
-        return Err(InvalidSqlFrame);
-    }
+    if recorded_sql(last_turn).is_none() { return Err(InvalidSqlFrame); }
     let mut global = 0;
     for (span, (a, b)) in prefix.iter().zip(other_prefix).enumerate() {
         if !same_span_role(a, b)

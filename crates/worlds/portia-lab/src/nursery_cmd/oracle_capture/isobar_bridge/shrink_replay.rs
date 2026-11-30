@@ -1,7 +1,7 @@
 //! Opt-in diagnostic replay on a disposable harvester. Its rows are never merged into fit input.
 use super::super::{
     harvester::{
-        evidence::{CaptureEntry, ObservationArm, VerifiedPairs},
+        evidence::{CaptureEntry, ObservationArm, VerifiedPairs, WarrantedSqlPayload},
         OnPolicyOracleHarvester,
     },
     procedural::{harvest_single_procedural_node, ProceduralHarvestWorkUnit},
@@ -42,6 +42,7 @@ struct ReplayArm {
     beat: StoryBeat,
     target_sql_step: usize,
     sql: String,
+    next_sql_payload: Option<WarrantedSqlPayload>,
     rule: EpistemicRuleTag,
     warrant: (Mode, Option<ResultRowPresence>),
     original_model_mode: Option<Mode>,
@@ -72,6 +73,7 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.state.projection != regenerated.state.projection
         || original.target_sql_step != regenerated.target_sql_step
         || original.sql != regenerated.sql
+        || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
         || original.rule != regenerated.rule
         || original.warrant != regenerated.warrant
     {
@@ -249,6 +251,7 @@ impl ReplayWorker<'_> {
             beat: story.beat,
             target_sql_step: arm.target_sql_step,
             sql: arm.sql,
+            next_sql_payload: arm.next_sql_payload,
             rule: arm.rule,
             warrant: arm.warrant,
             original_model_mode: original.model_mode,
@@ -337,6 +340,9 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             original,
             replay,
             |[a, b]| {
+                if ![a, b].into_iter().all(|arm| super::verify_next_sql_payload(
+                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
+                )) { return None; }
                 verify_observation_fork(
                     &tokenizer,
                     &a.history_spans,

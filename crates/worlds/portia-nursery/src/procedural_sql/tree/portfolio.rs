@@ -557,16 +557,21 @@ pub fn calibration_corpus_for_channel(
     let _ = visibility;
     let mut corpus = Vec::with_capacity(count + count.div_ceil(ArcTemplate::REPORTED.len()));
     for index in 0..count {
-        let episode = 2 * index;
-        if index.is_multiple_of(ArcTemplate::REPORTED.len()) {
-            let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
-            corpus.extend(super::calibration_observation_pair(
-                channel, world_seed, episode, operational_rows(world_seed, band)
-            ).expect("matched calibration worlds must materialize"));
-        } else {
-            let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
-            tree.episode_index = episode;
-            corpus.push(tree);
+        let episode = corpus.len();
+        let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
+        let rows = operational_rows(world_seed, band);
+        match ArcTemplate::REPORTED[index % ArcTemplate::REPORTED.len()] {
+            ArcTemplate::DispatchWatermark => corpus.extend(super::calibration_observation_pair(
+                channel, world_seed, episode, rows,
+            ).expect("dispatch calibration pair must materialize")),
+            ArcTemplate::GovernedRemediation => corpus.extend(super::calibration_schema_disclosure_pair(
+                channel, world_seed, episode, rows,
+            ).expect("statement recipient calibration pair must materialize")),
+            _ => {
+                let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
+                tree.episode_index = episode;
+                corpus.push(tree);
+            }
         }
     }
     corpus

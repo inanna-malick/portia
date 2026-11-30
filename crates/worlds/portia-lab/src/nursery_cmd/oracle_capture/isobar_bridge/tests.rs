@@ -111,7 +111,7 @@ fn exercise(tokenizer: &TokenizerHarness) {
     );
     let mut bank_leak = right.clone();
     bank_leak[1].resolved_bank = CartridgeBank::Base;
-    assert!(verify(&bank_leak).is_err());
+    assert!(matches!(verify(&bank_leak), Err(super::ForkRejection::PriorSpanDiffers { span: 1 })));
     let mut token_leak = right.clone();
     token_leak[0].token_ids.pop();
     assert!(verify(&token_leak).is_err());
@@ -296,6 +296,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         entry: CaptureEntry::Warm,
         target_sql_step: 2,
         sql: LOOKUP.into(),
+        next_sql_payload: None,
         router_row: 4,
         rule: EpistemicRuleTag::R4ResultReadonlyAnswer,
         model_mode: Some(Mode::Ask),

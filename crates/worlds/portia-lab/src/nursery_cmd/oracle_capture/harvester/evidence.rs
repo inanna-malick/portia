@@ -38,6 +38,7 @@ struct NominatedFork {
     seed: u64,
     target_sql_step: usize,
     sql: String,
+    next_sql: Option<String>,
 }
 
 fn identity(value: &impl Serialize) -> anyhow::Result<String> {
@@ -108,7 +109,9 @@ impl CaptureTrajectory {
                     node.node_id(),
                     step,
                 ))?;
-                Some(NominatedFork { family: nominated.family, key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone() })
+                let next = &node.reference_steps[step + 1];
+                let next_sql = (next.mode.route_tag() == portia_core::RouteTag::ToDatabase).then(|| next.payload.clone());
+                Some(NominatedFork { family: nominated.family, key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone(), next_sql })
             }
             _ => None,
         };
@@ -147,6 +150,13 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     post_think: Option<CalibrationThinkingTrace>,
 }
 
+/// An oracle-forced SQL follow-up, including its worker-acknowledged token and mount boundaries.
+#[derive(Clone, Serialize)]
+pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
+    pub(in crate::nursery_cmd) sql: String,
+    pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
+}
+
 #[derive(Clone, Serialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) family: ObservationForkFamily,
@@ -159,6 +169,7 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) entry: CaptureEntry,
     pub(in crate::nursery_cmd) target_sql_step: usize,
     pub(in crate::nursery_cmd) sql: String,
+    pub(in crate::nursery_cmd) next_sql_payload: Option<WarrantedSqlPayload>,
     pub(in crate::nursery_cmd) rule: EpistemicRuleTag,
     pub(in crate::nursery_cmd) model_mode: Option<Mode>,
     pub(in crate::nursery_cmd) warrant: (Mode, Option<ResultRowPresence>),
@@ -211,6 +222,14 @@ impl DecisionEvidence {
         });
         if let Some(nominated) = &trajectory.fork {
             if step == nominated.target_sql_step + 1 {
+                let next_sql_payload = nominated.next_sql.as_ref().map(|sql| WarrantedSqlPayload {
+                    sql: sql.clone(),
+                    spans: capture.spans.clone().map(|mut span| {
+                        span.captured_layers.clear();
+                        span.captured_sites.clear();
+                        span
+                    }),
+                });
                 self.candidates
                     .entry(nominated.key.clone())
                     .or_default()
@@ -221,7 +240,7 @@ impl DecisionEvidence {
                         world_id: trajectory.world_id,
                         episode_index: trajectory.episode_index,
                         state: nominated.state, seed: nominated.seed, node_id: trajectory.node_id,
-                        target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), rule, model_mode,
+                        target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), next_sql_payload, rule, model_mode,
                         trajectory_id: trajectory.trajectory_id.clone(),
                         warrant: (rule.expected_mode(), presence),
                         history_spans: std::mem::take(&mut capture.history_spans),
@@ -272,6 +291,8 @@ struct ObservationFamilyCoverage {
     candidates: usize,
     attempted: usize,
     verified: usize,
+    fit_worlds: BTreeSet<u32>,
+    guard_worlds: BTreeSet<u32>,
     unpaired_trajectories: Vec<String>,
 }
 
@@ -284,6 +305,29 @@ pub(in crate::nursery_cmd) struct VerifiedPairs {
     pub(in crate::nursery_cmd) world_ids: Vec<u32>,
     pub(in crate::nursery_cmd) attempted_pairs: usize,
     pub(in crate::nursery_cmd) unmatched_families: usize,
+}
+
+impl VerifiedPairs {
+    /// Certification requires both dispatch entry conditions and all three pairwise cardinality contrasts on one physical world.
+    pub(in crate::nursery_cmd) fn coverage_gaps(&self) -> Vec<String> {
+        use ObservationForkFamily::*;
+        let mut reasons = Vec::new();
+        for family in ObservationForkFamily::ALL {
+            let records: Vec<_> = self.records.iter().filter(|pair| pair.family == family).collect();
+            let complete = match family {
+                DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
+                    records.iter().any(|pair| pair.original_arms[0].entry == entry)),
+                SchemaDisclosure => !records.is_empty(),
+                CandidateCardinality => {
+                    let mut counts = BTreeMap::new();
+                    for pair in records { *counts.entry(&pair.family_id).or_insert(0) += 1; }
+                    counts.values().any(|&n| n >= 3)
+                }
+            };
+            if !complete { reasons.push(format!("incomplete verified observation contrast {family:?}")); }
+        }
+        reasons
+    }
 }
 
 pub(in crate::nursery_cmd) fn verify_pairs(
@@ -322,6 +366,9 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 let trajectories = [left.trajectory_id.clone(), right.trajectory_id.clone()];
                 let result = if !left.state.projection.differs_on_one_axis(right.state.projection) {
                     Err(isobar_bridge::ForkRejection::NonSingleAxis)
+                } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
+                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
+                    Err(isobar_bridge::ForkRejection::InvalidWarrantedSqlPayload)
                 } else if !left.warranted || !right.warranted {
                     Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
                 } else {
@@ -338,6 +385,8 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                     }
                 };
                 coverage.verified += 1;
+                if left.world_id % 2 == 0 { coverage.fit_worlds.insert(left.world_id); }
+                else { coverage.guard_worlds.insert(left.world_id); }
                 pairs.records.push(VerifiedPair {
                     family: kind,
                     pair_id: identity(&(family, &trajectories))?,

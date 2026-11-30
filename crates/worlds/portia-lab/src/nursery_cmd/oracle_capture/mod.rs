@@ -219,6 +219,7 @@ struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
     oracle_decisions: Vec<evidence::OracleDecision>,
+    capture_scope: CaptureScope,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
@@ -226,6 +227,58 @@ struct OracleCaptureBundleJson {
     capture_row_token_ids: Vec<u32>,
     empty_result_pos2_indices: Vec<usize>,
     nonempty_result_pos2_indices: Vec<usize>,
+}
+
+#[derive(serde::Serialize, Default)]
+struct CaptureScope {
+    independent_worlds: usize,
+    fit_worlds: usize,
+    guard_worlds: usize,
+    reasons: Vec<String>,
+}
+
+fn capture_scope(
+    harvester: &OnPolicyOracleHarvester<'_>, setup: &HarvestGeometrySetup,
+    config: &OracleCaptureHarvestConfig, units: &[procedural::ProceduralHarvestWorkUnit],
+    obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
+    sibling_pairs: &evidence::VerifiedPairs,
+) -> CaptureScope {
+    use portia_sql::recipes::ModelScaleTier;
+    let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    let fit_worlds = worlds.iter().filter(|world| *world % 2 == 0).count();
+    let mut scope = CaptureScope { independent_worlds: worlds.len(), fit_worlds, guard_worlds: worlds.len() - fit_worlds, reasons: Vec::new() };
+    if units.iter().all(|unit| unit.tree.world.classic().is_some()) {
+        return scope;
+    }
+    scope.reasons.extend(sibling_pairs.coverage_gaps());
+    if harvester.evidence.has_classic {
+        scope.reasons.push("mixed operational and classic calibration worlds".into());
+    }
+    let tier = ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim);
+    let exact = match (tier, setup.wire_style.is_post_think()) {
+        (ModelScaleTier::Sub1B, false) => Some(24),
+        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false) => Some(12),
+        _ => None,
+    };
+    if let Some(required) = exact {
+        if worlds.len() != required {
+            scope.reasons.push(format!("requires {required} independent worlds for {:?}; captured {}", tier, worlds.len()));
+        }
+    }
+    if scope.fit_worlds == 0 || scope.guard_worlds == 0 {
+        scope.reasons.push("both independent fit and guard folds are required".into());
+    }
+    for rule in portia_core::EpistemicRuleTag::ALL {
+        if config.channel.is_subagent() && rule == portia_core::EpistemicRuleTag::R0ChitchatAsk { continue; }
+        let positive = obligations.iter().find(|ob| ob.obligation_id == rule.as_str())
+            .map_or(&[][..], |ob| ob.positive_prompt_indices.as_slice());
+        for (parity, split) in [(0, "fit"), (1, "guard")] {
+            if !positive.iter().any(|&row| harvester.row_trajectory_ids[row] % 2 == parity) {
+                scope.reasons.push(format!("{rule} has no warranted positive on {split} worlds"));
+            }
+        }
+    }
+    scope
 }
 
 pub(super) fn finalize_oracle_capture_harvest(
@@ -292,11 +345,8 @@ pub(super) fn finalize_oracle_capture_harvest(
             }
         }
     }
-    let diagnostic = !harvester.evidence.has_classic
-        && portia_core::EpistemicRuleTag::ALL.iter()
-            .filter(|&&rule| config.channel != portia_nursery::procedural_sql::InteractionChannel::SubagentIpc
-                || rule != portia_core::EpistemicRuleTag::R0ChitchatAsk)
-            .any(|rule| !support.contains_key(rule));
+    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs);
+    let diagnostic = !scope.reasons.is_empty();
 
     let sidecar_file_name = activation_sidecar_name(output_path)?;
     let sidecar_path = output_path.with_file_name(&sidecar_file_name);
@@ -358,6 +408,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             compiler_weight_geometry: Some(weight_geometry),
             ..CompileCartridgeInputSpec::default()
         },
+        capture_scope: scope,
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
         oracle_decisions: harvester.evidence.decisions,
         rule_support: support.clone(),

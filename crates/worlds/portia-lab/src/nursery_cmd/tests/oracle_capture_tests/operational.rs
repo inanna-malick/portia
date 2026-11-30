@@ -84,7 +84,12 @@ fn assert_capture(
         .unwrap()
         .join(capture["activations_safetensors"].as_str().unwrap());
     let matrices = portia_compiler::read_activation_sidecar(&sidecar).unwrap();
+    assert_eq!(capture["capture_scope"]["independent_worlds"], 1);
+    assert!(capture["capture_scope"]["reasons"].as_array().unwrap().iter().any(|s|
+        s.as_str().unwrap().contains("SchemaDisclosure")));
     let pairs = &capture["sibling_pairs"];
+    assert_eq!(pairs["family_coverage"]["dispatch_observed_miss"]["verified"], 2);
+    assert_eq!(pairs["family_coverage"]["schema_disclosure"]["verified"], 0);
     let records = pairs["records"].as_array().unwrap();
     assert_eq!(
         records.len(),
@@ -236,6 +241,8 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         // A persisted rewrite changes the displayed utterance while the canonical intent
         // and teacher actions still describe the seed. Use a distinct surface for each entry.
         for tree in &mut trees {
+            tree.nodes.retain(|node| node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()));
+            tree.validate_topology().unwrap();
             for node in &mut tree.nodes {
                 let preface = match node.node_id() {
                     0 => "Before I finish my handover",
@@ -338,6 +345,13 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     let mut rules: Vec<_> = arms.as_array().unwrap().iter().map(|arm| {
         assert_eq!(arm["target_sql_step"], 1);
         assert_eq!(arm["entry"], "cold");
+        let payload = &arm["next_sql_payload"];
+        let spans: [EpisodeWireSpan; 4] = serde_json::from_value(payload["spans"].clone()).unwrap();
+        let wire: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(wire.contains(payload["sql"].as_str().unwrap()));
+        for span in spans {
+            assert_eq!(tokenizer.tok_env().tok_trie().decode(&span.token_ids), span.text.as_bytes());
+        }
         arm["rule"].as_str().unwrap()
     }).collect();
     rules.sort_unstable();
