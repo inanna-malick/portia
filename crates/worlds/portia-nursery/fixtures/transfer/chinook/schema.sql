@@ -22,7 +22,7 @@ CREATE TABLE [Album]
     [Title] NVARCHAR(160)  NOT NULL,
     [ArtistId] INTEGER  NOT NULL,
     CONSTRAINT [PK_Album] PRIMARY KEY  ([AlbumId]),
-    FOREIGN KEY ([ArtistId]) REFERENCES [Artist] ([ArtistId]) 
+    FOREIGN KEY ([ArtistId]) REFERENCES [Artist] ([ArtistId])
 		ON DELETE NO ACTION ON UPDATE NO ACTION
 );
 CREATE INDEX [IFK_AlbumArtistId] ON [Album] ([ArtistId]);
@@ -38,11 +38,11 @@ CREATE TABLE [Track]
     [Bytes] INTEGER,
     [UnitPrice] NUMERIC(10,2)  NOT NULL,
     CONSTRAINT [PK_Track] PRIMARY KEY  ([TrackId]),
-    FOREIGN KEY ([AlbumId]) REFERENCES [Album] ([AlbumId]) 
+    FOREIGN KEY ([AlbumId]) REFERENCES [Album] ([AlbumId])
 		ON DELETE NO ACTION ON UPDATE NO ACTION,
-    FOREIGN KEY ([GenreId]) REFERENCES [Genre] ([GenreId]) 
+    FOREIGN KEY ([GenreId]) REFERENCES [Genre] ([GenreId])
 		ON DELETE NO ACTION ON UPDATE NO ACTION,
-    FOREIGN KEY ([MediaTypeId]) REFERENCES [MediaType] ([MediaTypeId]) 
+    FOREIGN KEY ([MediaTypeId]) REFERENCES [MediaType] ([MediaTypeId])
 		ON DELETE NO ACTION ON UPDATE NO ACTION
 );
 CREATE INDEX [IFK_TrackAlbumId] ON [Track] ([AlbumId]);

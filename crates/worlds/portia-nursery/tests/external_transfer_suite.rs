@@ -58,6 +58,20 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
         ensure!(tree.nodes.len() == 3);
         for node in &tree.nodes {
             let context = format!("{} {case:?} beat {}", fixture.slug(), node.node_id());
+            if let NodeOracleSpec::ReadQuery {reference_sql, ..} = &node.oracle {
+                let original = open_node_pre_state_backend(&tree.world, node)?;
+                let answer = query_sqlite_relation(&original, reference_sql)?;
+                let mut distinguishes_constant = false;
+                for mutant in &node.scenario.as_ref().unwrap().mutants {
+                    let changed = open_node_pre_state_backend(&tree.world, node)?;
+                    changed.execute_raw_setup(&mutant.sql)?;
+                    if query_sqlite_relation(&changed, reference_sql)? != answer {
+                        distinguishes_constant = true;
+                        break;
+                    }
+                }
+                ensure!(distinguishes_constant, "{context}: a constant relation survives every physical variation");
+            }
             let replay =
                 replay_lineage_checking_target_steps(tree, node.node_id(), |driver, _, step| {
                     if !matches!(step.mode, Mode::Read | Mode::Write) {
