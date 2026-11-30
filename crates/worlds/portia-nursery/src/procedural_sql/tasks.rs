@@ -1,7 +1,7 @@
 //! Algebraic task taxonomy, 20-rule `EpistemicRuleTag` harvest tags, `BranchTaskKind::min_act`
 //! curriculum gates, and SQLite-backed `NodeWorldState` (`tasks/state.rs`).
 
-mod causal;
+pub(crate) mod causal;
 mod state;
 
 pub use causal::*;

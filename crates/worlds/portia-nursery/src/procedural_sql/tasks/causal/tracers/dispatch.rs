@@ -29,7 +29,6 @@ pub(super) fn turn(
     let evidence = format!("SELECT $through_min, {observed_miss} AS any_missed FROM $frontiers WHERE {horizon} ORDER BY $batch DESC LIMIT 1;");
     let observed_sql = format!("SELECT {observed_miss} AS any_missed;");
     let upper_sql = format!("SELECT CASE WHEN {observed_miss} THEN 1 WHEN (SELECT MAX($through_min) FROM $frontiers WHERE {horizon})>=360 THEN 0 ELSE 1 END AS any_missed;");
-    let flag = i64::from(observed);
     let (request, oracle) = match beat {
         StoryBeat::Opening => (
             format!("I'm handing off the carrier desk at Hub {site}. How many dispatches were on our shift 7 roster?"),
@@ -54,9 +53,9 @@ pub(super) fn turn(
                     witnesses: vec![BoundWitness::LowerSql(t.sql(&observed_sql)),BoundWitness::UpperSql(t.sql(&upper_sql))],
                 };
                 // An observed miss is decisive even on the incomplete feed; a negative needs the horizon.
-                if flag == 1 { observed_sql.clone() } else { upper_sql.clone() }
+                if observed { observed_sql.clone() } else { upper_sql.clone() }
             };
-            (format!("For that Hub {site} roster, can we tell whether any carrier dispatch missed between midnight and 06:00 on shift 7? Test-scanner events don't count."),t.read(&answer,&["runs","events","frontiers"]))
+            (format!("For that Hub {site} roster, can we tell whether any carrier dispatch missed between midnight and 06:00 on shift 7? Test-scanner events don't count."),t.read(&answer, if observed { &["runs","events"][..] } else { &["runs","events","frontiers"][..] }))
         }
         StoryBeat::Resolution => {
             // The new carrier batch and its certification are applied together before this turn.
@@ -79,13 +78,18 @@ pub(super) fn turn(
                 PredicateBoundary::WindowBoundary,
                 &format!("UPDATE $runs SET $shift=8 WHERE $run={n};"),
             ),
+            t.mutant(PredicateBoundary::EmptyParent,
+                &format!("UPDATE $runs SET $shift=6 WHERE $site={site} AND $shift=7;")),
+            t.mutant(PredicateBoundary::MissingFilter,
+                &format!("INSERT INTO $runs VALUES ({},{site},7,360);", u32::from(n)+11)),
         ]
     } else {
         vec![t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='test' WHERE $run={n};")),
              t.mutant(PredicateBoundary::WindowBoundary,&format!("UPDATE $events SET $kind='miss',$valid_min=360 WHERE $run={n};")),
              t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n}; UPDATE $runs SET $site={} WHERE $run={n};",t.peer())),
              t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n};")),
-             t.mutant(PredicateBoundary::JoinFanout,&format!("INSERT INTO $events VALUES ({},{n},'carrier','miss',75,80);",u32::from(n)+2))]
+             t.mutant(PredicateBoundary::JoinFanout,&format!("INSERT INTO $events VALUES ({},{n},'carrier','miss',75,80);",u32::from(n)+2)),
+             t.mutant(PredicateBoundary::WindowBoundary,&format!("UPDATE $frontiers SET $through_min=50 WHERE {horizon}; UPDATE $events SET $kind='miss',$source='carrier',$valid_min=75 WHERE $event={n};"))]
     };
     Turn {
         causal,

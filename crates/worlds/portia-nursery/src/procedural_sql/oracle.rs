@@ -239,7 +239,8 @@ fn verify_decoy_sentinel_preservation(
     before: &TypedDbSnapshot,
     after: &TypedDbSnapshot,
 ) -> Option<String> {
-    let expected_sentinel = SqlScalar::Int(world.spec.partition.decoy_sentinel());
+    let fixture = world.classic()?;
+    let expected_sentinel = SqlScalar::Int(fixture.spec.partition.decoy_sentinel());
     for (tbl, table) in &after.tables {
         for decoy in world.decoy_columns() {
             if let Some(col_idx) = table.columns.iter().position(|c| c == decoy) {
@@ -253,7 +254,7 @@ fn verify_decoy_sentinel_preservation(
             }
         }
     }
-    for d in &world.distractors {
+    for d in &fixture.distractors {
         if before.tables.get(&d.table_name) != after.tables.get(&d.table_name) {
             return Some(format!(
                 "distractor table `{}` was unexpectedly modified",

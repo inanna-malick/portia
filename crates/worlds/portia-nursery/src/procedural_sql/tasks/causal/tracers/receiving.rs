@@ -67,11 +67,11 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 };
                 lower
             };
-            (format!("The scanner lost the acknowledgment for receipt {a} in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."),t.read(&decision_sql, &["movements","receipts"]))
+            (format!("The scanner lost the acknowledgment for receipt {a} in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."),t.read(&decision_sql, if unresolved { &["movements","receipts"][..] } else { &["movements"][..] }))
         }
         StoryBeat::Resolution => {
             if evidence == ReceiptEvidence::UnlinkedMovement {
-                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{bin} shift-7 control totals for Bay {bin}: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units;"),&["receipts","movements"]))
+                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{bin} control totals for Bay {bin} on shift 7: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units;"),&["receipts","movements"]))
             } else {
                 let missing = if target_posted {b} else {a};
                 let basis = if evidence == ReceiptEvidence::OffDatabase {"the scanner acknowledgment"} else {"the ledger link"};

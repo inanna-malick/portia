@@ -1,5 +1,6 @@
 //! Contracts carried by live scenario nodes and their recorded reference trajectories.
 
+pub(crate) mod domains;
 pub(crate) mod tracers;
 
 use serde::{Deserialize, Serialize};

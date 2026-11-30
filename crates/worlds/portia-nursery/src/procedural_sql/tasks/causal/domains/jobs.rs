@@ -1,0 +1,52 @@
+use super::*;
+use crate::procedural_sql::schema::causal::domains::jobs::names;
+
+pub(super) fn node(w:&OperationalSqlWorld, unfinished:bool, beat:StoryBeat, coord:BranchNodeCoord, session:&SessionEnvelope, entering:&NodeWorldState)->ScenarioBranchNode {
+    let b=names(w);let [d,did,tag,clock]=b.release;let [l,lid]=b.lease;let [r,rid,start,end]=b.run;
+    let k=b.key;let n=b.rows;let launches=b.launches;let scope=&b.scope;let noun=b.noun;let batch=b.batch;
+    let joins=format!("{d} d JOIN {l} l ON l.{did}=d.{did} JOIN {r} r ON r.{lid}=l.{lid}");
+    let target=format!("d.{tag}='{scope}'");
+    let sql=|cols:&str| format!("SELECT {cols} FROM {joins} WHERE {target};");
+    let duration=format!("(COALESCE(r.{end},d.{clock})-r.{start})");
+    let floor=format!("SUM({duration})/COUNT(*)");
+    let coarse=format!("SUM(CASE WHEN r.{end} IS NULL THEN d.{clock}-r.{start} ELSE 0 END)/COUNT(*)");
+    let census=format!("(SELECT COUNT(*) FROM {r} j JOIN {l} q ON j.{lid}=q.{lid} WHERE q.{did}=d.{did})");
+    let bound=if unfinished {SharpBoundSpec::LowerBoundedRay{lo:1392,law:AlgebraicBoundLaw::NonNegativeElapsedFloor}} else {SharpBoundSpec::Point{value:120,law:AlgebraicBoundLaw::NonNegativeElapsedFloor}};
+    let locus=if beat==StoryBeat::Complication && unfinished {ResolutionLocus::EvidenceStraddlesTarget} else {ResolutionLocus::DbSettled};
+    let mut turn=CausalTurn::new(ArcTemplate::CensoredCohort,beat,locus);
+    let (request,reply,answer)=match beat{
+        StoryBeat::Opening=>(format!("How many {noun}s have finished in {batch} {scope}, and what was their mean runtime in seconds?"),
+            format!("Use just the completed {noun}s in that {batch}."),sql(&format!("COUNT(r.{end}),AVG(r.{end}-r.{start})"))),
+        StoryBeat::Complication=>{
+            let query=if unfinished {
+                let observed= format!("SELECT r.{rid},r.{end},r.{start},d.{clock} FROM {joins} WHERE {target} AND r.{end} IS NULL ORDER BY r.{rid} LIMIT 1;");
+                turn.ask_grounding=Some(AskGrounding{facts:vec![AskObservedFact{table:r.into(),column:end.into(),value:portia_sql::SqlScalar::Null}],question_topics:vec!["finish".into(),"floor".into()],..Default::default()});
+                turn.evidence_sql.push(observed);
+                turn.clarification_question=Some(format!("Some {noun}s have no finish time. Should I return the tightest floor we can prove at the observation time?"));
+                turn.read_obligation=ReadObligation::SharpBound;
+                sql(&floor)
+            }else{sql(&format!("SUM(r.{end}-r.{start})/COUNT(*)"))};
+            turn.bound=Some(bound);
+            (format!("And what was the eventual mean runtime in seconds for the whole {batch}, including anything still running?"),if unfinished {"Return the sharp lower bound in seconds at the observation time, leaving the final mean open.".into()}else{"Report the whole completed cohort in seconds.".into()},query)
+        }
+        StoryBeat::Resolution=>{
+            let mut witnesses=vec![BoundWitness::LowerSql(sql(&floor)),BoundWitness::LowerSql(sql(&coarse)),BoundWitness::NonNegativeMeanRowsSql(sql(&format!("r.{rid},{duration},{census}")))];
+            if !unfinished {witnesses.push(BoundWitness::PointSql(sql(&floor)));}
+            turn.bound=Some(bound);
+            turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtMost,target:120,witnesses};
+            (format!("Does the whole {batch} meet our 120-second mean runtime target?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*)")))
+        }
+    };
+    turn.mutants=vec![
+        mutant(PredicateBoundary::MissingFilter,format!("UPDATE {r} SET {end}={start}+850 WHERE {lid}={k}+2;")),
+        mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {start}={start}-240 WHERE {rid}={k}+{n}+1;")),
+        mutant(PredicateBoundary::JoinFanout,format!("UPDATE {r} SET {lid}={k}+2 WHERE {rid}={k}+{n}+2;")),
+        mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+30 WHERE {rid}={k}+{n}+{launches};")),
+    ];
+    if beat==StoryBeat::Resolution {
+        let other_duration=if unfinished {120}else{121};
+        turn.mutants.push(mutant(PredicateBoundary::CensoredElapsed,format!("UPDATE {r} SET {end}={start}+{other_duration} WHERE {lid} IN (SELECT {lid} FROM {l} WHERE {did}={k});")));
+    }
+    let mut node=ScenarioBranchNode::operational(coord,session,entering,turn,read(answer,&[d,l,r]),request);
+    node.ask_reply=Some(reply);node
+}
