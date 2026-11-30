@@ -314,6 +314,20 @@ mod tests {
             let reads: Vec<_> = queries.iter().copied().zip(&pages).collect();
             observed_relation(&db, &turn, &reads, wanted).unwrap()
         };
+        // The public solver reads the three required fields directly, with two extra
+        // window endpoints and independent aliases. Closing this period changes its receipt.
+        let joined = "SELECT g.label AS route,w.month AS period,w.start,w.until,w.locked AS locked_on
+            FROM periods w JOIN routes g ON g.id=w.id
+            WHERE g.label='Rosewick' AND w.start<'11-01' AND w.until>'10-01' ORDER BY w.start";
+        assert!(evidence(&[joined], false));
+        assert!(!evidence(&[joined], true));
+        for wrong in [
+            joined.replace("w.locked AS locked_on", "NULL AS locked_on"),
+            joined.replace("g.label='Rosewick'", "g.label='Rosebourne'"),
+            joined.replace("w.start<'11-01' AND w.until>'10-01'", "w.month='September'"),
+        ] {
+            assert!(!evidence(&[&wrong], false), "{wrong}");
+        }
         assert!(evidence(&[route, october], false));
         assert!(evidence(
             &[
