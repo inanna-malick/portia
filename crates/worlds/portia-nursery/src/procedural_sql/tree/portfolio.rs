@@ -109,6 +109,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     let replicate = episode / families.len();
     let seed = sampled_seed(purpose, seed, episode);
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: projection(families[episode % families.len()], replicate),
         operational_rows: operational_rows(seed, band),
     };
@@ -133,7 +134,7 @@ pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, see
         .enumerate().map(|(episode, control)| {
             let purpose = OperationalWorldPurpose::Control(control);
             let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
-            let state = CausalWorldState { projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
             let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
             super::operational_tree(world, channel, episode)
         }).collect()
@@ -399,7 +400,7 @@ pub fn build_transfer_eval_portfolio_for_channel(channel: InteractionChannel, _s
     let mut trees = Vec::new();
     for fixture in ExternalTransferFixture::ALL {
         for case in ExternalTransferCase::ALL {
-            let state = CausalWorldState { projection: DbProjectionOp::Transfer { fixture, case },
+            let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::Transfer { fixture, case },
                 operational_rows: NonZeroU16::new(fixture.rows()).expect("nonempty external anchor") };
             let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Transfer, fixture.seed(), state)
                 .expect("pinned external source must materialize");
