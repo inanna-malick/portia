@@ -15,7 +15,7 @@ pub mod tasks;
 pub mod tree;
 
 pub use schema::{ClassicSqlWorld, OperationalSqlWorld, CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence};
-pub use tasks::{AlgebraicBoundLaw, ArcTemplate, CausalTurn, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
+pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, CausalTurn, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
 
 use proptest::prelude::*;
 

@@ -1,5 +1,7 @@
 //! Contracts carried by live scenario nodes and their recorded reference trajectories.
 
+pub(crate) mod domains;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -72,6 +74,36 @@ pub struct PredicateMutant {
     pub sql: String,
 }
 
+/// A cell in a physical column whose value must have reached the agent before it asks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AskObservedFact {
+    pub table: String,
+    pub column: String,
+    pub value: portia_sql::SqlScalar,
+}
+
+/// The canonical request picks one of two roles. Both columns must be disclosed and differ
+/// in the same observed row before this omission can be confirmed without a semantic judge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisclosedColumnConflict {
+    pub table: String,
+    pub columns: [String; 2],
+    pub role_labels: [String; 2],
+    pub canonical_role: usize,
+    pub accepted_questions: Vec<String>,
+}
+
+/// Public topics can be localized independently from the spellings in physical rows.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AskGrounding {
+    pub facts: Vec<AskObservedFact>,
+    pub question_topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_conflict: Option<DisclosedColumnConflict>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalTurn {
     pub arc: ArcTemplate,
@@ -79,6 +111,8 @@ pub struct CausalTurn {
     pub resolution: ResolutionLocus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_grounding: Option<AskGrounding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutants: Vec<PredicateMutant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +121,6 @@ pub struct CausalTurn {
 
 impl CausalTurn {
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, before_turn_sql: Vec::new(), mutants: Vec::new(), bound: None }
+        Self { arc, beat, resolution, before_turn_sql: Vec::new(), ask_grounding: None, mutants: Vec::new(), bound: None }
     }
 }

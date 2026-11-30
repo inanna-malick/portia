@@ -259,8 +259,7 @@ fn proposed_write_targets_expected_table_and_rows(
 /// Disposable-clone dry-run check for `WriteApprovalPolicy::Revise`:
 /// executes `initial_write_sql` and `proposed_sql` on isolated temporary SQLite clones
 /// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
-/// connection `SAVEPOINT` mutations). Candidate execution errors pass through to the live
-/// transaction without consuming the policy. Wrong target rows are vetoed before revision;
+/// connection `SAVEPOINT` mutations). Candidate execution errors veto the proposal without consuming the policy. Wrong target rows are vetoed before revision;
 /// replaying the initial effect after a delivered revision is vetoed. Until the
 /// first durable commit, the active reference determines target rows, including trigger effects.
 pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
@@ -306,7 +305,7 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
         .context("failed cloning disposable SQLite backend for candidate Revise check")?;
     let clean_proposed = portia_sql::session::strip_markdown_code_fence(proposed_sql.trim());
     if execute_sqlite_statement(&proposed_db, clean_proposed).is_err() {
-        return Ok(portia_core::SessionInterruptReply::ApproveWrite);
+        return Ok(portia_core::SessionInterruptReply::VetoWrite);
     }
     let proposed_after = TypedDbSnapshot::capture(&proposed_db)
         .context("failed capturing candidate post-Revise SQLite snapshot")?;
@@ -498,7 +497,7 @@ mod tests {
         };
         assert_eq!(
             check(&operator, "UPDATE t SET amount = NULL WHERE id = 1;"),
-            ApproveWrite
+            VetoWrite
         );
         assert_eq!(operator, node.operator_policy);
         assert_eq!(check(&operator, "UPDATE t SET amount = 69;"), VetoWrite);
