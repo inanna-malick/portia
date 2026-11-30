@@ -29,7 +29,7 @@ fn check_read_and_mutants(t: &Tracer, turn: Turn) {
             .causal
             .ask_grounding
             .as_ref()
-            .is_some_and(|g| !g.facts.is_empty()));
+            .is_some_and(|g| !g.facts.is_empty() || !g.same_row_facts.is_empty()));
     }
     let NodeOracleSpec::ReadQuery { reference_sql, .. } = &turn.oracle else {
         let NodeOracleSpec::CommitWrite {
@@ -286,8 +286,8 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, question),
         CausalAskAssessment::Required
     );
-    let arrival =
-        "Which receipt arrived first? Can the scanner acknowledgment confirm both pallets arrived?";
+    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let arrival = format!("Which receipt produced the arrival acknowledgment for movement {}? I only need the delivery date.", t.movement());
     assert_eq!(
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),
         CausalAskAssessment::WrongTopic

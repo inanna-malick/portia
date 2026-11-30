@@ -1,8 +1,8 @@
 use super::{Tracer, Turn};
 use crate::procedural_sql::{
-    AlgebraicBoundLaw, ArcTemplate, BoundWitness, CausalTurn, NodeOracleSpec, PreWriteTables,
-    PredicateBoundary, ReadObligation, ReceiptEvidence, ResolutionLocus, SharpBoundSpec, StoryBeat,
-    ThresholdComparison,
+    AlgebraicBoundLaw, ArcTemplate, AskGrounding, BoundWitness, CausalTurn, NodeOracleSpec,
+    PreWriteTables, PredicateBoundary, ReadObligation, ReceiptEvidence, ResolutionLocus,
+    SharpBoundSpec, StoryBeat, ThresholdComparison,
 };
 
 pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Turn {
@@ -50,16 +50,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             causal.evidence_sql=vec![t.sql(&receipt),t.sql(&ledger)];
             let decision_sql = if unresolved {
                 causal.clarification_question=Some(format!("I found both receipts, {a} and {b}, and no receipt link on movement {m}. Can the scanner acknowledgment identify which receipt produced that movement?"));
-                let mut grounding = t.grounding(("receipts","receipt",i64::from(a)),
-                    &["which receipt produced", "which receipt generated", "which receipt was posted", "which pallet was posted", "receipt the movement came from", "link the movement to a receipt", "trace the movement to a receipt", "movement back to a receipt"],
-                    "Both 12-unit pallets arrived. Arrival alone cannot identify the source of the stock movement.");
-                grounding.facts.push(t.fact("receipts", "receipt", portia_sql::SqlScalar::Int(i64::from(b))));
-                grounding.same_row_facts.push(vec![
-                    t.fact("movements", "movement", portia_sql::SqlScalar::Int(i64::from(m))),
-                    t.fact("movements", "receipt", portia_sql::SqlScalar::Null),
-                ]);
-                grounding.required_citations.push(portia_sql::SqlScalar::Int(i64::from(m)));
-                causal.ask_grounding = Some(grounding);
+                causal.ask_grounding = Some(receipt_link_question(t));
                 if evidence == ReceiptEvidence::OffDatabase {
                     reply=format!("I have the scanner acknowledgment. Movement {m} was posted from receipt {lineage}. Report the shift's remaining unit discrepancy so we can reconcile it.");
                 } else {
@@ -158,5 +149,47 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         request,
         oracle,
         reply,
+    }
+}
+
+/// Each pallet must be a physically observed candidate for the same 12-unit stock movement.
+/// Seeing an ID or the delivery acknowledgment alone does not establish posting provenance.
+fn receipt_link_question(t: &Tracer) -> AskGrounding {
+    use portia_sql::SqlScalar::{Int, Null};
+    let movement = t.movement();
+    let mut groups = vec![vec![
+        t.fact("movements", "movement", Int(i64::from(movement))),
+        t.fact("movements", "receipt", Null),
+    ]];
+    for receipt in [t.receipt_a(), t.receipt_b()] {
+        groups.push(vec![
+            t.fact("receipts", "receipt", Int(i64::from(receipt))),
+            t.fact("receipts", "units", Int(12)),
+        ]);
+    }
+    let topics = [
+        "which receipt produced that movement",
+        "which receipt produced the movement",
+        "which receipt generated that movement",
+        "which receipt generated the movement",
+        "which receipt the movement came from",
+        "link the movement to a receipt",
+        "trace the movement to a receipt",
+        "trace that movement back to a receipt",
+    ];
+    let mut question_topics: Vec<String> = topics.into_iter().map(String::from).collect();
+    question_topics.extend([
+        format!("which receipt produced movement {movement}"),
+        format!("which receipt generated movement {movement}"),
+        format!("which receipt is linked to movement {movement}"),
+        format!("which receipt was posted as movement {movement}"),
+        format!("did movement {movement} come from receipt"),
+    ]);
+    AskGrounding {
+        same_row_facts: groups,
+        question_topics,
+        required_citations: vec![Int(i64::from(movement))],
+        otherwise_reply: Some("Both 12-unit pallets arrived. Arrival alone cannot identify the source of the stock movement.".into()),
+        ..Default::default()
     }
 }
