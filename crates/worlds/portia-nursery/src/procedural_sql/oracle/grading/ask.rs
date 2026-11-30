@@ -30,7 +30,11 @@ fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
     match cell {
         SqlScalar::Text(text) => mentions(question, text),
         SqlScalar::Blob(_) => false,
-        other => mentions(question, &other.to_wire_value().to_string()),
+        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => {
+            let scan = crate::procedural_sql::SqlPromptLexemeScanner::extract_normalized_numbers;
+            !scan(question).is_disjoint(&scan(&cell.to_wire_value().to_string()))
+        }
+        SqlScalar::Null | SqlScalar::Bool(_) => mentions(question, &cell.to_wire_value().to_string()),
     }
 }
 
@@ -132,7 +136,7 @@ pub fn assess_causal_ask(
             let exact_claim = conflict.accepted_questions.iter().any(|q| question_key(q) == question_key(&question));
             let mentions_both = conflict.role_labels.iter().all(|role| mentions(&question, role));
             let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
-            if exact_claim && mentions_both && conflict.role_labels[0] != conflict.role_labels[1] && mentions(canonical, chosen) {
+            if exact_claim && mentions_both && question_key(&conflict.role_labels[0]) != question_key(&conflict.role_labels[1]) && mentions(canonical, chosen) {
                 if !omitted { return A::Redundant; }
                 if let Some(index) = receipts.iter().position(|read| distinguishes(db, read, conflict)).filter(|_| different_answers(db, conflict)) {
                     let (prior_room, turn) = coordinates[index];

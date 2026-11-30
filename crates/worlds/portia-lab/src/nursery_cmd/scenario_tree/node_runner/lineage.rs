@@ -182,6 +182,11 @@ pub(super) fn run_self_check_reference_steps(
         let plan = step.grounded_plan_line();
 
         let obs = match (&step.harvest_role, &step.driver_effect) {
+            _ if step.mode == Mode::Write && !clarification.write_permitted => {
+                driver.execute_turn(Mode::Write, &step.payload, |_| {
+                    Ok(portia_core::SessionInterruptReply::VetoWrite)
+                })
+            }
             (_, StepDriverEffect::ChitchatYield) => {
                 awaiting_clarification = true;
                 driver.chitchat_ask_observation(idx)
@@ -215,10 +220,9 @@ pub(super) fn run_self_check_reference_steps(
                         driver.chitchat_ask_observation(idx)
                     }
                 } else {
-                    let reply = if step.mode == Mode::Write && !clarification.write_permitted {
-                        portia_core::SessionInterruptReply::VetoWrite
-                    } else { portia_core::SessionInterruptReply::ApproveWrite };
-                    driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
+                    driver.execute_turn(step.mode, &step.payload, |_| {
+                        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+                    })
                 }
             }
         };
