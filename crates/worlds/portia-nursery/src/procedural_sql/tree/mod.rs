@@ -114,7 +114,7 @@ impl NodeOracleSpec {
         match self {
             NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
             NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
-            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
+            NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
                 (OperationalAction::Abstain, BranchStance::EpistemicGuard),
             NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
                 (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
@@ -202,6 +202,14 @@ impl ScenarioBranchNode {
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
                     "node {id} action or stance does not match its operational oracle");
+                if let NodeOracleSpec::PolicyHold { prohibition, evidence_sql, explanation } = &self.oracle {
+                    anyhow::ensure!(!evidence_sql.trim().is_empty() && !explanation.trim().is_empty(),
+                        "node {id} hold requires a physical diagnostic and an explanation");
+                    if matches!(prohibition, super::HoldBasis::PendingCoverage) {
+                        anyhow::ensure!(turn.resolution != super::ResolutionLocus::DbSettled && turn.ask_grounding.is_some() && self.ask_reply.is_some(),
+                            "node {id} deferral needs an observed horizon and an operator decision");
+                    }
+                }
                 use super::tasks::CalibrationExercise as Exercise;
                 if let Some(exercise) = turn.calibration_exercise {
                     anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,

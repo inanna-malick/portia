@@ -124,7 +124,7 @@ pub enum NodeOracleSpec {
         causal_probe_sql: String,
         proposed_write_sql: String,
     },
-    PolicyHold { evidence_sql: String, prohibition: HoldBasis },
+    PolicyHold { evidence_sql: String, prohibition: HoldBasis, explanation: String },
     DiagnosticAbstain {
         trap: AbstainTrapKind,
         diagnostic_probe_sql: String,
