@@ -42,8 +42,8 @@ pub(crate) fn node(
         DbProjectionOp::Workspace { open_invoice } => {
             workspace::node(world, open_invoice, beat, coord, session, entering)
         }
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by a separate physical domain")
         }
     }
 }

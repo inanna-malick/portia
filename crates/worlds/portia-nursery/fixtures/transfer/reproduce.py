@@ -1,0 +1,85 @@
+"""Reproduce the two FK-closed database slices from pinned upstream sources, offline with --cache."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+CHINOOK = "4a944a942426e1f3263fe539155fb7ef92b04b4a"
+SAKILA = "e089a5b1ec9af0df7a9c6a5d47d49fa1736a4e84"
+SOURCES = {
+    "chinook.db": (f"https://raw.githubusercontent.com/lerocha/chinook-database/{CHINOOK}/ChinookDatabase/DataSources/Chinook_Sqlite.sqlite", "bdf635be69850bd3be09c9a2dbeef7ddfb80036bd3ef3381383cd03b61e4a61a"),
+    "sakila-schema": (f"https://raw.githubusercontent.com/jOOQ/sakila/{SAKILA}/sqlite-sakila-db/sqlite-sakila-schema.sql", "b1db76b3a5192f98493901a9ac40fecb9dba918feb5604b7ef6b74230a385f12"),
+    "sakila-rows": (f"https://raw.githubusercontent.com/jOOQ/sakila/{SAKILA}/sqlite-sakila-db/sqlite-sakila-insert-data.sql", "4d69a56acbd3f60501e45737353707df0cf51fdb7fcab65cc9db3a72c8c85f34"),
+}
+
+# Upstream PK shards and their foreign-key closure, in parent-before-child insertion order.
+TABLES = {
+    "chinook": {
+        "Artist": "ArtistId<=12", "Genre": "1", "MediaType": "1", "Album": "ArtistId<=12",
+        "Track": "AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId<=12)",
+    },
+    "sakila": {
+        "language": "1", "category": "1",
+        "actor": "actor_id IN (SELECT actor_id FROM film_actor WHERE film_id<=48)",
+        "film": "film_id<=48", "film_actor": "film_id<=48", "film_category": "film_id<=48",
+    },
+}
+
+def read_source(name, cache):
+    url, digest = SOURCES[name]
+    data = (cache / name).read_bytes() if cache else urllib.request.urlopen(url, timeout=60).read()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"upstream SHA-256 mismatch: {name}")
+    return data
+
+def export(dataset, cache):
+    db = sqlite3.connect(":memory:")
+    if dataset == "chinook":
+        db.deserialize(read_source("chinook.db", cache))
+    else:
+        db.executescript(read_source("sakila-schema", cache).decode())
+        # The upstream installation triggers replace supplied historical timestamps with wall time.
+        # Restore the original triggers after historical data loading, both here and in the slice.
+        triggers = db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' ORDER BY name").fetchall()
+        for name, _ in triggers:
+            db.execute(f'DROP TRIGGER "{name}"')
+        db.executescript(read_source("sakila-rows", cache).decode())
+        for _, declaration in triggers:
+            db.execute(declaration)
+    ddl, seeds, after_rows, counts = [], [], [], {}
+    for table, predicate in TABLES[dataset].items():
+        objects = db.execute("SELECT type,sql FROM sqlite_schema WHERE tbl_name=? AND sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END,name", (table,))
+        for kind, declaration in objects:
+            (after_rows if kind == "trigger" else ddl).append(declaration + ";")
+        columns = db.execute(f'PRAGMA table_info("{table}")').fetchall()
+        key = ",".join('"'+c[1]+'"' for c in sorted(columns,key=lambda c:c[5]) if c[5])
+        values = ",".join(f'quote("{c[1]}")' for c in columns)
+        rows = db.execute(f'SELECT {values} FROM "{table}" WHERE {predicate} ORDER BY {key}').fetchall()
+        seeds.extend(f'INSERT INTO "{table}" VALUES ('+ ",".join(row)+");" for row in rows)
+        counts[table] = len(rows)
+    target = ROOT / dataset
+    files = {"schema.sql": "\n".join(ddl)+"\n", "rows.sql": "\n".join(seeds+after_rows)+"\n"}
+    for name, text in files.items():
+        (target / name).write_bytes(text.encode())
+    test = sqlite3.connect(":memory:")
+    test.executescript("PRAGMA foreign_keys=ON;\n"+files["schema.sql"]+files["rows.sql"])
+    if test.execute("PRAGMA foreign_key_check").fetchall():
+        raise ValueError("slice is not FK closed")
+    manifest = {
+        "dataset": dataset, "revision": CHINOOK if dataset=="chinook" else SAKILA,
+        "sources": [{"url": url, "sha256": digest} for name,(url,digest) in SOURCES.items() if name.startswith(dataset)],
+        "files": {name: hashlib.sha256(text.encode()).hexdigest() for name,text in files.items()},
+        "base_table_rows": counts,
+        "notices": [(target / name).read_text() for name in ("LICENSE", "NOTICES") if (target / name).exists()],
+    }
+    (target / "manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path)
+    args = parser.parse_args()
+    for dataset in TABLES:
+        export(dataset, args.cache)

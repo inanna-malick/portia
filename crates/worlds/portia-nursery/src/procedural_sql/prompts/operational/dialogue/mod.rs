@@ -55,6 +55,14 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
+    if world.operational().and_then(|w| w.transfer_dataset()).is_some() {
+        ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
+            "the sealed external suite has a fixed English commissioning surface");
+        node.user_prompt = node.canonical_spec.clone().context("missing external commission")?;
+        node.session.channel = channel;
+        node.session.actor.language = lang;
+        return Ok(());
+    }
     if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
         world.operational().map(|m| m.purpose)
     {

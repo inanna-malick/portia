@@ -16,7 +16,7 @@ pub use procedural_sql::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel, evaluate_node_submission,
     open_node_pre_state_backend, reference_submission_from_node, replay_lineage_on_live_driver,
     stratified_world_spec, stratified_world_spec_for_band,
