@@ -393,7 +393,7 @@ pub(super) fn decode_wire_string_field(wire: &str, field: &str) -> Option<String
     val.get(field)?.as_str().map(str::to_owned)
 }
 
-/// Citation rank (`0` = strong string handle / `|n| > 20` / fractional real, `1` = small int `2..=20`).
+/// Prefer distinctive handles and measurements, followed by small counts and common flags.
 fn scalar_citation_rank(
     val: &SqlScalar,
     mentioned_numbers: &BTreeSet<String>,
@@ -403,8 +403,10 @@ fn scalar_citation_rank(
     match val {
         SqlScalar::Int(n) => {
             let abs = n.unsigned_abs();
-            if abs < 2 || !mentioned_numbers.contains(&n.to_string()) {
+            if !mentioned_numbers.contains(&n.to_string()) {
                 None
+            } else if abs < 2 {
+                Some(2)
             } else if abs > 20 {
                 Some(0)
             } else {
@@ -412,8 +414,10 @@ fn scalar_citation_rank(
             }
         }
         SqlScalar::UInt(u) => {
-            if *u < 2 || !mentioned_numbers.contains(&u.to_string()) {
+            if !mentioned_numbers.contains(&u.to_string()) {
                 None
+            } else if *u < 2 {
+                Some(2)
             } else if *u > 20 {
                 Some(0)
             } else {
@@ -423,11 +427,11 @@ fn scalar_citation_rank(
         SqlScalar::Real(r) => {
             let f = r.get();
             if !f.is_finite()
-                || f == 0.0
-                || f.abs() == 1.0
                 || !mentioned_numbers.contains(format!("{f}").trim_end_matches(".0"))
             {
                 None
+            } else if f == 0.0 || f.abs() == 1.0 {
+                Some(2)
             } else if f.fract() != 0.0 || f.abs() > 20.0 {
                 Some(0)
             } else {
@@ -446,7 +450,9 @@ fn scalar_citation_rank(
             };
             matched.then_some(0)
         }
-        SqlScalar::Null | SqlScalar::Bool(_) | SqlScalar::Blob(_) => None,
+        SqlScalar::Null => mentioned_words.contains("null").then_some(2),
+        SqlScalar::Bool(value) => mentioned_words.contains(if *value { "true" } else { "false" }).then_some(2),
+        SqlScalar::Blob(_) => None,
     }
 }
 
