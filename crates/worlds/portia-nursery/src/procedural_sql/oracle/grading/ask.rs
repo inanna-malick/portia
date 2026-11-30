@@ -245,7 +245,8 @@ pub(super) fn assess_with_receipts(
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
         let provenance = scenario.arc == crate::procedural_sql::ArcTemplate::PalletReconciliation
-            && scenario.resolution == ResolutionLocus::OffDbLinkingWitness && asks_receipt_provenance(rule, &question);
+            && matches!(scenario.resolution, ResolutionLocus::OffDbLinkingWitness | ResolutionLocus::EvidenceStraddlesTarget)
+            && asks_receipt_provenance(rule, &question);
         if (accepted || provenance) && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
             return A::Required;
         }
