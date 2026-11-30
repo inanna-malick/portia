@@ -76,7 +76,7 @@ pub fn apply_operational_node_overlay(
         .scenario
         .as_ref()
         .context("operational scenario missing")?;
-    let reply = replies::answer(model, turn.beat, lang);
+    let reply = replies::answer(model, turn.beat, lang, &node.operator_policy);
     let clarify = if turn.resolution == ResolutionLocus::DbSettled {
         None
     } else {

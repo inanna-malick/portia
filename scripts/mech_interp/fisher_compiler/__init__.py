@@ -54,9 +54,6 @@ from .capture import (
     _is_post_think_capture,
     _is_valid_sha256_hex,
     _reject_explicit_non_sql_v2_domain,
-    _resolve_final_norm_scale,
-    _resolve_rmsnorm_convention_and_eps,
-    _scale_raw_norm_weight,
     _try_peek_sql_circuit_plan,
     _unwrap_sql_circuit_plan,
     _verify_preloaded_bundle_provenance,
@@ -66,6 +63,9 @@ from .capture import (
     segment_capture_trajectories,
 )
 from .prosthetics import (
+    _resolve_final_norm_scale,
+    _resolve_rmsnorm_convention_and_eps,
+    _scale_raw_norm_weight,
     build_world_midpoint_pair_gram,
     collect_pure_bank_guard_negatives,
     compile_orient_unblending_clutches,
@@ -98,10 +98,9 @@ from .ribbon import (
     compile_l15_to_l22_ribbon_from_captures,
     compile_submerged_gqa_habit_eyelid_from_captures,
 )
-from .router import _SolveGeometry, _SolveRouter
+from .router import _SolveGeometry, _SolveRouter, _orient_fit_indices
 from .subcones import (
     _fit_residual_median,
-    _orient_fit_indices,
     _residual_scales,
     _solve_two_factor_span_diode,
     _split_subcones_centered_outliers,

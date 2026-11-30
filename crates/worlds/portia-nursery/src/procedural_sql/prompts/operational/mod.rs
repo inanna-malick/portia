@@ -99,8 +99,23 @@ pub fn render_operational_request(
         .canonical_spec
         .clone()
         .unwrap_or_else(|| node.user_prompt.clone());
-    if !ipc && lang == ScenarioLanguage::English {
-        user_prompt.clone_from(&canonical_spec);
+    let mut canonical_surface = false;
+    if lang == ScenarioLanguage::English {
+        let variant = governance::english_request(model, turn.beat)
+            .or_else(|| accounts::english_request(model, turn.beat))
+            .or_else(|| cohorts::english_request(model, turn.beat))
+            .or_else(|| shipping::english_request(model, turn.beat));
+        if let Some(variant) = variant {
+            user_prompt = variant;
+        } else if !ipc {
+            user_prompt.clone_from(&canonical_spec);
+            canonical_surface = true;
+        }
+    }
+    if !canonical_surface && matches!(projection, DbProjectionOp::Rollup { .. })
+        && turn.beat == StoryBeat::Complication && model.state.disturbances.linked_history
+    {
+        governance::append_audit_request(&mut user_prompt, lang, model.state.disturbances.nullable_facet);
     }
     if !ipc && flavor == OperationalPromptFlavor::ShiftHandoff {
         let opener = say!(lang; "One last thing before I hand over.", "交班前我再确认一件事。", "Antes de pasar el relevo, me queda una cosa.", "引き継ぎ前にもう一点お願いします。", "Перед сдачей смены ещё один вопрос.", "Vor der Übergabe hätte ich noch eine Bitte.", "Avant de passer le relais, encore une chose.", "Sebelum serah terima, ada satu hal lagi.");

@@ -64,3 +64,16 @@ pub(super) fn billing(
             "Untuk tiap kemungkinan golongan tarif, hitung kredit Sabtu pelanggan itu dalam sen berdasarkan koreksi yang tercatat sampai dengan Senin."),
     }
 }
+
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+    let DbProjectionOp::Billing { retained_history } = model.state.projection else { return None };
+    if (model.seed >> 8) % 2 == 0 { return None }
+    let b = domains::billing::names(model);
+    let (name, unit, customer) = (b.focal, b.unit, b.customer);
+    Some(match beat {
+        StoryBeat::Opening => format!("I'm checking Saturday's bill for {name}. For October 31, what quantity of {unit}s was billed, and how many cents were charged in total?"),
+        StoryBeat::Complication => format!("I want to compare Saturday's pricing at two points in time. Which tier covered that {customer} on Saturday? Show its unit price as known when the invoice went out, alongside the price on record by Monday, November 2."),
+        StoryBeat::Resolution if retained_history => format!("Apply Monday's pricing correction on paper to all of that {customer}'s Saturday bills. What credit, in cents, does that come to?"),
+        StoryBeat::Resolution => format!("What would that {customer}'s Saturday credit come to under each possible tier? Give the amounts in cents using the corrections on record by Monday."),
+    })
+}
