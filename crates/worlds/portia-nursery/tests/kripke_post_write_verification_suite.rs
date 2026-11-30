@@ -10,30 +10,11 @@ use proptest::prelude::*;
 
 mod fixtures;
 
-fn build_world_and_room(
-    topology: RelationalTopology,
-    pk: PkStorageKind,
-    seed: u64,
-    task: BranchTaskKind,
-) -> (ProceduralSqlWorld, ScenarioBranchNode) {
-    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        4,
-        3,
-        12,
-        1,
-        pk,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        topology,
-        seed,
-    ));
-    let name = match &task {
-        BranchTaskKind::CommitDml { op, .. } => format!("kripke_{}",op.slug()),
-        _ => unreachable!("post-write fixture requires DML"),
-    };
-    let node = fixtures::room(&name,&task);
-    (world, node)
+fn write_room(op: DmlOperationKind) -> (ProceduralSqlWorld, ScenarioBranchNode) {
+    let name = format!("kripke_{}", op.slug());
+    let captured = fixtures::rooms(&name);
+    let node = fixtures::room(&name, &BranchTaskKind::CommitDml {op,approval:WriteApprovalPolicy::Approve});
+    (captured.world, node)
 }
 
 fn grade_trace(
@@ -55,15 +36,7 @@ fn grade_trace(
 
 #[test]
 fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltered_count_even_with_empty_result_rows() {
-    let (world, node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        101,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::UnreferencedDelete,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, node) = write_room(DmlOperationKind::UnreferencedDelete);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&node)
@@ -107,15 +80,7 @@ fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltere
 
 #[test]
 fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_column() {
-    let (world, upd_node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        102,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, upd_node) = write_room(DmlOperationKind::SingleKeyUpdate);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(upd_steps), ..
     } = reference_submission_from_node(&upd_node)
@@ -158,15 +123,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
     );
 
     // 3. Post-`INSERT` checking wrong key downgrades with `MissingVerification`:
-    let (ins_world, ins_node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        103,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::Insert,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (ins_world, ins_node) = write_room(DmlOperationKind::Insert);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(mut ins_steps),
         ..
@@ -191,15 +148,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
 
 #[test]
 fn grounded_rows_rejects_unobserved_db_and_trigger_columns_while_allowing_wire_and_committed_literals() {
-    let (world, node) = build_world_and_room(
-        RelationalTopology::SoftDeleteAndAuditTrail,
-        PkStorageKind::SingleIntegerPk,
-        104,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SoftArchive,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, node) = write_room(DmlOperationKind::SoftArchive);
     let audit = world.audit().unwrap();
     let target_row = &world.primary_rows[&audit.archive_target];
     let PrimaryKeyValue::Single(target_id) = target_row.key else {
@@ -311,15 +260,7 @@ proptest! {
             Just(DmlOperationKind::UnreferencedDelete),
         ],
     ) {
-        let (world, node) = build_world_and_room(
-            RelationalTopology::ParentChildOneToMany,
-            PkStorageKind::SingleIntegerPk,
-            match op { DmlOperationKind::Insert => 103, DmlOperationKind::SingleKeyUpdate => 102, DmlOperationKind::UnreferencedDelete => 101, _ => unreachable!() },
-            BranchTaskKind::CommitDml {
-                op,
-                approval: WriteApprovalPolicy::Approve,
-            },
-        );
+        let (world, node) = write_room(op);
         let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(&node) else {
             unreachable!()
         };

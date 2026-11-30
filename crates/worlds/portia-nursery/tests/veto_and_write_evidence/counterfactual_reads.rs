@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1_stems() {
+fn two_hop_lookup_hides_parent_pk_and_junction_verification_grounds_multiple_rows() {
     // 1. `TwoHopLookup` identifies `BASELINE_ALPHA` via `handle` (never leaking `key` or `group_val`)
     //    and downgrades 1-table answers to `Cleared(MissingIdealRead)` while rejecting 0-read answers.
     let floor = write_evidence_fixture();

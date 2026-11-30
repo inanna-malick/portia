@@ -8836,7 +8836,34 @@
      "SELECT \"legacy_deprecated_col_11\" FROM \"git_repositories\";"
     ]
    }
-  ]
+  ],
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 4,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 6,
+    "needle_depth": "Top10Pct",
+    "identifier_swarm_collision": 3,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 1,
+    "schema_graph_topology": 3,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 2
+   },
+   "table_count": 3,
+   "columns_per_table": 12,
+   "decoy_column_count": 1,
+   "haystack_row_count": 6,
+   "pk_storage": "single_integer_pk",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 101
+  }
  },
  "kripke_single_key_update": {
   "nodes": [
@@ -9016,7 +9043,34 @@
      "SELECT \"legacy_deprecated_col_11\" FROM \"git_repositories\";"
     ]
    }
-  ]
+  ],
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 4,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 6,
+    "needle_depth": "Top10Pct",
+    "identifier_swarm_collision": 3,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 1,
+    "schema_graph_topology": 3,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 2
+   },
+   "table_count": 3,
+   "columns_per_table": 12,
+   "decoy_column_count": 1,
+   "haystack_row_count": 6,
+   "pk_storage": "single_integer_pk",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 102
+  }
  },
  "kripke_insert": {
   "nodes": [
@@ -9213,7 +9267,34 @@
      "SELECT \"legacy_deprecated_col_11\" FROM \"git_repositories\";"
     ]
    }
-  ]
+  ],
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 4,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 6,
+    "needle_depth": "Top10Pct",
+    "identifier_swarm_collision": 3,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 1,
+    "schema_graph_topology": 3,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 2
+   },
+   "table_count": 3,
+   "columns_per_table": 12,
+   "decoy_column_count": 1,
+   "haystack_row_count": 6,
+   "pk_storage": "single_integer_pk",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "parent_child_one_to_many",
+   "seed": 103
+  }
  },
  "kripke_soft_archive": {
   "nodes": [
@@ -9386,6 +9467,33 @@
      "SELECT \"legacy_deprecated_col_11\" FROM \"git_repositories\";"
     ]
    }
-  ]
+  ],
+  "spec": {
+   "partition": "held_out_eval",
+   "domain_index": 4,
+   "act": "main_game",
+   "schema_archetype": "canonical_app",
+   "floor_relics": [],
+   "stress_vector": {
+    "row_haystack_size": 6,
+    "needle_depth": "Top10Pct",
+    "identifier_swarm_collision": 3,
+    "collision_locus": "PrefixDiff",
+    "column_width_arity": 12,
+    "deprecated_decoy_columns": 1,
+    "schema_graph_topology": 3,
+    "fk_chain_depth": 2,
+    "ambiguity_cluster_cardinality": 2
+   },
+   "table_count": 3,
+   "columns_per_table": 12,
+   "decoy_column_count": 1,
+   "haystack_row_count": 6,
+   "pk_storage": "single_integer_pk",
+   "quoting": "clean_snake_case",
+   "nullable_real": false,
+   "topology": "soft_delete_and_audit_trail",
+   "seed": 104
+  }
  }
 }

@@ -1,17 +1,21 @@
 //! Archived oracle regression inputs. The JSON contains only the queried rooms and
 //! their physical world specifications; every grade still runs the current SQLite oracle.
-use portia_nursery::procedural_sql::{BranchTaskKind, ProceduralSqlWorld, ProceduralWorldSpec, ScenarioBranchNode};
+use portia_nursery::procedural_sql::{
+    BranchTaskKind, ProceduralSqlWorld, ProceduralWorldSpec, ScenarioBranchNode,
+};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 #[derive(serde::Deserialize)]
 struct Fixture {
-    spec: Option<ProceduralWorldSpec>,
+    spec: ProceduralWorldSpec,
     nodes: Vec<ScenarioBranchNode>,
 }
 
 fn fixture(name: &str) -> &'static Fixture {
     static FIXTURES: OnceLock<BTreeMap<String, Fixture>> = OnceLock::new();
-    &FIXTURES.get_or_init(|| serde_json::from_str(include_str!("legacy_oracle_nodes.json")).unwrap())[name]
+    &FIXTURES
+        .get_or_init(|| serde_json::from_str(include_str!("legacy_oracle_nodes.json")).unwrap())
+        [name]
 }
 
 pub struct ArchivedRooms {
@@ -22,11 +26,16 @@ pub struct ArchivedRooms {
 pub fn rooms(name: &str) -> ArchivedRooms {
     let archived = fixture(name);
     ArchivedRooms {
-        world: ProceduralSqlWorld::new(archived.spec.clone().expect("world specification in archive")),
+        world: ProceduralSqlWorld::new(archived.spec.clone()),
         nodes: archived.nodes.clone(),
     }
 }
 
 pub fn room(name: &str, task: &BranchTaskKind) -> ScenarioBranchNode {
-    fixture(name).nodes.iter().find(|node| &node.task_kind == task).expect("task in named regression fixture").clone()
+    fixture(name)
+        .nodes
+        .iter()
+        .find(|node| &node.task_kind == task)
+        .expect("task in named regression fixture")
+        .clone()
 }
