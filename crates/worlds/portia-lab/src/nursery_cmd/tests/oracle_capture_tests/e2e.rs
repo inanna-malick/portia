@@ -107,6 +107,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     }
     let spans = raw_cap["operational_tape"]["spans"].as_array().unwrap();
     let prefixes = raw_cap["operational_tape"]["prefixes"].as_array().unwrap();
+    assert_eq!(raw_cap["operational_tape"]["schema_version"], 2);
     let mut history_span_count = 0;
     let replies = raw_cap["operational_tape"]["driver_replies"].as_object().unwrap();
     let mut observed_replies = std::collections::BTreeSet::new();
@@ -115,6 +116,9 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     for decision in raw_cap["oracle_decisions"].as_array().unwrap() {
         let tape = &decision["tape"];
         assert_eq!(decision["language"], "en");
+        assert_eq!(tape["entry_prompt_turn"].as_u64().unwrap() == 0, decision["entry"] == "cold");
+        assert_eq!(tape["entry_prompt_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(tape["history_sha256"].as_str().unwrap().len(), 64);
         if let Some(reply) = tape["driver_reply"].as_object() {
             use sha2::{Digest, Sha256};
             let digest = reply["wire_sha256"].as_str().unwrap();

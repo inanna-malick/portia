@@ -23,7 +23,9 @@ pub(in crate::nursery_cmd) struct CaptureTrajectory {
     world_id: u32,
     episode_index: usize,
     tree_id: String,
-    trajectory_id: String,
+    pub(super) trajectory_id: String,
+    pub(super) entry_prompt_sha256: String,
+    pub(super) entry_prompt_turn: usize,
     node_id: usize,
     entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
@@ -61,6 +63,7 @@ impl CaptureTrajectory {
         tree: &ScenarioBranchTree,
         node: &ScenarioBranchNode,
         variant: CalibrationTrajectoryVariant,
+        entry_prompt_turn: usize,
     ) -> anyhow::Result<Self> {
         let projection = tree.world.causal_state().copied().map(|world| world.projection);
         let world_id = world_fold(tree)?;
@@ -130,6 +133,8 @@ impl CaptureTrajectory {
             episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
             trajectory_id: identity(&physical)?,
+            entry_prompt_sha256: format!("{:x}", Sha256::digest(portia_runtime::format_user_prompt_envelope(&node.user_prompt))),
+            entry_prompt_turn,
             node_id: node.node_id(),
             entry,
             variant,
@@ -194,7 +199,7 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     expected_mode: Mode,
     model_agrees: Option<bool>,
     generated_plan_line: String,
-    post_think: Option<CalibrationThinkingTrace>,
+    pub(super) post_think: Option<CalibrationThinkingTrace>,
 }
 
 /// An oracle-forced SQL follow-up, including its worker-acknowledged token and mount boundaries.
@@ -266,7 +271,7 @@ impl DecisionEvidence {
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
         let TeacherDecision { trajectory, reference_step: step, warranted, observations, bindings } = source;
-        let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted)).transpose()?;
+        let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted, trajectory, step)).transpose()?;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);

@@ -527,6 +527,9 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     let emitted = cap1.post_think.as_ref().unwrap().model_emission.as_ref().unwrap();
     assert_eq!(emitted.text, "Verbose multi-table analysis without closing tag");
     assert_eq!(emitted.token_ids, vec![501; 8]);
+    let [lo, hi] = emitted.span_tokens.expect("sampled worker range");
+    assert!(lo > 0 && hi < cap1.spans[0].token_ids.len());
+    assert_eq!(&cap1.spans[0].token_ids[lo..hi], &emitted.token_ids);
     assert_eq!(
         cap1.generated_plan_line,
         "Verbose multi-table analysis without closing tag\n"
