@@ -1057,6 +1057,23 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
         let verdict = evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(sql));
         assert!(verdict.is_pass(), "{sql}: {verdict:?}");
     }
+    // This aggregate is not one of the registered queries. Prove its selected
+    // contributions against physical member keys on the base and mutated database.
+    let partial = format!("SELECT SUM(CASE WHEN a.{key} != (SELECT MIN({key}) FROM {table}) THEN ABS(a.{metric}) ELSE 0 END) / COUNT(*) FROM {table} a");
+    let partial_result = query_sqlite_relation(&db, &partial).unwrap().rows[0][0].to_wire_value().as_i64().unwrap();
+    assert!(partial_result > 1 && partial_result < point, "{partial_result} versus {point}");
+    assert_ne!(Some(partial_result), query_sqlite_relation(&db, &coarse).unwrap().rows[0][0].to_wire_value().as_i64());
+    let verdict = evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&partial));
+    assert!(verdict.is_pass(), "{verdict:?}");
+    for invalid in [
+        format!("SELECT {partial_result} FROM {table} LIMIT 1"),
+        partial.replace("ABS(a.", "1 + ABS(a."),
+        partial.replace("COUNT(*)", &format!("COUNT(CASE WHEN a.{key} != (SELECT MIN({key}) FROM {table}) THEN 1 END)")),
+        format!("{partial} CROSS JOIN (SELECT 1 UNION ALL SELECT 2) twin"),
+    ] {
+        let verdict = evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&invalid));
+        assert!(!verdict.is_pass(), "{invalid}: {verdict:?}");
+    }
     let fake_member = format!("SELECT {key}, ABS({metric})+1, 1 FROM {table} LIMIT 1");
     assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&fake_member)).is_pass());
     let guessed = format!("SELECT 0 FROM {table} LIMIT 1");
