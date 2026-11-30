@@ -4,6 +4,8 @@
 
 ---
 
+Signed two-day audience enrollments used different questions across channels. `prompts/operational/archived_audience.rs` reconstructs the historical commissioning text in its original language to distinguish support for a claim from actual attendance. A historical claim can be answered with its live, sharp two-day bounds and independently reviewed prose.
+
 For a two-day distinct-population bound, `oracle/grading/evidence/relations/population.rs` authenticates separate maximum and sum reads over the declared dated relation and the applicable roster basis and cardinality.
 
 A released dispatch covered-slice directive can bind a strict event-clock cutoff in the final SQL to its authenticated pre-Ask carrier-frontier cell. `oracle/grading/kripke/fiber/covered_slice.rs` proves the source and runs the same operand against each SQLite mutant.

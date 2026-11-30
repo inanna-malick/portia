@@ -90,7 +90,10 @@ impl ClientVisibleSession {
             prior_conversation,
             current_room,
             verified_outcome,
-            answer_bounds: super::BoundedAnswerEvidence::for_node(node),
+            answer_bounds: super::BoundedAnswerEvidence::for_node(node).or_else(|| {
+                if turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) { return None; }
+                super::BoundedAnswerEvidence::for_archived_claim(world, node)
+            }),
             mentioned_observed_rows,
         })
     }

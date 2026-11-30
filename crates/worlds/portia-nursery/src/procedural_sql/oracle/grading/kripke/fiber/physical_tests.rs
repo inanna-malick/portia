@@ -530,3 +530,109 @@ fn missing_billing_history_allows_the_retained_tier_and_start_date_after_the_dir
     let other_account = current.replace(&names.focal, &format!("Peer {}", names.focal));
     expect(&tree, 1, true, &[&other_account], false);
 }
+
+#[test]
+fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_another_floor() {
+    use crate::procedural_sql::{
+        BoundedAnswerEvidence, BoundedQuestion, BranchTreeConfig, ScenarioLanguage,
+    };
+    let authored = |episode, channel| {
+        BranchTreeConfig {
+            seed: 254679215116566,
+            episode_index: episode,
+            channel,
+            ..Default::default()
+        }
+        .materialize()
+    };
+    // Restore the actual signed commission independently of the current public renderer.
+    let original = "Can we claim at least 100 distinct testers for that trial?";
+    let mut t = authored(21, InteractionChannel::HumanColleague);
+    t.nodes[2].canonical_spec = Some(original.to_owned());
+    t.nodes[2].user_prompt = original.to_owned();
+    let n = &t.nodes[2];
+    let amounts = &n.scenario.as_ref().unwrap().evidence_sql[2];
+    let bounds = format!("SELECT * FROM ({})", amounts.trim_end_matches(';'));
+    expect(&t, 2, false, &[&bounds], true);
+    expect(&t, 2, true, &[reference(&t, 2)], true); // operator revised the target to 75
+    expect(&t, 2, false, &[reference(&t, 2)], false); // daily counts alone cannot prove the 100 claim
+    for projection in ["0", "1", "80", "80,160", "80,92", "160,160"] {
+        expect(
+            &t,
+            2,
+            false,
+            &[&format!(
+                "SELECT {projection} FROM ({})",
+                amounts.trim_end_matches(';')
+            )],
+            false,
+        );
+    }
+    // On physical worlds entirely below or above 100, the same SQL must return the
+    // actual endpoints. The claim then has a definite negative or affirmative answer.
+    let names = crate::procedural_sql::schema::causal::domains::audience::names(t.world.operational().unwrap());
+    let [days, _, count] = names.totals;
+    let [_, trial, _] = names.window;
+    for daily in [35, 120] {
+        let mut settled = t.clone();
+        let turn = settled.nodes[2].scenario.as_mut().unwrap();
+        turn.before_turn_sql.push(format!("UPDATE {days} SET {count}={daily} WHERE {trial}={}", names.key+1));
+        turn.bound = Some(crate::procedural_sql::SharpBoundSpec::ClosedInterval {
+            lo: daily.into(), hi: (2*daily).into(), law: crate::procedural_sql::AlgebraicBoundLaw::EligiblePopulation,
+        });
+        expect(&settled, 2, false, &[&bounds], true);
+        let fake = format!("SELECT {daily},{} FROM ({})", 2*daily, amounts.trim_end_matches(';'));
+        expect(&settled, 2, false, &[&fake], false);
+    }
+
+    // A different numeric surface can ask for the underlying event even on this physical world.
+    let mut different = t.clone();
+    different.nodes[2].user_prompt =
+        "Did the two-day trial actually reach 100 distinct testers?".into();
+    expect(&different, 2, false, &[&bounds], false);
+    let cap = authored(15, InteractionChannel::HumanColleague);
+    assert!(BoundedAnswerEvidence::for_archived_claim(&cap.world, &cap.nodes[2]).is_none());
+    expect(&cap, 2, false, &[reference(&cap, 2)], true); // threshold is physically false on this roster
+    expect(
+        &cap,
+        2,
+        false,
+        &["SELECT 1 FROM trial_windows LIMIT 1"],
+        false,
+    );
+    let complication = &t.nodes[1].scenario.as_ref().unwrap().evidence_sql[2];
+    expect(&t, 1, false, &[complication], false); // requested uncertain cardinality still calls for a decision
+    // These verbatim commissions are independent fixtures from the signed audience banks.
+    for (episode, channel, lang, prompt, is_claim) in [
+        (21, InteractionChannel::SubagentIpc, ScenarioLanguage::English,
+         "Can we claim that at least 100 distinct people took part over that period?", true),
+        (45, InteractionChannel::HumanColleague, ScenarioLanguage::English,
+         "Would it be accurate to say that trial reached at least 100 different testers over the two days?", true),
+        (21, InteractionChannel::HumanColleague, ScenarioLanguage::German,
+         "Können wir für diesen Zeitraum von mindestens 100 verschiedenen Teilnehmenden sprechen?", true),
+        (45, InteractionChannel::HumanColleague, ScenarioLanguage::Spanish,
+         "¿Podemos afirmar que en ese período participaron al menos 100 personas distintas?", true),
+        (69, InteractionChannel::HumanColleague, ScenarioLanguage::French,
+         "Peut-on affirmer qu’au moins 100 personnes différentes ont participé sur cette période ?", true),
+        (45, InteractionChannel::SubagentIpc, ScenarioLanguage::English,
+         "Assess whether the two-day trial reached at least 100 distinct testers.", false),
+        // Same historical canonical, but a different request to determine actual attendance.
+        (21, InteractionChannel::HumanColleague, ScenarioLanguage::English,
+         "Did the two-day trial reach at least 100 distinct testers?", false),
+    ] {
+        let mut base = authored(episode, channel);
+        let n = &mut base.nodes[2];
+        n.canonical_spec = Some(original.to_owned());
+        n.session.actor.language = lang;
+        n.user_prompt = prompt.to_owned();
+        assert_eq!(BoundedAnswerEvidence::for_archived_claim(&base.world, n).is_some_and(|b|
+            matches!(b.question, BoundedQuestion::ClaimJustification { target: 100, .. })), is_claim, "{prompt}");
+        let archived_bound = n.scenario.as_ref().unwrap().evidence_sql[2].clone();
+        expect(&base, 2, false, &[&archived_bound], is_claim);
+        if !is_claim { expect(&base, 2, true, &[reference(&base, 2)], true); }
+    }
+    // A new canonical commission cannot inherit the archived exception by reusing its display.
+    let mut new = t.clone();
+    new.nodes[2].canonical_spec = Some("Did that trial reach at least 100 distinct testers across the two days?".into());
+    expect(&new, 2, false, &[&bounds], false);
+}
