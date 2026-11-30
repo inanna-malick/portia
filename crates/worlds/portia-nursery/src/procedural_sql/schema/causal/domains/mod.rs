@@ -5,6 +5,8 @@ pub(crate) mod jobs;
 pub(crate) mod audience;
 pub(crate) mod rollup;
 pub(crate) mod workspace;
+mod witnesses;
+pub(crate) use witnesses::verify_witnesses;
 
 pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
     let partition = match world.partition {
@@ -45,5 +47,7 @@ pub(crate) fn domain_slug(world:&OperationalSqlWorld)->String {
         DbProjectionOp::Workspace {..}=>workspace::names(world).account[0],
         DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..}=>unreachable!("handled by tracer domains"),
     };
-    format!("{family}_{}",world.seed)
+    let (base,_) = dimensions(world);
+    let site = if matches!(world.state.projection,DbProjectionOp::CohortRollup{..}) {base+1} else {base};
+    format!("{family}_{site}")
 }
