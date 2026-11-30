@@ -49,6 +49,7 @@ enum PendingNodeRubric {
         prepared: Box<PreparedRubricCheck>,
         old_rubric: Option<RubricRecord>,
         use_official: bool,
+        structural_spec_replay: bool,
     },
 }
 
@@ -214,6 +215,8 @@ pub fn regrade_report_with_bank(
                         prepared: Box::new(prepared),
                         old_rubric: rec.prose_rubric.clone(),
                         use_official: !report.self_check && judge_ungraded && !has_matching_v4,
+                        structural_spec_replay: !judge_ungraded && !rec.spec_reviews.is_empty()
+                            && rec.prose_rubric.as_ref().is_some_and(RubricRecord::is_structural),
                     }
                 }
             };
@@ -234,9 +237,10 @@ pub fn regrade_report_with_bank(
                             prepared,
                             old_rubric,
                             use_official,
+                            structural_spec_replay,
                         } => {
                             let (v, rec) = tokio::task::spawn_blocking(move || {
-                                let mode = if self_check {
+                                let mode = if self_check || structural_spec_replay {
                                     GradingMode::Structural
                                 } else if use_official {
                                     GradingMode::Official

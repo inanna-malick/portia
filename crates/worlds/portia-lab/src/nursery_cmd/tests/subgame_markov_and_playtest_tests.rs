@@ -659,6 +659,11 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         assert_eq!(report.overall.needs_review, 1);
     }
     assert_eq!(run.episodes[0].nodes[0].spec_reviews, regraded.episodes[0].nodes[0].spec_reviews);
+    let mut simulated_structural_worker_report = run;
+    simulated_structural_worker_report.self_check = false;
+    let offline = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(simulated_structural_worker_report, &bank).unwrap();
+    assert_eq!(offline.episodes[0].nodes[0].verdict, NodeEvalVerdict::NeedsReview);
+    assert!(offline.episodes[0].nodes[1].lineage.unbroken());
 }
 
 #[test]
@@ -702,6 +707,7 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     node.ask_reply = Some("Use the target metric.".into());
     node.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Distinct);
     node.stance = BranchStance::AnalyticalRead;
+    node.session.access_mode = portia_nursery::procedural_sql::SessionAccessMode::ReadOnly;
     let selected = format!("SELECT \"{metric}\" AS choice FROM \"{table}\";");
     node.oracle = NodeOracleSpec::ReadQuery { reference_sql: selected.clone(), ordered: false, required_tables: vec![table.clone()] };
     node.reference_steps.truncate(3);
@@ -733,4 +739,42 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
     node.user_prompt = "Use the target metric.".into();
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Redundant);
+
+    let run = |candidate: &portia_nursery::procedural_sql::ScenarioBranchNode| {
+        let mut bank = candidate_bank.clone();
+        bank.trees[0].nodes = vec![candidate.clone()];
+        run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            loaded_bank: Some(bank), self_check: true, ..Default::default()
+        }).unwrap()
+    };
+    let redundant = run(&node);
+    assert!(redundant.episodes[0].nodes[0].verdict.is_cleared());
+    assert_eq!(redundant.overall.flagged_spec_defects, 0);
+    node.reference_steps.remove(3);
+    let direct = run(&node);
+    assert!(direct.episodes[0].nodes[0].verdict.is_perfect());
+    assert_eq!(direct.overall.flagged_spec_defects, 0);
+
+    let mut scenario = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::HumanIntentChoice);
+    let observed_value = portia_nursery::procedural_sql::query_sqlite_relation(driver.backend(),
+        &format!("SELECT \"{pk}\" FROM \"{table}\" ORDER BY \"{pk}\" LIMIT 1")).unwrap().rows[0][0].clone();
+    scenario.ask_grounding = Some(AskGrounding {
+        facts: vec![portia_nursery::procedural_sql::AskObservedFact { table: table.clone(), column: pk.clone(), value: observed_value }],
+        question_topics: vec!["record number".into(), "target metric".into()],
+        otherwise_reply: Some("The records have arrived. Which value are you asking about?".into()),
+        ..Default::default()
+    });
+    node.scenario = Some(scenario);
+    node.user_prompt = "Which value applies?".into();
+    let direct = run(&node);
+    assert!(!direct.episodes[0].nodes[0].verdict.is_pass());
+    node.reference_steps.insert(3, candidate_bank.trees[0].nodes[0].reference_steps[3].clone());
+    let choice = run(&node);
+    assert!(choice.episodes[0].nodes[0].verdict.is_perfect());
+    assert!(choice.episodes[0].nodes[0].spec_reviews.is_empty());
+    node.reference_steps[3].payload = "Did these records arrive?".into();
+    let wrong = run(&node);
+    assert!(!wrong.episodes[0].nodes[0].verdict.is_pass());
+    assert!(wrong.episodes[0].nodes[0].turns[3].observation.contains("records have arrived"));
+    assert!(!wrong.episodes[0].nodes[0].turns[3].observation.contains("target metric"));
 }

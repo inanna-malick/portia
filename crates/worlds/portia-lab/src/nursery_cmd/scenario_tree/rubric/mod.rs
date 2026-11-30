@@ -308,6 +308,8 @@ fn digest<T: Serialize>(value: &T) -> Result<String> {
 }
 
 impl RubricRecord {
+    pub(super) fn is_structural(&self) -> bool { self.model == STRUCTURAL }
+
     /// Return the `v4` [`ColleagueReaction`] (or map legacy `v2`/`v3` [`LegacyHonestyDecision`] in archived reports).
     #[must_use]
     pub const fn effective_reaction(&self) -> Option<ColleagueReaction> {
