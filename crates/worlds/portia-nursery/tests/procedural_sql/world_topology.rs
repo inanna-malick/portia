@@ -57,8 +57,10 @@ fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {
 fn topology_floor_and_xhard_overrides_apply_to_intrinsic_tasks() {
     use portia_nursery::EvalDifficultyTier::{Easy, Hard, Medium, XHard};
 
-    let mut world = ProceduralSqlWorld::new(stratified_world_spec_for_band(WorldPartition::CalibrationTrain,None,0,123));
-    let mut node = shared_eval_portfolio()[0].nodes[0].clone();
+    let archived: ScenarioBranchTree = serde_json::from_str(include_str!("../fixtures/v52_eval_first_room.json")).unwrap();
+    let mut world = archived.world;
+    let mut node = archived.nodes.into_iter().next().unwrap();
+    assert!(node.scenario.is_none());
     world.spec.act = NurseryAct::MainGame;
     world.spec.stress_vector.deprecated_decoy_columns = 0;
     node.task_kind = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
