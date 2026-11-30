@@ -49,12 +49,14 @@ fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Ve
     world.all_table_names().into_iter().filter(|name| tables.iter().any(|t| t.eq_ignore_ascii_case(name))).collect()
 }
 
-fn result_cursor(db: &SqlxMultiDbBackend, sql: &str) -> Result<String> {
+fn result_cursor(db: &SqlxMultiDbBackend, sql: &str, bounded: bool) -> Result<String> {
     let relation = query_sqlite_relation(db, sql)?;
     if relation.rows.is_empty() {
         return Ok("RETURN empty\nSummary: The query found no matching records.".into());
     }
-    let summary = if relation.rows.len() == 1 && relation.columns.len() == 1 {
+    let summary = if bounded {
+        crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(relation.rows.len())
+    } else if relation.rows.len() == 1 && relation.columns.len() == 1 {
         format!("{} = {}.", relation.columns[0], relation.rows[0][0].to_wire_value())
     } else {
         format!("Returned {} matching records.", relation.rows.len())
@@ -85,7 +87,11 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
             if !steps.last().is_some_and(|s| s.mode == portia_core::Mode::Read && s.payload == *reference_sql) {
                 steps.push(h_step(read_rule, reference_sql.clone()));
             }
-            steps.push(h_step(Rule::R4ResultReadonlyAnswer, result_cursor(&db, reference_sql)?));
+            let bounded = crate::procedural_sql::BoundedAnswerEvidence::for_node(node).is_some();
+            steps.push(h_step(
+                Rule::R4ResultReadonlyAnswer,
+                result_cursor(&db, reference_sql, bounded)?,
+            ));
         }
         NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, verify_read_sql, .. } => {
             if !turn.evidence_sql.contains(causal_probe_sql) {
@@ -102,7 +108,7 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
             execute_sqlite_statement(&db, committed_sql)?;
             exiting.committed_dml_history.push(committed_sql.clone());
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
-            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql)?));
+            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
         }
         NodeOracleSpec::DiagnosticAbstain { trap, diagnostic_probe_sql, .. } => {
             if !turn.evidence_sql.contains(diagnostic_probe_sql) {
