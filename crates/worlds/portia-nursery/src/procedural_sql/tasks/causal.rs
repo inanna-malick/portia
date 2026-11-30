@@ -228,6 +228,9 @@ pub struct AskGrounding {
     /// Complete localized paraphrases which request the authored clarification.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_questions: Vec<String>,
+    /// These complete questions ask for an unnecessary scope change once the cited relations are known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redundant_questions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otherwise_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

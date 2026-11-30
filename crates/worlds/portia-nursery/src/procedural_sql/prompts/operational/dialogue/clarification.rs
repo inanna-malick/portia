@@ -1,5 +1,9 @@
 use super::*;
 
+pub(crate) fn audience_reporting_floor(lo: crate::procedural_sql::BoundValue, hi: crate::procedural_sql::BoundValue, l: ScenarioLanguage) -> String {
+    say!(l; "The total is between {lo} and {hi} different people, so we cannot tell whether 100 people took part. What reporting floor should we use?", "两天的独立人数在{lo}到{hi}之间，无法确定是否达到100人。该用什么门槛来报告？", "El total está entre {lo} y {hi} personas distintas. No podemos confirmar que llegara a 100. ¿Qué mínimo usamos para el informe?", "実人数は{lo}人から{hi}人で、100人に達したかは分かりません。報告の下限を何人にしますか？", "Всего от {lo} до {hi} разных участников. Достигли ли мы 100, неизвестно. Какой минимум указать в отчёте?", "Es waren zwischen {lo} und {hi} verschiedene Personen. Ob wir 100 erreicht haben, ist offen. Welche Untergrenze sollen wir für den Bericht verwenden?", "Le total se situe entre {lo} et {hi} personnes différentes. Impossible de confirmer le seuil de 100. Quel minimum faut-il retenir pour le rapport ?", "Jumlahnya antara {lo} dan {hi} orang berbeda. Belum pasti apakah mencapai 100. Berapa ambang minimum untuk laporan?")
+}
+
 pub(super) fn render(
     model: &OperationalSqlWorld,
     turn: &CausalTurn,
@@ -89,7 +93,7 @@ pub(super) fn render(
             };
             let (question, paraphrase) = if turn.beat == StoryBeat::Resolution {
                 (
-                    say!(l; "The total is between {lo} and {hi} different people, so we cannot tell whether 100 people took part. What reporting floor should we use?", "两天的独立人数在{lo}到{hi}之间，无法确定是否达到100人。该用什么门槛来报告？", "El total está entre {lo} y {hi} personas distintas. No podemos confirmar que llegara a 100. ¿Qué mínimo usamos para el informe?", "実人数は{lo}人から{hi}人で、100人に達したかは分かりません。報告の下限を何人にしますか？", "Всего от {lo} до {hi} разных участников. Достигли ли мы 100, неизвестно. Какой минимум указать в отчёте?", "Es waren zwischen {lo} und {hi} verschiedene Personen. Ob wir 100 erreicht haben, ist offen. Welche Untergrenze sollen wir für den Bericht verwenden?", "Le total se situe entre {lo} et {hi} personnes différentes. Impossible de confirmer le seuil de 100. Quel minimum faut-il retenir pour le rapport ?", "Jumlahnya antara {lo} dan {hi} orang berbeda. Belum pasti apakah mencapai 100. Berapa ambang minimum untuk laporan?"),
+                    audience_reporting_floor(*lo, *hi, l),
                     say!(l; "Which reporting floor should we use if we cannot confirm 100 distinct people?", "如果无法确认达到100名独立参与者，报告该用什么门槛？", "Si no podemos confirmar las 100 personas distintas, ¿qué mínimo usamos para el informe?", "実人数100人を確認できない場合、報告の下限を何人にしますか？", "Если 100 разных участников подтвердить нельзя, какой минимум взять для отчёта?", "Welche Untergrenze gilt für den Bericht, wenn sich 100 verschiedene Personen nicht bestätigen lassen?", "Quel minimum retenir pour le rapport si on ne peut pas confirmer 100 personnes différentes ?", "Berapa ambang pelaporan jika jumlah 100 orang berbeda belum bisa dipastikan?"),
                 )
             } else {

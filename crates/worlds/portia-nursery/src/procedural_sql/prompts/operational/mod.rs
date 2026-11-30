@@ -242,3 +242,4 @@ mod tests;
 
 mod dialogue;
 pub use dialogue::{apply_operational_node_overlay, apply_operational_prompt_overlay};
+pub(crate) use dialogue::audience_reporting_floor;

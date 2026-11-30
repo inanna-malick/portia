@@ -10,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, SessionInterruptReply};
 mod abstention;
 mod clarification;
+pub(crate) use clarification::audience_reporting_floor;
 mod controls;
 mod replies;
 
@@ -97,6 +98,15 @@ pub fn apply_operational_node_overlay(
             }
         }
     }
+    // The same floor-change question is appropriate for an unknown attendance event
+    // and unnecessary for a settled question about what these records establish.
+    let mut redundant = std::collections::BTreeSet::new();
+    if matches!(turn.read_obligation, crate::procedural_sql::ReadObligation::ClaimJustification { .. }) {
+        for language in ScenarioLanguage::ALL {
+            let paired = clarification::render(model, turn, language)?;
+            redundant.extend([paired.question, paired.paraphrase]);
+        }
+    }
     let question = clarify.as_ref().map(|c| c.question.as_str());
     // Check before mutating: partial edits would leave a stale English reference inside the node.
     ensure!(
@@ -148,6 +158,11 @@ pub fn apply_operational_node_overlay(
     }
     if node.ask_reply.is_some() {
         node.ask_reply = Some(reply);
+    }
+    if !redundant.is_empty() {
+        let rule = node.scenario.as_mut().and_then(|turn| turn.ask_grounding.as_mut())
+            .context("claim-support control lacks its evidence contract")?;
+        rule.redundant_questions = redundant.into_iter().collect();
     }
     if let Some(clarify) = clarify {
         let turn = node.scenario.as_mut().expect("validated scenario");
