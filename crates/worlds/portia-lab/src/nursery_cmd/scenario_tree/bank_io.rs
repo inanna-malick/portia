@@ -27,6 +27,13 @@ pub const NURSERY_SCENARIO_BANK_SCHEMA_V3: &str = "portia-nursery-bank-v3";
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 
+/// Public utterance selection applied to operational scenario nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioPromptSurface {
+    pub language: ScenarioLanguage,
+    pub flavor: portia_nursery::procedural_sql::prompts::OperationalPromptFlavor,
+}
+
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank
 /// saved via `--save-bank-json` and replayed via `--load-bank-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +45,8 @@ pub struct NurseryScenarioBankJson {
     pub channel: InteractionChannel,
     pub seed: u64,
     pub rewriter_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ScenarioPromptSurface>,
     pub trees: Vec<ScenarioBranchTree>,
     #[serde(default)]
     pub canonical_intents_by_tree: BTreeMap<String, BTreeMap<usize, String>>,
@@ -242,6 +251,8 @@ pub fn build_act_trees_for_filter_and_channel(
         NurseryActFilter::ThreeAct => {
             build_three_act_eval_portfolio_for_channel(channel, seed, visibility)
         }
+        NurseryActFilter::Development => portia_nursery::procedural_sql::tree::build_development_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Controls => portia_nursery::procedural_sql::tree::build_control_eval_portfolio_for_channel(channel, seed),
     }
 }
 
@@ -459,6 +470,7 @@ pub(super) fn rewrite_trees_into_bank(
         trees = base_trees;
     }
     Ok(NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
         partition,
         channel,
@@ -607,21 +619,6 @@ pub fn select_stratified_canary_trees(
     chosen.into_iter().cloned().collect()
 }
 
-fn act_matches_filter(act: NurseryAct, filter: NurseryActFilter) -> bool {
-    match filter {
-        NurseryActFilter::Early => act == NurseryAct::EarlyGame,
-        NurseryActFilter::Main => act == NurseryAct::MainGame,
-        NurseryActFilter::XHardEnterprise => {
-            act == NurseryAct::XHard(XHardFlavor::CursedEnterprise)
-        }
-        NurseryActFilter::XHardDungeon => {
-            act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon)
-        }
-        NurseryActFilter::XHard => matches!(act, NurseryAct::XHard(_)),
-        NurseryActFilter::ThreeAct => true,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_eval_scenario_bank(
     act_filter: Option<NurseryActFilter>,
@@ -686,7 +683,7 @@ pub fn build_eval_scenario_bank_for_channel(
             .canary_bank
             .trees
             .iter()
-            .filter(|t| act_filter.is_none_or(|f| act_matches_filter(t.act, f)))
+            .filter(|t| act_filter.is_none_or(|f| f.matches_tree(t)))
             .cloned()
             .collect();
         ensure!(

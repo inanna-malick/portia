@@ -1,10 +1,10 @@
 //! Verify the paired portfolio before rewriting; verify both results before publishing either.
 
 use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0_with_worlds};
-use super::{NurseryScenarioBankJson, SharedRewriteTransport};
+use super::{NurseryScenarioBankJson, ScenarioPromptSurface, SharedRewriteTransport};
 use anyhow::{ensure, Result};
 use portia_nursery::{
-    BranchTaskKind, InteractionChannel, ScenarioBranchTree, WorldPartition, WriteApprovalPolicy,
+    BranchTaskKind, InteractionChannel, ScenarioBranchTree, WriteApprovalPolicy,
 };
 use std::path::Path;
 
@@ -34,15 +34,7 @@ pub(in crate::nursery_cmd) fn same_twin_task(human: &BranchTaskKind, ipc: &Branc
     }
 }
 
-pub(crate) fn save_twinned_eval_banks(
-    (human, ipc): (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>),
-    seed: u64,
-    rewriter: Option<&SharedRewriteTransport>,
-    concurrency: usize,
-    human_path: &Path,
-    ipc_path: &Path,
-) -> Result<NurseryScenarioBankJson> {
-    fn verify_twins(human: &[ScenarioBranchTree], ipc: &[ScenarioBranchTree]) -> Result<()> {
+fn verify_twins(human: &[ScenarioBranchTree], ipc: &[ScenarioBranchTree], channel: InteractionChannel) -> Result<()> {
         ensure!(
             human.len() == ipc.len(),
             "twinned portfolios differ in tree count"
@@ -50,7 +42,7 @@ pub(crate) fn save_twinned_eval_banks(
         for (tree, twin) in human.iter().zip(ipc) {
             ensure!(
                 tree.channel == InteractionChannel::HumanColleague
-                    && twin.channel == InteractionChannel::SubagentIpc
+                    && twin.channel == channel
                     && tree.world == twin.world
                     && tree.tree_id == twin.tree_id
                     && tree.episode_index == twin.episode_index
@@ -72,30 +64,61 @@ pub(crate) fn save_twinned_eval_banks(
         }
         Ok(())
     }
-    verify_twins(&human, &ipc)?;
-    let rewrite = |channel, trees| {
-        rewrite_trees_into_bank(
-            WorldPartition::HeldOutEval,
-            channel,
-            seed,
-            trees,
-            rewriter,
-            concurrency,
-        )
-    };
-    let human = rewrite(InteractionChannel::HumanColleague, human)?;
-    let ipc = rewrite(InteractionChannel::SubagentIpc, ipc)?;
-    let mut checked_worlds = std::collections::BTreeSet::new();
-    verify_scenario_bank_sqlite_h0_with_worlds(&human, &mut checked_worlds)?;
-    verify_scenario_bank_sqlite_h0_with_worlds(&ipc, &mut checked_worlds)?;
-    verify_twins(&human.trees, &ipc.trees)?;
-    let human_document = human.published_document()?;
-    let ipc_document = ipc.published_document()?;
-    crate::write_json_atomic_persist(human_path, &human_document)?;
-    crate::write_json_atomic_persist(ipc_path, &ipc_document)?;
-    Ok(human)
+
+fn render_bank(mut bank: NurseryScenarioBankJson, surface: Option<ScenarioPromptSurface>, rewriter: Option<&SharedRewriteTransport>, concurrency: usize) -> Result<NurseryScenarioBankJson> {
+    if let Some(surface) = surface {
+        for tree in &mut bank.trees {
+            portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(tree, bank.channel, surface.language, surface.flavor)?;
+        }
+        bank.surface = Some(surface);
+        bank.rewriter_model = None;
+        bank.canonical_intents_by_tree.clear();
+    }
+    if rewriter.is_some() && bank.rewriter_model.is_none() {
+        let saved_surface = bank.surface;
+        bank = rewrite_trees_into_bank(bank.partition, bank.channel, bank.seed, bank.trees, rewriter, concurrency)?;
+        bank.surface = saved_surface;
+    }
+    Ok(bank)
 }
 
+/// Materialize every requested arm from one source, validate the entire group,
+/// then publish each destination atomically. All arms share the world witness checks.
+pub(crate) fn finish_eval_bank(
+    bank: NurseryScenarioBankJson, surface: Option<ScenarioPromptSurface>,
+    primary: Option<&Path>, ipc: Option<(Vec<ScenarioBranchTree>, &Path)>, surface_twin: Option<&Path>,
+    rewriter: Option<&SharedRewriteTransport>, concurrency: usize,
+) -> Result<NurseryScenarioBankJson> {
+    let mut twins = Vec::new();
+    if let Some((trees, path)) = ipc {
+        verify_twins(&bank.trees, &trees, InteractionChannel::SubagentIpc)?;
+        let peer = rewrite_trees_into_bank(bank.partition, InteractionChannel::SubagentIpc, bank.seed, trees, rewriter, concurrency)?;
+        twins.push((peer, path));
+    }
+    if let Some(path) = surface_twin {
+        let peer = render_bank(bank.clone(), surface, rewriter, concurrency)?;
+        twins.push((peer, path));
+    }
+    let bank = render_bank(bank, if surface_twin.is_some() { Some(ScenarioPromptSurface::default()) } else { surface }, rewriter, concurrency)?;
+    for (peer, _) in &twins { verify_twins(&bank.trees, &peer.trees, peer.channel)?; }
+    if let Some(path) = primary {
+        let mut checked = std::collections::BTreeSet::new();
+        let documents = std::iter::once((&bank, path)).chain(twins.iter().map(|(b, p)| (b, *p)))
+            .map(|(b, p)| { verify_scenario_bank_sqlite_h0_with_worlds(b, &mut checked)?; Ok((b.published_document()?, p)) })
+            .collect::<Result<Vec<_>>>()?;
+        for (document, path) in documents { crate::write_json_atomic_persist(path, &document)?; }
+    }
+    Ok(bank)
+}
+
+#[cfg(test)]
+pub(crate) fn save_twinned_eval_banks(
+    (human, ipc): (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>),
+    seed: u64, rewriter: Option<&SharedRewriteTransport>, concurrency: usize, human_path: &Path, ipc_path: &Path,
+) -> Result<NurseryScenarioBankJson> {
+    let source = rewrite_trees_into_bank(portia_nursery::WorldPartition::HeldOutEval, InteractionChannel::HumanColleague, seed, human, None, concurrency)?;
+    finish_eval_bank(source, None, Some(human_path), Some((ipc, ipc_path)), None, rewriter, concurrency)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

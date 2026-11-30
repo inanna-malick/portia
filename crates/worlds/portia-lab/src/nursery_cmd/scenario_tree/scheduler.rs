@@ -215,7 +215,7 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
             .trees
             .iter()
             .filter(|t| {
-                cfg.act_filter.is_none_or(|act| act.matches_act(t.act))
+                cfg.act_filter.is_none_or(|act| act.matches_tree(t))
                     && cfg.only_episode.is_none_or(|ep| t.episode_index == ep)
             })
             .cloned()
@@ -274,7 +274,8 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
         (bank.content_identity()?, candidates)
     } else {
         let bank = super::NurseryScenarioBankJson {
-            schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            surface: None,
+        schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: cfg.seed,
             rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };

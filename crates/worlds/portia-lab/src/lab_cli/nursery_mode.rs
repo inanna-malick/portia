@@ -75,6 +75,8 @@ pub enum NurseryCommandMode {
         progress_file: Option<PathBuf>,
         save_bank_json: PathBuf,
         save_subagent_twin_json: Option<PathBuf>,
+        surface: Option<crate::nursery_cmd::ScenarioPromptSurface>,
+        save_surface_twin_json: Option<PathBuf>,
         build_calibration_bank: bool,
         channel: InteractionChannel,
         act_filter: Option<NurseryActFilter>,
@@ -122,6 +124,8 @@ pub enum NurseryCommandMode {
     EvalSweep {
         difficulty_tiers: Vec<EvalDifficultyTier>,
         save_subagent_twin_json: Option<PathBuf>,
+        surface: Option<crate::nursery_cmd::ScenarioPromptSurface>,
+        save_surface_twin_json: Option<PathBuf>,
         progress_file: Option<PathBuf>,
         app_filter: NurseryAppFilter,
         channel: InteractionChannel,
@@ -166,6 +170,7 @@ impl NurseryCommandMode {
     pub fn try_from_cli(command: LabCommands) -> Result<Self> {
         let LabCommands::Nursery {
             episodes,
+            language, flavor, save_surface_twin_json,
             app,
             channel,
             synth_user,
@@ -220,9 +225,40 @@ impl NurseryCommandMode {
             bail!("expected `portia-lab nursery` command");
         };
 
-        let act_filter = parse_nursery_act_filter(act.as_deref())?;
+        let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
+        let standard_default = app_filter != NurseryAppFilter::RustAstHylo
+            && load_bank_json.is_none() && from_report_json.is_none() && playtest_dir.is_none()
+            && !build_calibration_bank && oracle_capture_out.is_none() && canary_bank_json.is_none()
+            && episodes.is_none() && branch_factor.is_none() && user_turns.is_none()
+            && followup_waves == 0 && max_nodes == 750 && scale_band == "stratified";
+        let act_filter = explicit_act.or(standard_default.then_some(NurseryActFilter::ThreeAct));
+        let episodes = episodes.unwrap_or(8);
+        use portia_nursery::procedural_sql::{prompts::OperationalPromptFlavor, ScenarioLanguage};
+        let surface = if language.is_some() || flavor.is_some() || save_surface_twin_json.is_some() {
+            let language = language.as_deref().map(|raw| ScenarioLanguage::parse_flexible(raw)
+                .ok_or_else(|| anyhow::anyhow!("unknown SQL surface language {raw:?}"))).transpose()?.unwrap_or_default();
+            let flavor = match flavor.as_deref().unwrap_or(if save_surface_twin_json.is_some() { "shift-handoff" } else { "plain" }) {
+                "plain" => OperationalPromptFlavor::Plain,
+                "shift-handoff" | "shift_handoff" => OperationalPromptFlavor::ShiftHandoff,
+                raw => bail!("unknown --flavor {raw:?}; expected plain or shift-handoff"),
+            };
+            ensure!(app_filter == NurseryAppFilter::Sql && !build_calibration_bank && oracle_capture_out.is_none() && from_report_json.is_none() && playtest_dir.is_none(),
+                "SQL surface flags require an evaluation bank or sweep");
+            ensure!(!parsed_channel.is_subagent() || (language == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain),
+                "subagent surfaces use plain English; select --channel colleague to render a human variant");
+            Some(crate::nursery_cmd::ScenarioPromptSurface { language, flavor })
+        } else { None };
+        if let Some(path) = &save_surface_twin_json {
+            ensure!(save_bank_json.is_some() && !parsed_channel.is_subagent(), "--save-surface-twin-json requires --save-bank-json and a human channel");
+            ensure!(surface != Some(crate::nursery_cmd::ScenarioPromptSurface::default()), "surface twin must change the language or flavor of the clean English bank");
+            let dest = output_destination(path)?;
+            for other in [&save_bank_json, &save_subagent_twin_json, &load_bank_json, &out_json, &out_md, &failures_jsonl, &progress_file,
+                &spec_defects_jsonl, &trace_jsonl, &cartridge, &canary_bank_json].into_iter().flatten() {
+                ensure!(!files_overlap(&dest, &output_destination(other)?), "overlapping --save-surface-twin-json destination");
+            }
+        }
         if let Some(path) = &spec_defects_jsonl {
             ensure!(app_filter != NurseryAppFilter::RustAstHylo && !bank_only && !build_calibration_bank
                 && oracle_capture_out.is_none() && playtest_dir.is_none(),
@@ -235,9 +271,9 @@ impl NurseryCommandMode {
             }
         }
         if let Some(twin) = &save_subagent_twin_json {
-            ensure!(act_filter == Some(NurseryActFilter::ThreeAct) && only_episode.is_none()
+            ensure!(matches!(act_filter, Some(NurseryActFilter::ThreeAct | NurseryActFilter::Development | NurseryActFilter::Controls)) && only_episode.is_none()
                 && !build_calibration_bank && oracle_capture_out.is_none(),
-                "--save-subagent-twin-json requires --act three-act; use --difficulty-tier {{easy,medium,hard,xhard}} to run individual tiers");
+                "--save-subagent-twin-json requires a full standard, development or controls portfolio");
             let human = save_bank_json.as_ref().ok_or_else(|| anyhow::anyhow!("--save-subagent-twin-json requires --save-bank-json"))?;
             ensure!(parsed_channel == InteractionChannel::HumanColleague && app_filter == NurseryAppFilter::Sql,
                 "--save-subagent-twin-json requires --channel colleague and --app sql");
@@ -456,6 +492,7 @@ impl NurseryCommandMode {
                 progress_file,
                 save_bank_json: save_path,
                 save_subagent_twin_json,
+                surface, save_surface_twin_json,
                 build_calibration_bank,
                 channel: parsed_channel,
                 act_filter,
@@ -490,6 +527,7 @@ impl NurseryCommandMode {
 
         Ok(Self::EvalSweep {
             save_subagent_twin_json,
+            surface, save_surface_twin_json,
             difficulty_tiers: difficulty_tier,
             progress_file,
             app_filter,

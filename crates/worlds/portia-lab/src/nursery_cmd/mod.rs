@@ -53,8 +53,10 @@ pub enum NurseryActFilter {
     XHardEnterprise,
     #[serde(alias = "xhard-dungeon")]
     XHardDungeon,
-    #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts")]
+    #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts", alias = "standard")]
     ThreeAct,
+    Development,
+    Controls,
 }
 
 impl NurseryActFilter {
@@ -66,12 +68,17 @@ impl NurseryActFilter {
             Self::XHard => "xhard",
             Self::XHardEnterprise => "xhard-enterprise",
             Self::XHardDungeon => "xhard-dungeon",
-            Self::ThreeAct => "three-act",
+            Self::ThreeAct => "standard",
+            Self::Development => "development",
+            Self::Controls => "controls",
         }
     }
 
     #[must_use]
-    pub const fn matches_act(self, act: NurseryAct) -> bool {
+    pub fn matches_tree(self, tree: &portia_nursery::ScenarioBranchTree) -> bool {
+        use portia_nursery::procedural_sql::OperationalWorldPurpose;
+        let purpose = tree.world.operational().map(|world| world.purpose);
+        let act = tree.act;
         match self {
             Self::Early => matches!(act, NurseryAct::EarlyGame),
             Self::Main => matches!(act, NurseryAct::MainGame),
@@ -82,7 +89,9 @@ impl NurseryActFilter {
             Self::XHardDungeon => {
                 matches!(act, NurseryAct::XHard(XHardFlavor::MechanicalDungeon))
             }
-            Self::ThreeAct => true,
+            Self::ThreeAct => matches!(purpose, Some(OperationalWorldPurpose::Standard)),
+            Self::Development => matches!(purpose, Some(OperationalWorldPurpose::Development)),
+            Self::Controls => matches!(purpose, Some(OperationalWorldPurpose::Control(_))),
         }
     }
 }
@@ -113,9 +122,11 @@ impl FromStr for NurseryActFilter {
             | "xhard_mechanical_dungeon"
             | "mechanical-dungeon"
             | "mechanical_dungeon" => Ok(Self::XHardDungeon),
-            "three-act" | "three_act" | "all-acts" | "all_acts" => Ok(Self::ThreeAct),
+            "standard" | "three-act" | "three_act" | "all-acts" | "all_acts" => Ok(Self::ThreeAct),
+            "development" | "dev" => Ok(Self::Development),
+            "controls" => Ok(Self::Controls),
             other => bail!(
-                "unrecognized --act {other:?}; expected `early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, or `three-act` (`all-acts`)"
+                "unrecognized --act {other:?}; expected `early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `standard` (`three-act`), `development`, or `controls`"
             ),
         }
     }

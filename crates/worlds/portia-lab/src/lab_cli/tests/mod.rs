@@ -82,7 +82,7 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     else {
         panic!("expected Nursery command");
     };
-    assert_eq!(episodes, 8);
+    assert_eq!(episodes, Some(8));
     assert_eq!(
         app.parse::<NurseryAppFilter>().unwrap(),
         NurseryAppFilter::Sql

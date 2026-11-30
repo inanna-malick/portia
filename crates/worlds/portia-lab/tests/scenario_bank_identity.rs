@@ -234,6 +234,7 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
     let tree = try_operational_tree(world, channel, 0).unwrap();
     let tree_id = tree.tree_id.clone();
     let bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
         partition,
         channel,

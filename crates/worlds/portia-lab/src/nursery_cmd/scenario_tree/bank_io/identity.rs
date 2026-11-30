@@ -23,6 +23,8 @@ pub struct BankTreeInventory {
 pub struct ScenarioBankIdentity {
     pub bank_content_sha256: String,
     pub bank_partition: WorldPartition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_surface: Option<super::ScenarioPromptSurface>,
     pub bank_inventory: BTreeMap<String, BankTreeInventory>,
 }
 
@@ -145,6 +147,7 @@ impl NurseryScenarioBankJson {
         Ok(ScenarioBankIdentity {
             bank_inventory: self.inventory()?,
             bank_partition: self.partition,
+            bank_surface: self.surface,
             bank_content_sha256: canonical_digest(material)?,
         })
     }
@@ -210,6 +213,7 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
         bank.schema_version
     );
     let mut header = serde_json::Map::new();
+    if let Some(surface) = object.remove("bank_surface") { header.insert("bank_surface".into(), surface); }
     for key in metadata {
         header.insert(
             key.into(),

@@ -67,10 +67,19 @@ pub enum LabCommands {
         after_help = "Examples:\n  portia-lab nursery --self-check --act three-act --jobs 4\n  portia-lab nursery --act three-act --synth-user luna --save-bank-json /tmp/eval_bank_220.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_220.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
     )]
     Nursery {
-        #[arg(long, default_value_t = 8)]
-        episodes: usize,
+        #[arg(long)]
+        episodes: Option<usize>,
         #[arg(long, default_value = "sql")]
         app: String,
+        /// Language of a generated human SQL surface (en, zh, es, ja, ru, de, fr, id).
+        #[arg(long)]
+        language: Option<String>,
+        /// Operational wording variant: plain or shift-handoff.
+        #[arg(long)]
+        flavor: Option<String>,
+        /// Save the selected human surface alongside the clean English bank at --save-bank-json.
+        #[arg(long, value_name = "PATH")]
+        save_surface_twin_json: Option<PathBuf>,
         /// Interaction channel (`colleague` human workplace simulator or `subagent` LLM-to-LLM IPC delegation).
         #[arg(long, default_value = "colleague")]
         channel: String,
@@ -78,7 +87,7 @@ pub enum LabCommands {
         synth_user: String,
         #[arg(long, default_value = "stratified")]
         scale_band: String,
-        /// Optional 3-Act Roguelite curriculum filter (`early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `three-act` / `all-acts`).
+        /// SQL portfolio: standard (216 turns), development (12), controls, or an act filter.
         #[arg(long)]
         act: Option<String>,
         /// Run matching SQL rooms, replaying their ancestors for context only.
