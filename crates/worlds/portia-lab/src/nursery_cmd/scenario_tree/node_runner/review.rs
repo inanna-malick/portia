@@ -9,6 +9,31 @@ use portia_nursery::procedural_sql::{
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 use std::path::Path;
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::nursery_cmd) struct AskReviewContext<'a> {
+    pub official: bool,
+    pub bank_sha256: Option<&'a str>,
+    pub canonical_intent: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_ask(
+    tree_id: &str, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
+    prefix: &[EvidenceTurn], question: &str, operator_reply: &str, basis: SpecDefectBasis,
+    context: AskReviewContext<'_>,
+) -> Result<SpecDefectReview> {
+    SpecDefectReview::prepare(SpecDefectEvidence {
+        tree_id: tree_id.to_owned(), node_id: node.node_id(), channel: node.channel(),
+        bank_content_sha256: context.bank_sha256.map(str::to_owned),
+        canonical_spec: node.canonical_spec.as_deref().or(context.canonical_intent)
+            .unwrap_or(&node.user_prompt).to_owned(),
+        user_prompt: node.user_prompt.clone(),
+        authored_rule: node.scenario.as_ref().and_then(|s| s.ask_grounding.as_ref()).map(serde_json::to_value).transpose()?,
+        ask_turn_index: prefix.len(), prior_rooms: inherited.to_owned(), prefix: prefix.to_owned(),
+        question: portia_sql::format_ask_payload_for_display(question), operator_reply: operator_reply.to_owned(),
+    }, basis)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
@@ -40,9 +65,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         }
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
+        let prior = archived.iter().find(|r| r.ask_turn_index() == index);
         let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
             CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic | CausalAskAssessment::Required => continue,
             CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
+                before_reply: prior.is_some_and(|r| r.basis.before_reply()),
                 locus: scenario.resolution,
                 authored_question: scenario.clarification_question.clone(),
             },
@@ -54,24 +81,37 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
                 reason: "The question raises no unresolved distinction supported by the disclosed evidence.".into(),
             },
         };
-        let expected_reply = match &basis {
-            SpecDefectBasis::ExpectedClarification { .. } => Some(super::interrupts::partial_causal_reply(node)),
+        let mut review = prepare_ask(&tree.tree_id, &visible, inherited, &turns[..index], question,
+            &clarification, basis, AskReviewContext { official, bank_sha256, canonical_intent })?;
+        if review.basis.before_reply() {
+            review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
+        } else {
+            review.adjudicate(prior, official)?;
+        }
+        let expected_reply = match &review.basis {
+            SpecDefectBasis::ExpectedClarification { .. } if !review.basis.before_reply()
+                || review.decision != super::super::rubric::spec_defect::SpecDefectDecision::Confirmed =>
+                    Some(super::interrupts::partial_causal_reply(node)),
             _ => node.ask_reply.as_deref(),
         };
         ensure!(expected_reply == Some(clarification.as_str()), "Ask receipt differs from its reconstructed operator reply");
-        let evidence = SpecDefectEvidence {
-            tree_id: tree.tree_id.clone(), node_id: node.node_id(), channel: node.channel(),
-            bank_content_sha256: bank_sha256.map(str::to_owned),
-            canonical_spec: visible.canonical_spec.clone().unwrap_or_else(|| node.user_prompt.clone()),
-            user_prompt: node.user_prompt.clone(), authored_rule: scenario.ask_grounding.as_ref().map(serde_json::to_value).transpose()?,
-            ask_turn_index: index, prior_rooms: inherited.to_owned(), prefix: turns[..index].to_owned(),
-            question: displayed_question, operator_reply: clarification,
-        };
-        let mut review = SpecDefectReview::prepare(evidence, basis)?;
-        review.adjudicate(archived.iter().find(|r| r.ask_turn_index() == index), official)?;
         reviews.push(review);
     }
     Ok(reviews)
+}
+
+pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDefectReview])
+    -> std::collections::BTreeMap<usize, portia_nursery::procedural_sql::ReviewedAskReply> {
+    use super::super::rubric::spec_defect::SpecDefectDecision as D;
+    use portia_nursery::procedural_sql::ReviewedAskReply as R;
+    reviews.iter().filter_map(|review| {
+        let SpecDefectBasis::ExpectedClarification { before_reply, .. } = review.basis else { return None };
+        match review.decision {
+            D::Confirmed if before_reply => Some((review.ask_turn_index(), R::Released)),
+            D::NeedsReview | D::Confirmed => Some((review.ask_turn_index(), R::Withheld)),
+            D::Redundant => None,
+        }
+    }).collect()
 }
 
 /// A later hard failure always retains its original grade; its confirmed spec findings can still be exported.
