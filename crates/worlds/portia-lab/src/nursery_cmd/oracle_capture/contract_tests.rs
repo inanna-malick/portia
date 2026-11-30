@@ -287,6 +287,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     use super::harvester::OnPolicyOracleHarvester;
     use super::obligations::assemble_oracle_obligations;
     use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
+    use portia_compiler::cartridge_compile::SlotRange;
     use portia_sql::recipes::ModelScaleTier;
     use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
@@ -411,6 +412,36 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         plan_rc.competitor_by_row,
         std::collections::BTreeMap::from([(m0, TokenId::new(601))])
     );
+
+    // A physical capture reserves a 21st router pair for the discretionary policy hold.
+    let hold = EpistemicRuleTag::R7dAbstainPolicyHold;
+    let physical_hold = assembled.obligations.iter()
+        .find(|o| o.obligation_id == hold.as_str()).unwrap();
+    assert_eq!(physical_hold.slots, SlotRange::pair(32 + 40));
+    assert_eq!(pay_ob.slots, SlotRange::pair(32 + 42));
+    assert_eq!(plan_ob.slots, SlotRange::pair(32 + 42));
+
+    // A classic capture has no policy hold and must fit its payload and plan in the old 42 slots.
+    h.evidence.has_classic = true;
+    h.groups.remove(&hold);
+    let classic = assemble_oracle_obligations(
+        &h, portia_nursery::InteractionChannel::HumanColleague, 22, 32, 42,
+        ModelScaleTier::Mid4B, std::path::Path::new("unused_on_mid4b_tier.json"),
+    ).expect("assemble all classic router, payload and plan obligations");
+    assert_eq!(classic.obligations.len(), 22);
+    assert_eq!(classic.rule_positive_counts.len(), 20);
+    assert!(!classic.rule_positive_counts.contains_key(&hold));
+    for obligation in &classic.obligations {
+        if obligation.obligation_id == pay_ob.obligation_id
+            || obligation.obligation_id == plan_ob.obligation_id
+        {
+            assert_eq!(obligation.slots, SlotRange::pair(32 + 40));
+        } else {
+            let physical = assembled.obligations.iter()
+                .find(|o| o.obligation_id == obligation.obligation_id).unwrap();
+            assert_eq!(obligation.slots, physical.slots);
+        }
+    }
 }
 
 #[test]
