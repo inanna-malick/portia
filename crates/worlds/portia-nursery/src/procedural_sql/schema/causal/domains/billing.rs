@@ -18,6 +18,18 @@ pub(crate) struct Billing {
     pub corrected_original_tier: i64,
 }
 
+/// Issued statements may have several posted settlement lines; an exception is optional.
+pub(crate) fn posting_columns(w: &OperationalSqlWorld) -> Option<[&'static str; 3]> {
+    let axes = w.state.disturbances;
+    if !matches!(w.state.projection, crate::procedural_sql::DbProjectionOp::Billing { .. })
+        || !(axes.three_valued_null_exclusion || axes.join_fanout) {
+        return None;
+    }
+    Some(match w.partition {
+        WorldPartition::CalibrationTrain => ["haul_statement_postings", "posting_line", "reversal_reason"],
+        WorldPartition::HeldOutEval => ["usage_invoice_postings", "posting_key", "exception_code"],
+    })
+}
 pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
     let (key, rows) = dimensions(w);
     let (account, plan, term, tariff, bill, customer, unit, prefix) = match w.partition {
@@ -99,11 +111,14 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [h, from, to] = b.term;
     let [r, valid, entered, cost] = b.tariff;
     let [i, iid, day, issue, qty, charged] = b.bill;
+    let postings = posting_columns(w).map_or_else(String::new, |[journal, key, exception]| {
+        format!("CREATE TABLE {journal} ({key} INTEGER PRIMARY KEY,{iid} INTEGER NOT NULL REFERENCES {i}({iid}),{exception} TEXT);")
+    });
     format!("CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{label} TEXT NOT NULL UNIQUE);
 CREATE TABLE {p} ({pid} INTEGER PRIMARY KEY,{tier} TEXT NOT NULL UNIQUE);
 CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} DATE NOT NULL, {to} DATE, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
 CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} DATE NOT NULL,{entered} DATE NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} DATE NOT NULL,{issue} DATE NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} DATE NOT NULL,{issue} DATE NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));{postings}")
 }
 
 pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
@@ -134,6 +149,19 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     } else {
         format!("INSERT INTO {h} VALUES({k}+1,{k},'2026-01-01','2026-11-04');")
     };
+    let postings = posting_columns(w).map_or_else(String::new, |[journal, _, _]| {
+        let [_, iid, ..] = b.bill;
+        let mut rows = format!("INSERT INTO {journal} SELECT {iid},{iid},'posted' FROM {i};");
+        if w.state.disturbances.three_valued_null_exclusion {
+            // A new valid, unexceptional statement and a wholly void posting. SQL NULL is not unequal to 'void'.
+            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+10,{k},'2026-10-31','2026-10-31',7,7*{price}),({k}+{invoices}+11,{k},'2026-10-31','2026-10-31',9,9*{price});INSERT INTO {journal} VALUES({k}+{invoices}+10,{k}+{invoices}+10,NULL),({k}+{invoices}+11,{k}+{invoices}+11,'void');"));
+        }
+        if w.state.disturbances.join_fanout {
+            // One additional billed shipment is paid through two independently posted lines.
+            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+12,{k},'2026-10-31','2026-10-31',4,4*{price});INSERT INTO {journal} VALUES({k}+{invoices}+12,{k}+{invoices}+12,'posted'),({k}+{invoices}+13,{k}+{invoices}+12,'posted');"));
+        }
+        rows
+    });
     // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
     format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
 INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
@@ -150,5 +178,5 @@ WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+1,'2026-10-29','2026-10-30',1,{price} FROM seq;
 INSERT INTO {i} VALUES({k}+{invoices}+1,{k},'2026-10-31','2026-10-31',2,2*{price}),
  ({k}+{invoices}+2,{k},'2026-10-31','2026-10-31',3,3*{price}),({k}+{invoices}+3,{k}+1,'2026-10-31','2026-10-31',4,4*{price}),
- ({k}+{invoices}+4,{k},'2026-11-01','2026-11-02',6,6*{price});")
+ ({k}+{invoices}+4,{k},'2026-11-01','2026-11-02',6,6*{price});{postings}")
 }

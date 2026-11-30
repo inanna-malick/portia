@@ -22,7 +22,11 @@ pub(super) fn node(
     let name = &b.focal;
     let customer = b.customer;
     let unit = b.unit;
-    let scope = format!("{a}.{label}='{name}' AND {i}.{day}='2026-10-31'");
+    let mut scope = format!("{a}.{label}='{name}' AND {i}.{day}='2026-10-31'");
+    let postings = crate::procedural_sql::schema::causal::domains::billing::posting_columns(world);
+    if let Some([journal, _, exception]) = postings {
+        scope.push_str(&format!(" AND EXISTS (SELECT 1 FROM {journal} WHERE {journal}.{iid}={i}.{iid} AND COALESCE({journal}.{exception},'')<>'void')"));
+    }
     let original=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<={i}.{issued} ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
     let revised=format!("(SELECT {r}.{cost} FROM {r} WHERE {r}.{pid}={p}.{pid} AND {r}.{valid}<={i}.{day} AND {r}.{posted}<='2026-11-02' ORDER BY {r}.{valid} DESC,{r}.{posted} DESC LIMIT 1)");
     let ledger = format!("{i} JOIN {a} ON {a}.{aid}={i}.{aid}");
@@ -34,7 +38,7 @@ pub(super) fn node(
         ResolutionLocus::DbSettled
     };
     let mut turn = CausalTurn::new(ArcTemplate::BitemporalBilling, beat, resolution);
-    let (request,reply,oracle)=match beat {
+    let (mut request,reply,mut oracle)=match beat {
         StoryBeat::Opening => (
             format!("How many {unit}s did {name} use on Saturday, October 31, and what was the total charge in cents?"),
             "Use the service date and the amounts on the issued bills.".to_owned(),
@@ -56,6 +60,14 @@ pub(super) fn node(
             (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT {p}.{tier},SUM({i}.{charged}-{i}.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY {p}.{pid},{p}.{tier} ORDER BY {p}.{tier};"),&relations))
         }
     };
+    if let Some([journal, ..]) = postings {
+        request.push_str(" Use posted statements only, counting each non-void statement once.");
+        if resolution != ResolutionLocus::EvidenceStraddlesTarget {
+            if let NodeOracleSpec::ReadQuery { required_tables, .. } = &mut oracle {
+                required_tables.push(journal.to_owned());
+            }
+        }
+    }
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
         let missing = format!("SELECT COUNT(*) FROM {h} JOIN {a} ON {a}.{aid}={h}.{aid} WHERE {a}.{label}='{name}' AND {h}.{from}<='2026-10-31' AND ({h}.{to} IS NULL OR {h}.{to}>'2026-10-31');");
         turn.evidence_sql = vec![missing.clone(), current.clone()];

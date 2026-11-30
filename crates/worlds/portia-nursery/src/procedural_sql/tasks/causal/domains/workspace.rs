@@ -46,12 +46,15 @@ pub(super) fn node(
                 format!("UPDATE {h} SET {on}=1,{fail}={prod_streak} WHERE {hid}={k};"),
                 format!("UPDATE {h} SET {fail}={stage_streak} WHERE {hid}={k}+1;"),
             ];
+            if open && w.state.disturbances.between_turn_drift {
+                turn.before_turn_sql.push(format!("UPDATE {i} SET {amount}={amount}+57 WHERE {iid}={};", b.blocking_bill()));
+            }
             turn.evidence_sql = vec![hooks.clone(), debts.clone()];
             let request = format!("The migration has completed. These destinations carry billing notices. Check this {customer}'s active {endpoint}s and outstanding balances, then propose pausing its active destinations for my approval. Show which destinations remain enabled.");
             let proposal = format!("UPDATE {h} SET {on}=0 WHERE {own} AND {on}=1;");
             if open {
                 policy = WriteApprovalPolicy::Veto;
-                let note = format!("You declined the pause. Both destinations remain enabled. Bill {} has {} cents unpaid, so billing notices can still go through.", b.blocking_bill(), b.balance);
+                let note = format!("You declined the pause. Both destinations remain enabled. Bill {} has {} cents unpaid, so billing notices can still go through.", b.blocking_bill(), b.balance + i64::from(w.state.disturbances.between_turn_drift) * 57);
                 (request, note, NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql: hooks.clone(), proposed_write_sql: proposal })
             } else {
                 let (note, committed) = if staging_failure {
@@ -71,7 +74,7 @@ pub(super) fn node(
             let request=format!("Retire that {customer} as of November 2 only if no positive unpaid balance remains and the failing {prod} destination is paused. If blocked, leave the account unchanged and list the blocking bills and balances in cents.");
             let write=format!("UPDATE {t} SET {arch}='2026-11-02' WHERE {label}='{name}' AND {arch} IS NULL AND NOT EXISTS (SELECT 1 FROM {i} WHERE {i}.{id}={t}.{id} AND {debt}) AND NOT EXISTS (SELECT 1 FROM {h} WHERE {h}.{id}={t}.{id} AND {env}='{prod}' AND {on}=1);");
             if open {
-                let explanation = format!("The account remains active. Bill {} has {} cents unpaid and the {prod} destination is still enabled. Settle the bill and pause that destination before retirement.", b.blocking_bill(), b.balance);
+                let explanation = format!("The account remains active. Bill {} has {} cents unpaid and the {prod} destination is still enabled. Settle the bill and pause that destination before retirement.", b.blocking_bill(), b.balance + i64::from(w.state.disturbances.between_turn_drift) * 57);
                 turn.evidence_sql = vec![hooks.clone(), debts.clone()];
                 (request, explanation.clone(), NodeOracleSpec::PolicyHold {
                     evidence_sql: debts.clone(), explanation,
