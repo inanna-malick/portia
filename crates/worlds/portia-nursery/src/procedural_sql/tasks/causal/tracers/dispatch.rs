@@ -23,13 +23,14 @@ pub(super) fn turn(
         "Use the carrier's certified feed for Hub {site}, shift 7, from midnight to 06:00."
     );
     let filter = format!("($runs.$site={site} AND $runs.$shift=7) AND ($events.$source='$carrier' AND $events.$kind='$miss') AND ($events.$valid_min>=0 AND $events.$valid_min<360)");
-    let observed_miss =
-        format!("EXISTS (SELECT 1 FROM $events JOIN $runs ON $events.$run=$runs.$run WHERE {filter})");
+    let matching_events = format!("FROM $events JOIN $runs ON $events.$run=$runs.$run WHERE {filter}");
+    let observed_miss = format!("EXISTS (SELECT 1 {matching_events})");
     let horizon = format!("$site={site} AND $shift=7 AND $source='$carrier' AND $certified=1");
     let evidence = format!("SELECT $through_min, {observed_miss} AS any_missed FROM $frontiers WHERE {horizon} ORDER BY $batch DESC LIMIT 1;");
     let site_row = format!("FROM $sites WHERE $site={site}");
     let observed_sql = format!("SELECT {observed_miss} AS any_missed {site_row};");
-    let upper_sql = format!("SELECT CASE WHEN {observed_miss} THEN 1 WHEN (SELECT MAX($through_min) FROM $frontiers WHERE {horizon})>=360 THEN 0 ELSE 1 END AS any_missed {site_row};");
+    let certified_complete = format!("EXISTS (SELECT 1 FROM $frontiers WHERE ({horizon}) AND $through_min>=360)");
+    let upper_sql = format!("SELECT {observed_miss} OR NOT {certified_complete} AS any_missed {site_row};");
     let (request, oracle) = match beat {
         StoryBeat::Opening => (
             format!("I'm handing off the carrier desk at Hub {site}. How many dispatches were on our shift 7 roster?"),
@@ -45,10 +46,12 @@ pub(super) fn turn(
             let answer = if late_empty {
                 causal.ask_grounding = Some(t.grounding(("frontiers","through_min",100),
                     &["covered","cutoff","wait","partial","scope","01:40","certified slice"],"The log is append-only. Which reporting horizon do you mean?"));
-                causal.ask_grounding.as_mut().unwrap().required_citations.push(portia_sql::SqlScalar::Int(100));
+                let grounding = causal.ask_grounding.as_mut().expect("partial feed question");
+                grounding.required_citations.push(portia_sql::SqlScalar::Int(100));
+                grounding.accepted_questions.push("The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?".into());
                 causal.clarification_question = Some("The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?".into());
                 reply = "Report whether any dispatch missed in the covered slice only, from midnight up to minute 100; do not sign off the whole shift.".into();
-                format!("SELECT EXISTS (SELECT 1 FROM $events JOIN $runs ON $events.$run=$runs.$run WHERE {filter} AND $events.$valid_min<(SELECT MAX($through_min) FROM $frontiers WHERE {horizon})) AS any_missed {site_row};")
+                format!("SELECT EXISTS (SELECT 1 {matching_events} AND $events.$valid_min<$frontiers.$through_min) AS any_missed FROM $frontiers JOIN $sites USING ($site) WHERE {horizon} ORDER BY $through_min DESC LIMIT 1;")
             } else {
                 causal.read_obligation = ReadObligation::Threshold {
                     comparison: ThresholdComparison::AtLeast, target:1,
