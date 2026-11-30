@@ -7,7 +7,7 @@ use crate::{
 use portia_core::bpe::TOKEN_IM_START;
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, Mode, PenOwner};
+use portia_core::{CartridgeBank, EpistemicRuleTag, Mode, PenOwner};
 use portia_sql::{TableRowCount, TableSchemaInfo};
 use serde_json::json;
 use unicode_width::UnicodeWidthStr;
@@ -277,8 +277,9 @@ fn on_disk_wire_cartridge_manifest_probe_overlays_exact_layer_and_slot_ranges() 
     assert!(!mismatched.inspected_from_cartridge);
     assert_eq!(mismatched.router_layer, 22);
     assert_eq!(mismatched.base_intermediate_size, 6144);
-    assert_eq!(mismatched.orient_slot_range, (6144, 6144 + 40));
-    assert_eq!(mismatched.payload_layer_ranges, vec![(22, 6144 + 40, 6144 + 128)]);
+    let payload_start = 6144 + 2 * EpistemicRuleTag::ALL.len();
+    assert_eq!(mismatched.orient_slot_range, (6144, payload_start));
+    assert_eq!(mismatched.payload_layer_ranges, vec![(22, payload_start, 6144 + 128)]);
 
     std::fs::write(&manifest_path, b"{}").unwrap();
     assert!(pinned.model_scale_spec().inspected_from_cartridge);
