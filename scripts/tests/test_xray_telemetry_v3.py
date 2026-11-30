@@ -500,7 +500,7 @@ class XRayTelemetryV3Tests(unittest.TestCase):
                     ],
                 },
                 "ModePayload:Abstain": {
-                    "6": [_mk_slot(54, -e3, 0.2)],
+                    "6": [dict(_mk_slot(54, -e3, 0.2), obligation_id='payload_abstain_close_0_198')],
                 },
             },
         }
@@ -521,7 +521,8 @@ class XRayTelemetryV3Tests(unittest.TestCase):
             "banks": {
                 **round1_cart["banks"],
                 "ModePayload:Result": {"6": [_mk_slot(56, 2.5 * e2, 1.0)]},
-                "ModePayload:Abstain": {"6": [_mk_slot(54, 2.5 * e3, 1.0), _mk_slot(56, -2.5 * e3, 1.0)]},
+                "ModePayload:Abstain": {"6": [dict(_mk_slot(54, 2.5 * e3, 1.0), obligation_id='payload_abstain_refusal_step0', cursor_offset=0),
+                                             dict(_mk_slot(56, -2.5 * e3, 1.0), obligation_id='payload_abstain_close_0_198')]},
             },
         }
         X6[19] = -4.0 * e3
@@ -630,8 +631,8 @@ class XRayTelemetryV3Tests(unittest.TestCase):
                 },
                 "ModePayload:Write": {
                     "6": [
-                        _mk_subcone(52, 2.5 * e2, 0.5 * (e2 / 3.0 + e3 / 2.0), 2.0 * e0),
-                        _mk_subcone(54, 2.5 * e2, 0.5 * (e2 / 3.0 - e3 / 2.0), 2.0 * e1),
+                        dict(_mk_subcone(52, 2.5 * e2, 0.5 * (e2 / 3.0 + e3 / 2.0), 2.0 * e0), obligation_id='payload_write_opener_8966'),
+                        dict(_mk_subcone(54, 2.5 * e2, 0.5 * (e2 / 3.0 - e3 / 2.0), 2.0 * e1), obligation_id='payload_write_opener_12334'),
                     ]
                 },
             },

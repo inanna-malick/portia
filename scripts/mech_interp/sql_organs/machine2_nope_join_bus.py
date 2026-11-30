@@ -13,11 +13,11 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
+from .machine1_deltanet_eyelid import encode_probe_wire
 from .wire_templates import (
     CAL_JOIN_SYNTH_SCHEMAS,
     at_char,
     contained_tokens,
-    encoded_offsets,
     machine2_wire,
     resolve_qwen_wire_style,
 )
@@ -134,8 +134,8 @@ def compile_machine2_nope_relational_join_bus(
             for schema in CAL_JOIN_SYNTH_SCHEMAS:
                 mounter.mount("Prefill:ToolObs")
                 chat_join, ddl_span = machine2_wire(schema, wire_style=eff_style)
-                ids, offsets = encoded_offsets(tokenizer, chat_join)
                 fixture = f'{schema[0]}/{schema[1]} JOIN'
+                ids, offsets = encode_probe_wire(tokenizer, chat_join, wire_style=eff_style, fixture=fixture, with_offsets=True)
                 obs2_lo, obs2_hi = contained_tokens(offsets, *ddl_span)
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
@@ -157,7 +157,7 @@ def compile_machine2_nope_relational_join_bus(
                 sql_close_and_other_neg.extend(seq_act[sql_open_pos:join_kw_pos])
                 sql_close_and_other_neg.extend(seq_act[semi_close_pos:])
                 nonjoin, _ = machine2_wire(schema, join=False, wire_style=eff_style)
-                ids, offsets = encoded_offsets(tokenizer, nonjoin)
+                ids, offsets = encode_probe_wire(tokenizer, nonjoin, wire_style=eff_style, fixture=f'{schema[0]} non-JOIN', with_offsets=True)
                 captured.clear()
                 model(input_ids=torch.tensor([ids], dtype=torch.long, device=dev), use_cache=False)
                 start = at_char(offsets, nonjoin.rindex('SELECT '), 'SELECT', f'{schema[0]} non-JOIN')
@@ -171,6 +171,8 @@ def compile_machine2_nope_relational_join_bus(
     Xp_ddl, Xn_ddl = torch.stack(ddl_col_pos, dim=0), torch.stack(ddl_other_neg, dim=0)
     Xp_jq, Xn_jq = torch.stack(join_qry_pos, dim=0), torch.stack(sql_close_and_other_neg, dim=0)
     X_nonjoin = torch.cat(nonjoin_read_rows, dim=0) if nonjoin_read_rows else Xn_jq[:0]
+    guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = Xn_ddl
+    guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = torch.cat((Xn_jq, X_nonjoin))
     if f"activations.{up_l}" in tensors:
         X_cap_up = tensors[f"activations.{up_l}"].float()
         Xb_all = X_cap_up[:: max(1, X_cap_up.shape[0] // 768)][:768]

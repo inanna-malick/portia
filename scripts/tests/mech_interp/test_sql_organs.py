@@ -26,10 +26,12 @@ from mech_interp.sql_organs import wire_templates as wire
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
 
 
-def fixture_tokenizer():
+def fixture_tokenizer(*, postthink_tokens=False):
     pieces = dict(enumerate(['[UNK]', 'RETURN', ' rows', ' empty', '\n', 'OK', 'Summary', ':', ' OK']))
     pieces.update({60: ']', 42: 'K', 5140: ' PRO', 11261: 'BE', 18104: ' READ', 37272: ' WRITE',
                    5574: ' AS', 27604: ' RESULT', 13732: ' AB', 759: 'ST', 6622: 'AIN'})
+    if postthink_tokens:
+        pieces.update({248068: '<think>', 271: '\n\n', 248069: '</think>'})
     vocab = {pieces.get(index, f'~unused{index}~'): index for index in range(max(pieces) + 1)}
     for piece in map(chr, range(32, 127)):
         if piece not in vocab:
@@ -406,6 +408,23 @@ class WireTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_refreshed_guard_checks_original_negatives_not_unrelated_synthetic_rows(self):
+        entry = dict(slot_lo=4, slot_hi=5, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        manifest = dict(base_intermediate_size=4, banks={'OrientTrunk': {'0': [entry | dict(w_down=[[-.1]])],
+                        '1': [entry], '2': [entry]}}, header={})
+        tensors = {'activations.0': torch.ones(2, 1), 'activations.1': torch.ones(2, 1),
+                   'residuals.1': torch.full((2, 1), .01), 'activations.2': torch.ones(3, 1),
+                   'negative_rows.OrientTrunk.2': torch.zeros(1, 1)}
+        inputs = dict(indexed_layers={'0', '1'}, neg_indices_by_bank={'OrientTrunk': [0]}, max_neg_bf16_write_l2=.4,
+                      auxiliary_projection=('0', '1', torch.ones(1), 1e-6))
+        receipt = rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+        self.assertEqual(receipt['banks']['OrientTrunk']['2']['synthetic_neg_rows']['count'], 1)
+        self.assertEqual(manifest['header']['bf16_guard_receipt']['total_negative_rows_checked'], 3)
+        self.assertEqual(receipt['negative_guard_scope'], 'captured_sidecar_bf16_aux_estimate')
+        del manifest['banks']['OrientTrunk']['0']
+        with self.assertRaisesRegex(ValueError, 'bf16 guard leak'):
+            rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+
     def test_abstain_ids_checked_before_indexing(self):
         readout = dict(name='payload_abstain_refusal_step0', promote_token_id=16928, suppress_token_ids=[0])
         model = SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=torch.empty(16929, 1)))
@@ -420,7 +439,7 @@ class GateTests(unittest.TestCase):
     def test_silence_requires_guard_negative_rows(self):
         read, result = 'ModePayload:Read', 'ModePayload:Result'
         entry = dict(slot_lo=10, slot_hi=11, w_gate=[[0.0]], w_up=[[0.0]], w_down=[[1.0]])
-        manifest = dict(banks={name: {'0': [entry]} for name in (read, result)})
+        manifest = dict(banks={read: {'0': [dict(entry, obligation_id='read-close')]}, result: {'0': [dict(entry, cursor_offset=1)]}})
         worlds = [0, 1, 1] + [1] * 4 + [3] * 4
         obligation = dict(obligation_id='read-close', bank_name=read, layer=0, positive_prompt_indices=[1], negative_prompt_indices=[0])
         meta = dict(obligations=[obligation], capture_row_banks=[read] * 3 + [result] * 8)
@@ -670,15 +689,21 @@ class GateTests(unittest.TestCase):
                         positive_prompt_indices=list(indices), background_prompt_indices=[16])
                         for mode, indices in [('Result', range(8)), ('Read', range(8, 16))]])
                     tensors = {'activations.1': torch.cat([samples(axis) for axis in (8, 9, 10)])}
-                    with patch.object(machine1, '_capture_machine1_rows', return_value=rows), \
+                    def capture(*args, eye_rows=None, **kwargs):
+                        for group in (eye_rows or {}).values():
+                            group.append(samples(9)[0])
+                        return rows
+                    guard_rows = {}
+                    with patch.object(machine1, '_capture_machine1_rows', side_effect=capture), \
                             patch.object(machine1, '_extract_top_vocab_basis', return_value=basis[92:93]):
                         manifest = {'banks': {'OrientTrunk': {'1': [dict(w_gate=basis[65:66].tolist())]}}}
                         _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
-                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows={})
+                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows)
                     deployed = torch.tensor(recv[0]['w_down'])[:, 0]
                     self.assertLess(abs(deployed[65].item()), 1e-7)
                     self.assertTrue((z_rows[:3] @ deployed > 0).all())
                     self.assertEqual((len(obs), len(recv), len(eyelid)), (4, 1, 1))
+                    self.assertEqual(guard_rows[f"negative_rows.OrientTrunk.1.{eyelid[0]['guard_organ']}"].shape[0], 8 + 3)
                     self.assertNotIn('off_target_boundary_grazing_count', metrics)
 
     def test_receiver_opens_near_opposed_rows_after_projection(self):
@@ -772,7 +797,7 @@ class GateTests(unittest.TestCase):
                 all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
                 stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={},
                      sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
-                    manifest=full, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
+                    manifest=full, guard_inputs={}, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
                 if final_rung != 'v5a':
                     obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
                     machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
@@ -790,7 +815,10 @@ class GateTests(unittest.TestCase):
                             history = '<|im_start|>user\nRead.<|im_end|>\n' + wire.sql_turn('READ', 'Read.', 'SELECT 1') + wire.tool_response('sample')
                             if failure == 'no token covers observation close':
                                 tokens, edges = wire.encoded_offsets(tokenizer, wire.tool_response('sample'))
-                                with patch('mech_interp.sql_organs.machine1_deltanet_eyelid.encoded_offsets', return_value=(tokens, [(0, 0)] * len(edges))):
+                                def offsets(tok, text):
+                                    return ((tokens, [(0, 0)] * len(edges)) if text == wire.tool_response('sample')
+                                            else wire.encoded_offsets(tok, text))
+                                with patch('mech_interp.sql_organs.machine1_deltanet_eyelid.encoded_offsets', side_effect=offsets):
                                     _token_schedule(tokenizer, history, fixture='aquifer_wells/child')
                             tokenizer.add_tokens(['\n<|im_start|>assistant'])
                             _token_schedule(tokenizer, history + TURN_OPEN_PREFILL, fixture='aquifer_wells/child')
@@ -800,7 +828,7 @@ class GateTests(unittest.TestCase):
                                     return SimpleNamespace(logits=super().forward(input_ids))
                             from mech_interp.sql_organs.machine1_deltanet_eyelid import _cached_replay, _Span
                             _cached_replay(NoCache(2, 2), SimpleNamespace(mount=lambda bank: None), manifest, [0, 1],
-                                           [_Span('Prefill:ToolObs', 'tool_obs', 0, 2, 0)], fixture='aquifer_wells/zero_read')
+                                           [_Span('Prefill:ToolObs', 'tool_obs', 0, 2, 0, 0, 2)], fixture='aquifer_wells/zero_read')
                         has_bus = 'ModePayload:Read' in manifest['banks']
                         return dict(off_target_boundary_grazing_count=int(has_bus), off_target_act_max=0.,
                                     witness_retained_fractions=self.passing_fractions())
@@ -859,6 +887,11 @@ class GateTests(unittest.TestCase):
                                       dict(max_compiled_interior_act=interior), metrics)
 
         self.assertEqual(assess()['status'], 'passed')
+        silence = dict(max_compiled_interior_act=0., rows=[dict(id='ModePayload:Abstain[pos=0_MISSING]',
+                            bank='ModePayload:Abstain', status='uncompiled_gap')])
+        result = rails.assess_rails(manifest, guard, {'aux': dict(bg_max_act=0.)}, silence, {})
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('ModePayload:Abstain[pos=0_MISSING]', result['failures'][0])
         for change in (dict(off_target_act_max=.02), dict(witness_retained_fractions={}),
                        *(dict(witness_retained_fractions=self.passing_fractions() | {'loom_beams/one_read': bad})
                          for bad in (-1, .249, float('nan'), float('inf')))):

@@ -344,6 +344,7 @@ def compile_orient_unblending_clutches(
 def compile_toolobs_decay_scrub(
     meta: Dict[str, Any], tensors: Dict[str, torch.Tensor], *, model: Optional[nn.Module],
     tokenizer: Optional[Any], aux_layer: Optional[int], base_m: int, eff_scale: float,
+    guard_rows: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Compile a 2-slot static `bf16` `DecayScrub` diode on `Prefill:ToolObs` at `aux_layer` (`0` runtime hooks)."""
     if model is None or tokenizer is None or aux_layer is None or f"activations.{aux_layer}" not in tensors:
@@ -372,24 +373,23 @@ def compile_toolobs_decay_scrub(
     h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
     try:
         with torch.no_grad():
-            post_think = _pkg._is_post_think_capture(meta)
+            from ..sql_organs.machine1_deltanet_eyelid import _token_schedule
+            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, tool_response
+            style = resolve_qwen_wire_style(meta=meta)
             for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
                 for idx_o, body in enumerate(obs_list):
                     sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
                     mode_lbl = "READ" if is_sel else "PROBE"
-                    asst_head = (
-                        f"<|im_start|>assistant\n<think>\nInspect data.\n</think>\n[MODE: {mode_lbl}]\n"
-                        if post_think
-                        else f"<|im_start|>assistant\n<think>\n[MODE: {mode_lbl}]\nPlan: Inspect data.\n</think>\n"
-                    )
-                    chat = (
-                        f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
-                        f"{asst_head}<sql>\n{sql}\n</sql><|im_end|>\n"
-                        f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
-                    )
-                    full_ids = tokenizer.encode(chat, add_special_tokens=False)
-                    obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
-                    close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
+                    chat = (f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
+                            + assistant_turn(mode_lbl, 'Inspect data.', 'sql', sql, wire_style=style, cold=True)
+                            + tool_response(body))
+                    if style == POST_THINK_WIRE_STYLE:
+                        full_ids, spans = _token_schedule(tokenizer, chat, fixture='ToolObs scrub')
+                        obs_lo, close_lo = spans[-1].start, spans[-1].marker
+                    else:
+                        full_ids = tokenizer.encode(chat, add_special_tokens=False)
+                        obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
+                        close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
                     captured.clear()
                     model(input_ids=torch.tensor([full_ids], dtype=torch.long, device=dev), use_cache=False)
                     seq_act = captured[0][0]
@@ -432,7 +432,10 @@ def compile_toolobs_decay_scrub(
     act_mean = max(0.5, float((_pkg.F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
     r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
     wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
-    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
+    organ = 'toolobs_decay_scrub'
+    if guard_rows is not None:
+        guard_rows[f'negative_rows.Prefill:ToolObs.{aux_layer}.{organ}'] = Xn
+    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "guard_organ": organ, "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
 
 
 def build_world_midpoint_pair_gram(
@@ -544,4 +547,3 @@ def collect_pure_bank_guard_negatives(
             neg_indices_by_bank[bname_g] = pure_negs_g
         pos0_indices_by_bank[bname_g] = [int(orient_bg_fit_all[0])] if orient_bg_fit_all else []
     return neg_indices_by_bank, pos0_indices_by_bank
-

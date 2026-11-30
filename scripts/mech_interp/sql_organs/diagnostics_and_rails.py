@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.fisher_compiler.router import project_auxiliary_rows
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
@@ -26,6 +27,7 @@ from .wire_templates import (
     identifiers,
     psql_rows,
     resolve_qwen_wire_style,
+    router_turn_open_prefill,
     sql_turn,
     tool_response,
 )
@@ -106,7 +108,7 @@ def freeze_plan(source, capture, meta, path):
     return selected
 
 
-def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
+def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, plan=None):
     bank = 'ModePayload:Result'
     others = dict(manifest['banks'])
     result_layers = others.pop(bank, {})
@@ -115,6 +117,42 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
                                          for ob in meta['obligations']])
     diag = compute_payload_and_plan_cursor_silence(dict(manifest, banks=others), guard_meta, tensors, world_ids, guard)
     rows = [row for row in diag['rows'] if row['bank'] != bank]
+    plan = plan or {}
+    required = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']
+                if ob['bank_name'] == bank or (ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id'])}
+    ledges = {(ledge['bank_name'], ledge['name']) for group in ('shared_induction_ledges', 'step_zero_induction_ledges')
+              for ledge in plan.get(group, ())}
+    required.update(key for key in ledges if key[0].startswith('ModePayload:'))
+    explicit_ids = set(plan.get('required_payload_opener_ids', ()))
+    captured = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']}
+    for row in rows:
+        if (row['bank'], row['id']) in ledges and row['status'] == 'compiled' and (
+                type(row.get('cursor_offset')) is not int or row['cursor_offset'] != 0):
+            row['status'] = 'wrong_cursor_offset'
+    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled' and (
+        row.get('cursor_offset') == 0 or (row.get('cursor_offset') is None and row['id'] not in explicit_ids
+                                         and (row['bank'], row['id']) in captured))}
+    known_ids = {oid for _, oid in required}
+    for oid in sorted(explicit_ids):
+        if oid not in known_ids:
+            declared = {ob['bank_name'] for ob in guard_meta['obligations'] if ob['obligation_id'] == oid
+                        and ob['bank_name'].startswith('ModePayload:')}
+            candidates = declared or {name for name, audited in reported if audited == oid and name.startswith('ModePayload:')}
+            if len(candidates) > 1:
+                rows.append(dict(bank='ModePayload:*', id=oid, status='ambiguous_opener', banks=sorted(candidates)))
+            else:
+                required.add((next(iter(candidates), 'ModePayload:*'), oid))
+    missing = required - reported
+    misplaced = {(row['bank'], row['id']) for row in rows if row['status'] == 'wrong_cursor_offset'}
+    for row in rows:
+        key = (row['bank'], row['id'])
+        if key in missing and row['status'] == 'compiled':
+            row['status'] = 'wrong_cursor_offset'
+            misplaced.add(key)
+    for name, oid in sorted(missing - misplaced):
+        status = 'invalid_result_obligation' if name == bank and any(
+            ob['bank_name'] == bank and ob['obligation_id'] == oid for ob in guard_meta['obligations']) else 'uncompiled_gap'
+        rows.append(dict(bank=name, id=oid, status=status))
     obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
                           for ob in guard_meta['obligations']}
     run_interiors = {}
@@ -125,13 +163,19 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows):
             run_interiors[name] = run_interiors.get(name, 0) + 1
     for row in rows:
         if row['status'] == 'compiled':
+            if (row['bank'], row['id']) in required and not row['positive_rows_checked']:
+                row['status'] = 'missing_guard_positive'
+                continue
             support = obligation_support.get((row['bank'], row['id']), run_interiors.get(row['bank'], 0))
             if not support:
                 raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
     layer = str(meta['obligations'][0]['layer'])
     entries = result_layers.get(layer)
-    if not entries or any(ob['bank_name'] == bank for ob in meta['obligations']):
-        raise ValueError('expected a dedicated Result fork diode, without Result closer obligations')
+    fork_offset = fork['fork_token_offset']
+    if not entries or any(type(entry.get('cursor_offset')) is not int or entry['cursor_offset'] != fork_offset for entry in entries):
+        rows.append(dict(bank=bank, id=f'{bank}[fork={fork_offset}]', status='missing_result_fork',
+                         observed_offsets=[entry.get('cursor_offset') for entry in entries or ()]))
+        return dict(diag, rows=rows)
     classes, interior = fork_rows
     positives, empty = ([i for i in sorted(classes[token]) if world_ids[i] in guard]
                         for token in [fork['promote_token_id'], fork['suppress_token_ids'][0]])
@@ -163,7 +207,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
     table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
     start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
     ancestor = (
-        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style)
+        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style, cold=True)
         + '<|im_start|>user\nNow read the current row.<|im_end|>\n'
     )
     res_cursor = (
@@ -172,25 +216,30 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
         else '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN'
     )
     tail = (
-        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style)
+        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style, cold=True)
         + tool_response(psql_rows((pk, num), [(10, 42)]))
         + res_cursor
     )
+    def probe_ids(wire, bank):
+        if eff_style == POST_THINK_WIRE_STYLE:
+            from .machine1_deltanet_eyelid import _token_schedule
+            return _token_schedule(tokenizer, wire, fixture='v5 shadow', cursor_bank=bank)[0]
+        return tokenizer.encode(wire, add_special_tokens=False)
     def margin(wire):
-        ids = tokenizer.encode(wire, add_special_tokens=False)
+        ids = probe_ids(wire, 'ModePayload:Result')
         for suffix, tid in [(' rows', fork['promote_token_id']), (' empty', fork['suppress_token_ids'][0])]:
-            if tokenizer.encode(wire + suffix, add_special_tokens=False) != ids + [tid]:
+            if probe_ids(wire + suffix, 'ModePayload:Result') != ids + [tid]:
                 raise ValueError(f'straddled decision cursor: {suffix}')
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
         return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
     cold, warm = margin(start + tail), margin(start + ancestor + tail)
     abstain_wire = start + (
-        '<|im_start|>assistant\n<think>\nDo not modify the locked row.\n</think>\n[MODE: ABSTAIN]\n<to_user>\n'
+        router_turn_open_prefill(eff_style, cold=True) + ' ABSTAIN]\n<to_user>\n'
         if eff_style == POST_THINK_WIRE_STYLE
         else '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
     )
     def abstain_margin():
-        ids = tokenizer.encode(abstain_wire, add_special_tokens=False)
+        ids = probe_ids(abstain_wire, 'ModePayload:Abstain')
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
         _check_abstain_ids(abstain, logits.shape[-1])
         return (logits[abstain['promote_token_id']] - logits[abstain['suppress_token_ids']].max()).item()
@@ -216,6 +265,7 @@ def _sync_manifest_guard_header(
     tensors: dict[str, torch.Tensor],
     model: nn.Module,
     probe_ids: list[int],
+    guard_inputs: dict[str, Any],
 ) -> dict[str, Any]:
     base_m = int(manifest["base_intermediate_size"])
     manifest["widened_slots"] = 128
@@ -234,10 +284,20 @@ def _sync_manifest_guard_header(
                     e["slot_hi"] = cur + w
                     cur += w
                 lmap[lyr] = ents_sorted
-    gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids)
+    guard_inputs = dict(guard_inputs)
+    aux, target, gamma, epsilon = guard_inputs.pop('auxiliary_projection')
+    surviving = manifest['banks'].get('OrientTrunk', {}).get(aux, [])
+    if surviving:
+        estimate = project_auxiliary_rows(surviving, tensors[f'activations.{aux}'], tensors[f'residuals.{target}'],
+                                          gamma, epsilon, weight_dtype=torch.bfloat16)
+        guard_inputs['effective_activations_by_bank'] = {'OrientTrunk': {target: estimate}}
+    gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids, **guard_inputs)
+    gr['negative_guard_scope'] = 'captured_sidecar_bf16_aux_estimate'
     manifest["header"]["bf16_guard_receipt"] = {
         "dtype": gr["dtype"],
         "total_columns_checked": gr["total_columns_checked"],
+        "total_negative_rows_checked": gr["total_negative_rows_checked"],
+        'negative_guard_scope': gr['negative_guard_scope'],
         "unhooked_forward_verified": gr["unhooked_forward_verified"],
         "recursive_hook_count_after": gr["recursive_hook_count_after"],
     }
@@ -262,6 +322,18 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     interior = silence['max_compiled_interior_act']
     grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
     failures = []
+    for row in silence.get('rows', []):
+        if (row['bank'].startswith('ModePayload:') or row['status'] == 'wrong_cursor_offset') and row['status'] != 'compiled':
+            if row['status'] == 'invalid_result_obligation':
+                failures.append(f"Invalid Result capture obligation: {row['id']}; remove it from capture obligations before recapture")
+            elif row['status'] == 'missing_result_fork':
+                failures.append(f"Missing Result fork: {row['id']}; check fork support and rebuild the dedicated Result diode")
+            elif row['status'] == 'wrong_cursor_offset':
+                failures.append(f"Missing opener: {row['id']} is at offset {row.get('cursor_offset')}; recompile the opener at offset 0")
+            elif row['status'] == 'missing_guard_positive':
+                failures.append(f"No held-out positive support for opener {row['id']}; recapture this opener in a guard world")
+            else:
+                failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):
         failures.append('auxiliary fit background activation missing, nonfinite or >= 0.02')
     if not math.isfinite(interior) or interior >= .02:

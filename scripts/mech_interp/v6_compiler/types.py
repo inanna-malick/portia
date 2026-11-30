@@ -9,6 +9,15 @@ import torch
 
 
 @dataclass(frozen=True)
+class SupplementalFusionRows:
+    """Scheduled replay activations, including the first Base token after each SQL payload."""
+
+    labels: list[str]
+    activations: torch.Tensor
+    sql_detach_rows: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class TransportBasisReceipt:
     """Measured multi-layer transport basis `B_dark` from `src_layer` MLP output to `dst_layer` residual.
 

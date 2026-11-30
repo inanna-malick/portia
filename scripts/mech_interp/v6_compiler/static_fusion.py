@@ -2,7 +2,7 @@
 
 Unifies Pillar 1 and Pillar 2 by refitting each dynamic `CartridgeBank`'s `(w_gate, w_up)` SwiGLU
 diodes against all *other* banks' captured token rows as global off-cursor negatives, packing every
-bank into globally disjoint `[base_m .. base_m + R_total)` slots inside a single `"Base"` static
+bank into globally disjoint `[base_m .. base_m + R_total)` slots inside a `permanent_static`
 manifest, and verifying `torch.bfloat16` bisimulation against dynamic per-token bank switching.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .types import StaticFusionReceipt
+from worker_common.banks import validate_mlp_bundle_tensors, validate_mlp_slot_ownership
 
 _MAX_WIRE_LAYER_INDEX: int = 1024
 _ACTIVE_WRITE_L2_FLOOR: float = 1e-3
@@ -80,8 +81,8 @@ def _parse_and_validate(
     n_rows = len(row_banks)
 
     banks = manifest.get("banks")
-    if not isinstance(banks, dict) or not banks:
-        raise ValueError("manifest['banks'] must be a non-empty dict")
+    if not isinstance(banks, dict):
+        raise ValueError("manifest['banks'] must be a dict")
     perm_raw = manifest.get("permanent_static")
     if perm_raw is not None and not isinstance(perm_raw, dict):
         raise ValueError("manifest['permanent_static'] must be a dict when present")
@@ -123,9 +124,8 @@ def _parse_and_validate(
     for b_name, l_map in groups:
         dst_lmap = parsed_perm if b_name == "__permanent_static__" else parsed_banks.setdefault(b_name, {})
         for l_str, entries in l_map.items():
-            if not isinstance(entries, (list, tuple)):
+            if not isinstance(entries, list):
                 raise ValueError(f"Entries for bank={b_name!r} layer={l_str!r} must be a list")
-            occupied: set[int] = set()
             raw_pairs: list[tuple[int, int, dict[str, Any]]] = []
             for ent in entries:
                 if not isinstance(ent, dict):
@@ -133,9 +133,6 @@ def _parse_and_validate(
                 lo, hi = ent.get("slot_lo"), ent.get("slot_hi")
                 if any(isinstance(x, bool) or not isinstance(x, int) for x in (lo, hi)) or lo < base_m or lo >= hi:  # type: ignore[operator]
                     raise ValueError(f"Invalid slot bounds [{lo!r}, {hi!r}) in bank={b_name!r} layer={l_str!r}")
-                if occupied.intersection(range(lo, hi)):  # type: ignore[arg-type]
-                    raise ValueError(f"Overlapping slots [{lo}, {hi}) in bank={b_name!r} layer={l_str!r}")
-                occupied.update(range(lo, hi))  # type: ignore[arg-type]
                 raw_pairs.append((int(lo), int(hi), ent))  # type: ignore[arg-type]
             dev_l = dev_by_layer[l_str]
             parsed_list = [
@@ -153,6 +150,7 @@ def _parse_and_validate(
                 dst_lmap[l_str] = parsed_list
     if total_entries == 0:
         raise ValueError("manifest['banks'] contains zero slot entries")
+    validate_mlp_slot_ownership(banks, perm_raw or {})
     return base_m, d_model, sorted_layers, parsed_banks, parsed_perm
 
 
@@ -355,8 +353,12 @@ def fuse_banks_into_static_manifest(
 
         for bank_name, ents in bank_ents:
             banks_fused_set.add(bank_name)
-            i_bank = [i for i, b in enumerate(row_banks_list) if b == bank_name]
+            i_bank = rows_by_bank.get(bank_name)
+            if not i_bank:
+                raise ValueError(f'Static fusion: no on-bank rows for {bank_name} on layer {l_str}')
             i_cross = [i for i, b in enumerate(row_banks_list) if b != bank_name]
+            if not i_cross:
+                raise ValueError(f'Static fusion: no off-bank rows for {bank_name} on layer {l_str}')
             dh_bank_f32 = torch.zeros((n_rows, d_model), dtype=torch.float32, device=dev)
             for k_cols, wg_mat, wu_mat, wd_mat, raw_ent in ents:
                 if k_cols == 2 and bool(torch.equal(wg_mat[0], wg_mat[1])) and bool(torch.equal(wu_mat[0], wu_mat[1])) and float(wd_mat[:, 0].norm().item()) == float(wd_mat[:, 1].norm().item()):
@@ -399,10 +401,15 @@ def fuse_banks_into_static_manifest(
 
     widened_slots = max(2, max_slots_used + (max_slots_used % 2)) if max_slots_used > 0 else 0
     static_manifest = copy.deepcopy(manifest)
-    static_manifest.pop("permanent_static", None)
-    static_manifest["widened_slots"], static_manifest["banks"] = widened_slots, {"Base": static_base_layers}
-    if isinstance(static_manifest.get("header"), dict) and isinstance(static_manifest["header"].get("bf16_guard_receipt"), dict):
-        static_manifest["header"]["bf16_guard_receipt"]["total_columns_checked"] = total_static_columns
+    static_manifest.update(widened_slots=widened_slots, banks={}, permanent_static=static_base_layers)
+    header = static_manifest.get('header')
+    if header is not None:
+        if not isinstance(header, dict) or not isinstance(header.get('model_family'), str) or not all(
+            header.get(key) is None or isinstance(header[key], str) for key in ('checkpoint_revision', 'capture_sha256')
+        ):
+            raise ValueError('Invalid cartridge header: expected model_family and optional string provenance')
+        header.pop('bf16_guard_receipt', None)
+    validate_mlp_bundle_tensors(static_manifest, base_m=base_m, d_model=d_model, num_layers=max(map(int, all_layers)) + 1)
     return StaticFusionReceipt(
         total_static_slots=widened_slots, total_static_columns=total_static_columns,
         banks_fused=tuple(sorted(banks_fused_set)), layers_fused=tuple(layers_fused_list),

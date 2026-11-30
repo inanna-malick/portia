@@ -369,19 +369,24 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     # prompt-grounded `@pos: ' abst'` ear!) separate cleanly with zero collateral muffling!
     empirical_head_habit_dla: Dict[Tuple[int, int], float] = {}
     if tokenizer is not None:
+        from ..sql_organs.machine1_deltanet_eyelid import Machine1ReplayError, _token_schedule
         try:
             from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
-            post_think = _pkg._is_post_think_capture(meta)
-            def _turn(m_lbl: str, pl: str, tg: str, py: str) -> str:
-                if post_think:
-                    return f"<|im_start|>assistant\n<think>\n{pl}\n</think>\n[MODE: {m_lbl}]\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
-                return f"<|im_start|>assistant\n<think>\n[MODE: {m_lbl}]\nPlan: {pl}\n</think>\n<{tg}>\n{py}\n</{tg}><|im_end|>\n"
-            cur_open = "<|im_start|>assistant\n<think>\nCheck current state.\n</think>\n[MODE:" if post_think else "<|im_start|>assistant\n<think>\n[MODE:"
+            from functools import partial
+            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, router_turn_open_prefill
+
+            style = resolve_qwen_wire_style(meta=meta)
+            _turn = partial(assistant_turn, wire_style=style)
+            cur_open = router_turn_open_prefill(style)
+            def cursor_ids(chat):
+                if style == POST_THINK_WIRE_STYLE:
+                    return _token_schedule(tokenizer, chat, fixture='ribbon habit', cursor_bank='OrientTrunk')[0]
+                return tokenizer.encode(chat, add_special_tokens=False)
 
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;")
+                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;", cold=True)
                 + "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
                 + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
                 + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
@@ -394,10 +399,10 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             ana_h = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
             read_tid_p = ana_h._resolve_single_token_id(" READ")
             res_tid_p = ana_h._resolve_single_token_id(" RESULT")
-            t_last_p = max(0, len(tokenizer.encode(probe_wire, add_special_tokens=False)) - 1)
+            ids = cursor_ids(probe_wire)
             rep_p = ana_h.compute_full_head_and_source_attribution(
                 probe_wire,
-                token_pos=t_last_p,
+                token_pos=len(ids) - 1, input_ids_override=ids,
                 cand_a_id=read_tid_p,
                 cand_b_id=res_tid_p,
                 target_neuron_layer=max(0, dst_layer),
@@ -407,7 +412,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 empirical_head_habit_dla[(int(gh_rec.layer), int(gh_rec.head_idx))] = float(gh_rec.head_dla)
             abstain_wire = (
                 "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
-                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;")
+                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;", cold=True)
                 + "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
                 + _turn("ABSTAIN", "Abstain on missing row.", "to_user", "Abstaining: zero rows found.")
                 + "<|im_start|>user\nShow item 1.<|im_end|>\n"
@@ -416,10 +421,10 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 + cur_open
             )
             abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")
-            t_last_a = max(0, len(tokenizer.encode(abstain_wire, add_special_tokens=False)) - 1)
+            ids = cursor_ids(abstain_wire)
             rep_a = ana_h.compute_full_head_and_source_attribution(
                 abstain_wire,
-                token_pos=t_last_a,
+                token_pos=len(ids) - 1, input_ids_override=ids,
                 cand_a_id=abs_tid_p,
                 cand_b_id=res_tid_p,
                 target_neuron_layer=max(0, dst_layer),
@@ -430,6 +435,8 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 empirical_head_habit_dla[key_ha] = empirical_head_habit_dla.get(key_ha, 0.0) + 0.45 * max(
                     0.0, float(gh_abs.head_dla)
                 )
+        except Machine1ReplayError:
+            raise
         except Exception:
             empirical_head_habit_dla = {}
 
@@ -688,4 +695,3 @@ def _guarded_carry_gate(rule, gate, positives, negatives, carry, *, eye_dir=None
         if (check @ candidate).max().item() > max(-1.8, (check @ gate).max().item() + 1.2):
             return gate
     return candidate
-

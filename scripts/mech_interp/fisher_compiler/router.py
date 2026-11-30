@@ -10,8 +10,22 @@ from portia_schemas.capture_and_plan import capture_sidecar_path
 from .ribbon import _guarded_carry_gate, _stage_carry_deltas
 
 
+@torch.no_grad()
+def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, weight_dtype=torch.float32):
+    """Fisher's additive auxiliary-write estimate, not a recurrent transcript replay."""
+    gate, up, down = (torch.cat([torch.as_tensor(entry[key], dtype=weight_dtype).float() for entry in entries], dim=axis)
+                      for key, axis in [('w_gate', 0), ('w_up', 0), ('w_down', 1)])
+    chunks = []
+    for inputs, residual in zip(activations.split(16384), residuals.split(16384), strict=True):
+        inputs = inputs.float()
+        shifted = residual.float() + (_pkg.F.silu(inputs @ gate.T) * (inputs @ up.T)) @ down.T
+        chunks.append(shifted / shifted.square().mean(dim=-1, keepdim=True).add(epsilon).sqrt() * gamma)
+    return torch.cat(chunks)
+
+
 class _SolveGeometry:
     def prepare(self):
+        self.synthetic_guard_rows = {}
         cpath = _pkg.Path(self.capture_json_path)
         if self.preloaded_bundle is not None:
             cached_meta, self.tensors = self.preloaded_bundle
@@ -41,7 +55,8 @@ class _SolveGeometry:
 
         for obligation in self.meta["obligations"]:
             if obligation["bank_name"] == "ModePayload:Result":
-                raise ValueError("ModePayload:Result is grammar-owned and cannot contain weight slots")
+                raise ValueError(f"{obligation['obligation_id']}: ModePayload:Result capture obligations cannot contain weight slots; "
+                                 "recapture without this obligation and audit the dedicated Result fork diode")
 
         self.layer = int(self.plan.get("target_layer") or self.meta["obligations"][0]["layer"])
         self.aux_layer = int(self.plan["aux_layer"]) if self.plan.get("aux_layer") is not None else -1
@@ -156,33 +171,12 @@ class _SolveGeometry:
         if self.l15_entries and self.aux_layer >= 0 and f"activations.{self.aux_layer}" in self.tensors and self.R_all is not None:
             with _pkg.torch.no_grad():
                 X_aux_src = self.tensors[f"activations.{self.aux_layer}"]
-                wg15_cat = _pkg.torch.cat([_pkg.torch.tensor(e15["w_gate"], dtype=_pkg.torch.float32) for e15 in self.l15_entries], dim=0)
-                wu15_cat = _pkg.torch.cat([_pkg.torch.tensor(e15["w_up"], dtype=_pkg.torch.float32) for e15 in self.l15_entries], dim=0)
-                wd15_cat = _pkg.torch.cat([_pkg.torch.tensor(e15["w_down"], dtype=_pkg.torch.float32) for e15 in self.l15_entries], dim=1)
-                eff_chunks: List[torch.Tensor] = []
-                for ch_lo in range(0, self.n_rows, 16384):
-                    ch_hi = min(self.n_rows, ch_lo + 16384)
-                    xa_ch = X_aux_src[ch_lo:ch_hi].float()
-                    dh_ch = (_pkg.F.silu(xa_ch @ wg15_cat.T) * (xa_ch @ wu15_cat.T)) @ wd15_cat.T
-                    h22_ch = self.R_all[ch_lo:ch_hi].float() + dh_ch
-                    rms_ch = h22_ch.pow(2).mean(dim=-1, keepdim=True).add(self.rms_norm_eps).sqrt()
-                    eff_chunks.append((h22_ch / rms_ch) * self.gamma_l22_cpu.unsqueeze(0))
-                self.X_all_eff = _pkg.torch.cat(eff_chunks, dim=0)
+                projection = (X_aux_src, self.R_all, self.gamma_l22_cpu, self.rms_norm_eps)
+                self.X_all_eff = project_auxiliary_rows(self.l15_entries, *projection)
 
                 eye_slice = self.l15_entries[n_ribbon_l15:]
                 if eye_slice:
-                    wg_ey = _pkg.torch.cat([_pkg.torch.tensor(e15["w_gate"], dtype=_pkg.torch.float32) for e15 in eye_slice], dim=0)
-                    wu_ey = _pkg.torch.cat([_pkg.torch.tensor(e15["w_up"], dtype=_pkg.torch.float32) for e15 in eye_slice], dim=0)
-                    wd_ey = _pkg.torch.cat([_pkg.torch.tensor(e15["w_down"], dtype=_pkg.torch.float32) for e15 in eye_slice], dim=1)
-                    eye_chunks: List[torch.Tensor] = []
-                    for ch_lo in range(0, self.n_rows, 16384):
-                        ch_hi = min(self.n_rows, ch_lo + 16384)
-                        xa_ch = X_aux_src[ch_lo:ch_hi].float()
-                        dh_ey = (_pkg.F.silu(xa_ch @ wg_ey.T) * (xa_ch @ wu_ey.T)) @ wd_ey.T
-                        h22_ey = self.R_all[ch_lo:ch_hi].float() + dh_ey
-                        rms_ey = h22_ey.pow(2).mean(dim=-1, keepdim=True).add(self.rms_norm_eps).sqrt()
-                        eye_chunks.append((h22_ey / rms_ey) * self.gamma_l22_cpu.unsqueeze(0))
-                    self.X_eyelid_only = _pkg.torch.cat(eye_chunks, dim=0)
+                    self.X_eyelid_only = project_auxiliary_rows(eye_slice, *projection)
 
         self.eff_fit, self.traj_means_eff_fit, X_bg_eff_fit = (
             _pkg.build_orient_stage_tables(self.meta, self.X_all_eff, self.traj_ids, self.fit_trajs, episode_ids=self.ep_ids)
@@ -666,7 +660,7 @@ class _SolveRouter:
         if self.enable_toolobs_decay_scrub and not self.router_only and self.model is not None and self.tokenizer is not None:
             scrub_entries, scrub_metrics = _pkg.compile_toolobs_decay_scrub(
                 self.meta, self.tensors, model=self.model, tokenizer=self.tokenizer,
-                aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale,
+                aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale, guard_rows=self.synthetic_guard_rows,
             )
             if scrub_entries:
                 self.banks_out.setdefault("Prefill:ToolObs", {})[str(self.aux_layer)] = scrub_entries

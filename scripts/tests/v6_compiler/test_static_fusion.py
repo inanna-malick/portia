@@ -128,6 +128,29 @@ def _build_contaminated_layer_fixture(
 
 
 class StaticFusionTests(unittest.TestCase):
+    def test_source_slot_overlap_and_absent_off_bank_rows_fail_closed(self):
+        read = 'ModePayload:Read'
+        weights = dict(slot_lo=8, slot_hi=9, w_gate=[[0.]], w_up=[[0.]], w_down=[[0.]])
+        manifest = dict(base_intermediate_size=8, widened_slots=2, banks={read: {'0': [weights]}})
+        tensors = {'activations.0': torch.ones(2, 1)}
+        with self.assertRaisesRegex(ValueError, 'Permanent static and dynamic slots overlap on layer 0'):
+            fuse_banks_into_static_manifest(dict(manifest, permanent_static={'0': [weights]}), tensors, [read, 'Base'])
+        weights.update(w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        with self.assertRaisesRegex(ValueError, 'no off-bank rows for ModePayload:Read on layer 0'):
+            fuse_banks_into_static_manifest(manifest, tensors, [read, read])
+
+    def test_packed_capacity_uses_worker_limit_not_dynamic_bank_maximum(self):
+        for width in (64, 65, 66):
+            entry = dict(slot_lo=8, slot_hi=8 + width, w_gate=[[0.]] * width, w_up=[[0.]] * width, w_down=[[0.] * width])
+            labels = ['OrientTrunk', 'ModePayload:Read']
+            manifest = dict(base_intermediate_size=8, widened_slots=width, banks={name: {'0': [entry]} for name in labels})
+            args = manifest, {'activations.0': torch.ones(2, 1)}, labels
+            if width == 64:
+                self.assertEqual(fuse_banks_into_static_manifest(*args).total_static_slots, 128)
+            else:
+                with self.assertRaisesRegex(ValueError, 'widened_slots'):
+                    fuse_banks_into_static_manifest(*args)
+
     def test_four_bank_cross_contaminated_refit_passes_bf16_bisimulation(self) -> None:
         d, n_rows, base_m = 48, 64, 128
         x18, row_banks, ents18, pos_by_bank = _build_contaminated_layer_fixture(1801, d=d, base_m=base_m)
@@ -173,9 +196,10 @@ class StaticFusionTests(unittest.TestCase):
         self.assertTrue(set(DYNAMIC_BANKS).issubset(set(receipt.banks_fused)))
 
         static_manifest = receipt.static_manifest
-        self.assertEqual(list(static_manifest["banks"].keys()), ["Base"])
+        self.assertEqual(static_manifest["banks"], {})
+        validate_mlp_bundle_tensors(static_manifest, d_model=d, base_m=base_m, num_layers=28)
         self.assertEqual(static_manifest.get("base_intermediate_size"), base_m)
-        base_layers = static_manifest["banks"]["Base"]
+        base_layers = static_manifest["permanent_static"]
         self.assertEqual(set(base_layers.keys()), {"18", "22"})
         widened_slots = int(static_manifest["widened_slots"])
         self.assertGreaterEqual(widened_slots, 4)
@@ -228,7 +252,7 @@ class StaticFusionTests(unittest.TestCase):
         receipt = fuse_banks_into_static_manifest(
             manifest, {"activations.22": x}, row_banks, bisimulation_tol_bf16=0.08, max_cross_bank_leak_f32=0.03
         )
-        fused = sorted(receipt.static_manifest["banks"]["Base"]["22"], key=lambda e: int(e["slot_lo"]))
+        fused = sorted(receipt.static_manifest["permanent_static"]["22"], key=lambda e: int(e["slot_lo"]))
         wg_f = torch.cat([torch.as_tensor(e["w_gate"], dtype=torch.float32) for e in fused], dim=0)
         wu_f = torch.cat([torch.as_tensor(e["w_up"], dtype=torch.float32) for e in fused], dim=0)
         wd_f = torch.cat([torch.as_tensor(e["w_down"], dtype=torch.float32) for e in fused], dim=1)

@@ -43,7 +43,7 @@ from .diagnostics_and_rails import (
     _sync_manifest_guard_header, assess_rails, calibration_audit, freeze_plan,
     render_v5_card, v5_shadow, v5_silence,
 )
-from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
+from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, encode_probe_wire, recapture_machine1_grazing
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
 from .wire_templates import (
     POST_THINK_WIRE_STYLE,
@@ -258,7 +258,8 @@ def _compile_rungs(args, rungs):
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    ids = tokenizer.encode('<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style), add_special_tokens=False)
+    ids, _ = encode_probe_wire(tokenizer, '<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style, cold=True),
+                               wire_style=wire_style, fixture='v5 guard')
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
     provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
@@ -284,7 +285,7 @@ def _compile_rungs(args, rungs):
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
             core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
             cv_diags.append(core_cv['diagnostics'])
-            full = compile_fisher_cartridge_from_captures(args.captures, **options)
+            full = compile_fisher_cartridge_from_captures(args.captures, retain_guard_inputs=bool(stage), **options)
             manifest = full['manifest']
             if stage:
                 with _report_replay_failure(out, rung, provenance):
@@ -303,7 +304,7 @@ def _compile_rungs(args, rungs):
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
-        deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids)
+        deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids, full['guard_inputs'])
                           if stage else full['bf16_guard_receipt'])
         if stage:
             with _report_replay_failure(out, rung, provenance):
@@ -311,7 +312,7 @@ def _compile_rungs(args, rungs):
                                             machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads'], **style_kw))
         diag_manifest = manifest if stage else core_cv['manifest']
         cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
-        sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows)
+        sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
         shd = v5_shadow(model, tokenizer, manifest, fork, abstain, **style_kw)
         render_v5_card(sil, shd, out / 'fig6_payload_cursor_shadowing_and_interior_silence.png')
         legacy_control = stage == 0 and args.include_legacy_json_controls

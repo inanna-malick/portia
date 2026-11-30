@@ -9,7 +9,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -31,6 +32,79 @@ def _make_slot_entry(slot_lo: int = 8, slot_hi: int = 9, d_model: int = 8) -> di
 
 
 class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
+    def test_optional_fla_dispatch_and_half_precision_conv_update(self):
+        import torch
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+        from worker_common.checkpoint.loading import _install_fast_qwen35_kernels_if_available
+
+        cuda = SimpleNamespace(chunk_gated_delta_rule=Mock(), fused_recurrent_gated_delta_rule=Mock())
+        original_conv = hf.causal_conv1d_update
+        from inspect import unwrap
+        chunk, recurrent = map(unwrap, (hf.torch_chunk_gated_delta_rule, hf.torch_recurrent_gated_delta_rule))
+        package = SimpleNamespace(ops=SimpleNamespace(gated_delta_rule=cuda))
+        with patch.dict(sys.modules, {'fla': package, 'fla.ops.gated_delta_rule': cuda}):
+            def dispatched(name, reference):
+                return hf.use_kernel_func_from_hub_with_fallback(name, 'fla')(reference)
+            wrapped_chunk = dispatched('chunk_gated_delta_rule', chunk)
+            wrapped_recurrent = dispatched('fused_recurrent_gated_delta_rule', recurrent)
+            self.assertIs(wrapped_chunk(torch.zeros(1)), cuda.chunk_gated_delta_rule.return_value)
+            self.assertIs(wrapped_recurrent(torch.zeros(1)), cuda.fused_recurrent_gated_delta_rule.return_value)
+            cuda.chunk_gated_delta_rule.reset_mock()
+            cuda.fused_recurrent_gated_delta_rule.reset_mock()
+        with patch.dict(sys.modules, {'fla.ops.gated_delta_rule': cuda}), patch.multiple(
+            hf, create=True, _portia_fast_kernels_bound=False, torch_chunk_gated_delta_rule=wrapped_chunk,
+            torch_recurrent_gated_delta_rule=wrapped_recurrent, causal_conv1d_update=original_conv,
+        ):
+            _install_fast_qwen35_kernels_if_available()
+            for bound, fallback, fast in [(hf.torch_chunk_gated_delta_rule, chunk, cuda.chunk_gated_delta_rule),
+                                          (hf.torch_recurrent_gated_delta_rule, recurrent, cuda.fused_recurrent_gated_delta_rule)]:
+                query = torch.ones(1, 2, 1, 2)
+                params = dict(g=torch.zeros(1, 2, 1), beta=torch.ones(1, 2, 1), output_final_state=True)
+                expected = fallback(query, query, query, **params)
+                actual = bound(query, query, query, **params)
+                for tensor, reference in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(tensor, reference)
+                values = query.clone()
+                values[:, 1] = 0
+                for packed in (dict(cu_seqlens=torch.tensor([0, 1, 2])), dict(seq_idx=torch.tensor([[0, 1]]))):
+                    with self.assertRaisesRegex(ValueError, 'packed sequences'):
+                        bound(query, query, values, **params, **packed)
+                fast.assert_not_called()
+                self.assertIs(bound(SimpleNamespace(is_cuda=True)), fast.return_value)
+            for dtype in (torch.bfloat16, torch.float16):
+                eps = torch.finfo(dtype).eps
+                weight = torch.tensor([[1 + eps, -1.]], dtype=dtype)
+                state = torch.tensor([[[0., 1 + eps]]], dtype=dtype)
+                inputs = torch.tensor([[[1 + 2 * eps]]], dtype=dtype)
+                for bias in (None, torch.tensor([eps], dtype=dtype)):
+                    for act in (None, 'silu'):
+                        ref_state, fast_state = state.clone(), state.clone()
+                        expected = original_conv(inputs, ref_state, weight, bias, act)
+                        got = hf.causal_conv1d_update(inputs, fast_state, weight, bias, act)
+                        self.assertTrue(expected.ne(0).all())
+                        self.assertTrue(torch.equal(expected, got))
+                        self.assertTrue(torch.equal(ref_state, fast_state))
+
+    def test_merged_permanent_overlap_is_rejected_before_mutation(self):
+        import torch
+        shared = dict(model_id='Qwen/Qwen3.5-0.8B-Base', widened_slots=4, base_intermediate_size=8)
+        permanent = dict(shared, permanent_static={'0': [_make_slot_entry(8, 10)]})
+        dynamic = dict(shared, banks={'OrientTrunk': {'0': [_make_slot_entry(9, 11)]}})
+        for first, second in [(permanent, dynamic), (dynamic, permanent)]:
+            engine = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+            engine.torch = torch
+            engine.model = SimpleNamespace(model=SimpleNamespace(layers=[object()]))
+            engine.base_intermediate_size = engine.d_model = 8
+            engine.extended_intermediate_size = 12
+            engine.modified_layers = set()
+            engine._load_and_widen_cartridge_bundle(first)
+            before = json.dumps([engine.cartridges, engine.permanent_static_layers])
+            with self.assertRaisesRegex(ValueError, 'overlap'):
+                engine._load_and_widen_cartridge_bundle(second)
+            self.assertEqual(json.dumps([engine.cartridges, engine.permanent_static_layers]), before)
+        with self.assertRaisesRegex(ValueError, 'permanent_static'):
+            engine._load_and_widen_cartridge_bundle(dict(shared, banks={'Base': permanent['permanent_static']}))
+
     def test_duplicate_rust_subsystems_deleted_and_minimal_cartridge_loader_intact(self) -> None:
         for deleted_attr in (
             "select_cartridge",

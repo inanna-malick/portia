@@ -88,7 +88,9 @@ def compute_payload_and_plan_cursor_silence(
         group_dirs: List[torch.Tensor] = []
         for e in ents:
             w_dir = _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
-            if not grouped or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999:
+            if (not grouped or e.get('obligation_id') != grouped[-1][0].get('obligation_id')
+                    or e.get('cursor_offset') != grouped[-1][0].get('cursor_offset')
+                    or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999):
                 grouped.append([e])
                 group_dirs.append(w_dir)
             else:
@@ -105,52 +107,58 @@ def compute_payload_and_plan_cursor_silence(
                 int(r_w) for r_w in ob_w.get("positive_prompt_indices", [])
             )
 
-    for bname, b_obs in sorted(obs_by_bank.items()):
-        raw_ents = sorted(
-            ((banks.get(bname) or {}).get(str(target_layer)) or []),
+    entries_by_bank = {}
+    for bname, layer_map in banks.items():
+        if not bname.startswith(('ModePayload:', 'ModePlan:')):
+            continue
+        entries_by_bank[bname] = sorted(
+            ((layer_map or {}).get(str(target_layer)) or []),
             key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"])),
         )
+        for entry in entries_by_bank[bname]:
+            offset = entry.get('cursor_offset')
+            if offset is not None and type(offset) is not int:
+                raise ValueError(f"{bname} {entry.get('obligation_id')} slot {entry['slot_lo']}: cursor_offset must be an integer, got {offset!r}")
+    for bname, b_obs in sorted(obs_by_bank.items()):
+        raw_ents = entries_by_bank.get(bname, [])
         if not raw_ents:
             continue
-        ent_groups = _group_wdown_runs(raw_ents)
-        # Match contiguous `w_down` sub-cone groups from tail when step-0 ledges precede obligation closers
-        offset = max(0, len(ent_groups) - len(b_obs))
-        for ob_i, ob in enumerate(b_obs):
-            if offset + ob_i >= len(ent_groups):
-                break
-            grp_ents = ent_groups[offset + ob_i]
+        for ob in b_obs:
+            oid_str = str(ob['obligation_id'])
+            grp_ents = [entry for entry in raw_ents if entry.get('obligation_id') == oid_str]
+            if not grp_ents:
+                continue
             for ent in grp_ents:
                 key_s = (int(ent["slot_lo"]), int(ent["slot_hi"]))
                 claimed_slots_by_bank.setdefault(bname, set()).add(key_s)
-            oid_str = str(ob["obligation_id"])
-            p_rows = [r for r in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("positive_prompt_indices", []))
-            n_rows_ob = [r for r in ob.get("negative_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs] or list(ob.get("negative_prompt_indices", []))
+            p_rows = [r for r in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs]
+            n_rows_ob = [r for r in ob.get("negative_prompt_indices", []) if not target_trajs or traj_ids[r] in target_trajs]
             if oid_str.startswith("payload_write_opener_") or oid_str == "plan_probe_post_catalog":
                 s0_exclude = step0_cursor_rows_by_bank.get(bname, set())
                 n_int_only = [r for r in n_rows_ob if r not in s0_exclude]
                 if n_int_only:
                     n_rows_ob = n_int_only
-            pg, ng, am, wm = _eval_pair(p_rows, n_rows_ob, grp_ents)
-            audit_rows.append({
-                "id": oid_str,
-                "bank": bname,
-                "status": "compiled",
-                "pos_gate_min": pg,
-                "interior_neg_gate_max": ng,
-                "interior_act_max": am,
-                "interior_write_l2_max": wm,
-            })
+            by_offset = {}
+            for ent in grp_ents:
+                by_offset.setdefault(ent.get('cursor_offset'), []).append(ent)
+            for offset, entries in by_offset.items():
+                pg, ng, am, wm = _eval_pair(p_rows, n_rows_ob, entries)
+                audit_rows.append({
+                    "id": oid_str,
+                    "bank": bname,
+                    "cursor_offset": offset,
+                    "positive_rows_checked": len(p_rows),
+                    "status": "compiled",
+                    "pos_gate_min": pg,
+                    "interior_neg_gate_max": ng,
+                    "interior_act_max": am,
+                    "interior_write_l2_max": wm,
+                })
 
     # Audit unclaimed step-0 / Result pos=2 bank entries via capture_row_banks runs
     has_result_diode = False
     has_abstain_step0 = False
-    for bname, layer_map in sorted(banks.items()):
-        if bname in ("OrientTrunk", "Base") or bname.startswith("Prefill:"):
-            continue
-        raw_ents = sorted(
-            (layer_map.get(str(target_layer)) or []),
-            key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"])),
-        )
+    for bname, raw_ents in sorted(entries_by_bank.items()):
         claimed = claimed_slots_by_bank.get(bname, set())
         unclaimed = [e for e in raw_ents if (int(e["slot_lo"]), int(e["slot_hi"])) not in claimed]
         unclaimed_groups = _group_wdown_runs(unclaimed)
@@ -191,7 +199,7 @@ def compute_payload_and_plan_cursor_silence(
                     "interior_write_l2_max": wm,
                 })
             else:
-                if bname == "ModePayload:Abstain":
+                if bname == "ModePayload:Abstain" and grp_ents[0].get('cursor_offset') == 0:
                     has_abstain_step0 = True
                 p_s0 = [
                     lo_r for rb, lo_r, hi_r in runs
@@ -204,7 +212,9 @@ def compute_payload_and_plan_cursor_silence(
                 ]
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 audit_rows.append({
-                    "id": f"{bname}[pos=0#{u_idx}]",
+                    "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
+                    'cursor_offset': grp_ents[0].get('cursor_offset'),
+                    'positive_rows_checked': len(p_s0),
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,
@@ -249,6 +259,7 @@ def probe_result_and_abstain_cursor_shadowing(
     cartridge_dict: Optional[Dict[str, Any]],
     *,
     target_layer: Optional[int] = None,
+    capture_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Live Gate-1 induction-shadowing & refusal-opener probe (`4` short prefills):
@@ -258,6 +269,10 @@ def probe_result_and_abstain_cursor_shadowing(
       - `<to_user>\\n` (`ModePayload:Abstain`, `pos = 0`): compares `Base` vs `ModePayload:Abstain`
         on an action-promising `Plan:` (`Cannot`/`Abst` vs `I`/` I`).
     """
+    from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, resolve_qwen_wire_style
+    manifest = cartridge_dict or {}
+    if resolve_qwen_wire_style(meta=capture_meta or manifest.get('header'), model_id=manifest.get('model_id')) == POST_THINK_WIRE_STYLE:
+        return {'skipped': 'Legacy pre-think JSON control is not applicable to PostThinkDirect.'}
     device = next(model.parameters()).device
     w_u_m, _ = _pkg._get_unembedding_and_final_norm(model)
     vocab_sz = int(w_u_m.shape[0])
@@ -410,6 +425,13 @@ def render_payload_cursor_shadowing_and_silence_card(
         fontweight="bold",
     )
 
+    if (shadowing_data or {}).get('skipped'):
+        ax_r.set_axis_off()
+        ax_r.text(.5, .5, shadowing_data['skipped'], ha='center', va='center', transform=ax_r.transAxes)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_png, dpi=160)
+        _pkg.plt.close(fig)
+        return out_png
     res_m = (shadowing_data or {}).get("result_pos2_margins") or {}
     abs_m = (shadowing_data or {}).get("abstain_pos0_margins") or {}
     gqa_c = ((shadowing_data or {}).get("warm_gqa_source_competition") or {})

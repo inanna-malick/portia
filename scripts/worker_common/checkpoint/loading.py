@@ -198,9 +198,20 @@ def _install_fast_qwen35_kernels_if_available() -> None:
         return
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+        from inspect import unwrap
 
-        m.torch_recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule
-        m.torch_chunk_gated_delta_rule = chunk_gated_delta_rule
+        def dispatch(cuda_kernel, fallback):
+            torch_reference = unwrap(fallback)
+            def gated_delta_rule(query, *args, **kwargs):
+                if query.is_cuda:
+                    return cuda_kernel(query, *args, **kwargs)
+                if kwargs.get('cu_seqlens') is not None or kwargs.get('seq_idx') is not None:
+                    raise ValueError('The PyTorch gated delta rule cannot keep packed sequences apart')
+                return torch_reference(query, *args, **kwargs)
+            return gated_delta_rule
+
+        m.torch_recurrent_gated_delta_rule = dispatch(fused_recurrent_gated_delta_rule, m.torch_recurrent_gated_delta_rule)
+        m.torch_chunk_gated_delta_rule = dispatch(chunk_gated_delta_rule, m.torch_chunk_gated_delta_rule)
     except Exception:
         pass
     try:
@@ -212,15 +223,8 @@ def _install_fast_qwen35_kernels_if_available() -> None:
             k_len = weight.shape[-1]
             hs_new = torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)
             conv_state.copy_(hs_new[:, :, -state_len:])
-            if hidden_states.shape[-1] == 1:
-                win = hs_new[:, :, -k_len:]
-                out = (win * weight.unsqueeze(0)).sum(dim=-1, keepdim=True)
-                if bias is not None:
-                    out = out + bias.view(1, -1, 1)
-            else:
-                out = F.conv1d(hs_new, weight.unsqueeze(1), bias, padding=0, groups=hidden_states.shape[1])[
-                    :, :, -hidden_states.shape[-1] :
-                ]
+            window = hs_new[:, :, -(k_len + hidden_states.shape[-1] - 1):]
+            out = F.conv1d(window, weight.unsqueeze(1), bias, groups=hidden_states.shape[1])
             if activation in ("silu", "swish"):
                 out = F.silu(out)
             elif activation is not None:

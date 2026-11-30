@@ -186,6 +186,23 @@ def _load_explicit_cartridge_file(cartridge_arg: str | None) -> Path | None:
     raise FileNotFoundError(f"Cartridge JSON file not found: {raw!r}")
 
 
+def validate_mlp_slot_ownership(banks, permanent):
+    """Dynamic banks may reuse each other's slots, but never an always-on slot."""
+    static_slots = {}
+    for name, layers in [(None, permanent), *banks.items()]:
+        for layer, entries in layers.items():
+            occupied = set()
+            for entry in entries if isinstance(entries, list) else [entries]:
+                slots = range(entry['slot_lo'], entry['slot_hi'])
+                if occupied.intersection(slots):
+                    raise ValueError(f'Overlapping slots in {name or "permanent_static"} layer {layer}')
+                occupied.update(slots)
+            if name is None:
+                static_slots[layer] = occupied
+            elif occupied.intersection(static_slots.get(layer, ())):
+                raise ValueError(f'Permanent static and dynamic slots overlap on layer {layer}')
+
+
 def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
     """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
     cartridge_family(raw)
@@ -207,12 +224,13 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
     bank_items: list[tuple[str, Any]] = []
     for raw_bank_name, lmap in bank_map.items():
         canon_bank = canonical_manifest_bank(raw_bank_name)
+        if canon_bank == BASE_BANK and lmap:
+            raise ValueError('Base bank must be empty; use permanent_static for always-on slots')
         if canon_bank in seen_banks:
             raise ValueError(f"Duplicate canonical bank key {canon_bank!r} in banks map")
         seen_banks.add(canon_bank)
         bank_items.append((canon_bank, lmap))
     bank_items.append(("__permanent_static__", permanent))
-    occupied: dict[tuple[str, int], set[int]] = {}
     entry_count = 0
     for bank, layers in bank_items:
         if not isinstance(layers, dict):
@@ -220,7 +238,6 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
         for layer, entries in layers.items():
             if not _is_canonical_layer_key(layer) or not 0 <= int(layer) < num_layers:
                 raise ValueError(f"Invalid layer {layer!r} for {num_layers} model layers")
-            slots = occupied.setdefault((bank, int(layer)), set())
             for entry in entries if isinstance(entries, list) else [entries]:
                 entry_count += 1
                 if not isinstance(entry, dict):
@@ -228,9 +245,6 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
                 lo, hi = entry.get("slot_lo"), entry.get("slot_hi")
                 if any(not isinstance(x, int) or isinstance(x, bool) for x in (lo, hi)) or not base_m <= lo < hi <= base_m + capacity:  # type: ignore[operator]
                     raise ValueError("Cartridge slot outside declared widened bounds")
-                if slots.intersection(range(lo, hi)):  # type: ignore[arg-type]
-                    raise ValueError("Overlapping slots in cartridge bank")
-                slots.update(range(lo, hi))  # type: ignore[arg-type]
                 for key, rows, cols in (("w_gate", hi - lo, d_model), ("w_up", hi - lo, d_model), ("w_down", d_model, hi - lo)):  # type: ignore[operator]
                     vals = entry.get(key)
                     if not isinstance(vals, list) or len(vals) != rows or any(not isinstance(r, list) or len(r) != cols for r in vals):
@@ -239,8 +253,7 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
                         raise ValueError(f"Nonfinite or invalid weight in {key}")
     if not entry_count:
         raise ValueError("Empty executable cartridge")
-    if any(b != "__permanent_static__" and s.intersection(occupied.get(("__permanent_static__", l), set())) for (b, l), s in occupied.items()):
-        raise ValueError("Permanent static and dynamic slots overlap")
+    validate_mlp_slot_ownership(bank_map, permanent)
 
 
 def _normalize_kv_slot_id(raw_slot: Any) -> str:
@@ -860,4 +873,3 @@ def compute_mounted_qwen_banks_sha256(
         if isinstance(cartridges[bkey], dict):
             _hash_layer_map(bkey, cartridges[bkey])
     return hasher.hexdigest()
-

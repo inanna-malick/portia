@@ -16,10 +16,38 @@ from mech_interp.fisher_compiler import (
 )
 from portia_schemas import CaptureMetadata
 from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
+from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, v5_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_opener_offsets_are_validated_before_grouping_and_require_guard_positives(self):
+        bank, opener = 'ModePayload:Write', 'payload_write_opener_update'
+        entry = dict(w_gate=[[0.]], w_up=[[0.]], w_down=[[1.]], obligation_id=opener)
+        obligation = dict(bank_name=bank, layer=0, obligation_id=opener, positive_prompt_indices=[0], negative_prompt_indices=[2])
+        other = dict(obligation, obligation_id='other')
+        plan = dict(shared_induction_ledges=[dict(bank_name=bank, name=opener)])
+        def audit(offsets, obligation):
+            manifest = dict(banks={bank: {'0': [dict(entry, slot_lo=index, slot_hi=index + 1, cursor_offset=offset)
+                                                for index, offset in enumerate(offsets)]}})
+            meta = dict(obligations=[obligation], capture_row_banks=[bank] * 3)
+            silence = v5_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
+                                 dict(fork_token_offset=1), None, plan=plan)
+            return manifest, silence
+        for metadata in (obligation, other):
+            for invalid in (False, 0.0):
+                for offsets in ((0, invalid), (invalid, 0)):
+                    with self.subTest(metadata=metadata, offsets=offsets), self.assertRaisesRegex(ValueError, opener + '.*cursor_offset'):
+                        audit(offsets, metadata)
+        manifest, silence = audit([0], obligation)
+        row, = [row for row in silence['rows'] if row['id'] == opener]
+        self.assertEqual((row['status'], row['positive_rows_checked']), ('missing_guard_positive', 0))
+        guard = dict(dtype='bfloat16', total_columns_checked=1, banks=manifest['banks'], unhooked_forward_verified=True, recursive_hook_count_after=0)
+        failures = assess_rails(manifest, guard, {}, silence, {})['failures']
+        self.assertTrue(any(opener in failure and 'recapture' in failure and 'guard world' in failure for failure in failures))
+        _, silence = audit([0], dict(obligation, positive_prompt_indices=[1]))
+        self.assertTrue(any(row['id'] == opener and row['status'] == 'compiled' for row in silence['rows']))
+
     def test_revise_carry_rank_loss_keeps_centroid_and_negative_guard(self):
         carry = torch.eye(2)
         gate = torch.tensor([1., 2.])

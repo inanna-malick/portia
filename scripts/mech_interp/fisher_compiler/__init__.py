@@ -320,6 +320,7 @@ class _SolveObligations:
                             "slot_lo": int(cur_lo),
                             "slot_hi": int(cur_lo + 2),
                             "w_gate": torch.stack([wg_pl, wg_pl], dim=0).tolist(),
+                            "obligation_id": rid,
                             "w_up": torch.stack([wu_pl, wu_pl], dim=0).tolist(),
                             "w_down": torch.stack([0.5 * wd_pl, 0.5 * wd_pl], dim=1).tolist(),
                         })
@@ -403,6 +404,7 @@ class _SolveObligations:
                             "slot_lo": int(cur_lo),
                             "slot_hi": int(cur_lo + 2),
                             "w_gate": torch.stack([wg_dot, wg_dot], dim=0).tolist(),
+                            "obligation_id": rid,
                             "w_up": torch.stack([wu_dot, wu_dot], dim=0).tolist(),
                             "w_down": torch.stack([0.5 * wd_dot, 0.5 * wd_dot], dim=1).tolist(),
                         })
@@ -546,6 +548,7 @@ class _SolveObligations:
                     "slot_lo": int(cur_lo),
                     "slot_hi": int(cur_lo + 2),
                     "w_gate": torch.stack([wg, wg], dim=0).tolist(),
+                    "obligation_id": rid,
                     "w_up": torch.stack([wu, wu], dim=0).tolist(),
                     "w_down": torch.stack([0.5 * net_wd, 0.5 * net_wd], dim=1).tolist(),
                 })
@@ -588,6 +591,7 @@ def compile_fisher_cartridge_from_captures(
     train_domain_indices: Optional[Sequence[int]] = None,
     max_neg_bf16_write_l2: Optional[float] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
+    retain_guard_inputs: bool = False,
 ) -> Dict[str, Any]:
     fit = _FisherCompilation()
     fit.capture_json_path = capture_json_path
@@ -626,4 +630,4 @@ def compile_fisher_cartridge_from_captures(
     fit.solve_orient()
     fit.solve_ledges()
     fit.solve_payload()
-    return fit.export()
+    return fit.export(retain_guard_inputs=retain_guard_inputs)
