@@ -162,10 +162,8 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
 fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> Result<ScenarioBranchNode> {
     let mut node = domain_node(world, beat, coord, session, entering);
     hydrate_reference(world, &mut node)?;
-    if !matches!(world.operational().map(|w| w.purpose), Some(crate::procedural_sql::OperationalWorldPurpose::Control(_))) {
-        use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
-        apply_operational_node_overlay(world, &mut node, session.channel, session.actor.language, OperationalPromptFlavor::Plain)?;
-    }
+    use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
+    apply_operational_node_overlay(world, &mut node, session.channel, session.actor.language, OperationalPromptFlavor::Plain)?;
     Ok(node)
 }
 
@@ -197,11 +195,12 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
     } else {
         1
     };
-    let tree = ScenarioBranchTree {
+    let mut tree = ScenarioBranchTree {
         tree_id,
         episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
         world, branch_factor, max_depth: 3, nodes,
     };
+    super::calibration::append_operational_training_branches(&mut tree)?;
     tree.validate_topology()?;
     Ok(tree)
 }
