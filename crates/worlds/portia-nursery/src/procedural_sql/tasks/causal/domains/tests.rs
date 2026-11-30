@@ -1219,7 +1219,7 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
 fn split_lease_reads_must_use_the_observed_deployment_clock_at_both_frontiers() {
     let base = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
     for (lagged, floor, other_floor) in [(false,1392,1368),(true,1368,1392)] {
-        let mut state = base.causal_state().unwrap().clone();
+        let mut state = *base.causal_state().unwrap();
         state.disturbances.lagging_frontier = lagged;
         let w = base.with_causal_state(state).unwrap();
         let node = room(&w, StoryBeat::Complication);
