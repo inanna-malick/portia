@@ -12,7 +12,7 @@ pub(crate) fn names(w:&OperationalSqlWorld)->Audience{
         WorldPartition::CalibrationTrain=>(["screening_panels","panel_no","screening_name"],["audition_tallies","audition_day","unique_viewers"],["viewer_lists","list_no","list_basis"],["viewer_slots","viewer_no"],"eligible_at_screening","active_today","Cut","viewers","screening"),
         WorldPartition::HeldOutEval=>(["trial_windows","trial_key","experiment_tag"],["trial_day_rollups","study_date","distinct_testers"],["assignment_registers","register_key","coverage_basis"],["test_assignments","tester_key"],"eligible_during_trial","currently_active","Pilot","testers","trial"),
     };
-    Audience{window,totals,register,roster,scope:format!("{prefix}-{}",key/1000),scoped,current,noun,campaign,key,rows}
+    Audience{window,totals,register,roster,scope:format!("{prefix}-{}",w.seed),scoped,current,noun,campaign,key,rows:(rows-92).max(1)}
 }
 pub(super) fn ddl(w:&OperationalSqlWorld)->String {
     let b=names(w);
@@ -23,13 +23,27 @@ CREATE TABLE {c} ({cid} INTEGER PRIMARY KEY,{eid} INTEGER NOT NULL UNIQUE REFERE
 CREATE TABLE {r} ({cid} INTEGER NOT NULL REFERENCES {c}({cid}),{person} INTEGER NOT NULL,PRIMARY KEY({cid},{person}));")
 }
 pub(super) fn seed(w:&OperationalSqlWorld,window_cap:bool)->String {
+    let (first,second)=daily_members(w,window_cap,false);
+    project(w,window_cap,&first,&second)
+}
+
+/// First and second day each have 80 distinct members. Their overlap reaches both extremes.
+pub(super) fn daily_members(w:&OperationalSqlWorld,window_cap:bool,upper:bool)->(std::collections::BTreeSet<i64>,std::collections::BTreeSet<i64>) {
+    let b=names(w);
+    let first_id=b.key+b.rows+1;
+    let offset=if !upper {0}else if window_cap {12}else{80};
+    ((first_id..first_id+80).collect(),(first_id+offset..first_id+offset+80).collect())
+}
+
+pub(super) fn project(w:&OperationalSqlWorld,window_cap:bool,first:&std::collections::BTreeSet<i64>,second:&std::collections::BTreeSet<i64>)->String {
     let b=names(w);let [e,_,_]=b.window;let [d,_,_]=b.totals;let [c,_,_]=b.register;let [r,_]=b.roster;
     let k=b.key;let n=b.rows;let scope=b.scope;let basis=if window_cap{b.scoped}else{b.current};
+    let day1=first.len();let day2=second.len();
     format!("INSERT INTO {e} VALUES ({k},'Prior {scope}'),({k}+1,'{scope}');
 INSERT INTO {c} VALUES ({k},{k},'{basis}'),({k}+1,{k}+1,'{basis}');
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {d} SELECT {k},date('2025-01-01','+'||x||' days'),1+(x%11) FROM seq;
-INSERT INTO {d} VALUES({k}+1,'2026-10-30',80),({k}+1,'2026-10-31',80);
+INSERT INTO {d} VALUES({k}+1,'2026-10-30',{day1}),({k}+1,'2026-10-31',{day2});
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {r} SELECT {k},{k}+x FROM seq;
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<92)

@@ -27,7 +27,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
             ["subscription_history","enrolled_from","enrolled_until"], ["meter_price_cards","price_from","entered_on","cents_per_block"],
             ["usage_invoices","invoice_key","usage_day","billed_on","meter_blocks","invoiced_cents"], "subscriber","meter block","Kite Compute"),
     };
-    Billing { account,plan,term,tariff,bill,customer,unit,focal:format!("{prefix} {}", key/1000),key,rows,original: 140 + (w.seed % 73) as i64 }
+    Billing { account,plan,term,tariff,bill,customer,unit,focal:format!("{prefix} {}", w.seed),key,rows:(rows-4).max(1),original: 140 + (w.seed % 73) as i64 }
 }
 
 pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
@@ -43,6 +43,11 @@ CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a
 }
 
 pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
+    project(w,history,0)
+}
+
+/// The Saturday tariff is recorded in both histories; an overwritten membership hides its tier.
+pub(super) fn project(w:&OperationalSqlWorld, history:bool, saturday_tier:i64) -> String {
     let b = names(w);
     let [a,_,_] = b.account; let [p,_,_] = b.plan; let [h,_,_] = b.term;
     let [r,_,_,_] = b.tariff; let [i,_,_,_,_,_] = b.bill;
@@ -51,7 +56,7 @@ pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
         WorldPartition::CalibrationTrain => ("Depot pickup","Long haul"),
         WorldPartition::HeldOutEval => ("Reserved compute","Burst compute"),
     };
-    let retained = if history { format!("INSERT INTO {h} VALUES({k},{k},'2026-01-01','2026-11-04');") } else { String::new() };
+    let retained = if history { format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');") } else { String::new() };
     // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
     format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
 INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
