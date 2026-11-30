@@ -582,12 +582,12 @@ mod tests {
                 let input: serde_json::Value = serde_json::from_str(&req.messages[1].content)?;
                 assert_eq!(input.as_object().unwrap().len(), 3);
                 assert_eq!(input["candidate_question"], self.question);
-                assert!(input["pre_ask_wire_observations"].as_array().unwrap().iter().any(|o|
-                    o["prior_room"].is_null() && o["turn"] == self.turn && o["observation"].as_str().unwrap().contains(&self.cited)));
+                let line = input["pre_ask_wire_observations"].as_array().unwrap().iter()
+                    .filter(|o| o["prior_room"].is_null() && o["turn"] == self.turn)
+                    .flat_map(|o| o["lines"].as_array().unwrap()).find(|line| line["text"].as_str().unwrap().contains(&self.cited))
+                    .expect("no source line contains the selected evidence");
                 Ok(serde_json::json!({"decision": self.outcome, "reason": "Checked the requested relationship",
-                    "question_quote": self.question, "interpretations": [], "citations": [
-                        {"prior_room": null, "turn": self.turn, "quote": self.cited}
-                    ]}).to_string())
+                    "question_quote": self.question, "interpretations": [], "citations": [line["line_id"]]}).to_string())
             }
         }
 

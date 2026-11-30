@@ -97,7 +97,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         if review.basis.before_reply() {
             review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
             if offline_regrade && review.basis.deferred() && review.grading_decision() == super::super::rubric::spec_defect::SpecDefectDecision::NeedsReview {
-                review.adjudicate(prior, official)?;
+                let mut current = SpecDefectReview::prepare(review.evidence.clone(), review.basis.clone())?;
+                current.adjudicate(prior, official)?;
+                // Missing current evidence leaves the original delivery receipt intact.
+                // Its historical decision cannot bypass the current grading gate.
+                if current.judge.is_some() { review = current; }
             }
         } else {
             review.adjudicate(prior, official)?;
