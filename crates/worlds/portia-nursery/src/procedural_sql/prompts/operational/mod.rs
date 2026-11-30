@@ -101,10 +101,10 @@ pub fn render_operational_request(
         .unwrap_or_else(|| node.user_prompt.clone());
     let mut canonical_surface = false;
     if lang == ScenarioLanguage::English {
-        let variant = governance::english_request(model, turn.beat)
-            .or_else(|| accounts::english_request(model, turn.beat))
-            .or_else(|| cohorts::english_request(model, turn.beat))
-            .or_else(|| shipping::english_request(model, turn.beat));
+        let variant = governance::english_request(model, turn.beat, ipc)
+            .or_else(|| accounts::english_request(model, turn.beat, ipc))
+            .or_else(|| cohorts::english_request(model, turn.beat, ipc))
+            .or_else(|| shipping::english_request(model, turn.beat, ipc));
         if let Some(variant) = variant {
             user_prompt = variant;
         } else if !ipc {

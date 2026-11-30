@@ -132,6 +132,7 @@ pub(super) fn receiving(
 pub(super) fn english_request(
     model: &crate::procedural_sql::OperationalSqlWorld,
     beat: StoryBeat,
+    ipc: bool,
 ) -> Option<String> {
     if beat == StoryBeat::Resolution {
         return None;
@@ -142,6 +143,8 @@ pub(super) fn english_request(
             // The same public roster can precede different future events and operator decisions.
             if (tag >> 7).is_multiple_of(2) { return None }
             Some(match beat {
+                StoryBeat::Opening if ipc => format!("Count carrier runs on the shift 7 roster for Hub {tag}."),
+                StoryBeat::Complication if ipc => format!("Check for missed carrier departures on the Hub {tag} shift 7 roster from midnight to 06:00. Exclude test scans."),
                 StoryBeat::Opening => format!("I'm picking up the dispatch handover for Hub {tag}. How many carrier runs did we schedule on the shift 7 roster?"),
                 StoryBeat::Complication => format!("Looking back at that roster for Hub {tag}, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners."),
                 StoryBeat::Resolution => return None,
@@ -152,6 +155,8 @@ pub(super) fn english_request(
             let (tag, receipt) = (t.tag, t.receipt_a());
             if (tag >> 7).is_multiple_of(2) { return None }
             Some(match beat {
+                StoryBeat::Opening if ipc => format!("Reconcile PAL-{tag} receipts at Bay {tag} for shift 7. Return the pallet receipt count and total units received."),
+                StoryBeat::Complication if ipc => format!("Receipt {receipt} lacks scanner acknowledgment. Check whether the stock ledger establishes that its 12 units were posted before a retry."),
                 StoryBeat::Opening => format!("Could you give me the closing figures for PAL-{tag} at Bay {tag}? For shift 7 I need the pallet receipt count and the total units received."),
                 StoryBeat::Complication => format!("Before we retry receipt {receipt}, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."),
                 StoryBeat::Resolution => return None,

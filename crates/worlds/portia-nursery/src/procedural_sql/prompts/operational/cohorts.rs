@@ -113,13 +113,16 @@ pub(super) fn audience(
     }
 }
 
-pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc: bool) -> Option<String> {
     if (model.seed >> 8).is_multiple_of(2) { return None }
     match model.state.projection {
         DbProjectionOp::Cohort { .. } => {
             let b = domains::jobs::names(model);
             let (noun, batch, scope) = (b.noun, b.batch, b.scope);
             Some(match beat {
+                StoryBeat::Opening if ipc => format!("For {batch} {scope}, report the completed {noun} count and their mean runtime in seconds."),
+                StoryBeat::Complication if ipc => format!("Determine eventual mean runtime in seconds over every launch in the {batch}, including unfinished launches."),
+                StoryBeat::Resolution if ipc => format!("Evaluate the entire {batch} against the 120-second mean runtime target."),
                 StoryBeat::Opening => format!("Looking at {batch} {scope}, how many {noun}s are finished? I'd like the mean runtime in seconds for those finished ones."),
                 StoryBeat::Complication => format!("And if we include every launch in the {batch}, even the ones still in progress, what does the eventual average runtime come to in seconds?"),
                 StoryBeat::Resolution => format!("Our target is a mean of 120 seconds. Does the entire {batch} come in at or below that?"),
@@ -129,6 +132,9 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
             let b = domains::audience::names(model);
             let (noun, campaign, scope) = (b.noun, b.campaign, b.scope);
             Some(match beat {
+                StoryBeat::Opening if ipc => format!("For {campaign} {scope}, report distinct {noun} separately for October 30 and 31."),
+                StoryBeat::Complication if ipc => format!("Determine the combined reach in distinct {noun} over both days."),
+                StoryBeat::Resolution if ipc => format!("Assess whether the two-day {campaign} reached at least 100 distinct {noun}."),
                 StoryBeat::Opening => format!("Could I get the daily reach for {campaign} {scope}? Count distinct {noun} separately for October 30 and 31."),
                 StoryBeat::Complication => format!("Now take both days together. How many distinct {noun} did we reach, counting someone who came back just once?"),
                 StoryBeat::Resolution => format!("Would it be accurate to say that {campaign} reached at least 100 different {noun} over the two days?"),

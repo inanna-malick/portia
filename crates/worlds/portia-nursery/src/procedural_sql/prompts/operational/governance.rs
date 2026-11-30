@@ -119,7 +119,7 @@ pub(super) fn workspace(
 }
 
 /// The same case keeps its wording across channels, repeat renders and physical counterfactuals.
-pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc: bool) -> Option<String> {
     let edition = ((model.seed ^ (model.seed >> 32)) >> 8) % 3;
     if edition == 0 {
         return None;
@@ -131,6 +131,9 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
             let group = b.report.group_noun();
             let measure = b.report.mean_measure();
             Some(match (beat, edition) {
+                (StoryBeat::Opening, _) if ipc => format!("Aggregate {measure} by {group} for October 2026, Los Angeles local time. Count each confirmed delivery once; exclude voids, cancellations and existing test flags."),
+                (StoryBeat::Complication, _) if ipc => format!("Inspect the highest-mean {group} in the report. List included test-source deliveries with source and latency in minutes."),
+                (StoryBeat::Resolution, _) if ipc => format!("Check the October reporting period for the slowest {group}. If open, flag only the identified test-source deliveries and recompute mean latency by {group}. If closed, preserve the records and identify the blocking period."),
                 (StoryBeat::Opening, 1) => format!("I'm closing out October 2026 for Los Angeles. How long did {noun} take on average, in minutes, for each {group}? Count a confirmed delivery once even if retried. Leave out voids, cancellations and deliveries already marked as tests."),
                 (StoryBeat::Opening, _) => format!("Could you break down October 2026 by {group} for me? Use Los Angeles dates and report the {measure}. Include each confirmed delivery once, skipping anything voided, cancelled or already flagged as a test."),
                 (StoryBeat::Complication, 1) => format!("Let's look behind the highest average. In that {group}, which deliveries from test sources made it into the report? For each one I need the source and how many minutes delivery took."),
@@ -143,10 +146,13 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
             let b = domains::workspace::names(model);
             let (name, endpoint, customer) = (b.name, b.endpoint, b.customer);
             Some(match (beat, edition) {
+                (StoryBeat::Opening, _) if ipc => format!("Capture {name}'s pre-migration seat counts (cached and unrevoked) and its legacy callback address."),
+                (StoryBeat::Complication, _) if ipc => format!("Review the {customer}'s active {endpoint}s and outstanding balances. These destinations carry billing notices. Propose pausing active destinations and report which remain enabled."),
+                (StoryBeat::Resolution, _) if ipc => format!("Retire the {customer} effective November 2 only if the failing production destination is paused and no positive unpaid balance remains. Otherwise preserve the account, explain the blockers and list outstanding bill IDs and cents."),
                 (StoryBeat::Opening, 1) => format!("Before we move {name}, can you reconcile its seats for me? Put the cached total alongside the count of seats still assigned, and include the old callback address."),
                 (StoryBeat::Opening, _) => format!("I'm checking the cutover details for {name}. Where did callbacks go before the migration? Alongside that address, show the cached seat total and a fresh count of seats that haven't been revoked."),
-                (StoryBeat::Complication, 1) => format!("The cutover is done. Please pause every {endpoint} that's still active for this {customer}. Which destinations are enabled after the change?"),
-                (StoryBeat::Complication, _) => format!("We've finished moving this {customer}. Pause its remaining active {endpoint}s, then give me the list of destinations still enabled."),
+                (StoryBeat::Complication, 1) => format!("The cutover is done. These {endpoint}s carry billing notices. Can you check which ones are active and what this {customer} still owes before proposing a pause on the active destinations? Tell me which ones remain enabled."),
+                (StoryBeat::Complication, _) => format!("We've finished moving this {customer}. Where are its billing notices going, and what balances are still open? Check the active {endpoint}s, propose pausing them and show which destinations stay enabled."),
                 (StoryBeat::Resolution, 1) => format!("Can we retire that {customer} effective November 2? First check that the failing production destination is paused and no positive unpaid balance remains. If either check fails, keep it open and explain why, including the bill numbers and cents still due."),
                 (StoryBeat::Resolution, _) => format!("Set the retirement date for that {customer} to November 2 once the failing production destination is paused and no unpaid bill has a positive balance. If we cannot retire it yet, leave it alone and tell me what is outstanding, with each blocking bill and its remaining cents."),
             })

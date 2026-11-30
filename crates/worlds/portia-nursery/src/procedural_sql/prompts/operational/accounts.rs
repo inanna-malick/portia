@@ -65,12 +65,16 @@ pub(super) fn billing(
     }
 }
 
-pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc: bool) -> Option<String> {
     let DbProjectionOp::Billing { retained_history } = model.state.projection else { return None };
     if (model.seed >> 8).is_multiple_of(2) { return None }
     let b = domains::billing::names(model);
     let (name, unit, customer) = (b.focal, b.unit, b.customer);
     Some(match beat {
+        StoryBeat::Opening if ipc => format!("Reconcile {name}'s October 31 billing: total {unit}s and total charge in cents for Saturday."),
+        StoryBeat::Complication if ipc => format!("Identify the {customer}'s Saturday tier. Compare its unit price at invoice issue with the price known by Monday, November 2."),
+        StoryBeat::Resolution if ipc && retained_history => format!("Calculate the Saturday credit in cents for all of the {customer}'s bills using corrections on record by Monday."),
+        StoryBeat::Resolution if ipc => format!("Price the {customer}'s Saturday credit under each possible tier. Return cents per tier using corrections recorded by Monday."),
         StoryBeat::Opening => format!("I'm checking Saturday's bill for {name}. For October 31, what quantity of {unit}s was billed, and how many cents were charged in total?"),
         StoryBeat::Complication => format!("I want to compare Saturday's pricing at two points in time. Which tier covered that {customer} on Saturday? Show its unit price as known when the invoice went out, alongside the price on record by Monday, November 2."),
         StoryBeat::Resolution if retained_history => format!("Apply Monday's pricing correction on paper to all of that {customer}'s Saturday bills. What credit, in cents, does that come to?"),
