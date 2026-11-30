@@ -152,14 +152,14 @@ pub fn render_operational_request(
         && (model.state.disturbances.three_valued_null_exclusion || model.state.disturbances.join_fanout)
     {
         let scope = say!(lang;
-            "Use posted statements only, counting each non-void statement once.",
-            "只使用已过账的账单，每张未作废的账单只计一次。",
-            "Usa solo facturas contabilizadas y cuenta una sola vez cada factura que no esté anulada.",
-            "計上済みの請求書だけを使い、無効になっていないものを1通につき1回だけ数えてください。",
-            "Учитывайте только проведённые счета, каждый неаннулированный счёт считайте один раз.",
-            "Berücksichtige nur gebuchte Rechnungen und zähle jede nicht stornierte Rechnung genau einmal.",
-            "Utilise uniquement les factures comptabilisées et compte chaque facture non annulée une seule fois.",
-            "Gunakan hanya tagihan yang sudah dibukukan dan hitung setiap tagihan yang tidak dibatalkan satu kali saja.");
+            "Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+            "每张已过账的账单只计一次。异常原因留空的账单仍然有效，只排除明确标为作废的账单。",
+            "Cuenta una sola vez cada factura contabilizada. Si el motivo de excepción está en blanco, la factura sigue siendo válida. Excluye solo las marcadas como anuladas.",
+            "計上済みの請求書は1通につき1回だけ数えてください。例外理由が空欄の請求書も有効です。無効と明記されたものだけを除いてください。",
+            "Каждый проведённый счёт учитывайте один раз. Если причина исключения не указана, счёт действителен. Исключите только счета с отметкой об аннулировании.",
+            "Zähle jede gebuchte Rechnung einmal. Ein leeres Feld für den Ausnahmegrund ist zulässig. Schließe nur ausdrücklich als storniert markierte Rechnungen aus.",
+            "Compte chaque facture comptabilisée une seule fois. Si le motif d’exception est vide, la facture reste valable. Écarte uniquement les factures marquées comme annulées.",
+            "Hitung setiap tagihan yang sudah dibukukan satu kali. Tagihan tetap sah jika alasan pengecualian kosong. Kecualikan hanya tagihan yang ditandai batal.");
         user_prompt.push(' ');
         user_prompt.push_str(&scope);
     }
