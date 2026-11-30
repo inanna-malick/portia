@@ -65,7 +65,7 @@ pub(super) fn node(
                     format!("SELECT {lid} FROM {l} WHERE {did}={k};"),
                     format!("SELECT COUNT(*) {run_scope};"),
                     format!("SELECT COUNT({end}) {run_scope};"),
-                    format!("SELECT AVG(COALESCE({end},{})-{start}) {run_scope};", b.clock),
+                    format!("SELECT AVG(COALESCE({end},{})-{start}) {run_scope};", b.sampled_epoch),
                 ];
                 turn.ask_grounding = Some(AskGrounding {
                     required_reads: vec![observed.clone()],

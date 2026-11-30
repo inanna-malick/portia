@@ -83,6 +83,11 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
             );
             same(jobs::project(w, unfinished_jobs, 0))?;
             if unfinished_jobs {
+                // The earliest admissible finish of every pending job realizes the endpoint.
+                let first_finish = b.pending_finish_at(0);
+                let attained = integer(&db,
+                    format!("SELECT SUM(COALESCE(r.{end},{first_finish})-r.{start}) {scope}"))?;
+                ensure!(attained == total, "no completion realizes the observed elapsed floor");
                 for cap in [1392, 2000, u64::MAX] {
                     let delay = delay_beyond(cap, floor as u64);
                     ensure!(

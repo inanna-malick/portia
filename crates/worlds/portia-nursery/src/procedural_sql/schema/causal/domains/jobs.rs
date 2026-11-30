@@ -13,8 +13,15 @@ pub(crate) struct Jobs {
     pub rows: i64,
     pub launches: i64,
     pub clock: i64,
+    pub sampled_epoch: i64,
     pub jitter: i64,
 }
+impl Jobs {
+    pub(super) fn pending_finish_at(&self, seconds_after_sampling: u128) -> u128 {
+        u128::try_from(self.sampled_epoch).expect("positive observation epoch") + seconds_after_sampling
+    }
+}
+
 /// The telemetry watermark precedes wall time by one minute on a lagged snapshot.
 pub(crate) fn telemetry_lag(world: &OperationalSqlWorld) -> i64 {
     if world.state.disturbances.lagging_frontier { 60 } else { 0 }
@@ -55,6 +62,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
         ),
     };
     let launches = if rows >= 150 { 100 } else { 10 };
+    let clock = 1_790_000_000 + (w.seed % 90_000) as i64;
     Jobs {
         release,
         machine,
@@ -69,7 +77,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
         key,
         rows: (rows - launches).max(2 * launches / 5 + 1),
         launches,
-        clock: 1_790_000_000 + (w.seed % 90_000) as i64,
+        clock,
+        sampled_epoch: clock - telemetry_lag(w),
         jitter: (w.seed % 23 + 1) as i64,
     }
 }
@@ -99,12 +108,12 @@ pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: 
     let k = b.key;
     let n = b.rows;
     let clock = b.clock;
-    let watermark = clock - telemetry_lag(w);
+    let watermark = b.sampled_epoch;
     let delta = b.jitter;
     let scope = b.scope;
-    let finished_at = u128::try_from(clock).expect("positive epoch") + extra_seconds;
+    let finished_at = b.pending_finish_at(extra_seconds);
     let receipt_at = finished_at + 1;
-    let projected_finish = if receipt_at <= u128::try_from(clock).expect("positive epoch") {
+    let projected_finish = if receipt_at <= u128::try_from(watermark).expect("positive observation epoch") {
         finished_at.to_string()
     } else {
         "NULL".to_owned()
