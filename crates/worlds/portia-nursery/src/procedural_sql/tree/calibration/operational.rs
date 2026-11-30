@@ -86,7 +86,7 @@ impl CalibrationRecords {
             "training prevention requires a restrictive foreign key");
         let fk = qi(&edge.child_fk_column);
         let (t, k, l, c) = (qi(&e.table), qi(&e.key), qi(&e.label), qi(&e.child));
-        let direction = if tree.world.seed() % 2 == 0 { "ASC" } else { "DESC" };
+        let direction = if tree.world.seed().is_multiple_of(2) { "ASC" } else { "DESC" };
         let one = |query: &str| -> Result<(i64, String)> {
             let rows = query_sqlite_relation(&db, query)?.rows;
             match rows.first().map(Vec::as_slice) {
