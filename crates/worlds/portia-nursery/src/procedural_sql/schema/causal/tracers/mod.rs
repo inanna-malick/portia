@@ -5,6 +5,8 @@ use crate::procedural_sql::{
 
 mod dispatch;
 mod receiving;
+#[cfg(test)]
+mod tests;
 
 
 /// Names and dimensions used by both schema and story lowering. '$' introduces a
