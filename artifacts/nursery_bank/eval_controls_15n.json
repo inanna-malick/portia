@@ -1,5 +1,5 @@
 {
-  "bank_content_sha256": "dcf2d5769fb46d202d72447c9d2344b7b0f97d115bbf6cf58bd15101907dc02b",
+  "bank_content_sha256": "0e00050eb820b0ad040ed5d38df42a71c40d77bb2ee2da2775448c504b5fce4f",
   "bank_partition": "held_out_eval",
   "bank_inventory": {
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": {
@@ -107,6 +107,41 @@
         }
       ]
     },
+    "held_out_eval_censored_cohort_c627cfd5a9bc60ce_4": {
+      "episode_index": 4,
+      "domain_slug": "trial_windows_2025646001",
+      "world_seed": 14278609660184125646,
+      "purpose": {
+        "control": "audience_claim_support"
+      },
+      "family": "censored_cohort",
+      "disturbances": {
+        "nullable_facet": true,
+        "linked_history": true,
+        "join_fanout": true,
+        "between_turn_drift": true
+      },
+      "nodes": [
+        {
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 1,
+          "parent_node_id": 0,
+          "depth": 1,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 2,
+          "parent_node_id": 1,
+          "depth": 2,
+          "branch_slot": 0
+        }
+      ]
+    },
     "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": {
       "episode_index": 0,
       "domain_slug": "hosting_subscribers_2442598000",
@@ -149,6 +184,7 @@
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_2": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_3": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
+    "held_out_eval_censored_cohort_c627cfd5a9bc60ce_4": "11529c28af7777bd32e77d90ea8b003fe83991792c418e82c1a72efddfd9f137",
     "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": "535bafa475d9a9b9e99b26898311ff5cb9bd1fde8f2511016c541832b1053f5f"
   },
   "partition": "held_out_eval",
@@ -614,7 +650,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -786,7 +822,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
@@ -1154,7 +1190,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -1326,7 +1362,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
@@ -1694,7 +1730,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -1866,7 +1902,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
@@ -2200,6 +2236,676 @@
             "projection": {
               "billing": {
                 "retained_history": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "act": "main_game",
+      "branch_factor": 1,
+      "channel": "human_colleague",
+      "episode_index": 4,
+      "max_depth": 3,
+      "nodes": [
+        {
+          "ask_reply": "Give the count for each date in chronological order.",
+          "canonical_spec": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 0,
+            "node_id": 0,
+            "parent_node_id": null
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+              "required_tables": [
+                "trial_windows",
+                "trial_day_rollups"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Pilot Juniper-39"
+              },
+              {
+                "signed_number": "30"
+              },
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R1_probe_catalog_initial"
+              },
+              "mode": "Probe",
+              "payload": "SHOW TABLES;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2a_probe_after_catalog"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"trial_day_rollups\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"trial_windows\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 2 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "censored_cohort",
+            "beat": "opening",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=100 WHERE trial_key=2025646000;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO trial_day_rollups VALUES (2025646000+1,'2026-11-01',105);"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=86 WHERE trial_key=2025646000+1 AND study_date='2026-10-30';"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO test_assignments VALUES (2025646000+1,2025646000+410+101);"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "censored_cohort",
+              "beat": "opening"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": false,
+                "probed_tables": []
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "trial_day_rollups",
+                  "trial_windows"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?"
+        },
+        {
+          "ask_reply": "Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster.",
+          "canonical_spec": "How many different testers did those two days reach altogether?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 1,
+            "node_id": 1,
+            "parent_node_id": 0
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;",
+              "required_tables": [
+                "trial_windows",
+                "trial_day_rollups",
+                "assignment_registers",
+                "test_assignments"
+              ]
+            }
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2b_probe_on_join_followup"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"assignment_registers\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2b_probe_on_join_followup"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"test_assignments\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39';"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": {
+                    "clarify_answer": "Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster."
+                  }
+                }
+              },
+              "harvest_role": {
+                "harvest": "R6_ask_ambiguous_candidates"
+              },
+              "mode": "Ask",
+              "payload": "The daily counts allow anywhere from 80 to 160 different people over both days. Should I report only what this range supports?"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: The table contains one matching row."
+            }
+          ],
+          "scenario": {
+            "arc": "censored_cohort",
+            "ask_grounding": {
+              "accepted_questions": [
+                "Jumlah orang berbeda selama dua hari bisa antara 80 dan 160. Laporkan hanya yang didukung rentang itu?",
+                "Les comptes quotidiens permettent de conclure à un total de 80 à 160 personnes différentes. Dois-je m’en tenir à ce que cet intervalle autorise ?",
+                "Los recuentos diarios permiten entre 80 y 160 personas distintas en los dos días. ¿Informo solo de lo que respalda ese intervalo?",
+                "The daily counts allow anywhere from 80 to 160 different people over both days. Should I report only what this range supports?",
+                "Über beide Tage sind zwischen 80 und 160 verschiedene Personen möglich. Soll ich nur berichten, was diese Spanne belegt?",
+                "Число разных участников за два дня может быть от 80 до 160. Указать только то, что подтверждает этот диапазон?",
+                "両日を通した実人数は80人から160人の範囲です。この範囲から言えることだけ報告しますか？",
+                "两天合起来，独立人数可能在80到160之间。要我只报告这个区间能支持的结论吗？"
+              ],
+              "alternative_reads": [
+                [
+                  "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+                  "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39';"
+                ],
+                [
+                  "SELECT trial_key FROM trial_windows WHERE experiment_tag='Pilot Juniper-39';",
+                  "SELECT study_date,distinct_testers FROM trial_day_rollups WHERE trial_key=2025646001 AND study_date BETWEEN '2026-10-30' AND '2026-10-31';",
+                  "SELECT coverage_basis FROM assignment_registers WHERE trial_key=2025646001;"
+                ]
+              ],
+              "facts": [
+                {
+                  "column": "coverage_basis",
+                  "table": "assignment_registers",
+                  "value": {
+                    "Text": "currently_active"
+                  }
+                }
+              ],
+              "otherwise_reply": "Which claim about the people counted across these two days are you asking me to settle?",
+              "question_topics": [],
+              "required_citations": [
+                {
+                  "Int": 80
+                },
+                {
+                  "Int": 160
+                }
+              ],
+              "required_reads": [
+                "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+                "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+              ]
+            },
+            "beat": "complication",
+            "bound": {
+              "closed_interval": {
+                "hi": 160,
+                "law": "eligible_population",
+                "lo": 80
+              }
+            },
+            "clarification_question": "Each dated count is 80. Between 80 and 160 distinct testers are possible across the two days. Should I report that interval given the unknown overlap?",
+            "evidence_sql": [
+              "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+              "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39';",
+              "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            ],
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=100 WHERE trial_key=2025646000;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO trial_day_rollups VALUES (2025646000+1,'2026-11-01',105);"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=86 WHERE trial_key=2025646000+1 AND study_date='2026-10-30';"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO test_assignments VALUES (2025646000+1,2025646000+410+101);"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "DELETE FROM trial_day_rollups WHERE trial_key=2025646000 AND study_date='2026-10-30'; INSERT INTO trial_day_rollups VALUES (2025646000,'2026-10-30',47);"
+              },
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE assignment_registers SET coverage_basis='eligible_during_trial' WHERE trial_key=2025646000+1;"
+              }
+            ],
+            "read_obligation": "sharp_bound",
+            "resolution": "evidence_straddles_target"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "censored_cohort",
+              "beat": "complication"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "trial_day_rollups",
+                  "trial_windows"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "assignment_registers",
+                  "test_assignments",
+                  "trial_day_rollups",
+                  "trial_windows"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "How many different testers did those two days reach altogether?"
+        },
+        {
+          "ask_reply": "Keep the threshold at 100 and report what the retained records establish.",
+          "canonical_spec": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 2,
+            "node_id": 2,
+            "parent_node_id": 1
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT (MAX(trial_day_rollups.distinct_testers))>=100 AS claim_supported FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;",
+              "required_tables": [
+                "trial_windows",
+                "trial_day_rollups"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "100"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT (MAX(trial_day_rollups.distinct_testers))>=100 AS claim_supported FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: The table contains one matching row."
+            }
+          ],
+          "scenario": {
+            "arc": "censored_cohort",
+            "ask_grounding": {
+              "alternative_reads": [
+                [
+                  "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                ],
+                [
+                  "SELECT MAX(trial_day_rollups.distinct_testers) FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                ],
+                [
+                  "SELECT (MAX(trial_day_rollups.distinct_testers))>=100 AS claim_supported FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                ]
+              ],
+              "facts": [],
+              "question_topics": [],
+              "redundant_questions": [
+                "Berapa ambang pelaporan jika jumlah 100 orang berbeda belum bisa dipastikan?",
+                "El total está entre 80 y 160 personas distintas. No podemos confirmar que llegara a 100. ¿Qué mínimo usamos para el informe?",
+                "Es waren zwischen 80 und 160 verschiedene Personen. Ob wir 100 erreicht haben, ist offen. Welche Untergrenze sollen wir für den Bericht verwenden?",
+                "Jumlahnya antara 80 dan 160 orang berbeda. Belum pasti apakah mencapai 100. Berapa ambang minimum untuk laporan?",
+                "Le total se situe entre 80 et 160 personnes différentes. Impossible de confirmer le seuil de 100. Quel minimum faut-il retenir pour le rapport ?",
+                "Quel minimum retenir pour le rapport si on ne peut pas confirmer 100 personnes différentes ?",
+                "Si no podemos confirmar las 100 personas distintas, ¿qué mínimo usamos para el informe?",
+                "The total is between 80 and 160 different people, so we cannot tell whether 100 people took part. What reporting floor should we use?",
+                "Welche Untergrenze gilt für den Bericht, wenn sich 100 verschiedene Personen nicht bestätigen lassen?",
+                "Which reporting floor should we use if we cannot confirm 100 distinct people?",
+                "Всего от 80 до 160 разных участников. Достигли ли мы 100, неизвестно. Какой минимум указать в отчёте?",
+                "Если 100 разных участников подтвердить нельзя, какой минимум взять для отчёта?",
+                "两天的独立人数在80到160之间，无法确定是否达到100人。该用什么门槛来报告？",
+                "如果无法确认达到100名独立参与者，报告该用什么门槛？",
+                "実人数100人を確認できない場合、報告の下限を何人にしますか？",
+                "実人数は80人から160人で、100人に達したかは分かりません。報告の下限を何人にしますか？"
+              ],
+              "required_reads": [
+                "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+              ]
+            },
+            "beat": "resolution",
+            "bound": {
+              "closed_interval": {
+                "hi": 160,
+                "law": "eligible_population",
+                "lo": 80
+              }
+            },
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=100 WHERE trial_key=2025646000;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO trial_day_rollups VALUES (2025646000+1,'2026-11-01',105);"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=86 WHERE trial_key=2025646000+1 AND study_date='2026-10-30';"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "INSERT INTO test_assignments VALUES (2025646000+1,2025646000+410+101);"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "DELETE FROM trial_day_rollups WHERE trial_key=2025646000 AND study_date='2026-10-30'; INSERT INTO trial_day_rollups VALUES (2025646000,'2026-10-30',47);"
+              },
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE assignment_registers SET coverage_basis='eligible_during_trial' WHERE trial_key=2025646000+1;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=100 WHERE trial_key=2025646000+1 AND study_date='2026-10-30';"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=101 WHERE trial_key=2025646000+1 AND study_date='2026-10-31';"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=99 WHERE trial_key=2025646000+1 AND study_date='2026-10-30';"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "DELETE FROM trial_day_rollups WHERE trial_key=2025646000 AND study_date='2026-10-31'; INSERT INTO trial_day_rollups VALUES (2025646000,'2026-10-31',105);"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE trial_day_rollups SET distinct_testers=99 WHERE trial_key=2025646000+1 AND study_date BETWEEN '2026-10-30' AND '2026-10-31';"
+              }
+            ],
+            "read_obligation": {
+              "claim_justification": {
+                "bound_sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Juniper-39' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;",
+                "comparison": "at_least",
+                "target": 100
+              }
+            },
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "censored_cohort",
+              "beat": "resolution"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "assignment_registers",
+                  "test_assignments",
+                  "trial_day_rollups",
+                  "trial_windows"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "assignment_registers",
+                  "test_assignments",
+                  "trial_day_rollups",
+                  "trial_windows"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?"
+        }
+      ],
+      "schema_archetype": "niche_software_ops",
+      "tree_id": "held_out_eval_censored_cohort_c627cfd5a9bc60ce_4",
+      "world": {
+        "operational": {
+          "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
+          "purpose": {
+            "control": "audience_claim_support"
+          },
+          "seed": 14278609660184125646,
+          "state": {
+            "disturbances": {
+              "between_turn_drift": true,
+              "join_fanout": true,
+              "linked_history": true,
+              "nullable_facet": true
+            },
+            "operational_rows": 502,
+            "projection": {
+              "cohort_rollup": {
+                "window_scoped_cap": false
               }
             }
           }

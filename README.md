@@ -45,7 +45,7 @@ The standard portfolio contains twelve independent SQLite worlds in each of six 
 | Standard English, 216 rooms | [English colleague](artifacts/nursery_bank/eval_standard_216n.json) | [English subagent](artifacts/nursery_bank/eval_standard_subagent_216n.json) |
 | Standard multilingual, 216 rooms | [Multilingual colleague](artifacts/nursery_bank/eval_multilingual_colleague_216n.json) | |
 | Transfer, 36 rooms on Chinook and Sakila | [Transfer colleague](artifacts/nursery_bank/eval_transfer_colleague_36n.json) | [Transfer subagent](artifacts/nursery_bank/eval_transfer_subagent_36n.json) |
-| Clarification controls, 12 rooms | [Controls](artifacts/nursery_bank/eval_controls_12n.json) | |
+| Clarification and audience claim-support controls, 15 rooms | [Controls](artifacts/nursery_bank/eval_controls_15n.json) | |
 | Development, 12 rooms | [Development](artifacts/nursery_bank/eval_development_12n.json) | |
 | Calibration, 24 physical world seeds | [Calibration colleague](artifacts/nursery_bank/calibration_operational_24w_colleague.json) | [Calibration subagent](artifacts/nursery_bank/calibration_operational_24w_subagent.json) |
 
