@@ -62,6 +62,8 @@ pub fn render_operational_request(
     let lang = if ipc { ScenarioLanguage::English } else { lang };
     let mut anchors = Vec::new();
     let mut user_prompt = match projection {
+        DbProjectionOp::Transfer { .. } if lang == ScenarioLanguage::English => node.canonical_spec.clone()?,
+        DbProjectionOp::Transfer { .. } => return None,
         DbProjectionOp::Dispatch {
             frontier,
             observed_miss,

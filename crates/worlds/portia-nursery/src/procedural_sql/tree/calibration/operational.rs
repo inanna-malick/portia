@@ -30,6 +30,7 @@ impl Entity {
 
     fn for_world(world: &OperationalSqlWorld) -> Self {
         match world.state.projection {
+            DbProjectionOp::Transfer { .. } => unreachable!("external databases never enter calibration"),
             DbProjectionOp::Dispatch { .. } => {
                 let t = Tracer::from_world(world);
                 Self::new([&t.name("sites"), &t.name("site"), &t.name("name")], &t.name("frontiers"), "dispatch hub", "coverage certificates")

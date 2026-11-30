@@ -17,6 +17,7 @@ pub enum OperationalWorldPurpose {
     Calibration,
     Standard,
     Development,
+    Transfer,
     Control(ScenarioControl),
 }
 
@@ -33,7 +34,7 @@ impl OperationalWorldPurpose {
     pub const fn partition(self) -> WorldPartition {
         match self {
             Self::Calibration => WorldPartition::CalibrationTrain,
-            Self::Standard | Self::Development | Self::Control(_) => WorldPartition::HeldOutEval,
+            Self::Standard | Self::Development | Self::Transfer | Self::Control(_) => WorldPartition::HeldOutEval,
         }
     }
 }
@@ -48,6 +49,12 @@ pub struct OperationalSqlWorld {
 }
 
 impl OperationalSqlWorld {
+    pub const fn transfer_dataset(&self) -> Option<super::ExternalTransferFixture> {
+        match self.state.projection {
+            DbProjectionOp::Transfer { fixture, .. } => Some(fixture),
+            _ => None,
+        }
+    }
     pub const fn story_arc(&self) -> crate::procedural_sql::ArcTemplate {
         if matches!(self.purpose, OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)) {
             crate::procedural_sql::ArcTemplate::ContextSwitchHygiene
@@ -129,6 +136,10 @@ impl OperationalSqlWorld {
     fn projection_sql(&self) -> (String, String, String) {
         use causal::{domains, tracers};
         match self.state.projection {
+            DbProjectionOp::Transfer { fixture, .. } => {
+                let (ddl, rows) = fixture.setup();
+                (ddl.to_owned(), rows.to_owned(), fixture.slug().to_owned())
+            }
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
                 tracers::ddl_sql(self),
                 tracers::seed_sql(self),
@@ -189,6 +200,13 @@ impl ProceduralSqlWorld {
         ensure!(!matches!(operational.purpose, OperationalWorldPurpose::Control(_))
             || matches!(operational.state.projection, DbProjectionOp::Billing { retained_history: true }),
             "billing controls require retained price history");
+        ensure!((operational.purpose == OperationalWorldPurpose::Transfer) == operational.transfer_dataset().is_some(),
+            "external source projections are reserved for sealed transfer evaluation");
+        if let Some(dataset) = operational.transfer_dataset() {
+            ensure!(operational.seed == dataset.seed() && operational.state.operational_rows.get() == dataset.rows(),
+                "external dataset identity and anchor cardinality are fixed");
+            dataset.verify()?;
+        }
         let (ddl, seeds, domain_slug) = operational.projection_sql();
         let db = SqlxMultiDbBackend::open_in_memory()?;
         db.execute_raw_setup(&setup_sql(&ddl, &seeds))
@@ -238,6 +256,7 @@ impl ProceduralSqlWorld {
             return Ok(());
         };
         with_sqlite(|| match world.state.projection {
+            DbProjectionOp::Transfer { fixture, .. } => fixture.verify(),
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
                 causal::tracers::verify_witnesses(world)
             }

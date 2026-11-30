@@ -48,7 +48,7 @@ fn projection(arc: ArcTemplate, replicate: usize) -> DbProjectionOp {
         ArcTemplate::CensoredCohort => DbProjectionOp::CohortRollup { window_scoped_cap: on },
         ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on },
         ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on },
-        ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene =>
+        ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene | ArcTemplate::ExternalTransfer =>
             unreachable!("controls are authored against a concrete physical projection"),
     }
 }
@@ -69,6 +69,7 @@ fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> 
         OperationalWorldPurpose::Standard => 1,
         OperationalWorldPurpose::Development => 2,
         OperationalWorldPurpose::Control(_) => 3,
+        OperationalWorldPurpose::Transfer => unreachable!("external sources use their immutable dataset identity"),
     };
     (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2))
 }
@@ -570,4 +571,21 @@ pub fn calibration_corpus_for_channel(
         }
     }
     corpus
+}
+
+
+/// The fixed zero-shot transfer suite. Both source databases are independent units; cases are paired within each.
+pub fn build_transfer_eval_portfolio_for_channel(channel: InteractionChannel, _seed: u64) -> Vec<ScenarioBranchTree> {
+    use crate::procedural_sql::{ExternalTransferCase, ExternalTransferFixture};
+    let mut trees = Vec::new();
+    for fixture in ExternalTransferFixture::ALL {
+        for case in ExternalTransferCase::ALL {
+            let state = CausalWorldState { projection: DbProjectionOp::Transfer { fixture, case },
+                operational_rows: NonZeroU16::new(fixture.rows()).expect("nonempty external anchor") };
+            let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Transfer, fixture.seed(), state)
+                .expect("pinned external source must materialize");
+            trees.push(super::operational_tree(world, channel, trees.len()));
+        }
+    }
+    trees
 }

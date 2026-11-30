@@ -124,8 +124,8 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
             // All requested delivery and retirement facts are retained in the physical ledger.
             // Their arithmetic and write footprints are checked by the reference and mutant oracles.
         }
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by a separate physical domain")
         }
     }
     Ok(())

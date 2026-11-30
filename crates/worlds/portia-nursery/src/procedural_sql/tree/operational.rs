@@ -22,6 +22,7 @@ pub(super) fn domain_node(
         return causal::controls::node(world, control, beat, coord, session, entering);
     }
     match world.causal_state().expect("operational world").projection {
+        DbProjectionOp::Transfer { .. } => causal::transfer::node(world, beat, coord, session, entering),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
         _ => causal::domains::node(world, beat, coord, session, entering),
