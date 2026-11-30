@@ -6,6 +6,8 @@
 
 SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; result payloads fork at token 1, before the line-two `Summary: ` anchor.
 
+`mech_interp/activation_sidecar.py` reads Fisher activation tensors from the opened sidecar in bounded slices. It verifies the raw file SHA-256 and the shape, dtype and contents of the hydrated tensors.
+
 On captures with `oracle_decisions`, both Fisher compile CLIs accept `--min-fit-worlds-per-rule` and `--min-fit-trajectories-per-rule`. They count distinct support among warranted positives in the selected fit worlds. `--exclude-warranted-disagreements` withholds fit labels and paired activation contrasts when the captured unmasked mode contradicts the teacher. A shared positive cursor stays present when another eligible decision supports it. The CV and deployment receipts each include their own support counts. Captures with status `diagnostic_activations` support inspection only. Publishing a SQL rung requires positive held-out support for each captured router obligation. Both fp32 and bf16 worst-positive subcone-union gates must reach the frozen Rust `orient_router.min_guard_margin`, historically +1.5. The receipt records those CV measurements separately from full-fit deployed checks.
 
 Fisher groups router stages and contiguous plan, payload and background rows by each `oracle_decisions[].trajectory_id`. The harvester stores each turn’s first row and length. Within-trajectory means use the observed row for each retained decision, including trajectories that share a canonical supervised cursor. Cold and inherited entries come from the same receipts. Historical captures without trajectory receipts retain their world and opening-rule segmentation.

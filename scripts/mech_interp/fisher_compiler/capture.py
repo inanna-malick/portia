@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -13,6 +12,7 @@ from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import capture_sidecar_path, domain_tag, localized_abstain_openers, row_trajectory_ids, verify_calibration_worlds
 
 import torch
+from ..activation_sidecar import read_activation_sidecar, tensors_content_sha256 as _compute_tensors_content_sha256
 from .prosthetics import _resolve_final_norm_scale, _resolve_rmsnorm_convention_and_eps, _scale_raw_norm_weight
 
 
@@ -583,21 +583,6 @@ def _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics, ex
     return keep, used
 
 
-def _digest_tensor_header(digest, name, shape, dtype):
-    for field in (name, str(tuple(shape)), str(dtype)):
-        digest.update(field.encode() + b"\x00")
-
-
-def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
-    """Bind the names, shapes, dtypes and exact bytes of the hydrated tensors."""
-    h = _pkg.hashlib.sha256()
-    for k in sorted(tensors.keys()):
-        t = tensors[k].detach().cpu().contiguous()
-        _digest_tensor_header(h, k, t.shape, t.dtype)
-        h.update(t.numpy())
-    return h.hexdigest()
-
-
 def _is_valid_sha256_hex(val: Any) -> bool:
     if not isinstance(val, str) or len(val.strip()) != 64:
         return False
@@ -607,53 +592,6 @@ def _is_valid_sha256_hex(val: Any) -> bool:
 def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
     """Load capture metadata + `.safetensors` sidecar (`R2-23` fail-closed on declared sidecar + raw SHA-256 witness)."""
     return _read_capture_bundle(capture_json_path, keep_tensors=True)
-
-
-def _read_sidecar(path, expected_sha, keep_tensors):
-    """Bind both digests to one open file. Returned tensors own their storage."""
-    tensors = {}
-    logical_hash = _pkg.hashlib.sha256()
-    with path.open("rb") as source:
-        before = os.fstat(source.fileno())
-        raw_hash = _pkg.hashlib.file_digest(source, "sha256").hexdigest()
-        if expected_sha and str(expected_sha).strip().lower() != raw_hash:
-            raise ValueError(f"Sidecar SHA-256 mismatch for {path}: expected {expected_sha}, got {raw_hash}")
-        source.seek(0)
-        header_bytes = int.from_bytes(source.read(8), "little")
-        if header_bytes > min(before.st_size - 8, 100_000_000):
-            raise ValueError(f"Invalid safetensors header length for {path}")
-        header = Field(parse_json(source.read(header_bytes), "safetensors header")).obj()
-
-        # A concurrent path replacement must never put a different inode under the tensor decoder.
-        fd_path = Path("/dev/fd") / str(source.fileno())
-        if fd_path.exists():
-            with _pkg.safe_open(fd_path, framework="pt", device="cpu") as archive:
-                for key in sorted(archive.keys()):
-                    mapped = archive.get_tensor(key)
-                    dtype = mapped.dtype if key in _PAIR_ID_KEYS else torch.float32
-                    _digest_tensor_header(logical_hash, key, mapped.shape, dtype)
-                    if keep_tensors or key in _PAIR_ID_KEYS:
-                        owned = mapped.to(dtype=dtype, copy=True)
-                        logical_hash.update(owned.numpy())
-                        tensors[key] = owned
-                    else:
-                        # Rechecking a preloaded bundle needs the digest, not a second copy of every layer.
-                        for block in mapped.reshape(-1).split(1 << 20):
-                            logical_hash.update(block.to(dtype=dtype).numpy())
-        else:
-            # Platforms without fd paths still decode exactly the bytes from the original handle.
-            source.seek(0)
-            for key, arr in sorted(_pkg.safetensors_load_bytes(source.read()).items()):
-                dtype = None if key in _PAIR_ID_KEYS else _pkg.np.float32
-                tensor = torch.from_numpy(_pkg.np.asarray(arr, dtype=dtype))
-                _digest_tensor_header(logical_hash, key, tensor.shape, tensor.dtype)
-                logical_hash.update(tensor.numpy())
-                if keep_tensors or key in _PAIR_ID_KEYS:
-                    tensors[key] = tensor
-        after = os.fstat(source.fileno())
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError(f"Sidecar changed while reading {path}")
-    return tensors, header.get("__metadata__"), raw_hash, logical_hash.hexdigest()
 
 
 def _read_capture_bundle(capture_json_path, *, keep_tensors):
@@ -681,7 +619,8 @@ def _read_capture_bundle(capture_json_path, *, keep_tensors):
 
     tensors: Dict[str, torch.Tensor] = {}
     if st_path is not None:
-        tensors, header_metadata, opened_sha256, tensor_digest = _read_sidecar(st_path, expected_sha, keep_tensors)
+        tensors, header_metadata, opened_sha256, tensor_digest = read_activation_sidecar(
+            st_path, expected_sha, keep_tensors=keep_tensors, native_keys=_PAIR_ID_KEYS)
         ids = _pair_world_ids(meta, tensors, header_metadata)
         if ids is not None:
             meta["pair_trajectory_ids"] = ids
