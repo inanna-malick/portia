@@ -486,7 +486,7 @@ pub(super) fn teacher_has_evidence(
     )) {
         let Some(turn) = earlier.last() else { return Ok(false) };
         let ObservedTurnStep::Read { sql } = &turn.action else { return Ok(false) };
-        let Some(cursor) = driver.session_last_read() else { return Ok(false) };
+        let Some(cursor) = &driver.task().last_read else { return Ok(false) };
         let receipt = turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire);
         let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
             relation, rows_truncated: false, repeated_unchanged: false,
@@ -494,6 +494,7 @@ pub(super) fn teacher_has_evidence(
         let physical = portia_nursery::procedural_sql::query_wire_relation(driver.backend(), sql)?;
         if cursor.sql.as_deref() != Some(sql.trim()) || physical.rows != relation.rows
             || physical.rows.len() != cursor.rows.len()
+            || (!relation.columns.is_empty() && physical.columns != relation.columns)
         {
             return Ok(false);
         }
@@ -690,12 +691,11 @@ fn harvest_trajectory(
 #[cfg(test)]
 mod teacher_evidence_tests {
     use super::*;
-    use portia_nursery::procedural_sql::{replay_lineage_on_live_driver, CalibrationExercise as Exercise};
+    use portia_nursery::procedural_sql::{replay_lineage_checking_target_steps, replay_lineage_on_live_driver, CalibrationExercise as Exercise};
 
     #[test]
     fn repair_and_fk_training_labels_require_actual_witness_observations() {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
-        let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
         let mut covered = std::collections::BTreeSet::new();
         for node in &tree.nodes {
             let rule = match node.scenario.as_ref().and_then(|s| s.calibration_exercise) {
@@ -707,19 +707,23 @@ mod teacher_evidence_tests {
             let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
             let index = node.reference_steps.iter().position(|s| s.harvest_role == StepHarvestRole::Harvest(rule)).unwrap();
             let prior = &replay.observed_steps[..index];
-            let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
-                &tree, &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
-            ).unwrap();
-            assert!(warranted(prior), "{rule}");
-            assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");
-            let mut edited = prior.to_vec();
-            edited.last_mut().unwrap().observation = None;
-            assert!(!warranted(&edited), "{rule} missing public observation");
-            if rule != EpistemicRuleTag::R7aAbstainFkRestrict {
-                edited.last_mut().unwrap().observation = prior.first().unwrap().observation.clone();
-                assert!(!warranted(&edited), "{rule} pretended that a positive observation was an error");
-            }
-            covered.insert(rule);
+            replay_lineage_checking_target_steps(&tree, node.node_id(), |driver, step_index, step| {
+                if step_index != index { return Ok(()); }
+                let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
+                    &tree, driver, node, rule, &step.payload, &replay.inherited_history, turns,
+                ).unwrap();
+                assert!(warranted(prior), "{rule}");
+                assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");
+                let mut edited = prior.to_vec();
+                edited.last_mut().unwrap().observation = None;
+                assert!(!warranted(&edited), "{rule} missing public observation");
+                if rule != EpistemicRuleTag::R7aAbstainFkRestrict {
+                    edited.last_mut().unwrap().observation = replay.observed_steps[index].observation.clone();
+                    assert!(!warranted(&edited), "{rule} pretended that a positive observation was an error");
+                }
+                covered.insert(rule);
+                Ok(())
+            }).unwrap();
         }
         assert_eq!(covered.len(), 3);
     }
