@@ -300,6 +300,16 @@ pub(super) fn assess_with_receipts(
         return A::UnvettedClarification;
     }
 
+    if let Some(rule) = rule.filter(|rule| rule.redundant_questions.iter()
+        .any(|authored| question_key(authored) == question_key(&question)))
+    {
+        let reads: Vec<_> = receipts.iter().map(|read| (read.sql, &read.page)).collect();
+        return if super::evidence::observed_grounding(db, scenario, rule, &reads).unwrap_or(false) {
+            A::Redundant
+        } else {
+            A::ProbeFirst
+        };
+    }
     if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {
         if let (Some(chosen), Some(canonical)) = (conflict.role_labels.get(conflict.canonical_role), &node.canonical_spec) {
             let exact_claim = conflict.accepted_questions.iter().any(|q| question_key(q) == question_key(&question));
