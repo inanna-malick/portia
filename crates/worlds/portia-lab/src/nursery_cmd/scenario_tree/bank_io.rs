@@ -30,6 +30,7 @@ pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank
 /// saved via `--save-bank-json` and replayed via `--load-bank-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct NurseryScenarioBankJson {
     pub schema_version: String,
     pub partition: WorldPartition,
@@ -388,7 +389,7 @@ pub fn save_verified_scenario_bank_json(
     path: &Path,
 ) -> Result<()> {
     verify_scenario_bank_sqlite_h0(bank)?;
-    crate::write_json_atomic_persist(path, &bank.published_document()?)
+    crate::write_json_atomic_persist(path, bank)
 }
 
 /// Load a [`NurseryScenarioBankJson`] from `path` and verify its schema version and partition tags.
@@ -407,44 +408,7 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
         header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     );
     let bank: NurseryScenarioBankJson = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid NurseryScenarioBankJson at {path:?}"))?;
-    ensure!(
-        !bank.trees.is_empty(),
-        "loaded NurseryScenarioBankJson at {path:?} contains zero trees"
-    );
-    for tree in &bank.trees {
-        ensure!(
-            tree.world.spec.partition == bank.partition,
-            "tree {} in {path:?} has partition {:?}, expected {:?}",
-            tree.tree_id,
-            tree.world.spec.partition,
-            bank.partition
-        );
-        ensure!(
-            tree.channel == bank.channel,
-            "tree {} in {path:?} has channel {:?}, expected {:?}",
-            tree.tree_id,
-            tree.channel,
-            bank.channel
-        );
-        for node in &tree.nodes {
-            ensure!(
-                node.session.channel == bank.channel,
-                "tree {} node {} in {path:?} has session channel {:?}, expected {:?}",
-                tree.tree_id,
-                node.node_id(),
-                node.session.channel,
-                bank.channel
-            );
-            use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
-            if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) {
-                ensure!(node.transition.entering.focused_primary().is_some(),
-                    "tree {} anaphoric node {} in {path:?} requires a live primary referent",
-                    tree.tree_id, node.node_id());
-            }
-        }
-    }
-    identity::validate_published_document(&raw, &bank)?;
+        .map_err(|err| anyhow::anyhow!("invalid NurseryScenarioBankJson at {path:?}: {err}"))?;
     Ok(bank)
 }
 

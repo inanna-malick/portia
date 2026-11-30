@@ -1,35 +1,27 @@
 //! Exercise the publication, self-check and archived regrade command paths without a model.
+use clap::Parser;
+use portia_lab::{execute_lab_command, LabCli};
 use serde_json::Value;
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+use std::{fs, path::Path};
 
-fn nursery(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_portia-lab"))
-        .current_dir(dir)
-        .arg("nursery")
-        .args(args)
-        .output()
-        .unwrap()
+fn nursery(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let args = ["portia-lab".to_owned(), "nursery".to_owned()]
+        .into_iter()
+        .chain(args.iter().map(|arg| {
+            if arg.ends_with(".json") {
+                dir.join(arg).display().to_string()
+            } else {
+                (*arg).to_owned()
+            }
+        }));
+    execute_lab_command(LabCli::try_parse_from(args)?.command)
 }
 fn pass(dir: &Path, args: &[&str]) {
-    let out = nursery(dir, args);
-    assert!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    nursery(dir, args).unwrap_or_else(|err| panic!("{args:?}: {err:#}"));
 }
 fn rejected(dir: &Path, args: &[&str], message: &str) {
-    let out = nursery(dir, args);
-    assert!(!out.status.success(), "{args:?} succeeded unexpectedly");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(message),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = nursery(dir, args).unwrap_err();
+    assert!(format!("{err:#}").contains(message), "{err:#}");
 }
 fn read(dir: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
@@ -95,9 +87,18 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     assert_eq!(read(dir, "out.json")["overall"], report["overall"]);
     let good_output = fs::read(dir.join("out.json")).unwrap();
 
+    let typed: portia_lab::NurseryScenarioBankJson = serde_json::from_value(bank.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&typed).unwrap(), bank);
+    let ambiguous = serde_json::to_string(&bank).unwrap().replacen(
+        r#""seed":463"#, r#""seed":9,"seed":463"#, 1);
+    assert!(serde_json::from_str::<portia_lab::NurseryScenarioBankJson>(&ambiguous)
+        .unwrap_err().to_string().contains("duplicate JSON object key"));
     let mut altered = bank.clone();
     altered["trees"][1]["nodes"][0]["user_prompt"] =
         "Different instruction on an unselected tree.".into();
+    assert!(
+        serde_json::from_value::<portia_lab::NurseryScenarioBankJson>(altered.clone()).is_err()
+    );
     write(dir, "input.json", &altered);
     rejected(dir, &regrade, "SHA-256");
     let mut extra = bank.clone();
@@ -112,6 +113,11 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     downgraded["schema_version"] = "portia-nursery-bank-v3".into();
     write(dir, "input.json", &downgraded);
     rejected(dir, &regrade, "current publication format");
+    let mut stale_projection = bank.clone();
+    let tree_id = bank["trees"][0]["tree_id"].as_str().unwrap();
+    stale_projection["materialized_sql_sha256_by_tree"][tree_id] = "0".repeat(64).into();
+    write(dir, "input.json", &stale_projection);
+    rejected(dir, &regrade, "SHA-256");
     let mut unsigned = bank.clone();
     unsigned
         .as_object_mut()
