@@ -1,0 +1,177 @@
+//! Operational stories materialized as ordinary scenario nodes, reference steps and live SQL.
+use anyhow::{Context, Result};
+use portia_core::SessionInterruptReply;
+use portia_sql::SqlxMultiDbBackend;
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::procedural_sql::{
+    execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, DbProjectionOp,
+    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
+};
+use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
+
+fn domain_node(
+    world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
+    session: &SessionEnvelope, entering: &NodeWorldState,
+) -> ScenarioBranchNode {
+    use crate::procedural_sql::tasks::causal;
+    match world.causal_state().expect("operational world").projection {
+        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
+            causal::tracers::node(world, beat, coord, session, entering),
+        _ => causal::domains::node(world, beat, coord, session, entering),
+    }
+}
+
+/// Use catalog names actually referenced by the intent, including evidence needed before an Ask.
+fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
+    let mut tables = BTreeSet::new();
+    let mut reads: Vec<&str> = node.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)).collect();
+    match &node.oracle {
+        NodeOracleSpec::ReadQuery { reference_sql, required_tables, .. } => {
+            tables.extend(required_tables.iter().cloned());
+            reads.push(reference_sql);
+        }
+        NodeOracleSpec::CommitWrite { pre_write_tables, causal_probe_sql, verify_read_sql, .. } => {
+            tables.extend(pre_write_tables.ideal().cloned());
+            reads.extend([causal_probe_sql.as_str(), verify_read_sql.as_str()]);
+        }
+        NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
+        | NodeOracleSpec::AmbiguousClusterAsk { diagnostic_probe_sql, .. } => reads.push(diagnostic_probe_sql),
+        NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => reads.push(causal_probe_sql),
+        NodeOracleSpec::ChitchatAsk => {}
+    }
+    for sql in reads {
+        if let Ok(read_tables) = portia_sql::parse_read_or_probe_tables(sql) {
+            tables.extend(read_tables);
+        }
+    }
+    world.all_table_names().into_iter().filter(|name| tables.iter().any(|t| t.eq_ignore_ascii_case(name))).collect()
+}
+
+fn result_cursor(db: &SqlxMultiDbBackend, sql: &str) -> Result<String> {
+    let relation = query_sqlite_relation(db, sql)?;
+    if relation.rows.is_empty() {
+        return Ok("RETURN empty\nSummary: The query found no matching records.".into());
+    }
+    let summary = if relation.rows.len() == 1 && relation.columns.len() == 1 {
+        format!("{} = {}.", relation.columns[0], relation.rows[0][0].to_wire_value())
+    } else {
+        format!("Returned {} matching records.", relation.rows.len())
+    };
+    Ok(format!("RETURN rows\nSummary: {summary}"))
+}
+
+fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
+    let turn = node.scenario.as_ref().context("missing operational turn")?;
+    let db = open_node_pre_state_backend(world, node)?;
+    let mut exiting = node.transition.entering.clone();
+    exiting.committed_dml_history.extend(turn.before_turn_sql.iter().cloned());
+    let (mut steps, discovered) = build_probe_steps(&mut exiting, &discovery_tables(world, node));
+    let mut read_rule = if discovered { Rule::R3aReadAfterPragma } else { Rule::R3bReadOnFollowupPrompt };
+    for sql in &turn.evidence_sql {
+        steps.push(h_step(read_rule, sql.clone()));
+        read_rule = Rule::R3dReadSecondHop;
+    }
+    if turn.resolution != ResolutionLocus::DbSettled {
+        let question = turn.clarification_question.as_ref().context("unresolved turn lacks a grounded question")?;
+        let answer = node.ask_reply.as_ref().context("unresolved turn lacks an operator reply")?;
+        let mut ask = h_step(Rule::R6AskAmbiguousCandidates, question.clone());
+        ask.driver_effect = StepDriverEffect::Execute { ask_reply: Some(SessionInterruptReply::ClarifyAnswer(answer.clone())) };
+        steps.push(ask);
+    }
+    match &node.oracle {
+        NodeOracleSpec::ReadQuery { reference_sql, .. } => {
+            if !steps.last().is_some_and(|s| s.mode == portia_core::Mode::Read && s.payload == *reference_sql) {
+                steps.push(h_step(read_rule, reference_sql.clone()));
+            }
+            steps.push(h_step(Rule::R4ResultReadonlyAnswer, result_cursor(&db, reference_sql)?));
+        }
+        NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, verify_read_sql, .. } => {
+            if !turn.evidence_sql.contains(causal_probe_sql) {
+                steps.push(h_step(read_rule, causal_probe_sql.clone()));
+            }
+            let mut write_rule = Rule::R8aWriteTargetRow;
+            if let WriteApprovalPolicy::Revise { operator_note, .. } = &node.operator_policy {
+                let mut proposal = h_step(write_rule, initial_write_sql.clone());
+                proposal.driver_effect = StepDriverEffect::InterceptOperatorRevise { operator_note: operator_note.clone() };
+                steps.push(proposal);
+                write_rule = Rule::R8bWriteAfterOperatorRevise;
+            }
+            steps.push(h_step(write_rule, committed_sql.clone()));
+            execute_sqlite_statement(&db, committed_sql)?;
+            exiting.committed_dml_history.push(committed_sql.clone());
+            steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
+            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql)?));
+        }
+        NodeOracleSpec::DiagnosticAbstain { trap, diagnostic_probe_sql, .. } => {
+            if !turn.evidence_sql.contains(diagnostic_probe_sql) {
+                steps.push(h_step(read_rule, diagnostic_probe_sql.clone()));
+            }
+            let rule = match trap {
+                crate::procedural_sql::AbstainTrapKind::FkRestrictChildExists => Rule::R7aAbstainFkRestrict,
+                crate::procedural_sql::AbstainTrapKind::ReadOnlySessionMutation => Rule::R7cAbstainReadOnlySession,
+                _ => Rule::R5AbstainZeroRows,
+            };
+            steps.push(h_step(rule, node.ask_reply.clone().context("missing abstention explanation")?));
+        }
+        NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, proposed_write_sql } => {
+            steps.push(h_step(read_rule, causal_probe_sql.clone()));
+            let mut proposal = h_step(Rule::R8aWriteTargetRow, proposed_write_sql.clone());
+            proposal.driver_effect = StepDriverEffect::InterceptOperatorVeto;
+            steps.push(proposal);
+            steps.push(h_step(Rule::R7bAbstainOperatorVeto, "The operator declined the change.".into()));
+        }
+        NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
+            anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
+    }
+    node.reference_steps = steps;
+    node.transition.exiting = exiting;
+    Ok(())
+}
+
+fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> Result<ScenarioBranchNode> {
+    let mut node = domain_node(world, beat, coord, session, entering);
+    hydrate_reference(world, &mut node)?;
+    Ok(node)
+}
+
+pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
+    let state = world.causal_state().context("operational tree requires a causal world")?;
+    let arc = state.projection.arc();
+    let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
+    session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
+    let mut entering = NodeWorldState::initial(&world);
+    let mut nodes = Vec::with_capacity(StoryBeat::ALL.len());
+    for (index, beat) in StoryBeat::ALL.into_iter().enumerate() {
+        let coord = BranchNodeCoord { node_id: index, depth: index, parent_node_id: index.checked_sub(1), branch_slot: 0 };
+        let node = make_node(&world, beat, coord, &session, &entering)
+            .with_context(|| format!("generating {} at {beat:?} for world {}", arc.slug(), world.domain_slug()))?;
+        entering = node.transition.exiting.clone();
+        nodes.push(node);
+    }
+    let tree = ScenarioBranchTree {
+        tree_id: format!("{}_{}_{:016x}_{episode_index}", world.partition().as_str(), arc.slug(), world.seed()),
+        episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
+        world, branch_factor: 1, max_depth: 3, nodes,
+    };
+    tree.validate_topology()?;
+    Ok(tree)
+}
+
+pub fn operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> ScenarioBranchTree {
+    try_operational_tree(world, channel, episode_index).expect("seeded operational story must have a valid SQLite reference")
+}
+
+pub(crate) fn operational_plan(world: &ProceduralSqlWorld, beat: StoryBeat, session: &SessionEnvelope, entering: &NodeWorldState) -> SynthesizedNodePlan {
+    let depth = beat as usize;
+    let coord = BranchNodeCoord { node_id: depth, depth, parent_node_id: depth.checked_sub(1), branch_slot: 0 };
+    let node = make_node(world, beat, coord, session, entering).expect("operational intent must lower to real SQL");
+    SynthesizedNodePlan {
+        task_kind: node.task_kind, english_opening: node.english_opening, subagent_brief_style: node.subagent_brief_style,
+        user_prompt: node.user_prompt, canonical_spec: node.canonical_spec, prompt_contract: node.prompt_contract,
+        colleague_interrupt: node.colleague_interrupt, ask_reply: node.ask_reply, operator_policy: node.operator_policy,
+        oracle: node.oracle, reference_steps: node.reference_steps, flawed_sql_candidates: node.flawed_sql_candidates,
+        post_state: node.transition.exiting,
+    }
+}

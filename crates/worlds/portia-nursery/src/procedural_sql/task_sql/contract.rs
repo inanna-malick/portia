@@ -33,6 +33,10 @@ fn target_cardinality_for_task(
     entering: &NodeWorldState,
 ) -> TargetCardinality {
     match task {
+        BranchTaskKind::Operational { action, .. } => match action {
+            crate::procedural_sql::tasks::OperationalAction::Mutate => TargetCardinality::AllMatchingRows,
+            _ => TargetCardinality::ReadProjection,
+        },
         BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) => TargetCardinality::Chitchat,
         BranchTaskKind::ReadSelect(_)
         | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair)
@@ -185,6 +189,7 @@ pub(super) fn finalize_node_contract(
     // 2. Exhaustive forbidden (withheld) literals across every `BranchTaskKind` (`0` `_ =>`!):
     let mut raw_forbidden = Vec::new();
     match &plan.task_kind {
+        BranchTaskKind::Operational { .. } => {}
         BranchTaskKind::ReadSelect(shape) => match shape {
             ReadSelectShape::TwoHopLookup => {
                 let alpha_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;

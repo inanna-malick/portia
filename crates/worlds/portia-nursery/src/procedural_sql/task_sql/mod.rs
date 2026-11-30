@@ -128,7 +128,7 @@ pub(super) fn write_result_with_parent(
     format!("RETURN empty\nSummary: {}", sanitize_terminal_line(raw))
 }
 
-pub(super) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
+pub(crate) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
     ReferenceTurnStep {
         mode: rule.expected_mode(),
         harvest_role: StepHarvestRole::Harvest(rule),
@@ -152,6 +152,9 @@ pub fn synthesize_node_plan(
     state: &NodeWorldState,
     turn_spec: &TurnIntentSpec,
 ) -> SynthesizedNodePlan {
+    if let BranchTaskKind::Operational { beat, .. } = turn_spec.task {
+        return super::tree::operational_plan(world, beat, session, state);
+    }
     let live = LiveWorldState::open(world, state);
     let task_kind = turn_spec.task.clone();
     assert!(
@@ -234,6 +237,7 @@ pub fn synthesize_node_plan(
     };
 
     let mut plan = match &task_kind {
+        BranchTaskKind::Operational { .. } => unreachable!("dispatched before opening the legacy fixture"),
         BranchTaskKind::ReadSelect(shape) => reads::synthesize_read_select(
             world,
             &live,
@@ -327,6 +331,7 @@ fn required_tables_for_task(
 ) -> Vec<String> {
     let pt = world.primary_table.clone();
     match task {
+        BranchTaskKind::Operational { .. } => world.all_table_names(),
         BranchTaskKind::ReadSelect(
             ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup,
         )
@@ -475,7 +480,7 @@ fn required_tables_for_task(
     }
 }
 
-fn build_probe_steps(
+pub(crate) fn build_probe_steps(
     post_state: &mut NodeWorldState,
     required_tables: &[String],
 ) -> (Vec<ReferenceTurnStep>, bool) {
