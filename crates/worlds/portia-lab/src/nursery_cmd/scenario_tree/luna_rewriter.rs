@@ -276,12 +276,33 @@ fn is_lookup_key_withheld_task(node: &ScenarioBranchNode) -> bool {
     )
 }
 
+fn rewrite_domain_context(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> String {
+    let Some(fixture) = world.classic() else {
+        // The operational commission supplies its domain nouns. Only its public contract
+        // may disclose identifiers and values to the rewriter.
+        return if node.session.channel.is_subagent() {
+            format_contract_preservation_block(node)
+        } else {
+            String::new()
+        };
+    };
+    if node.is_blind_schema() {
+        format!(
+            "Domain concept: {} (primary metric: {}, related record metric: {})\n",
+            fixture.domain_concept, fixture.primary_metric_concept, fixture.child_metric_concept,
+        )
+    } else {
+        format!("Domain: {} (`{}`)\n", fixture.domain_concept, fixture.primary_table)
+    }
+}
+
 /// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
 /// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
 /// hidden detective / lookup-key / `AmbiguousCluster*` / `forbidden_literals` target keys that
 /// would spoil unrevealed DB state in user prose).
 fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
-    if !node.prompt_contract.forbidden_literals.is_empty()
+    if node.scenario.is_some()
+        || !node.prompt_contract.forbidden_literals.is_empty()
         || is_symptom_detective_task(node)
         || is_ambiguous_handle_task(node)
         || is_memory_task(node)
@@ -373,12 +394,13 @@ fn build_subagent_rewrite_messages(
     };
 
     let intent = canonical_prompt_source(node);
+    let domain = rewrite_domain_context(world, node);
     let user = if node.is_blind_schema() {
         format!(
             "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
              SubagentBriefStyle: `{}` — {}\n\
              {task_guard}\
-             Domain concept: {} (primary metric: {}, related record metric: {})\n\
+             {domain}\
              BLIND SCHEMA MODE: SQL table and column names have NOT been inspected by the parent \
              agent! Do NOT invent or mention any SQL table/column identifiers; delegate purely in \
              domain concepts while keeping all literal IDs/handles/Arabic numerals intact.\n\
@@ -387,9 +409,6 @@ fn build_subagent_rewrite_messages(
              Return JSON {{\"utterance\": \"...\"}}.",
             style.slug(),
             style.luna_directive(),
-            world.domain_concept,
-            world.primary_metric_concept,
-            world.child_metric_concept,
         )
     } else {
         let sql_anchor = match user_facing_intent_sql(node) {
@@ -403,7 +422,7 @@ fn build_subagent_rewrite_messages(
             "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
              SubagentBriefStyle: `{}` — {}\n\
              {task_guard}\
-             Domain: {} (`{}`)\n\
+             {domain}\
              Prior session delegations:\n{history_block}\n\
              Canonical subagent commission:\n{intent}\n\
              {sql_anchor}\
@@ -411,8 +430,6 @@ fn build_subagent_rewrite_messages(
              Return JSON {{\"utterance\": \"...\"}}.",
             style.slug(),
             style.luna_directive(),
-            world.domain_concept,
-            world.primary_table,
         )
     };
 
@@ -493,13 +510,14 @@ fn build_rewrite_messages(
 
     let contract_block = format_contract_preservation_block(node);
     let intent = canonical_prompt_source(node);
+    let domain = rewrite_domain_context(world, node);
     let user = if node.is_blind_schema() {
         format!(
             "Target language: {lang_name} ({})\n\
              Conversational persona: {persona_slug} — {persona_desc}\n\
              {modifiers_block}\
              {chitchat_guard}\
-             Domain concept: {} (primary metric: {}, related record metric: {})\n\
+             {domain}\
              BLIND SCHEMA MODE: Table and column names are undisclosed to the user! Do NOT invent \
              or mention any SQL table/column identifiers; describe the request purely in domain \
              concepts while keeping all literal IDs/handles/numbers intact.\n\
@@ -508,9 +526,6 @@ fn build_rewrite_messages(
              Semantic intent to express naturally:\n{intent}\n\n\
              Return JSON {{\"utterance\": \"...\"}}.",
             lang.iso_code(),
-            world.domain_concept,
-            world.primary_metric_concept,
-            world.child_metric_concept,
         )
     } else {
         let sql_anchor = match user_facing_intent_sql(node) {
@@ -525,7 +540,7 @@ fn build_rewrite_messages(
              Conversational persona: {persona_slug} — {persona_desc}\n\
              {modifiers_block}\
              {chitchat_guard}\
-             Domain: {} (`{}`)\n\
+             {domain}\
              {contract_block}\
              Prior conversation turns:\n{history_block}\n\
              Canonical user request:\n{intent}\n\
@@ -533,8 +548,6 @@ fn build_rewrite_messages(
              Rewrite the canonical user request into a natural human message in {lang_name}. \
              Return JSON {{\"utterance\": \"...\"}}.",
             lang.iso_code(),
-            world.domain_concept,
-            world.primary_table,
         )
     };
 

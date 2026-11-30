@@ -10,6 +10,9 @@ use portia_sql::SqlxMultiDbBackend;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn is_world_decoy_column(world: &ProceduralSqlWorld, col_name: &str) -> bool {
+    if world.classic().is_none() {
+        return false;
+    }
     world
         .decoy_columns()
         .iter()
@@ -50,6 +53,10 @@ pub(super) fn visibility_relation_label(
 ) -> String {
     if !is_blind {
         return table.to_owned();
+    }
+    if let Some(schemas) = world.operational_schemas() {
+        return schemas.iter().position(|schema| schema.table_name.eq_ignore_ascii_case(table))
+            .map_or_else(|| "query observation".to_owned(), |index| format!("relation {}", index + 1));
     }
     if table.eq_ignore_ascii_case(&world.primary_table) {
         return format!("main {} records", world.domain_concept);
@@ -99,6 +106,18 @@ pub(super) fn visibility_column_label(
 ) -> String {
     if !is_blind {
         return col.to_owned();
+    }
+    if let Some(schemas) = world.operational_schemas() {
+        let mut matches = schemas.iter().enumerate()
+            .filter(|(_, schema)| table.is_none_or(|name| name.eq_ignore_ascii_case(&schema.table_name)))
+            .filter_map(|(relation, schema)| {
+                schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col))
+                    .map(|field| (relation + 1, field + 1))
+            });
+        return match (matches.next(), matches.next()) {
+            (Some((relation, field)), None) => format!("relation_{relation}_field_{field}"),
+            _ => "query_attribute".to_owned(),
+        };
     }
     let pk_names = world.pk.names();
     if let Some(pos) = pk_names.iter().position(|k| k.eq_ignore_ascii_case(col)) {
@@ -683,4 +702,35 @@ pub(super) fn query_metric_for_key(
         ),
     )?;
     Ok(rel.rows.into_iter().next().and_then(|r| r.into_iter().next()))
+}
+
+#[cfg(test)]
+mod operational_labels {
+    use super::*;
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+
+    #[test]
+    fn blind_evidence_distinguishes_physical_fields_without_disclosing_identifiers() {
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 41, CausalWorldState {
+            projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
+            operational_rows: 160u16.try_into().unwrap(),
+        });
+        let mut relations = BTreeSet::new();
+        let mut fields = BTreeSet::new();
+        for schema in world.operational_schemas().unwrap() {
+            let table = &schema.table_name;
+            let label = visibility_relation_label(&world, table, true);
+            assert_ne!(label, *table);
+            assert!(relations.insert(label));
+            assert_eq!(visibility_relation_label(&world, table, false), *table);
+            for column in &schema.columns {
+                let name = &column.name;
+                let field = visibility_column_label(&world, Some(table), name, true);
+                assert_ne!(field, *name);
+                assert!(fields.insert(field));
+                assert_eq!(visibility_column_label(&world, Some(table), name, false), *name);
+                assert!(!is_world_decoy_column(&world, name));
+            }
+        }
+    }
 }

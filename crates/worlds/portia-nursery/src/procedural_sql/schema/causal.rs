@@ -4,6 +4,8 @@ pub(crate) mod domains;
 
 use std::num::NonZeroU16;
 
+pub(crate) mod tracers;
+
 use serde::{Deserialize, Serialize};
 
 use super::super::tasks::ArcTemplate;
