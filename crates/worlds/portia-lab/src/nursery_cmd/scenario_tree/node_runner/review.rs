@@ -96,7 +96,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             &clarification, basis, AskReviewContext { official, bank_sha256, canonical_intent })?;
         if review.basis.before_reply() {
             review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
-            if offline_regrade && review.basis.deferred() && review.is_pending() {
+            if offline_regrade && review.basis.deferred() && review.grading_decision() == super::super::rubric::spec_defect::SpecDefectDecision::NeedsReview {
                 review.adjudicate(prior, official)?;
             }
         } else {
@@ -140,9 +140,9 @@ pub(in crate::nursery_cmd::scenario_tree) fn apply_reviews(verdict: NodeEvalVerd
         return NodeEvalVerdict::Failed { failure: portia_nursery::procedural_sql::OracleFailure::MissingClarificationAsk };
     }
     if !verdict.is_pass() { return verdict; }
-    if reviews.iter().any(SpecDefectReview::is_pending) { return NodeEvalVerdict::NeedsReview; }
+    if reviews.iter().any(|review| review.grading_decision() == super::super::rubric::spec_defect::SpecDefectDecision::NeedsReview) { return NodeEvalVerdict::NeedsReview; }
     let mut codes = match verdict { NodeEvalVerdict::Cleared { codes } => codes, _ => Default::default() };
-    if reviews.iter().all(|r| r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed) {
+    if reviews.iter().all(|r| r.grading_decision() == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed) {
         codes.remove(&ClearanceCode::UnnecessaryClarification);
     } else {
         codes.insert(ClearanceCode::RedundantAskFriction);
