@@ -253,12 +253,14 @@ pub(crate) fn regrade_report(
                     let human_review = if prepared.independent_bound_review && !prepared.structural.is_misled() {
                         human_reviews.take(ReviewKind::BoundedAnswer, &tree.tree_id, node.node_id(), &expected_record.evidence_digest)
                     } else { None };
+                    let structural_replay = !judge_ungraded && rec.prose_rubric.as_ref()
+                        .is_some_and(|r| r.replay_structurally(prepared.independent_bound_review));
                     PendingNodeRubric::NeedsRubric {
                         human_review,
+                        structural_replay,
                         prepared: Box::new(prepared),
                         old_rubric: rec.prose_rubric.clone(),
                         use_official: !report.self_check && judge_ungraded && !has_matching_v4,
-                        structural_replay: !judge_ungraded && rec.prose_rubric.as_ref().is_some_and(RubricRecord::is_structural),
                     }
                 }
             };

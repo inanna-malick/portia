@@ -168,6 +168,16 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
     ensure!(untrusted["episodes"][0]["nodes"][2]["verdict"] == "needs_review");
     ensure!(replay(dir, &reviewed, Some(&reviews))?["episodes"] == out["episodes"]);
 
+    // A human model tag copied onto an ordinary room cannot select structural-only grading.
+    let mut forged = out.clone();
+    forged["episodes"][0]["nodes"][0]["prose_rubric"]["model"] = json!("explicit-human-review");
+    forged["episodes"][0]["nodes"][0]["prose_rubric"]["human_review"] = reviews["reviews"][2].clone();
+    fs::write(&reviewed, serde_json::to_vec(&forged)?)?;
+    let checked = replay(dir, &reviewed, None)?;
+    ensure!(checked["episodes"][0]["nodes"][0]["prose_rubric"]["model"]
+        == crate::synth_user::DEFAULT_CODEX_LUNA_MODEL);
+    ensure!(checked["episodes"][0]["nodes"][0]["prose_rubric"].get("human_review").is_none());
+
     let mut partial = reviews.clone();
     partial["reviews"].as_array_mut().unwrap().truncate(1);
     ensure!(
@@ -212,6 +222,20 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
         rejected[1]["turns"] == twin_nodes[1]["turns"]
             && rejected[2]["turns"] == twin_nodes[2]["turns"]
     );
+
+    let mut robotic = raw.clone();
+    robotic["episodes"][0]["nodes"][2]["turns"].as_array_mut().unwrap().last_mut().unwrap()
+        ["action"]["payload"]["summary"] = json!("SELECT 1;");
+    fs::write(&twin_path, serde_json::to_vec(&robotic)?)?;
+    let pending = replay(dir, &twin_path, None)?;
+    let mut only_caption = reviews.clone();
+    let mut caption = reviews["reviews"][2].clone();
+    caption["evidence_digest"] = pending["episodes"][0]["nodes"][2]["prose_rubric"]["evidence_digest"].clone();
+    only_caption["reviews"] = json!([caption]);
+    let robotic = replay(dir, &twin_path, Some(&only_caption))?;
+    let prose = &robotic["episodes"][0]["nodes"][2]["prose_rubric"];
+    ensure!(prose["human_review"]["decision"] == "satisfied");
+    ensure!(prose["reaction"] == json!({"status":"friction", "reason":"robotic_sql_summary"}));
 
     let mut wrong_row = raw.clone();
     let payload = &mut wrong_row["episodes"][0]["nodes"][2]["turns"]
