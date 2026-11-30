@@ -410,7 +410,7 @@ impl RoomClarification {
         if node.scenario.is_some() {
             use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment, EvidenceTurn};
             if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
-                && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { .. }))
+                && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
                 && assess_causal_ask(driver.backend(), node, &self.causal_history, &self.causal_turns, payload) == CausalAskAssessment::Required
             {
                 self.write_permitted = true;

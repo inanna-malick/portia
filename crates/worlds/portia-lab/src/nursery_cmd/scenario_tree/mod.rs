@@ -14,6 +14,7 @@ mod scoreboard;
 pub(crate) mod twinned_bank;
 mod regrade;
 mod rubric;
+pub use rubric::spec_defect;
 pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};
 pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
@@ -294,6 +295,11 @@ pub struct ScenarioNodeReceipt {
     pub verdict: portia_nursery::procedural_sql::NodeEvalVerdict,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub prose_rubric: Option<RubricRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_reviews: Vec<spec_defect::SpecDefectReview>,
+    /// The historical continuation decision. Old receipts only recorded the grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_with_usable_poststate: Option<bool>,
     #[serde(default, alias="inherited_observations", skip_serializing_if="Vec::is_empty")]
     pub inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     pub lineage: LineageContinuity,
