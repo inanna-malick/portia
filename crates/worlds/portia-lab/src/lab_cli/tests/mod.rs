@@ -895,7 +895,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
 
 mod trace_and_modes;
 #[test]
-fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
+fn twin_requires_a_complete_human_portfolio_and_tier_names_fail_closed() {
     use crate::NurseryCommandMode;
     use portia_nursery::EvalDifficultyTier;
     let mode = |args: &[&str]| {
@@ -903,14 +903,16 @@ fn twin_requires_full_three_act_human_eval_and_tier_names_fail_closed() {
             .into_iter().chain(args.iter().copied())).unwrap();
         NurseryCommandMode::try_from_cli(cli.command)
     };
-    assert!(mode(&["--act", "three-act", "--save-bank-json", "human.json", "--bank-only"]).is_ok());
+    for act in ["standard", "development", "controls", "transfer"] {
+        assert!(mode(&["--act", act, "--save-bank-json", "human.json", "--bank-only"]).is_ok());
+    }
     for (args, reason) in [
-        (vec!["--act", "early", "--save-bank-json", "human.json"], "requires --act three-act"),
+        (vec!["--act", "early", "--save-bank-json", "human.json"], "requires a full standard"),
         (vec!["--act", "three-act"], "requires --save-bank-json"),
         (vec!["--act", "three-act", "--save-bank-json", "./ipc.json"], "overlapping destinations"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--canary-bank-json", "canary.json"], "--canary-bank-json conflicts"),
         (vec!["--act", "three-act", "--save-bank-json", "human.json", "--channel", "subagent"], "requires --channel colleague"),
-        (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires --act three-act"),
+        (vec!["--act", "three-act", "--save-bank-json", "human.json", "--only-episode", "0"], "requires a full standard"),
     ] {
         assert!(mode(&args).unwrap_err().to_string().contains(reason));
     }

@@ -431,8 +431,21 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
     let dir = tempfile::tempdir().unwrap();
     let pre = dir.path().join("pre.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
-    let primary_tbl = tree.world.primary_table.clone();
-    let handle_col = tree.world.handle_col.clone();
+    let table = tree
+        .world
+        .operational_schemas()
+        .unwrap()
+        .iter()
+        .find(|table| table.table_name.contains('_'))
+        .expect("physical table with a distinctive name");
+    let primary_tbl = table.table_name.clone();
+    let handle_col = table
+        .columns
+        .iter()
+        .find(|column| column.name.contains('_'))
+        .expect("physical column with a distinctive name")
+        .name
+        .clone();
 
     // Silent `<sql>` Read observation with `41002` NOT cited in prose -> `mentioned_observed_rows` == `[]`!
     let silent_turns = vec![

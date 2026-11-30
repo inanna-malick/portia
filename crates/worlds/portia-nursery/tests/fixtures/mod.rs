@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 #[derive(serde::Deserialize)]
 struct Fixture {
     spec: ProceduralWorldSpec,
+    world: Option<ProceduralSqlWorld>,
     nodes: Vec<ScenarioBranchNode>,
 }
 
@@ -26,7 +27,10 @@ pub struct ArchivedRooms {
 pub fn rooms(name: &str) -> ArchivedRooms {
     let archived = fixture(name);
     ArchivedRooms {
-        world: ProceduralSqlWorld::new(archived.spec.clone()),
+        world: archived
+            .world
+            .clone()
+            .unwrap_or_else(|| ProceduralSqlWorld::new(archived.spec.clone())),
         nodes: archived.nodes.clone(),
     }
 }

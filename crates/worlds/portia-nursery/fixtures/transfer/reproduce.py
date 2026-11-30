@@ -69,6 +69,13 @@ def export(dataset, cache):
     test.executescript("PRAGMA foreign_keys=ON;\n"+files["schema.sql"]+files["rows.sql"])
     if test.execute("PRAGMA foreign_key_check").fetchall():
         raise ValueError("slice is not FK closed")
+    for table, predicate in TABLES[dataset].items():
+        columns = db.execute(f'PRAGMA table_info("{table}")').fetchall()
+        key = ",".join('"'+col[1]+'"' for col in sorted(columns, key=lambda col: col[5]) if col[5])
+        source_rows = db.execute(f'SELECT * FROM "{table}" WHERE {predicate} ORDER BY {key}').fetchall()
+        delivered_rows = test.execute(f'SELECT * FROM "{table}" ORDER BY {key}').fetchall()
+        if source_rows != delivered_rows:
+            raise ValueError(f"{dataset}.{table}: delivered values differ from pinned upstream records")
     manifest = {
         "dataset": dataset, "revision": CHINOOK if dataset=="chinook" else SAKILA,
         "sources": [{"url": url, "sha256": digest} for name,(url,digest) in SOURCES.items() if name.startswith(dataset)],

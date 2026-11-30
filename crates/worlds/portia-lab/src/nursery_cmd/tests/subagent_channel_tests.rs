@@ -16,9 +16,10 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_core::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, BranchTreeConfig, ClarifyAskKind, FloorRelic, InteractionChannel, PersonaCard,
-    SubagentBriefStyle, WarmFollowupKind, WorldPartition,
+    BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
+    SubagentBriefStyle, WorldPartition,
 };
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -338,10 +339,8 @@ impl ChatCompletionTransport for SubagentDelegationMock {
 fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrites() {
     use crate::nursery_cmd::scenario_tree::twinned_bank::{same_twin_task, save_twinned_eval_banks};
     let seed = 0x50BA_10AA;
-    let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).into_iter()
-        .find(|tree| tree.nodes.iter().all(|node| !node.task_kind.is_chitchat())
-            && tree.nodes.iter().any(|node| !node.session.actor.actor_traits.is_empty())
-            && tree.nodes.iter().any(|node| !node.turn_hazards.is_empty())).unwrap();
+    let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).remove(0);
+    assert!(tree.world.operational().is_some());
     let twin = tree.project_subagent_twin().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let human_path = dir.path().join("human.json");
@@ -377,7 +376,7 @@ fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrite
 
     let before = (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap());
     let mut invalid_twin = twin;
-    invalid_twin.nodes[0].subagent_brief_style = None;
+    invalid_twin.nodes[0].reference_steps[0].payload = "DESCRIBE missing_relation;".into();
     assert!(save_twinned_eval_banks((vec![tree], vec![invalid_twin]), seed, None, 1, &human_path, &ipc_path).is_err());
     assert_eq!(before, (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap()));
 }
@@ -387,76 +386,19 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
     let (mock, seen_sys, seen_usr) = SubagentDelegationMock::new();
     let rewriter = SharedRewriteTransport::new(mock, "gpt-5.3-codex-spark");
 
-    // 1. Named `MainGame` suite containing paired `ResolveClusterUpdate -> AnaphoricUpdate` arms:
-    let main_trees = build_act_trees_for_filter_and_channel(
-        InteractionChannel::SubagentIpc,
-        NurseryActFilter::Main,
-        0x50BA_10AA,
-        false,
-    );
-    let paired_tree = main_trees
-        .into_iter()
-        .find(|t| {
-            t.nodes
-                .iter()
-                .filter(|n| {
-                    matches!(
-                        n.task_kind,
-                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                    )
-                })
-                .count()
-                >= 2
-        })
-        .expect("MainGame SubagentIpc suite must contain paired cluster tree");
-
-    let (rewritten_paired, canon_map) =
-        rewrite_scenario_branch_tree(&paired_tree, None, &rewriter, 4)
-            .expect("SubagentIpc paired tree rewrite");
-    assert!(!canon_map.is_empty());
-
-    // Paired `ResolveClusterUpdate` and `AnaphoricUpdate` sibling arms must share exact rewritten prompts:
-    let cluster_arms: Vec<&portia_nursery::procedural_sql::ScenarioBranchNode> = rewritten_paired
-        .nodes
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.task_kind,
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-            )
-        })
-        .collect();
-    assert!(cluster_arms.len() >= 2);
-    assert_eq!(cluster_arms[0].user_prompt, cluster_arms[1].user_prompt);
-
-    let anaphoric_arms: Vec<&portia_nursery::procedural_sql::ScenarioBranchNode> = rewritten_paired
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                && n.parent_node_id().is_some_and(|pid| {
-                    matches!(
-                        rewritten_paired.nodes[pid].task_kind,
-                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                    )
-                })
-        })
-        .collect();
-    assert!(anaphoric_arms.len() >= 2);
-    assert_eq!(anaphoric_arms[0].user_prompt, anaphoric_arms[1].user_prompt);
-
-    let rewritten_bank = NurseryScenarioBankJson {
-        surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
-        partition: WorldPartition::HeldOutEval,
-        channel: InteractionChannel::SubagentIpc,
-        seed: 0x50BA_10AA,
-        rewriter_model: Some("gpt-5.3-codex-spark".to_string()),
-        trees: vec![rewritten_paired],
-        canonical_intents_by_tree: std::collections::BTreeMap::new(),
-    };
-    verify_scenario_bank_sqlite_h0(&rewritten_bank)
-        .expect("rewritten SubagentIpc bank must pass H=0 verification");
+    use portia_nursery::procedural_sql::tree::calibration_observation_pair;
+    let pair = calibration_observation_pair(InteractionChannel::SubagentIpc, 0x50BA_10AA, 0, 320.try_into().unwrap()).unwrap();
+    let mut rewritten = Vec::new();
+    for arm in &pair {
+        let opening_and_complication = [0, 1].into_iter().collect();
+        let (tree, canonical) = rewrite_scenario_branch_tree(arm, Some(&opening_and_complication), &rewriter, 2).unwrap();
+        assert_eq!(canonical.len(), 2);
+        rewritten.push(tree);
+    }
+    for id in 0..2 {
+        assert_eq!(rewritten[0].nodes[id].user_prompt, rewritten[1].nodes[id].user_prompt);
+    }
+    assert_ne!(rewritten[0].world.seed_sql(), rewritten[1].world.seed_sql());
 
     // 2. Blind `SubagentIpc` tree: rewrite request must withhold all SQL table/column identifiers:
     let blind_tree = BranchTreeConfig {

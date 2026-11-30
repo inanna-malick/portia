@@ -16,7 +16,6 @@ hex.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 recursion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

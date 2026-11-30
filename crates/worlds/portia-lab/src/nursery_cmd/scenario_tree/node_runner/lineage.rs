@@ -63,7 +63,7 @@ pub(in crate::nursery_cmd) struct NodeParentFrontier {
     pub(in crate::nursery_cmd) lineage: LineageContinuity,
     pub(in crate::nursery_cmd) wire_history: Vec<EpisodeWireSpan>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
-    pub(super) inherited_history: Vec<PublicRoomEvidence>,
+    pub(in crate::nursery_cmd::scenario_tree) inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
 }
 

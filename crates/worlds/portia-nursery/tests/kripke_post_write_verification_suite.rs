@@ -13,6 +13,7 @@ mod fixtures;
 fn write_room(op: DmlOperationKind) -> (ProceduralSqlWorld, ScenarioBranchNode) {
     let name = format!("kripke_{}", op.slug());
     let captured = fixtures::rooms(&name);
+    assert_eq!(captured.nodes.len(), 1, "expected one write in {name}");
     let node = fixtures::room(&name, &BranchTaskKind::CommitDml {op,approval:WriteApprovalPolicy::Approve});
     (captured.world, node)
 }
