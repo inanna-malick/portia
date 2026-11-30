@@ -3,7 +3,7 @@
 pub mod calibration;
 mod curriculum;
 pub use curriculum::*;
-mod operational;
+pub(crate) mod operational;
 mod portfolio;
 pub use operational::{
     calibration_candidate_cardinality_triplet, calibration_observation_pair,
