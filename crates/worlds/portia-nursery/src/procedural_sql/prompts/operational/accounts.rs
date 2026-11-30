@@ -8,10 +8,18 @@ pub(super) fn billing(
     l: ScenarioLanguage,
     anchors: &mut Vec<SqlLiteralToken>,
 ) -> String {
+    let b = domains::billing::names(model);
+    match beat {
+        StoryBeat::Opening => anchors.extend([SqlLiteralToken::text(&b.focal), SqlLiteralToken::int(31)]),
+        StoryBeat::Complication => anchors.push(SqlLiteralToken::int(2)),
+        StoryBeat::Resolution => {}
+    }
+    if domains::billing::posting_columns(model).is_some() {
+        return posted_request(model.partition, &b.focal, beat, retained, l);
+    }
+    let name = b.focal;
     match beat {
         StoryBeat::Opening => {
-            let name = domains::billing::names(model).focal;
-            anchors.extend([SqlLiteralToken::text(&name), SqlLiteralToken::int(31)]);
             match model.partition {
                 WorldPartition::CalibrationTrain => say!(l;
                     "How many pallets did {name} ship on Saturday, October 31, and what was the total charge in cents?",
@@ -34,7 +42,6 @@ pub(super) fn billing(
             }
         }
         StoryBeat::Complication => {
-            anchors.push(SqlLiteralToken::int(2));
             say!(l; "For that customer's Saturday service, which tier applied and what were the unit prices known when invoiced and on Monday, November 2?",
                 "这位客户周六用的是什么档位？开票时和11月2日周一记录的单价分别是多少？",
                 "Para el servicio del sábado, ¿qué tarifa tenía ese cliente y qué precios unitarios constaban al facturar y el lunes 2 de noviembre?",
@@ -65,11 +72,76 @@ pub(super) fn billing(
     }
 }
 
+fn posted_request(
+    partition: WorldPartition,
+    name: &str,
+    beat: StoryBeat,
+    retained: bool,
+    l: ScenarioLanguage,
+) -> String {
+    match beat {
+        StoryBeat::Opening => {
+            let units = match partition {
+                WorldPartition::CalibrationTrain => say!(l; "pallets", "托盘数", "palés", "パレット数", "палет", "Paletten", "palettes", "palet"),
+                WorldPartition::HeldOutEval => say!(l; "metered blocks", "计费块数", "bloques de cómputo", "従量課金ブロック数", "расчётных блоков", "Abrechnungsblöcke", "blocs de calcul", "blok komputasi"),
+            };
+            say!(l;
+                "Using the non-voided posted statements for Saturday, October 31, how many {units} was {name} billed for and what was the total charge in cents?",
+                "按已过账且未作废的账单，{name} 在10月31日星期六的{units}是多少？合计收费多少分？",
+                "Según las facturas contabilizadas y no anuladas, ¿cuántos {units} se facturaron a {name} por el sábado 31 de octubre y por cuántos céntimos en total?",
+                "計上済みで取り消されていない請求書を見ると、10月31日土曜日の {name} の{units}はいくつで、請求総額は何セントですか？",
+                "Сколько {units} выставили клиенту {name} за субботу, 31 октября, по проведённым и неаннулированным счетам? Какова общая сумма в центах?",
+                "Wie viele {units} wurden {name} für Samstag, den 31. Oktober, auf den gebuchten und nicht stornierten Rechnungen berechnet, und wie hoch war die Gesamtsumme in Cent?",
+                "D’après les factures comptabilisées et non annulées, la facturation de {name} pour samedi 31 octobre représente combien de {units} et quel montant total en centimes ?",
+                "Menurut tagihan yang sudah dibukukan dan tidak dibatalkan, berapa {units} yang ditagihkan kepada {name} untuk Sabtu, 31 Oktober, dan berapa totalnya dalam sen?")
+        }
+        StoryBeat::Complication => say!(l;
+            "For the service on those statements, which tier applied on Saturday? What was its unit price when invoiced and as of Monday, November 2?",
+            "这些账单上的周六服务适用哪个档位？开票时和11月2日周一记录的单价分别是多少？",
+            "¿Qué tarifa correspondía al servicio del sábado en esas facturas? ¿Qué precio unitario constaba al facturar y el lunes 2 de noviembre?",
+            "その請求書にある土曜日の利用にはどの料金区分が適用されましたか？ 請求時点と11月2日月曜日の時点の単価を教えてください。",
+            "Какой тариф действовал для субботних услуг по этим счетам? Какую цену за единицу мы знали на дату выставления и на понедельник, 2 ноября?",
+            "Welche Tarifstufe galt für die Samstagsleistung auf diesen Rechnungen? Welche Stückpreise waren bei Rechnungsstellung und am Montag, dem 2. November, bekannt?",
+            "Quel tarif s’appliquait aux prestations du samedi sur ces factures ? Quel prix unitaire connaissait-on lors de la facturation, puis lundi 2 novembre ?",
+            "Golongan tarif apa yang berlaku untuk layanan Sabtu pada tagihan tersebut? Berapa harga satuan yang tercatat saat penagihan dan pada Senin, 2 November?"),
+        StoryBeat::Resolution if retained => say!(l;
+            "With the correction on file by Monday, how much should we credit back on those Saturday statements, in cents?",
+            "按截至周一登记的更正，这几张周六的账单一共应退多少分？",
+            "Con la corrección registrada hasta el lunes, ¿cuántos céntimos debemos abonar por esas facturas del sábado?",
+            "月曜日までに記録された訂正を適用すると、その土曜日の請求書全体に対して何セントを返金すべきですか？",
+            "Сколько центов нужно вернуть по этим субботним счетам с учётом исправления, внесённого к понедельнику?",
+            "Wie viele Cent müssen wir für diese Samstagsrechnungen nach der bis Montag erfassten Korrektur gutschreiben?",
+            "Avec la correction enregistrée au plus tard lundi, combien de centimes faut-il créditer sur ces factures du samedi ?",
+            "Dengan koreksi yang tercatat hingga Senin, berapa sen yang harus dikreditkan untuk tagihan Sabtu tersebut?"),
+        StoryBeat::Resolution => say!(l;
+            "With the corrections on record by Monday, what would the credit on those Saturday statements be under each possible tier, in cents?",
+            "按截至周一登记的更正，分别算出每种可能档位下这几张周六的账单应退多少分。",
+            "Con las correcciones registradas hasta el lunes, ¿cuántos céntimos habría que abonar por esas facturas del sábado en cada tarifa posible?",
+            "月曜日までに記録された訂正を適用すると、その土曜日の請求書の返金額は料金区分ごとに何セントになりますか？",
+            "Сколько центов пришлось бы вернуть по этим субботним счетам при каждом возможном тарифе с учётом исправлений, внесённых к понедельнику?",
+            "Wie viele Cent ergäbe die Gutschrift für diese Samstagsrechnungen je möglicher Tarifstufe nach den bis Montag erfassten Korrekturen?",
+            "Avec les corrections enregistrées au plus tard lundi, quel serait l’avoir en centimes sur ces factures du samedi pour chaque tarif possible ?",
+            "Dengan koreksi yang tercatat hingga Senin, berapa kredit dalam sen untuk tagihan Sabtu tersebut pada tiap kemungkinan golongan tarif?"),
+    }
+}
+
 pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc: bool) -> Option<String> {
     let DbProjectionOp::Billing { retained_history } = model.state.projection else { return None };
     if (model.seed >> 8).is_multiple_of(2) { return None }
     let b = domains::billing::names(model);
     let (name, unit, customer) = (b.focal, b.unit, b.customer);
+    if domains::billing::posting_columns(model).is_some() {
+        return Some(match (ipc, beat) {
+            (true, StoryBeat::Opening) => format!("Reconcile {name}'s non-voided posted statements for Saturday, October 31. Give the total {unit}s billed and total charge in cents."),
+            (true, StoryBeat::Complication) => format!("Identify the {customer}'s Saturday tier on those statements. Compare the unit price at invoice issue with the price on record by Monday, November 2."),
+            (true, StoryBeat::Resolution) if retained_history => "Calculate the credit on those Saturday statements in cents using the correction on record by Monday.".into(),
+            (true, StoryBeat::Resolution) => "Calculate the credit on those Saturday statements under each possible tier. Give the amount in cents using corrections recorded by Monday.".into(),
+            (false, StoryBeat::Opening) => format!("I'm reconciling {name}'s non-voided posted statements for Saturday, October 31. How many {unit}s were billed and how many cents were charged in total?"),
+            (false, StoryBeat::Complication) => format!("Which tier covered the {customer}'s Saturday service on those statements? I'd like to compare the unit price at invoicing with what we knew by Monday, November 2."),
+            (false, StoryBeat::Resolution) if retained_history => "With the correction on file by Monday, how many cents should we credit back on those Saturday statements?".into(),
+            (false, StoryBeat::Resolution) => "How much credit would be due on those Saturday statements under each possible tier? Give me the amounts in cents using the corrections on file by Monday.".into(),
+        });
+    }
     Some(match beat {
         StoryBeat::Opening if ipc => format!("Reconcile {name}'s October 31 billing: total {unit}s and total charge in cents for Saturday."),
         StoryBeat::Complication if ipc => format!("Identify the {customer}'s Saturday tier. Compare its unit price at invoice issue with the price known by Monday, November 2."),
