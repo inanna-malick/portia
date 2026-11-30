@@ -6,6 +6,9 @@ use crate::procedural_sql::{
     ScenarioBranchNode, SessionEnvelope, StoryBeat, WriteApprovalPolicy,
 };
 use portia_sql::SqlScalar;
+use std::borrow::Cow;
+
+const LONG_CUT_MS: i64 = 240_000;
 
 struct Commission {
     prompt: String,
@@ -33,15 +36,40 @@ impl Commission {
     }
 }
 
+fn chinook_album(case: Case) -> (&'static str, &'static str, i64) {
+    if case.second() {
+        ("Audioslave", "Out Of Exile", 11)
+    } else {
+        ("AC/DC", "Let There Be Rock", 4)
+    }
+}
+
+impl CausalTurn {
+    /// The signed transfer banks predate an observation exactly on the broadcast cutoff.
+    /// Apply its adjacent integer durations to the same album on disposable grading snapshots.
+    pub(crate) fn with_transfer_read_boundaries(&self, world: &ProceduralSqlWorld) -> Cow<'_, Self> {
+        let (ArcTemplate::ExternalTransfer, StoryBeat::Resolution, Some(DbProjectionOp::Transfer {
+            fixture: ExternalTransferFixture::Chinook, case: case @ (Case::TimingA | Case::TimingB),
+        })) = (self.arc, self.beat, world.causal_state().map(|state| state.projection)) else {
+            return Cow::Borrowed(self);
+        };
+        let (_, _, album_id) = chinook_album(case);
+        let mut turn = self.clone();
+        for duration in [LONG_CUT_MS - 1, LONG_CUT_MS, LONG_CUT_MS + 1] {
+            turn.mutants.push(PredicateMutant {
+                kind: PredicateBoundary::WindowBoundary,
+                sql: format!("UPDATE Track SET Milliseconds={duration} WHERE TrackId=(SELECT MIN(TrackId) FROM Track WHERE AlbumId={album_id});"),
+            });
+        }
+        Cow::Owned(turn)
+    }
+}
+
 fn chinook(case: Case, beat: StoryBeat) -> Commission {
     let second = case.second();
     match case {
         Case::CatalogA | Case::CatalogB | Case::TimingA | Case::TimingB => {
-            let (artist, album, album_id) = if second {
-                ("Audioslave", "Out Of Exile", 11)
-            } else {
-                ("AC/DC", "Let There Be Rock", 4)
-            };
+            let (artist, album, album_id) = chinook_album(case);
             let tracks = format!(
                 r#"FROM "Track" JOIN "Album" ON "Track"."AlbumId"="Album"."AlbumId" WHERE "Album"."Title"='{album}'"#
             );
@@ -68,8 +96,8 @@ fn chinook(case: Case, beat: StoryBeat) -> Commission {
                     format!("On that same {album} sheet, list the three longest recordings with their duration in milliseconds, longest first. Break ties by track ID."),
                     format!(r#"SELECT "Track"."Name","Track"."Milliseconds" {tracks} ORDER BY "Track"."Milliseconds" DESC,"Track"."TrackId" LIMIT 3;"#), &["Album","Track"], changes),
                 (_, StoryBeat::Resolution) => Commission::read(false,
-                    format!("Our broadcast clock marks a long cut at strictly over 240000 milliseconds. How many tracks on {album} cross that line?"),
-                    format!(r#"SELECT COUNT(*) AS long_cuts {tracks} AND "Track"."Milliseconds">240000;"#), &["Album","Track"], changes),
+                    format!("Our broadcast clock marks a long cut at strictly over {LONG_CUT_MS} milliseconds. How many tracks on {album} cross that line?"),
+                    format!(r#"SELECT COUNT(*) AS long_cuts {tracks} AND "Track"."Milliseconds">{LONG_CUT_MS};"#), &["Album","Track"], changes),
             }
         }
         Case::EditA | Case::EditB => {

@@ -184,3 +184,60 @@ fn first_three_catalog_tracks_require_both_membership_and_requested_order() {
         assert!(!grade(candidate).is_pass(), "{candidate}");
     }
 }
+
+#[test]
+fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() -> Result<()> {
+    for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+        for (case, album, album_id) in [
+            (ExternalTransferCase::TimingA, "Let There Be Rock", 4),
+            (ExternalTransferCase::TimingB, "Out Of Exile", 11),
+        ] {
+            let fixture = ExternalTransferFixture::Chinook;
+            let world = ProceduralSqlWorld::for_purpose(
+                OperationalWorldPurpose::Transfer, fixture.seed(),
+                CausalWorldState {
+                    projection: DbProjectionOp::Transfer { fixture, case },
+                    operational_rows: 196.try_into()?, disturbances: Default::default(),
+                },
+            )?;
+            let tree = tree::try_operational_tree(world, channel, 0)?;
+            let room = 2;
+            let node = &tree.nodes[room];
+            let db = open_node_pre_state_backend(&tree.world, node)?;
+            let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else {
+                anyhow::bail!("expected an album timing read")
+            };
+            let base = query_sqlite_relation(&db, reference_sql)?.rows;
+            for (predicate, passes) in [
+                ("NOT (t.Milliseconds <= 240000)", true),
+                ("t.Milliseconds >= 240000", false),
+                ("t.Milliseconds > 240001", false),
+                ("t.Milliseconds >= 239999", false),
+            ] {
+                let sql = format!("SELECT COUNT(t.TrackId) AS long_cuts FROM Album a JOIN Track t \
+                    ON a.AlbumId=t.AlbumId WHERE a.Title='{album}' AND {predicate};");
+                // All four queries agree on the unchanged, signed catalog.
+                ensure!(query_sqlite_relation(&db, &sql)?.rows == base);
+                let mut played = tree.clone();
+                let read = played.nodes[room].reference_steps.iter_mut().rev()
+                    .find(|s| s.mode == portia_core::Mode::Read).context("missing final read")?;
+                read.payload = sql.clone();
+                let replay = replay_lineage_on_live_driver(&played, room)?;
+                let grade = evaluate_node_submission_with_ancestry(&tree.world, node, NodeSubmission::TurnTrace {
+                    inherited_history: &replay.inherited_history,
+                    steps: TraceSteps::Recorded(&replay.observed_steps),
+                    pre_sqlite_path: None, post_sqlite_path: None,
+                }, &tree.ancestors_of(room)?);
+                let expected = if passes { NodeEvalVerdict::Perfect } else {
+                    NodeEvalVerdict::Failed { failure: OracleFailure::ResultMismatch }
+                };
+                ensure!(grade == expected, "{channel:?} {case:?} {sql}: {grade:?}");
+            }
+            db.execute_raw_setup(&format!("UPDATE Track SET Milliseconds=240000 WHERE TrackId=\
+                (SELECT MIN(TrackId) FROM Track WHERE AlbumId={album_id});"))?;
+            let inclusive = reference_sql.replace(">240000", ">=240000");
+            ensure!(query_sqlite_relation(&db, reference_sql)?.rows != query_sqlite_relation(&db, &inclusive)?.rows);
+        }
+    }
+    Ok(())
+}

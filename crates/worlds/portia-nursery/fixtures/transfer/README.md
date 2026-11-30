@@ -8,3 +8,5 @@ These two upstream SQLite catalogs supply the held-out transfer bank. The 12 com
 Each manifest records the exact upstream commit, input URLs and SHA-256 checksums, per-table row counts, and checksums of both bundled SQL files. Generate the same files with `nix-shell --run 'python3 crates/worlds/portia-nursery/fixtures/transfer/reproduce.py'`. For offline reproduction pass `--cache DIRECTORY` containing the pinned inputs named `chinook.db`, `sakila-schema` and `sakila-rows`. Running the bank always uses the bundled files.
 
 The loader inserts Sakila's original historical values before installing the original triggers. Installing them during the historical load would replace upstream timestamps with the installation clock. The resulting database retains the triggers for subsequent session actions.
+
+For the Chinook broadcast-clock requests, the grader runs both the submitted SQL and the reference on each of three disposable snapshots. One album track takes durations of 239999, 240000 and 240001 milliseconds. This checks the requested strict cutoff even when every duration in the published album falls away from the boundary.
