@@ -22,7 +22,7 @@ portia-wsm.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -69,6 +69,8 @@ pub fn regrade_report_with_bank(
         report.channel.cli_slug(),
         bank.channel.cli_slug()
     );
+    report.bank_identity.as_ref().context("archived report has no bank binding and is read-only")?
+        .verify_report(&report, bank)?;
     let tree_by_id: BTreeMap<&str, &ScenarioBranchTree> =
         bank.trees.iter().map(|t| (t.tree_id.as_str(), t)).collect();
     let pkt_by_key: BTreeMap<(String, usize), super::ForensicFailurePacket> = report

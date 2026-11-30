@@ -25,7 +25,7 @@ pub use self::bank_io::{
     build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
     regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
     verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson,
-    NURSERY_SCENARIO_BANK_SCHEMA_V3,
+    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -439,6 +439,8 @@ impl StratifiedBucketAccumulator {
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
     #[serde(default)]
     pub schema_version: ReportSchemaVersion,
+    #[serde(flatten)]
+    pub bank_identity: Option<ScenarioBankIdentity>,
     #[serde(default)]
     pub channel: InteractionChannel,
     pub model_id: String,
