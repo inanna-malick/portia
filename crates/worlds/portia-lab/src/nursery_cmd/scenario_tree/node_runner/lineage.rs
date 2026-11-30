@@ -80,7 +80,7 @@ impl NodeParentFrontier {
     }
 }
 
-pub(in crate::nursery_cmd::scenario_tree) fn observed_action(
+pub(in crate::nursery_cmd) fn observed_action(
     mode: Mode,
     payload: &str,
     obs: &DriverObservation,

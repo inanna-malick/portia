@@ -13,7 +13,7 @@ use portia_nursery::procedural_sql::{
     calibration_corpus_for_channel, qi, AbstainTrapKind, BranchTaskKind, DmlOperationKind,
     EpistemicRuleTag, InteractionChannel, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
     ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
-    WarmFollowupKind, WorldPartition,
+    CausalAskAssessment, EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, WarmFollowupKind, WorldPartition,
 };
 use portia_runtime::{validate_calibration_history, CalibrationHistoryEntry, ObservationWireChunk};
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
@@ -189,16 +189,17 @@ fn execute_expected_sql_error_step(
 fn apply_driver_effect(
     driver: &mut LiveSqlSessionDriver,
     step: &ReferenceTurnStep,
-) -> Result<String> {
-    match &step.driver_effect {
-        StepDriverEffect::ChitchatYield => Ok(String::new()),
+) -> Result<(ObservedTurnStep, String)> {
+    use crate::nursery_cmd::scenario_tree::node_runner::observed_action;
+    let (observation, wire) = match &step.driver_effect {
+        StepDriverEffect::ChitchatYield => return Ok((ObservedTurnStep::accepted(step.mode, &step.payload), String::new())),
         StepDriverEffect::InterceptOperatorVeto => {
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on LiveSqlSessionDriver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            Ok(obs_wire)
+            (obs, obs_wire)
         }
         StepDriverEffect::InterceptOperatorRevise { operator_note } => {
             let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
@@ -207,14 +208,13 @@ fn apply_driver_effect(
                 bail!("InterceptOperatorRevise failed on LiveSqlSessionDriver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            Ok(obs_wire)
+            (obs, obs_wire)
         }
         StepDriverEffect::Execute { ask_reply } => {
-            let (_, obs_wire) =
-                execute_verified_driver_step(driver, step.mode, &step.payload, ask_reply.as_ref())?;
-            Ok(obs_wire)
+            execute_verified_driver_step(driver, step.mode, &step.payload, ask_reply.as_ref())?
         }
-    }
+    };
+    Ok((observed_action(step.mode, &step.payload, &observation), wire))
 }
 
 fn advance_ancestor_driver_state(
@@ -293,7 +293,7 @@ pub(super) fn fast_forward_node_on_driver(
                     &step.payload,
                     wire_style,
                 )?;
-                (turn, apply_driver_effect(driver, step)?)
+                (turn, apply_driver_effect(driver, step)?.1)
             }
         };
         append_step(history, turn, obs);
@@ -460,7 +460,8 @@ fn teacher_has_evidence(
     target: &ScenarioBranchNode,
     rule: EpistemicRuleTag,
     payload: &str,
-    earlier: &[ReferenceTurnStep],
+    inherited: &[PublicRoomEvidence],
+    earlier: &[EvidenceTurn],
 ) -> Result<bool> {
     use portia_core::{PriorReadState, ResultRowPresence, WriteConfirmState};
     use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
@@ -479,9 +480,10 @@ fn teacher_has_evidence(
         }
         EpistemicRuleTag::R5AbstainZeroRows => Ok(driver.task_epistemic_phase().prior_read == PriorReadState::Read(ResultRowPresence::Empty)),
         EpistemicRuleTag::R6AskAmbiguousCandidates => {
-            if let Some(scenario) = &target.scenario {
-                Ok(scenario.resolution != portia_nursery::procedural_sql::ResolutionLocus::DbSettled
-                    && scenario.evidence_sql.iter().all(|query| earlier.iter().any(|s| s.mode == Mode::Read && s.payload == *query)))
+            if target.scenario.is_some() {
+                let assessed = portia_nursery::procedural_sql::assess_causal_ask(
+                    driver.backend(), target, inherited, earlier, payload);
+                Ok(matches!(assessed, CausalAskAssessment::Required | CausalAskAssessment::Confirmed { .. }))
             } else {
                 Ok(driver.session_last_read_rows().len() > 1)
             }
@@ -508,13 +510,15 @@ fn harvest_trajectory(
 
     let wire_style = harvester.wire_style;
 
+    let mut inherited = Vec::with_capacity(ancestors.len());
     for (wave_idx, ancestor) in ancestors.iter().enumerate() {
-        if let Some(room) = harvester
+        if let Some((room, evidence)) = harvester
             .canonical_room_history
             .get(&ancestor.node_id())
         {
             advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
             history.extend_from_slice(room);
+            inherited.push(evidence.clone());
         } else {
             ensure!(tree.world.causal_state().is_none(),
                 "operational capture requires recorded canonical history for ancestor {} in {}",
@@ -534,6 +538,7 @@ fn harvest_trajectory(
     validate_calibration_history(&history)?;
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant)?;
+    let mut observed = Vec::with_capacity(steps.len());
     let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
     for (step_index, step) in steps.iter().enumerate() {
         if fork.is_some_and(|f| f.target_sql_step.checked_add(1) == Some(step_index)) {
@@ -551,7 +556,7 @@ fn harvest_trajectory(
                 step.payload
             );
         }
-        let (turn, obs) = match &step.harvest_role {
+        let (turn, (action, obs)) = match &step.harvest_role {
             StepHarvestRole::Harvest(rule) => {
                 if rule.expected_mode() != step.mode {
                     bail!(
@@ -560,7 +565,7 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = teacher_has_evidence(&driver, target, *rule, &step.payload, &steps[..step_index])?;
+                let warranted = teacher_has_evidence(&driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {
@@ -591,15 +596,16 @@ fn harvest_trajectory(
                 )?;
                 let (_, err_obs_wire) =
                     execute_expected_sql_error_step(&mut driver, *mode, &step.payload)?;
-                (turn, err_obs_wire)
+                (turn, (ObservedTurnStep::rejected(*mode, &step.payload), err_obs_wire))
             }
         };
+        observed.push(EvidenceTurn::from_recorded(action, &obs));
         append_step(&mut history, turn, obs);
     }
     if variant == CalibrationTrajectoryVariant::CanonicalPrimary {
         harvester
             .canonical_room_history
-            .insert(target_nid, history.split_off(room_start));
+            .insert(target_nid, (history.split_off(room_start), PublicRoomEvidence::Room { request: target.user_prompt.clone(), turns: observed }));
     }
     Ok(())
 }
