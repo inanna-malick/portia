@@ -3,7 +3,7 @@
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
-use portia_nursery::procedural_sql::{CausalWorldState, ScenarioBranchNode, ScenarioBranchTree};
+use portia_nursery::procedural_sql::{CausalWorldState, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ pub(in crate::nursery_cmd) struct CaptureTrajectory {
 
 #[derive(Clone)]
 struct NominatedFork {
+    family: ObservationForkFamily,
     key: String,
     state: CausalWorldState,
     seed: u64,
@@ -100,13 +101,14 @@ impl CaptureTrajectory {
                     tree.world.seed(),
                     tree.channel,
                     tree.world.causal_state().copied().map(|w| w.operational_rows),
+                    nominated.family,
                     turn.arc,
                     turn.beat,
                     entry,
                     node.node_id(),
                     step,
                 ))?;
-                Some(NominatedFork { key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone() })
+                Some(NominatedFork { family: nominated.family, key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone() })
             }
             _ => None,
         };
@@ -147,6 +149,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
 
 #[derive(Clone, Serialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
+    pub(in crate::nursery_cmd) family: ObservationForkFamily,
+    pub(in crate::nursery_cmd) warranted: bool,
     pub(in crate::nursery_cmd) router_row: usize,
     pub(in crate::nursery_cmd) trajectory_id: String,
     pub(in crate::nursery_cmd) state: CausalWorldState,
@@ -206,11 +210,12 @@ impl DecisionEvidence {
             post_think: capture.post_think.take(),
         });
         if let Some(nominated) = &trajectory.fork {
-            if step == nominated.target_sql_step + 1 && warranted {
+            if step == nominated.target_sql_step + 1 {
                 self.candidates
                     .entry(nominated.key.clone())
                     .or_default()
                     .push(ObservationArm {
+                        family: nominated.family, warranted,
                         router_row,
                         entry: trajectory.entry,
                         world_id: trajectory.world_id,
@@ -242,6 +247,7 @@ impl DecisionEvidence {
 
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct VerifiedPair {
+    family: ObservationForkFamily,
     pair_id: String,
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
@@ -252,8 +258,27 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     fork: isobar_bridge::VerifiedObservationFork,
 }
 
+#[derive(Serialize)]
+struct RejectedPair {
+    family: ObservationForkFamily,
+    family_id: String,
+    trajectory_ids: [String; 2],
+    #[serde(flatten)]
+    failure: isobar_bridge::ForkRejection,
+}
+
+#[derive(Default, Serialize)]
+struct ObservationFamilyCoverage {
+    candidates: usize,
+    attempted: usize,
+    verified: usize,
+    unpaired_trajectories: Vec<String>,
+}
+
 #[derive(Serialize, Default)]
 pub(in crate::nursery_cmd) struct VerifiedPairs {
+    family_coverage: BTreeMap<ObservationForkFamily, ObservationFamilyCoverage>,
+    rejected: Vec<RejectedPair>,
     pub(in crate::nursery_cmd) records: Vec<VerifiedPair>,
     pub(in crate::nursery_cmd) router_rows: Vec<[usize; 2]>,
     pub(in crate::nursery_cmd) world_ids: Vec<u32>,
@@ -265,7 +290,10 @@ pub(in crate::nursery_cmd) fn verify_pairs(
     candidates: &BTreeMap<String, Vec<ObservationArm>>,
     tokenizer_path: &Path,
 ) -> anyhow::Result<VerifiedPairs> {
-    let mut pairs = VerifiedPairs::default();
+    let mut pairs = VerifiedPairs {
+        family_coverage: ObservationForkFamily::ALL.into_iter().map(|kind| (kind, Default::default())).collect(),
+        ..Default::default()
+    };
     if candidates.is_empty() {
         return Ok(pairs);
     }
@@ -273,8 +301,13 @@ pub(in crate::nursery_cmd) fn verify_pairs(
     for (family, candidates) in candidates {
         let mut arms: Vec<_> = candidates.iter().collect();
         arms.sort_by(|left, right| left.trajectory_id.cmp(&right.trajectory_id));
+        let Some(first) = arms.first() else { continue };
+        let kind = first.family;
+        let coverage = pairs.family_coverage.entry(kind).or_default();
+        coverage.candidates += arms.len();
         if arms.len() == 1 {
             pairs.unmatched_families += 1;
+            coverage.unpaired_trajectories.push(first.trajectory_id.clone());
         }
         let mut seen = BTreeSet::new();
         for (i, left) in arms.iter().enumerate() {
@@ -283,24 +316,30 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 "duplicate physical projection in fork family {family}"
             );
             for right in &arms[i + 1..] {
-                if !left.state.projection.differs_on_one_axis(right.state.projection) {
-                    continue;
-                }
+                anyhow::ensure!(right.family == kind && left.family == kind, "inconsistent typed fork family");
                 pairs.attempted_pairs += 1;
-                let Some(index) = left.history_spans.len().checked_sub(1) else {
-                    continue;
-                };
-                let Some(fork) = isobar_bridge::verify_observation_fork(
-                    &tokenizer,
-                    &left.history_spans,
-                    &right.history_spans,
-                    index,
-                    [left.warrant, right.warrant],
-                ) else {
-                    continue;
-                };
+                coverage.attempted += 1;
                 let trajectories = [left.trajectory_id.clone(), right.trajectory_id.clone()];
+                let result = if !left.state.projection.differs_on_one_axis(right.state.projection) {
+                    Err(isobar_bridge::ForkRejection::NonSingleAxis)
+                } else if !left.warranted || !right.warranted {
+                    Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
+                } else {
+                    isobar_bridge::verify_observation_fork(
+                        &tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
+                        [left.warrant, right.warrant],
+                    )
+                };
+                let fork = match result {
+                    Ok(fork) => fork,
+                    Err(failure) => {
+                        pairs.rejected.push(RejectedPair { family: kind, family_id: family.clone(), trajectory_ids: trajectories, failure });
+                        continue;
+                    }
+                };
+                coverage.verified += 1;
                 pairs.records.push(VerifiedPair {
+                    family: kind,
                     pair_id: identity(&(family, &trajectories))?,
                     family_id: family.clone(),
                     trajectories,

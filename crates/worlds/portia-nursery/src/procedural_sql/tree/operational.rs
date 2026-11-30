@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
-    DispatchFrontier, ObservationFork, WorldPartition,
+    DispatchFrontier, ObservationFork, ObservationForkFamily, WorldPartition,
     EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
 };
 use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
@@ -93,7 +93,7 @@ pub(super) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
     }
     let fork = if turn.calibration_exercise.is_none() && turn.beat == StoryBeat::Complication && calibration_dispatch_observation(world).is_some() {
         anyhow::ensure!(turn.evidence_sql.len() == 1, "a dispatch observation fork needs exactly one nominated SQL read");
-        Some(ObservationFork { target_sql_step: steps.len() - 1 })
+        Some(ObservationFork { family: ObservationForkFamily::DispatchObservedMiss, target_sql_step: steps.len() - 1 })
     } else {
         None
     };

@@ -63,7 +63,8 @@ fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
 /// sizes the observations and thinking may change, but the prompt and decision
 /// being diagnosed, including the SQL actually submitted, must stay fixed.
 pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
-    if original.world_id != regenerated.world_id
+    if !regenerated.warranted || original.family != regenerated.family
+        || original.world_id != regenerated.world_id
         || original.episode_index != regenerated.episode_index
         || original.node_id != regenerated.node_id
         || original.entry != regenerated.entry
@@ -342,7 +343,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                     &b.history_spans,
                     a.history_spans.len().checked_sub(1)?,
                     [a.warrant, b.warrant],
-                )
+                ).ok()
             },
             |a| a.original_failure_reproduced,
         )? {
