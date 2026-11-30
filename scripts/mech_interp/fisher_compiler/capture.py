@@ -241,6 +241,10 @@ def require_compilable_capture(meta):
     if meta.get("status") == "diagnostic_activations" or scope.get("reasons"):
         reasons = "; ".join(scope.get("reasons") or ["partial calibration coverage"])
         raise ValueError(f"diagnostic_activations cannot compile a production cartridge: {reasons}")
+    if 'operational_tape' in meta or any('tape' in row for row in meta.get('oracle_decisions', ())):
+        native = meta.get('operational_tape') or {}
+        if type(native.get('schema_version')) is not int or native['schema_version'] != 2:
+            raise ValueError('publishing an operational cartridge requires v2 physical history, prompt and token ownership')
 
 
 def _router_token_modes(root):
