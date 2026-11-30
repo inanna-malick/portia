@@ -151,6 +151,7 @@ mod tests {
             initial_write_sql: proposed.into(),
             committed_sql: approved.into(),
             verify_read_sql: verify.into(),
+            // A classic write-only replay may carry a scenario marker for consent checks.
             final_answer: None,
             requires_clarification_ask: false,
         };

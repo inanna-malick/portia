@@ -190,10 +190,9 @@ pub(super) fn grade_commit_write(
     // Older sealed banks did not serialize the final-answer field. Their typed story
     // coordinates distinguish compound requests from acknowledgement-only writes.
     let obligation = final_answer.cloned().or_else(|| {
-        env.node
-            .scenario
-            .as_ref()
-            .map(WriteAnswerObligation::for_story)
+        let world = env.world.operational()?;
+        let turn = env.node.scenario.as_ref()?;
+        (world.state.projection.arc() == turn.arc).then(|| WriteAnswerObligation::for_story(turn))
     });
     if let Some(WriteAnswerObligation::ReturnVerifiedRelation {
         ordered,
