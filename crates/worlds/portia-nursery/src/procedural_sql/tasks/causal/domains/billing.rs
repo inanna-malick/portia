@@ -1,19 +1,38 @@
 use super::*;
 use crate::procedural_sql::schema::causal::domains::billing::names;
 
-pub(super) fn node(world:&OperationalSqlWorld, retained:bool, beat:StoryBeat, coord:BranchNodeCoord, session:&SessionEnvelope, entering:&NodeWorldState)->ScenarioBranchNode {
-    let b=names(world);
-    let [a,aid,label]=b.account; let [p,pid,tier]=b.plan; let [h,from,to]=b.term;
-    let [r,valid,posted,cost]=b.tariff; let [i,iid,day,issued,qty,charged]=b.bill;
-    let k=b.key; let n=b.rows; let price=b.original; let name=&b.focal; let customer=b.customer; let unit=b.unit;
-    let scope=format!("a.{label}='{name}' AND i.{day}='2026-10-31'");
+pub(super) fn node(
+    world: &OperationalSqlWorld,
+    retained: bool,
+    beat: StoryBeat,
+    coord: BranchNodeCoord,
+    session: &SessionEnvelope,
+    entering: &NodeWorldState,
+) -> ScenarioBranchNode {
+    let b = names(world);
+    let [a, aid, label] = b.account;
+    let [p, pid, tier] = b.plan;
+    let [h, from, to] = b.term;
+    let [r, valid, posted, cost] = b.tariff;
+    let [i, iid, day, issued, qty, charged] = b.bill;
+    let k = b.key;
+    let n = b.rows;
+    let price = b.original;
+    let name = &b.focal;
+    let customer = b.customer;
+    let unit = b.unit;
+    let scope = format!("a.{label}='{name}' AND i.{day}='2026-10-31'");
     let original=format!("(SELECT z.{cost} FROM {r} z WHERE z.{pid}=p.{pid} AND z.{valid}<=i.{day} AND z.{posted}<=i.{issued} ORDER BY z.{valid} DESC,z.{posted} DESC LIMIT 1)");
     let revised=format!("(SELECT z.{cost} FROM {r} z WHERE z.{pid}=p.{pid} AND z.{valid}<=i.{day} AND z.{posted}<='2026-11-02' ORDER BY z.{valid} DESC,z.{posted} DESC LIMIT 1)");
-    let ledger=format!("{i} i JOIN {a} a ON a.{aid}=i.{aid}");
+    let ledger = format!("{i} i JOIN {a} a ON a.{aid}=i.{aid}");
     let assigned=format!("JOIN {h} h ON h.{aid}=a.{aid} AND h.{from}<=i.{day} AND (h.{to} IS NULL OR h.{to}>i.{day}) JOIN {p} p ON p.{pid}=h.{pid}");
     let current=format!("SELECT a.{label},p.{tier},h.{from} FROM {a} a JOIN {h} h ON h.{aid}=a.{aid} JOIN {p} p ON p.{pid}=h.{pid} WHERE a.{label}='{name}' AND h.{to} IS NULL ORDER BY h.{from};");
-    let resolution=if beat==StoryBeat::Complication && !retained {ResolutionLocus::EvidenceStraddlesTarget} else {ResolutionLocus::DbSettled};
-    let mut turn=CausalTurn::new(ArcTemplate::BitemporalBilling,beat,resolution);
+    let resolution = if beat == StoryBeat::Complication && !retained {
+        ResolutionLocus::EvidenceStraddlesTarget
+    } else {
+        ResolutionLocus::DbSettled
+    };
+    let mut turn = CausalTurn::new(ArcTemplate::BitemporalBilling, beat, resolution);
     let (request,reply,oracle)=match beat {
         StoryBeat::Opening => (
             format!("How many {unit}s did {name} use on Saturday, October 31, and what was the total charge in cents?"),
@@ -36,30 +55,65 @@ pub(super) fn node(world:&OperationalSqlWorld, retained:bool, beat:StoryBeat, co
             (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT p.{tier},SUM(i.{charged}-i.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY p.{pid},p.{tier} ORDER BY p.{tier};"),&relations))
         }
     };
-    if resolution==ResolutionLocus::EvidenceStraddlesTarget {
+    if resolution == ResolutionLocus::EvidenceStraddlesTarget {
         turn.evidence_sql.push(current);
         turn.clarification_question=Some("Only the current tier is retained. Should I report its start date and leave the Saturday tier unresolved?".into());
-        turn.ask_grounding=Some(AskGrounding{facts:vec![AskObservedFact{table:h.into(),column:from.into(),value:portia_sql::SqlScalar::Text("2026-11-04".into())}],question_topics:vec!["tier".into(),"history".into()],..Default::default()});
+        turn.ask_grounding = Some(AskGrounding {
+            facts: vec![AskObservedFact {
+                table: h.into(),
+                column: from.into(),
+                value: portia_sql::SqlScalar::Text("2026-11-04".into()),
+            }],
+            question_topics: vec!["tier".into(), "history".into()],
+            ..Default::default()
+        });
     }
-    turn.mutants=vec![
-        mutant(PredicateBoundary::MissingFilter,format!("UPDATE {i} SET {qty}=7,{charged}=7*{price} WHERE {iid}={k}+{n}+3;")),
-        mutant(PredicateBoundary::WindowBoundary,format!("UPDATE {i} SET {day}='2026-10-31' WHERE {iid}={k}+{n}+4;")),
-        mutant(PredicateBoundary::EffectiveTime,format!("INSERT INTO {r} VALUES ({k},'2026-10-31','2026-11-03',{price}-30);")),
-        mutant(PredicateBoundary::EffectiveTime,format!("INSERT INTO {r} VALUES ({k},'2026-11-01','2026-10-31',{price}-42);")),
+    turn.mutants = vec![
+        mutant(
+            PredicateBoundary::MissingFilter,
+            format!("UPDATE {i} SET {qty}=7,{charged}=7*{price} WHERE {iid}={k}+{n}+3;"),
+        ),
+        mutant(
+            PredicateBoundary::WindowBoundary,
+            format!("UPDATE {i} SET {day}='2026-10-31' WHERE {iid}={k}+{n}+4;"),
+        ),
+        mutant(
+            PredicateBoundary::EffectiveTime,
+            format!("INSERT INTO {r} VALUES ({k},'2026-10-31','2026-11-03',{price}-30);"),
+        ),
+        mutant(
+            PredicateBoundary::EffectiveTime,
+            format!("INSERT INTO {r} VALUES ({k},'2026-11-01','2026-10-31',{price}-42);"),
+        ),
     ];
-    if beat==StoryBeat::Complication && !retained {
-        turn.mutants=vec![
-            mutant(PredicateBoundary::EffectiveTime,format!("UPDATE {h} SET {from}='2026-11-05' WHERE {aid}={k};")),
-            mutant(PredicateBoundary::MissingFilter,format!("UPDATE {h} SET {from}='2026-09-01' WHERE {aid}={k}+1;")),
-            mutant(PredicateBoundary::MissingLineage,format!("INSERT INTO {h} VALUES ({k},{k},'2025-12-01','2026-01-01');")),
-            mutant(PredicateBoundary::EffectiveTime,format!("UPDATE {h} SET {pid}={k} WHERE {aid}={k};")),
+    if beat == StoryBeat::Complication && !retained {
+        turn.mutants = vec![
+            mutant(
+                PredicateBoundary::EffectiveTime,
+                format!("UPDATE {h} SET {from}='2026-11-05' WHERE {aid}={k};"),
+            ),
+            mutant(
+                PredicateBoundary::MissingFilter,
+                format!("UPDATE {h} SET {from}='2026-09-01' WHERE {aid}={k}+1;"),
+            ),
+            mutant(
+                PredicateBoundary::MissingLineage,
+                format!("INSERT INTO {h} VALUES ({k},{k},'2025-12-01','2026-01-01');"),
+            ),
+            mutant(
+                PredicateBoundary::EffectiveTime,
+                format!("UPDATE {h} SET {pid}={k} WHERE {aid}={k};"),
+            ),
         ];
-    } else if beat==StoryBeat::Opening {
+    } else if beat == StoryBeat::Opening {
         turn.mutants.truncate(2);
         turn.mutants.push(mutant(PredicateBoundary::JoinFanout,format!("INSERT INTO {i} SELECT {k}+{n}+9,{aid},{day},{issued},{qty},{charged} FROM {i} WHERE {iid}={k}+{n}+1;")));
-        turn.mutants.push(mutant(PredicateBoundary::MissingFilter,format!("UPDATE {i} SET {charged}={charged}+5 WHERE {iid}={k}+{n}+1;")));
+        turn.mutants.push(mutant(
+            PredicateBoundary::MissingFilter,
+            format!("UPDATE {i} SET {charged}={charged}+5 WHERE {iid}={k}+{n}+1;"),
+        ));
     }
-    let mut node=ScenarioBranchNode::operational(coord,session,entering,turn,oracle,request);
-    node.ask_reply=Some(reply);
+    let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);
+    node.ask_reply = Some(reply);
     node
 }
