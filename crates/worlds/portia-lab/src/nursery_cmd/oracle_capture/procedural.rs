@@ -64,8 +64,33 @@ impl CalibrationWorldFingerprint {
     }
 }
 
+fn calibration_world_fingerprints(trees: &[ScenarioBranchTree]) -> Result<(Vec<CalibrationWorldFingerprint>, usize)> {
+    // A u32 is required by the capture ABI. Detect any two different physical seeds
+    // that truncate to the same fold before launching the calibration workers.
+    let mut folds = std::collections::BTreeMap::new();
+    let mut materializations = std::collections::BTreeMap::new();
+    let mut episodes = std::collections::BTreeSet::new();
+    let mut receipts = Vec::with_capacity(trees.len());
+    for tree in trees {
+        ensure!(episodes.insert(tree.episode_index), "duplicate calibration episode index {}", tree.episode_index);
+        let fold = CalibrationWorldFingerprint::new(tree)?;
+        let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
+        if let Some(previous) = folds.insert(fold.world_id, key) {
+            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        }
+        for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
+            if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
+                ensure!(other == fold.world_id,
+                    "same physical SQL world appears in independent calibration folds {other} and {}", fold.world_id);
+            }
+        }
+        receipts.push(fold);
+    }
+    Ok((receipts, folds.len()))
+}
+
 pub(in crate::nursery_cmd) fn calibration_world_count(trees: &[ScenarioBranchTree]) -> Result<usize> {
-    Ok(trees.iter().map(world_fold).collect::<Result<std::collections::BTreeSet<_>>>()?.len())
+    Ok(calibration_world_fingerprints(trees)?.1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,10 +122,12 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         }
         bank_trees.to_vec()
     } else {
+        ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&episodes),
+            "--oracle-capture-out requires --episodes in 1..={} (got {episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
         let visibility = blind_schema
             .then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
         let base_trees =
-            calibration_corpus_for_channel(channel, scale_band, episodes.max(1), seed, visibility);
+            calibration_corpus_for_channel(channel, scale_band, episodes, seed, visibility);
         let mut out = Vec::with_capacity(base_trees.len());
         for base_tree in base_trees {
             let tree = if let Some(rw) = rewriter {
@@ -113,27 +140,12 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         out
     };
 
-    let train_episodes = calibration_world_count(&trees)?;
+    let (fingerprints, train_episodes) = calibration_world_fingerprints(&trees)?;
     ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&train_episodes),
         "oracle calibration requires 1..={} independent worlds (got {train_episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
     let mut total_nodes = 0usize;
-    let mut units = Vec::with_capacity(train_episodes);
-    // A u32 is required by the capture ABI. Detect any two different physical seeds
-    // that truncate to the same fold before launching the calibration workers.
-    let mut folds = std::collections::BTreeMap::new();
-    let mut materializations = std::collections::BTreeMap::new();
-    for tree in trees {
-        let fold = CalibrationWorldFingerprint::new(&tree)?;
-        let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
-        if let Some(previous) = folds.insert(fold.world_id, key) {
-            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
-        }
-        for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
-            if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
-                ensure!(other == fold.world_id,
-                    "same physical SQL world appears in independent calibration folds {other} and {}", fold.world_id);
-            }
-        }
+    let mut units = Vec::with_capacity(trees.len());
+    for (tree, fold) in trees.into_iter().zip(fingerprints) {
         let node_count = tree.nodes.len();
         total_nodes += node_count;
         units.push(ProceduralHarvestWorkUnit {
@@ -455,7 +467,7 @@ pub(super) fn harvest_single_procedural_node(
     Ok(())
 }
 
-fn teacher_has_evidence(
+pub(super) fn teacher_has_evidence(
     driver: &LiveSqlSessionDriver,
     target: &ScenarioBranchNode,
     rule: EpistemicRuleTag,

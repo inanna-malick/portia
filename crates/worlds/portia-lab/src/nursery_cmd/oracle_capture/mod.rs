@@ -116,16 +116,6 @@ pub(super) fn prepare_harvest_geometry(
         portia_sql::recipes::resolve_recipe_wire_style(Some(&model_family))
     };
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
-    let effective_episodes = config
-        .load_bank_trees
-        .as_deref().map(calibration_world_count).transpose()?.unwrap_or(config.episodes);
-    if effective_episodes == 0 || effective_episodes > MAX_ORACLE_TRAIN_EPISODES {
-        bail!(
-            "--oracle-capture-out requires --episodes in 1..={} (got {}) so held-out evaluation worlds stay strictly disjoint",
-            MAX_ORACLE_TRAIN_EPISODES,
-            effective_episodes
-        );
-    }
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
     let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
         .with_context(|| format!("failed reading Qwen3.5 config from {checkpoint_dir:?}"))?;
@@ -162,7 +152,6 @@ pub fn run_oracle_capture_harvest(
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let setup = prepare_harvest_geometry(worker, config)?;
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
         config.channel,
         config.scale_band,
@@ -173,6 +162,7 @@ pub fn run_oracle_capture_harvest(
         config.luna_concurrency,
         config.blind_schema,
     )?;
+    let setup = prepare_harvest_geometry(worker, config)?;
     run_oracle_capture_harvest_with_units(
         worker,
         &setup,
