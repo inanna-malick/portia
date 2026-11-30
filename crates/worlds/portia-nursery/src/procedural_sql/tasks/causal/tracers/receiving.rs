@@ -80,7 +80,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 // Ordinary grammar-supported INSERT. Both the movement ID and receipt business
                 // key on the ledger enforce idempotence even if the operator retries the write.
                 let insert = t.sql(&format!("INSERT INTO $movements ($movement,$receipt,$order_id,$bin,$shift,$units) VALUES ({},{missing},{bin},{bin},7,12);",m+1));
-                let causal_probe_sql=t.sql(&format!("SELECT r.$receipt,r.$units,m.$movement,m.$receipt FROM $receipts r JOIN $movements m ON m.$order_id=r.$order_id AND m.$bin=r.$bin AND m.$shift=r.$shift WHERE r.$order_id={bin} AND r.$bin={bin} AND r.$shift=7 ORDER BY r.$receipt,m.$movement;"));
+                let causal_probe_sql=t.sql(&format!("SELECT r.$receipt,r.$units,m.$movement,m.$receipt AS posted_receipt FROM $receipts r JOIN $movements m ON m.$order_id=r.$order_id AND m.$bin=r.$bin AND m.$shift=r.$shift WHERE r.$order_id={bin} AND r.$bin={bin} AND r.$shift=7 ORDER BY r.$receipt,m.$movement;"));
                 (format!("Use {basis} from our last check to post the one missing PAL-{bin} pallet for Bay {bin}, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number {} and verify the shift balances.",m+1),NodeOracleSpec::CommitWrite {
                     pre_write_tables: PreWriteTables::new([rtab.as_str(),mtab.as_str()],[]),
                     causal_probe_sql, initial_write_sql:insert.clone(), committed_sql:insert,

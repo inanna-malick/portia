@@ -3,6 +3,7 @@
 
 mod interrupts;
 mod lineage;
+pub(super) mod review;
 
 pub(in crate::nursery_cmd) use self::interrupts::{
     confirm_write_with_savepoint_guard, RoomClarification,
@@ -168,13 +169,13 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 ..
             } => match widget {
                 AskWidgetKind::WriteSqlConfirm { sql } => {
-                    let reply = confirm_write_with_savepoint_guard(
+                    let reply = if clarification.write_permitted { confirm_write_with_savepoint_guard(
                         driver.backend(),
                         node,
                         &operator,
                         driver.task_epistemic_phase().has_committed_write,
                         &sql,
-                    )?;
+                    )? } else { portia_core::SessionInterruptReply::VetoWrite };
                     match machine.resume_ask_reply(driver, worker, &reply) {
                         Ok(obs) if obs.ok && matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. })) => {
                             operator.confirm();
@@ -191,7 +192,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                     }
                 }
                 AskWidgetKind::ConversationalClarify => {
-                    if let Some(reply) = clarification.reply(node).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &completed_turn.payload).resume() {
                         if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
                             let err = anyhow::Error::from(err);
                             if is_unavoidable_worker_fatal_error(&err) {
@@ -380,9 +381,12 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         raw_verdict
     };
 
+    let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
+    let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
+        canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official), cfg.review_bank_sha256.as_deref())?;
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
-        super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only),
+        grading_mode,
         &tree.world,
         node,
         evidence,
@@ -390,8 +394,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &inherited_history,
     )?
     .into_verdict_and_record();
-    // Warm KV continuation is gated on `verdict.is_pass()` (`Friction` preserves live KV; `Misled` forces `CheckpointRescued`).
-    let passed = verdict.is_pass();
+    let completed_with_usable_poststate = verdict.is_pass() && abort_diag.is_none();
+    let verdict = review::apply_reviews(verdict, &spec_reviews);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let schema_trait = tree.world.schema_trait_slug();
 
@@ -443,10 +447,10 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         None
     };
 
-    let mut next_wire = if passed { effective_parent_wire } else { Vec::new() };
-    if passed && is_live {
+    let mut next_wire = if completed_with_usable_poststate { effective_parent_wire } else { Vec::new() };
+    if completed_with_usable_poststate && is_live {
         next_wire.extend(live_spans);
-    } else if passed {
+    } else if completed_with_usable_poststate {
         let disp = if next_wire.is_empty() {
             KvPrefillDisposition::ResetSessionKv
         } else {
@@ -483,7 +487,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     });
 
     let mut next_history = inherited_history.clone();
-    if passed {
+    if completed_with_usable_poststate {
         next_history.push(PublicRoomEvidence::Room {
             request: node.user_prompt.clone(),
             turns: compact_turns
@@ -517,6 +521,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         observed_status,
         verdict,
         prose_rubric,
+        spec_reviews,
+        completed_with_usable_poststate: Some(completed_with_usable_poststate),
         inherited_history,
         lineage: receipt_lineage,
         turns_executed: events.len(),
@@ -530,7 +536,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         failure_packet,
         next_frontier: NodeParentFrontier {
             sqlite_path: Some(child_sqlite_path),
-            lineage: if !passed {
+            lineage: if !completed_with_usable_poststate {
                 LineageContinuity::BrokenAncestor
             } else {
                 receipt_lineage
