@@ -1,4 +1,5 @@
 use super::*;
+use portia_nursery::procedural_sql::TypedDbSnapshot;
 
 #[test]
 fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {

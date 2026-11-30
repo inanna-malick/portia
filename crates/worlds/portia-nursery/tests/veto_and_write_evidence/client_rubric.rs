@@ -16,7 +16,6 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
     );
     spec.stress_vector.ambiguity_cluster_cardinality = 3;
     let world = ProceduralSqlWorld::new(spec);
-    let entering = NodeWorldState::initial(&world);
 
     // 1. `ResolveClusterUpdate` skipping `Mode::Ask`:
     //    - Wrong candidate mutated -> `WrongClusterArm`
