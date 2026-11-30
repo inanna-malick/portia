@@ -434,6 +434,67 @@ fn v5_blind_ask_qualification_replays_all_three_frozen_panels() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn disqualified_v5_confirmations_in_cache_and_archived_suspensions_cannot_promote() -> Result<()> {
+    use super::super::node_runner::review::apply_reviews;
+    use portia_nursery::procedural_sql::NodeEvalVerdict;
+
+    ensure!(!super::spec_defect::public_ask_qualified());
+    // Both a successful prior-panel control and the fresh false approval carry real,
+    // locally valid v5 receipts. Neither qualifies this reviewer for official grades.
+    for (panel, id) in [("original", "5051db2062e4"), ("fresh", "8764958bdd14")] {
+        let (contents, hash) = panel_cases(panel)?;
+        let mut cases = frozen_cases(&contents, hash)?;
+        let (pending, _) = cases.remove(id).context("missing registered suspension")?;
+        let path = Path::new(FIXTURE)
+            .join("v5")
+            .join(panel)
+            .join("trials.json");
+        let trial = serde_json::from_slice::<Vec<Trial>>(&fs::read(path)?)?
+            .into_iter()
+            .find(|trial| trial.id == id)
+            .context("missing initial ruling")?;
+        let scratch = tempfile::tempdir()?;
+        ensure!(
+            trial
+                == run_trial(
+                    id,
+                    pending.clone(),
+                    Some(trial.clone()),
+                    scratch.path(),
+                    Rubric::V5,
+                    None
+                )?
+        );
+        let mut cached = pending.clone();
+        cached.adjudicate_at(None, None, scratch.path())?;
+        ensure!(cached.decision == SpecDefectDecision::Confirmed && cached.judge == trial.receipt);
+        ensure!(cached.grading_decision() == SpecDefectDecision::NeedsReview);
+
+        let mut archived = pending.clone();
+        archived.restore_suspension(&cached)?;
+        ensure!(
+            archived.decision == SpecDefectDecision::Confirmed && archived.judge == trial.receipt
+        );
+        ensure!(
+            apply_reviews(NodeEvalVerdict::Perfect, std::slice::from_ref(&archived))
+                == NodeEvalVerdict::NeedsReview
+        );
+        let mut official = pending;
+        official.adjudicate(Some(&archived), true)?;
+        ensure!(official.is_pending() && official.judge.is_none());
+
+        let mut other = cases
+            .into_values()
+            .next()
+            .context("missing nonmatching suspension")?
+            .0;
+        ensure!(other.restore_suspension(&archived).is_err());
+        ensure!(other.grading_decision() == SpecDefectDecision::NeedsReview);
+    }
+    Ok(())
+}
+
 fn verify_release(
     release: &str,
     rubric: Rubric,
