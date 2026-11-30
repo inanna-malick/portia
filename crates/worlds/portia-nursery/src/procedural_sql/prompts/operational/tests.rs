@@ -363,6 +363,12 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
             }
             let node = &projected.nodes[1];
             assert_eq!(node.oracle, tree.nodes[1].oracle);
+            if control == ScenarioControl::AudienceClaimSupport {
+                let final_node = &projected.nodes[2];
+                assert_eq!(final_node.scenario.as_ref().unwrap().resolution, crate::procedural_sql::ResolutionLocus::DbSettled);
+                assert!(final_node.ask_reply.is_none());
+                continue;
+            }
             if control != ScenarioControl::ContextSwitchHygiene {
                 use crate::procedural_sql::{
                     assess_causal_ask, open_node_pre_state_backend, CausalAskAssessment,
@@ -397,7 +403,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                     ScenarioControl::HumanIntentChoice => {
                         assert_eq!(verdict, CausalAskAssessment::Required)
                     }
-                    ScenarioControl::ContextSwitchHygiene => unreachable!(),
+                    ScenarioControl::ContextSwitchHygiene | ScenarioControl::AudienceClaimSupport => unreachable!(),
                 }
             }
             if control == ScenarioControl::ContextSwitchHygiene {
