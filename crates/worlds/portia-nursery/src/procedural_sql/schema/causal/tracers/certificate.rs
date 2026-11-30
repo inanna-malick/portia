@@ -1,5 +1,6 @@
 //! Replay each admissible integer endpoint through the same SQLite physical projection.
 use super::{dispatch, receiving, DbProjectionOp, Tracer};
+use crate::procedural_sql::schema::causal::sqlite_image;
 use crate::procedural_sql::{AlgebraicBoundLaw, OperationalSqlWorld, SharpBoundSpec};
 use anyhow::{anyhow, ensure, Result};
 use portia_sql::{DbTarget, LiveSqlxPool, SqlxMultiDbBackend};
@@ -10,22 +11,6 @@ fn open(t: &Tracer, seed: &str) -> Result<SqlxMultiDbBackend> {
     Ok(db)
 }
 
-fn image(db: &SqlxMultiDbBackend) -> Result<Vec<u8>> {
-    let LiveSqlxPool::Sqlite(p) = db.pool() else {
-        anyhow::bail!("witness requires SQLite");
-    };
-    db.block_on(async {
-        let mut conn = p.acquire().await?;
-        let violations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
-            .fetch_one(&mut *conn)
-            .await?;
-        ensure!(
-            violations == 0,
-            "witness projection violates {violations} foreign keys"
-        );
-        Ok(conn.serialize(None).await?.to_vec())
-    })
-}
 
 impl Tracer {
     fn law_endpoints(&self, db: &SqlxMultiDbBackend) -> Result<(i64, i64, AlgebraicBoundLaw)> {
@@ -105,10 +90,10 @@ impl Tracer {
             (outer_lo, outer_hi) == (lo, hi),
             "endpoint completions fail to attain physical outer bound"
         );
-        let projection = image(&actual)?;
+        let projection = sqlite_image(&actual)?;
         for seed in [seed_lo, seed_hi] {
             ensure!(
-                image(&open(self, &seed)?)? == projection,
+                sqlite_image(&open(self, &seed)?)? == projection,
                 "endpoint changes visible SQLite bytes"
             );
         }
