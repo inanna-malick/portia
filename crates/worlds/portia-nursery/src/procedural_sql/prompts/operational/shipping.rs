@@ -1,3 +1,4 @@
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::*;
 use crate::procedural_sql::{DispatchFrontier, ReceiptEvidence};
 
@@ -36,6 +37,8 @@ pub(super) fn dispatch(
         StoryBeat::Resolution => {
             let handoff = if observed {
                 say!(l; "The earlier check found a missed departure.", "上次核查发现有班次漏发。", "En la revisión anterior detectamos una salida perdida.", "先ほどの確認で、出発できなかった便が見つかりました。", "Предыдущая проверка выявила пропущенный рейс.", "Bei der letzten Prüfung ist eine ausgefallene Fahrt aufgefallen.", "Le contrôle précédent a relevé un départ manqué.", "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.")
+            } else if frontier == DispatchFrontier::IngestLagging && t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
+                say!(l; "We held the whole report until the carrier certified the shift.", "我们按约定暂缓了整班报告，等承运商确认全班记录。", "Dejamos pendiente el informe de todo el turno hasta que el transportista certificara la cobertura.", "運送会社がシフト全体の記録を確定するまで、報告を保留していました。", "Мы отложили весь отчёт до подтверждения данных перевозчиком за полную смену.", "Wir haben den gesamten Bericht zurückgestellt, bis der Spediteur die vollständigen Schichtdaten bestätigt hat.", "On a suspendu le rapport complet en attendant la certification de tout le service par le transporteur.", "Kita menunda seluruh laporan sampai pengangkut mengesahkan data sif lengkap.")
             } else if frontier == DispatchFrontier::IngestLagging {
                 say!(l; "We kept the rest of the handoff open.", "上次交班时，后半段还留待确认。", "Dejamos pendiente el resto del relevo.", "残りの時間帯は引き継ぎ保留でした。", "По остальной части смены мы оставили вопрос открытым.", "Den Rest der Übergabe hatten wir offengelassen.", "On avait laissé la fin du service en suspens.", "Sisa laporan serah terima tadi masih tertunda.")
             } else {
