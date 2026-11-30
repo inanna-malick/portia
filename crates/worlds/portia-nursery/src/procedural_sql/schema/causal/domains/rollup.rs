@@ -82,6 +82,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
             "scheduled_for_retry",
         ),
     };
+    let (a, b) = if w.seed & 1 == 0 { (a, b) } else { (b, a) };
     Rollup {
         group,
         source,
@@ -120,6 +121,9 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     let [a, _, _] = b.attempt;
     let k = b.key;
     let n = b.rows;
+    let slot = ((w.seed >> 1) & 1) as i64;
+    let slow_group = k + slot;
+    let peer_group = k + 1 - slot;
     let good = b.accepted;
     let unsuccessful = b.unsuccessful;
     let cancel = b.cancelled;
@@ -128,17 +132,17 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     // Two background deliveries have no receipt, balancing the two repeated scan entries.
     let repeated_item = if retries { 1 } else { 7 };
     let retry = format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+{repeated_item},'{good}'),({k}+{n}+31,{k}+{n}+{repeated_item},'{unsuccessful}');");
-    format!("INSERT INTO {g} VALUES({k},'{}'),({k}+1,'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
+    format!("INSERT INTO {g} VALUES({slow_group},'{}'),({peer_group},'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+(x%2),{k},'2026-10-20T12:00:00Z',{m}+(x%3),NULL,NULL,0 FROM seq;
 INSERT INTO {i} VALUES
- ({k}+{n}+1,{k},{k}+1,'2026-11-01T06:59:59Z',9000,NULL,NULL,0),
- ({k}+{n}+2,{k},{k}+1,'2026-10-15T08:00:00Z',8000,NULL,NULL,0),
- ({k}+{n}+3,{k},{k}+1,'2026-11-01T07:00:00Z',9500,NULL,NULL,0),
- ({k}+{n}+4,{k},{k}+1,'2026-10-20T00:00:00Z',9600,'{cancel}',NULL,0),
- ({k}+{n}+5,{k},{k}+1,'2026-10-20T00:00:00Z',9750,NULL,'2026-10-21',0),
- ({k}+{n}+6,{k}+1,{k}+1,'2026-10-20T00:00:00Z',20,NULL,NULL,0),
- ({k}+{n}+7,{k},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
- ({k}+{n}+8,{k},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
+ ({k}+{n}+1,{slow_group},{k}+1,'2026-11-01T06:59:59Z',9000,NULL,NULL,0),
+ ({k}+{n}+2,{slow_group},{k}+1,'2026-10-15T08:00:00Z',8000,NULL,NULL,0),
+ ({k}+{n}+3,{slow_group},{k}+1,'2026-11-01T07:00:00Z',9500,NULL,NULL,0),
+ ({k}+{n}+4,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9600,'{cancel}',NULL,0),
+ ({k}+{n}+5,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9750,NULL,'2026-10-21',0),
+ ({k}+{n}+6,{peer_group},{k}+1,'2026-10-20T00:00:00Z',20,NULL,NULL,0),
+ ({k}+{n}+7,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
+ ({k}+{n}+8,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
 INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i} WHERE {iid}>{k}+2 OR {iid}>{k}+{n};{retry}",b.slow,b.peer,b.production,b.test)
 }
