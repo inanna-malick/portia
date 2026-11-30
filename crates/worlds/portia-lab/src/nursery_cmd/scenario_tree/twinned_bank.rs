@@ -136,6 +136,12 @@ fn render_bank(
     rewriter: Option<&SharedRewriteTransport>,
     concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
+    if bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
+        ensure!(rewriter.is_none() && surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
+            "external transfer uses its frozen English commissioning surface");
+        // Explicitly selecting the fixed surface must reproduce the same bank digest.
+        return Ok(bank);
+    }
     if let Some(surface) = surface {
         for tree in &mut bank.trees {
             portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
@@ -362,6 +368,17 @@ mod tests {
             serde_json::from_slice(&std::fs::read(fresh_report).unwrap()).unwrap();
         assert_eq!(fresh.total_episodes, 1);
         assert_eq!(fresh.bank_identity.as_ref(), Some(&localized));
+        let restored = super::super::regrade_report_with_bank(fresh.clone(), &variant).unwrap();
+        assert_eq!(restored.structural_scores, fresh.structural_scores);
+        let mut forged = fresh;
+        let history = &mut forged.episodes[0].nodes[1].inherited_history;
+        let portia_nursery::procedural_sql::PublicRoomEvidence::Room { request, .. } = &mut history[0] else {
+            panic!("expected the structured parent room");
+        };
+        request.push_str(" fabricated");
+        let err = super::super::regrade_report_with_bank(forged, &variant).unwrap_err();
+        assert!(format!("{err:#}").contains("inherited evidence differs from its recorded parent chain"));
+
 
         let scores = report
             .structural_scores
