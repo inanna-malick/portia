@@ -127,6 +127,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         ],
         _ => vec![
             t.mutant(PredicateBoundary::MissingLineage, &format!("DELETE FROM $movements WHERE $receipt={a}; INSERT INTO $movements VALUES ({},{a},{bin},{bin},7,12);", m+71)),
+            t.mutant(PredicateBoundary::MissingFilter, &format!("UPDATE $movements SET $order_id=1 WHERE $movement={m};")),
             t.mutant(
                 PredicateBoundary::MissingLineage,
                 &format!("UPDATE $movements SET $receipt=NULL WHERE $movement={m};"),

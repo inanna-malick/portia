@@ -137,6 +137,9 @@ pub(super) fn turn(
             t.mutant(PredicateBoundary::MissingLineage, &format!("UPDATE $events SET $event=$event+{} WHERE $event={n}; INSERT INTO $events VALUES ({},{n},'$carrier','$miss',84,90);",u32::from(n)+40,u32::from(n)+3)),
             // Remove every qualifying miss, including a second miss on another rostered run.
             t.mutant(PredicateBoundary::EmptyParent, &format!("UPDATE $events SET $kind='$scan' WHERE $source='$carrier' AND $kind='$miss' AND $run IN (SELECT $run FROM $runs WHERE $site={site} AND $shift=7);")),
+            // Yesterday's last minute and the next shift's valid certificate cannot settle this shift.
+            t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $events SET $valid_min=-1 WHERE $source='$carrier' AND $kind='$miss' AND $run IN (SELECT $run FROM $runs WHERE $site={site} AND $shift=7);")),
+            t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $frontiers SET $through_min=100 WHERE {horizon}; INSERT INTO $frontiers VALUES ({},{site},'$carrier',8,360,1);",u32::from(n)+12)),
             // Remove only completeness. On an empty stream bare EXISTS still returns false.
             t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $frontiers SET $through_min=100 WHERE {horizon};")),
             t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='$miss',$source='$test' WHERE $run={n};")),

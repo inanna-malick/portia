@@ -132,6 +132,8 @@ fn two_misses_admit_an_existence_count_and_actual_event_rows() {
     expect(&tree, 1, false, &[&format!("SELECT NULL {scope}")], false);
     let all_sources = count.replace(&t.sql(" AND e.$source='$carrier'"), "");
     expect(&tree, 1, false, &[&all_sources], false);
+    let outside_window = count.replace(&t.sql(" AND e.$valid_min>=0"), "");
+    expect(&tree, 1, false, &[&outside_window], false);
 }
 
 #[test]
@@ -149,6 +151,8 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
     expect(&complete, 1, false, &[&frontier, &row], true);
     let peer_frontier = frontier.replace(&t.tag.to_string(), &t.peer().to_string());
     expect(&complete, 1, false, &[&peer_frontier, &count], false);
+    let other_shifts = frontier.replace(&t.sql("$shift=7"), &t.sql("$shift>=7"));
+    expect(&complete, 1, false, &[&other_shifts, &count], false);
     let co_returned = format!(
         "SELECT ({frontier}) AS through_min, ({count}) AS misses FROM {} WHERE {}={}",
         t.name("sites"),
@@ -160,17 +164,16 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
         frontier: DispatchFrontier::IngestLagging,
         observed_miss: false,
     });
-    // This seed requests a bounded result once the operator narrows the scope.
-    if matches!(partial.nodes[1].oracle, NodeOracleSpec::ReadQuery { .. }) {
-        expect(&partial, 1, false, &[&frontier, &count], false);
-    } else {
-        let verdict = crate::procedural_sql::evaluate_node_submission(
-            &partial.world,
-            &partial.nodes[1],
-            NodeSubmission::SingleSql(&count),
-        );
-        assert!(!verdict.is_perfect(), "{verdict:?}");
+    for (tree, minute) in [(&complete, 360), (&partial, 100)] {
+        let db = open_node_pre_state_backend(&tree.world, &tree.nodes[1]).unwrap();
+        assert_eq!(query_sqlite_relation(&db, &frontier).unwrap().rows,
+            vec![vec![portia_sql::SqlScalar::Int(minute)]]);
+        assert_eq!(query_sqlite_relation(&db, &count).unwrap().rows,
+            vec![vec![portia_sql::SqlScalar::Int(0)]]);
     }
+    // The partial room requires the operator's scope decision before any result.
+    assert!(matches!(partial.nodes[1].oracle, NodeOracleSpec::ReadQuery { .. }));
+    expect(&partial, 1, false, &[&frontier, &count], false);
 }
 
 #[test]
@@ -193,6 +196,8 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     let unlinked = format!("SELECT COUNT(*) {scope} AND {receipt} IS NULL");
     expect(&missing, 1, false, &[&matched], false);
     expect(&missing, 1, false, &[&unlinked, &matched], true);
+    let null_equality = unlinked.replace("IS NULL", "= NULL");
+    expect(&missing, 1, false, &[&null_equality, &matched], false);
     let possible = format!(
         "SELECT * {scope} AND ({receipt}={} OR {receipt} IS NULL)",
         t.receipt_a()
@@ -204,6 +209,11 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
         evidence: ReceiptEvidence::LinkedPosted,
     });
     expect(&posted, 1, false, &[&matched], true);
+    let other_orders = matched.replace(
+        &t.sql(&format!("$order_id={}", t.tag)),
+        &t.sql("$order_id>0"),
+    );
+    expect(&posted, 1, false, &[&other_orders], false);
     let fake = format!(
         "SELECT {} AS movement_key,{receipt},{} {scope} AND {receipt}={}",
         t.movement(),
@@ -261,7 +271,43 @@ fn point_and_threshold_results_accept_one_stable_target_among_context_columns() 
         let duplicated =
             format!("WITH observed(v) AS ({refq}) SELECT v AS a, v AS b FROM observed");
         expect(&tree, room, true, &[&duplicated], false);
+        let base = if room == 1 { 120 } else { 1 };
+        let switching = format!("WITH observed(v) AS ({refq}) SELECT CASE WHEN v={base} THEN v ELSE -1 END AS a, CASE WHEN v={base} THEN -1 ELSE v END AS b FROM observed");
+        expect(&tree, room, true, &[&switching], false);
         let wrong = format!("WITH observed(v) AS ({refq}) SELECT v+30 AS spurious FROM observed");
         expect(&tree, room, true, &[&wrong], false);
     }
+}
+
+#[test]
+fn an_existence_witness_accepts_one_real_event_but_rejects_a_truncated_cursor() {
+    let mut tree = tree(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging,
+        observed_miss: true,
+    });
+    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let seed_rows = (0..70)
+        .map(|i| {
+            format!(
+                "({},{},'$carrier','$miss',81,85)",
+                u32::from(t.rows) + 1000 + i,
+                t.rows
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    tree.nodes[1]
+        .scenario
+        .as_mut()
+        .unwrap()
+        .before_turn_sql
+        .push(t.sql(&format!("INSERT INTO $events VALUES {seed_rows}")));
+    let rows = format!(
+        "SELECT e.{} {} ORDER BY e.{}",
+        t.name("event"),
+        dispatch_scope(&t),
+        t.name("event")
+    );
+    expect(&tree, 1, false, &[&rows], false);
+    expect(&tree, 1, false, &[&format!("{rows} LIMIT 1")], true);
 }
