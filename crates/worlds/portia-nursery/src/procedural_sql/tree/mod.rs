@@ -118,6 +118,20 @@ pub struct ScenarioBranchNode {
     pub flawed_sql_candidates: Vec<String>,
 }
 
+impl NodeOracleSpec {
+    fn operational_role(&self) -> (super::tasks::OperationalAction, BranchStance) {
+        use super::tasks::OperationalAction;
+        match self {
+            NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
+            NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
+            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
+                (OperationalAction::Abstain, BranchStance::EpistemicGuard),
+            NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
+                (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
+        }
+    }
+}
+
 impl ScenarioBranchNode {
     /// Construct an operational node on the same tree and verification path as other SQL rooms.
     pub fn operational(
@@ -128,15 +142,7 @@ impl ScenarioBranchNode {
         oracle: NodeOracleSpec,
         request: String,
     ) -> Self {
-        use super::tasks::OperationalAction;
-        let (action, stance) = match &oracle {
-            NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
-            NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
-            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
-                (OperationalAction::Abstain, BranchStance::EpistemicGuard),
-            NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
-                (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
-        };
+        let (action, stance) = oracle.operational_role();
         let task_kind = BranchTaskKind::Operational { arc: scenario.arc, beat: scenario.beat, action };
         Self {
             coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
@@ -193,6 +199,49 @@ impl ScenarioBranchNode {
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         self.session.access_mode.is_read_only()
+    }
+
+    /// Verify that the persisted story, task and oracle describe a room on this physical world.
+    pub(crate) fn validate_world(&self, world: &ProceduralSqlWorld) -> anyhow::Result<()> {
+        use super::tasks::AbstainTrapKind;
+        let id = self.node_id();
+        match (world.causal_state(), &self.scenario, &self.task_kind) {
+            (Some(state), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
+                anyhow::ensure!(*arc == turn.arc && turn.arc == state.projection.arc(),
+                    "node {id} story arc does not match its world and task");
+                anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
+                anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
+                    "node {id} action or stance does not match its operational oracle");
+                anyhow::ensure!(!matches!(self.oracle,
+                    NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk
+                    | NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows
+                        | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation, .. }
+                ), "node {id} oracle requires classic fixture roles unavailable in an operational world");
+                let schemas = world.operational_schemas().expect("causal state has a physical schema");
+                let has_table = |name: &str| schemas.iter().any(|table| table.table_name.eq_ignore_ascii_case(name));
+                let tables_exist = match &self.oracle {
+                    NodeOracleSpec::ReadQuery { required_tables, .. } => required_tables.iter().all(|name| has_table(name)),
+                    NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.ideal().all(|name| has_table(name)),
+                    _ => true,
+                };
+                anyhow::ensure!(tables_exist, "node {id} requires a table absent from its physical world");
+                if let Some(grounding) = &turn.ask_grounding {
+                    let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
+                        schema.table_name.eq_ignore_ascii_case(table)
+                        && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
+                    anyhow::ensure!(grounding.facts.iter().all(|f| has_column(&f.table, &f.column)),
+                        "node {id} ask grounding names a field absent from its physical world");
+                    if let Some(conflict) = &grounding.known_conflict {
+                        anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
+                            && conflict.columns.iter().all(|c| has_column(&conflict.table, c)),
+                            "node {id} ask conflict requires an unknown physical field or role");
+                    }
+                }
+                Ok(())
+            }
+            (None, None, task) if !matches!(task, BranchTaskKind::Operational { .. }) => Ok(()),
+            _ => anyhow::bail!("node {id} physical world, story and task must all be operational or all be classic"),
+        }
     }
 
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
@@ -304,6 +353,50 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
     assert!(error.to_string().contains("non-preceding parent"));
 }
 
+#[cfg(test)]
+fn loaded_operational_tree() -> ScenarioBranchTree {
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
+        operational_rows: 25.try_into().unwrap(),
+    };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap()
+}
+
+#[test]
+fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
+    use crate::procedural_sql::{ArcTemplate, OperationalAction, StoryBeat, WorldPartition};
+    let tree = loaded_operational_tree();
+    let rejected = |tree: &ScenarioBranchTree| {
+        assert!(tree.validate_topology().is_err());
+        assert!(tree.lineage_to(1).is_err());
+        let wire = serde_json::to_value(tree).unwrap();
+        assert!(serde_json::from_value::<ScenarioBranchTree>(wire).is_err());
+    };
+    let mut mixed = tree.clone();
+    mixed.nodes[0].task_kind = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
+    rejected(&mixed);
+    let mut wrong_arc = tree.clone();
+    wrong_arc.nodes[0].scenario.as_mut().unwrap().arc = ArcTemplate::DispatchWatermark;
+    rejected(&wrong_arc);
+    let mut wrong_beat = tree.clone();
+    wrong_beat.nodes[0].scenario.as_mut().unwrap().beat = StoryBeat::Resolution;
+    rejected(&wrong_beat);
+    let mut wrong_action = tree.clone();
+    let BranchTaskKind::Operational { action, .. } = &mut wrong_action.nodes[0].task_kind else { unreachable!() };
+    *action = OperationalAction::Mutate;
+    rejected(&wrong_action);
+    let mut wrong_table = tree.clone();
+    let NodeOracleSpec::ReadQuery { required_tables, .. } = &mut wrong_table.nodes[0].oracle else { unreachable!() };
+    required_tables.push("absent_physical_table".to_owned());
+    rejected(&wrong_table);
+    let mut classic = tree;
+    classic.world = ProceduralSqlWorld::new(stratified_world_spec(WorldPartition::CalibrationTrain, 0, 841));
+    rejected(&classic);
+}
+
 fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {
     let coord = nodes[index].coord;
     anyhow::ensure!(coord.depth < max_depth, "node {index} depth {} outside exclusive max_depth {max_depth}", coord.depth);
@@ -321,7 +414,11 @@ fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) 
 
 impl ScenarioBranchTree {
     pub fn validate_topology(&self) -> anyhow::Result<()> {
-        (0..self.nodes.len()).try_for_each(|index| validate_coord(&self.nodes, index, self.max_depth))
+        for (index, node) in self.nodes.iter().enumerate() {
+            validate_coord(&self.nodes, index, self.max_depth)?;
+            node.validate_world(&self.world)?;
+        }
+        Ok(())
     }
 
     /// Materialize named rooms again with blind domain nouns and the discovery history
@@ -407,6 +504,7 @@ impl ScenarioBranchTree {
         while let Some(index) = current {
             validate_coord(&self.nodes, index, self.max_depth)?;
             let node = &self.nodes[index];
+            node.validate_world(&self.world)?;
             chain.push(node);
             current = node.parent_node_id();
         }
