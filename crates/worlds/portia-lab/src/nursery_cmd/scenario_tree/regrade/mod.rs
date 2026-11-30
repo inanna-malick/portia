@@ -193,7 +193,7 @@ pub fn regrade_report_with_bank(
             };
 
             let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
-                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded)?;
+                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()))?;
             rec.spec_reviews = reviews;
             let pending = match prepare_room_rubric(
                 data_verdict.clone(),

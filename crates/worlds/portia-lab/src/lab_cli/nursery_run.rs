@@ -485,6 +485,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 act_filter,
                 loaded_bank: active_eval_bank.clone(),
                 load_bank_path: load_bank_json.clone(),
+                review_bank_sha256: None,
                 episodes,
                 only_episode,
                 only_node,
