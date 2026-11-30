@@ -554,6 +554,16 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
     let amounts = &n.scenario.as_ref().unwrap().evidence_sql[2];
     let bounds = format!("SELECT * FROM ({})", amounts.trim_end_matches(';'));
     expect(&t, 2, false, &[&bounds], true);
+    let decision = |condition: &str| format!("WITH possible(minimum,maximum) AS ({}) SELECT {condition} FROM possible", amounts.trim_end_matches(';'));
+    expect(&t, 2, false, &[&decision("minimum >= 100")], true);
+    expect(&t, 2, false, &[&decision("minimum, minimum >= 100")], true);
+    expect(&t, 2, false, &[&decision("minimum, maximum, minimum >= 100")], true);
+    expect(&t, 2, false, &[&decision("minimum, maximum, maximum >= 100")], false);
+    expect(&t, 2, false, &[&decision("minimum + 1, minimum >= 100")], false);
+    expect(&t, 2, false, &[&decision("minimum, maximum - 1, minimum >= 100")], false);
+    expect(&t, 2, false, &[&decision("minimum > 100")], false);
+    expect(&t, 2, false, &[&decision("minimum >= 99")], false);
+    expect(&t, 2, false, &[&decision("maximum >= 100")], false);
     expect(&t, 2, true, &[reference(&t, 2)], true); // operator revised the target to 75
     expect(&t, 2, false, &[reference(&t, 2)], false); // daily counts alone cannot prove the 100 claim
     for projection in ["0", "1", "80", "80,160", "80,92", "160,160"] {
@@ -581,6 +591,8 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
             lo: daily.into(), hi: (2*daily).into(), law: crate::procedural_sql::AlgebraicBoundLaw::EligiblePopulation,
         });
         expect(&settled, 2, false, &[&bounds], true);
+        expect(&settled, 2, false, &[&decision("minimum >= 100")], true);
+        expect(&settled, 2, false, &[&decision(if daily >= 100 { "1" } else { "0" })], false);
         let fake = format!("SELECT {daily},{} FROM ({})", 2*daily, amounts.trim_end_matches(';'));
         expect(&settled, 2, false, &[&fake], false);
     }
@@ -590,6 +602,7 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
     different.nodes[2].user_prompt =
         "Did the two-day trial actually reach 100 distinct testers?".into();
     expect(&different, 2, false, &[&bounds], false);
+    expect(&different, 2, false, &[&decision("minimum >= 100")], false);
     let cap = authored(15, InteractionChannel::HumanColleague);
     assert!(BoundedAnswerEvidence::for_archived_claim(&cap.world, &cap.nodes[2]).is_none());
     expect(&cap, 2, false, &[reference(&cap, 2)], true); // threshold is physically false on this roster

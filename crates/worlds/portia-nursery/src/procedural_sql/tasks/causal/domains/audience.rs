@@ -145,14 +145,7 @@ pub(super) fn node(
         ));
     }
     if claim {
-        // Either day can establish the floor. A neighboring campaign or a third day cannot.
-        for (date, count_at_boundary) in [("2026-10-30", 100), ("2026-10-31", 101), ("2026-10-30", 99)] {
-            turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,
-                format!("UPDATE {d} SET {count}={count_at_boundary} WHERE {eid}={k}+1 AND {day}='{date}';")));
-        }
-        turn.mutants.push(mutant(PredicateBoundary::MissingFilter, format!(
-            "DELETE FROM {d} WHERE {eid}={k} AND {day}='2026-10-31'; INSERT INTO {d} VALUES ({k},'2026-10-31',105);"
-        )));
+        turn.mutants.extend(claim_boundaries(w));
     }
     if beat == StoryBeat::Resolution && window_cap {
         turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,format!("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<20) INSERT INTO {r} SELECT {k}+1,{k}+{n}+150+x FROM seq; UPDATE {d} SET {count}=105 WHERE {eid}={k}+1 AND {day}='2026-10-31';")));
@@ -167,4 +160,26 @@ pub(super) fn node(
     );
     node.ask_reply = (!claim).then_some(reply);
     node
+}
+
+/// A two-day claim changes truth at the inclusive boundary on either date. Changes
+/// on the neighbor or outside those dates cannot substantiate the named campaign.
+pub(crate) fn claim_boundaries(w: &OperationalSqlWorld) -> Vec<PredicateMutant> {
+    let b = names(w);
+    let [_, eid, _] = b.window;
+    let [d, day, count] = b.totals;
+    let k = b.key;
+    let mut boundaries = Vec::new();
+    for (date, n) in [("2026-10-30", 100), ("2026-10-31", 101), ("2026-10-30", 99)] {
+        boundaries.push(mutant(PredicateBoundary::WindowBoundary,
+            format!("UPDATE {d} SET {count}={n} WHERE {eid}={k}+1 AND {day}='{date}';")));
+    }
+    boundaries.push(mutant(PredicateBoundary::MissingFilter, format!(
+        "DELETE FROM {d} WHERE {eid}={k} AND {day}='2026-10-31'; INSERT INTO {d} VALUES ({k},'2026-10-31',105);"
+    )));
+    // A true base can have both days over 100. Drop both to distinguish an unconditional yes.
+    boundaries.push(mutant(PredicateBoundary::WindowBoundary, format!(
+        "UPDATE {d} SET {count}=99 WHERE {eid}={k}+1 AND {day} BETWEEN '2026-10-30' AND '2026-10-31';"
+    )));
+    boundaries
 }
