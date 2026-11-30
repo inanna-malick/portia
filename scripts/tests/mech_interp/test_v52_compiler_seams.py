@@ -521,6 +521,52 @@ class CompilerSeams(unittest.TestCase):
                 with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
                     _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
 
+    def test_result_plan_and_payload_use_independent_physical_labels(self):
+        from mech_interp.fisher_compiler.induction import _SolveInduction
+
+        fit = _SolveInduction()
+        r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
+        banks = ["OrientTrunk"] + ["ModePlan:Result"] * 3 + ["ModePayload:Result"] * 7
+        # An independently retained R4 shares row 0; a withdrawn R10 shares row 11.
+        # Every router vector below has the same bytes, including the held-out world.
+        turns = [(r4, 0, True), (r10, 11, True), (r10, 22, False),
+                 (r4, 0, True), (r10, None, True), (r4, 55, True)]
+        fit.meta = {
+            "capture_row_banks": banks * len(turns),
+            "obligations": [dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=positive)
+                            for rule, positive in [(r4, [0, 55]), (r10, [11, 22])]],
+            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11)
+                                 for i, (rule, canonical, _) in enumerate(turns)],
+            "nonempty_result_pos2_indices": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
+            "empty_result_pos2_indices": [28],
+        }
+        fit.plan = {}
+        fit.payload_plan = {
+            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1),
+            "readonly_plan_step0_diode": dict(promote_token_id=103, suppress_token_ids=[104], base_amp=1),
+        }
+        fit.geom = {"named_token_unembeddings": {str(k): v for k, v in zip(range(101, 105), torch.eye(4).tolist())}}
+        fit.n_rows, fit.d = 66, 4
+        fit.X_all = torch.arange(66.0)[:, None].repeat(1, 4)
+        fit.X_all[::11] = 0
+        fit.ep_ids = [i for i in range(6) for _ in range(11)]
+        fit.traj_ids, fit.fit_trajs = [2]*55 + [3]*11, {2}
+        fit.base_m, fit.widened_cap = 0, 16
+        fit.model = fit.R_all = fit.anti_echo_blk = None
+        fit.router_only = fit.enable_plan_inspect_coathook = fit.enable_subcone_splitting = False
+        fit.eff_include_closers = False
+        fit.include_mode_plan, fit.eff_scale = True, 1
+        fit.rmsnorm_conv, fit.rms_norm_eps = "direct_weight", 1e-6
+        with patch("mech_interp.fisher_compiler._solve_two_factor_span_diode", return_value=[]) as solve:
+            fit.solve_ledges()
+        payload, plan = solve.call_args_list
+        self.assertEqual(set(payload.kwargs["Xp_up_ref"][:, 0].tolist()), {6, 17, 39})
+        self.assertEqual(set(payload.args[1][0][:, 0].tolist()), {28})
+        self.assertEqual(set(plan.kwargs["Xp_up_ref"][:, 0].tolist()), {1, 34})
+        self.assertEqual(set(plan.args[2][0][:, 0].tolist()), {12, 23})
+        self.assertEqual(fit.compiled_pos_rows_by_bank["ModePlan:Result"], {1, 34})
+        self.assertTrue({12, 23} <= fit.compiled_neg_rows_by_bank["ModePlan:Result"])
+
     def test_shared_world_result_gram_and_unobserved_fit_world(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'

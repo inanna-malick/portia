@@ -9,6 +9,42 @@ import torch
 import torch.nn as nn
 
 
+def _result_span_rules(meta, runs, episodes, world_ids, fit_worlds):
+    """Bind each Result bank span to the retained physical R4 or R10 router decision."""
+    from .router import physical_orient_fit_rows
+
+    r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
+    physical = physical_orient_fit_rows(meta, world_ids, fit_worlds)
+    eligible = {row: rule for rule in (r4, r10) for row in physical.get(rule, ())}
+    result_banks = {"ModePlan:Result", "ModePayload:Result"}
+    if "oracle_decisions" in meta:
+        # A replayed physical cursor can point to another canonical positive.
+        # Excluded decisions stay outside both signs of the result readout.
+        row_rule = {}
+        starts = [decision["router_row"] for decision in meta["oracle_decisions"]]
+        for start, end in zip(starts, starts[1:] + [len(world_ids)]):
+            if start in eligible:
+                row_rule.update(dict.fromkeys(range(start, end), eligible[start]))
+        return {lo: row_rule[lo] for bank, lo, _ in runs if bank in result_banks and lo in row_rule}
+
+    # Historic captures only identify the supervised router rows. Carry their
+    # rule through consecutive banks in that turn and stop at episode boundaries.
+    by_span = {}
+    active, episode = None, None
+    for bank, lo, _ in runs:
+        if episode != episodes[lo]:
+            active, episode = None, episodes[lo]
+        if bank == "OrientTrunk":
+            active = eligible.get(lo)
+        elif active is not None and bank in result_banks:
+            by_span[lo] = active
+            if bank == "ModePayload:Result":
+                active = None
+        elif bank != "Base":
+            active = None
+    return by_span
+
+
 def _extract_anti_echo_block(
     meta: Dict[str, Any],
     tensors: Dict[str, torch.Tensor],
@@ -370,22 +406,13 @@ class _SolveInduction:
         # Result payload token contrast, positioned by the lowered circuit plan.
         res_diode = self.payload_plan.get("result_array_open_diode")
         if not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows:
-            def _row_bytes(idx_r: int) -> bytes:
-                return self.X_all[idx_r].numpy().tobytes()
-
-            r4_keys = {
-                _row_bytes(i_r)
-                for ob_r in self.meta["obligations"]
-                if ob_r.get("obligation_id") == "R4_result_readonly_answer"
-                for i_r in ob_r.get("positive_prompt_indices", [])
-                if self.fit_trajs is None or self.traj_ids[i_r] in self.fit_trajs
-            }
             runs_r: List[Tuple[str, int, int]] = []
             s_r = 0
             for i_r in range(1, self.n_rows + 1):
                 if i_r == self.n_rows or self.row_banks[i_r] != self.row_banks[s_r] or self.ep_ids[i_r] != self.ep_ids[s_r]:
                     runs_r.append((self.row_banks[s_r], s_r, i_r))
                     s_r = i_r
+            result_rules = _result_span_rules(self.meta, runs_r, self.ep_ids, self.traj_ids, self.fit_trajs)
             pos_res: List[int] = []
             neg_r10_pos2: List[int] = []
             neg_res_pos0: List[int] = []
@@ -400,32 +427,22 @@ class _SolveInduction:
             if not 0 < fork_off < min_res_len - 1:
                 raise ValueError("Result payload fork requires a preceding and a following token")
 
-            for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
+            for bname_r, lo_r, hi_r in runs_r:
                 if bname_r != "ModePayload:Result" or hi_r - lo_r < min_res_len:
                     continue
-                if self.fit_trajs is not None and self.traj_ids[lo_r] not in self.fit_trajs:
+                rule = result_rules.get(lo_r)
+                if rule is None:
                     continue
-                orient_start: Optional[int] = None
-                if r_idx >= 1 and runs_r[r_idx - 1][0] == "OrientTrunk" and self.ep_ids[runs_r[r_idx - 1][1]] == self.ep_ids[lo_r]:
-                    orient_start = runs_r[r_idx - 1][1]
-                elif (
-                    r_idx >= 2
-                    and runs_r[r_idx - 1][0] in ("ModePlan:Result", "Base")
-                    and runs_r[r_idx - 2][0] == "OrientTrunk"
-                    and self.ep_ids[runs_r[r_idx - 2][1]] == self.ep_ids[lo_r]
-                ):
-                    orient_start = runs_r[r_idx - 2][1]
-                is_r4 = orient_start is not None and _row_bytes(orient_start) in r4_keys
                 neg_res_pos0.append(lo_r)
                 neg_res_pos1.extend(range(lo_r + 1, lo_r + fork_off))
                 neg_res_int3.extend(range(lo_r + fork_off + 1, hi_r))
-                if is_r4:
+                if rule == "R4_result_readonly_answer":
                     cand_r4_runs.append((lo_r, hi_r))
                 else:
                     raw_r10_runs.append((lo_r, hi_r))
 
             # Guard `R10_result_after_verify` empty-rows selection so any `R10` span carrying
-            # non-empty `rows` never contaminates `U_r10_p3`, `neg_r10_pos2`, or `neg_plan_r10_pos0`:
+            # non-empty `rows` stays positive for the array fork, independently of the plan starter:
             explicit_empty_pos2 = {int(i) for i in (self.meta.get("empty_result_pos2_indices") or [])}
             explicit_nonempty_pos2 = {int(i) for i in (self.meta.get("nonempty_result_pos2_indices") or [])}
             row_tok_ids = self.meta.get("capture_row_token_ids") or self.meta.get("row_token_ids") or []
@@ -473,7 +490,8 @@ class _SolveInduction:
             inferred_empty_r4_pos2: List[int] = []
             matched_r4_count = 0
             for lo_r, _hi_r in cand_r4_runs:
-                if (lo_r + fork_off) in explicit_empty_pos2:
+                if ((lo_r + fork_off) in explicit_empty_pos2 or
+                        (has_row_tok_ids and int(row_tok_ids[lo_r + fork_off]) in supp_tok_set)):
                     neg_r10_pos2.append(lo_r + fork_off)
                     continue
                 if (lo_r + fork_off) in explicit_nonempty_pos2 or (
@@ -491,14 +509,13 @@ class _SolveInduction:
             explicit_empty_fit = {
                 i for i in explicit_empty_pos2 if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs
             }
-            if matched_r4_count > 0 or explicit_empty_fit or not cand_r4_runs:
+            if has_row_tok_ids or explicit_nonempty_pos2 or matched_r4_count > 0 or explicit_empty_fit or not cand_r4_runs:
                 pos_res = filtered_pos_res
                 neg_r10_pos2.extend(inferred_empty_r4_pos2)
             else:
                 pos_res = [lo_r + fork_off for lo_r, _ in cand_r4_runs] + [
                     lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)
                 ]
-                nonempty_r10_starts.update(lo_r for lo_r, _ in r10_runs)
                 neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_fit]
             v_prom_res = self._tok_eff(int(res_diode["promote_token_id"]))
             supp_vs_res = [
@@ -587,25 +604,16 @@ class _SolveInduction:
                 pos_plan_r4: List[int] = []
                 neg_plan_r10_pos0: List[int] = []
                 neg_plan_int: List[int] = []
-                for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
+                for bname_r, lo_r, hi_r in runs_r:
                     if bname_r != "ModePlan:Result" or hi_r - lo_r < min_plan_len:
                         continue
-                    if self.fit_trajs is not None and self.traj_ids[lo_r] not in self.fit_trajs:
+                    rule = result_rules.get(lo_r)
+                    if rule is None:
                         continue
-                    is_r4_plan = (
-                        r_idx >= 1
-                        and runs_r[r_idx - 1][0] == "OrientTrunk"
-                        and _row_bytes(runs_r[r_idx - 1][1]) in r4_keys
-                    )
                     fork = lo_r + plan_offset
                     neg_plan_int.extend(range(lo_r, fork))
                     neg_plan_int.extend(range(fork + 1, hi_r))
-                    next_is_nonempty_r10 = (
-                        r_idx + 1 < len(runs_r)
-                        and runs_r[r_idx + 1][0] == "ModePayload:Result"
-                        and runs_r[r_idx + 1][1] in nonempty_r10_starts
-                    )
-                    if is_r4_plan or next_is_nonempty_r10:
+                    if rule == "R4_result_readonly_answer":
                         pos_plan_r4.append(fork)
                     else:
                         neg_plan_r10_pos0.append(fork)
@@ -672,7 +680,7 @@ class _SolveInduction:
                     )
                     wd_pr4 = float(plan_r4_spec.get("base_amp", 2.35)) * self.wd_pou_gain * self.eff_scale * d_pr4
                     _pkg.record_bank_diode_row_partition(
-                        self, "ModePlan:Result", pos_plan_r4 + neg_plan_r10_pos0, neg_plan_int
+                        self, "ModePlan:Result", pos_plan_r4, neg_plan_int + neg_plan_r10_pos0
                     )
                     for wg_pr4, wu_pr4 in pr4_pairs:
                         cur_lo_pr4 = self._alloc_payload_slot_pair("ModePlan:Result")
