@@ -139,6 +139,9 @@ class TestBranchTreeXray(unittest.TestCase):
         self.assertTrue(clean["spot_check_ok"], clean["anomalies"])
         self.assertEqual(clean["by_depth"]["1"]["unbroken"], 2)
 
+        conditional = spot_check_eval_report_context_windows(_sample_branch_report("conditional_after_rejected_ask"))
+        self.assertEqual(conditional["by_depth"]["1"]["conditional_after_rejected_ask"], 2)
+        self.assertEqual(conditional["by_depth"]["1"]["unbroken"], 0)
         broken = spot_check_eval_report_context_windows(_sample_branch_report("checkpoint_rescued"))
         self.assertFalse(broken["spot_check_ok"])
         self.assertEqual(len(broken["anomalies"]), 2)

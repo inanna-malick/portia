@@ -153,7 +153,7 @@ class NodeReport:
     def _read(cls, node: Field, allow_ungraded: bool) -> NodeReport:
         node_id = node.get("node_id").uint()
         lineage = node.get("lineage").one_of((
-            "unbroken", "checkpoint_rescued", "live_after_ancestor_rescue", "broken_ancestor",
+            "unbroken", "checkpoint_rescued", "live_after_ancestor_rescue", "conditional_after_rejected_ask", "broken_ancestor",
         ))
         field = node.get("verdict")
         verdict = VerdictInfo._read(field, _rubric_status(node.get("prose_rubric", None)), lineage == "unbroken")

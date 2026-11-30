@@ -38,10 +38,17 @@ pub(super) fn prepare_ask(
 pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
     turns: &[EvidenceTurn], pre: &Path, canonical_intent: Option<&str>,
-    archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>,
+    archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>, offline_regrade: bool,
 ) -> Result<Vec<SpecDefectReview>> {
-    let Some(scenario) = &node.scenario else { return Ok(Vec::new()) };
+    // A live resume can abort before delivering the reply. Only persisted suspension
+    // receipts claim that the worker actually received it.
+    let recorded_suspensions = offline_regrade.then(|| archived.iter().filter(|review| review.basis.before_reply()).count());
+    let Some(scenario) = &node.scenario else {
+        ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching scenario");
+        return Ok(Vec::new());
+    };
     if !turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) {
+        ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching turn");
         return Ok(Vec::new());
     }
     let (db, _scratch) = open_node_effective_pre_state_backend(&tree.world, node, Some(pre))?;
@@ -68,11 +75,12 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         let prior = archived.iter().find(|r| r.ask_turn_index() == index);
         let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
             CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic => continue,
-            CausalAskAssessment::Required if node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,
+            CausalAskAssessment::Required if prior.is_none() && node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,
             // A later recognizer may understand the archived question. Keep its original
             // nonfinal reply: improvement to today's counterparty cannot authorize yesterday's write.
             CausalAskAssessment::Required | CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
                 before_reply: prior.is_some_and(|r| r.basis.before_reply()),
+                deferred: prior.is_some_and(|r| r.basis.deferred()),
                 locus: scenario.resolution,
                 authored_question: scenario.clarification_question.clone(),
             },
@@ -88,18 +96,23 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             &clarification, basis, AskReviewContext { official, bank_sha256, canonical_intent })?;
         if review.basis.before_reply() {
             review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
+            if offline_regrade && review.basis.deferred() && review.is_pending() {
+                review.adjudicate(prior, official)?;
+            }
         } else {
             review.adjudicate(prior, official)?;
         }
         let expected_reply = match &review.basis {
-            SpecDefectBasis::ExpectedClarification { .. } if !review.basis.before_reply()
-                || review.decision != super::super::rubric::spec_defect::SpecDefectDecision::Confirmed =>
+            SpecDefectBasis::ExpectedClarification { .. } if !review.basis.deferred() && (!review.basis.before_reply()
+                || review.decision != super::super::rubric::spec_defect::SpecDefectDecision::Confirmed) =>
                     Some(super::interrupts::partial_causal_reply(node)),
             _ => node.ask_reply.as_deref(),
         };
         ensure!(expected_reply == Some(clarification.as_str()), "Ask receipt differs from its reconstructed operator reply");
         reviews.push(review);
     }
+    ensure!(recorded_suspensions.is_none_or(|count| reviews.iter().filter(|review| review.basis.before_reply()).count() == count),
+        "recorded Ask suspension has no matching grounded question and operator reply");
     Ok(reviews)
 }
 
@@ -109,6 +122,9 @@ pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDef
     use portia_nursery::procedural_sql::ReviewedAskReply as R;
     reviews.iter().filter_map(|review| {
         let SpecDefectBasis::ExpectedClarification { before_reply, .. } = review.basis else { return None };
+        if review.basis.deferred() {
+            return Some((review.ask_turn_index(), R::Released));
+        }
         match review.decision {
             D::Confirmed if before_reply => Some((review.ask_turn_index(), R::Released)),
             D::NeedsReview | D::Confirmed => Some((review.ask_turn_index(), R::Withheld)),
@@ -119,7 +135,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDef
 
 /// A later hard failure always retains its original grade; its confirmed spec findings can still be exported.
 pub(in crate::nursery_cmd::scenario_tree) fn apply_reviews(verdict: NodeEvalVerdict, reviews: &[SpecDefectReview]) -> NodeEvalVerdict {
-    if !verdict.is_pass() || reviews.is_empty() { return verdict; }
+    if matches!(verdict, NodeEvalVerdict::Failed { .. }) || reviews.is_empty() { return verdict; }
+    if reviews.iter().any(SpecDefectReview::rejected_deferred_ask) {
+        return NodeEvalVerdict::Failed { failure: portia_nursery::procedural_sql::OracleFailure::MissingClarificationAsk };
+    }
+    if !verdict.is_pass() { return verdict; }
     if reviews.iter().any(SpecDefectReview::is_pending) { return NodeEvalVerdict::NeedsReview; }
     let mut codes = match verdict { NodeEvalVerdict::Cleared { codes } => codes, _ => Default::default() };
     if reviews.iter().all(|r| r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed) {

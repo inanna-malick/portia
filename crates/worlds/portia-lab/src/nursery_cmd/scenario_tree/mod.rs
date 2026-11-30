@@ -140,12 +140,13 @@ impl Default for ProceduralTreeRunConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineageContinuity {
     Unbroken,
     CheckpointRescued,
     LiveAfterAncestorRescue,
+    ConditionalAfterRejectedAsk,
     BrokenAncestor,
 }
 impl LineageContinuity {
@@ -398,6 +399,7 @@ pub(super) struct StratifiedBucketAccumulator {
     pub(super) by_task_kind: BTreeMap<String, BucketStats>,
     pub(super) by_language: BTreeMap<ScenarioLanguage, BucketStats>,
     pub(super) by_depth: BTreeMap<usize, BucketStats>,
+    pub(super) by_lineage: BTreeMap<LineageContinuity, BucketStats>,
 }
 
 impl StratifiedBucketAccumulator {
@@ -441,6 +443,7 @@ impl StratifiedBucketAccumulator {
             .entry(rec.language)
             .or_default()
             .record_receipt(rec, happy);
+        self.by_lineage.entry(rec.lineage).or_default().record_receipt(rec, happy);
         self.by_depth
             .entry(rec.depth)
             .or_default()
@@ -505,6 +508,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub by_task_kind: BTreeMap<String, BucketStats>,
     pub by_language: BTreeMap<ScenarioLanguage, BucketStats>,
     pub by_depth: BTreeMap<usize, BucketStats>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_lineage: BTreeMap<LineageContinuity, BucketStats>,
     pub episodes: Vec<ScenarioEpisodeTreeReceipt<N>>,
     pub retained_failures: Vec<F>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
