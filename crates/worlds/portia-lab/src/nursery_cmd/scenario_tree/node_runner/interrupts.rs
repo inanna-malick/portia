@@ -506,6 +506,7 @@ impl<'tree> RoomClarification<'tree> {
                     requires_clarification_ask: false,
                     ..
                 }
+                | NodeOracleSpec::PolicyHold { .. }
                 | NodeOracleSpec::OperatorVetoAbstain { .. }
                 | NodeOracleSpec::DiagnosticAbstain { .. }
                 | NodeOracleSpec::ChitchatAsk,
