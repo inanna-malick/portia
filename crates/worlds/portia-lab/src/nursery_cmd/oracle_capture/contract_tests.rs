@@ -16,8 +16,8 @@ use portia_runtime::CaptureBoundary;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
 
 #[test]
-fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
-    assert_eq!(EpistemicRuleTag::ALL.len(), 20);
+fn oracle_rule_enum_wire_serde_is_bijective_over_all_rules() {
+    assert_eq!(EpistemicRuleTag::ALL.len(), 21);
     assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
     assert_eq!(
         OracleCaptureHarvestConfig::default().seed,
