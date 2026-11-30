@@ -543,7 +543,9 @@ pub fn run_procedural_nursery_tree_sweep(
         });
     }
 
-    let happy_summary_label = if config.channel.is_subagent() {
+    let happy_summary_label = if config.self_check {
+        "Reference responses accepted %"
+    } else if config.channel.is_subagent() {
         "Fully Happy Parent Agent %"
     } else {
         "Fully Happy Colleague %"

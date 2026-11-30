@@ -133,9 +133,18 @@ pub(crate) fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> R
 }
 
 impl OperationalSqlWorld {
+    pub(crate) fn disturbance_sql(&self) -> (String, String) {
+        if self.state.disturbances.is_empty() {
+            return (String::new(), String::new());
+        }
+        causal::entity::BusinessEntity::for_world(self)
+            .map(|entity| entity.disturbance_sql(self.state.disturbances))
+            .unwrap_or_default()
+    }
+
     fn projection_sql(&self) -> (String, String, String) {
         use causal::{domains, tracers};
-        match self.state.projection {
+        let (mut ddl, mut seeds, slug) = match self.state.projection {
             DbProjectionOp::Transfer { fixture, .. } => {
                 let (ddl, rows) = fixture.setup();
                 (ddl.to_owned(), rows.to_owned(), fixture.slug().to_owned())
@@ -154,14 +163,18 @@ impl OperationalSqlWorld {
                 domains::seed_sql(self),
                 domains::domain_slug(self),
             ),
-        }
+        };
+        let (extra_ddl, extra_seed) = self.disturbance_sql();
+        ddl.push_str(&extra_ddl);
+        seeds.push_str(&extra_seed);
+        (ddl, seeds, slug)
     }
 
     /// Canonical materializer inputs with the branch axis neutralized. Raw seeds,
     /// episode slots and question wording are deliberately absent from this witness.
     pub fn calibration_baseline_sql(&self) -> (String, String) {
         let mut baseline = self.clone();
-        baseline.state.projection = self.state.projection.fold_baseline();
+        baseline.state = self.state.calibration_baseline();
         let (ddl, seeds, _) = baseline.projection_sql();
         (ddl, seeds)
     }
@@ -203,6 +216,7 @@ impl ProceduralSqlWorld {
         ensure!((operational.purpose == OperationalWorldPurpose::Transfer) == operational.transfer_dataset().is_some(),
             "external source projections are reserved for sealed transfer evaluation");
         if let Some(dataset) = operational.transfer_dataset() {
+            ensure!(operational.state.disturbances.is_empty(), "external source schemas and records must remain exact");
             ensure!(operational.seed == dataset.seed() && operational.state.operational_rows.get() == dataset.rows(),
                 "external dataset identity and anchor cardinality are fixed");
             dataset.verify()?;

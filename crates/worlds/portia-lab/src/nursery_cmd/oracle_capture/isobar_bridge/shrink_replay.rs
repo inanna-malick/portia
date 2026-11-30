@@ -7,12 +7,13 @@ use super::super::{
     procedural::{harvest_single_procedural_node, ProceduralHarvestWorkUnit},
     HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
+use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
 use super::{same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    tree::try_operational_tree, CausalWorldState, ProceduralSqlWorld, ScenarioBranchNode,
+    tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ProceduralSqlWorld, ScenarioBranchNode,
     ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
@@ -28,7 +29,9 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
     episode_indices: [usize; 2],
     channel: InteractionChannel,
     original_operational_rows: NonZeroU16,
+    original_disturbances: OperationalDisturbances,
     original_physical_rows: [usize; 2],
+    original_sizes: [SqliteSize; 2],
     fork: VerifiedObservationFork,
     arms: [ReplayArm; 2],
 }
@@ -36,7 +39,9 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
 #[derive(Serialize)]
 struct ReplayArm {
     state: CausalWorldState,
-    physical_rows: usize,
+    #[serde(flatten)]
+    size: SqliteSize,
+    restorations: AxisRestorations,
     node_id: usize,
     entry: CaptureEntry,
     beat: StoryBeat,
@@ -161,19 +166,18 @@ impl ReplayWorker<'_> {
         source: &ScenarioBranchTree,
         original: &ObservationArm,
         state: CausalWorldState,
-        original_physical_rows: usize,
+        original_size: SqliteSize,
     ) -> Result<Option<ReplayArm>> {
         let world = ProceduralSqlWorld::try_from_causal(
             source.world.partition(),
             source.world.seed(),
             state,
         )?;
-        let physical_rows = world
-            .operational_physical_rows()
-            .context("operational replay has no physical row count")?;
-        if state != original.state && physical_rows >= original_physical_rows {
-            return Ok(None);
-        }
+        let size = SqliteSize::of(&world)?;
+        let Some(restorations) = measure_reduction(original.state, state, original_size, size, |restored| {
+            let world = ProceduralSqlWorld::try_from_causal(source.world.partition(), source.world.seed(), restored)?;
+            SqliteSize::of(&world)
+        })? else { return Ok(None); };
         let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
         for displayed in source.lineage_to(original.node_id)? {
             let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
@@ -247,7 +251,8 @@ impl ReplayWorker<'_> {
         let original_failure_reproduced = same_model_failure(original, &arm);
         Ok(Some(ReplayArm {
             state: arm.state,
-            physical_rows,
+            size,
+            restorations,
             node_id: arm.node_id,
             entry: arm.entry,
             beat: story.beat,
@@ -317,18 +322,13 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             Ok(found)
         };
         let trees = [source_tree(source[0])?, source_tree(source[1])?];
-        let count = |tree: &ScenarioBranchTree| {
-            tree.world
-                .operational_physical_rows()
-                .context("source tree has no physical row count")
-        };
-        let original_physical_rows = [count(trees[0])?, count(trees[1])?];
+        let original_sizes = [SqliteSize::of(&trees[0].world)?, SqliteSize::of(&trees[1].world)?];
         let original = source.map(|a| a.state);
         let mut original_beats = None;
         let replay = |states: [CausalWorldState; 2]| -> Result<Option<[ReplayArm; 2]>> {
             let mut one = |i: usize| {
                 let arm = source[i];
-                driver.replay(trees[i], arm, states[i], original_physical_rows[i])
+                driver.replay(trees[i], arm, states[i], original_sizes[i])
             };
             let Some(left) = one(0)? else { return Ok(None) };
             let Some(right) = one(1)? else {
@@ -366,7 +366,9 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                 episode_indices: source.map(|arm| arm.episode_index),
                 channel: config.channel,
                 original_operational_rows: original[0].operational_rows,
-                original_physical_rows,
+                original_disturbances: original[0].disturbances,
+                original_physical_rows: original_sizes.map(|size| size.physical_rows),
+                original_sizes,
                 fork: result.fork,
                 arms: result.recordings,
             });

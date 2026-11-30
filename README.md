@@ -19,7 +19,7 @@ From the repository root, install the worker dependencies and build the Rust cli
 ```sh
 uv sync --locked
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo build --release -p portia-cli -p portia-lab"
-./target/release/portia-lab nursery --app sql --self-check --episodes 1
+./target/release/portia-lab nursery --app sql --act development --self-check
 ./target/release/portia-cli session open --db examples/bgp_incidents.sqlite --model 2b-base --isolate-copy
 ```
 
@@ -35,6 +35,18 @@ Use the session ID returned by `open` in the commands below. The example assumes
 For a read-only interactive session, run `./target/release/portia-cli tui --db examples/bgp_incidents.sqlite --model 2b-base --read-only`. The CLI flag `--cartridge none` selects the unpatched model.
 
 ![Terminal interface with database results and a write review](docs/assets/portia_tui_screenshot.png)
+
+## SQL scenario banks
+
+The development bank contains four three-turn workflows. The standard bank samples twelve independent SQLite worlds for each of six families, including dispatch handoffs, pallet reconciliation and billing history. Each follow-up runs against the database and conversation inherited from its parent. The score reports individual rooms and complete, unbroken world arcs. Use the signed bank with its report when comparing models or regrading a run.
+
+```sh
+./target/release/portia-lab nursery --act standard --seed 7 --save-bank-json /tmp/standard.json --bank-only
+./target/release/portia-lab nursery --load-bank-json /tmp/standard.json --self-check --out-md /tmp/reference.md
+./target/release/portia-lab nursery --load-bank-json /tmp/standard.json --model 2b-base --out-json /tmp/agent.json
+```
+
+The self-check runs the authored SQL and dialogue on SQLite. The last command runs the model. Separate `--act controls` and `--act transfer` portfolios cover clarification behavior and public Chinook and Sakila data. A saved `NeedsReview` records the question and its evidence while the agent continues. Use `--from-report-json` with the matching `--load-bank-json` to adjudicate saved evidence.
 
 ## Interactive flight microscope for coding episodes
 
@@ -59,7 +71,7 @@ The runtime pairs a weight bank with a grammar in a `SpanCartridge`. The weights
 
 ## What has been measured
 
-On the matched `220`-node Three-Act `WorldPartition::HeldOutEval` procedural SQL benchmark (`seed = 254679215116566`, `36` unseen SQLite worlds across `Early Game`, `Main Game`, and `X-Hard`, `0` SFT, `0` RL, `0` system prompt), the shipped Fisher-compiled `v3` cartridges lift `Qwen/Qwen3.5-2B-Base` (`0cc3c645...`) from `3/220` (`1.4%`) to **`61/220` (`27.7%`, $p = 6.94 \times 10^{-18}$)** and `Qwen/Qwen3.5-4B-Base` (`9cfd696f...`) from `0/220` (`0.0%`) to **`93/220` (`42.3%`, $p = 2.02 \times 10^{-28}$)**, alongside `6/220` (`2.7%`) to **`38/220` (`17.3%`)** on `Qwen/Qwen3.5-0.8B-Base` (`7220e336...` Gate-2 Round-1 cartridge; shipped `60f1c0ce...` is a subsequent `08b_r2` Gate-1 recompile): [Three-Act 220-node archive](docs/eval_data/three_act_220n/README.md) · [manifest & per-node verdicts](docs/eval_data/three_act_220n/manifest_and_per_node_verdicts.json). Earlier `8`-world (`120`/`87`-node) historical runs remain archived separately ([0.8B 8-world](docs/eval_data/0.8B_data.md) · [2B 8-world](docs/eval_data/2B_data.md) · [4B 8-world](docs/eval_data/4B_data.md)).
+On the archived `220`-node Three-Act `WorldPartition::HeldOutEval` procedural SQL benchmark (`seed = 254679215116566`, `36` unseen SQLite worlds across `Early Game`, `Main Game`, and `X-Hard`, `0` SFT, `0` RL, `0` system prompt), the shipped Fisher-compiled `v3` cartridges lift `Qwen/Qwen3.5-2B-Base` (`0cc3c645...`) from `3/220` (`1.4%`) to **`61/220` (`27.7%`, $p = 6.94 \times 10^{-18}$)** and `Qwen/Qwen3.5-4B-Base` (`9cfd696f...`) from `0/220` (`0.0%`) to **`93/220` (`42.3%`, $p = 2.02 \times 10^{-28}$)**, alongside `6/220` (`2.7%`) to **`38/220` (`17.3%`)** on `Qwen/Qwen3.5-0.8B-Base` (`7220e336...` Gate-2 Round-1 cartridge; shipped `60f1c0ce...` is a subsequent `08b_r2` Gate-1 recompile): [Three-Act 220-node archive](docs/eval_data/three_act_220n/README.md) · [manifest & per-node verdicts](docs/eval_data/three_act_220n/manifest_and_per_node_verdicts.json). Earlier `8`-world (`120`/`87`-node) historical runs remain archived separately ([0.8B 8-world](docs/eval_data/0.8B_data.md) · [2B 8-world](docs/eval_data/2B_data.md) · [4B 8-world](docs/eval_data/4B_data.md)).
 
 ## Workspace layout (22 crates)
 

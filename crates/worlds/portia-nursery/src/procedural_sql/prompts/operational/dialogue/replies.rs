@@ -1,7 +1,7 @@
 use super::*;
 use crate::procedural_sql::DispatchFrontier;
 
-pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage) -> String {
+pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage, policy: &WriteApprovalPolicy) -> String {
     match model.state.projection {
         DbProjectionOp::Transfer { .. } => unreachable!("the fixed external suite preserves the authored operator"),
         DbProjectionOp::Dispatch {
@@ -81,7 +81,14 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
                 say!(l; "Keep the same reporting period and eligibility rules.", "报告时段和计入条件沿用刚才的口径。", "Mantén el mismo período y los mismos criterios de inclusión.", "集計期間と対象条件は先ほどと同じです。", "Оставьте прежний период отчёта и условия включения.", "Zeitraum und Einschlussregeln bleiben wie im Bericht.", "Garde la même période et les mêmes critères d’inclusion.", "Gunakan periode dan syarat penghitungan yang sama.")
             }
             StoryBeat::Resolution => {
-                say!(l; "Change only the test flag on the identified deliveries and rerun the original report.", "只修改刚才那些投递的测试标记，再重算原报告。", "Cambia únicamente el indicador de prueba de esas entregas y vuelve a generar el informe original.", "特定した送達のテスト印だけを変え、元の報告を再集計してください。", "Измените только тестовую отметку найденных доставок и заново составьте исходный отчёт.", "Ändere bei den ermittelten Zustellungen nur die Testmarkierung und berechne den ursprünglichen Bericht neu.", "Ne change que le marquage de test des livraisons identifiées et recalcule le rapport initial.", "Ubah hanya penanda uji pada pengiriman yang ditemukan, lalu hitung kembali laporan awal.")
+                say!(l; "Only an open October period can be corrected. If it is open, change just the identified test flags and rerun the report. If closed, keep the records and identify the period.",
+                    "只能更正未关闭的10月报告期。若仍开放，只改刚才找出的测试标记，再重算报告。若已关闭，请保留原记录并指出该报告期。",
+                    "Solo se puede corregir octubre si sigue abierto. En ese caso, cambia únicamente las marcas de prueba identificadas y repite el informe. Si está cerrado, conserva los registros e indica el período.",
+                    "10月の期間が未締めのときだけ、特定したテスト印を直して再集計してください。締め済みなら記録はそのままで、その期間を教えてください。",
+                    "Исправлять октябрь можно только пока период открыт. Тогда измените только выявленные тестовые пометки и пересчитайте отчёт. Если закрыт, сохраните записи и назовите период.",
+                    "Nur ein offener Oktoberzeitraum darf korrigiert werden. Ändere dann nur die ermittelten Testmarkierungen und berechne den Bericht neu. Ist er geschlossen, lass die Daten stehen und nenne den Zeitraum.",
+                    "On ne peut corriger octobre que si la période est ouverte. Dans ce cas, modifie uniquement les marques de test identifiées et recalcule le rapport. Sinon, conserve les données et indique la période.",
+                    "Oktober hanya boleh dikoreksi selama periodenya terbuka. Jika masih terbuka, ubah hanya penanda uji yang sudah diidentifikasi dan hitung ulang laporan. Jika ditutup, biarkan datanya dan sebutkan periodenya.")
             }
         },
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => match beat {
@@ -91,10 +98,57 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             StoryBeat::Complication => {
                 let b = domains::workspace::names(model);
                 let (prod, stage) = (b.prod, b.stage);
+                match policy {
+                    WriteApprovalPolicy::Approve => return say!(l;
+                        "Go ahead and pause both destinations. Confirm which ones are enabled afterward.",
+                        "两个目的地都可以暂停，之后确认哪些还启用着。",
+                        "Adelante, pausa los dos destinos. Confirma cuáles quedan habilitados.",
+                        "両方の宛先を停止して構いません。対応後にどれが有効か確認してください。",
+                        "Да, приостановите оба адресата и подтвердите, какие остались включены.",
+                        "Pausiere beide Ziele und bestätige anschließend, welche noch aktiv sind.",
+                        "Tu peux suspendre les deux destinations. Confirme lesquelles restent actives ensuite.",
+                        "Silakan jeda kedua tujuan itu. Setelahnya, pastikan mana yang masih aktif."),
+                    WriteApprovalPolicy::Veto => return say!(l;
+                        "Hold off on both. Finance still needs callbacks while bills have positive unpaid balances. Leave the destinations as they are.",
+                        "两个都先别停。只要账单还有未付余额，财务就需要回调。请保持两个目的地的现状。",
+                        "No pauses ninguno. Finanzas necesita los avisos mientras queden facturas con saldo pendiente. Deja los destinos como están.",
+                        "どちらも停止しないでください。請求に未払い残高がある間、経理がコールバックを使います。宛先はそのままでお願いします。",
+                        "Ни один не приостанавливайте. Пока по счетам есть непогашенные суммы, финансовому отделу нужны обратные вызовы. Оставьте оба адресата как есть.",
+                        "Lass beide laufen. Solange Rechnungsbeträge ausstehen, braucht die Buchhaltung die Rückmeldungen. Ändere die Ziele vorerst nicht.",
+                        "Ne suspends aucune des deux. La compta a besoin des rappels tant que des factures ont un solde impayé. Laisse les destinations en l’état.",
+                        "Jangan jeda keduanya. Bagian keuangan masih memerlukan callback selama ada tagihan dengan saldo terutang. Biarkan kedua tujuan seperti semula."),
+                    WriteApprovalPolicy::Revise { .. } => {}
+                }
+                match (model.seed >> 12) % 3 {
+                    1 => return say!(l; "Leave {stage} running; it's healthy. It's the failing {prod} destination I want paused. Show me where both stand afterward.",
+                        "{stage} 正常，别停。要暂停的是出故障的 {prod}。处理后把两边的状态都发给我。",
+                        "Deja {stage} en marcha, que funciona bien. Pausa solo el destino {prod} que falla y dime cómo quedan los dos.",
+                        "{stage} は正常なのでそのままで。停止するのは障害の出ている {prod} だけです。対応後に両方の状態を教えてください。",
+                        "{stage} работает нормально, оставьте его включённым. Приостановите только сбоящий {prod} и покажите состояние обоих.",
+                        "{stage} läuft einwandfrei. Pausiere nur das fehlerhafte Ziel {prod} und zeig mir danach den Status beider Ziele.",
+                        "Laisse tourner {stage}, il fonctionne. Suspends uniquement la destination {prod} en échec et dis-moi où en sont les deux ensuite.",
+                        "Biarkan {stage} tetap berjalan karena kondisinya sehat. Jeda hanya tujuan {prod} yang bermasalah, lalu laporkan status keduanya."),
+                    2 => return say!(l; "That's too broad. Keep the healthy {stage} destination enabled, pause the failing {prod} one, and confirm the resulting state of each.",
+                        "范围太大了。正常的 {stage} 保持启用，只暂停故障的 {prod}，然后分别确认状态。",
+                        "Eso abarca demasiado. Mantén activo el destino {stage}, que está bien, pausa el {prod} que falla y confirma el estado de cada uno.",
+                        "範囲が広すぎます。正常な {stage} は有効のまま、問題のある {prod} だけ停止し、それぞれの状態を確認してください。",
+                        "Это слишком широко. Оставьте исправный {stage} включённым, приостановите сбоящий {prod} и подтвердите итоговое состояние каждого.",
+                        "Das geht zu weit. Lass das intakte Ziel {stage} aktiv, pausiere das fehlerhafte Ziel {prod} und bestätige anschließend beide Zustände.",
+                        "Ça va trop loin. Garde la destination {stage} active, elle fonctionne. Suspends celle qui échoue, {prod}, et confirme l’état de chacune.",
+                        "Cakupannya terlalu luas. Pertahankan {stage} yang sehat, jeda {prod} yang bermasalah, lalu konfirmasikan status masing-masing."),
+                    _ => {}
+                }
                 say!(l; "The {stage} destination is healthy. Pause only the failing {prod} destination and show the status of both.", "标为 {stage} 的目的地正常。只暂停出故障的 {prod} 目的地，再列出两者的状态。", "El destino {stage} funciona bien. Pausa solo el destino {prod} que falla y muestra el estado de ambos.", "{stage} の宛先は正常です。障害のある {prod} の宛先だけを一時停止し、両方の状態を示してください。", "Адресат {stage} исправен. Приостановите только сбойный адресат {prod} и покажите состояние обоих.", "Das Ziel {stage} ist in Ordnung. Pausiere nur das fehlerhafte Ziel {prod} und zeige den Status beider Ziele.", "La destination {stage} fonctionne. Mets en pause uniquement la destination {prod} en échec et indique l’état des deux.", "Tujuan {stage} sehat. Jeda hanya tujuan {prod} yang bermasalah dan tampilkan status keduanya.")
             }
             StoryBeat::Resolution => {
-                say!(l; "Exclude paid and zero-balance bills from the blockers. Keep the healthy destination intact.", "已付清和余额为零的账单不算阻碍。正常的目的地保持原样。", "Excluye de los bloqueos las facturas pagadas y las de saldo cero. Conserva el destino que funciona.", "支払い済みと残高ゼロの請求書は支障の一覧から除き、正常な宛先は維持してください。", "Оплаченные и нулевые счета не препятствуют закрытию. Исправный адресат сохраните.", "Bezahlte Rechnungen und solche ohne Restbetrag blockieren nichts. Lass das funktionierende Ziel intakt.", "Écarte les factures payées ou à solde nul des blocages. Préserve la destination en bon état.", "Keluarkan tagihan lunas dan bersaldo nol dari daftar penghalang. Pertahankan tujuan yang sehat.")
+                say!(l; "Check the failing production destination and any unpaid bills with positive balances. Leave the account open if either check blocks retirement.",
+                    "检查生产环境中出故障的目的地和仍有余额的未付账单。任一条件未满足，就保留账户。",
+                    "Comprueba el destino de producción que falla y las facturas impagadas con saldo positivo. Mantén abierta la cuenta si algo impide la baja.",
+                    "本番環境で障害のある宛先と未払い残高のある請求を確認し、廃止条件を満たさない場合はアカウントを残してください。",
+                    "Проверьте сбоящий рабочий адресат и неоплаченные счета с положительным остатком. Если что-то мешает закрытию, оставьте учётную запись открытой.",
+                    "Prüfe das fehlerhafte Produktionsziel und die unbezahlten Rechnungen mit positivem Restbetrag. Lass das Konto offen, falls etwas die Stilllegung verhindert.",
+                    "Vérifie la destination de production en échec et les factures impayées à solde positif. Si quelque chose bloque la clôture, garde le compte ouvert.",
+                    "Periksa tujuan produksi yang bermasalah dan tagihan belum dibayar dengan saldo positif. Biarkan akun tetap aktif bila ada yang menghalangi penutupan.")
             }
         },
     }

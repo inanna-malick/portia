@@ -1,5 +1,5 @@
 use super::*;
-use crate::procedural_sql::schema::causal::domains::rollup::names;
+use crate::procedural_sql::{qi, schema::causal::{domains::rollup::names, entity::BusinessEntity}};
 
 pub(super) fn node(
     w: &OperationalSqlWorld,
@@ -18,8 +18,8 @@ pub(super) fn node(
     let good = b.accepted;
     let cancel = b.cancelled;
     let synthetic = b.test;
-    let group = b.category;
-    let noun = b.noun;
+    let group = b.report.group_noun();
+    let noun = b.report.entity_noun();
     let filter = format!("({i}.{stamp}>='2026-10-01T07:00:00Z' AND {i}.{stamp}<'2026-11-01T07:00:00Z') AND {i}.{qa}=0 AND {i}.{voided} IS NULL AND COALESCE({i}.{status},'')<>'{cancel}' AND EXISTS (SELECT 1 FROM {a} WHERE {a}.{iid}={i}.{iid} AND {a}.{outcome}='{good}')");
     let avg = format!(
         "SELECT {g}.{label},AVG({i}.{mins}) FROM {i} JOIN {g} ON {g}.{gid}={i}.{gid} WHERE {filter} GROUP BY {g}.{gid},{g}.{label} ORDER BY {g}.{label};"
@@ -58,8 +58,38 @@ pub(super) fn node(
     let (request,reply,oracle)=match beat{
         StoryBeat::Opening=>(format!("Give me the October 2026 Los Angeles mean latency in minutes for {noun} by {group}, counting each confirmed delivery once and excluding voids, cancellations and rows already flagged as tests."),
             "Use local calendar month, count unique deliveries, and keep rows where no exception was recorded.".to_owned(),read(avg,&[g,i,a])),
-        StoryBeat::Complication=>(format!("For the {group} with the highest mean in that report, list the still-included test-source deliveries, their latency in minutes and their source."),
-            "Keep the same reporting window and eligibility rules.".to_owned(),read(incidents,&[g,i,a,s])),
+        StoryBeat::Complication => {
+            let mut request = format!("For the {group} with the highest mean in that report, list the still-included test-source deliveries, their latency in minutes and their source.");
+            let readback = if w.state.disturbances.linked_history {
+                let entity = BusinessEntity::for_world(w).expect("rollup has a transit group");
+                let history = entity.history_name();
+                let h = qi(&history);
+                let minute = qi(&entity.history_minute_name());
+                let slot = qi(&entity.facet_name());
+                let mut join = format!("h.{gid}={i}.{gid}");
+                request.push_str(&format!(" For each listed delivery, also report how many transit audits its {group} has on record, so we know which groups still need a first inspection."));
+                if w.state.disturbances.nullable_facet {
+                    request.push_str(" If the group has a scheduled inspection, count only audits before that appointment.");
+                    join.push_str(&format!(" AND ({g}.{slot} IS NULL OR h.{minute}<{g}.{slot})"));
+                }
+                // Keep deliveries with zero qualifying inspections in the report. Joining the
+                // two ledgers before aggregating without a group key would repeat each delivery.
+                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT(h.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} h ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
+                // Move the same inspection records to the peer entity. The ledger's
+                // global row count and its timestamps are unchanged by this intervention.
+                turn.mutants.push(mutant(PredicateBoundary::MissingLineage,
+                    format!("UPDATE {h} SET {gid}={k}+1 WHERE {gid}={k};")));
+                if w.state.disturbances.nullable_facet {
+                    // A future entry at the exact appointment is outside the requested half-open window.
+                    turn.mutants.push(mutant(PredicateBoundary::WindowBoundary,
+                        format!("INSERT INTO {h} ({gid},{minute}) SELECT {gid},{slot} FROM {g} WHERE {slot} IS NOT NULL;")));
+                }
+                read(audited, &[g,i,a,s,&history])
+            } else {
+                read(incidents, &[g,i,a,s])
+            };
+            (request, "Keep the same reporting window and eligibility rules.".to_owned(), readback)
+        }
         StoryBeat::Resolution=>{
             let [period, month, _, _, closed] = b.period;
             let target = format!("({claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}')) AND {filter}");

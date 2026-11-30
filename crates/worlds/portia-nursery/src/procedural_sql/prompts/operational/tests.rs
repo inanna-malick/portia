@@ -66,18 +66,58 @@ fn operational_node(world: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBran
 }
 
 #[test]
+fn observed_dispatch_handoff_commissions_only_the_callback_count() {
+    use crate::procedural_sql::NodeOracleSpec;
+    use InteractionChannel::{HumanColleague, SubagentIpc};
+    use OperationalPromptFlavor::Plain;
+    let observations = [
+        "Our earlier check found a missed departure at ",
+        "上次核查发现有班次漏发。",
+        "En la revisión anterior detectamos una salida perdida.",
+        "先ほどの確認で、出発できなかった便が見つかりました。",
+        "Предыдущая проверка выявила пропущенный рейс.",
+        "Bei der letzten Prüfung ist eine ausgefallene Fahrt aufgefallen.",
+        "Le contrôle précédent a relevé un départ manqué.",
+        "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.",
+    ];
+    for frontier in [DispatchFrontier::ShiftComplete, DispatchFrontier::IngestLagging] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Dispatch { frontier, observed_miss: true },
+            disturbances: Default::default(),
+            operational_rows: 25.try_into().unwrap(),
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
+        let node = operational_node(&world, StoryBeat::Resolution);
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("closing handoff requires a read") };
+        assert!(reference_sql.contains("COUNT(DISTINCT"));
+        for lang in ScenarioLanguage::ALL {
+            for channel in [HumanColleague, SubagentIpc] {
+                let prompt = render_operational_request(&world, &node, channel, lang, Plain).unwrap().user_prompt;
+                let observation = if channel == SubagentIpc { "The earlier check found a missed departure." } else { observations[lang.index()] };
+                assert!(prompt.starts_with(observation), "{channel:?} {lang:?}: {prompt}");
+                assert!(prompt.ends_with(['?', '？']), "{prompt}");
+                if channel == SubagentIpc || lang == ScenarioLanguage::English {
+                    assert!(prompt.contains("need a callback"), "{prompt}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn operational_twins_preserve_every_contract_across_languages_and_projection_branches() {
     use InteractionChannel::{HumanColleague, SubagentIpc};
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
 
-    for partition in WorldPartition::ALL {
+    for (partition, seed) in WorldPartition::ALL.into_iter().flat_map(|p| [841, 1097, 1353].map(|seed| (p, seed))) {
         let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             };
-            let world = ProceduralSqlWorld::from_causal(partition, 841, state);
+            let world = ProceduralSqlWorld::from_causal(partition, seed, state);
             let inventory = world.identifier_inventory().all_identifiers_lower();
             for beat in StoryBeat::ALL {
                 let node = operational_node(&world, beat);
@@ -175,6 +215,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
         WorldPartition::CalibrationTrain,
         841,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
@@ -235,6 +276,7 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
             WorldPartition::CalibrationTrain,
             841,
             CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             },
@@ -382,6 +424,78 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                 assert_eq!(control, ScenarioControl::HumanIntentChoice);
                 assert_eq!(node.canonical_spec.as_ref().unwrap(), &node.user_prompt);
             }
+        }
+    }
+}
+
+#[test]
+fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
+    use crate::procedural_sql::{build_three_act_eval_portfolio, WriteApprovalPolicy};
+    use std::collections::HashMap;
+    let bank = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
+    assert_eq!(bank.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 216);
+    let mut surfaces = HashMap::<_, BTreeSet<String>>::new();
+    let mut revisions = BTreeSet::new();
+    for tree in bank {
+        let family = match tree.world.operational().unwrap().state.projection {
+            DbProjectionOp::Dispatch { .. } => "dispatch",
+            DbProjectionOp::Receiving { .. } => "receiving",
+            DbProjectionOp::Billing { .. } => "billing",
+            DbProjectionOp::Cohort { .. } => "jobs",
+            DbProjectionOp::CohortRollup { .. } => "audience",
+            DbProjectionOp::Rollup { .. } => "rollup",
+            DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => "workspace",
+            _ => continue,
+        };
+        for node in &tree.nodes {
+            for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+                let prompt = render_operational_request(&tree.world, node, channel, ScenarioLanguage::English, OperationalPromptFlavor::Plain).unwrap();
+                assert_eq!(Some(&prompt.canonical_spec), node.canonical_spec.as_ref());
+                if channel == tree.channel && node.language() == ScenarioLanguage::English {
+                    assert_eq!(prompt.user_prompt, node.user_prompt);
+                }
+                let normalized = prompt.user_prompt.chars().filter(|c| !c.is_ascii_digit()).collect();
+                surfaces.entry((family, node.scenario.as_ref().unwrap().beat, channel.is_subagent())).or_default().insert(normalized);
+            }
+            if let WriteApprovalPolicy::Revise { operator_note, .. } = &node.operator_policy {
+                revisions.insert(operator_note.clone());
+            }
+        }
+    }
+    assert_eq!(surfaces.len(), 42);
+    for (case, variants) in surfaces {
+        assert!(variants.len() >= 2, "{case:?} reused a single request");
+    }
+    assert!(revisions.len() >= 2);
+}
+
+#[test]
+fn rollup_report_selects_its_physical_minutes_and_localized_entity() {
+    use crate::procedural_sql::NodeOracleSpec;
+    use ScenarioLanguage::*;
+    for partition in WorldPartition::ALL {
+        let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
+            projection: DbProjectionOp::Rollup { retry_fanout: false },
+            operational_rows: 25.try_into().unwrap(),
+            disturbances: Default::default(),
+        });
+        let node = operational_node(&world, StoryBeat::Opening);
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("expected October report") };
+        let parcel = partition == WorldPartition::CalibrationTrain;
+        let (measure, group) = if parcel {
+            ("AVG(parcel_transits.transit_minutes)", "carrier_lanes.lane_name")
+        } else {
+            ("AVG(callback_deliveries.delivery_minutes)", "message_routes.route_tag")
+        };
+        assert!(reference_sql.contains(measure) && reference_sql.contains(group));
+        for (lang, parcel_words, callback_words) in [
+            (English, "parcel", "callback"), (Chinese, "包裹", "回调"),
+            (Spanish, "paquetes", "notificaciones de retorno"), (Japanese, "荷物", "コールバック"),
+            (Russian, "посылок", "обратных вызовов"), (German, "Pakete", "Callbacks"),
+            (French, "colis", "rappels"), (Indonesian, "paket", "callback"),
+        ] {
+            let prompt = render_operational_request(&world, &node, InteractionChannel::HumanColleague, lang, OperationalPromptFlavor::Plain).unwrap();
+            assert!(prompt.user_prompt.contains(if parcel { parcel_words } else { callback_words }), "{lang:?}: {}", prompt.user_prompt);
         }
     }
 }

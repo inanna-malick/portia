@@ -112,3 +112,28 @@ pub(super) fn audience(
         }
     }
 }
+
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+    if (model.seed >> 8) % 2 == 0 { return None }
+    match model.state.projection {
+        DbProjectionOp::Cohort { .. } => {
+            let b = domains::jobs::names(model);
+            let (noun, batch, scope) = (b.noun, b.batch, b.scope);
+            Some(match beat {
+                StoryBeat::Opening => format!("Looking at {batch} {scope}, how many {noun}s are finished? I'd like the mean runtime in seconds for those finished ones."),
+                StoryBeat::Complication => format!("And if we include every launch in the {batch}, even the ones still in progress, what does the eventual average runtime come to in seconds?"),
+                StoryBeat::Resolution => format!("Our target is a mean of 120 seconds. Does the entire {batch} come in at or below that?"),
+            })
+        }
+        DbProjectionOp::CohortRollup { .. } => {
+            let b = domains::audience::names(model);
+            let (noun, campaign, scope) = (b.noun, b.campaign, b.scope);
+            Some(match beat {
+                StoryBeat::Opening => format!("Could I get the daily reach for {campaign} {scope}? Count distinct {noun} separately for October 30 and 31."),
+                StoryBeat::Complication => format!("Now take both days together. How many distinct {noun} did we reach, counting someone who came back just once?"),
+                StoryBeat::Resolution => format!("Would it be accurate to say that {campaign} reached at least 100 different {noun} over the two days?"),
+            })
+        }
+        _ => None,
+    }
+}

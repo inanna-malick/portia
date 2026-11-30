@@ -127,6 +127,7 @@ mod tests {
                     partition,
                     77,
                     CausalWorldState {
+                        disturbances: Default::default(),
                         projection,
                         operational_rows: 160u16.try_into()?,
                     },

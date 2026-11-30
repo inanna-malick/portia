@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 from .capture import _fit_sibling_pair_indices
+from .router import _orient_fit_indices, physical_orient_fit_rows
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -100,30 +101,6 @@ def split_into_spherical_subcones(
         if worst_cos >= min_internal_cos or k == max_subcones:
             return clusters
     return [X]
-
-
-def _orient_fit_indices(meta, traj_ids, fit_trajs):
-    return {
-        ob["obligation_id"]: [
-            i for i in ob["positive_prompt_indices"]
-            if fit_trajs is None or traj_ids[i] in fit_trajs
-        ]
-        for ob in meta.get("obligations", []) if ob["bank_name"] == "OrientTrunk"
-    }
-
-
-def physical_orient_fit_rows(meta, world_ids, fit_worlds):
-    """Expand retained canonical cursors to the observed rows on each source trajectory."""
-    canonical = _orient_fit_indices(meta, world_ids, fit_worlds)
-    if "oracle_decisions" not in meta:
-        return canonical
-    allowed = {rule: set(rows) for rule, rows in canonical.items()}
-    physical = {rule: [] for rule in canonical}
-    for decision in meta["oracle_decisions"]:
-        rule = decision["rule"]
-        if decision["positive_router_row"] in allowed.get(rule, ()):
-            physical[rule].append(decision["router_row"])
-    return physical
 
 
 def _residual_scales(width_scale, r_med, r_aux_med):

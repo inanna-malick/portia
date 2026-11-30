@@ -59,8 +59,7 @@ pub fn apply_operational_node_overlay(
         ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
             "the sealed external suite has a fixed English commissioning surface");
         node.user_prompt = node.canonical_spec.clone().context("missing external commission")?;
-        node.session.channel = channel;
-        node.session.actor.language = lang;
+        set_surface_channel(node, channel, lang);
         return Ok(());
     }
     if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
@@ -77,7 +76,7 @@ pub fn apply_operational_node_overlay(
         .scenario
         .as_ref()
         .context("operational scenario missing")?;
-    let reply = replies::answer(model, turn.beat, lang);
+    let reply = replies::answer(model, turn.beat, lang, &node.operator_policy);
     let clarify = if turn.resolution == ResolutionLocus::DbSettled {
         None
     } else {

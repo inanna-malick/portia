@@ -214,6 +214,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let arms = [false, true].map(|observed_miss| CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Dispatch {
             frontier: DispatchFrontier::ShiftComplete,
             observed_miss,
@@ -302,6 +303,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         model_mode: Some(Mode::Ask),
         observed_choice: super::super::harvester::evidence::ObservedRouterChoice::Mode(Mode::Ask),
         state: CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
                 observed_miss: true,

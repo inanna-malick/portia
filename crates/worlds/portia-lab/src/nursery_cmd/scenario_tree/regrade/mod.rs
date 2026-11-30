@@ -357,7 +357,9 @@ pub fn regrade_report_with_bank(
     report.by_depth = buckets.by_depth;
     report.retained_failures = new_failures;
 
-    let happy_summary_label = if report.channel.is_subagent() {
+    let happy_summary_label = if report.self_check {
+        "Reference responses accepted %"
+    } else if report.channel.is_subagent() {
         "Fully Happy Parent Agent %"
     } else {
         "Fully Happy Colleague %"

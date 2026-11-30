@@ -105,7 +105,7 @@ impl CaptureTrajectory {
                     tree.world.partition(),
                     tree.world.seed(),
                     tree.channel,
-                    tree.world.causal_state().copied().map(|w| w.operational_rows),
+                    state.calibration_baseline(),
                     nominated.family,
                     turn.arc,
                     turn.beat,
@@ -410,7 +410,9 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 pairs.attempted_pairs += 1;
                 coverage.attempted += 1;
                 let trajectories = [left.trajectory_id.clone(), right.trajectory_id.clone()];
-                let result = if !left.state.projection.differs_on_one_axis(right.state.projection) {
+                let result = if left.state.calibration_baseline() != right.state.calibration_baseline()
+                    || !left.state.projection.differs_on_one_axis(right.state.projection)
+                {
                     Err(isobar_bridge::ForkRejection::NonSingleAxis)
                 } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
                     &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {

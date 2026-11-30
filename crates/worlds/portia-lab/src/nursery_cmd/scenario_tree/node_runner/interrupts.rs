@@ -529,7 +529,7 @@ impl<'tree> RoomClarification<'tree> {
 mod tests {
     use super::*;
     use portia_core::SessionInterruptReply::{ApproveWrite, VetoWrite};
-    use portia_nursery::procedural_sql::build_three_act_eval_portfolio;
+    use portia_nursery::procedural_sql::{BranchTreeConfig, CalibrationExercise, WorldPartition};
 
     #[test]
     fn operational_greeting_yields_without_resume_or_database_observation() {
@@ -545,11 +545,26 @@ mod tests {
 
     #[test]
     fn revise_guard_routes_errors_and_rejects_the_unrevised_effect() {
-        let mut node = build_three_act_eval_portfolio(7, None)
+        let tree = BranchTreeConfig {
+            partition: WorldPartition::CalibrationTrain,
+            seed: 7,
+            ..Default::default()
+        }
+        .materialize();
+        let mut node = tree
+            .nodes
             .into_iter()
-            .flat_map(|tree| tree.nodes)
-            .find(|node| matches!(node.operator_policy, WriteApprovalPolicy::Revise { .. }))
-            .expect("Revise fixture");
+            .find(|node| {
+                node.scenario
+                    .as_ref()
+                    .and_then(|turn| turn.calibration_exercise)
+                    == Some(CalibrationExercise::Revise)
+            })
+            .expect("operational revision exercise");
+        assert!(matches!(
+            node.operator_policy,
+            WriteApprovalPolicy::Revise { .. }
+        ));
         let initial = "UPDATE t SET amount = 69 WHERE id = 1;";
         let revised = "UPDATE t SET amount = 83 WHERE id = 1;";
         let NodeOracleSpec::CommitWrite {

@@ -1,4 +1,5 @@
 //! Certify the observation that first separates two recorded calibration histories.
+mod physical_size;
 mod shrink_replay;
 pub(in crate::nursery_cmd) use shrink_replay::{shrink_captured_pairs, ShrunkPairWitness};
 
