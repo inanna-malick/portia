@@ -457,10 +457,11 @@ impl<'a> SessionEpistemicLedger<'a> {
     pub(in crate::procedural_sql::oracle) fn last_current_task_read_relation(
         &self,
     ) -> Option<&TypedRelation> {
-        self.current_reads
-            .get(self.cursor?)
-            .filter(|r| r.still_unmutated)
-            .map(|r| &r.page.relation)
+        self.current_cursor().map(|r| &r.page.relation)
+    }
+
+    pub(super) fn current_cursor(&self) -> Option<&SessionReadReceipt<'_>> {
+        self.current_reads.get(self.cursor?).filter(|r| r.still_unmutated)
     }
 }
 

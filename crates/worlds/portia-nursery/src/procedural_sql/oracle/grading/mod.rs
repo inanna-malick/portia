@@ -483,23 +483,19 @@ fn grade(
     };
 
     check.and(match &node.oracle {
-        NodeOracleSpec::ReadQuery {
-            reference_sql,
-            ordered,
-            required_tables,
-        } => grade_read_query(
-            world,
-            node,
-            &db,
-            &candidate,
-            &schemas,
-            &ledger,
-            last,
-            is_trace,
-            reference_sql,
-            *ordered,
-            required_tables,
-        ),
+        NodeOracleSpec::ReadQuery { reference_sql, ordered, required_tables } => {
+            if let Some(turn) = &node.scenario {
+                let ObservedTurnStep::Result { payload, row_source } = last else {
+                    return Err(F::InvalidCompletion);
+                };
+                let cursor = ledger.current_cursor().ok_or(F::MissingTableRead)?;
+                kripke::fiber::check(&candidate, turn, cursor, (payload, *row_source),
+                    recorded.is_some(), reference_sql, *ordered)
+            } else {
+                grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
+                    is_trace, reference_sql, *ordered, required_tables)
+            }
+        }
         NodeOracleSpec::CommitWrite {
             committed_sql,
             verify_read_sql,
