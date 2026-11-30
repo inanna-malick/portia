@@ -331,15 +331,46 @@ const FRESH_SHA: &str = "5f07283284882b91ddcd726d43e543bdcd6b67bcc22183ee6b0b25b
 
 #[test]
 fn v4_blind_ask_qualification_replays_both_frozen_panels() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("ask_qualification_v4.json"))?;
+    ensure!(
+        manifest["request_contract_sha256"] == super::spec_defect::public_ask_contract_digest()?
+    );
+    let mut qualified = true;
+    let mut questions = BTreeSet::new();
     for panel in ["regressions", "fresh"] {
         let (contents, sha) = panel_cases(panel)?;
-        replay_panel(
-            &Path::new(FIXTURE).join("v4").join(panel),
-            &contents,
-            &sha,
-            false,
-        )?;
+        let fixture = Path::new(FIXTURE).join("v4").join(panel);
+        replay_panel(&fixture, &contents, &sha, false)?;
+        let signed = &manifest["panels"][panel];
+        let trials = fs::read(fixture.join("trials.json"))?;
+        ensure!(
+            signed["cases_sha256"] == sha
+                && signed["trials_sha256"] == format!("{:x}", Sha256::digest(&trials))
+        );
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.join("score.json"))?)?;
+        for key in [
+            "accepted_valid",
+            "rejected_invalid",
+            "transport_errors",
+            "invalid_findings",
+        ] {
+            ensure!(
+                signed[key] == result[key],
+                "qualification receipt changed {key} in {panel}"
+            );
+        }
+        qualified &= result["qualified"] == true;
+        for id in frozen_cases(&contents, &sha)?.keys() {
+            ensure!(
+                questions.insert(id.clone()),
+                "duplicate candidate across the regression and fresh panels"
+            );
+        }
     }
+    ensure!(qualified == super::spec_defect::public_ask_qualified());
     Ok(())
 }
 

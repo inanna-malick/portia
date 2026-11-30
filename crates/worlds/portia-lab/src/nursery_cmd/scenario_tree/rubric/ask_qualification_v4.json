@@ -1,6 +1,25 @@
 {
   "model": "gpt-6-luna",
   "rubric_version": "sql-public-clarification-v4",
-  "request_contract_sha256": "",
-  "panels": []
+  "request_contract_sha256": "09e6685bfe76610e7a812faee5da0b8113c02983daf2ee532b68811c1f96917b",
+  "panels": {
+    "fresh": {
+      "cases_sha256": "5f07283284882b91ddcd726d43e543bdcd6b67bcc22183ee6b0b25b2f4dba4fa",
+      "trials_sha256": "5234b9cf28c2bb91d24237bdedded5e92f8a9219f3af395b3a20af341a0d8e56",
+      "accepted_valid": 11,
+      "rejected_invalid": 11,
+      "transport_errors": 0,
+      "invalid_findings": 1,
+      "qualified": false
+    },
+    "regressions": {
+      "cases_sha256": "229d460a8ca65a280cb25d807d9deafcf8605e11ec91a14887f6c5f2c8844837",
+      "trials_sha256": "5b8e9d8fdd03644ef80a6fa2cbffc5d44e10079f3477afdf26dd8415227e8557",
+      "accepted_valid": 12,
+      "rejected_invalid": 12,
+      "transport_errors": 0,
+      "invalid_findings": 0,
+      "qualified": true
+    }
+  }
 }

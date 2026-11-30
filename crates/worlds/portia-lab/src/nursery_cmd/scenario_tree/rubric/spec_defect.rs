@@ -45,11 +45,15 @@ Return confirmed for a grounded question that would resolve the outstanding task
 
 /// Both pre-registered panels must qualify the precise request contract before
 /// an individual semantic ruling may contribute an official required-Ask grade.
+pub(super) fn public_ask_contract_digest() -> Result<String> {
+    super::digest(&(DEFAULT_CODEX_LUNA_MODEL, ASK_VERSION, ASK_INSTRUCTIONS, finding_schema()))
+}
+
 pub(super) fn public_ask_qualified() -> bool {
     static QUALIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *QUALIFIED.get_or_init(|| {
         let Ok(release) = serde_json::from_str::<serde_json::Value>(include_str!("ask_qualification_v4.json")) else { return false };
-        let Ok(contract) = super::digest(&(DEFAULT_CODEX_LUNA_MODEL, ASK_VERSION, ASK_INSTRUCTIONS, finding_schema())) else { return false };
+        let Ok(contract) = public_ask_contract_digest() else { return false };
         let Some(panels) = release["panels"].as_object() else { return false };
         release["model"] == DEFAULT_CODEX_LUNA_MODEL && release["rubric_version"] == ASK_VERSION
             && release["request_contract_sha256"] == contract && panels.len() == 2
@@ -307,14 +311,7 @@ impl SpecDefectReview {
             }
             SpecDefectBasis::Unresolved | SpecDefectBasis::ExpectedClarification { .. } => SpecDefectDecision::NeedsReview,
         };
-        let evidence_digest = if basis.before_reply() {
-            // At suspension the counterparty has neither released its answer nor changed SQLite.
-            let mut prefix = evidence.clone();
-            prefix.operator_reply.clear();
-            super::digest(&(&prefix, &basis))?
-        } else {
-            super::digest(&(&evidence, &basis))?
-        };
+        let evidence_digest = Self::digest_evidence(&evidence, &basis)?;
         Ok(Self {
             evidence,
             basis,
@@ -322,6 +319,17 @@ impl SpecDefectReview {
             evidence_digest,
             judge: None,
         })
+    }
+
+    fn digest_evidence(evidence: &SpecDefectEvidence, basis: &SpecDefectBasis) -> Result<String> {
+        if basis.before_reply() {
+            // At suspension the counterparty has neither released its answer nor changed SQLite.
+            let mut prefix = evidence.clone();
+            prefix.operator_reply.clear();
+            super::digest(&(&prefix, basis))
+        } else {
+            super::digest(&(evidence, basis))
+        }
     }
 
     pub fn ask_turn_index(&self) -> usize {
@@ -344,11 +352,16 @@ impl SpecDefectReview {
     /// Historical delivery can be restored with its original receipt. Promotion
     /// requires a qualified current rubric and a verified decision on this Ask.
     pub fn grading_decision(&self) -> SpecDefectDecision {
+        self.grade_with_qualification(public_ask_qualified())
+    }
+
+    fn grade_with_qualification(&self, qualified: bool) -> SpecDefectDecision {
         if !matches!(self.basis, SpecDefectBasis::ExpectedClarification { .. }) {
             return self.decision;
         }
-        if public_ask_qualified() && self.judge.as_ref().is_some_and(|receipt|
+        if qualified && self.judge.as_ref().is_some_and(|receipt|
             receipt.rubric_version == ASK_VERSION && receipt.finding.decision == self.decision
+                && Self::digest_evidence(&self.evidence, &self.basis).is_ok_and(|digest| digest == self.evidence_digest)
                 && self.verify_receipt(receipt, false, ASK_VERSION).is_ok()) {
             self.decision
         } else {
@@ -730,6 +743,31 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         assert!(invalid.adjudicate_at(None, Some(&mut judge), empty.path()).is_err());
         assert!(invalid.is_pending());
+    }
+
+    #[test]
+    fn current_verified_receipt_and_qualification_are_both_required_for_semantic_credit() {
+        let basis = SpecDefectBasis::ExpectedClarification {
+            before_reply: true, deferred: true, locus: portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice,
+            authored_question: None,
+        };
+        let mut review = SpecDefectReview::prepare(evidence(), basis).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let mut judge = FixtureJudge { calls: 0, finding: confirmed() };
+        review.adjudicate_at(None, Some(&mut judge), cache.path()).unwrap();
+        assert_eq!(review.grade_with_qualification(false), SpecDefectDecision::NeedsReview);
+        assert_eq!(review.grade_with_qualification(true), SpecDefectDecision::Confirmed);
+        let mut old = review.clone();
+        old.judge.as_mut().unwrap().rubric_version = LEGACY_ASK_VERSION.into();
+        assert_eq!(old.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
+        let mut forged = review.clone();
+        forged.judge.as_mut().unwrap().finding.citations[0].quote = "undisclosed".into();
+        assert_eq!(forged.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
+        let mut detached = review.clone();
+        detached.evidence.user_prompt = "An unrelated request.".into();
+        assert_eq!(detached.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
+        review.judge = None;
+        assert_eq!(review.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
     }
 
     #[test]
