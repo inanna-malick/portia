@@ -3,11 +3,12 @@ use crate::procedural_sql::{
     DbProjectionOp, DispatchFrontier, OperationalSqlWorld, ReceiptEvidence, WorldPartition,
 };
 
+mod certificate;
+pub(crate) use certificate::verify_witnesses;
 mod dispatch;
 mod receiving;
 #[cfg(test)]
 mod tests;
-
 
 /// Names and dimensions used by both schema and story lowering. '$' introduces a
 /// physical identifier in these static templates, never a value from the user.

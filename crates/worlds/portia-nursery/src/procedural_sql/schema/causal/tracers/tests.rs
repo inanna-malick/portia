@@ -46,6 +46,7 @@ fn dispatch_coverage_and_monotone_existence_prove_bounds_without_visible_leakage
                     },
                     155,
                 );
+                t.verify_fiber().unwrap();
                 let lo = t.dispatch_completion(false);
                 let hi = t.dispatch_completion(true);
                 assert_eq!(
@@ -86,6 +87,7 @@ fn same_sku_receipts_conserve_stock_and_unlinked_completions_project_identically
             DbProjectionOp::Receiving { evidence },
             156,
         );
+        t.verify_fiber().unwrap();
         let a = t.receipt_completion(false);
         let b = t.receipt_completion(true);
         let unresolved = matches!(
