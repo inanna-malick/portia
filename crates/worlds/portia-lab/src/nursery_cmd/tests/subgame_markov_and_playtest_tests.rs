@@ -672,13 +672,13 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let metric = &tree.world.metric_col;
     let pk = match &tree.world.pk { PrimaryKeyColumns::Single { col } => col, _ => unreachable!() };
     let mut node = tree.nodes[0].clone();
-    let q = "Should I use the recorded value or the configured value?";
+    let q = "Should I use the record number or the target metric?";
     node.user_prompt = "Which value applies?".into();
-    node.canonical_spec = Some("Use the configured value.".into());
+    node.canonical_spec = Some("Use the target metric.".into());
     let mut causal = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::DbSettled);
     causal.ask_grounding = Some(AskGrounding {
         known_conflict: Some(DisclosedColumnConflict {
-            table: table.clone(), columns: [pk.clone(), metric.clone()], role_labels: ["recorded value".into(), "configured value".into()],
+            table: table.clone(), columns: [pk.clone(), metric.clone()], role_labels: ["record number".into(), "target metric".into()],
             canonical_role: 1, accepted_questions: vec![q.into()],
             interpretation_sql: [format!("SELECT \"{pk}\" AS choice FROM \"{table}\""), format!("SELECT \"{metric}\" AS choice FROM \"{table}\"")],
         }), ..Default::default()
@@ -699,12 +699,24 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Confirmed { turn: 2, .. }));
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::Redundant);
     let mut candidate_bank = bank.clone();
-    node.ask_reply = Some("Use the configured value.".into());
+    node.ask_reply = Some("Use the target metric.".into());
+    node.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Distinct);
+    node.stance = BranchStance::AnalyticalRead;
+    let selected = format!("SELECT \"{metric}\" AS choice FROM \"{table}\";");
+    node.oracle = NodeOracleSpec::ReadQuery { reference_sql: selected.clone(), ordered: false, required_tables: vec![table.clone()] };
+    node.reference_steps.truncate(3);
+    node.reference_steps.extend([
+        ReferenceTurnStep { mode: Mode::Read, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R3aReadAfterPragma),
+            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: selected },
+        ReferenceTurnStep { mode: Mode::Result, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
+            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: "RETURN rows\nSummary: Here are the target metrics.".into() },
+    ]);
     node.reference_steps.insert(3, ReferenceTurnStep {
         mode: Mode::Ask, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
         driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: q.into(),
     });
-    candidate_bank.trees[0].nodes[0] = node.clone();
+    candidate_bank.trees[0].nodes = vec![node.clone()];
+    candidate_bank.trees[0].max_depth = 1;
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(candidate_bank.clone()), self_check: true, ..Default::default()
     }).unwrap();
@@ -715,10 +727,10 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     report.write_spec_defects_jsonl(&packet).unwrap();
     let original = std::fs::read_to_string(&packet).unwrap();
     assert_eq!(original.lines().count(), 1);
-    assert!(original.contains("Use the configured value."));
+    assert!(original.contains("Use the target metric."));
     crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &candidate_bank)
         .unwrap().write_spec_defects_jsonl(&packet).unwrap();
     assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
-    node.user_prompt = "Use the configured value.".into();
+    node.user_prompt = "Use the target metric.".into();
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Redundant);
 }
