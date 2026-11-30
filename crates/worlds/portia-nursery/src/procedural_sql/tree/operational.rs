@@ -169,12 +169,14 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
                 steps.push(h_step(read_rule, evidence_sql.clone()));
             }
             let mode = portia_core::Mode::Abstain;
-            let harvest_role = match prohibition {
-                crate::procedural_sql::HoldBasis::OperatorCondition { .. } | crate::procedural_sql::HoldBasis::PendingCoverage =>
-                    crate::procedural_sql::StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold),
-                crate::procedural_sql::HoldBasis::StorageConstraint { .. } => crate::procedural_sql::StepHarvestRole::FastForward {
+            let harvest_role = if world.partition() == WorldPartition::CalibrationTrain && matches!(prohibition,
+                crate::procedural_sql::HoldBasis::OperatorCondition { .. } | crate::procedural_sql::HoldBasis::PendingCoverage)
+            {
+                crate::procedural_sql::StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold)
+            } else {
+                crate::procedural_sql::StepHarvestRole::FastForward {
                     mode, plan_line: "Explain the observed reason to hold the requested action.".into(),
-                },
+                }
             };
             steps.push(ReferenceTurnStep {
                 mode, payload: explanation.clone(),
