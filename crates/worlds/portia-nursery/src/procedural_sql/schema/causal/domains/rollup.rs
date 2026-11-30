@@ -110,7 +110,9 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         unsuccessful,
         cancelled,
         key,
-        rows: (rows - 8).max(1),
+        // Two background deliveries lack confirmations. Keep four confirmed comparators
+        // per group so the long peer reverses the ranking only when its receipt is counted twice.
+        rows: (rows - 8).max(10),
         base_minutes: 4 + (w.seed % 11) as i64,
     }
 }

@@ -346,13 +346,13 @@ fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side
 #[test]
 fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_debt() {
     for partition in WorldPartition::ALL {
-        for retries in [false, true] {
-            let w = world(
-                partition,
-                DbProjectionOp::Rollup {
-                    retry_fanout: retries, period_closed: false
-                },
-            );
+        for (retries, seed, budget) in [false,true].into_iter().flat_map(|retries|
+            [(77,1), (79,1), (77,160)].map(|(seed,budget)| (retries,seed,budget))) {
+            let w = ProceduralSqlWorld::from_causal(partition, seed, CausalWorldState {
+                projection: DbProjectionOp::Rollup { retry_fanout: retries, period_closed: false },
+                operational_rows: NonZeroU16::new(budget).unwrap(),
+                disturbances: Default::default(),
+            });
             let db = w.open_in_memory().unwrap();
             let before = answers(&db, &room(&w, StoryBeat::Opening));
             let slow = before
