@@ -583,3 +583,35 @@ fn localized_dispatch_dialogue_cites_the_measured_frontier() {
         }
     }
 }
+
+#[test]
+fn billing_posting_scopes_keep_blank_exception_reasons_on_each_surface() {
+    // A blank reason belongs to a posted statement, even when another posting has a void reason.
+    let blank = [
+        "A blank exception reason is valid", "异常原因留空", "motivo de excepción está en blanco",
+        "例外理由が空欄", "причина исключения не указана", "leeres Feld für den Ausnahmegrund",
+        "motif d’exception est vide", "alasan pengecualian kosong",
+    ];
+    for (null_exclusion, fanout) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = CausalWorldState {
+            disturbances: crate::procedural_sql::OperationalDisturbances {
+                three_valued_null_exclusion: null_exclusion,
+                join_fanout: fanout,
+                ..Default::default()
+            },
+            projection: DbProjectionOp::Billing { retained_history: true },
+            operational_rows: 25.try_into().unwrap(),
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
+        for beat in StoryBeat::ALL {
+            let node = operational_node(&world, beat);
+            for (lang, fragment) in ScenarioLanguage::ALL.into_iter().zip(blank) {
+                for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+                    let request = render_operational_request(&world, &node, channel, lang, OperationalPromptFlavor::Plain).unwrap();
+                    let marker = if channel.is_subagent() { blank[0] } else { fragment };
+                    assert_eq!(request.user_prompt.matches(marker).count(), usize::from(null_exclusion || fanout), "{channel:?} {beat:?} {lang:?}: {}", request.user_prompt);
+                }
+            }
+        }
+    }
+}
