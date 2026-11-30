@@ -529,6 +529,31 @@ def _recorded_episode_ids(meta, world_ids):
     return episodes
 
 
+def localized_abstain_openers(meta):
+    """Map English-only induction prescriptions to localized, physically recorded opener rows."""
+    decisions = meta.get("oracle_decisions", ())
+    if "operational_tape" not in meta and not any("language" in d for d in decisions):
+        return {}
+    ledges = {"ModePlan:Abstain": "plan_abstain_refusal_step0",
+              "ModePayload:Abstain": "payload_abstain_refusal_step0"}
+    excluded = {name: set() for name in ledges.values()}
+    banks = meta["capture_row_banks"]
+    for decision in decisions:
+        language = decision.get("language")
+        if language not in {"en", "es", "fr", "ru", "zh", "ja", "id", "de"}:
+            raise ValueError("operational decision requires its recorded ISO language")
+        if language == "en" or decision["expected_mode"] != "Abstain":
+            continue
+        start, count = decision["router_row"], decision["capture_row_count"]
+        if type(start) is not int or type(count) is not int or not 0 <= start < start + count <= len(banks):
+            raise ValueError("localized Abstain decision has invalid physical row range")
+        for row in range(start + 1, start + count):
+            bank = banks[row]
+            if bank in ledges and bank != banks[row - 1]:
+                excluded[ledges[bank]].add(row)
+    return excluded
+
+
 def cold_capture_episodes(meta, world_ids, episode_ids):
     if "oracle_decisions" in meta:
         return {episode_ids[d["router_row"]] for d in meta["oracle_decisions"] if d["entry"] == "cold"}
