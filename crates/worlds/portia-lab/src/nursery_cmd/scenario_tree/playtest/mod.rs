@@ -705,7 +705,7 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
         });
         let (_, _, restored) = restore(&turns, std::slice::from_ref(&saved))?;
         assert_eq!(restored.write_permitted, deferred);
-        assert_eq!(restored.reviews, [saved.clone()]);
+        assert_eq!(restored.reviews.as_slice(), std::slice::from_ref(&saved));
         let evidence: Vec<_> = turns.iter().map(RecordedPlaytestTurn::evidence).collect();
         let reviews = review_asks(&tree, node, &replay.inherited_history, &evidence, &pre, None,
             std::slice::from_ref(&saved), false, None, true)?;
