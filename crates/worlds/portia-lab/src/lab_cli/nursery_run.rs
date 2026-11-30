@@ -1,11 +1,25 @@
 use super::*;
-use crate::nursery_cmd::scenario_tree::twinned_bank::save_twinned_eval_banks;
-use portia_nursery::build_twinned_eval_portfolio;
+use anyhow::Context;
+use crate::nursery_cmd::scenario_tree::twinned_bank::finish_eval_bank;
+use crate::nursery_cmd::ScenarioPromptSurface;
+
+fn prepare_eval_arms(
+    source: NurseryScenarioBankJson,
+    surface: Option<ScenarioPromptSurface>, primary: Option<&std::path::Path>, ipc: Option<&std::path::Path>, surface_twin: Option<&std::path::Path>,
+    rewriter: Option<&SharedRewriteTransport>, concurrency: usize,
+) -> Result<NurseryScenarioBankJson> {
+    let ipc = ipc.map(|path| -> Result<_> {
+        let trees = source.trees.iter().map(|tree| tree.project_subagent_twin()).collect::<Result<Vec<_>>>()?;
+        Ok((trees, path))
+    }).transpose()?;
+    finish_eval_bank(source, surface, primary, ipc, surface_twin, rewriter, concurrency)
+}
 
 fn emit_saved_bank_receipt(
     bank: &NurseryScenarioBankJson,
     save_path: &std::path::Path,
     twin_path: Option<&std::path::Path>,
+    surface_path: Option<&std::path::Path>,
     out_json: Option<&std::path::Path>,
 ) -> Result<()> {
     let total_nodes: usize = bank.trees.iter().map(|t| t.nodes.len()).sum();
@@ -23,6 +37,9 @@ fn emit_saved_bank_receipt(
     if let Some(path) = twin_path {
         summary["subagent_twin_path"] = serde_json::json!(path);
     }
+    if let Some(path) = surface_path { summary["surface_twin_path"] = serde_json::json!(path); }
+    summary["bank_content_sha256"] = serde_json::json!(bank.content_identity()?.bank_content_sha256);
+    summary["surface"] = serde_json::json!(bank.surface);
     let json_txt = serde_json::to_string_pretty(&summary)?;
     if let Some(path) = out_json {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -118,6 +135,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         }
         NurseryCommandMode::BuildBankOnly {
             save_subagent_twin_json,
+            surface, save_surface_twin_json,
             progress_file,
             save_bank_json,
             build_calibration_bank,
@@ -141,11 +159,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         } => {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
-            let bank = if let Some(twin_path) = save_subagent_twin_json.as_deref() {
-                let seed = seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED);
-                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema)?, seed,
-                    rewriter.as_ref(), luna_concurrency, &save_bank_json, twin_path)?
-            } else if build_calibration_bank {
+            let bank = if build_calibration_bank {
                 build_calibration_scenario_bank_for_channel(
                     channel,
                     scale_band,
@@ -186,15 +200,19 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     max_depth,
                     max_nodes,
                     blind_schema,
-                    rewriter.as_ref(),
+                    None,
                     luna_concurrency,
                     canary_slice,
                 )?
             };
-            if save_subagent_twin_json.is_none() {
+            let bank = if build_calibration_bank {
                 save_verified_scenario_bank_json(&bank, &save_bank_json)?;
-            }
-            emit_saved_bank_receipt(&bank, &save_bank_json, save_subagent_twin_json.as_deref(), out_json.as_deref())?;
+                bank
+            } else {
+                prepare_eval_arms(bank, surface, Some(&save_bank_json), save_subagent_twin_json.as_deref(),
+                    save_surface_twin_json.as_deref(), rewriter.as_ref(), luna_concurrency)?
+            };
+            emit_saved_bank_receipt(&bank, &save_bank_json, save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(), out_json.as_deref())?;
             progress_file
         }
         NurseryCommandMode::HarvestOracleCapture {
@@ -384,6 +402,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         }
         NurseryCommandMode::EvalSweep {
             save_subagent_twin_json,
+            surface, save_surface_twin_json,
             difficulty_tiers,
             progress_file,
             app_filter,
@@ -431,10 +450,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 .unwrap_or(DEFAULT_NURSERY_TREE_SEED);
 
             let mut active_eval_bank = loaded_bank;
-            if let (Some(save_path), Some(twin_path)) = (&save_bank_json, &save_subagent_twin_json) {
-                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema)?, eval_seed,
-                    rewriter.as_ref(), luna_concurrency, save_path, twin_path)?);
-            } else if let Some(ref save_path) = save_bank_json {
+            if save_bank_json.is_some() || (surface.is_some() && active_eval_bank.is_none()) {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
                     Some(c_path) => {
                         let cb = load_scenario_bank_json(c_path)?;
@@ -465,12 +481,18 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     max_depth,
                     max_nodes,
                     blind_schema,
-                    rewriter.as_ref(),
+                    None,
                     luna_concurrency,
                     canary_slice,
                 )?;
-                save_verified_scenario_bank_json(&bank, save_path)?;
                 active_eval_bank = Some(bank);
+            }
+
+            if surface.is_some() || save_bank_json.is_some() {
+                let source = active_eval_bank.take().context("missing evaluation bank for requested surface")?;
+                active_eval_bank = Some(prepare_eval_arms(source, surface, save_bank_json.as_deref(),
+                    save_subagent_twin_json.as_deref(), save_surface_twin_json.as_deref(),
+                    rewriter.as_ref(), luna_concurrency)?);
             }
 
             if let Some(ref bank) = active_eval_bank {

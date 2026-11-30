@@ -127,6 +127,7 @@ impl CaptureTrajectory {
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
+    capture_row_count: usize,
     pub(in crate::nursery_cmd) positive_router_row: Option<usize>,
     world_id: u32,
     episode_index: usize,
@@ -175,17 +176,19 @@ impl DecisionEvidence {
         trajectory: &CaptureTrajectory,
         step: usize,
         rule: EpistemicRuleTag,
-        router_row: usize,
+        rows: std::ops::Range<usize>,
         warranted: bool,
         presence: Option<ResultRowPresence>,
         capture: &mut CalibrationTurnCapture,
     ) {
         self.has_classic |= !trajectory.operational;
+        let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
         let model_mode = top.first().and_then(|&id| portia_core::bpe::resolve_qwen35_mode_first_token(id)).map(|token| token.mode);
         let model_agrees = model_mode.map(|mode| mode == rule.expected_mode());
         self.decisions.push(OracleDecision {
             router_row,
+            capture_row_count: rows.len(),
             positive_router_row: None,
             world_id: trajectory.world_id,
             episode_index: trajectory.episode_index,

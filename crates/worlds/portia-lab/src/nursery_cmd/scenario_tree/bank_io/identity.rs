@@ -4,7 +4,7 @@ use super::{
 };
 use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{BranchNodeCoord, WorldPartition};
+use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalWorldPurpose, WorldPartition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,12 @@ pub struct BankTreeInventory {
     pub domain_slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<OperationalWorldPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<ArcTemplate>,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -23,6 +29,8 @@ pub struct BankTreeInventory {
 pub struct ScenarioBankIdentity {
     pub bank_content_sha256: String,
     pub bank_partition: WorldPartition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_surface: Option<super::ScenarioPromptSurface>,
     pub bank_inventory: BTreeMap<String, BankTreeInventory>,
 }
 
@@ -122,6 +130,9 @@ impl NurseryScenarioBankJson {
                                 .world
                                 .classic()
                                 .map(|classic| classic.spec.domain_index),
+                            world_seed: tree.world.operational().map(|w| w.seed),
+                            purpose: tree.world.operational().map(|w| w.purpose),
+                            family: tree.world.operational().map(|w| w.story_arc()),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -145,6 +156,7 @@ impl NurseryScenarioBankJson {
         Ok(ScenarioBankIdentity {
             bank_inventory: self.inventory()?,
             bank_partition: self.partition,
+            bank_surface: self.surface,
             bank_content_sha256: canonical_digest(material)?,
         })
     }
@@ -198,7 +210,7 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
         // for an old run. The fresh report binds the upgraded material.
         ensure!(
             metadata.iter().all(|key| !object.contains_key(*key))
-                && !object.contains_key("materialized_sql_sha256_by_tree"),
+                && !object.contains_key("materialized_sql_sha256_by_tree") && !object.contains_key("bank_surface"),
             "bank identity metadata requires the current publication format"
         );
         bank.inventory()?;
@@ -210,6 +222,7 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
         bank.schema_version
     );
     let mut header = serde_json::Map::new();
+    if let Some(surface) = object.remove("bank_surface") { header.insert("bank_surface".into(), surface); }
     for key in metadata {
         header.insert(
             key.into(),

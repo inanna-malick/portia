@@ -453,7 +453,14 @@ class OracleFitPolicy:
                     endpoints.fail("pair endpoints must be distinct warranted decisions from its world")
                 if withheld.intersection(pair):
                     excluded_pairs.add(i)
-        return dict(meta, obligations=obligations), excluded_pairs, dict(
+        selected = dict(meta, obligations=obligations)
+        if withheld:
+            # Other trajectories can still supervise the same canonical cursor.
+            selected["oracle_decisions"] = [
+                dict(decision, positive_router_row=None) if decision["router_row"] in withheld else decision
+                for decision in meta["oracle_decisions"]
+            ]
+        return selected, excluded_pairs, dict(
             exclude_warranted_disagreements=self.exclude_warranted_disagreements,
             min_fit_worlds_per_rule=self.min_fit_worlds_per_rule,
             min_fit_trajectories_per_rule=self.min_fit_trajectories_per_rule,
@@ -488,12 +495,14 @@ def segment_capture_episodes(
     n_rows: int,
     world_ids: Optional[Sequence[int]] = None,
 ) -> List[int]:
-    """
-    Segment flat capture rows into individual multi-turn episodes (~920 episodes across 24 worlds)
-    so `G_pair` stage-midpoint Gram whitening removes per-episode language, persona, blind-schema,
-    and table scenery while `fit_trajs` / `guard_trajs` still split strictly by `world_id`.
-    """
+    """Group bank rows by physical trajectory, keeping cross-validation on the independent world ID."""
     w_ids = list(world_ids) if world_ids is not None else _pkg.segment_capture_trajectories(meta, n_rows)
+    if len(w_ids) != n_rows:
+        raise ValueError("Capture rows do not align with their world IDs")
+    if any(key in meta for key in ("oracle_decisions", "calibration_worlds", "observation_fork_arms")):
+        return _recorded_episode_ids(meta, w_ids)
+
+    # Historical bundles predate trajectory receipts. Keep their world/R0/R1 boundaries.
     ep_start_rules = {"R0_chitchat_ask", "R1_probe_catalog_initial"}
     starts_set: set[int] = {0}
     for r in range(1, n_rows):
@@ -517,6 +526,71 @@ def segment_capture_episodes(
             cur_e = s_ptr
         ep_ids[r] = cur_e
     return ep_ids
+
+
+def _recorded_episode_ids(meta, world_ids):
+    n_rows = len(world_ids)
+    if row_trajectory_ids(meta) != world_ids:
+        raise ValueError("Recorded oracle decisions require explicit, aligned row_trajectory_ids")
+    records = list(Field(meta).get("oracle_decisions").items())
+    starts = [record.get("router_row").uint(n_rows - 1) for record in records]
+    if n_rows and (not starts or starts[0] != 0):
+        raise ValueError("oracle_decisions must cover every capture row starting at row zero")
+    # The first trajectory-aware captures recorded each turn's first row but omitted its length.
+    explicit_counts = any("capture_row_count" in record.obj() for record in records)
+    banks = meta.get("capture_row_banks")
+    if banks is not None and len(banks) != n_rows:
+        raise ValueError("capture_row_banks must align with oracle decision rows")
+    positives = {
+        ob["obligation_id"]: set(ob["positive_prompt_indices"])
+        for ob in meta.get("obligations", []) if ob["bank_name"] == "OrientTrunk"
+    }
+    accounted = {rule: set() for rule in positives}
+    starts_set = set(starts)
+    episodes = []
+    trajectories = {}
+    origins = {}
+    for record, start, stop in zip(records, starts, [*starts[1:], n_rows]):
+        count = stop - start
+        if count <= 0 or (explicit_counts and record.get("capture_row_count").uint(n_rows) != count):
+            record.fail("oracle decision ranges must be ordered and cover every capture row exactly once")
+        world = record.get("world_id").uint(2**32 - 1)
+        if any(row_world != world for row_world in world_ids[start:stop]):
+            record.fail("oracle decision row range crosses world IDs")
+        if banks is not None and banks[start] != "OrientTrunk":
+            record.fail("router row belongs to a different bank")
+        digest = record.get("trajectory_id").text()
+        if len(digest) != 64 or not _is_valid_sha256_hex(digest):
+            record.fail("invalid trajectory_id digest")
+        digest = digest.lower()
+        origin = (world, record.get("episode_index").uint(), record.get("tree_id").text(),
+                  record.get("node_id").uint(), record.get("entry").one_of(("cold", "warm")),
+                  record.get("variant").text())
+        ep_id, previous = trajectories.setdefault(digest, (len(trajectories), origin))
+        if previous != origin or origins.setdefault(origin, digest) != digest:
+            record.fail("trajectory_id conflicts with its physical trajectory coordinates")
+        episodes.extend([ep_id] * count)
+
+        canonical = record.get("positive_router_row")
+        if canonical.value is not None:
+            index = canonical.uint(n_rows - 1)
+            rule = record.get("rule").text()
+            if (index not in starts_set or world_ids[index] != world or not record.get("warranted").boolean()
+                    or index not in positives.get(rule, ())):
+                canonical.fail("supervised cursor must name a warranted router row from its rule and world")
+            accounted[rule].add(index)
+    if accounted != positives:
+        raise ValueError("oracle_decisions do not account for every supervised router row")
+    return episodes
+
+
+def cold_capture_episodes(meta, world_ids, episode_ids):
+    if "oracle_decisions" in meta:
+        return {episode_ids[d["router_row"]] for d in meta["oracle_decisions"] if d["entry"] == "cold"}
+    first_by_world = {}
+    for world, episode in zip(world_ids, episode_ids):
+        first_by_world.setdefault(world, episode)
+    return set(first_by_world.values())
 
 
 def _pair_world_ids(meta, tensors, header_metadata=None):

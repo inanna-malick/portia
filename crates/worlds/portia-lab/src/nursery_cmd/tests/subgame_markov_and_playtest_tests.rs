@@ -210,6 +210,7 @@ fn build_markov_custom_default_two_room_bank() -> (
         nodes: vec![room0, room1],
     };
     let bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
