@@ -276,39 +276,53 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
                 == Some(CalibrationExercise::Greeting)
         })
         .unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let script =
-        write_scripted_worker(scratch.path(), &calibration, greeting.node_id(), None, None);
-    let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
-        "python3 -u {}",
-        script.display()
-    ))
-    .unwrap();
+    let cluster = super::archived_tree("p3_rubric_test");
+    let ambiguous = cluster
+        .nodes
+        .iter()
+        .find(|node| {
+            node.task_kind == BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
+        })
+        .unwrap();
     let cfg = ProceduralTreeRunConfig {
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         structural_only: true,
         ..Default::default()
     };
-    let terminal = execute_single_scenario_node(
-        &calibration,
-        greeting,
-        None,
-        &NodeParentFrontier::root(),
-        scratch.path(),
-        &cfg,
-        Some(&mut worker),
-        0,
-    )
-    .unwrap();
-    assert_eq!(
-        terminal.receipt.observed_status,
-        ScenarioOutcomeStatus::AwaitingClarification
-    );
-    assert!(
-        std::fs::read_to_string(scratch.path().join("replies.jsonl"))
-            .unwrap()
-            .is_empty()
-    );
+    for (tree, room) in [(&calibration, greeting), (&cluster, ambiguous)] {
+        let scratch = tempfile::tempdir().unwrap();
+        let script = write_scripted_worker(scratch.path(), tree, room.node_id(), None, None);
+        let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
+            "python3 -u {}",
+            script.display()
+        ))
+        .unwrap();
+        let terminal = execute_single_scenario_node(
+            tree,
+            room,
+            None,
+            &NodeParentFrontier::root(),
+            scratch.path(),
+            &cfg,
+            Some(&mut worker),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            terminal.receipt.observed_status,
+            ScenarioOutcomeStatus::AwaitingClarification
+        );
+        assert!(
+            terminal.receipt.verdict.is_perfect(),
+            "{:?}",
+            terminal.receipt.turns
+        );
+        assert!(
+            std::fs::read_to_string(scratch.path().join("replies.jsonl"))
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     let mut delivered = Vec::new();
     for (evidence, early) in [
