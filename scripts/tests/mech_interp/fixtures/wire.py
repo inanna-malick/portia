@@ -1,6 +1,19 @@
 """Archived test conversations exercising SQL framing and ownership at BPE boundaries."""
+from typing import NamedTuple
+
+import duckdb
+import torch
+
+from mech_interp.sql_organs.machine1_deltanet_eyelid import Machine1ReplayError
+from mech_interp.branch_tree_xray.lineage import (
+    POST_THINK_MODE_OPEN_FRAMING,
+    POST_THINK_TURN_OPEN_PREFILL,
+    TURN_OPEN_PREFILL,
+    resolve_qwen35_header,
+)
+from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.sql_organs.wire_templates import (
-    OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, PRE_THINK_WIRE_STYLE,
+    OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, PRE_THINK_WIRE_STYLE, QWEN_STOP_MARKERS,
     at_char, encoded_offsets, resolve_qwen_wire_style, result_contract, result_rows, valid_warm_thought,
 )
 
@@ -215,3 +228,237 @@ def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
     return wire, (start, wire.index("\n);", start))
 
 
+class _Span(NamedTuple):
+    bank: str
+    role: str
+    start: int
+    stop: int
+    marker: int | None
+    sample_start: int
+    sample_stop: int
+
+
+def _validate_route_body(body, tag, fixture, body_start, *, partial=False):
+    """Keep route delimiters out of payloads, respecting quoted SQL literals and identifiers."""
+    tags = ('</sql>', '</result>', '</to_user>', '</to_database>', '</tool_call>', '</to_sql>')
+    markers = QWEN_STOP_MARKERS if tag == 'sql' else (*QWEN_STOP_MARKERS, '\0', '<|', '|>', '</', '<tool_', '<sql>', '<result>', '<to_user>')
+    hit = min(((pos, -len(marker), marker) for marker in markers if (pos := body.find(marker)) >= 0), default=None)
+    if hit is not None:
+        pos, _, marker = hit
+        raise Machine1ReplayError(f'{fixture}: premature route delimiter or reserved marker {marker!r} at character {body_start + pos}')
+    if tag == 'sql':
+        candidate = body if partial else body + '\n</sql>'
+        wire = candidate.encode('utf-8')
+        closers = tuple(text.encode() for text in tags)
+        tokens = duckdb.tokenize(candidate)
+        hits = [(pos, kind) for index, (start, kind) in enumerate(tokens)
+                if kind != duckdb.token_type.string_const and not (kind == duckdb.token_type.identifier and wire[start:start + 1] == b'"')
+                for pos in range(start, tokens[index + 1][0] if index + 1 < len(tokens) else len(wire))
+                if wire.startswith(closers, pos)]
+        if hits == ([] if partial else [(len(wire) - len('</sql>'), duckdb.token_type.operator)]):
+            return
+    else:
+        return
+    raise Machine1ReplayError(f'{fixture}: {tag.upper()} close missing outside literals or premature route delimiter')
+
+
+def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cursor_bank=None, offsets=None):
+    """Encode each Rust calibration literal separately; collapse only same-bank steps."""
+    spans = _segment_wire_text_into_spans(chat, cursor_bank=cursor_bank or 'OrientTrunk')
+    if not spans or spans[0].span_role != 'user_prompt':
+        raise Machine1ReplayError(f'{fixture}: calibration history must start with user_prompt')
+    if ''.join(span.text for span in spans) != chat:
+        raise Machine1ReplayError(f'{fixture}: span segmentation changed the wire')
+    ids, schedule = [], []
+    chunk_start = 0
+    def exact(literal, tokens, edges=None):
+        nonlocal chunk_start
+        if not tokens or tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != literal:
+            raise Machine1ReplayError(f'{fixture}: empty or lossy replay encoding for {literal[:80]!r}')
+        if offsets is not None:
+            if len(edges) != len(tokens) or not chat.startswith(literal, chunk_start):
+                raise Machine1ReplayError(f'{fixture}: misaligned chunk at character {chunk_start}')
+            offsets.extend((chunk_start + lo, chunk_start + hi) for lo, hi in edges)
+            chunk_start += len(literal)
+        return tokens
+    def encode(literal):
+        if offsets is not None:
+            return exact(literal, *encoded_offsets(tokenizer, literal))
+        return exact(literal, tokenizer.encode(literal, add_special_tokens=False))
+    def header(mode):
+        try:
+            tokens = resolve_qwen35_header(tokenizer, mode)
+        except ValueError as error:
+            raise Machine1ReplayError(f'{fixture}: {error}') from error
+        if offsets is not None:
+            for token in tokens:
+                piece = tokenizer.decode([token], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                exact(piece, [token], [(0, len(piece))])
+        return tokens
+    def append(span, tokens, marker=None, *, sample_start=0, sample_stop=None):
+        start = len(ids)
+        if not tokens or marker is not None and not 0 <= marker < len(tokens):
+            raise Machine1ReplayError(f'{fixture}: incomplete {span.span_role} at token {start}')
+        ids.extend(tokens)
+        schedule.append(_Span(span.requested_bank, span.span_role, start, len(ids), None if marker is None else start + marker,
+                              start + sample_start, len(ids) if sample_stop is None else start + sample_stop))
+
+    headers = {f'{TURN_OPEN_PREFILL} {mode.upper()}]': mode for mode in ('Probe', 'Read', 'Write')}
+    route_tags = dict(Probe='sql', Read='sql', Write='sql')
+    if cursor_bank is not None:
+        route_tags.update(Result='result', Ask='to_user', Abstain='to_user')
+    post_headers = {f'{POST_THINK_MODE_OPEN_FRAMING} {mode.upper()}]': mode for mode in route_tags}
+    sql_open, sql_close, suffix = '</think>\n<sql>\n', '\n</sql>', '<|im_end|>\n'
+    mode_verbs = {'Probe': ('SHOW TABLES;', 'DESCRIBE '), 'Read': ('SELECT ', 'WITH '), 'Write': ('INSERT ', 'UPDATE ', 'DELETE ')}
+    def suffix_start(literal, suffix):
+        _, offsets = encoded_offsets(tokenizer, literal)
+        return sum(lo < len(literal) - len(suffix) for lo, _ in offsets)
+
+    def append_payload(payload, close, opener, body, tag):
+        open_body = encode(opener) + encode(body)
+        close_literal = f'\n</{tag}>'
+        close_ids, edges = encoded_offsets(tokenizer, close_literal)
+        exact(close_literal, close_ids, edges)
+        append(payload, open_body + close_ids[:-1], sample_start=suffix_start(opener, f'\n<{tag}>\n'),
+               sample_stop=len(open_body) + sum(hi <= 1 for _, hi in edges[:-1]))
+        append(close, close_ids[-1:] + encode(suffix))
+
+    cursor_start = suffix_start(TURN_OPEN_PREFILL, POST_THINK_MODE_OPEN_FRAMING)
+    index = char = 0
+    previous_user = False
+    saw_observation = False
+    while index < len(spans):
+        span = spans[index]
+        user_role = span.span_role in ('user_prompt', 'ancestor_room', 'tool_obs')
+        if user_role == previous_user:
+            raise Machine1ReplayError(f'{fixture}: consecutive {"user" if user_role else "assistant"} roles at span {index}')
+        previous_user = user_role
+        if span.span_role == 'orient':
+            mode = headers.get(span.text)
+            if mode is None:
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char}')
+            turn = spans[index:index + 4]
+            if [part.span_role for part in turn] != ['orient', 'plan', 'payload', 'close']:
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            _, plan, payload, close = turn
+            plan_body = plan.text.removeprefix('\nPlan:')
+            body = payload.text.removeprefix(sql_open).removesuffix('\n')
+            body_up = body.lstrip().upper()
+            if (plan_body == plan.text or not plan_body.startswith(' ') or not plan_body.strip() or
+                    not plan_body.endswith('\n') or '<|im_end|>' in plan_body or '</think>' in plan_body or
+                    not payload.text.startswith(sql_open) or not payload.text.endswith('\n') or not body.strip() or
+                    '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
+                    close.text != sql_close[1:] + suffix):
+                raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
+            _validate_route_body(body, 'sql', fixture, char + len(span.text) + len(plan.text) + len(sql_open))
+            cursor_tokens = encode(TURN_OPEN_PREFILL)
+            append(span, cursor_tokens + header(mode), len(cursor_tokens) - 1, sample_start=cursor_start)
+            append(plan, encode('\nPlan:') + encode(plan_body))
+            append_payload(payload, close, sql_open, body, 'sql')
+            index += len(turn)
+            char += sum(len(part.text) for part in turn)
+            continue
+        if span.span_role == 'think':
+            inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
+            if not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>'):
+                raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
+            if saw_observation and (not valid_warm_thought(inner) or not inner.endswith('\n')):
+                raise Machine1ReplayError(f'{fixture}: warm thought must be nonempty and newline-terminated at {char}')
+            if not saw_observation and inner != '\n':
+                raise Machine1ReplayError(f'{fixture}: cold thought must be empty before a tool observation at {char}')
+            think_ids = (encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
+                         if saw_observation else encode(span.text))
+            if not saw_observation and think_ids[-3:] != [248068, 271, 248069]:
+                raise Machine1ReplayError(f'{fixture}: Qwen3.5 cold think expected [248068, 271, 248069], got {think_ids}')
+            post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
+            if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
+                append(span, think_ids)
+                append(spans[index + 1], post_cursor_ids, len(post_cursor_ids) - 1)
+                char += len(span.text) + len(spans[index + 1].text)
+                index += 2
+                continue
+            turn = spans[index:index + 4]
+            roles = [part.span_role for part in turn]
+            partial = cursor_bank is not None and roles == ['think', 'orient', 'cursor']
+            if not partial and roles != ['think', 'orient', 'payload', 'close']:
+                raise Machine1ReplayError(f'{fixture}: expected think, mode header and single-line SQL payload followed by its matching close at {char}')
+            orient_sp, payload = turn[1:3]
+            mode = post_headers.get(orient_sp.text)
+            if mode is None:
+                raise Machine1ReplayError(f'{fixture}: SQL turn requires PROBE, READ or WRITE header at {char + len(span.text)}')
+            tag = route_tags[mode]
+            opener = f'\n<{tag}>\n'
+            if payload.requested_bank != f'ModePayload:{mode}' or not payload.text.startswith(opener):
+                raise Machine1ReplayError(f'{fixture}: mismatched {mode} payload at {char}')
+            body = payload.text[len(opener):]
+            body_start = char + len(span.text) + len(orient_sp.text) + len(opener)
+            append(span, think_ids)
+            append(orient_sp, post_cursor_ids + header(mode), len(post_cursor_ids) - 1)
+            if partial:
+                if body.endswith((f'\n</{tag}>', f'\n</{tag}><|im_end|>')):
+                    raise Machine1ReplayError(f'{fixture}: route close requires the complete ChatML turn suffix at character {body_start + body.rindex("</")}')
+                _validate_route_body(body, tag, fixture, body_start, partial=True)
+                append(payload, encode(opener) + (encode(body) if body else []))
+            else:
+                close = turn[-1]
+                if not body.endswith('\n') or not body.strip() or close.text != f'</{tag}>' + suffix:
+                    raise Machine1ReplayError(f'{fixture}: missing {mode} payload or matching close at {char}')
+                body = body[:-1]
+                if tag == 'sql':
+                    if '\n' in body or not body.rstrip().endswith(';') or not body.lstrip().upper().startswith(mode_verbs[mode]):
+                        raise Machine1ReplayError(f'{fixture}: expected single-line SQL payload followed by its matching close at {char}')
+                _validate_route_body(body, tag, fixture, body_start)
+                append_payload(payload, close, opener, body, tag)
+            index += len(turn)
+            char += sum(len(part.text) for part in turn)
+            continue
+        if span.span_role == 'cursor' and span.text == TURN_OPEN_PREFILL and index == len(spans) - 1:
+            cursor_tokens = encode(TURN_OPEN_PREFILL)
+            append(span, cursor_tokens, len(cursor_tokens) - 1, sample_start=cursor_start)
+        elif span.span_role in ('user_prompt', 'ancestor_room'):
+            append(span, encode(span.text))
+        elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
+            saw_observation = True
+            size = len(span.text)
+            if index + 1 < len(spans):
+                next_open = POST_THINK_TURN_OPEN_PREFILL if spans[index + 1].span_role == 'think' else TURN_OPEN_PREFILL
+                joint, edges = encoded_offsets(tokenizer, span.text + next_open)
+                hit = next((offset for offset, (_, hi) in enumerate(edges) if hi >= size), None)
+                if hit is None or edges[hit][1] != size or hit + 1 == len(edges) or edges[hit + 1][0] != size:
+                    detail = (f'token_id={joint[hit]} offsets={tuple(char + pos for pos in edges[hit])}'
+                              if hit is not None else f'no token at offsets=({char + size - 1}, {char + size})')
+                    raise Machine1ReplayError(f'{fixture}: {span.requested_bank} tool_obs[{index}] '
+                                              f'observation-to-assistant boundary at {char + size}: {detail}')
+            tokens, edges = encoded_offsets(tokenizer, span.text)
+            try:
+                marker = at_char(edges, size - len(OBS_CLOSE) + 1, f'observation close at tool_obs[{index}]', fixture)
+            except ValueError as error:
+                raise Machine1ReplayError(str(error)) from error
+            append(span, exact(span.text, tokens, edges), marker)
+        else:
+            raise Machine1ReplayError(f'{fixture}: unsupported or truncated {span.span_role} at {char}')
+        char += len(span.text)
+        index += 1
+    if not previous_user and spans[-1].span_role != 'cursor' and not allow_completed_turn:
+        raise Machine1ReplayError(f'{fixture}: calibration history must end on a user role before the cursor')
+    if offsets is not None and (len(offsets) != len(ids) or chunk_start != len(chat)):
+        raise Machine1ReplayError(f'{fixture}: offsets do not cover the scheduled wire')
+    return ids, schedule
+
+
+def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=None):
+    schedule = [(span.bank, span.role, ids[span.start:span.stop]) for span in spans]
+    proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest or {'banks': {}}, schedule)
+    pending = iter(spans)
+    def after_span(_, args, output):
+        span = next(pending)
+        cache = getattr(output, 'past_key_values', None)
+        if cache is None:
+            raise Machine1ReplayError(f'{fixture}: {span.bank} {span.role} tokens [{span.start}, {span.stop}) '
+                                      'requires a recurrent cache')
+        if observe is not None:
+            observe(span, cache)
+    with model.register_forward_hook(after_span):
+        proxy(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=True)
+    if next(pending, None) is not None:
+        raise Machine1ReplayError(f'{fixture}: incomplete cached replay')
