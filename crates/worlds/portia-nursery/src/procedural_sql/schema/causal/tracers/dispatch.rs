@@ -38,20 +38,20 @@ pub(super) fn seed(t: &Tracer, history: DispatchHistory) -> String {
         // A miss at another hub, a previous shift, and a test scanner never certify a real miss.
         let (source, kind, valid) = if i == n {
             (
-                "carrier",
+                "$carrier",
                 if history.observed_miss {
-                    "miss"
+                    "$miss"
                 } else {
-                    "scan"
+                    "$scan"
                 },
                 75,
             )
         } else if i == n - 2 {
-            ("test", "miss", 45)
+            ("$test", "$miss", 45)
         } else if i == n - 1 || run_site == peer {
-            ("carrier", "miss", 30)
+            ("$carrier", "$miss", 30)
         } else {
-            ("carrier", "scan", 40)
+            ("$carrier", "$scan", 40)
         };
         writeln!(
             sql,
@@ -60,13 +60,13 @@ pub(super) fn seed(t: &Tracer, history: DispatchHistory) -> String {
         )
         .unwrap();
         let (batch_site, batch_shift, batch_source, horizon, certified) = if i == n {
-            (site, 7, "carrier", cutoff, 1)
+            (site, 7, "$carrier", cutoff, 1)
         } else if i == n - 1 {
-            (site, 7, "carrier", 360, 0)
+            (site, 7, "$carrier", 360, 0)
         } else if i == n - 2 {
-            (site, 7, "test", 360, 1)
+            (site, 7, "$test", 360, 1)
         } else {
-            (peer, 7, "carrier", 360, 1)
+            (peer, 7, "$carrier", 360, 1)
         };
         writeln!(sql, "INSERT INTO $frontiers VALUES ({i},{batch_site},'{batch_source}',{batch_shift},{horizon},{certified});").unwrap();
     }
@@ -75,7 +75,7 @@ pub(super) fn seed(t: &Tracer, history: DispatchHistory) -> String {
         if event.recorded_minute <= 360 {
             writeln!(
                 sql,
-                "INSERT INTO $events VALUES ({},{n},'carrier','miss',{},{});",
+                "INSERT INTO $events VALUES ({},{n},'$carrier','$miss',{},{});",
                 u32::from(n) + 1,
                 event.valid_minute,
                 event.recorded_minute
