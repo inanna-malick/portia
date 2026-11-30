@@ -841,9 +841,28 @@ def index_eval_report_into_db(
         conn.close()
 
 
+def _query_connection(db_path: str | Path) -> sqlite3.Connection:
+    source = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
+    if any(c[1] == "passed" and c[3] for c in source.execute("PRAGMA table_info(room_runs)")):
+        # A read-only historical ledger can be queried directly. Apply the same migration
+        # to a private temporary SQLite copy so the archived index remains byte-identical.
+        copy = sqlite3.connect("")
+        try:
+            source.backup(copy)
+            _initialize_schema(copy)
+            copy.execute("PRAGMA query_only = ON")
+        except BaseException:
+            copy.close()
+            raise
+        finally:
+            source.close()
+        source = copy
+    source.row_factory = sqlite3.Row
+    return source
+
+
 def query_frontier_sql(db_path: str | Path, sql: str) -> List[Dict[str, Any]]:
-    conn = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = _query_connection(db_path)
     try:
         cur = conn.execute(sql)
         return [dict(r) for r in cur.fetchall()]
@@ -861,8 +880,7 @@ def select_xray_pairs_from_frontier_where(
       2. Passing root in the same episode (`tree_id == r.tree_id`) in the same `run_id`, or
       3. Passing cross-scale twin (`4b` / `2b`) on the identical `(round_tag, tree_id, node_id)`.
     """
-    conn = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = _query_connection(db_path)
     try:
         q = f"""
         SELECT r.*, ru.eval_json_path, ru.failures_jsonl_path, ru.cartridge_path

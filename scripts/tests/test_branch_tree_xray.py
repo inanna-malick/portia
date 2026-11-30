@@ -178,6 +178,11 @@ class TestBranchTreeXray(unittest.TestCase):
                 c.execute("UPDATE room_runs SET verdict_tier='failed', failure_class='unknown_failure' WHERE node_id=0")
                 c.execute("INSERT INTO room_tags SELECT run_id, tree_id, node_id, 'failure', 'fail:unknown_failure' "
                           "FROM room_runs WHERE node_id=0")
+            archived_bytes = archive.read_bytes()
+            self.assertEqual(query_frontier_sql(archive, "SELECT verdict_tier, passed FROM room_runs WHERE node_id=0"),
+                             [{"verdict_tier": "needs_review", "passed": None}])
+            self.assertEqual([pair["fail_node_id"] for pair in select_xray_pairs_from_frontier_where(archive, "1")], [2])
+            self.assertEqual(archive.read_bytes(), archived_bytes)
             index_eval_report_into_db(archive, round_tag="new", scale_tag="4b", eval_json_path=ev)
             migrated = query_frontier_sql(archive, "SELECT passed, verdict_tier, tags_csv FROM room_runs WHERE run_id='active:2b' ORDER BY node_id")
             self.assertEqual(migrated[0]["verdict_tier"], "needs_review")
