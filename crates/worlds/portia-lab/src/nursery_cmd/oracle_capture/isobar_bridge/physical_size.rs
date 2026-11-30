@@ -166,6 +166,34 @@ mod tests {
     }
 
     #[test]
+    fn outcome_modifiers_shrink_without_discarding_a_reproducing_interaction() -> Result<()> {
+        let arms = [false, true].map(|retained_history| CausalWorldState {
+            projection: DbProjectionOp::Billing {retained_history},
+            operational_rows: 5.try_into().unwrap(),
+            disturbances: OperationalDisturbances {
+                three_valued_null_exclusion: true, join_fanout: true, linked_history: true, ..Default::default()
+            },
+        });
+        let (minimum, _) = smallest_reproducing_causal_pair(arms, |pair| -> Result<_> {
+            // The billing query must still contain a naturally unexceptional (NULL) posting
+            // and a second qualifying receipt for another statement.
+            let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 811, pair[0])?;
+            let query = "SELECT EXISTS(SELECT 1 FROM haul_statement_postings WHERE reversal_reason IS NULL),EXISTS(SELECT 1 FROM haul_statement_postings GROUP BY statement_no HAVING COUNT(*)>1);";
+            let receipt = portia_nursery::procedural_sql::query_sqlite_relation(&world.open_in_memory()?, query);
+            Ok(receipt.ok().filter(|r| r.rows == [vec![portia_sql::SqlScalar::Int(1), portia_sql::SqlScalar::Int(1)]]).map(|_| ()))
+        })?.unwrap();
+        assert_eq!(minimum[0].operational_rows.get(), 1);
+        assert!(minimum[0].disturbances.three_valued_null_exclusion && minimum[0].disturbances.join_fanout);
+        assert!(!minimum[0].disturbances.linked_history);
+        let mut off = arms[0];
+        off.disturbances.three_valued_null_exclusion = false;
+        off.disturbances.join_fanout = false;
+        let proof = measure_reduction(arms[0], off, size(arms[0])?, size(off)?, size)?.unwrap();
+        assert_eq!(proof.answer_modifiers.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn smaller_pair_preserves_only_the_disturbances_needed_to_reproduce() -> Result<()> {
         let upper = directories(5, true, true);
         for (facet, history) in [(false, false), (true, false), (false, true), (true, true)] {
