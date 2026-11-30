@@ -9,7 +9,7 @@ use sqlparser::ast::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
+pub(super) fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
     let TableFactor::Table {
         name,
         alias,
@@ -29,7 +29,7 @@ fn base_table(source: &TableFactor) -> Option<(&str, TableAlias)> {
     alias.columns.is_empty().then_some((&ident.value, alias))
 }
 
-fn row_projection(s: &Select) -> bool {
+pub(super) fn row_projection(s: &Select) -> bool {
     s.having.is_none()
         && matches!(&s.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
         && s.projection.iter().all(|item| {
@@ -314,6 +314,20 @@ mod tests {
             let reads: Vec<_> = queries.iter().copied().zip(&pages).collect();
             observed_relation(&db, &turn, &reads, wanted).unwrap()
         };
+        // The public solver reads the three required fields directly, with two extra
+        // window endpoints and independent aliases. Closing this period changes its receipt.
+        let joined = "SELECT g.label AS route,w.month AS period,w.start,w.until,w.locked AS locked_on
+            FROM periods w JOIN routes g ON g.id=w.id
+            WHERE g.label='Rosewick' AND w.start<'11-01' AND w.until>'10-01' ORDER BY w.start";
+        assert!(evidence(&[joined], false));
+        assert!(!evidence(&[joined], true));
+        for wrong in [
+            joined.replace("w.locked AS locked_on", "NULL AS locked_on"),
+            joined.replace("g.label='Rosewick'", "g.label='Rosebourne'"),
+            joined.replace("w.start<'11-01' AND w.until>'10-01'", "w.month='September'"),
+        ] {
+            assert!(!evidence(&[&wrong], false), "{wrong}");
+        }
         assert!(evidence(&[route, october], false));
         assert!(evidence(
             &[
