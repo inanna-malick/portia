@@ -613,7 +613,7 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
     assert!(receipt.diagnostic);
     let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture_json_path).unwrap()).unwrap();
     assert_eq!(capture["capture_scope"]["independent_worlds"], 2);
-    let mut slots = BTreeSet::new();
+    let mut slots = std::collections::BTreeSet::new();
     for ob in capture["obligations"].as_array().unwrap().iter().filter(|ob| ob["bank_name"] == "OrientTrunk") {
         let lo = ob["slot_lo"].as_u64().unwrap();
         let hi = ob["slot_hi"].as_u64().unwrap();
