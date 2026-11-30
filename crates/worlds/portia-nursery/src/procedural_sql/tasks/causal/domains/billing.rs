@@ -38,30 +38,45 @@ pub(super) fn node(
         ResolutionLocus::DbSettled
     };
     let mut turn = CausalTurn::new(ArcTemplate::BitemporalBilling, beat, resolution);
-    let (mut request,reply,mut oracle)=match beat {
+    let service = if postings.is_some() {
+        format!("For the service on those statements, which tier applied to that {customer}")
+    } else {
+        format!("For that {customer}'s Saturday service, which tier applied")
+    };
+    let (request,reply,mut oracle)=match beat {
         StoryBeat::Opening => (
-            format!("How many {unit}s did {name} use on Saturday, October 31, and what was the total charge in cents?"),
+            if postings.is_some() {
+                format!("On the non-voided posted statements for Saturday, October 31, how many {unit}s was {name} billed for and what was the total charge in cents?")
+            } else {
+                format!("How many {unit}s did {name} use on Saturday, October 31, and what was the total charge in cents?")
+            },
             "Use the service date and the amounts on the issued bills.".to_owned(),
             read(format!("SELECT SUM({i}.{qty}),SUM({i}.{charged}) FROM {ledger} WHERE {scope};"),&[a,i])),
         StoryBeat::Complication if retained => (
-            format!("For that {customer}'s Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
+            format!("{service}, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
             "Use the tier effective on the service date and the information recorded by each cutoff.".to_owned(),
             read(format!("SELECT DISTINCT {p}.{tier},{original} AS invoiced_unit_cents,{revised} AS corrected_unit_cents FROM {ledger} {assigned} WHERE {scope} ORDER BY {p}.{tier};"),&[a,h,p,r,i])),
         StoryBeat::Complication => (
-            format!("For that {customer}'s Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
+            format!("{service}, and what were its unit prices as known on the invoice date and on Monday, November 2?"),
             "Report the retained tier and its start date. Leave the missing Saturday tier unresolved.".to_owned(),
             read(current.clone(),&[a,h,p])),
         StoryBeat::Resolution => {
-            let (assignment,prompt,relations)=if retained {
-                (assigned,format!("How many cents should we credit that {customer} for all of Saturday's bills using the correction on file by Monday?"),vec![a,h,i,p,r])
+            let (assignment, prompt, relations) = if retained {
+                let bills = if postings.is_some() { "those Saturday statements" } else { "all of Saturday's bills" };
+                let prompt = format!("How many cents should we credit that {customer} for {bills} using the correction on file by Monday?");
+                (assigned, prompt, vec![a,h,i,p,r])
             } else {
-                (format!("JOIN {p} ON {p}.{pid} IN (SELECT {pid} FROM {r} WHERE {valid}<={i}.{day} AND {posted}<='2026-11-02')"),format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday."),vec![a,i,p,r])
+                let prompt = if postings.is_some() {
+                    format!("Using the corrections on file by Monday, what credit in cents would that {customer} get on those Saturday statements under each possible tier?")
+                } else {
+                    format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday.")
+                };
+                (format!("JOIN {p} ON {p}.{pid} IN (SELECT {pid} FROM {r} WHERE {valid}<={i}.{day} AND {posted}<='2026-11-02')"), prompt, vec![a,i,p,r])
             };
             (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT {p}.{tier},SUM({i}.{charged}-{i}.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY {p}.{pid},{p}.{tier} ORDER BY {p}.{tier};"),&relations))
         }
     };
     if let Some([journal, ..]) = postings {
-        request.push_str(" Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.");
         if resolution != ResolutionLocus::EvidenceStraddlesTarget {
             if let NodeOracleSpec::ReadQuery { required_tables, .. } = &mut oracle {
                 required_tables.push(journal.to_owned());

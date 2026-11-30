@@ -585,31 +585,58 @@ fn localized_dispatch_dialogue_cites_the_measured_frontier() {
 }
 
 #[test]
-fn billing_posting_scopes_keep_blank_exception_reasons_on_each_surface() {
-    // A blank reason belongs to a posted statement, even when another posting has a void reason.
-    let blank = [
+fn billing_statement_eligibility_is_stated_once_then_referenced_in_each_language() {
+    let scopes = [
+        ["non-voided posted statements", "those statements", "those Saturday statements"],
+        ["已过账且未作废的账单", "这些账单", "这几张周六的账单"],
+        ["facturas contabilizadas y no anuladas", "esas facturas", "esas facturas del sábado"],
+        ["計上済みで取り消されていない請求書", "その請求書", "その土曜日の請求書"],
+        ["проведённым и неаннулированным счетам", "этим счетам", "этим субботним счетам"],
+        ["gebuchten und nicht stornierten Rechnungen", "diesen Rechnungen", "diese Samstagsrechnungen"],
+        ["factures comptabilisées et non annulées", "ces factures", "ces factures du samedi"],
+        ["tagihan yang sudah dibukukan dan tidak dibatalkan", "tagihan tersebut", "tagihan Sabtu tersebut"],
+    ];
+    // These are the retired hints from the previously sealed bank.
+    let retired = [
         "A blank exception reason is valid", "异常原因留空", "motivo de excepción está en blanco",
         "例外理由が空欄", "причина исключения не указана", "leeres Feld für den Ausnahmegrund",
         "motif d’exception est vide", "alasan pengecualian kosong",
     ];
+    let check_scope = |text: &str, locale: usize, depth: usize, has_postings: bool| {
+        assert!(!text.contains(retired[locale]), "{text}");
+        let scope = scopes[locale];
+        assert_eq!(text.matches(scope[0]).count(), usize::from(has_postings && depth == 0), "{text}");
+        if has_postings {
+            assert!(text.contains(scope[depth]), "{text}");
+        }
+    };
     for (null_exclusion, fanout) in [(false, false), (true, false), (false, true), (true, true)] {
-        let state = CausalWorldState {
-            disturbances: crate::procedural_sql::OperationalDisturbances {
-                three_valued_null_exclusion: null_exclusion,
-                join_fanout: fanout,
-                ..Default::default()
-            },
-            projection: DbProjectionOp::Billing { retained_history: true },
-            operational_rows: 25.try_into().unwrap(),
-        };
-        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
-        for beat in StoryBeat::ALL {
-            let node = operational_node(&world, beat);
-            for (lang, fragment) in ScenarioLanguage::ALL.into_iter().zip(blank) {
-                for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
-                    let request = render_operational_request(&world, &node, channel, lang, OperationalPromptFlavor::Plain).unwrap();
-                    let marker = if channel.is_subagent() { blank[0] } else { fragment };
-                    assert_eq!(request.user_prompt.matches(marker).count(), usize::from(null_exclusion || fanout), "{channel:?} {beat:?} {lang:?}: {}", request.user_prompt);
+        for retained_history in [false, true] {
+            let state = CausalWorldState {
+                disturbances: crate::procedural_sql::OperationalDisturbances {
+                    three_valued_null_exclusion: null_exclusion,
+                    join_fanout: fanout,
+                    ..Default::default()
+                },
+                projection: DbProjectionOp::Billing { retained_history },
+                operational_rows: 25.try_into().unwrap(),
+            };
+            for partition in WorldPartition::ALL {
+                for seed in [77, 841] { // canonical and alternate English requests
+                    let world = ProceduralSqlWorld::from_causal(partition, seed, state);
+                    for (depth, beat) in StoryBeat::ALL.into_iter().enumerate() {
+                        let node = operational_node(&world, beat);
+                        check_scope(&node.user_prompt, 0, depth, null_exclusion || fanout);
+                        for (i, lang) in ScenarioLanguage::ALL.into_iter().enumerate() {
+                            for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+                                let locale = if channel.is_subagent() { 0 } else { i };
+                                for flavor in [OperationalPromptFlavor::Plain, OperationalPromptFlavor::ShiftHandoff] {
+                                    let prompt = render_operational_request(&world, &node, channel, lang, flavor).unwrap();
+                                    check_scope(&prompt.user_prompt, locale, depth, null_exclusion || fanout);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
