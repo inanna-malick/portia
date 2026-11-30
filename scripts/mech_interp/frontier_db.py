@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS room_runs (
     ancestor_terminal_mode TEXT,
     act TEXT NOT NULL,
     act_flavor TEXT NOT NULL,
-    schema_archetype TEXT NOT NULL,
+    schema_archetype TEXT,
     persona TEXT NOT NULL,
     stance TEXT NOT NULL,
     language TEXT NOT NULL,
@@ -275,73 +275,124 @@ SELECT
     c.failure_class AS fail_4b,
     a.tags_csv AS tags_08b,
     b.tags_csv AS tags_2b,
-    c.tags_csv AS tags_4b
-FROM (SELECT DISTINCT round_tag, episode_index, tree_id, node_id, parent_node_id, depth, act, schema_archetype, persona, stance, language, task_family, task_subkind, modifiers_csv FROM room_runs) k
+    c.tags_csv AS tags_4b,
+    COALESCE(a.arc_family, b.arc_family, c.arc_family) AS arc_family
+FROM (SELECT DISTINCT round_tag, tree_id, node_id FROM room_runs) k
 LEFT JOIN room_runs a ON a.round_tag = k.round_tag AND a.scale_tag = '08b' AND a.tree_id = k.tree_id AND a.node_id = k.node_id
 LEFT JOIN room_runs b ON b.round_tag = k.round_tag AND b.scale_tag = '2b'  AND b.tree_id = k.tree_id AND b.node_id = k.node_id
 LEFT JOIN room_runs c ON c.round_tag = k.round_tag AND c.scale_tag = '4b'  AND c.tree_id = k.tree_id AND c.node_id = k.node_id;
 """
 
 
+def _operational_axes(node: Dict[str, Any], entry: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    kind = node.get("task_kind")
+    task = kind.get("operational") if isinstance(kind, dict) else None
+    from_room = task.get("arc") if isinstance(task, dict) else None
+    from_bank = entry.get("family")
+    if from_bank and from_room and from_bank != from_room:
+        raise ValueError(f"Operational room family {from_room} differs from bank family {from_bank}")
+    return from_bank or from_room, task.get("beat") if isinstance(task, dict) else None
+
+
+def _legacy_room_constraints(conn: sqlite3.Connection) -> set[str]:
+    return {c[1] for c in conn.execute("PRAGMA table_info(room_runs)")
+            if c[1] in ("passed", "schema_archetype") and c[3]}
+
+
+def _migrate_outcomes(conn: sqlite3.Connection) -> None:
+    for column in ("bank_content_sha256 TEXT", "bank_partition TEXT", "needs_review_nodes INTEGER NOT NULL DEFAULT 0",
+                   "flagged_spec_defects INTEGER NOT NULL DEFAULT 0",
+                   "graded_nodes INTEGER GENERATED ALWAYS AS (max(0,total_nodes-ungraded_nodes)) VIRTUAL"):
+        conn.execute("ALTER TABLE runs ADD COLUMN " + column)
+    for run_id, ev_path in conn.execute("SELECT run_id, eval_json_path FROM runs"):
+        if not Path(ev_path).is_file():
+            # The original reader wrote unknown_failure for NeedsReview. Without the
+            # source, an ambiguous record cannot serve as a negative training example.
+            conn.execute("UPDATE room_runs SET verdict_tier='unclassified', passed=NULL, failure_class=NULL "
+                         "WHERE run_id=? AND failure_class='unknown_failure'", (run_id,))
+            continue
+        report = json.loads(Path(ev_path).read_text(encoding="utf-8"))
+        overall = report.get("overall", {})
+        conn.execute("UPDATE runs SET bank_content_sha256=?, bank_partition=?, needs_review_nodes=?, "
+                     "flagged_spec_defects=? WHERE run_id=?", (report.get("bank_content_sha256"),
+                     report.get("bank_partition"), overall.get("needs_review", 0),
+                     overall.get("flagged_spec_defects", 0), run_id))
+        for episode in report.get("episodes", []):
+            for node in episode["nodes"]:
+                tier = _verdict_tier(node["verdict"])
+                key = (run_id, episode["tree_id"], node["node_id"])
+                if tier in ("needs_review", "ungraded"):
+                    conn.execute("UPDATE room_runs SET verdict_tier=?, passed=NULL, failure_class=NULL "
+                                 "WHERE run_id=? AND tree_id=? AND node_id=?", (tier, *key))
+                if tier == "needs_review":
+                    conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:needs_review')", key)
+                if _confirmed_defect(node):
+                    conn.execute("UPDATE room_runs SET flagged_spec_defect=1 WHERE run_id=? AND tree_id=? AND node_id=?", key)
+                    conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:confirmed_spec_defect')", key)
+    conn.execute("UPDATE room_runs SET passed=NULL, failure_class=NULL WHERE verdict_tier IN ('ungraded', 'needs_review')")
+    conn.execute("DELETE FROM room_tags WHERE tag_kind IN ('mechanism','failure','abort') AND EXISTS "
+                 "(SELECT 1 FROM room_runs r WHERE r.run_id=room_tags.run_id AND r.tree_id=room_tags.tree_id "
+                 "AND r.node_id=room_tags.node_id AND r.passed IS NULL)")
+    conn.execute("UPDATE room_runs AS child SET ancestor_passed=(SELECT p.passed FROM room_runs p "
+                 "WHERE p.run_id=child.run_id AND p.tree_id=child.tree_id AND p.node_id=child.parent_node_id)")
+
+
+def _migrate_world_axes(conn: sqlite3.Connection) -> None:
+    # Recover missing families from the reported inventory or a room's typed task.
+    for run_id, path, digest in conn.execute(
+        "SELECT run_id, eval_json_path, bank_content_sha256 FROM runs WHERE EXISTS "
+        "(SELECT 1 FROM room_runs r WHERE r.run_id=runs.run_id AND r.task_family='operational' AND r.arc_family IS NULL)"
+    ):
+        if not Path(path).is_file():
+            continue
+        report = json.loads(Path(path).read_text(encoding="utf-8"))
+        if digest and report.get("bank_content_sha256") != digest:
+            continue
+        inventory = report.get("bank_inventory", {})
+        for episode in report.get("episodes", []):
+            tree_id = episode["tree_id"]
+            for node in episode["nodes"]:
+                family, _ = _operational_axes(node, inventory.get(tree_id, {}))
+                if family:
+                    conn.execute("UPDATE room_runs SET arc_family=? WHERE run_id=? AND tree_id=? AND node_id=? "
+                                 "AND arc_family IS NULL", (family, run_id, tree_id, node["node_id"]))
+    conn.execute("UPDATE room_runs SET schema_archetype=NULL, pk_shape=NULL, naming_style=NULL, constraint_trait=NULL, "
+                 "topology_shape=NULL, row_scale=NULL WHERE task_family='operational' OR arc_family IS NOT NULL")
+    conn.execute("UPDATE room_runs SET schema_archetype=NULL WHERE schema_archetype IN ('', 'None', 'unknown')")
+    conn.execute("DELETE FROM room_tags WHERE tag_kind='schema_trait' AND EXISTS "
+                 "(SELECT 1 FROM room_runs r WHERE r.run_id=room_tags.run_id AND r.tree_id=room_tags.tree_id "
+                 "AND r.node_id=room_tags.node_id AND (r.task_family='operational' OR r.arc_family IS NOT NULL))")
+    conn.execute("DELETE FROM room_tags WHERE tag_kind='archetype' AND EXISTS "
+                 "(SELECT 1 FROM room_runs r WHERE r.run_id=room_tags.run_id AND r.tree_id=room_tags.tree_id "
+                 "AND r.node_id=room_tags.node_id AND r.schema_archetype IS NULL)")
+    conn.execute("INSERT OR IGNORE INTO room_tags SELECT run_id, tree_id, node_id, 'family', 'family:' || arc_family "
+                 "FROM room_runs WHERE arc_family IS NOT NULL")
+    conn.execute("UPDATE room_runs SET tags_csv=coalesce((SELECT group_concat(tag) FROM "
+                 "(SELECT tag FROM room_tags t WHERE t.run_id=room_runs.run_id AND t.tree_id=room_runs.tree_id "
+                 "AND t.node_id=room_runs.node_id ORDER BY tag_kind, tag)), '') "
+                 "WHERE schema_archetype IS NULL OR passed IS NULL OR flagged_spec_defect=1")
+
+
 def _initialize_schema(conn: sqlite3.Connection) -> None:
-    old = list(conn.execute("PRAGMA table_info(room_runs)"))
-    if any(col[1] == "passed" and col[3] for col in old):
-        # Rebuild the original NOT NULL outcome without losing existing run IDs or room tags.
+    if _legacy_room_constraints(conn):
         # SQLite requires foreign keys off outside the transaction to replace a parent table.
         conn.execute("PRAGMA foreign_keys = OFF")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            # Another indexer may have finished the upgrade while we waited for its write lock.
-            if not any(col[1] == "passed" and col[3] for col in conn.execute("PRAGMA table_info(room_runs)")):
-                conn.commit()
-                conn.execute("PRAGMA foreign_keys = ON")
-                conn.executescript(SCHEMA_SQL)
-                return
-            conn.execute("DROP VIEW IF EXISTS v_multiscale_frontier")
-            table_sql = SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS room_runs (", 1)[1].split(");", 1)[0]
-            conn.execute("CREATE TABLE room_runs_new (" + table_sql + ")")
-            columns = ", ".join(col[1] for col in old)
-            conn.execute(f"INSERT INTO room_runs_new ({columns}) SELECT {columns} FROM room_runs")
-            conn.execute("DROP TABLE room_runs")
-            conn.execute("ALTER TABLE room_runs_new RENAME TO room_runs")
-            for column in ("bank_content_sha256 TEXT", "bank_partition TEXT", "needs_review_nodes INTEGER NOT NULL DEFAULT 0",
-                           "flagged_spec_defects INTEGER NOT NULL DEFAULT 0",
-                           "graded_nodes INTEGER GENERATED ALWAYS AS (max(0,total_nodes-ungraded_nodes)) VIRTUAL"):
-                conn.execute("ALTER TABLE runs ADD COLUMN " + column)
-            for run_id, ev_path in conn.execute("SELECT run_id, eval_json_path FROM runs"):
-                if not Path(ev_path).is_file():
-                    # The original reader wrote unknown_failure for NeedsReview. Without the
-                    # source, an ambiguous record cannot serve as a negative training example.
-                    conn.execute("UPDATE room_runs SET verdict_tier='unclassified', passed=NULL, failure_class=NULL "
-                                 "WHERE run_id=? AND failure_class='unknown_failure'", (run_id,))
-                    continue
-                report = json.loads(Path(ev_path).read_text(encoding="utf-8"))
-                overall = report.get("overall", {})
-                conn.execute("UPDATE runs SET bank_content_sha256=?, bank_partition=?, needs_review_nodes=?, "
-                             "flagged_spec_defects=? WHERE run_id=?", (report.get("bank_content_sha256"),
-                             report.get("bank_partition"), overall.get("needs_review", 0),
-                             overall.get("flagged_spec_defects", 0), run_id))
-                for episode in report.get("episodes", []):
-                    for node in episode["nodes"]:
-                        tier = _verdict_tier(node["verdict"])
-                        key = (run_id, episode["tree_id"], node["node_id"])
-                        if tier in ("needs_review", "ungraded"):
-                            conn.execute("UPDATE room_runs SET verdict_tier=?, passed=NULL, failure_class=NULL "
-                                         "WHERE run_id=? AND tree_id=? AND node_id=?", (tier, *key))
-                        if tier == "needs_review":
-                            conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:needs_review')", key)
-                        if _confirmed_defect(node):
-                            conn.execute("UPDATE room_runs SET flagged_spec_defect=1 WHERE run_id=? AND tree_id=? AND node_id=?", key)
-                            conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:confirmed_spec_defect')", key)
-            conn.execute("UPDATE room_runs SET passed=NULL, failure_class=NULL WHERE verdict_tier IN ('ungraded', 'needs_review')")
-            conn.execute("DELETE FROM room_tags WHERE tag_kind IN ('mechanism','failure','abort') AND EXISTS "
-                         "(SELECT 1 FROM room_runs r WHERE r.run_id=room_tags.run_id AND r.tree_id=room_tags.tree_id "
-                         "AND r.node_id=room_tags.node_id AND r.passed IS NULL)")
-            conn.execute("UPDATE room_runs SET tags_csv=coalesce((SELECT group_concat(tag) FROM "
-                         "(SELECT tag FROM room_tags t WHERE t.run_id=room_runs.run_id AND t.tree_id=room_runs.tree_id "
-                         "AND t.node_id=room_runs.node_id ORDER BY tag_kind, tag)), '') WHERE passed IS NULL OR flagged_spec_defect=1")
-            conn.execute("UPDATE room_runs AS child SET ancestor_passed=(SELECT p.passed FROM room_runs p "
-                         "WHERE p.run_id=child.run_id AND p.tree_id=child.tree_id AND p.node_id=child.parent_node_id)")
+            # Another indexer may have upgraded the ledger while we waited for its write lock.
+            legacy = _legacy_room_constraints(conn)
+            if legacy:
+                conn.execute("DROP VIEW IF EXISTS v_multiscale_frontier")
+                table_sql = SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS room_runs (", 1)[1].split(");", 1)[0]
+                conn.execute("CREATE TABLE room_runs_new (" + table_sql + ")")
+                columns = ", ".join(col[1] for col in conn.execute("PRAGMA table_info(room_runs)"))
+                conn.execute(f"INSERT INTO room_runs_new ({columns}) SELECT {columns} FROM room_runs")
+                conn.execute("DROP TABLE room_runs")
+                conn.execute("ALTER TABLE room_runs_new RENAME TO room_runs")
+                if "passed" in legacy:
+                    _migrate_outcomes(conn)
+                _migrate_world_axes(conn)
+                conn.execute(SCHEMA_SQL[SCHEMA_SQL.index("CREATE VIEW IF NOT EXISTS v_multiscale_frontier"):])
         conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_SQL)
 
@@ -597,8 +648,11 @@ def index_eval_report_into_db(
                     act_name, act_flavor = _parse_act(n.get("act"))
                     s_trait = str(n.get("schema_trait", ep.get("schema_trait", "")))
                     fam, subk, dml_op, appr_k = _parse_task_kind(n.get("task_kind"))
-                    if fam == "operational":
-                        # Operational projections have no classic PK/naming/topology axes.
+                    arc_family, story_beat = _operational_axes(n, entry)
+                    archetype = n.get("schema_archetype") or None
+                    if fam == "operational" or arc_family is not None:
+                        # Operational projections have no classic archetype or PK/naming/topology axes.
+                        archetype = None
                         pk_s = nam_s = con_s = top_s = c_cnt = r_cnt = None
                     else:
                         pk_s, nam_s, con_s, top_s, c_cnt, r_cnt = _parse_schema_trait(s_trait)
@@ -699,12 +753,14 @@ def index_eval_report_into_db(
                             tags.append(("schema_trait", f"trait:{tr_lbl}"))
                     tags.append(("persona", f"persona:{n.get('persona', 'unknown')}"))
                     tags.append(("stance", f"stance:{n.get('stance', 'unknown')}"))
-                    tags.append(("archetype", f"archetype:{n.get('schema_archetype', 'unknown')}"))
+                    if archetype:
+                        tags.append(("archetype", f"archetype:{archetype}"))
                     tags.append(("task", f"task:{fam}:{subk}"))
 
-                    for kind in ("family", "transfer_dataset"):
-                        if entry.get(kind):
-                            tags.append((kind, f"{kind}:{entry[kind]}"))
+                    if arc_family:
+                        tags.append(("family", f"family:{arc_family}"))
+                    if entry.get("transfer_dataset"):
+                        tags.append(("transfer_dataset", f"transfer_dataset:{entry['transfer_dataset']}"))
                     if purpose:
                         tags.append(("portfolio", f"portfolio:{purpose}"))
                     for name, active in entry.get("disturbances", {}).items():
@@ -771,7 +827,7 @@ def index_eval_report_into_db(
                             anc_term_mode,
                             act_name,
                             act_flavor,
-                            str(n.get("schema_archetype", "")),
+                            archetype,
                             str(n.get("persona", "")),
                             str(n.get("stance", "")),
                             str(n.get("language", "")),
@@ -822,9 +878,7 @@ def index_eval_report_into_db(
                             plan_contra,
                             n.get("elapsed_ms"),
                             str(n.get("user_prompt", "")),
-                            purpose, entry.get("family"),
-                            (n.get("task_kind", {}).get("operational", {}).get("beat")
-                             if isinstance(n.get("task_kind"), dict) else None),
+                            purpose, arc_family, story_beat,
                             projections.get(tid),
                             str(entry["world_seed"]) if entry.get("world_seed") is not None else None,
                             entry.get("transfer_dataset"), int(has_defect),
@@ -843,7 +897,7 @@ def index_eval_report_into_db(
 
 def _query_connection(db_path: str | Path) -> sqlite3.Connection:
     source = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
-    if any(c[1] == "passed" and c[3] for c in source.execute("PRAGMA table_info(room_runs)")):
+    if _legacy_room_constraints(source):
         # A read-only historical ledger can be queried directly. Apply the same migration
         # to a private temporary SQLite copy so the archived index remains byte-identical.
         copy = sqlite3.connect("")
