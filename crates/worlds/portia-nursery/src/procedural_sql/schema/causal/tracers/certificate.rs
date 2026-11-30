@@ -11,7 +11,6 @@ fn open(t: &Tracer, seed: &str) -> Result<SqlxMultiDbBackend> {
     Ok(db)
 }
 
-
 impl Tracer {
     fn law_endpoints(&self, db: &SqlxMultiDbBackend) -> Result<(i64, i64, AlgebraicBoundLaw)> {
         let LiveSqlxPool::Sqlite(pool) = db.pool() else {
@@ -22,10 +21,10 @@ impl Tracer {
             DbProjectionOp::Dispatch { .. } => {
                 // One authentic in-window observation is sufficient for existence on this append-only feed.
                 // To exclude all hidden misses requires certified coverage of the same source, site and shift.
-                let query=self.sql("SELECT EXISTS(SELECT 1 FROM $events e JOIN $runs r ON e.$run=r.$run WHERE r.$site=? AND r.$shift=7 AND e.$source='carrier' AND e.$kind='miss' AND e.$valid_min>=0 AND e.$valid_min<360), MAX($through_min) FROM $frontiers WHERE $site=? AND $shift=7 AND $source='carrier' AND $certified=1");
+                let query=self.sql("SELECT EXISTS(SELECT 1 FROM $events e JOIN $runs r ON e.$run=r.$run WHERE r.$site=? AND r.$shift=7 AND e.$source='$carrier' AND e.$kind='$miss' AND e.$valid_min>=0 AND e.$valid_min<360), MAX($through_min) FROM $frontiers WHERE $site=? AND $shift=7 AND $source='$carrier' AND $certified=1");
                 let (miss, through): (i64, Option<i64>) =
                     db.block_on(sqlx::query_as(&query).bind(bin).bind(bin).fetch_one(pool))?;
-                let upper = i64::from(miss != 0 || !through.is_some_and(|v| v >= 360));
+                let upper = i64::from(miss != 0 || through.is_none_or(|v| v < 360));
                 Ok((miss, upper, AlgebraicBoundLaw::CertifiedAppendOnlyCoverage))
             }
             DbProjectionOp::Receiving { .. } => {

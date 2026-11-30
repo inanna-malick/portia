@@ -119,3 +119,38 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
         }
     }
 }
+
+#[test]
+fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
+    use crate::procedural_sql::{
+        tree::try_operational_tree, evaluate_node_submission, replay_lineage_on_live_driver,
+        CausalWorldState, InteractionChannel, NodeSubmission, TraceSteps,
+    };
+    let ops = [
+        DbProjectionOp::Dispatch {frontier: DispatchFrontier::ShiftComplete,observed_miss:false},
+        DbProjectionOp::Dispatch {frontier: DispatchFrontier::ShiftComplete,observed_miss:true},
+        DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging,observed_miss:false},
+        DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging,observed_miss:true},
+        DbProjectionOp::Receiving {evidence: ReceiptEvidence::LinkedPosted},
+        DbProjectionOp::Receiving {evidence: ReceiptEvidence::LinkedMissing},
+        DbProjectionOp::Receiving {evidence: ReceiptEvidence::UnlinkedMovement},
+        DbProjectionOp::Receiving {evidence: ReceiptEvidence::OffDatabase},
+    ];
+    for projection in ops {
+        let world=ProceduralSqlWorld::try_from_causal(
+            WorldPartition::CalibrationTrain,37,
+            CausalWorldState {projection,operational_rows:160u16.try_into().unwrap()}
+        ).unwrap();
+        let tree=try_operational_tree(world,InteractionChannel::HumanColleague,0).unwrap();
+        for node in &tree.nodes {
+            let replay=replay_lineage_on_live_driver(&tree,node.node_id())
+                .unwrap_or_else(|e|panic!("{projection:?}/{}: {e:#}",node.node_id()));
+            let verdict=evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{
+                inherited_history:&replay.inherited_history,
+                steps:TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path:None,post_sqlite_path:None,
+            });
+            assert!(verdict.is_perfect(),"{projection:?}/{}: {verdict:?}",node.node_id());
+        }
+    }
+}
