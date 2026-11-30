@@ -94,8 +94,26 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
     assert!(!md.contains("Base W_0"));
     assert!(!md.contains("Fully Happy Colleague %"));
 
+    assert!(report.by_archetype.is_empty());
+    assert!(!md.contains("By Schema Archetype"));
+    let mut historical = report.clone();
+    let placeholder = eval_bank.trees[0].schema_archetype;
+    historical
+        .by_archetype
+        .insert(placeholder, historical.overall.clone());
+    for ep in &mut historical.episodes {
+        for room in ep.nodes.iter_mut().chain(&mut ep.lineage_setup) {
+            room.schema_archetype = Some(placeholder);
+        }
+    }
     let regraded =
-        regrade_report_with_bank(report.clone(), &eval_bank).expect("regrade SubagentIpc report");
+        regrade_report_with_bank(historical, &eval_bank).expect("regrade SubagentIpc report");
+    assert!(regraded.by_archetype.is_empty());
+    assert!(regraded
+        .episodes
+        .iter()
+        .flat_map(|ep| ep.nodes.iter().chain(&ep.lineage_setup))
+        .all(|r| r.schema_archetype.is_none()));
     assert_eq!(regraded.channel, InteractionChannel::SubagentIpc);
     assert_eq!(regraded.overall.passed, 216);
     assert_eq!(regraded.overall.colleague_satisfied, 216);

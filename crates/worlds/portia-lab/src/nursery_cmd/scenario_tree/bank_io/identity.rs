@@ -350,7 +350,13 @@ impl ScenarioBankIdentity {
                 ensure!(
                     super::super::twinned_bank::same_twin_task(&expected.task_kind, &rec.task_kind)
                         && rec.act == material.act
-                        && rec.schema_archetype == material.schema_archetype,
+                        && match material.world.classic() {
+                            Some(_) => rec.schema_archetype == Some(material.schema_archetype),
+                            // Earlier v3 receipts persisted the source tree's placeholder here.
+                            None => rec
+                                .schema_archetype
+                                .is_none_or(|old| old == material.schema_archetype),
+                        },
                     "mismatched report task {} node {}",
                     ep.tree_id,
                     rec.node_id

@@ -512,7 +512,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         depth: node.depth(),
         act: tree.act,
         difficulty_tier: node.difficulty_tier(&tree.world),
-        schema_archetype: tree.schema_archetype,
+        schema_archetype: tree.world.classic().map(|_| tree.schema_archetype),
         persona: node.persona(),
         modifiers: node.active_modifiers(),
         stance: node.stance,
