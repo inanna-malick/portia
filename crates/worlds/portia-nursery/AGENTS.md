@@ -4,6 +4,8 @@
 
 ---
 
+The live-driver regression in `tasks/causal/domains/tests/attendance.rs` grades two-day attendance and claim support on both interaction channels, including scoped counterfactuals and calibration Ask labels.
+
 For a two-day distinct-population bound, `oracle/grading/evidence/relations/population.rs` authenticates separate maximum and sum reads over the declared dated relation and the applicable roster basis and cardinality.
 
 A released dispatch covered-slice directive can bind a strict event-clock cutoff in the final SQL to its authenticated pre-Ask carrier-frontier cell. `oracle/grading/kripke/fiber/covered_slice.rs` proves the source and runs the same operand against each SQLite mutant.
