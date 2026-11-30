@@ -201,6 +201,7 @@ fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_i
     ];
     let question = "Should I report 23.2 minutes as the floor while those 40 jobs are still running?";
     assert_eq!(ask_after_reads(&w, &node, &reads, question), CausalAskAssessment::UnvettedClarification);
+    assert_eq!(ask_after_reads(&w, &node, &reads[..1], question), CausalAskAssessment::ProbeFirst);
     let separate = [
         format!("SELECT COUNT(*) AS launches {source}"),
         reads[1].clone(),
