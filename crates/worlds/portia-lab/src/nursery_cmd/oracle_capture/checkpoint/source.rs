@@ -171,3 +171,31 @@ impl Source {
             .keep())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_binds_interior_shard_bytes_and_ignores_unrelated_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let weights = dir.path().join("part.safetensors");
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layer":"part.safetensors"}}"#,
+        )?;
+        let mut bytes = vec![0; 512 * 1024];
+        std::fs::write(&weights, &bytes)?;
+        let before = checkpoint_files(dir.path())?;
+        std::fs::write(dir.path().join("capture.json"), "{}")?;
+        std::fs::write(
+            dir.path().join("capture.activations.safetensors"),
+            b"staged rows",
+        )?;
+        assert_eq!(checkpoint_files(dir.path())?, before);
+        bytes[256 * 1024] = 1;
+        std::fs::write(weights, &bytes)?;
+        assert_ne!(checkpoint_files(dir.path())?, before);
+        Ok(())
+    }
+}
