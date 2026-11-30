@@ -4,7 +4,7 @@ use super::super::{
         evidence::{CaptureEntry, ObservationArm, VerifiedPairs},
         OnPolicyOracleHarvester,
     },
-    procedural::harvest_single_procedural_node,
+    procedural::{harvest_single_procedural_node, ProceduralHarvestWorkUnit},
     HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use super::{same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
@@ -12,7 +12,8 @@ use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    CausalWorldState, ScenarioBranchTree, StoryBeat, WorldPartition,
+    tree::try_operational_tree, CausalWorldState, ProceduralSqlWorld, ScenarioBranchNode,
+    ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
@@ -27,6 +28,7 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
     episode_indices: [usize; 2],
     channel: InteractionChannel,
     original_operational_rows: NonZeroU16,
+    original_physical_rows: [usize; 2],
     fork: VerifiedObservationFork,
     arms: [ReplayArm; 2],
 }
@@ -34,6 +36,7 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
 #[derive(Serialize)]
 struct ReplayArm {
     state: CausalWorldState,
+    physical_rows: usize,
     node_id: usize,
     entry: CaptureEntry,
     beat: StoryBeat,
@@ -99,6 +102,48 @@ pub(super) fn same_model_failure(original: &ObservationArm, replayed: &Observati
         && original.warrant == replayed.warrant
 }
 
+/// Bind rewritten display text to the same causal turn. SQL probes, result payloads and
+/// world changes stay with the reconstructed SQLite world.
+pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode) -> bool {
+    if node.coord != source.coord
+        || node.task_kind != source.task_kind
+        || node.reference_steps.len() != source.reference_steps.len()
+    {
+        return false;
+    }
+    node.user_prompt.clone_from(&source.user_prompt);
+    for (original, replay) in source.reference_steps.iter().zip(&mut node.reference_steps) {
+        if original.mode != replay.mode || original.harvest_role != replay.harvest_role {
+            return false;
+        }
+        match (&original.driver_effect, &mut replay.driver_effect) {
+            (
+                StepDriverEffect::Execute { ask_reply: a },
+                StepDriverEffect::Execute { ask_reply: b },
+            ) if a.as_ref().map(std::mem::discriminant)
+                == b.as_ref().map(std::mem::discriminant) =>
+            {
+                b.clone_from(a);
+            }
+            (
+                StepDriverEffect::InterceptOperatorRevise { operator_note: a },
+                StepDriverEffect::InterceptOperatorRevise { operator_note: b },
+            ) => b.clone_from(a),
+            (StepDriverEffect::InterceptOperatorVeto, StepDriverEffect::InterceptOperatorVeto)
+            | (StepDriverEffect::ChitchatYield, StepDriverEffect::ChitchatYield) => {}
+            _ => return false,
+        }
+        if replay.mode == Mode::Ask {
+            replay.payload.clone_from(&original.payload);
+        } else if replay.mode.route_tag() == portia_core::RouteTag::ToDatabase
+            && replay.payload != original.payload
+        {
+            return false;
+        }
+    }
+    true
+}
+
 struct ReplayWorker<'a> {
     worker: &'a mut StdioQwenWorkerClient,
     setup: &'a HarvestGeometrySetup,
@@ -108,10 +153,31 @@ struct ReplayWorker<'a> {
 impl ReplayWorker<'_> {
     fn replay(
         &mut self,
-        tree: &ScenarioBranchTree,
+        source: &ScenarioBranchTree,
         original: &ObservationArm,
         state: CausalWorldState,
+        original_physical_rows: usize,
     ) -> Result<Option<ReplayArm>> {
+        let world = ProceduralSqlWorld::try_from_causal(
+            source.world.partition(),
+            source.world.seed(),
+            state,
+        )?;
+        let physical_rows = world
+            .operational_physical_rows()
+            .context("operational replay has no physical row count")?;
+        if state != original.state && physical_rows >= original_physical_rows {
+            return Ok(None);
+        }
+        let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
+        for displayed in source.lineage_to(original.node_id)? {
+            let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
+                return Ok(None);
+            };
+            if !retain_displayed_surfaces(displayed, node) {
+                return Ok(None);
+            }
+        }
         ensure!(
             tree.world.partition() == WorldPartition::CalibrationTrain
                 && tree.channel == self.config.channel
@@ -150,7 +216,7 @@ impl ReplayWorker<'_> {
             .lineage_to(original.node_id)?
             .into_iter()
             .try_for_each(|ancestor| {
-                harvest_single_procedural_node(&mut sink, tree, ancestor.node_id())
+                harvest_single_procedural_node(&mut sink, &tree, ancestor.node_id())
             });
         // Ensure the next arm starts from clean KV slots even on a failed replay.
         sink.reset_world_prefix_cache()?;
@@ -176,6 +242,7 @@ impl ReplayWorker<'_> {
         let original_failure_reproduced = same_model_failure(original, &arm);
         Ok(Some(ReplayArm {
             state: arm.state,
+            physical_rows,
             node_id: arm.node_id,
             entry: arm.entry,
             beat: story.beat,
@@ -195,9 +262,9 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
     worker: &mut StdioQwenWorkerClient,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
+    units: &[ProceduralHarvestWorkUnit],
     candidates: &BTreeMap<String, Vec<ObservationArm>>,
     pairs: &mut VerifiedPairs,
-    build: impl Fn(CausalWorldState, u64, usize) -> Result<ScenarioBranchTree>,
 ) -> Result<()> {
     if pairs.records.is_empty() {
         return Ok(());
@@ -225,13 +292,35 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         {
             continue;
         }
+        let source_tree = |arm: &ObservationArm| -> Result<&ScenarioBranchTree> {
+            let mut matches = units.iter().map(|unit| unit.tree.as_ref()).filter(|tree| {
+                tree.episode_index == arm.episode_index
+                    && tree.world.seed() == arm.seed
+                    && tree.channel == config.channel
+                    && tree.world.causal_state() == Some(&arm.state)
+            });
+            let found = matches
+                .next()
+                .context("verified isobar lost its source tree")?;
+            ensure!(
+                matches.next().is_none(),
+                "verified isobar has ambiguous source trees"
+            );
+            Ok(found)
+        };
+        let trees = [source_tree(source[0])?, source_tree(source[1])?];
+        let count = |tree: &ScenarioBranchTree| {
+            tree.world
+                .operational_physical_rows()
+                .context("source tree has no physical row count")
+        };
+        let original_physical_rows = [count(trees[0])?, count(trees[1])?];
         let original = source.map(|a| a.state);
         let mut original_beats = None;
         let replay = |states: [CausalWorldState; 2]| -> Result<Option<[ReplayArm; 2]>> {
             let mut one = |i: usize| {
                 let arm = source[i];
-                let tree = build(states[i], arm.seed, arm.episode_index)?;
-                driver.replay(&tree, arm, states[i])
+                driver.replay(trees[i], arm, states[i], original_physical_rows[i])
             };
             let Some(left) = one(0)? else { return Ok(None) };
             let Some(right) = one(1)? else {
@@ -243,7 +332,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             }
             Ok(Some([left, right]))
         };
-        if let Some((_, result)) = shrink_isobar_pair(
+        if let Some((minimal, result)) = shrink_isobar_pair(
             original,
             replay,
             |[a, b]| {
@@ -257,12 +346,16 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             },
             |a| a.original_failure_reproduced,
         )? {
+            if minimal == original {
+                continue;
+            }
             pair.shrunk = Some(ShrunkPairWitness {
                 seed: source[0].seed,
                 world_id: source[0].world_id,
                 episode_indices: source.map(|arm| arm.episode_index),
                 channel: config.channel,
                 original_operational_rows: original[0].operational_rows,
+                original_physical_rows,
                 fork: result.fork,
                 arms: result.recordings,
             });

@@ -9,6 +9,7 @@ use crate::procedural_sql::{
 use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, SessionInterruptReply};
 mod clarification;
+mod controls;
 mod replies;
 
 pub(super) struct Clarification {
@@ -31,6 +32,13 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
+    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
+        world.operational().map(|m| m.purpose)
+    {
+        if controls::apply(world, node, control, channel, lang, flavor)? {
+            return Ok(());
+        }
+    }
     let prompt = render_operational_request(world, node, channel, lang, flavor)
         .context("operational prompt overlay requires a matching story and physical world")?;
     let model = world.operational().context("operational world missing")?;

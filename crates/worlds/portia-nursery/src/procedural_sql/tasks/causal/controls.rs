@@ -14,7 +14,7 @@ pub(crate) fn node(world: &ProceduralSqlWorld, control: ScenarioControl, beat: S
         return super::domains::node(world, beat, coord, session, entering);
     }
     let [table, effective, entered, cost] = billing.tariff;
-    let price = billing.original - 17;
+    let price = billing.corrected_original_tier;
     let read_column = |expr: &str| format!("SELECT {expr} FROM {table} WHERE {cost}={price};");
     let pair = read_column(&format!("{effective},{entered}"));
     let canonical = format!("What was the effective date of the {price}-cent rate correction?");

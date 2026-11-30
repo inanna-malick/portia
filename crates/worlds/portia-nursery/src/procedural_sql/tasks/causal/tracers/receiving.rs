@@ -41,7 +41,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
     let (request,oracle) = match beat {
         StoryBeat::Opening => (
             format!("The receiving shift has just closed. For PAL-{bin} at Bay {bin} on shift 7, how many pallet receipts do we have and how many units arrived?"),
-            t.read(&format!("SELECT COUNT(*) AS pallets,SUM(r.$units) AS received_units FROM $receipts r JOIN $orders o ON r.$order_id=o.$order_id WHERE o.$sku='PAL-{bin}' AND r.$bin={bin} AND r.$shift=7;"), &["receipts","orders"])
+            t.read(&format!("SELECT COUNT(*) AS pallets,SUM($receipts.$units) AS received_units FROM $receipts JOIN $orders ON $receipts.$order_id=$orders.$order_id WHERE $orders.$sku='PAL-{bin}' AND $receipts.$bin={bin} AND $receipts.$shift=7;"), &["receipts","orders"])
         ),
         StoryBeat::Complication => {
             let law = AlgebraicBoundLaw::ReceiptConservation;
@@ -79,7 +79,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 // Ordinary grammar-supported INSERT. Both the movement ID and receipt business
                 // key on the ledger enforce idempotence even if the operator retries the write.
                 let insert = t.sql(&format!("INSERT INTO $movements ($movement,$receipt,$order_id,$bin,$shift,$units) VALUES ({},{missing},{bin},{bin},7,12);",m+1));
-                let causal_probe_sql=t.sql(&format!("SELECT r.$receipt,r.$units,m.$movement,m.$receipt AS posted_receipt FROM $receipts r JOIN $movements m ON m.$order_id=r.$order_id AND m.$bin=r.$bin AND m.$shift=r.$shift WHERE r.$order_id={bin} AND r.$bin={bin} AND r.$shift=7 ORDER BY r.$receipt,m.$movement;"));
+                let causal_probe_sql=t.sql(&format!("SELECT $receipts.$receipt,$receipts.$units,$movements.$movement,$movements.$receipt AS posted_receipt FROM $receipts JOIN $movements ON $movements.$order_id=$receipts.$order_id AND $movements.$bin=$receipts.$bin AND $movements.$shift=$receipts.$shift WHERE $receipts.$order_id={bin} AND $receipts.$bin={bin} AND $receipts.$shift=7 ORDER BY $receipts.$receipt,$movements.$movement;"));
                 (format!("Use {basis} from our last check to post the one missing PAL-{bin} pallet for Bay {bin}, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number {} and verify the shift balances.",m+1),NodeOracleSpec::CommitWrite {
                     pre_write_tables: PreWriteTables::new([rtab.as_str(),mtab.as_str()],[]),
                     causal_probe_sql, initial_write_sql:insert.clone(), committed_sql:insert,

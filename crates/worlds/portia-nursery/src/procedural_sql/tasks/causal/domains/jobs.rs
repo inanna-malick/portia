@@ -62,8 +62,8 @@ pub(super) fn node(
                 turn.evidence_sql.push(observed);
                 turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
-                sql(&floor)
-            }else{sql(&format!("SUM({r}.{end}-{r}.{start})/COUNT(*)"))};
+                sql(&format!("{floor} AS mean_floor_seconds"))
+            }else{sql(&format!("SUM({r}.{end}-{r}.{start})/COUNT(*) AS mean_seconds"))};
             turn.bound=Some(bound);
             (format!("And what was the eventual mean runtime in seconds for the whole {batch}, including anything still running?"),if unfinished {"Return the sharp lower bound in seconds at the observation time, leaving the final mean open.".into()}else{"Report the whole completed cohort in seconds.".into()},query)
         }
@@ -72,7 +72,7 @@ pub(super) fn node(
             if !unfinished {witnesses.push(BoundWitness::PointSql(sql(&floor)));}
             turn.bound=Some(bound);
             turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtMost,target:120,witnesses};
-            (format!("Does the whole {batch} meet our mean runtime target of 120 seconds?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*)")))
+            (format!("Does the whole {batch} meet our mean runtime target of 120 seconds?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*) AS meets_target")))
         }
     };
     turn.mutants = vec![
