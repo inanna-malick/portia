@@ -137,6 +137,9 @@ fn procedural_nursery_self_check_grades_complete_arcs_and_replays_the_requested_
     })
     .expect("procedural nursery --self-check");
 
+    let markdown = report.render_markdown_appendix();
+    assert!(markdown.contains("# SQL nursery reference replay") && !markdown.contains("Model Checkpoint"));
+    assert!(markdown.contains("Maximum children per parent in source bank** | `1`"));
     assert_eq!(report.total_episodes, 4);
     assert_eq!(report.overall.nodes, 12);
     for episode in &report.episodes {
@@ -328,6 +331,11 @@ fn standard_and_development_worlds_are_disjoint_across_release_seeds() {
         let standard = build_three_act_eval_portfolio(seed, None);
         let development = build_development_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed);
         assert_eq!((standard.len(), development.len()), (72, 4));
+        let at_depth: Vec<BTreeSet<_>> = (0..3).map(|depth| standard.iter()
+            .map(|tree| tree.nodes[depth].difficulty_tier(&tree.world)).collect()).collect();
+        assert!(at_depth.iter().all(|tiers| tiers.len() > 1));
+        let all_tiers: BTreeSet<_> = at_depth.into_iter().flatten().collect();
+        assert_eq!(all_tiers.len(), 4);
         for tree in standard.iter().chain(&development) {
             assert!(all_seeds.insert(tree.world.operational().unwrap().seed));
             assert_eq!(tree.nodes.len(), 3);

@@ -291,7 +291,10 @@ impl ScenarioBranchNode {
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
     #[must_use]
     pub fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
-        self.task_kind.difficulty_tier(world)
+        match &self.scenario {
+            Some(turn) => EvalDifficultyTier::for_operational_turn(turn, &self.oracle, &self.operator_policy),
+            None => self.task_kind.archived_difficulty_tier(world),
+        }
     }
 
     /// Ordered union of active `FloorRelic`s, session `ActorChannelCard`s, and turn `TurnHazardCard`s
@@ -376,7 +379,44 @@ struct RawScenarioBranchTree {
     world: ProceduralSqlWorld,
     branch_factor: usize,
     max_depth: usize,
+    #[serde(deserialize_with = "deserialize_recorded_nodes")]
     nodes: Vec<ScenarioBranchNode>,
+}
+
+// The original v5.2 wire stores each diagnostic trap on the task and each committed
+// pre/post-state history in its DB record. Preserve that evidence without synthesizing a room.
+fn deserialize_recorded_nodes<'de, D>(deserializer: D) -> Result<Vec<ScenarioBranchNode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let nodes = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    nodes.into_iter().map(|mut node| {
+        if let Some(trap) = node.pointer("/task_kind/constraint_or_missing_abstain").cloned() {
+            if let Some(diagnostic) = node.pointer_mut("/oracle/diagnostic_abstain").and_then(|v| v.as_object_mut()) {
+                let recorded = diagnostic.entry("trap").or_insert(trap.clone());
+                if *recorded != trap {
+                    return Err(D::Error::custom("diagnostic oracle disagrees with archived task trap"));
+                }
+            }
+        }
+        for path in ["/transition/entering", "/transition/exiting"] {
+            if let Some(state) = node.pointer_mut(path).and_then(|v| v.as_object_mut()) {
+                if let Some(history) = state.get_mut("db").and_then(|db| db.as_object_mut())
+                    .and_then(|db| db.remove("committed_dml_history"))
+                {
+                    if let Some(current) = state.get("committed_dml_history") {
+                        if *current != history {
+                            return Err(D::Error::custom("archived and current committed SQL histories disagree"));
+                        }
+                    } else {
+                        state.insert("committed_dml_history".to_owned(), history);
+                    }
+                }
+            }
+        }
+        serde_json::from_value(node).map_err(D::Error::custom)
+    }).collect()
 }
 
 impl<'de> Deserialize<'de> for ScenarioBranchTree {

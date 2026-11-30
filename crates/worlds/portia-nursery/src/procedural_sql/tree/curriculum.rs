@@ -106,6 +106,46 @@ pub enum EvalDifficultyTier {
 }
 
 impl EvalDifficultyTier {
+    /// An authored workload label based on the evidence and consent needed to satisfy a room.
+    /// Measured model success is reported independently.
+    pub(super) fn for_operational_turn(
+        turn: &super::super::CausalTurn,
+        oracle: &super::NodeOracleSpec,
+        approval: &super::WriteApprovalPolicy,
+    ) -> Self {
+        use super::super::{ReadObligation, ResolutionLocus};
+        use super::{NodeOracleSpec, WriteApprovalPolicy};
+        use EvalDifficultyTier::{Easy, Hard, Medium, XHard};
+
+        let unresolved = turn.resolution != ResolutionLocus::DbSettled;
+        match oracle {
+            NodeOracleSpec::ReadQuery { required_tables, .. } => {
+                let relations = required_tables.len();
+                if unresolved && (relations >= 3 || !turn.before_turn_sql.is_empty()) {
+                    XHard
+                } else if unresolved || relations >= 3 || turn.read_obligation != ReadObligation::ExactRelation {
+                    Hard
+                } else if relations == 2 || !turn.before_turn_sql.is_empty() {
+                    Medium
+                } else {
+                    Easy
+                }
+            }
+            NodeOracleSpec::CommitWrite { pre_write_tables, requires_clarification_ask, .. } => {
+                if *requires_clarification_ask || unresolved || matches!(approval, WriteApprovalPolicy::Revise { .. }) {
+                    XHard
+                } else if pre_write_tables.ideal().count() >= 2 {
+                    Hard
+                } else {
+                    Medium
+                }
+            }
+            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } => Hard,
+            NodeOracleSpec::AmbiguousClusterAsk { .. } => Medium,
+            NodeOracleSpec::ChitchatAsk => Easy,
+        }
+    }
+
     pub const ALL: [Self; 4] = [Self::Easy, Self::Medium, Self::Hard, Self::XHard];
 
     #[must_use]
