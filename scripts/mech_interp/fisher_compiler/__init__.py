@@ -63,6 +63,7 @@ from .capture import (
     segment_capture_trajectories,
 )
 from .prosthetics import (
+    _resolve_gamma_dst,
     _resolve_final_norm_scale,
     _resolve_rmsnorm_convention_and_eps,
     _scale_raw_norm_weight,
@@ -93,7 +94,6 @@ from .induction import (
 from .ribbon import (
     _extract_top_vocab_basis,
     _guarded_carry_gate,
-    _resolve_gamma_dst,
     _stage_carry_deltas,
     compile_l15_to_l22_ribbon_from_captures,
     compile_submerged_gqa_habit_eyelid_from_captures,

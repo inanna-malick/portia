@@ -10,20 +10,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
-from portia_schemas.capture_and_plan import capture_sidecar_path, domain_tag, localized_abstain_openers, row_trajectory_ids, verify_calibration_worlds
+from portia_schemas.capture_and_plan import (
+    SQL_MODES, capture_sidecar_path, domain_tag, is_post_think_capture as _is_post_think_capture,
+    localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
+    verify_calibration_worlds,
+)
 
 import torch
 from .prosthetics import _resolve_final_norm_scale, _resolve_rmsnorm_convention_and_eps, _scale_raw_norm_weight
 
 
-MODE_FIRST_BPE_NAME: Dict[str, str] = {
-    "Probe": "Probe",
-    "Read": "Read",
-    "Ask": "Ask",
-    "Write": "Write",
-    "Result": "Result",
-    "Abstain": "Abstain",
-}
+MODE_FIRST_BPE_NAME = {mode: mode for mode in SQL_MODES}
 
 EPISODE_START_RULES = frozenset({
     "R0_chitchat_ask",
@@ -125,34 +122,6 @@ def _try_peek_sql_circuit_plan(plan: Any) -> Dict[str, Any]:
     return plan
 
 
-def _is_post_think_capture(meta: Optional[Dict[str, Any]], model_id: Optional[str] = None) -> bool:
-    """Return `True` when capture metadata or model ID selects `QwenTurnWireStyle::PostThinkDirect`."""
-    m = meta if isinstance(meta, dict) else {}
-    ws = str(m.get("wire_style") or ((m.get("provenance") or {}).get("wire_style") if isinstance(m.get("provenance"), dict) else "") or "").strip().lower()
-    if ws == "post_think_direct":
-        return True
-    if ws == "pre_think_with_plan":
-        return False
-    for cand in (model_id, m.get("canonical_model_family"), m.get("model_family")):
-        low = str(cand or "").strip().lower()
-        if not low:
-            continue
-        if low.endswith("-base"):
-            return False
-        if "qwen3.5-" in low or "qwen3-" in low:
-            return True
-    rbs = m.get("capture_row_banks")
-    if isinstance(rbs, list) and "OrientTrunk" in rbs and any(str(b).startswith("ModePayload:") for b in rbs):
-        if not any(str(b).startswith("ModePlan:") for b in rbs):
-            has_plan_ob = any(
-                str(ob.get("bank_name") or "").startswith("ModePlan:") and bool(ob.get("positive_prompt_indices"))
-                for ob in (m.get("obligations") or ())
-            )
-            if not has_plan_ob:
-                return True
-    return False
-
-
 def resolve_lowered_circuit_plan(
     capture_json_path: Path,
     meta: Dict[str, Any],
@@ -248,41 +217,6 @@ def require_compilable_capture(meta):
             raise ValueError('publishing an operational cartridge requires v2 physical history, prompt and token ownership')
 
 
-def _router_token_modes(root):
-    table = root.get("router_mode_first_tokens")
-    modes = {}
-    for key, value in table.obj().items():
-        if not key.isascii() or not key.isdecimal() or str(int(key)) != key or int(key) > 2**32 - 1:
-            table.fail("expected decimal uint32 vocabulary token keys")
-        modes[int(key)] = table.get(key).one_of(MODE_FIRST_BPE_NAME)
-    if set(modes.values()) != set(MODE_FIRST_BPE_NAME):
-        table.fail("router vocabulary must cover every mode")
-    return modes
-
-
-def _observed_disagreement(decision, token_modes, obligation_mode):
-    expected = decision.get("expected_mode").one_of(MODE_FIRST_BPE_NAME)
-    if obligation_mode is not None and expected != obligation_mode:
-        decision.fail("expected_mode disagrees with its OrientTrunk obligation")
-    ranked = [item.uint(2**32 - 1) for item in decision.get("raw_top_token_ids").items()]
-    choice = decision.get("observed_choice")
-    model_mode = token_modes.get(ranked[0]) if ranked else None
-    if not ranked:
-        physical_choice = {"kind": "missing_ranking"}
-        agrees = None
-    elif model_mode is None:
-        physical_choice = {"kind": "other_token", "value": ranked[0]}
-        agrees = False
-    else:
-        physical_choice = {"kind": "mode", "value": model_mode}
-        agrees = model_mode == expected
-    if choice.obj() != physical_choice or (ranked and model_mode is None and type(choice.obj().get("value")) is not int):
-        choice.fail("typed choice differs from the unmasked vocabulary ranking")
-    if decision.get("model_mode").optional_text() != model_mode or decision.get("model_agrees").value is not agrees:
-        decision.fail("stored model mode or agreement differs from the unmasked ranking")
-    return agrees is False
-
-
 @dataclass(frozen=True)
 class OracleFitPolicy:
     """Opt-in admission of supervised OrientTrunk decisions in the fit worlds."""
@@ -327,7 +261,7 @@ class OracleFitPolicy:
         }
         if not positives:
             raise ValueError("Oracle fit policy requires OrientTrunk obligations")
-        token_modes = _router_token_modes(root)
+        token_modes = router_token_modes(root)
         expected_modes = {ob["obligation_id"]: ob.get("expected_mode")
                           for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"}
         supports = {rule: (set(), set(), set()) for rule in positives}
@@ -352,7 +286,7 @@ class OracleFitPolicy:
             warranted = decision.get("warranted").boolean()
             if not warranted:
                 unwarranted.add(row)
-            disagrees = _observed_disagreement(decision, token_modes, expected_modes.get(rule))
+            disagrees = observed_disagreement(decision, token_modes, expected_modes.get(rule))
             in_fit = fit_worlds is None or world in fit_worlds
             exclude = in_fit and self.exclude_warranted_disagreements and warranted and disagrees
             if exclude:

@@ -2,7 +2,7 @@
 from itertools import groupby
 import re
 
-from mech_interp.fisher_compiler.capture import _is_post_think_capture
+from portia_schemas.capture_and_plan import is_post_think_capture
 
 
 PRE_THINK_WIRE_STYLE = "pre_think_with_plan"
@@ -19,7 +19,7 @@ def resolve_qwen_wire_style(*, wire_style=None, model_id=None, meta=None):
         if norm in (PRE_THINK_WIRE_STYLE, POST_THINK_WIRE_STYLE):
             return norm
         raise ValueError(f"unsupported Qwen wire_style: {wire_style!r}")
-    if _is_post_think_capture(meta, model_id=model_id):
+    if is_post_think_capture(meta, model_id=model_id):
         return POST_THINK_WIRE_STYLE
     return PRE_THINK_WIRE_STYLE
 

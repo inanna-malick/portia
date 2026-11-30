@@ -8,13 +8,14 @@ from typing import Iterator
 from ._json import Field, read_json
 
 
+SQL_MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _U32_MAX = 0xFFFF_FFFF
 _EXO_CHANNELS = "fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split()
 _WIRE_BANK_KEYS = frozenset({
     "Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
     *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
     *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
-      for mode in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")),
+      for mode in SQL_MODES),
     *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in _EXO_CHANNELS),
 })
 
@@ -330,3 +331,66 @@ def localized_abstain_openers(meta):
             if bank in ledges and bank != banks[row - 1]:
                 excluded[ledges[bank]].add(row)
     return excluded
+
+
+def is_post_think_capture(meta: dict | None, model_id: str | None = None) -> bool:
+    """Return `True` when capture metadata or model ID selects `QwenTurnWireStyle::PostThinkDirect`."""
+    m = meta if isinstance(meta, dict) else {}
+    ws = str(m.get("wire_style") or ((m.get("provenance") or {}).get("wire_style") if isinstance(m.get("provenance"), dict) else "") or "").strip().lower()
+    if ws == "post_think_direct":
+        return True
+    if ws == "pre_think_with_plan":
+        return False
+    for cand in (model_id, m.get("canonical_model_family"), m.get("model_family")):
+        low = str(cand or "").strip().lower()
+        if not low:
+            continue
+        if low.endswith("-base"):
+            return False
+        if "qwen3.5-" in low or "qwen3-" in low:
+            return True
+    rbs = m.get("capture_row_banks")
+    if isinstance(rbs, list) and "OrientTrunk" in rbs and any(str(b).startswith("ModePayload:") for b in rbs):
+        if not any(str(b).startswith("ModePlan:") for b in rbs):
+            has_plan_ob = any(
+                str(ob.get("bank_name") or "").startswith("ModePlan:") and bool(ob.get("positive_prompt_indices"))
+                for ob in (m.get("obligations") or ())
+            )
+            if not has_plan_ob:
+                return True
+    return False
+
+
+def router_token_modes(root: Field) -> dict[int, str]:
+    table = root.get("router_mode_first_tokens")
+    modes = {}
+    for key, value in table.obj().items():
+        if not key.isascii() or not key.isdecimal() or str(int(key)) != key or int(key) > 2**32 - 1:
+            table.fail("expected decimal uint32 vocabulary token keys")
+        modes[int(key)] = table.get(key).one_of(SQL_MODES)
+    if set(modes.values()) != set(SQL_MODES):
+        table.fail("router vocabulary must cover every mode")
+    return modes
+
+
+def observed_disagreement(decision: Field, token_modes: dict[int, str], obligation_mode: str | None) -> bool:
+    expected = decision.get("expected_mode").one_of(SQL_MODES)
+    if obligation_mode is not None and expected != obligation_mode:
+        decision.fail("expected_mode disagrees with its OrientTrunk obligation")
+    ranked = [item.uint(2**32 - 1) for item in decision.get("raw_top_token_ids").items()]
+    choice = decision.get("observed_choice")
+    model_mode = token_modes.get(ranked[0]) if ranked else None
+    if not ranked:
+        physical_choice = {"kind": "missing_ranking"}
+        agrees = None
+    elif model_mode is None:
+        physical_choice = {"kind": "other_token", "value": ranked[0]}
+        agrees = False
+    else:
+        physical_choice = {"kind": "mode", "value": model_mode}
+        agrees = model_mode == expected
+    if choice.obj() != physical_choice or (ranked and model_mode is None and type(choice.obj().get("value")) is not int):
+        choice.fail("typed choice differs from the unmasked vocabulary ranking")
+    if decision.get("model_mode").optional_text() != model_mode or decision.get("model_agrees").value is not agrees:
+        decision.fail("stored model mode or agreement differs from the unmasked ranking")
+    return agrees is False

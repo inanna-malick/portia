@@ -218,6 +218,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             path.write_text(json.dumps(bundle))
             plan = resolve_lowered_circuit_plan(path, bundle)
             plan["step_zero_induction_ledges"] = [{
+                "name": "plan_read_fit_control",
                 "bank_name": "ModePlan:Read",
                 "preceding_bank_name": "OrientTrunk",
                 "promote_token_id": 5369,

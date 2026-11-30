@@ -9,38 +9,6 @@ import torch
 import torch.nn as nn
 
 
-def _resolve_gamma_dst(
-    meta: Dict[str, Any],
-    dst_layer: int,
-    d: int,
-    model: Optional[nn.Module] = None,
-) -> torch.Tensor:
-    if model is not None:
-        layers = _pkg._get_layers(model)
-        dev = next(model.parameters()).device
-        return _pkg._get_norm_multiplier(
-            layers[dst_layer].post_attention_layernorm, d, dev, model=model
-        ).float().cpu()
-    geom = meta.get("compiler_weight_geometry") or {}
-    conv, _ = _pkg._resolve_rmsnorm_convention_and_eps(meta=meta, geom=geom, model=model)
-    target_ln_w = geom.get("target_post_attention_layernorm_weight")
-    target_layer = _pkg._try_peek_sql_circuit_plan(meta.get("lowered_circuit_plan")).get("target_layer")
-    if target_layer is None and meta.get("obligations"):
-        target_layer = meta["obligations"][0].get("layer")
-    if (
-        target_ln_w
-        and len(target_ln_w) == d
-        and (target_layer is None or int(target_layer) == int(dst_layer))
-    ):
-        return _pkg._scale_raw_norm_weight(target_ln_w, d, conv)
-    qk_map = geom.get("qk_layer_vectors") or {}
-    for lk in (str(dst_layer), str(dst_layer + 1), str(dst_layer - 1)):
-        ln_g = (qk_map.get(lk) or {}).get("ln_gamma")
-        if ln_g and len(ln_g) == d:
-            return _pkg._scale_raw_norm_weight(ln_g, d, conv)
-    return _pkg._resolve_final_norm_scale(geom, d, meta=meta, model=model)
-
-
 def _extract_top_vocab_basis(
     meta: Dict[str, Any],
     tensors: Dict[str, torch.Tensor],
