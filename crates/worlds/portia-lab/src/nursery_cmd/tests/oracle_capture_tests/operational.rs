@@ -9,7 +9,8 @@ use portia_compiler::cartridge_compile::{
 use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
     procedural_sql::{
-        tree::calibration_observation_pair, ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
+        tree::{calibration_observation_pair, try_operational_tree}, OperationalDisturbances,
+        ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
     },
     InteractionChannel,
 };
@@ -158,6 +159,24 @@ fn assert_capture(
             assert_eq!(shrunk["original_physical_rows"][arm], original_count);
             assert_eq!(shrunk["arms"][arm]["physical_rows"], smaller_count);
             assert!(smaller_count < original_count);
+            let reduced = &shrunk["arms"][arm];
+            assert!(minimized.causal_state().unwrap().disturbances.is_empty());
+            assert_eq!(shrunk["original_sizes"][arm]["physical_rows"], original_count);
+            for (axis, metric) in [
+                ("nullable_facet", "nullable_columns"),
+                ("linked_history", "foreign_keys"),
+            ] {
+                assert_eq!(shrunk["original_disturbances"][axis], true);
+                let restored = reduced["restorations"][axis][metric].as_u64().unwrap();
+                assert!(restored > reduced[metric].as_u64().unwrap());
+            }
+            assert!(reduced["restorations"]["row_budget"]["physical_rows"].as_u64().unwrap()
+                > smaller_count as u64);
+            if entry == "cold" {
+                eprintln!("dispatch {}, {entry}, arm {arm}, original {}, reduced rows={} nullable={} foreign_keys={}, restorations {}",
+                    shrunk["channel"], shrunk["original_sizes"][arm],
+                    reduced["physical_rows"], reduced["nullable_columns"], reduced["foreign_keys"], reduced["restorations"]);
+            }
             let prompts: String = tree
                 .lineage_to(arms[arm]["node_id"].as_u64().unwrap() as usize)
                 .unwrap()
@@ -241,6 +260,12 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         // A persisted rewrite changes the displayed utterance while the canonical intent
         // and teacher actions still describe the seed. Use a distinct surface for each entry.
         for tree in &mut trees {
+            // Select both independent disturbances explicitly so this test remains stable
+            // as the ordinary training portfolio changes its sampled mix.
+            let mut state = *tree.world.causal_state().unwrap();
+            state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true };
+            let world = ProceduralSqlWorld::try_from_causal(tree.world.partition(), seed, state).unwrap();
+            *tree = try_operational_tree(world, channel, tree.episode_index).unwrap();
             tree.nodes.retain(|node| node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()));
             tree.validate_topology().unwrap();
             for node in &mut tree.nodes {

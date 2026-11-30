@@ -36,7 +36,7 @@ use anyhow::{bail, Context, Result};
 use obligations::assemble_oracle_obligations;
 use parallel::{execute_work_unit_into_shard, merge_shards_in_canonical_order};
 use portia_compiler::cartridge_compile::{
-    CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
+    CaptureScope, CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
 use portia_compiler::model_identity::normalize_model_identifier;
 use portia_compiler::{
@@ -219,7 +219,6 @@ struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
     oracle_decisions: Vec<evidence::OracleDecision>,
-    capture_scope: CaptureScope,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
@@ -228,14 +227,6 @@ struct OracleCaptureBundleJson {
     capture_row_token_ids: Vec<u32>,
     empty_result_pos2_indices: Vec<usize>,
     nonempty_result_pos2_indices: Vec<usize>,
-}
-
-#[derive(serde::Serialize, Default)]
-struct CaptureScope {
-    independent_worlds: usize,
-    fit_worlds: usize,
-    guard_worlds: usize,
-    reasons: Vec<String>,
 }
 
 fn capture_scope(
@@ -392,6 +383,7 @@ pub(super) fn finalize_oracle_capture_harvest(
 
     let bundle_json = OracleCaptureBundleJson {
         compile_input: CompileCartridgeInputSpec {
+            capture_scope: Some(scope),
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
             activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
             obligations: Some(assembled.obligations),
@@ -409,7 +401,6 @@ pub(super) fn finalize_oracle_capture_harvest(
             compiler_weight_geometry: Some(weight_geometry),
             ..CompileCartridgeInputSpec::default()
         },
-        capture_scope: scope,
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
         oracle_decisions: harvester.evidence.decisions,
         router_mode_first_tokens: portia_core::bpe::qwen35_mode_first_tokens().map(|(id, token)| (id, token.mode)).collect(),

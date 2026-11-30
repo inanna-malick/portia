@@ -243,5 +243,6 @@ fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_unde
         &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
     ).expect_err("two independent 0.8B worlds are diagnostic");
     assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
+    assert!(err.to_string().contains("requires 24 independent worlds"), "{err}");
     assert!(!compiled_cartridge_path.exists());
 }

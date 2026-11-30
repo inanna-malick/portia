@@ -42,6 +42,7 @@ fn empty_input_spec(
 ) -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        capture_scope: None,
         activations_safetensors: None,
         activations_safetensors_sha256: None,
         activations,
