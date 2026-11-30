@@ -872,7 +872,15 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             observation_id = len(raw['spans']) - 1
             for previous, row in ((refusal, 7), (result, 9)):
                 parent = 0
-                for idx in previous['tape']['turn']:
+                read_turn = []
+                for span_id in result['tape']['turn']:
+                    span = deepcopy(raw['spans'][span_id])
+                    span['requested_bank'] = span['requested_bank'].replace('Result', 'Read')
+                    span['text'] = span['text'].replace(' RESULT]', ' READ]').replace('<result>', '<sql>').replace('</result', '</sql').replace('RETURN rows', 'SELECT 1;')
+                    span['token_ids'] = list(span['text'].encode())
+                    read_turn.append(len(raw['spans']))
+                    raw['spans'].append(span)
+                for idx in [*previous['tape']['turn'], 0, *read_turn]:
                     raw['prefixes'].append(dict(parent=parent, span=idx))
                     parent = len(raw['prefixes']) - 1
                 raw['prefixes'].append(dict(parent=parent, span=observation_id, observation=observed['prefixes'][-1]['observation']))
