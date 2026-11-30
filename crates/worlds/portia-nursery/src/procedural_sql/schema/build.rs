@@ -698,9 +698,8 @@ impl ProceduralSqlWorld {
             drift_excess: 3 + (mix64(spec.seed, 0x4558_4353) % 14) as i64,
         };
         let domain_idx = spec.domain_index as i64;
-        let mut world = Self {
+        let mut world = Self::from_classic(super::ClassicSqlWorld {
             spec,
-            causal: None,
             domain_slug: pack.domain_slug.to_string(),
             domain_concept: pack.domain_concept.to_string(),
             primary_metric_concept: pack.primary_metric_concept.to_string(),
@@ -738,7 +737,7 @@ impl ProceduralSqlWorld {
             leaf_base_id: 300 + 10 * domain_idx,
             child_base_id: 100 + 10 * domain_idx,
             backfill_stamp,
-        };
+        });
         world.catalog.tables = world.lower_tables();
         world
     }

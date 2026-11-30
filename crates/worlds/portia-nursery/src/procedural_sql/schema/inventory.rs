@@ -11,6 +11,9 @@ impl ProceduralSqlWorld {
     /// strict partition disjointness verification (`CalibrationTrain ⊥ HeldOutEval ⊥ examples/*.sqlite`).
     #[must_use]
     pub fn identifier_inventory(&self) -> WorldIdentifierInventory {
+        if let Some(inventory) = self.operational_inventory() {
+            return inventory.clone();
+        }
         let mut inv = WorldIdentifierInventory::default();
         let part = self.spec.partition;
 

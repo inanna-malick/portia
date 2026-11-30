@@ -7,6 +7,9 @@ impl ProceduralSqlWorld {
     /// Generate `CREATE TABLE` and `CREATE VIEW` DDL statements for the world.
     #[must_use]
     pub fn ddl_sql(&self) -> String {
+        if let Some(sql) = self.operational_ddl() {
+            return sql.to_owned();
+        }
         self.catalog
             .tables
             .iter()
