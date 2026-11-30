@@ -45,8 +45,8 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         ),
         StoryBeat::Complication => {
             let law = AlgebraicBoundLaw::ReceiptConservation;
-            causal.bound=Some(if unresolved {SharpBoundSpec::ClosedInterval {lo:0,hi:1,law}}
-                else {SharpBoundSpec::Point {value:i64::from(target_posted),law}});
+            causal.bound=Some(if unresolved {SharpBoundSpec::ClosedInterval {lo:0.into(),hi:1.into(),law}}
+                else {SharpBoundSpec::Point {value:i64::from(target_posted).into(),law}});
             causal.evidence_sql=vec![t.sql(&receipt),t.sql(&ledger)];
             let decision_sql = if unresolved {
                 causal.clarification_question=Some(format!("I found both receipts, {a} and {b}, and no receipt link on movement {m}. Can the scanner acknowledgment identify which receipt produced that movement?"));

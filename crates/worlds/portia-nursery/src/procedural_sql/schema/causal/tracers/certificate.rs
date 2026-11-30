@@ -97,9 +97,9 @@ impl Tracer {
             );
         }
         Ok(if lo == hi {
-            SharpBoundSpec::Point { value: lo, law }
+            SharpBoundSpec::Point { value: lo.into(), law }
         } else {
-            SharpBoundSpec::ClosedInterval { lo, hi, law }
+            SharpBoundSpec::ClosedInterval { lo: lo.into(), hi: hi.into(), law }
         })
     }
 }

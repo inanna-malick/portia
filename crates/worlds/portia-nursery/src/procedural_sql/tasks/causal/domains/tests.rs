@@ -134,7 +134,7 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
                 DbProjectionOp::Cohort { unfinished_jobs } => {
                     assert_eq!(opening[0][0], if unfinished_jobs { 60 } else { 100 });
                     assert_eq!(opening[0][1].as_f64(), Some(120.0));
-                    assert_eq!(floor[0][0], if unfinished_jobs { 1392 } else { 120 });
+                    assert_eq!(floor[0][0].as_f64(), Some(if unfinished_jobs { 1392.0 } else { 120.0 }));
                 }
                 DbProjectionOp::CohortRollup { window_scoped_cap } => {
                     assert_eq!(opening.len(), 2);
@@ -168,6 +168,146 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
         }
     }
 }
+#[test]
+fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
+    // Seed 7 has three completed deployments and their three right-censored peers.
+    for episode_index in [3, 9, 27, 33, 51, 57] {
+        let tree = BranchTreeConfig { seed: 7, episode_index, ..Default::default() }.materialize();
+        let world = tree.world.operational().unwrap();
+        let DbProjectionOp::Cohort { unfinished_jobs } = world.state.projection else { panic!() };
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(world);
+        let [release, release_key, tag, clock] = b.release;
+        let [lease, lease_key] = b.lease;
+        let [jobs, _, start, end] = b.run;
+        let source = format!("FROM {jobs} j JOIN {lease} l ON j.{lease_key}=l.{lease_key} JOIN {release} d ON l.{release_key}=d.{release_key} WHERE d.{tag}='{}'", b.scope);
+        let elapsed = if unfinished_jobs {
+            format!("COALESCE(j.{end},d.{clock})-j.{start}")
+        } else {
+            format!("j.{end}-j.{start}")
+        };
+        let avg = format!("SELECT AVG({elapsed}) {source}");
+        let divided = format!("SELECT 1.0 * SUM({elapsed}) / COUNT(*) {source}");
+        let truncated = format!("SELECT SUM({elapsed}) / COUNT(*) {source}");
+        let decision = format!("SELECT AVG({elapsed})<=120 {source}");
+        let db = tree.world.open_in_memory().unwrap();
+        let mean = &tree.nodes[1];
+        let threshold = &tree.nodes[2];
+        let turn = threshold.scenario.as_ref().unwrap();
+        let mut fractional_mutants = 0;
+        for (index, mutation) in std::iter::once(None).chain(turn.mutants.iter().map(Some)).enumerate() {
+            db.execute_raw_setup("SAVEPOINT compare_means").unwrap();
+            if let Some(mutation) = mutation { db.execute_raw_setup(&mutation.sql).unwrap(); }
+            let sufficient = read_rows(&db, &format!("SELECT SUM({elapsed}), COUNT(*) {source}"));
+            let sum = sufficient[0][0].as_i64().unwrap();
+            let count = sufficient[0][1].as_i64().unwrap();
+            let exact = sum as f64 / count as f64;
+            for candidate in [&avg, &divided] {
+                assert_eq!(read_rows(&db, candidate)[0][0].as_f64(), Some(exact));
+            }
+            // The last threshold-only mutant can finish every job. Both choices of
+            // duration expression still agree and the comparison uses the exact sum.
+            assert_eq!(answers(&db, mean)[0][0].as_f64(), Some(exact), "episode {episode_index}, input {index}");
+            assert_eq!(answers(&db, threshold)[0][0].as_i64(), Some(i64::from(sum <= 120 * count)));
+            if sum % count != 0 { fractional_mutants += 1; }
+            if index == 2 && !unfinished_jobs { assert_eq!(exact, 122.4); }
+            db.execute_raw_setup("ROLLBACK TO compare_means; RELEASE compare_means").unwrap();
+        }
+        assert!(fractional_mutants > 0);
+        // Drive each replacement SQL through the whole warm lineage, including any
+        // required clarification, then score the recorded final SQLite cursor.
+        let grade = |node_id: usize, sql: &str| {
+            let mut candidate = tree.clone();
+            let last_read = candidate.nodes[node_id].reference_steps.iter_mut().rev()
+                .find(|step| step.mode == portia_core::Mode::Read).unwrap();
+            last_read.payload = sql.to_owned();
+            let replay = replay_lineage_on_live_driver(&candidate, node_id).unwrap();
+            evaluate_node_submission(&tree.world, &tree.nodes[node_id], NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            })
+        };
+        for sql in [&avg, &divided] {
+            assert!(grade(1, sql).is_pass(), "episode {episode_index}: {sql}");
+            assert!(grade(2, sql).is_pass(), "episode {episode_index}: {sql}");
+        }
+        assert!(grade(2, &decision).is_pass());
+        assert!(!grade(1, &truncated).is_pass());
+        if !unfinished_jobs {
+            assert!(!grade(2, &truncated).is_pass(), "truncation cannot prove a point at the threshold");
+            let rounded_decision = format!("SELECT SUM({elapsed})/COUNT(*)<=120 {source}");
+            assert!(!grade(2, &rounded_decision).is_pass());
+        }
+    }
+}
+
+#[test]
+fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side() {
+    use std::num::NonZeroU64;
+    for unfinished_jobs in [false, true] {
+        let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs });
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [deploy, did, tag, clock] = b.release;
+        let [lease, lid] = b.lease;
+        let [jobs, key, start, end] = b.run;
+        let first = b.key + b.rows + 1;
+        let last = first + b.launches - 1;
+        let source = format!("FROM {jobs} j JOIN {lease} l ON j.{lid}=l.{lid} JOIN {deploy} d ON d.{did}=l.{did} WHERE d.{tag}='{}'", b.scope);
+        let elapsed = format!("COALESCE(j.{end},d.{clock})-j.{start}");
+        let contribution = format!("CASE WHEN j.{key}={first} THEN {elapsed} ELSE 0 END");
+        let whole = format!("SELECT AVG({elapsed}) {source}");
+        let partial = format!("SELECT AVG({contribution}) {source}");
+        let real_division = format!("SELECT SUM({contribution}) / CAST(COUNT(*) AS REAL) {source}");
+        let promoted_sum = format!("SELECT 1.0 * SUM({contribution}) / COUNT(*) {source}");
+        let truncated = format!("SELECT SUM({contribution}) / COUNT(*) {source}");
+        let mut node = room(&w, StoryBeat::Resolution);
+        let turn = node.scenario.as_mut().unwrap();
+        // One job supplies 12000+1 seconds, another supplies 2 and the rest 0.
+        // At the observation time all 100 launches count, including a pending job.
+        turn.before_turn_sql = vec![format!(
+            "UPDATE {jobs} SET {start}={}, {end}={} + CASE {key} WHEN {first} THEN 12001 WHEN {} THEN 2 ELSE 0 END WHERE {key} BETWEEN {first} AND {last}",
+            b.clock, b.clock, first + 1
+        )];
+        if unfinished_jobs {
+            turn.before_turn_sql.push(format!("UPDATE {jobs} SET {end}=NULL WHERE {key}={last}"));
+        }
+        let endpoint = BoundValue::from_ratio(12003, NonZeroU64::new(100).unwrap());
+        let law = AlgebraicBoundLaw::NonNegativeElapsedFloor;
+        turn.bound = Some(if unfinished_jobs {
+            SharpBoundSpec::LowerBoundedRay { lo: endpoint, law }
+        } else {
+            SharpBoundSpec::Point { value: endpoint, law }
+        });
+        let db = open_node_pre_state_backend(&w, &node).unwrap();
+        assert_eq!(read_rows(&db, &whole)[0][0].as_f64(), Some(120.03));
+        assert_eq!(read_rows(&db, &partial)[0][0].as_f64(), Some(120.01));
+        let grade = |node: &ScenarioBranchNode, sql: &str| evaluate_node_submission(&w, node, NodeSubmission::SingleSql(sql));
+        for sql in [&whole, &partial, &real_division, &promoted_sum] {
+            let verdict = grade(&node, sql);
+            assert!(verdict.is_pass(), "{sql}: {verdict:?}");
+        }
+        assert!(!grade(&node, &truncated).is_pass());
+
+        // A fractional scalar can also prove the registered one-sided or point law
+        // in its own right, without falling back to the member-projection proof.
+        let ReadObligation::Threshold { witnesses, .. } = &mut node.scenario.as_mut().unwrap().read_obligation else { panic!() };
+        witnesses.retain(|w| !matches!(w, BoundWitness::NonNegativeMeanRowsSql(_)));
+        assert!(grade(&node, &whole).is_pass());
+
+        node.scenario.as_mut().unwrap().read_obligation = ReadObligation::SharpBound;
+        node.oracle = room(&w, StoryBeat::Complication).oracle;
+        assert!(grade(&node, &whole).is_pass());
+        assert!(!grade(&node, &partial).is_pass());
+        if unfinished_jobs {
+            let limits = BoundedAnswerEvidence::for_node(&node).unwrap();
+            assert_eq!((limits.minimum_possible, limits.maximum_possible), (endpoint, None));
+            let wire = serde_json::to_value(limits).unwrap();
+            assert_eq!(wire["minimum_possible"], serde_json::json!({"numerator": 12003, "denominator": 100}));
+        }
+    }
+}
+
 #[test]
 fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_debt() {
     for partition in WorldPartition::ALL {

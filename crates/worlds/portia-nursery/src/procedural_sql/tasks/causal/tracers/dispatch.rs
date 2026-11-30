@@ -44,8 +44,8 @@ pub(super) fn turn(
             let lo = i64::from(t.dispatch_completion(false).any_miss());
             let hi = i64::from(t.dispatch_completion(true).any_miss());
             let law = AlgebraicBoundLaw::CertifiedAppendOnlyCoverage;
-            causal.bound = Some(if lo == hi { SharpBoundSpec::Point {value:lo,law} }
-                else { SharpBoundSpec::ClosedInterval {lo,hi,law} });
+            causal.bound = Some(if lo == hi { SharpBoundSpec::Point {value:lo.into(),law} }
+                else { SharpBoundSpec::ClosedInterval {lo:lo.into(),hi:hi.into(),law} });
             let answer = if late_empty {
                 causal.ask_grounding = Some(t.grounding(("frontiers","through_min",100),
                     &["covered","cutoff","wait","partial","scope","01:40","certified slice"],"The log is append-only. Which reporting horizon do you mean?"));
