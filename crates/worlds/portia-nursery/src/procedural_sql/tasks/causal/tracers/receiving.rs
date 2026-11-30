@@ -60,9 +60,23 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             } else {
                 let lower = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND $receipt={a}) AS already_posted {order_row};");
                 let upper = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND ($receipt={a} OR $receipt IS NULL)) AS already_posted {order_row};");
+                let unlinked = format!("SELECT COUNT(*) FROM $movements WHERE {scope} AND $receipt IS NULL;");
+                let mut witnesses = vec![
+                    BoundWitness::LowerSql(t.sql(&lower)),
+                    BoundWitness::UpperSql(t.sql(&upper)),
+                    BoundWitness::EventRows {
+                        sql: t.sql(&format!("SELECT * FROM $movements WHERE {scope} AND $receipt={a};")),
+                        negative_coverage: Some((t.sql(&unlinked), ThresholdComparison::AtMost, 0)),
+                    },
+                ];
+                if !target_posted {
+                    witnesses.push(BoundWitness::EventRows {
+                        sql: t.sql(&format!("SELECT * FROM $movements WHERE {scope} AND ($receipt={a} OR $receipt IS NULL);")),
+                        negative_coverage: None,
+                    });
+                }
                 causal.read_obligation = ReadObligation::Threshold {
-                    comparison: ThresholdComparison::AtLeast, target: 1,
-                    witnesses: vec![BoundWitness::LowerSql(t.sql(&lower)),BoundWitness::UpperSql(t.sql(&upper))],
+                    comparison: ThresholdComparison::AtLeast, target: 1, witnesses,
                 };
                 if target_posted { lower } else { upper }
             };
@@ -112,6 +126,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             ),
         ],
         _ => vec![
+            t.mutant(PredicateBoundary::MissingLineage, &format!("DELETE FROM $movements WHERE $receipt={a}; INSERT INTO $movements VALUES ({},{a},{bin},{bin},7,12);", m+71)),
             t.mutant(
                 PredicateBoundary::MissingLineage,
                 &format!("UPDATE $movements SET $receipt=NULL WHERE $movement={m};"),

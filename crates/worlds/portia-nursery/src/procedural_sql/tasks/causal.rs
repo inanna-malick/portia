@@ -255,6 +255,13 @@ pub enum BoundWitness {
     /// All rows are (unique member key, nonnegative contribution floor, population size).
     /// Even a partial wire page proves a lower bound from just the members it contains.
     NonNegativeMeanRowsSql(String),
+    /// Complete physical rows matching the event. A negative can additionally require
+    /// a verified scalar observation, its comparison and the coverage cutoff.
+    EventRows {
+        sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_coverage: Option<(String, ThresholdComparison, i64)>,
+    },
 }
 
 /// Counterfactual training turns on the story's actual records and constraints.
