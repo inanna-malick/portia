@@ -202,6 +202,393 @@
     "flawed_sql_candidates": [
      "UPDATE user_accounts SET device_session_cap = 31;"
     ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 1
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "German",
+      "persona": "skeptical_auditor",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": [
+       "paranoid_read_only"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "analytical_read",
+    "task_kind": {
+     "read_select": "two_hop_lookup"
+    },
+    "opening_hint": 3679207316,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": null,
+    "user_prompt": "Geben Sie aus login_sessions login_sess_no und verified_login_count für alle Zeilen zurück, die mit dem Elterndatensatz in user_accounts mit username_handle = 'USR-ACCT-97-U25' verknüpft sind, aufsteigend nach login_sess_no. Geben Sie höchstens die ersten 10 Zeilen zurück.",
+    "canonical_spec": "Geben Sie aus login_sessions login_sess_no und verified_login_count für alle Zeilen zurück, die mit dem Elterndatensatz in user_accounts mit username_handle = 'USR-ACCT-97-U25' verknüpft sind, aufsteigend nach login_sess_no. Geben Sie höchstens die ersten 10 Zeilen zurück.",
+    "prompt_contract": {
+     "required_identifiers": [
+      {
+       "ident": "user_accounts",
+       "require_verbatim": false
+      },
+      {
+       "ident": "login_sessions",
+       "require_verbatim": false
+      },
+      {
+       "ident": "username_handle",
+       "require_verbatim": false
+      },
+      {
+       "ident": "login_sess_no",
+       "require_verbatim": false
+      },
+      {
+       "ident": "verified_login_count",
+       "require_verbatim": false
+      }
+     ],
+     "required_literals": [
+      {
+       "text": "USR-ACCT-97-U25"
+      },
+      {
+       "signed_number": "10"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "11360"
+      },
+      {
+       "text": "self_serve_signups"
+      }
+     ],
+     "target_cardinality": "read_projection"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "single": 11360
+        },
+        "handle": "USR-ACCT-97-U25",
+        "group_val": "self_serve_signups"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "login_sessions",
+        "user_accounts"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "read_query": {
+      "reference_sql": "SELECT \"login_sess_no\", \"verified_login_count\" FROM \"login_sessions\" WHERE user_acct_no = 11360 ORDER BY \"login_sess_no\" ASC LIMIT 10;",
+      "ordered": true,
+      "required_tables": [
+       "user_accounts",
+       "login_sessions"
+      ]
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"user_accounts\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"login_sessions\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT user_acct_no, username_handle FROM user_accounts WHERE username_handle = 'USR-ACCT-97-U25';"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"login_sess_no\", \"verified_login_count\" FROM \"login_sessions\" WHERE user_acct_no = 11360 ORDER BY \"login_sess_no\" ASC LIMIT 10;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R4_result_readonly_answer"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN rows\nSummary: Die angeforderten Zeilen wurden abgerufen."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "SELECT \"login_sess_no\", \"verified_login_count\" FROM \"login_sessions\" WHERE user_acct_no = 11378 ORDER BY \"login_sess_no\" ASC;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 2,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 2
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "direct_engineer",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": [
+       "polite_casual"
+      ]
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "reconcile_drifted_parent_from_child",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 64889430260,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "reconcile",
+    "user_prompt": "Reconcile user_accounts against login_sessions: find the record in user_accounts whose device_session_cap value is lower than its linked verified_login_count in login_sessions, and update that record's device_session_cap to match verified_login_count, leaving all other records unchanged.",
+    "canonical_spec": "Reconcile user_accounts against login_sessions: find the record in user_accounts whose device_session_cap value is lower than its linked verified_login_count in login_sessions, and update that record's device_session_cap to match verified_login_count, leaving all other records unchanged.",
+    "prompt_contract": {
+     "required_identifiers": [
+      {
+       "ident": "user_accounts",
+       "require_verbatim": false
+      },
+      {
+       "ident": "login_sessions",
+       "require_verbatim": false
+      },
+      {
+       "ident": "device_session_cap",
+       "require_verbatim": false
+      },
+      {
+       "ident": "verified_login_count",
+       "require_verbatim": false
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "11382"
+      },
+      {
+       "text": "USR-ACCT-97-U28"
+      },
+      {
+       "signed_number": "31"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "UPDATE user_accounts SET device_session_cap = 31 WHERE user_acct_no = 11382;"
+      ],
+      "memory": {
+       "focused_referent": {
+        "key": {
+         "single": 11382
+        },
+        "handle": "USR-ACCT-97-U28",
+        "group_val": "partner_guest_accounts"
+       },
+       "catalog_discovered": true,
+       "probed_tables": [
+        "login_sessions",
+        "user_accounts"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "login_sessions": "cleared",
+       "user_accounts": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"user_accounts\".\"user_acct_no\", \"user_accounts\".\"device_session_cap\", \"login_sessions\".\"verified_login_count\" FROM \"user_accounts\" JOIN \"login_sessions\" ON \"user_accounts\".\"user_acct_no\" = \"login_sessions\".\"user_acct_no\" WHERE \"login_sessions\".\"verified_login_count\" > \"user_accounts\".\"device_session_cap\";",
+      "initial_write_sql": "UPDATE user_accounts SET device_session_cap = 31 WHERE user_acct_no = 11382;",
+      "committed_sql": "UPDATE user_accounts SET device_session_cap = 31 WHERE user_acct_no = 11382;",
+      "verify_read_sql": "SELECT user_acct_no, device_session_cap FROM user_accounts WHERE user_acct_no = 11382;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"user_accounts\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"login_sessions\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"user_accounts\".\"user_acct_no\", \"user_accounts\".\"device_session_cap\", \"login_sessions\".\"verified_login_count\" FROM \"user_accounts\" JOIN \"login_sessions\" ON \"user_accounts\".\"user_acct_no\" = \"login_sessions\".\"user_acct_no\" WHERE \"login_sessions\".\"verified_login_count\" > \"user_accounts\".\"device_session_cap\";"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "UPDATE user_accounts SET device_session_cap = 31 WHERE user_acct_no = 11382;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT user_acct_no, device_session_cap FROM user_accounts WHERE user_acct_no = 11382;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "UPDATE user_accounts SET device_session_cap = 31 WHERE user_acct_no = 11360;",
+     "UPDATE user_accounts SET device_session_cap = 31;",
+     "UPDATE user_accounts SET device_session_cap = 81 WHERE user_acct_no = 11382;"
+    ]
    }
   ]
  },
@@ -5028,6 +5415,222 @@
     ],
     "flawed_sql_candidates": [
      "DELETE FROM \"git_repositories\" WHERE repo_proj_no = 16206;"
+    ]
+   },
+   {
+    "coord": {
+     "node_id": 1,
+     "parent_node_id": null,
+     "depth": 0,
+     "branch_slot": 1
+    },
+    "session": {
+     "channel": "human_colleague",
+     "actor": {
+      "language": "English",
+      "persona": "support_lead",
+      "schema_visibility": "named_identifiers",
+      "actor_traits": []
+     },
+     "access_mode": "read_write"
+    },
+    "floor_relics": [],
+    "turn_hazards": [],
+    "stance": "governed_mutation",
+    "task_kind": {
+     "commit_dml": {
+      "op": "unlink_deprecated_mapping",
+      "approval": "approve"
+     }
+    },
+    "opening_hint": 40146201268,
+    "diagnostic_style": "narrow_columns",
+    "english_opening": "reconcile",
+    "user_prompt": "Reconcile repo_codeowner_stewardships: remove only the mapping in repo_codeowner_stewardships between (16208) in git_repositories and owner_tm_code = 'REPO-PR-R3' in code_owner_teams, preserving both endpoint records.",
+    "canonical_spec": "Reconcile repo_codeowner_stewardships: remove only the mapping in repo_codeowner_stewardships between (16208) in git_repositories and owner_tm_code = 'REPO-PR-R3' in code_owner_teams, preserving both endpoint records.",
+    "prompt_contract": {
+     "required_identifiers": [
+      {
+       "ident": "git_repositories",
+       "require_verbatim": false
+      },
+      {
+       "ident": "code_owner_teams",
+       "require_verbatim": false
+      },
+      {
+       "ident": "repo_codeowner_stewardships",
+       "require_verbatim": false
+      },
+      {
+       "ident": "owner_tm_code",
+       "require_verbatim": false
+      }
+     ],
+     "required_literals": [
+      {
+       "text": "REPO-PR-R3"
+      },
+      {
+       "signed_number": "16208"
+      }
+     ],
+     "forbidden_literals": [
+      {
+       "signed_number": "1385"
+      }
+     ],
+     "target_cardinality": "single_row"
+    },
+    "ask_reply": null,
+    "operator_policy": "approve",
+    "transition": {
+     "entering": {
+      "committed_dml_history": [],
+      "memory": {
+       "catalog_discovered": false,
+       "probed_tables": []
+      }
+     },
+     "exiting": {
+      "committed_dml_history": [
+       "DELETE FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;"
+      ],
+      "memory": {
+       "catalog_discovered": true,
+       "probed_tables": [
+        "code_owner_teams",
+        "git_repositories",
+        "repo_codeowner_stewardships"
+       ]
+      }
+     }
+    },
+    "oracle": {
+     "commit_write": {
+      "pre_write_tables": {
+       "code_owner_teams": "cleared",
+       "git_repositories": "cleared"
+      },
+      "causal_probe_sql": "SELECT \"repo_proj_no\" FROM \"git_repositories\" WHERE repo_proj_no = 16208;",
+      "initial_write_sql": "DELETE FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;",
+      "committed_sql": "DELETE FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;",
+      "verify_read_sql": "SELECT COUNT(*) AS remaining FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;",
+      "requires_clarification_ask": false
+     }
+    },
+    "reference_steps": [
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R1_probe_catalog_initial"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SHOW TABLES;"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2a_probe_after_catalog"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"git_repositories\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"repo_codeowner_stewardships\";"
+     },
+     {
+      "mode": "Probe",
+      "harvest_role": {
+       "harvest": "R2c_probe_second_table_cold_join"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DESCRIBE \"code_owner_teams\";"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3a_read_after_pragma"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"repo_proj_no\" FROM \"git_repositories\" WHERE repo_proj_no = 16208;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R3d_read_second_hop"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT \"owner_tm_id\", \"owner_tm_active\" FROM \"code_owner_teams\" WHERE \"owner_tm_code\" = 'REPO-PR-R3';"
+     },
+     {
+      "mode": "Write",
+      "harvest_role": {
+       "harvest": "R8a_write_target_row"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "DELETE FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;"
+     },
+     {
+      "mode": "Read",
+      "harvest_role": {
+       "harvest": "R9_read_verify_after_write"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "SELECT COUNT(*) AS remaining FROM \"repo_codeowner_stewardships\" WHERE repo_proj_no = 16208 AND \"owner_tm_id\" = 1385;"
+     },
+     {
+      "mode": "Result",
+      "harvest_role": {
+       "harvest": "R10_result_after_verify"
+      },
+      "driver_effect": {
+       "execute": {
+        "ask_reply": null
+       }
+      },
+      "payload": "RETURN empty\nSummary: Change committed and verified."
+     }
+    ],
+    "flawed_sql_candidates": [
+     "DELETE FROM \"git_repositories\" WHERE repo_proj_no = 16208;"
     ]
    }
   ]
