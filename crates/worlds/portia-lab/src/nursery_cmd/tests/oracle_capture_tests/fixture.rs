@@ -1,6 +1,8 @@
 //! Synthetic pure-Rust Qwen3.5 `.safetensors` checkpoint writer and exact normalized-prefix
 //! dumb-tensor Python stdio worker fixture for procedural `oracle_capture` tests (`<= 350` LOC).
 
+pub(in crate::nursery_cmd) mod checkpoint_worker;
+
 use portia_core::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;

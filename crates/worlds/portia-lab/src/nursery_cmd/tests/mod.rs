@@ -11,6 +11,7 @@ mod live_clarification;
 mod luna_rewriter_tests;
 mod offline_sweep_tests;
 mod oracle_capture_tests;
+pub(in crate::nursery_cmd) use oracle_capture_tests::fixture::checkpoint_worker;
 mod scenario_tree_and_lexicon;
 mod subagent_channel_tests;
 mod subgame_markov_and_playtest_tests;

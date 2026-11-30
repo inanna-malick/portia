@@ -3,6 +3,8 @@
 
 mod interrupts;
 mod lineage;
+#[cfg(test)]
+mod phase_observer;
 pub(super) mod review;
 
 pub(in crate::nursery_cmd) use self::interrupts::{
@@ -15,6 +17,8 @@ pub(in crate::nursery_cmd) use self::interrupts::{
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
+#[cfg(test)]
+pub(in crate::nursery_cmd) use self::phase_observer::{with_phase_observer, PhaseObservation};
 pub(in crate::nursery_cmd) use self::lineage::{
     synthesize_checkpoint_lineage_with_style, ExecutedNodeOutcome, LiveRoomRunOutcome,
     NodeParentFrontier,
@@ -122,8 +126,16 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut model_abort_err: Option<anyhow::Error> = None;
 
     loop {
-        let yielded = match machine.poll_step_with(driver, worker, None, |ev| match ev {
-            EpisodeStreamEvent::TurnStarted { .. } => tracker.clear_for_new_turn(),
+        #[cfg(test)]
+        let poll_driver = &mut phase_observer::ObservedDriver(&mut *driver);
+        #[cfg(not(test))]
+        let poll_driver = &mut *driver;
+        let yielded = match machine.poll_step_with(poll_driver, worker, None, |ev| match ev {
+            EpisodeStreamEvent::TurnStarted { turn_index: _turn, ui_turn_index: _ui_turn } => {
+                #[cfg(test)]
+                phase_observer::turn_started(node.coord.node_id, _turn, _ui_turn);
+                tracker.clear_for_new_turn();
+            }
             EpisodeStreamEvent::RelayEvent {
                 event:
                     RelayStreamEvent::TrunkTokenStepped {

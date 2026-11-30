@@ -2,6 +2,8 @@
 //! (`ModePayload(Mode::Write)` `Opener` contrast), terminal prose, operator `Veto` / `Revise(note)`,
 //! counterfactual candidate-read symmetry, and ChatML role alternation.
 
+pub(super) mod signed_wire_capture;
+
 use portia_core::EpistemicRuleTag;
 use super::{
     execute_verified_driver_step, is_compiled_structural_payload_boundary,
