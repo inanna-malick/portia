@@ -683,6 +683,46 @@ mod tests {
     }
 
     #[test]
+    fn colleague_capture_proves_storage_policy_on_the_exact_immutable_pre_turn_snapshot() -> anyhow::Result<()> {
+        use crate::procedural_sql::{query_sqlite_relation, write_node_pre_state_sqlite_file};
+        use portia_sql::{DbTarget, SqlxMultiDbBackend};
+        use sha2::{Digest, Sha256};
+        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true, staging_failure: false });
+        let node = &tree.nodes[2];
+        let layout = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational().unwrap());
+        let [bills, id, cents, _] = layout.bill;
+        let [_, _, _, _, _, archived] = layout.account;
+        let invoice = layout.blocking_bill();
+        let pre = tempfile::NamedTempFile::new()?;
+        let post = tempfile::NamedTempFile::new()?;
+        write_node_pre_state_sqlite_file(&tree.world, node, pre.path())?;
+        let recorded = layout.balance + 101;
+        let writable_pre = || SqlxMultiDbBackend::open(DbTarget::SqliteFile(pre.path().into()));
+        writable_pre()?.execute_raw_setup(&format!("UPDATE {bills} SET {cents}={recorded} WHERE {id}={invoice}"))?;
+        std::fs::copy(pre.path(), post.path())?;
+        let digests = || -> anyhow::Result<_> {
+            Ok((Sha256::digest(std::fs::read(pre.path())?), Sha256::digest(std::fs::read(post.path())?)))
+        };
+        let capture = || ClientVisibleSession::capture(&tree.world, node, &[], (pre.path(),post.path()), &[]);
+        let before = digests()?;
+        let session = capture()?;
+        let OutcomeFact::BlockedMutation { blocker: ColleagueBlockerFact::StoredRestriction { evidence }} = session.verified_outcome
+            else { anyhow::bail!("missing physical storage restriction on colleague screen") };
+        assert_eq!(evidence.rows, [vec![SqlScalar::Int(invoice), SqlScalar::Int(recorded)]]);
+        assert_eq!(before, digests()?);
+
+        // The visible debt still exists, but the recorded DB no longer refuses retirement.
+        // Re-materializing the original world here would falsely prove the old trigger.
+        writable_pre()?.execute_raw_setup(&format!("DROP TRIGGER guard_{archived}"))?;
+        let before = digests()?;
+        let error = capture().unwrap_err();
+        assert!(error.to_string().contains("did not violate a SQLite constraint"), "{error:#}");
+        assert_eq!(before, digests()?);
+        assert_eq!(query_sqlite_relation(&writable_pre()?, &format!("SELECT {cents} FROM {bills} WHERE {id}={invoice}"))?.rows, [vec![SqlScalar::Int(recorded)]]);
+        Ok(())
+    }
+
+    #[test]
     fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
         let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
         let commit_node = tree
