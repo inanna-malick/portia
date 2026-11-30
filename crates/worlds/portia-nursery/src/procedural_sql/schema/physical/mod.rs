@@ -64,6 +64,8 @@ pub struct OperationalSqlWorld {
 }
 
 impl OperationalSqlWorld {
+    pub(crate) fn uses_business_names(&self) -> bool { self.public_labels == PublicLabelScheme::BusinessNamesV1 }
+
     pub(crate) fn public_label(&self, old_prefix: &str, separator: char, generate: impl FnOnce(u64) -> String) -> String {
         match self.public_labels {
             PublicLabelScheme::DecimalSeed => format!("{old_prefix}{separator}{}", self.seed),
@@ -247,7 +249,7 @@ impl ProceduralSqlWorld {
 
     pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
         let public_labels = match state.projection {
-            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } | DbProjectionOp::Transfer { .. } => PublicLabelScheme::DecimalSeed,
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Transfer { .. } => PublicLabelScheme::DecimalSeed,
             _ => PublicLabelScheme::BusinessNamesV1,
         };
         with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels }))
