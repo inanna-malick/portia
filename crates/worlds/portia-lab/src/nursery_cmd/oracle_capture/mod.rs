@@ -32,18 +32,18 @@ pub use parallel::{
 use self::harvester::{evidence, OnPolicyOracleHarvester};
 pub use self::harvester::evidence::RuleSupport;
 use self::procedural::build_procedural_work_units;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use obligations::assemble_oracle_obligations;
 use parallel::{execute_work_unit_into_shard, merge_shards_in_canonical_order};
 use portia_compiler::cartridge_compile::{
     CaptureScope, CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
-use portia_compiler::model_identity::normalize_model_identifier;
+use portia_compiler::model_identity::{normalize_model_identifier, parse_recorded_model_family, RuntimeProvenance};
 use portia_compiler::{
     find_latest_hf_snapshot, write_f64_row_matrices_sidecar, CheckpointGeometryOptions,
     Qwen35CheckpointConfig,
 };
-use portia_core::Mode;
+use portia_core::{Mode, ModelFamily};
 use portia_runtime::StdioQwenWorkerClient;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,22 +99,51 @@ fn resolve_checkpoint_dir(
         })
 }
 
-pub(super) fn prepare_harvest_geometry(
-    worker: &StdioQwenWorkerClient,
+/// A legacy custom worker can omit its protocol identity. Keep the caller's hint on the
+/// same provenance object used by capture, replay and thinking-token selection.
+fn bind_capture_protocols<'a>(
+    configured: &str,
+    workers: impl IntoIterator<Item = &'a mut RuntimeProvenance>,
+) -> Result<()> {
+    let requested = parse_recorded_model_family(Some(configured))?
+        .filter(|family| !matches!(family, ModelFamily::CustomRepo(_)));
+    let mut anchor = None;
+    for (slot, worker) in workers.into_iter().enumerate() {
+        let actual = worker.protocol_family();
+        if let Some(expected) = &requested {
+            if let Some(actual) = &actual {
+                ensure!(actual == expected,
+                    "capture worker {slot} reports protocol family {actual} but capture requests {expected}");
+            } else {
+                worker.requested_model = expected.canonical_id();
+            }
+        }
+        let effective = actual.or_else(|| requested.clone());
+        if slot == 0 {
+            anchor = effective;
+        } else {
+            ensure!(effective == anchor,
+                "capture worker {slot} protocol family {effective:?} differs from the first worker {anchor:?}");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_harvest_geometry<'a>(
+    workers: impl IntoIterator<Item = &'a mut StdioQwenWorkerClient>,
     config: &OracleCaptureHarvestConfig,
 ) -> Result<HarvestGeometrySetup> {
-    let model_family = worker
-        .provenance
-        .resolved_model_family
-        .as_ref()
-        .map(portia_core::ModelFamily::canonical_id)
+    let mut workers = workers.into_iter();
+    let worker = workers.next().context("oracle capture requires a worker")?;
+    bind_capture_protocols(
+        &config.model_family,
+        std::iter::once(&mut worker.provenance).chain(workers.map(|slot| &mut slot.provenance)),
+    )?;
+    let model_family = worker.provenance.resolved_model_family.clone()
+        .or_else(|| worker.provenance.protocol_family())
+        .map(|family| family.canonical_id())
         .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
-    let provenance_style = worker.provenance.qwen_turn_wire_style();
-    let wire_style = if provenance_style.is_post_think() {
-        provenance_style
-    } else {
-        portia_sql::recipes::resolve_recipe_wire_style(Some(&model_family))
-    };
+    let wire_style = worker.provenance.qwen_turn_wire_style();
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
     let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
@@ -162,7 +191,7 @@ pub fn run_oracle_capture_harvest(
         config.luna_concurrency,
         config.blind_schema,
     )?;
-    let setup = prepare_harvest_geometry(worker, config)?;
+    let setup = prepare_harvest_geometry([&mut *worker], config)?;
     run_oracle_capture_harvest_with_units(
         worker,
         &setup,

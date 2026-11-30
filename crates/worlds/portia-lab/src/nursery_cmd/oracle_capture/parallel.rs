@@ -9,7 +9,7 @@ use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode, WireBankKey};
 use portia_runtime::{
@@ -193,7 +193,7 @@ where
     let worker_count = config.jobs.max(1).min(units.len().max(1));
     if worker_count <= 1 {
         let mut worker = spawn_worker_slot(0, 1)?;
-        let setup = super::prepare_harvest_geometry(&worker, config)?;
+        let setup = super::prepare_harvest_geometry([&mut worker], config)?;
         return super::run_oracle_capture_harvest_with_units(
             &mut worker,
             &setup,
@@ -210,14 +210,13 @@ where
         units.iter().cloned().enumerate().collect();
 
     let (setup, ordered_shards, mut replay_worker) = run_on_lab_runtime(async move {
-        let workers = prewarm_workers(worker_count, spawn_worker_slot)
+        let mut workers = prewarm_workers(worker_count, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
-        let anchor_ref = &workers
-            .first()
-            .ok_or_else(|| anyhow!("parallel oracle capture pre-warmed zero workers"))?
-            .1;
-        let setup = super::prepare_harvest_geometry(anchor_ref, &cfg_snapshot)?;
+        let setup = super::prepare_harvest_geometry(
+            workers.iter_mut().map(|(_, worker)| worker),
+            &cfg_snapshot,
+        )?;
         let (aux_l, layer, hidden_dim, max_plan) = (
             setup.aux_layer,
             setup.resolved_layer,
