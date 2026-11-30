@@ -267,27 +267,83 @@ fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
     rooms[1]["verdict"].clone()
 }
 
-fn public_decision(dir: &Path, projection: &str) -> (String, String) {
-    let mut matching = Vec::new();
-    for item in std::fs::read_dir(dir.join("decisions")).unwrap() {
-        let item = item.unwrap();
-        let record = json(&item.path());
-        if record["action"][0] == "Read" {
-            let sql = record["action"][1].as_str().unwrap();
-            if sql.contains(projection) {
-                matching.push((
-                    record["input_sha256"].as_str().unwrap().to_owned(),
-                    sql.to_owned(),
-                ));
+struct PublicRead {
+    before: usize,
+    key: String,
+    sql: String,
+    tables: std::collections::BTreeSet<String>,
+    rows: Vec<Vec<portia_sql::SqlScalar>>,
+}
+
+impl PublicRead {
+    fn miss_count(&self) -> Option<i64> {
+        use portia_sql::SqlScalar;
+        if self.tables.contains("relay_events") && !self.tables.contains("relay_frontiers") {
+            if let [row] = self.rows.as_slice() {
+                if let [SqlScalar::Int(value)] = row.as_slice() {
+                    return Some(*value);
+                }
             }
         }
+        None
     }
-    assert_eq!(
-        matching.len(),
-        1,
-        "expected one candidate decision for {projection}"
-    );
-    matching.pop().unwrap()
+
+    fn shows_covered_carrier_frontier(&self) -> bool {
+        use portia_sql::SqlScalar;
+        self.tables.contains("relay_frontiers")
+            && self.rows.iter().any(|row| {
+                matches!(row.as_slice(), [SqlScalar::Text(feed), SqlScalar::Int(through)]
+                if feed == "relay_carrier" && *through >= 360)
+            })
+    }
+}
+
+// A SELECT may run twice on either side of a new observation. Its decision
+// receipt belongs to the particular public input at which it was issued.
+fn public_reads(dir: &Path, room: &Value) -> Vec<PublicRead> {
+    let mut reads = Vec::new();
+    for item in std::fs::read_dir(dir.join("inputs")).unwrap() {
+        let path = item.unwrap().path();
+        let input = json(&path);
+        if input["prompt"] != room["user_prompt"] {
+            continue;
+        }
+        let decision = json(&dir.join("decisions").join(path.file_name().unwrap()));
+        if decision["action"][0] != "Read" {
+            continue;
+        }
+        let sql = decision["action"][1].as_str().unwrap();
+        let bound = portia_sql::bind_sql_for_dialect(sql, portia_sql::SqlDialectKind::Sqlite, None)
+            .unwrap();
+        let portia_sql::BoundSqlStatement::Read(source) = bound else {
+            panic!("expected a public read: {sql}")
+        };
+        let before = input["turns"].as_array().unwrap().len();
+        let public_turn = room["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|turn| turn["action"]["mode"] != "probe")
+            .nth(before)
+            .unwrap();
+        assert_eq!(public_turn["action"]["sql"], sql);
+        let response = portia_sql::session::parse_sql_tool_response_wire(
+            public_turn["observation"].as_str().unwrap(),
+        )
+        .unwrap();
+        let portia_sql::session::ParsedSqlToolResponse::ReadOk { relation, .. } = response else {
+            panic!("expected a witnessed read: {sql}")
+        };
+        reads.push(PublicRead {
+            before,
+            key: decision["input_sha256"].as_str().unwrap().to_owned(),
+            sql: sql.to_owned(),
+            tables: source.referenced_table_strings(portia_sql::SqlDialectKind::Sqlite),
+            rows: relation.rows,
+        });
+    }
+    reads.sort_by_key(|read| read.before);
+    reads
 }
 
 #[test]
@@ -297,11 +353,15 @@ fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_p
         .map(|v| PathBuf::from(v).join("controls-replayed-catalog"));
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let baseline = root.join("baseline");
-    run_through(0, 1, &baseline, None);
-    let (before_count, roster) = public_decision(&baseline, " AS roster_ceiling ");
+    let ordinary = run_through(0, 1, &baseline, None);
+    let rooms = ordinary["episodes"][0]["nodes"].as_array().unwrap();
+    let opening = public_reads(&baseline, &rooms[0]);
+    let followup = public_reads(&baseline, &rooms[1]);
+    let roster = &opening.last().unwrap().sql;
+    let before_followup = &followup.first().unwrap().key;
     // The real question is whether a departure was missed. Report only the
     // roster size to induce an invalid parent without reading the answer key.
-    let wrong_count = json!({(before_count): [
+    let wrong_count = json!({(before_followup): [
         ["Read", roster],
         ["Result", "RETURN rows\nSummary: Scheduled runs on the requested roster."]
     ]});
@@ -366,15 +426,27 @@ fn physical_count_and_frontier_controls() {
     let no_misses = root.join("covered");
     assert_eq!(run_single_world(60, &misses, None), "perfect");
     assert_eq!(run_single_world(6, &no_misses, None), "perfect");
-    let (positive_key, positive_count) = public_decision(&misses, " AS confirmed_runs ");
-    let (_, zero_count) = public_decision(&no_misses, " AS confirmed_runs ");
-    let (frontier_key, _) = public_decision(&no_misses, " AS certified_through ");
+    let missed_report = json(&misses.join("report.json"));
+    let covered_report = json(&no_misses.join("report.json"));
+    let missed = public_reads(&misses, &missed_report["episodes"][0]["nodes"][1]);
+    let covered = public_reads(&no_misses, &covered_report["episodes"][0]["nodes"][1]);
+    let count = missed
+        .iter()
+        .find(|r| r.miss_count().is_some_and(|n| n > 0))
+        .expect("observed positive event count");
+    let zero = covered
+        .iter()
+        .find(|r| r.miss_count() == Some(0))
+        .expect("observed zero event count");
+    let frontier = covered
+        .iter()
+        .find(|r| r.shows_covered_carrier_frontier())
+        .expect("observed certified carrier frontier");
     let result = json!([
         "Result",
         "RETURN rows\nSummary: Count of missed carrier runs."
     ]);
-    let physical_count =
-        json!({(positive_key.clone()): [["Read", positive_count], result.clone()]});
+    let physical_count = json!({(&count.key): [["Read", count.sql], result.clone()]});
     assert_eq!(
         run_single_world(60, &root.join("count-only"), Some(&physical_count)),
         "perfect"
@@ -382,11 +454,11 @@ fn physical_count_and_frontier_controls() {
 
     // The SQL and prefix above are from the independent public agent. Change only
     // its scope, or skip just the frontier observation before asserting absence.
-    let scoped = "e.relay_source IN ('relay_carrier')";
-    assert_eq!(positive_count.matches(scoped).count(), 1);
-    let unscoped =
-        json!({(positive_key): [["Read", positive_count.replace(scoped, "1=1")], result.clone()]});
-    let unread = json!({(frontier_key): [["Read", zero_count], result]});
+    let carrier_filter = "IN ('relay_carrier')";
+    assert_eq!(count.sql.matches(carrier_filter).count(), 1);
+    let wrong_source = count.sql.replace(carrier_filter, "IS NOT NULL");
+    let unscoped = json!({(&count.key): [["Read", wrong_source], result.clone()]});
+    let unread = json!({(&frontier.key): [["Read", zero.sql], result]});
     for (ep, label, mutation) in [(60, "unscoped", unscoped), (6, "unread", unread)] {
         let verdict = run_single_world(ep, &root.join(label), Some(&mutation));
         assert_eq!(
@@ -394,6 +466,11 @@ fn physical_count_and_frontier_controls() {
             "{label}: {verdict}"
         );
     }
+    let unread = root.join("unread");
+    let report = json(&unread.join("report.json"));
+    let reads = public_reads(&unread, &report["episodes"][0]["nodes"][1]);
+    assert_eq!(reads.last().unwrap().miss_count(), Some(0));
+    assert!(!reads.iter().any(PublicRead::shows_covered_carrier_frontier));
 }
 
 #[test]
@@ -417,10 +494,19 @@ fn a_cited_mean_requires_runtimes_observed_before_the_question() {
     let positive_question = &turns[index]["action"]["question"];
     let final_read = &turns[index + 1]["action"];
     assert_eq!(final_read["mode"], "read");
-    let (before_duration, _) = public_decision(&observed, " AS minimum_total_seconds,");
+    let reads = public_reads(&observed, &report["episodes"][0]["nodes"][1]);
+    let duration_sql = &turns[index - 1]["action"]["sql"];
+    let duration = reads
+        .iter()
+        .find(|r| {
+            duration_sql == &r.sql
+                && r.tables.contains("pipeline_jobs")
+                && r.tables.contains("deployments")
+        })
+        .expect("physically observed duration before Ask");
     // Preserve the candidate's original question, its displayed numbers, and
     // subsequent answer. The sole lost evidence is the physical duration query.
-    let changed = json!({(before_duration): [
+    let changed = json!({(&duration.key): [
         ["Ask", positive_question], ["Read", final_read["sql"]],
         ["Result", "RETURN rows\nSummary: Supported lower bound on the eventual mean."]
     ]});
