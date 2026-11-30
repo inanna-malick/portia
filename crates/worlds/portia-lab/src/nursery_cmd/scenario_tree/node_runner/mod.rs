@@ -277,7 +277,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         format!("failed snapshotting pre-turn SQLite {child_sqlite_path:?} to {pre_sqlite_path:?}")
     })?;
 
-    let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.spec.table_count);
+    let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.table_count());
     let bank_policy = worker
         .as_deref()
         .map(WorkerTransport::bank_resolution_policy)
@@ -392,7 +392,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     // Warm KV continuation is gated on `verdict.is_pass()` (`Friction` preserves live KV; `Misled` forces `CheckpointRescued`).
     let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let schema_trait = tree.world.spec.schema_trait_slug();
+    let schema_trait = tree.world.schema_trait_slug();
 
     let failure_packet = if let NodeEvalVerdict::Failed { failure } = &verdict {
         let forensic_turns: Vec<ForensicTurnRecord> = events
@@ -413,8 +413,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             depth: node.depth(),
             seed: cfg.seed,
             schema_traits: schema_trait.clone(),
-            table_count: tree.world.spec.table_count,
-            columns_per_table: tree.world.spec.columns_per_table,
+            table_count: tree.world.table_count(),
+            columns_per_table: tree.world.columns_per_table(),
             language: node.language(),
             task_kind: node.task_kind.clone(),
             read_only: node.is_read_only(),
@@ -506,7 +506,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         modifiers: node.active_modifiers(),
         stance: node.stance,
         schema_trait,
-        table_count: tree.world.spec.table_count,
+        table_count: tree.world.table_count(),
         language: node.language(),
         subagent_brief_style: node.subagent_brief_style,
         task_kind: node.task_kind.clone(),

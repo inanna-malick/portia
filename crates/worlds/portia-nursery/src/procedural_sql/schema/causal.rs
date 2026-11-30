@@ -1,5 +1,7 @@
 //! Replayable choices behind the database projection of an operational world.
 
+pub(crate) mod domains;
+
 use std::num::NonZeroU16;
 
 pub(crate) mod tracers;
@@ -23,6 +25,7 @@ pub enum DbProjectionOp {
     Receiving { evidence: ReceiptEvidence },
     Billing { retained_history: bool },
     Cohort { unfinished_jobs: bool },
+    CohortRollup { window_scoped_cap: bool },
     Rollup { retry_fanout: bool },
     Workspace { open_invoice: bool },
 }
@@ -33,7 +36,7 @@ impl DbProjectionOp {
             Self::Dispatch { .. } => ArcTemplate::DispatchWatermark,
             Self::Receiving { .. } => ArcTemplate::PalletReconciliation,
             Self::Billing { .. } => ArcTemplate::BitemporalBilling,
-            Self::Cohort { .. } => ArcTemplate::CensoredCohort,
+            Self::Cohort { .. } | Self::CohortRollup { .. } => ArcTemplate::CensoredCohort,
             Self::Rollup { .. } => ArcTemplate::RollupCleanup,
             Self::Workspace { .. } => ArcTemplate::GovernedRemediation,
         }
