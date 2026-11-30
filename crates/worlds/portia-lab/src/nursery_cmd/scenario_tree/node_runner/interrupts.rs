@@ -647,6 +647,7 @@ mod tests {
         let tree = BranchTreeConfig {
             partition: WorldPartition::CalibrationTrain,
             seed: 7,
+            branch_factor: usize::MAX,
             ..Default::default()
         }
         .materialize();

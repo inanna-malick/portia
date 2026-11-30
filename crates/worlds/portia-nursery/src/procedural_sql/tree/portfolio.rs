@@ -152,7 +152,7 @@ fn generated_calibration_seeds_balance_each_physical_family_without_moving_exist
                     sampled_seed(OperationalWorldPurpose::Calibration, seed, index)
                 }).collect::<std::collections::BTreeSet<_>>();
                 assert_eq!(selections.len(), blocks);
-                assert_eq!(selections.iter().filter(|&&s| partition.operational_world_fold(s) % 2 == 0).count(), blocks / 2);
+                assert_eq!(selections.iter().filter(|&&s| partition.operational_world_fold(s).is_multiple_of(2)).count(), blocks / 2);
             }
         }
     }
