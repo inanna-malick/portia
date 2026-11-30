@@ -243,8 +243,7 @@ impl Default for BranchTreeConfig {
     }
 }
 
-/// Build a held-out evaluation suite for a specific [`NurseryAct`], sampling across all `38`
-/// `HeldOutEval` domains under `seed`.
+/// Select complete three-turn stories for one act of the seeded held-out portfolio.
 #[must_use]
 pub fn build_act_eval_suite(
     act: NurseryAct,
@@ -261,7 +260,7 @@ pub fn build_act_eval_suite(
     )
 }
 
-/// Build a held-out evaluation suite for `(channel, act)`, sampling across all `38` `HeldOutEval` domains.
+/// Select complete stories for the requested interaction channel and curriculum act.
 #[must_use]
 pub fn build_act_eval_suite_for_channel(
     channel: InteractionChannel,
@@ -281,8 +280,7 @@ pub fn build_act_eval_suite_for_channel(
     )
 }
 
-/// Build a held-out evaluation suite for `act`, permuting `HeldOutEval` domain pools under
-/// `domain_perm_seed` and excluding `exclude_domains`.
+/// Select complete held-out stories for one act, excluding the specified domain slugs.
 #[must_use]
 pub fn build_act_eval_suite_excluding_domains(
     act: NurseryAct,
@@ -303,8 +301,7 @@ pub fn build_act_eval_suite_excluding_domains(
     )
 }
 
-/// Build a held-out evaluation suite for `(channel, act)`, permuting `HeldOutEval` domain pools
-/// under `domain_perm_seed` and excluding `exclude_domains`.
+/// Return as many complete held-out stories as fit the node budget and domain selection.
 #[must_use]
 pub fn build_act_eval_suite_excluding_domains_for_channel(
     channel: InteractionChannel,
@@ -315,29 +312,16 @@ pub fn build_act_eval_suite_excluding_domains_for_channel(
     visibility: Option<SchemaVisibility>,
     exclude_domains: &BTreeSet<String>,
 ) -> Vec<ScenarioBranchTree> {
-    if target_nodes == 0 {
-        return Vec::new();
-    }
     let _ = visibility; // Operational requests always introduce public domain concepts.
-    let mut trees = Vec::new();
-    let mut remaining = target_nodes;
-    for episode in 0.. {
-        if act_for_replicate(episode / ArcTemplate::REPORTED.len()) != act {
-            continue;
-        }
-        let mut tree = sampled_tree(channel, OperationalWorldPurpose::Standard,
-            mix64(seed, domain_perm_seed), episode, None);
-        if exclude_domains.contains(tree.world.domain_slug()) {
-            continue;
-        }
-        tree.nodes.truncate(remaining);
-        remaining -= tree.nodes.len();
-        trees.push(tree);
-        if remaining == 0 {
-            break;
-        }
-    }
-    trees
+    let families = ArcTemplate::REPORTED.len();
+    let budget = target_nodes / crate::procedural_sql::StoryBeat::ALL.len();
+    let suite_seed = mix64(seed, domain_perm_seed);
+    (0..families * WORLDS_PER_FAMILY)
+        .filter(|episode| act_for_replicate(episode / families) == act)
+        .map(|episode| sampled_tree(channel, OperationalWorldPurpose::Standard, suite_seed, episode, None))
+        .filter(|tree| !exclude_domains.contains(tree.world.domain_slug()))
+        .take(budget)
+        .collect()
 }
 
 /// Build the full 216-node operational portfolio over 72 independent held-out worlds.
