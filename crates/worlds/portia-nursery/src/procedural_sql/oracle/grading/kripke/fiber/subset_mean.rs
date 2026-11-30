@@ -1,0 +1,200 @@
+//! Recover the actual inputs to an observed SUM/COUNT or AVG. The projection keeps
+//! the submitted joins, filters and CASE. Each nonzero summand needs a distinct,
+//! authentic member and its certified elapsed floor. Zero is sound for any member.
+use super::{integer, SqlScalar, TypedRelation};
+use sqlparser::ast::{
+    BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    Value,
+};
+use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn select_query(sql: &str) -> Option<Box<Query>> {
+    let mut statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    match statements.pop()? {
+        Statement::Query(query) if statements.is_empty() => Some(query),
+        _ => None,
+    }
+}
+
+fn projection(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+fn unwrapped(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn argument<'a>(expr: &'a Expr, name: &str) -> Option<&'a FunctionArgExpr> {
+    let Expr::Function(f) = unwrapped(expr) else {
+        return None;
+    };
+    let [ident] = f.name.0.as_slice() else {
+        return None;
+    };
+    if !ident.value.eq_ignore_ascii_case(name) || f.over.is_some() || f.filter.is_some() {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
+        return None;
+    }
+    let [FunctionArg::Unnamed(arg)] = list.args.as_slice() else {
+        return None;
+    };
+    Some(arg)
+}
+
+fn tables(select: &Select) -> impl Iterator<Item = (&ObjectName, &Ident)> {
+    select
+        .from
+        .iter()
+        .flat_map(|s| std::iter::once(&s.relation).chain(s.joins.iter().map(|j| &j.relation)))
+        .filter_map(|t| match t {
+            TableFactor::Table { name, alias, .. } => Some((
+                name,
+                alias.as_ref().map(|a| &a.name).or_else(|| name.0.last())?,
+            )),
+            _ => None,
+        })
+}
+
+fn member_key(source: &Select, candidate: &Select) -> Option<Expr> {
+    match unwrapped(projection(source.projection.first()?)?) {
+        Expr::Identifier(key) => Some(Expr::Identifier(key.clone())),
+        Expr::CompoundIdentifier(names) => {
+            let [qualifier, key] = names.as_slice() else {
+                return None;
+            };
+            let (relation, _) = tables(source)
+                .find(|(_, alias)| alias.value.eq_ignore_ascii_case(&qualifier.value))?;
+            let mut bindings = tables(candidate).filter(|(table, _)| table == &relation);
+            let (_, alias) = bindings.next()?;
+            if bindings.next().is_some() {
+                return None;
+            }
+            Some(Expr::CompoundIdentifier(vec![alias.clone(), key.clone()]))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn inputs_sql(submitted: &str, support: &str) -> Option<String> {
+    let mut query = select_query(submitted)?;
+    let source = select_query(support)?;
+    let (SetExpr::Select(candidate), SetExpr::Select(source)) =
+        (query.body.as_mut(), source.body.as_ref())
+    else {
+        return None;
+    };
+    if !matches!(&candidate.group_by, GroupByExpr::Expressions(groups, _) if groups.is_empty())
+        || candidate.having.is_some()
+        || candidate.distinct.is_some()
+    {
+        return None;
+    }
+    let [item] = candidate.projection.as_slice() else {
+        return None;
+    };
+    let expr = unwrapped(projection(item)?);
+    let (contribution, counted) = match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Divide,
+            right,
+        } => {
+            let FunctionArgExpr::Expr(value) = argument(left, "sum")? else {
+                return None;
+            };
+            let counted = match argument(right, "count")? {
+                FunctionArgExpr::Wildcard => Expr::Value(Value::Number("1".into(), false)),
+                FunctionArgExpr::Expr(e) => e.clone(),
+                _ => return None,
+            };
+            (value.clone(), counted)
+        }
+        _ => {
+            let FunctionArgExpr::Expr(value) = argument(expr, "avg")? else {
+                return None;
+            };
+            (value.clone(), value.clone())
+        }
+    };
+    let key = member_key(source, candidate)?;
+    candidate.projection = [key, contribution, counted]
+        .into_iter()
+        .map(SelectItem::UnnamedExpr)
+        .collect();
+    // These clauses act on the single aggregate output, not on its input rows.
+    query.order_by = None;
+    query.limit = None;
+    query.offset = None;
+    Some(query.to_string())
+}
+
+/// Validates the integer witness law using the actual physical membership, without
+/// assuming a particular selection predicate or trusting an arbitrary reported scalar.
+pub(super) fn lower_bound(
+    members: &TypedRelation,
+    inputs: &TypedRelation,
+    result: &TypedRelation,
+) -> Option<(i128, i128)> {
+    let total = i64::try_from(members.rows.len()).ok().filter(|n| *n > 0)?;
+    let mut floors = BTreeMap::new();
+    for row in &members.rows {
+        let [key, floor, population] = row.as_slice() else {
+            return None;
+        };
+        let floor = integer(floor)?;
+        if key == &SqlScalar::Null
+            || floor < 0
+            || integer(population)? != total
+            || floors.insert(key, floor).is_some()
+        {
+            return None;
+        }
+    }
+    let mut included = BTreeSet::new();
+    let mut sum = 0_i128;
+    for row in &inputs.rows {
+        let [key, value, counted] = row.as_slice() else {
+            return None;
+        };
+        let floor = *floors.get(key)?;
+        if !included.insert(key) || counted == &SqlScalar::Null {
+            return None;
+        }
+        let contribution = if value == &SqlScalar::Null {
+            0
+        } else {
+            integer(value)?
+        };
+        if contribution != 0 && contribution != floor {
+            return None;
+        }
+        sum += i128::from(contribution);
+    }
+    if included.len() != floors.len() {
+        return None;
+    }
+    let [row] = result.rows.as_slice() else {
+        return None;
+    };
+    let [value] = row.as_slice() else { return None };
+    let denominator = i128::from(total);
+    match value {
+        // Integer SQL division truncates. The weaker number actually seen is the witness.
+        SqlScalar::Int(n) if i128::from(*n) == sum / denominator => Some((i128::from(*n), 1)),
+        SqlScalar::Real(r) if r.get() == (sum as f64) / (total as f64) => Some((sum, denominator)),
+        _ => None,
+    }
+}

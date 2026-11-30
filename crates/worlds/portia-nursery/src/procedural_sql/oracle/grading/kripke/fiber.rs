@@ -1,5 +1,7 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
 //! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
+mod subset_mean;
+
 use super::super::super::snapshot::sqlite_pool;
 use super::super::archive::SessionEpistemicLedger;
 use super::super::{read_tables, Check, OracleCheck, OracleFailure as F, WireVisiblePage};
@@ -174,6 +176,7 @@ struct Candidate<'a> {
     prior: Vec<(&'a str, &'a WireVisiblePage)>,
     /// Each member law retains just the earlier reads certified on every world so far.
     prior_candidates: Vec<Vec<usize>>,
+    subset_projections: Vec<Option<String>>,
     ordered: bool,
 }
 
@@ -228,10 +231,11 @@ impl Candidate<'_> {
                     );
                     exact &= scalar(&self.visible.relation) == Some(i64::from(decision));
                 }
-                for ((eligible, law), prior_indices) in surviving[1..]
+                for (((eligible, law), prior_indices), projection) in surviving[1..]
                     .iter_mut()
                     .zip(witnesses)
                     .zip(&mut self.prior_candidates)
+                    .zip(&self.subset_projections)
                 {
                     if !*eligible {
                         continue;
@@ -242,6 +246,21 @@ impl Candidate<'_> {
                         BoundWitness::PointSql(sql) => (sql, None),
                         BoundWitness::NonNegativeMeanRowsSql(sql) => {
                             let members = query(conn, sql).await?;
+                            if let Some(projection) = projection {
+                                let proof = match query(conn, projection).await {
+                                    Ok(inputs) => {
+                                        subset_mean::lower_bound(&members, &inputs, &actual)
+                                    }
+                                    Err(_) => None,
+                                };
+                                *eligible = proof.is_some_and(|(sum, n)| {
+                                    !base
+                                        || (self.visible.relation.rows == actual.rows
+                                            && one_sided(true, *comparison, sum, n, *target)
+                                                == Some(decision))
+                                });
+                                continue;
+                            }
                             let set: BTreeSet<_> = members.rows.iter().collect();
                             *eligible = actual.columns.len() == 3
                                 && actual.rows.iter().all(|r| set.contains(r));
@@ -412,6 +431,15 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         sql: receipt.sql,
         visible: &receipt.page,
         ordered,
+        subset_projections: witnesses
+            .iter()
+            .map(|w| match w {
+                BoundWitness::NonNegativeMeanRowsSql(sql) => {
+                    subset_mean::inputs_sql(receipt.sql, sql)
+                }
+                _ => None,
+            })
+            .collect(),
         prior_candidates: witnesses
             .iter()
             .map(|w| match w {
