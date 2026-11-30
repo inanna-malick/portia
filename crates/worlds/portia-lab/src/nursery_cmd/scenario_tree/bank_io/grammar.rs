@@ -72,8 +72,7 @@ mod tests {
     };
 
     #[test]
-    fn mounted_sql_references_cover_every_operational_family_and_both_cohort_models() -> Result<()>
-    {
+    fn mounted_sql_references_cover_all_operational_projections_in_both_partitions() -> Result<()> {
         let mut projections = Vec::new();
         for frontier in [
             DispatchFrontier::ShiftComplete,
@@ -113,34 +112,39 @@ mod tests {
             .map(|path| TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path)))
             .transpose()?;
         let mut failures = Vec::new();
-        for projection in projections {
-            let world = ProceduralSqlWorld::try_from_causal(
-                WorldPartition::HeldOutEval,
-                77,
-                CausalWorldState {
-                    projection,
-                    operational_rows: 160u16.try_into()?,
-                },
-            )?;
-            let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
-            let mut verifier = ReferenceSqlGrammar::new()?;
-            if let Some(tokenizer) = &checkpoint {
-                verifier.tokenizer = tokenizer.clone();
-            }
-            for node in &tree.nodes {
-                replay_lineage_checking_target_steps(
-                    &tree,
-                    node.node_id(),
-                    |driver, index, step| {
-                        if let Err(err) = verifier.check(driver, step) {
-                            failures.push(format!(
-                                "{projection:?} beat {} step {index}: {err:#}",
-                                node.node_id()
-                            ));
-                        }
-                        Ok(())
+        for partition in [
+            WorldPartition::HeldOutEval,
+            WorldPartition::CalibrationTrain,
+        ] {
+            for &projection in &projections {
+                let world = ProceduralSqlWorld::try_from_causal(
+                    partition,
+                    77,
+                    CausalWorldState {
+                        projection,
+                        operational_rows: 160u16.try_into()?,
                     },
                 )?;
+                let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
+                let mut verifier = ReferenceSqlGrammar::new()?;
+                if let Some(tokenizer) = &checkpoint {
+                    verifier.tokenizer = tokenizer.clone();
+                }
+                for node in &tree.nodes {
+                    replay_lineage_checking_target_steps(
+                        &tree,
+                        node.node_id(),
+                        |driver, index, step| {
+                            if let Err(err) = verifier.check(driver, step) {
+                                failures.push(format!(
+                                    "{partition:?} {projection:?} beat {} step {index}: {err:#}",
+                                    node.node_id()
+                                ));
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
             }
         }
         ensure!(failures.is_empty(), "{}", failures.join("\n"));
