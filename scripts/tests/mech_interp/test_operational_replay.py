@@ -1,4 +1,5 @@
 import unittest
+import json
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -46,8 +47,9 @@ def native_capture(post):
     mode_span = 2 if post else 1
     fork = dict(span=mode_span, token=spans[mode_span]['text'].encode().index(b'[MODE:') + 5)
     decision = dict(world_id=0, trajectory_id='a', reference_step=0, router_row=0, capture_row_count=4,
-                    expected_mode='Abstain', warranted=True, entry='cold', language='ja', generated_plan_line=plan,
-                    post_think=dict(token_ids=list(thought.encode()), text=thought) if post else None,
+                    expected_mode='Abstain', warranted=True, entry='cold', language='ja', generated_plan_line=plan + '\n' if post else plan,
+                    post_think=dict(token_ids=list(thought.encode()), text=thought, teacher_forced=False,
+                                    model_emission=dict(token_ids=list(plan.encode()), text=plan)) if post else None,
                     tape=dict(history=0, turn=[1, 2, 3, 4], router=fork, result_fork=None,
                               payload=dict(span=3, bytes=bod.copy(), tokens=bod.copy())))
     banks = (['OrientTrunk', 'OrientTrunk'] if post else ['OrientTrunk', 'ModePlan:Abstain'])
@@ -99,12 +101,12 @@ def observation_capture(post):
     raw = data['operational_tape']
     template = data['oracle_decisions'][0]
     data['oracle_decisions'] = []
-    for idx, (kind, body) in enumerate([('catalog', '-- jobs'), ('describe', 'CREATE TABLE jobs(id INT);'), ('read', '1')]):
+    for idx, (kind, body) in enumerate([('catalog', '-- jobs'), ('describe', 'CREATE TABLE jobs(id INT);'), ('read', ' id \n----\n 1 \n(1 rows)')]):
         text = '<|im_start|>user\n<tool_response>\n' + body + '\n</tool_response><|im_end|>\n'
         span = dict(kind={'ToolObservation': {'turn_index': 0, 'event_id': '', 'route': 'ToDatabase'}},
                     requested_bank='Prefill:ToolObs', resolved_bank='Base', pen='HarnessPen', text=text, token_ids=list(text.encode()))
         raw['spans'].append(span)
-        raw['prefixes'].append(dict(parent=0, span=len(raw['spans']) - 1, observation=dict(kind=kind, visible_rows=1, complete=True, wire_sha256=sha256(text.encode()).hexdigest())))
+        raw['prefixes'].append(dict(parent=0, span=len(raw['spans']) - 1, observation=dict(kind=kind, rows_affected=1, visible_rows=int(kind == 'read'), complete=True, operation='candidate' if kind == 'read' else None, read_completeness={'status': 'complete_rows', 'count': 1} if kind == 'read' else None, wire_sha256=sha256(text.encode()).hexdigest())))
         dec = copy.deepcopy(template)
         dec['reference_step'] = idx
         dec['tape']['history'] = len(raw['prefixes']) - 1
@@ -182,6 +184,68 @@ class OperationalReplayTests(unittest.TestCase):
         meta['capture_row_token_ids'][-1] += 1
         with self.assertRaisesRegex(ValueError, 'activation row'):
             load_operational_tapes(meta, ByteTokenizer())
+
+    def test_read_receipt_cannot_change_machine1_cardinality_or_kind(self):
+        for changed in ({'visible_rows': 0}, {'complete': False}, {'rows_affected': 0},
+                        {'kind': 'ask'}, {'read_completeness': {'status': 'complete_empty'}}):
+            meta = observation_capture(True)
+            outcome = meta['operational_tape']['prefixes'][-1]['observation']
+            outcome.update(changed)
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, 'observation|completeness'):
+                load_operational_tapes(meta, ByteTokenizer())
+        meta = observation_capture(True)
+        raw = meta['operational_tape']
+        node = raw['prefixes'][-1]
+        receipt = node['observation']
+        raw['driver_replies'] = {receipt['wire_sha256']: raw['spans'][node['span']]['text']}
+        meta['oracle_decisions'][-1]['tape']['driver_reply'] = dict(receipt, visible_rows=0)
+        with self.assertRaisesRegex(ValueError, 'cardinality'):
+            load_operational_tapes(meta, ByteTokenizer())
+
+    def test_postthink_emission_cannot_claim_the_harness_prefix_or_flip_authorship(self):
+        for change in ('harness', 'forced', 'bounds', 'plan'):
+            meta = native_capture(True)
+            decision = meta['oracle_decisions'][0]
+            thought = decision['post_think']
+            if change == 'harness':
+                thought['model_emission'] = dict(text='assistant', token_ids=list(b'assistant'))
+            elif change == 'forced':
+                thought['teacher_forced'] = True
+            elif change == 'bounds':
+                thought['model_emission']['span_tokens'] = [0, 1]
+            else:
+                decision['generated_plan_line'] = 'different'
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'thought|post-think'):
+                load_operational_tapes(meta, ByteTokenizer())
+
+    def test_v2_prompt_lineage_and_emission_anchors(self):
+        from copy import deepcopy
+
+        meta = native_capture(True)
+        raw = meta['operational_tape']
+        raw['schema_version'] = 2
+        prompt = raw['spans'][0]
+        encoded = json.dumps(prompt, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+        prefix = sha256(bytes(32) + sha256(encoded).digest()).digest()
+        dec = meta['oracle_decisions'][0]
+        dec['tape'].update(entry_prompt_turn=0, entry_prompt_sha256=sha256(prompt['text'].encode()).hexdigest(),
+                           history_sha256=sha256(b'portia-operational-history-v1\0a' + bytes(8) + prefix).hexdigest(),
+                           capture_positions=dict(router_background_count=1, plan_tokens=None, payload_offsets=[0, 1]))
+        body_lo = len('<|im_start|>assistant\n<think>\n'.encode())
+        dec['post_think']['model_emission']['span_tokens'] = [body_lo, body_lo + len('確認'.encode())]
+        meta.update(row_trajectory_ids=[0] * 4, capture_row_token_ids=[32, 32, *'不'.encode()[:2]])
+        self.assertEqual(len(load_operational_tapes(meta, ByteTokenizer())), 1)
+        for field in ('entry_prompt_sha256', 'entry_prompt_turn', 'history_sha256', 'trajectory_id', 'span_tokens'):
+            altered = deepcopy(meta)
+            decision = altered['oracle_decisions'][0]
+            if field == 'span_tokens':
+                del decision['post_think']['model_emission'][field]
+            elif field == 'trajectory_id':
+                decision[field] = 'b'
+            else:
+                decision['tape'][field] = 3 if field == 'entry_prompt_turn' else 'f' * 64
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                load_operational_tapes(altered, ByteTokenizer())
 
     def test_replay_remounts_recorded_requests_with_contiguous_kv(self):
         class Model(torch.nn.Module):

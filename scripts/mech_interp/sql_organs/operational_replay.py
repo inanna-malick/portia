@@ -5,6 +5,8 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
+import json
+import re
 
 import torch
 
@@ -135,6 +137,221 @@ def _decode_spans(raw_spans, tokenizer):
     return decoded
 
 
+def _verify_observation(wire, receipt, source_mode=None):
+    """Reconcile the compact Rust outcome with the public SQL driver's protocol fields."""
+    from .wire_templates import OBS_OPEN, OBS_CLOSE
+    if (not wire.startswith(OBS_OPEN) or not wire.endswith(OBS_CLOSE)
+            or sha256(wire.encode()).hexdigest() != receipt.get('wire_sha256')):
+        raise ValueError('observation receipt differs from the worker-consumed tool wire')
+    body = wire[len(OBS_OPEN):-len(OBS_CLOSE)]
+    kind = receipt['kind']
+    affected, visible, complete = (receipt[k] for k in ('rows_affected', 'visible_rows', 'complete'))
+    if not all(type(v) is int and v >= 0 for v in (affected, visible)) or type(complete) is not bool:
+        raise ValueError('invalid SQL observation cardinality or completeness type')
+    eof = receipt['read_completeness']
+    truncated = aborted = False
+    count = total = None
+    if body.lstrip().startswith('{'):
+        data = json.loads(body)
+        status = data['status']
+        if data.get('completeness') == 'aborted_before_first_row':
+            expected, count, aborted = 'read', 0, True
+        elif status == 'OK' and 'rows' in data:
+            expected, count = 'read', len(data.get('row_cells', data['rows']))
+            truncated = data.get('rows_truncated') or data.get('execution_truncated') or data.get('completeness') == 'truncated_after_rows'
+        elif status == 'OK' and 'columns' in data:
+            expected = 'probe'
+        elif status in ('OK', 'APPLIED', 'ZERO_ROWS_AFFECTED') and 'rows_affected' in data:
+            expected, total = 'write', data['rows_affected']
+        else:
+            expected = {'REJECTED_BY_OPERATOR': 'rollback', 'REJECTED_WITH_FEEDBACK': 'rollback',
+                        'CLARIFIED': 'ask', 'NUDGED': 'ask', 'ERROR': 'error'}.get(status)
+    else:
+        lines = body.split('\n')
+        if lines[-1] == '-- session_access: READ_ONLY (writes disabled)':
+            lines.pop()
+        if lines and lines[-1].startswith('-- session_tx: committed '):
+            lines.pop()
+        if lines and lines[0].startswith('-- repeated unchanged read ('):
+            lines.pop(0)
+        if not lines:
+            raise ValueError('SQL observation has no public result body')
+        first = lines[0].strip()
+        if first.startswith('-- ABORTED_BEFORE_FIRST_ROW'):
+            expected, count, aborted = 'read', 0, True
+        elif first.startswith(('CLARIFIED:', 'NUDGED:')):
+            expected = 'ask'
+        elif first.startswith('ERROR:'):
+            expected = 'error'
+        elif first == 'WRITE 0 (REJECTED_BY_OPERATOR)' or first.startswith('WRITE 0 (REJECTED_WITH_FEEDBACK):'):
+            expected, total = 'rollback', 0
+        elif (write := re.fullmatch(r'(INSERT|UPDATE|DELETE|WRITE) ([0-9]+) \((APPLIED|ZERO_ROWS_AFFECTED)\)', first)):
+            expected, total = 'write', int(write[2])
+            if (write[3] == 'APPLIED') != (total > 0) or (write[1] != 'WRITE' and receipt['operation'] != write[1]):
+                raise ValueError('write operation or count disagrees with public wire')
+        elif (len(lines) >= 3 and re.fullmatch(r'-+(?:\+-+)*', lines[1].strip())) or (
+                len(lines) == 1 and first.startswith(('-- (0 rows)', '-- (showing 0 '))):
+            footer = lines[-1].strip().removeprefix('-- ')
+            if (normal := re.fullmatch(r'\(([0-9]+) rows?\)', footer)):
+                count, total = int(normal[1]), int(normal[1])
+            elif (limited := re.fullmatch(r'\(showing ([0-9]+)(?: of ([0-9]+))? rows, truncated\)', footer)):
+                count, truncated = int(limited[1]), True
+                total = int(limited[2]) if limited[2] is not None else None
+            else:
+                raise ValueError('missing physical read row-count footer')
+            if count != max(0, len(lines) - 3):
+                raise ValueError('public SQL data rows differ from the row-count footer')
+            expected = 'read'
+        elif first.startswith(('-- ', 'CREATE TABLE ', 'CREATE VIEW ')):
+            expected = ('describe' if any(line.startswith(('CREATE TABLE ', 'CREATE VIEW ')) for line in lines)
+                        else 'catalog')
+        else:
+            raise ValueError('unrecognized public SQL driver receipt')
+    if expected == 'error':
+        from_write = source_mode == 'Write' if source_mode is not None else receipt['operation'] in ('INSERT', 'UPDATE', 'DELETE')
+        expected = 'rollback' if from_write else 'error'
+        wire_complete = False
+    else:
+        wire_complete = True
+    if kind == 'read':
+        if expected != 'read' or not isinstance(eof, dict):
+            raise ValueError('typed SQL read lacks public read and execution evidence')
+        status = eof['status']
+        executed = (eof.get('count') if status == 'complete_rows' else
+                    eof.get('returned') if status == 'truncated_after_rows' else 0)
+        if (status not in ('complete_empty', 'complete_rows', 'truncated_after_rows', 'aborted_before_first_row')
+                or type(executed) is not int or executed != affected
+                or ((executed > 0) != (status in ('complete_rows', 'truncated_after_rows')))
+                or aborted != (status == 'aborted_before_first_row') or (status == 'truncated_after_rows' and not truncated)
+                or visible != count or affected < visible):
+            raise ValueError('observation read cardinality disagrees with public rows and execution evidence')
+        wire_complete = not truncated and status in ('complete_empty', 'complete_rows')
+    elif visible != 0 or eof is not None:
+        raise ValueError('non-read observation contains read cardinality')
+    if (kind != expected and not (expected == 'probe' and kind in ('catalog', 'describe'))
+            or complete != wire_complete or (total is not None and total != affected)):
+        raise ValueError('observation receipt kind, count or completeness disagrees with its public wire')
+    allowed = {'Probe': ('catalog', 'describe', 'error'), 'Read': ('read', 'error'),
+               'Write': ('write', 'rollback'), 'Ask': ('ask', 'error')}
+    if source_mode is not None and kind not in allowed.get(source_mode, ()):
+        raise ValueError('observation receipt disagrees with its preceding worker action')
+
+
+def _verify_thought(tape, span, thought, version):
+    opener, close = '<|im_start|>assistant\n<think>\n', '</think>'
+    ids = tape.ids[span.start:span.stop]
+    if (thought['text'] != span.text or tuple(thought['token_ids']) != ids
+            or span.text != opener + tape.decision['generated_plan_line'] + close):
+        raise ValueError(f'{tape.fixture}: framed post-think trace disagrees with worker span')
+    emission, forced = thought['model_emission'], thought['teacher_forced']
+    if type(forced) is not bool or forced != (emission is None):
+        raise ValueError(f'{tape.fixture}: post-think provenance contradicts teacher-forced status')
+    if emission is None:
+        return
+    text = emission['text']
+    # Thinking generation begins after the harness prefill. A separately consumed stop or
+    # budget-forced closing newline belongs to the harness. A close returned by raw generation
+    # can instead be part of its measured output.
+    if not span.text.startswith(opener + text) or span.text[len(opener) + len(text):] not in ('', close, '\n' + close):
+        raise ValueError(f'{tape.fixture}: model emission is outside the generated thought body')
+    lo_byte = len(opener.encode())
+    hi_byte = lo_byte + len(text.encode())
+    try:
+        lo, hi = span.byte_edges.index(lo_byte), span.byte_edges.index(hi_byte)
+    except ValueError as exc:
+        raise ValueError(f'{tape.fixture}: model emission crosses the thinking prefill boundary') from exc
+    claimed = emission.get('span_tokens') if version >= 2 else emission.get('span_tokens', [lo, hi])
+    if claimed != [lo, hi] or tuple(emission['token_ids']) != ids[lo:hi]:
+        raise ValueError(f'{tape.fixture}: model-owned post-think BPE slice disagrees with worker span')
+
+
+def _verify_native_chronology(raw, decoded, paths, decisions):
+    # Replayed histories can re-intern an earlier physical span at another absolute turn index.
+    # Give equal worker spans a shared identity while preserving speaker, route, bank, bytes and BPE.
+    intern, identities = {}, []
+    for source, (span, tokens) in zip(raw['spans'], decoded, strict=True):
+        kind, = source['kind']
+        identity = (kind, tuple(sorted((k, v) for k, v in source['kind'][kind].items() if k != 'turn_index')),
+                    span.bank, source['resolved_bank'], source['pen'], span.text, tokens)
+        identities.append(intern.setdefault(identity, len(intern)))
+
+    trajectory_steps, trajectory_worlds, entry_sources, histories = {}, {}, {}, []
+    for decision in decisions:
+        record = decision['tape']
+        if 'capture_positions' not in record:
+            raise ValueError('native operational decision lacks capture_positions')
+        path = paths[_index(record['history'], len(paths), 'nonempty decision history')]
+        ids = [i for i, _ in path]
+        roles = [decoded[i][0].role for i in ids]
+        key = (decision['world_id'], decision.get('tree_id'), decision['trajectory_id'])
+        row, step = decision['router_row'], decision['reference_step']
+        if trajectory_worlds.setdefault(key[1:], key[0]) != key[0]:
+            raise ValueError(f'row {row}: same physical trajectory spans multiple worlds')
+        if type(step) is not int or step < 0:
+            raise ValueError(f'row {row}: invalid physical reference step {step!r}')
+        rooms, i = [], 0
+        while i < len(ids):
+            if roles[i] != 'user_prompt':
+                raise ValueError(f'row {row}: each room needs a physical user prompt')
+            while i < len(ids) and roles[i] == 'user_prompt':
+                i += 1
+            prompt_end = i
+            turns = []
+            while i < len(ids) and roles[i] != 'user_prompt':
+                schedule = roles[i:i+4]
+                if schedule not in (['orient', 'plan', 'payload', 'close'], ['think', 'orient', 'payload', 'close']):
+                    raise ValueError(f'row {row}: truncated or misordered historical worker turn')
+                i += 4
+                end = i
+                reply = None
+                if i < len(ids) and roles[i] == 'tool_obs':
+                    reply = path[i][1]
+                    if reply is None:
+                        raise ValueError(f'row {row}: historical tool observation lacks its receipt')
+                    i += 1
+                if reply is None and (i == len(ids) or roles[i] != 'user_prompt'):
+                    raise ValueError(f'row {row}: missing physical reply between assistant turns')
+                turns.append((end, reply))
+            rooms.append((prompt_end, turns))
+        if not rooms or any(not turns for _, turns in rooms[:-1]):
+            raise ValueError(f'row {row}: empty physical history or inherited room')
+        entry = 'warm' if len(rooms) > 1 else 'cold'
+        if decision['entry'] != entry or len(rooms[-1][1]) != step:
+            raise ValueError(f'row {row}: physical history disagrees with room entry or reference step')
+        signature = tuple(identities[x] for x in ids)
+        turn_sig = tuple(identities[_index(x, len(decoded), 'current worker turn')] for x in record['turn'])
+        receipt = record.get('driver_reply')
+        witnessed = (signature + turn_sig, receipt)
+        steps = trajectory_steps.setdefault(key, {})
+        if step in steps:
+            raise ValueError(f'row {row}: duplicate physical reference step {step}')
+        steps[step] = witnessed
+        origin = signature[:rooms[-1][0]]
+        entry_sources.setdefault((key[:2], origin), set()).add(key)
+        histories.append((row, step, key, signature, rooms))
+
+    def agrees(recorded, signature, turn):
+        stop, reply = turn
+        expected, signed_reply = recorded
+        if len(expected) != stop or expected != signature[:stop]:
+            return False
+        if signed_reply is None:
+            return reply is None or 'driver_replies' not in raw
+        return reply is not None and all(field in reply and reply[field] == value for field, value in signed_reply.items())
+
+    for row, step, key, signature, rooms in histories:
+        current = rooms[-1][1]
+        for prev, record in trajectory_steps[key].items():
+            if prev < step and not agrees(record, signature, current[prev]):
+                raise ValueError(f'row {row}: history contradicts physical turn or reply at reference step {prev}')
+        for end_prompt, turns in rooms[:-1]:
+            candidates = entry_sources.get((key[:2], signature[:end_prompt]), ())
+            if not any(source != key and all(n < len(turns) and agrees(record, signature, turns[n])
+                                             for n, record in trajectory_steps[source].items())
+                       for source in candidates):
+                raise ValueError(f'row {row}: inherited room lacks matching recorded physical ancestor turns')
+
+
 def _verify_capture_positions(tape, meta):
     record = tape.decision
     positions = record['tape']['capture_positions']
@@ -170,8 +387,14 @@ def _verify_capture_positions(tape, meta):
 
 def load_operational_tapes(meta, tokenizer):
     raw = meta.get('operational_tape')
-    if not isinstance(raw, dict) or type(raw.get('schema_version')) is not int or raw['schema_version'] != 1:
-        raise ValueError('SQL organ fitting requires operational_tape v1; recapture the operational calibration bank')
+    version = raw.get('schema_version') if isinstance(raw, dict) else None
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('SQL organ fitting requires a native operational tape; recapture the operational calibration bank')
+    if version == 2:
+        span_hashes = [sha256(json.dumps(span, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+                                         allow_nan=False).encode()).digest() for span in raw['spans']]
+    prefix_hashes = []
+
     decoded = _decode_spans(raw['spans'], tokenizer)
     replies = raw.get('driver_replies', {})
     if any(sha256(wire.encode()).hexdigest() != digest for digest, wire in replies.items()):
@@ -181,21 +404,50 @@ def load_operational_tapes(meta, tokenizer):
         parent = node['parent']
         prior = () if parent is None else paths[_index(parent, index, 'prefix parent')]
         span_id = _index(node['span'], len(decoded), 'prefix span')
+        if version == 2:
+            parent_hash = bytes(32) if parent is None else prefix_hashes[parent]
+            prefix_hashes.append(sha256(parent_hash + span_hashes[span_id]).digest())
         receipt = node.get('observation')
         if receipt is not None:
             span = decoded[span_id][0]
-            if span.role != 'tool_obs' or sha256(span.text.encode()).hexdigest() != receipt.get('wire_sha256'):
-                raise ValueError('observation receipt differs from the worker-consumed tool wire')
+            if span.role != 'tool_obs':
+                raise ValueError('observation evidence belongs on a tool observation prefix')
+            producer = decoded[prior[-2][0]][0] if len(prior) >= 2 else None
+            source = producer.bank.split(':', 1)[1] if producer is not None and producer.role == 'payload' else None
+            _verify_observation(span.text, receipt, source)
         paths.append(prior + ((span_id, receipt),))
 
+    decisions = meta['oracle_decisions']
+    if version == 2 or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions):
+        _verify_native_chronology(raw, decoded, paths, decisions)
     tapes = []
-    for decision in meta['oracle_decisions']:
+    for decision in decisions:
         record = decision['tape']
         reply = record.get('driver_reply')
-        if reply is not None and reply['wire_sha256'] not in replies:
-            raise ValueError('driver action receipt lacks its corresponding physical reply')
+        if reply is not None:
+            wire = replies.get(reply['wire_sha256'])
+            if wire is None:
+                raise ValueError('driver action receipt lacks its corresponding physical reply')
+            _verify_observation(wire, reply, decision['expected_mode'])
         history = record['history']
-        path = () if history is None else paths[_index(history, len(paths), 'decision history')]
+        path = paths[_index(history, len(paths), 'nonempty decision history')]
+        if version == 2:
+            prompt_turn = record.get('entry_prompt_turn')
+            step = decision['reference_step']
+            if type(step) is not int or not 0 <= step < 2**64 or type(prompt_turn) is not int or prompt_turn < 0:
+                raise ValueError('invalid physical task step or entry prompt turn')
+            digest = sha256(b'portia-operational-history-v1\0' + decision['trajectory_id'].encode('ascii')
+                            + step.to_bytes(8, 'little') + prefix_hashes[history]).hexdigest()
+            if digest != record.get('history_sha256'):
+                raise ValueError('operational history differs from the recorded physical decision')
+            prompt_parts = [raw['spans'][sid]['text'] for sid, _ in path
+                            if raw['spans'][sid]['kind'].get('UserPromptSegment', {}).get('turn_index') == prompt_turn]
+            previous_turns = sum(raw['spans'][sid]['kind'].get('AssistantCollapsedSpan', {}).get('collapsed_index') == 0
+                                 for sid, _ in path)
+            if (previous_turns != prompt_turn + step or not prompt_parts
+                    or sha256(''.join(prompt_parts).encode()).hexdigest() != record.get('entry_prompt_sha256')
+                    or (decision['entry'] == 'cold') != (prompt_turn == 0)):
+                raise ValueError('entry prompt bytes or turn disagree with the recorded physical task')
         history_size = len(path)
         turn = record['turn']
         if len(turn) != 4:
@@ -217,8 +469,7 @@ def load_operational_tapes(meta, tokenizer):
         if [s.role for s in current] != roles or current[2].bank != f"ModePayload:{decision['expected_mode']}":
             raise ValueError(f'{tape.fixture}: turn schedule disagrees with decision framing')
         if thought is not None:
-            if thought['text'] != current[0].text or tuple(thought['token_ids']) != tuple(ids[current[0].start:current[0].stop]):
-                raise ValueError(f'{tape.fixture}: framed post-think trace disagrees with worker span')
+            _verify_thought(tape, current[0], thought, version)
         elif current[1].text.removeprefix('\nPlan:').strip() != decision['generated_plan_line'].strip():
             raise ValueError(f'{tape.fixture}: generated plan disagrees with worker span')
         if tape.cursor('router') != next(s.marker for s in current if s.role == 'orient'):
