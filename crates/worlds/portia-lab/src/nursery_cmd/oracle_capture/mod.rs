@@ -218,6 +218,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
 struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
+    operational_tape: harvester::tape::OperationalTape,
     oracle_decisions: Vec<evidence::OracleDecision>,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
@@ -315,6 +316,9 @@ pub(super) fn finalize_oracle_capture_harvest(
     for decision in &mut harvester.evidence.decisions {
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
+    harvester.evidence.tape.verify(&mut harvester.evidence.decisions,
+        &lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&setup.checkpoint_dir.join("tokenizer.json"))?,
+        &harvester.row_token_ids)?;
     let support = evidence::rule_support(&harvester.evidence.decisions);
     let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
     if config.shrink_failures && !sibling_pairs.records.is_empty() {
@@ -402,6 +406,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             ..CompileCartridgeInputSpec::default()
         },
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
+        operational_tape: harvester.evidence.tape,
         oracle_decisions: harvester.evidence.decisions,
         router_mode_first_tokens: portia_core::bpe::qwen35_mode_first_tokens().map(|(id, token)| (id, token.mode)).collect(),
         rule_support: support.clone(),

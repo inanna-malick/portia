@@ -3,7 +3,7 @@
 
 use super::harvester::{
     evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
-    OnPolicyOracleHarvester,
+    tape::{sql::BoundSource, HistoryObservations, ToolReceipt}, OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
 use anyhow::{bail, ensure, Context, Result};
@@ -201,10 +201,10 @@ fn execute_expected_sql_error_step(
 fn apply_driver_effect(
     driver: &mut LiveSqlSessionDriver,
     step: &ReferenceTurnStep,
-) -> Result<(ObservedTurnStep, String)> {
+) -> Result<(ObservedTurnStep, String, Option<DriverObservation>)> {
     use crate::nursery_cmd::scenario_tree::node_runner::observed_action;
     let (observation, wire) = match &step.driver_effect {
-        StepDriverEffect::ChitchatYield => return Ok((ObservedTurnStep::accepted(step.mode, &step.payload), String::new())),
+        StepDriverEffect::ChitchatYield => return Ok((ObservedTurnStep::accepted(step.mode, &step.payload), String::new(), None)),
         StepDriverEffect::InterceptOperatorVeto => {
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
             if !obs.ok || obs.rows_affected != 0 {
@@ -226,7 +226,7 @@ fn apply_driver_effect(
             execute_verified_driver_step(driver, step.mode, &step.payload, ask_reply.as_ref())?
         }
     };
-    Ok((observed_action(step.mode, &step.payload, &observation), wire))
+    Ok((observed_action(step.mode, &step.payload, &observation), wire, Some(observation)))
 }
 
 fn advance_ancestor_driver_state(
@@ -546,15 +546,17 @@ fn harvest_trajectory(
 
     let wire_style = harvester.wire_style;
 
+    let mut tool_receipts = HistoryObservations::new();
     let mut inherited = Vec::with_capacity(ancestors.len());
     for (wave_idx, ancestor) in ancestors.iter().enumerate() {
-        if let Some((room, evidence)) = harvester
+        if let Some(room) = harvester
             .canonical_room_history
             .get(&ancestor.node_id())
         {
             advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
-            history.extend_from_slice(room);
-            inherited.push(evidence.clone());
+            history.extend_from_slice(&room.history);
+            inherited.push(room.evidence.clone());
+            tool_receipts.extend(room.tool_receipts.clone());
         } else {
             ensure!(tree.world.causal_state().is_none(),
                 "operational capture requires recorded canonical history for ancestor {} in {}",
@@ -592,7 +594,7 @@ fn harvest_trajectory(
                 step.payload
             );
         }
-        let (turn, (action, obs)) = match &step.harvest_role {
+        let (turn, (action, obs, driver_observation)) = match &step.harvest_role {
             StepHarvestRole::Harvest(rule) => {
                 if rule.expected_mode() != step.mode {
                     bail!(
@@ -602,8 +604,13 @@ fn harvest_trajectory(
                     );
                 }
                 let warranted = teacher_has_evidence(tree, &driver, target, *rule, &step.payload, &inherited, &observed)?;
+                let bindings = (trajectory.operational && warranted && step.mode == Mode::Read)
+                    .then(|| BoundSource::read(&driver, &step.payload)).transpose()?;
                 let turn = harvester
-                    .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision { trajectory: &trajectory, reference_step: step_index, warranted }))
+                    .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
+                        trajectory: &trajectory, reference_step: step_index, warranted,
+                        observations: &tool_receipts, bindings: bindings.as_ref(),
+                    }))
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",
@@ -630,18 +637,30 @@ fn harvest_trajectory(
                     &step.payload,
                     wire_style,
                 )?;
-                let (_, err_obs_wire) =
+                let (failed, err_obs_wire) =
                     execute_expected_sql_error_step(&mut driver, *mode, &step.payload)?;
-                (turn, (ObservedTurnStep::rejected(*mode, &step.payload), err_obs_wire))
+                (turn, (ObservedTurnStep::rejected(*mode, &step.payload), err_obs_wire, Some(failed)))
             }
         };
+        if trajectory.operational && !obs.is_empty() {
+            let outcome = driver_observation.as_ref().context("tool observation has no physical action")?;
+            let receipt = ToolReceipt::from_driver(&driver, &step.payload, outcome, &obs)?;
+            if matches!(step.harvest_role, StepHarvestRole::Harvest(_)) {
+                harvester.evidence.record_reply(&trajectory, step_index, &receipt, &obs)?;
+            }
+            tool_receipts.insert(history.len() / 2, receipt);
+        }
         observed.push(EvidenceTurn::from_recorded(action, &obs));
         append_step(&mut history, turn, obs);
     }
     if variant == CalibrationTrajectoryVariant::CanonicalPrimary {
         harvester
             .canonical_room_history
-            .insert(target_nid, (history.split_off(room_start), PublicRoomEvidence::Room { request: target.user_prompt.clone(), turns: observed }));
+            .insert(target_nid, super::harvester::RecordedRoom {
+                history: history.split_off(room_start),
+                evidence: PublicRoomEvidence::Room { request: target.user_prompt.clone(), turns: observed },
+                tool_receipts: tool_receipts.split_off(&(room_start / 2)),
+            });
     }
     Ok(())
 }

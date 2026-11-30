@@ -1,6 +1,7 @@
 //! Link the observed router decision to its physical world, replay trajectory and oracle label.
 
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
+use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
@@ -27,7 +28,8 @@ pub(in crate::nursery_cmd) struct CaptureTrajectory {
     entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     fork: Option<NominatedFork>,
-    pub(super) operational: bool,
+    pub(in crate::nursery_cmd) operational: bool,
+    language: &'static str,
 }
 
 #[derive(Clone)]
@@ -129,6 +131,10 @@ impl CaptureTrajectory {
             variant,
             fork,
             operational: node.scenario.is_some(),
+            language: match tree.channel {
+                portia_nursery::InteractionChannel::SubagentIpc => "en",
+                portia_nursery::InteractionChannel::HumanColleague => node.language().iso_code(),
+            },
         })
     }
 }
@@ -163,7 +169,10 @@ impl ObservedRouterChoice {
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
-    capture_row_count: usize,
+    language: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tape: Option<DecisionTape>,
+    pub(super) capture_row_count: usize,
     pub(in crate::nursery_cmd) positive_router_row: Option<usize>,
     world_id: u32,
     episode_index: usize,
@@ -217,12 +226,15 @@ pub(in crate::nursery_cmd) struct ObservationArm {
 #[derive(Clone, Copy)]
 pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub trajectory: &'a CaptureTrajectory,
+    pub observations: &'a HistoryObservations,
+    pub bindings: Option<&'a BoundSource>,
     pub reference_step: usize,
     pub warranted: bool,
 }
 
 #[derive(Default)]
 pub(in crate::nursery_cmd) struct DecisionEvidence {
+    pub(in crate::nursery_cmd) tape: OperationalTape,
     pub(in crate::nursery_cmd) decisions: Vec<OracleDecision>,
     pub(in crate::nursery_cmd) candidates: BTreeMap<String, Vec<ObservationArm>>,
     pub(in crate::nursery_cmd) has_classic: bool,
@@ -236,8 +248,9 @@ impl DecisionEvidence {
         rows: std::ops::Range<usize>,
         presence: Option<ResultRowPresence>,
         capture: &mut CalibrationTurnCapture,
-    ) {
-        let TeacherDecision { trajectory, reference_step: step, warranted } = source;
+    ) -> anyhow::Result<()> {
+        let TeacherDecision { trajectory, reference_step: step, warranted, observations, bindings } = source;
+        let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted)).transpose()?;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
@@ -246,6 +259,7 @@ impl DecisionEvidence {
         let model_agrees = observed_choice.agrees(rule.expected_mode());
         self.decisions.push(OracleDecision {
             router_row,
+            language: trajectory.language, tape,
             capture_row_count: rows.len(),
             positive_router_row: None,
             world_id: trajectory.world_id,
@@ -291,9 +305,19 @@ impl DecisionEvidence {
                     });
             }
         }
+        Ok(())
+    }
+
+    pub(in crate::nursery_cmd) fn record_reply(&mut self, trajectory: &CaptureTrajectory, step: usize, receipt: &super::tape::ToolReceipt, wire: &str) -> anyhow::Result<()> {
+        let decision = self.decisions.last_mut().filter(|decision| decision.trajectory_id == trajectory.trajectory_id && decision.reference_step == step)
+            .ok_or_else(|| anyhow::anyhow!("physical tool reply has no matching captured router decision"))?;
+        let tape = decision.tape.as_mut().ok_or_else(|| anyhow::anyhow!("operational decision lacks its tape"))?;
+        self.tape.record_reply(tape, receipt, wire);
+        Ok(())
     }
 
     pub(in crate::nursery_cmd) fn append(&mut self, mut other: Self, base: usize) {
+        self.tape.append(other.tape, &mut other.decisions);
         self.has_classic |= other.has_classic;
         for d in &mut other.decisions {
             d.router_row += base;
