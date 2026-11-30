@@ -10,7 +10,7 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, ensure, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission_with_ancestry, execute_sqlite_statement, write_node_pre_state_sqlite_file,
+    evaluate_node_submission_with_reviewed_asks, execute_sqlite_statement, write_node_pre_state_sqlite_file,
     EvidenceTurn, NodeEvalVerdict, NodeSubmission, TraceSteps, OracleFailure,
     PublicRoomEvidence, ScenarioBranchTree,
 };
@@ -188,7 +188,10 @@ pub fn regrade_report_with_bank(
 
             let mut visible_node = node.clone();
             visible_node.user_prompt.clone_from(&rec.user_prompt);
-            let raw_verdict = evaluate_node_submission_with_ancestry(
+            let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
+                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()))?;
+            rec.spec_reviews = reviews;
+            let raw_verdict = evaluate_node_submission_with_reviewed_asks(
                 &tree.world,
                 &visible_node,
                 NodeSubmission::TurnTrace {
@@ -197,7 +200,7 @@ pub fn regrade_report_with_bank(
                     pre_sqlite_path: Some(&pre),
                     post_sqlite_path: Some(&post),
                 },
-                &tree.ancestors_of(node.node_id())?,
+                &tree.ancestors_of(node.node_id())?, &super::node_runner::review::reviewed_replies(&rec.spec_reviews),
             );
             let data_verdict = if let NodeEvalVerdict::Failed {
                 failure: OracleFailure::Aborted(reason),
@@ -214,9 +217,6 @@ pub fn regrade_report_with_bank(
                 raw_verdict
             };
 
-            let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
-                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()))?;
-            rec.spec_reviews = reviews;
             let pending = match prepare_room_rubric(
                 data_verdict.clone(),
                 &tree.world,
