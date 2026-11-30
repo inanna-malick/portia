@@ -223,6 +223,7 @@ fn grade(
     };
 
     let mut commits: Vec<(usize, &str)> = Vec::new();
+    let mut intermediate_commit_deltas = Vec::new();
     let mut noop_writes: Vec<&str> = Vec::new();
     let mut pre_first_commit_reads: Option<Vec<(Option<usize>, &str, TypedRelation)>> = None;
 
@@ -274,14 +275,18 @@ fn grade(
                 if rows_affected == 0 && snap_after_step == snap_before_step {
                     noop_writes.push(clean);
                 } else {
+                    if !commits.is_empty() {
+                        intermediate_commit_deltas.push(before.diff(&snap_before_step));
+                    }
                     commits.push((index, clean));
                     ledger.on_current_commit(&candidate);
                 }
             }
             ObservedTurnStep::Write {
+                sql,
                 resolution: WriteResolution::OperatorRevised,
-                ..
             } => {
+                commit_and_veto::validate_revised_proposal(&candidate, &schemas, sql)?;
                 if let Some(turns) = recorded {
                     ledger.record_operator_reply(&turns[index]);
                 } else if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
@@ -469,6 +474,7 @@ fn grade(
         candidate: &candidate,
         schemas: &schemas,
         before: &before,
+        intermediate_commit_deltas: &intermediate_commit_deltas,
         replayed: &replayed,
         changed,
         steps: &steps,
