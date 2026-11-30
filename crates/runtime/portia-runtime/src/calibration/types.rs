@@ -321,6 +321,9 @@ pub struct CalibrationThinkingTrace {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationThoughtEmission {
+    /// Half-open positions in the actual first worker span. Archived traces may lack this proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_tokens: Option<[usize; 2]>,
     pub text: String,
     pub token_ids: Vec<u32>,
 }

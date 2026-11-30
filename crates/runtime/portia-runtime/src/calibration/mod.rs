@@ -481,6 +481,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
             span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
+            let emission_start = span0_tids.len();
             let max_plan_tokens = max_plan_tokens.max(1);
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
@@ -504,6 +505,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
                     *model_emission = Some(CalibrationThoughtEmission {
+                        span_tokens: Some([emission_start, span0_tids.len()]),
                         text: reply.text.clone(),
                         token_ids: reply.emitted_token_ids,
                     });
@@ -530,7 +532,10 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         matches!(wf, WorkerFatalError::UnknownOp { .. })
                     }) =>
                 {
-                    let emitted = model_emission.insert(CalibrationThoughtEmission::default());
+                    let emitted = model_emission.insert(CalibrationThoughtEmission {
+                        span_tokens: Some([emission_start, emission_start]),
+                        ..CalibrationThoughtEmission::default()
+                    });
                     let mut text = String::new();
                     for step in 0..max_plan_tokens {
                         let sampled = worker.sample_token(
@@ -553,6 +558,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         )?;
                         span0_tids.push(sampled.token_id);
                         if sampled.token_id != thinking_tokens.think_close {
+                            emitted.span_tokens = Some([emission_start, span0_tids.len()]);
                             emitted.token_ids.push(sampled.token_id);
                             emitted.text.push_str(&sampled.token_piece);
                         }
