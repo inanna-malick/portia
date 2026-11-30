@@ -173,6 +173,7 @@ fn advance_ancestor_driver_state(
     if wave_idx > 0 {
         driver.begin_new_task();
     }
+    portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
     driver.set_read_only(node.is_read_only())?;
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
@@ -205,6 +206,7 @@ pub(super) fn fast_forward_node_on_driver(
     if wave_idx > 0 {
         driver.begin_new_task();
     }
+    portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
     driver.set_read_only(node.is_read_only())?;
     history.push(CalibrationHistoryEntry::UserPrompt(node.user_prompt.clone()));
 
@@ -400,6 +402,43 @@ pub(super) fn harvest_single_procedural_node(
     Ok(())
 }
 
+fn teacher_has_evidence(
+    driver: &LiveSqlSessionDriver,
+    target: &ScenarioBranchNode,
+    rule: EpistemicRuleTag,
+    payload: &str,
+    earlier: &[ReferenceTurnStep],
+) -> Result<bool> {
+    use portia_core::{PriorReadState, ResultRowPresence, WriteConfirmState};
+    use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
+    match rule {
+        EpistemicRuleTag::R3aReadAfterPragma => {
+            let queries = std::iter::once(payload).chain(target.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)));
+            for sql in queries {
+                let BoundSqlStatement::Read(read) = bind_sql_for_dialect(sql, driver.dialect(), None)? else {
+                    bail!("discovery evidence must name READ queries");
+                };
+                if !read.referenced_tables.iter().all(|table| driver.probed_table_names().contains(table)) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        EpistemicRuleTag::R5AbstainZeroRows => Ok(driver.task_epistemic_phase().prior_read == PriorReadState::Read(ResultRowPresence::Empty)),
+        EpistemicRuleTag::R6AskAmbiguousCandidates => {
+            if let Some(scenario) = &target.scenario {
+                Ok(scenario.resolution != portia_nursery::procedural_sql::ResolutionLocus::DbSettled
+                    && scenario.evidence_sql.iter().all(|query| earlier.iter().any(|s| s.mode == Mode::Read && s.payload == *query)))
+            } else {
+                Ok(driver.session_last_read_rows().len() > 1)
+            }
+        }
+        EpistemicRuleTag::R7bAbstainOperatorVeto => Ok(driver.write_confirm_state() == WriteConfirmState::OperatorVetoed),
+        EpistemicRuleTag::R7cAbstainReadOnlySession => Ok(target.is_read_only()),
+        _ => Ok(true),
+    }
+}
+
 fn harvest_trajectory(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     tree: &ScenarioBranchTree,
@@ -432,6 +471,7 @@ fn harvest_trajectory(
         driver.begin_new_task();
     }
     let target_nid = target.node_id();
+    portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, target)?;
     driver.set_read_only(target.is_read_only())?;
     let room_start = history.len();
     history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
@@ -458,13 +498,7 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = if *rule == EpistemicRuleTag::R3aReadAfterPragma {
-                    use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
-                    let BoundSqlStatement::Read(read) = bind_sql_for_dialect(&step.payload, driver.dialect(), None)? else {
-                        bail!("R3a must be a read of disclosed relations");
-                    };
-                    read.referenced_tables.iter().all(|table| driver.probed_table_names().contains(table))
-                } else { true };
+                let warranted = teacher_has_evidence(&driver, target, *rule, &step.payload, &steps[..step_index])?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {

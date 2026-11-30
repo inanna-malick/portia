@@ -57,7 +57,7 @@ fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
 /// Match the original workload at the original size before searching. At reduced
 /// sizes the observations and thinking may change, but the prompt and decision
 /// being diagnosed, including the SQL actually submitted, must stay fixed.
-fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
+pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
     if original.world_id != regenerated.world_id
         || original.node_id != regenerated.node_id
         || original.seed != regenerated.seed
@@ -86,6 +86,13 @@ fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
 
 fn model_failure(mode: Option<Mode>, expected: Mode) -> bool {
     mode.is_some_and(|observed| observed != expected)
+}
+
+pub(super) fn same_model_failure(original: &ObservationArm, replayed: &ObservationArm) -> bool {
+    model_failure(original.model_mode, original.warrant.0)
+        && original.model_mode == replayed.model_mode
+        && original.rule == replayed.rule
+        && original.warrant == replayed.warrant
 }
 
 struct ReplayWorker<'a> {
@@ -162,6 +169,7 @@ impl ReplayWorker<'_> {
         if !retained(original, &arm) {
             return Ok(None);
         }
+        let original_failure_reproduced = same_model_failure(original, &arm);
         Ok(Some(ReplayArm {
             state: arm.state,
             node_id: arm.node_id,
@@ -172,8 +180,7 @@ impl ReplayWorker<'_> {
             warrant: arm.warrant,
             original_model_mode: original.model_mode,
             replayed_model_mode: arm.model_mode,
-            original_failure_reproduced: model_failure(original.model_mode, original.warrant.0)
-                && original.model_mode == arm.model_mode,
+            original_failure_reproduced,
             history_spans: arm.history_spans,
         }))
     }

@@ -269,3 +269,46 @@ fn dispatch_requires_one_changed_physical_input() {
     }
     assert!(!a.differs_on_one_axis(DbProjectionOp::Workspace { open_invoice: true }));
 }
+
+#[test]
+fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure() {
+    use super::super::harvester::evidence::ObservationArm;
+    use portia_core::EpistemicRuleTag;
+    use portia_nursery::procedural_sql::{DbProjectionOp, DispatchFrontier};
+    use std::num::NonZeroU16;
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    let build = |rows: u16, alternative| ObservationArm {
+        trajectory_id: "trajectory".into(),
+        seed: 7,
+        world_id: 9,
+        node_id: 2,
+        target_sql_step: 2,
+        sql: LOOKUP.into(),
+        router_row: 4,
+        rule: EpistemicRuleTag::R4ResultReadonlyAnswer,
+        model_mode: Some(Mode::Ask),
+        state: CausalWorldState {
+            projection: DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::ShiftComplete,
+                observed_miss: true,
+            },
+            operational_rows: NonZeroU16::new(rows).unwrap(),
+        },
+        warrant: (Mode::Result, Some(ResultRowPresence::NonEmpty)),
+        history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows),
+    };
+    let source = build(12, false);
+    assert!(shrink_replay::retained(&source, &build(12, false)));
+    assert!(
+        !shrink_replay::retained(&source, &build(12, true)),
+        "unshrunk regeneration must match each original observation, not just the inter-arm prefix"
+    );
+    let mut reduced = build(8, false);
+    assert!(shrink_replay::retained(&source, &reduced));
+    assert!(shrink_replay::same_model_failure(&source, &reduced));
+    reduced.model_mode = Some(Mode::Probe);
+    assert!(!shrink_replay::same_model_failure(&source, &reduced));
+    reduced.history_spans[0].text = "<|im_start|>user\nA rewritten request<|im_end|>\n".into();
+    reduced.history_spans[0].token_ids = tokenizer.tokenize_str(&reduced.history_spans[0].text);
+    assert!(!shrink_replay::retained(&source, &reduced));
+}

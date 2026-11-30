@@ -409,7 +409,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let has_prior_tool_obs = history
             .iter()
             .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
-        let plan_mode = if self.wire_style.is_post_think() && !has_prior_tool_obs {
+        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|(trajectory, _, _)| trajectory.operational);
+        let plan_mode = if self.wire_style.is_post_think() && classic_cold {
             CalibrationPlanMode::TeacherForced {
                 plan_line: "\n".to_string(),
                 plan_tokens: Vec::new(),
