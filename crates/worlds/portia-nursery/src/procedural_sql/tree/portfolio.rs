@@ -366,7 +366,7 @@ pub fn build_three_act_eval_portfolio_for_channel(
 }
 
 impl BranchTreeConfig {
-    /// Draw the configured world and materialize its turn-intent forest.
+    /// Materialize the world and retain reachable nodes within the configured depth, width and total budget.
     pub fn materialize(self) -> ScenarioBranchTree {
         let purpose = match self.partition {
             WorldPartition::CalibrationTrain => OperationalWorldPurpose::Calibration,
@@ -375,17 +375,25 @@ impl BranchTreeConfig {
         let mut tree = sampled_tree(self.channel, purpose, self.seed, self.episode_index, self.scale_band);
         let mut new_indices = vec![None; tree.nodes.len()];
         let mut retained = 0usize;
+        let mut width = 0;
         tree.nodes.retain_mut(|node| {
-            if node.depth() >= self.max_depth.max(1) || retained >= self.max_total_nodes.max(1) {
+            if node.depth() >= self.max_depth.max(1)
+                || node.branch_slot() >= self.branch_factor.max(1)
+                || retained >= self.max_total_nodes.max(1)
+            {
                 return false;
+            }
+            if let Some(parent) = node.parent_node_id() {
+                let Some(kept_parent) = new_indices[parent] else { return false };
+                node.coord.parent_node_id = Some(kept_parent);
             }
             new_indices[node.node_id()] = Some(retained);
             node.coord.node_id = retained;
-            node.coord.parent_node_id = node.coord.parent_node_id.map(|id|
-                new_indices[id].expect("the world tree's parent precedes its children"));
             retained += 1;
+            width = width.max(node.branch_slot() + 1);
             true
         });
+        tree.branch_factor = width;
         tree.max_depth = tree.nodes.iter().map(|node| node.depth() + 1).max().unwrap_or(1);
         tree
     }

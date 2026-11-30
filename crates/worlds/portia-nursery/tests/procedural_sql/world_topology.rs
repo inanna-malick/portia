@@ -2,6 +2,27 @@ use super::*;
 use portia_nursery::procedural_sql::TypedDbSnapshot;
 
 #[test]
+fn calibration_width_limit_preserves_reachable_ancestors_and_reports_actual_width() {
+    use portia_nursery::BranchTreeConfig;
+    let full = BranchTreeConfig {
+        partition: WorldPartition::CalibrationTrain,
+        branch_factor: usize::MAX,
+        ..Default::default()
+    };
+    let all = full.materialize();
+    assert!(all.branch_factor > 2);
+    for cap in [1, 2] {
+        let tree = BranchTreeConfig { branch_factor: cap, ..full }.materialize();
+        tree.validate_topology().unwrap();
+        assert_eq!(tree.branch_factor, cap);
+        let expected: Vec<_> = all.nodes.iter().filter(|node|
+            all.lineage_to(node.node_id()).unwrap().iter().all(|ancestor| ancestor.branch_slot() < cap)
+        ).map(|node| &node.user_prompt).collect();
+        assert_eq!(tree.nodes.iter().map(|node| &node.user_prompt).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn forest_topology_is_checked_on_load_and_on_lineage_traversal() {
     let mut forest = shared_eval_portfolio()[0].clone();
     forest.nodes.truncate(3);
