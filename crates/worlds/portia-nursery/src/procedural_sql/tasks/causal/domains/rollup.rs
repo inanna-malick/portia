@@ -63,18 +63,18 @@ pub(super) fn node(
             let readback = if w.state.disturbances.linked_history {
                 let entity = BusinessEntity::for_world(w).expect("rollup has a transit group");
                 let history = entity.history_name();
-                let h = qi(&history);
-                let minute = qi(&entity.history_minute_name());
+                let h = &history;
+                let minute = entity.history_minute_name();
                 let slot = qi(&entity.facet_name());
-                let mut join = format!("h.{gid}={i}.{gid}");
+                let mut join = format!("{h}.{gid}={i}.{gid}");
                 request.push_str(&format!(" For each listed delivery, also report how many transit audits its {group} has on record, so we know which groups still need a first inspection."));
                 if w.state.disturbances.nullable_facet {
                     request.push_str(" If the group has a scheduled inspection, count only audits before that appointment.");
-                    join.push_str(&format!(" AND ({g}.{slot} IS NULL OR h.{minute}<{g}.{slot})"));
+                    join.push_str(&format!(" AND ({g}.{slot} IS NULL OR {h}.{minute}<{g}.{slot})"));
                 }
                 // Keep deliveries with zero qualifying inspections in the report. Joining the
                 // two ledgers before aggregating without a group key would repeat each delivery.
-                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT(h.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} h ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
+                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT({h}.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
                 // Move the same inspection records to the peer entity. The ledger's
                 // global row count and its timestamps are unchanged by this intervention.
                 turn.mutants.push(mutant(PredicateBoundary::MissingLineage,

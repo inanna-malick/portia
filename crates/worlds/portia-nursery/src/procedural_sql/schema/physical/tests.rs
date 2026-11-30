@@ -225,3 +225,5 @@ fn physical_row_counts_measure_shrink_progress_after_materialization() {
     for rows in 1..5 { assert_eq!(count(rows), floor); }
     assert!(count(12) > floor);
 }
+
+mod disturbances;
