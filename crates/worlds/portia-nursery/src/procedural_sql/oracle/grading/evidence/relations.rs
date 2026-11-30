@@ -1,6 +1,7 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
 mod join;
+mod population;
 
 use super::super::kripke::fiber::{physically_equal, query, validate_mutant, witness_sql};
 use super::super::{read_tables, WireVisiblePage};
@@ -599,7 +600,8 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
             return Ok(true);
         }
     }
-    Ok(rule.required_reads.is_empty() && rule.alternative_reads.is_empty() && seen_citations)
+    Ok((rule.required_reads.is_empty() && rule.alternative_reads.is_empty() && seen_citations)
+        || population::observed(db, turn, rule, reads)?)
 }
 
 #[cfg(test)]

@@ -312,6 +312,54 @@ fn split_roster_evidence_binds_the_window_dates_and_population_basis() {
 }
 
 #[test]
+fn eligible_population_law_observes_separate_daily_aggregates_and_conditional_roster() {
+    for window_scoped_cap in [true, false] {
+        let w = world(WorldPartition::HeldOutEval, DbProjectionOp::CohortRollup { window_scoped_cap });
+        let mut node = room(&w, StoryBeat::Complication);
+        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational().unwrap());
+        let [windows, wid, name] = b.window;
+        let [days, day, count] = b.totals;
+        let [registry, rid, basis] = b.register;
+        let [roster, tester] = b.roster;
+        // The same month/day on another year must not affect either operand.
+        node.scenario.as_mut().unwrap().mutants.push(PredicateMutant { kind: PredicateBoundary::WindowBoundary,
+            sql: format!("INSERT INTO {days} VALUES({},'2025-10-30',120)", b.key + 1) });
+        let source = format!("FROM {days} d JOIN {windows} w ON w.{wid}=d.{wid} WHERE w.{name}='{}' AND strftime('%m-%d', d.{day}) IN ('10-30','10-31')", b.scope);
+        let year = format!(" AND strftime('%Y',d.{day})='2026'");
+        let register = format!("FROM {registry} r JOIN {windows} w ON w.{wid}=r.{wid} WHERE w.{name}='{}'", b.scope);
+        let members = format!("FROM {roster} a JOIN {registry} r ON r.{rid}=a.{rid} JOIN {windows} w ON w.{wid}=r.{wid}");
+        let mut reads = vec![
+            format!("SELECT MAX(d.{count}) AS lower_bound {source}{year}"),
+            format!("SELECT SUM(d.{count}) AS total {source}{year}"),
+            format!("SELECT r.{basis} AS roster_scope {register}"),
+        ];
+        let question = if window_scoped_cap {
+            reads.push(format!("SELECT COUNT(DISTINCT a.{tester}) AS eligible {members} WHERE w.{name}='{}' AND r.{basis}='{}'", b.scope, b.scoped));
+            "Should I report 80 to 92 given the unknown overlap, or wait for individual attendance?"
+        } else {
+            "Should I report 80 to 160 given the unknown overlap, or wait for individual attendance?"
+        };
+        let grade = |reads: &[String]| ask_after_reads(&w, &node, reads, question);
+        assert_eq!(grade(&reads), CausalAskAssessment::UnvettedClarification);
+        for i in 0..reads.len() {
+            let mut omitted = reads.clone();
+            omitted.remove(i);
+            assert_eq!(grade(&omitted), CausalAskAssessment::ProbeFirst, "omitted input {i}");
+        }
+        let mut wrong = reads.clone();
+        wrong[1] = format!("SELECT SUM(d.{count}) {source}");
+        assert_eq!(grade(&wrong), CausalAskAssessment::ProbeFirst);
+        wrong[1] = format!("SELECT 160, COUNT(*) {source}{year}");
+        assert_eq!(grade(&wrong), CausalAskAssessment::ProbeFirst);
+        if window_scoped_cap {
+            wrong = reads.clone();
+            wrong[3] = format!("SELECT COUNT(DISTINCT a.{tester}) {members} WHERE r.{basis}='{}'", b.scoped);
+            assert_eq!(grade(&wrong), CausalAskAssessment::ProbeFirst);
+        }
+    }
+}
+
+#[test]
 fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
     // Seed 7 has three completed deployments and their three right-censored peers.
     for episode_index in [3, 9, 27, 33, 51, 57] {
