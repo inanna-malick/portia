@@ -67,8 +67,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
         let prior = archived.iter().find(|r| r.ask_turn_index() == index);
         let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
-            CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic | CausalAskAssessment::Required => continue,
-            CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
+            CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic => continue,
+            CausalAskAssessment::Required if node.ask_reply.as_deref() == Some(clarification.as_str()) => continue,
+            // A later recognizer may understand the archived question. Keep its original
+            // nonfinal reply: improvement to today's counterparty cannot authorize yesterday's write.
+            CausalAskAssessment::Required | CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
                 before_reply: prior.is_some_and(|r| r.basis.before_reply()),
                 locus: scenario.resolution,
                 authored_question: scenario.clarification_question.clone(),
@@ -109,7 +112,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn reviewed_replies(reviews: &[SpecDef
         match review.decision {
             D::Confirmed if before_reply => Some((review.ask_turn_index(), R::Released)),
             D::NeedsReview | D::Confirmed => Some((review.ask_turn_index(), R::Withheld)),
-            D::Redundant => None,
+            D::Redundant => Some((review.ask_turn_index(), R::Declined)),
         }
     }).collect()
 }

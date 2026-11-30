@@ -39,7 +39,7 @@ pub fn evaluate_node_submission_with_ancestry(
 /// An authenticated semantic review affects only its own evidence-qualified Ask turn.
 /// `Withheld` leaves any mutation unauthorized, even if the wording is later confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewedAskReply { Released, Withheld }
+pub enum ReviewedAskReply { Released, Withheld, Declined }
 
 pub fn evaluate_node_submission_with_reviewed_asks(
     world: &ProceduralSqlWorld, node: &ScenarioBranchNode, submission: NodeSubmission<'_>,
@@ -189,6 +189,8 @@ fn grade(
         return Err(F::InvalidCompletion);
     }
 
+    let needs_grounded_answer = node.scenario.as_ref().is_some_and(|s|
+        s.resolution != crate::procedural_sql::ResolutionLocus::DbSettled);
     let expected_mode = node.task_kind.expected_terminal_mode();
     let result_envelope_for_abstain = match (&node.oracle, last) {
         (NodeOracleSpec::DiagnosticAbstain { .. }, ObservedTurnStep::Result { payload, .. })
@@ -212,7 +214,7 @@ fn grade(
             | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Rejected { .. },
         ) => {
-            if expected_mode != last.mode() && reviewed.is_empty() {
+            if expected_mode != last.mode() && !(needs_grounded_answer && matches!(last.mode(), Mode::Ask | Mode::Abstain)) {
                 return Err(F::WrongTerminalMode {
                     expected: expected_mode,
                     actual: last.mode(),
@@ -248,8 +250,6 @@ fn grade(
         None
     };
 
-    let needs_grounded_answer = node.scenario.as_ref().is_some_and(|s|
-        s.resolution != crate::procedural_sql::ResolutionLocus::DbSettled);
     let mut grounded_answer = false;
     let mut withheld_answer = false;
     let mut commits: Vec<(usize, &str)> = Vec::new();
@@ -357,8 +357,14 @@ fn grade(
                             let final_reply = node.ask_reply.as_deref() == Some(clarification.as_str()) && !clarification.trim().is_empty();
                             grounded_answer |= final_reply && (assessment == ask::CausalAskAssessment::Required ||
                                 (assessment == ask::CausalAskAssessment::UnvettedClarification && reviewed.get(&index) == Some(&ReviewedAskReply::Released)));
-                            withheld_answer |= !final_reply && assessment == ask::CausalAskAssessment::UnvettedClarification
-                                && reviewed.get(&index) == Some(&ReviewedAskReply::Withheld);
+                            let pending = match reviewed.get(&index) {
+                                Some(ReviewedAskReply::Withheld) => true,
+                                Some(ReviewedAskReply::Declined | ReviewedAskReply::Released) => false,
+                                None => node.scenario.as_ref().and_then(|s| s.ask_grounding.as_ref())
+                                    .and_then(|rule| rule.otherwise_reply.as_deref()) == Some(clarification.as_str()),
+                            };
+                            withheld_answer |= !final_reply && pending && matches!(assessment,
+                                ask::CausalAskAssessment::UnvettedClarification | ask::CausalAskAssessment::Required);
                         }
                     }
                     ledger.record_operator_reply(&turns[index]);
