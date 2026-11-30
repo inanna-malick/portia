@@ -688,7 +688,7 @@ mod router_ranking_tests {
         };
         let channel = InteractionChannel::HumanColleague;
         let partition = WorldPartition::CalibrationTrain;
-        let mut fit_seeds = (713..).filter(|seed| partition.operational_world_fold(*seed) % 2 == 0);
+        let mut fit_seeds = (713..).filter(|seed| partition.operational_world_fold(*seed).is_multiple_of(2));
         let (a, b, c) = (fit_seeds.next().unwrap(), fit_seeds.next().unwrap(), fit_seeds.next().unwrap());
         let guard = (713..).find(|seed| partition.operational_world_fold(*seed) % 2 == 1).unwrap();
         let mut trees = Vec::new();
