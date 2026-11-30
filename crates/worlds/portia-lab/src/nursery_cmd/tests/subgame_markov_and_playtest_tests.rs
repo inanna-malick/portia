@@ -817,4 +817,12 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert!(!wrong.episodes[0].nodes[0].verdict.is_pass());
     assert!(wrong.episodes[0].nodes[0].turns[3].observation.contains("records have arrived"));
     assert!(!wrong.episodes[0].nodes[0].turns[3].observation.contains("target metric"));
+    node.reference_steps.insert(4, candidate_bank.trees[0].nodes[0].reference_steps[3].clone());
+    let retried = run(&node);
+    assert!(retried.episodes[0].nodes[0].verdict.is_pass(), "{:?}", retried.episodes[0].nodes[0]);
+    candidate_bank.trees[0].nodes = vec![node];
+    let (live, replies) = super::live_clarification::play_script(&candidate_bank.trees[0], 0, None, None);
+    assert!(live[0].verdict.is_pass(), "{:?}", live[0]);
+    assert_eq!(replies, [(0, "The records have arrived. Which value are you asking about?".into()),
+        (0, "Use the target metric.".into())]);
 }

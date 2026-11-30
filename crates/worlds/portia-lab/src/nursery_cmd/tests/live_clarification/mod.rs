@@ -56,7 +56,7 @@ fn play(
     result
 }
 
-fn play_script(
+pub(super) fn play_script(
     tree: &ScenarioBranchTree,
     leaf: usize,
     early_ask: Option<usize>,
