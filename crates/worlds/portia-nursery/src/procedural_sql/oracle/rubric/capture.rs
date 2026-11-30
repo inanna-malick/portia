@@ -470,21 +470,15 @@ fn build_applied_mutation_fact(
         };
 
         let is_non_decoy = |col_name: &str| !is_world_decoy_column(world, col_name);
-        let is_primary_tbl = td.table_name.eq_ignore_ascii_case(&world.primary_table);
-        let handle_idx = is_primary_tbl
-            .then(|| {
-                columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&world.handle_col))
-            })
-            .flatten();
-        let group_idx = is_primary_tbl
-            .then(|| {
-                columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&world.group_col))
-            })
-            .flatten();
+        let fixture_primary = world.classic().filter(|fixture| {
+            td.table_name.eq_ignore_ascii_case(&fixture.primary_table)
+        });
+        let handle_idx = fixture_primary.and_then(|fixture| {
+            columns.iter().position(|c| c.eq_ignore_ascii_case(&fixture.handle_col))
+        });
+        let group_idx = fixture_primary.and_then(|fixture| {
+            columns.iter().position(|c| c.eq_ignore_ascii_case(&fixture.group_col))
+        });
 
         let extract_key = |row: &[SqlScalar]| -> Vec<SqlScalar> {
             pk_indices.iter().map(|&i| row[i].clone()).collect()
