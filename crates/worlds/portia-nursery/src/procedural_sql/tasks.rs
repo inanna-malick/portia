@@ -13,7 +13,7 @@ pub use causal::*;
 
 pub use portia_core::EpistemicRuleTag;
 pub use state::{
-    AgentSessionMemory, FocusedPrimaryRecord, NodeOracleSpec,
+    AgentSessionMemory, FocusedPrimaryRecord, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, ReferenceTurnStep,
     StepDriverEffect, StepHarvestRole, VetoedDeleteSpec,
 };
@@ -362,19 +362,12 @@ pub enum BranchTaskKind {
 }
 
 impl BranchTaskKind {
-    pub(crate) fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
+    pub(crate) fn archived_difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
         use DmlOperationKind as Op;
         use EvalDifficultyTier::{Easy, Hard, Medium, XHard};
         use ReadSelectShape as Read;
         use WarmFollowupKind as Warm;
 
-        if let Self::Operational { beat, .. } = self {
-            return match beat {
-                StoryBeat::Opening => Easy,
-                StoryBeat::Complication => Hard,
-                StoryBeat::Resolution => Medium,
-            };
-        }
         if matches!(world.spec.act, NurseryAct::XHard(_))
             || world.spec.stress_vector.deprecated_decoy_columns > 0
         {
@@ -388,7 +381,7 @@ impl BranchTaskKind {
             | RelationalTopology::BaseTablesWithSummaryView => Medium,
         };
         let task_tier = match self {
-            Self::Operational { .. } => unreachable!("operational difficulty is assigned by beat"),
+            Self::Operational { .. } => unreachable!("an operational task requires its causal turn"),
             Self::ReadSelect(shape) => match shape {
                 Read::QuotedSpacedExpr => XHard,
                 Read::CompositeJoinMismatch

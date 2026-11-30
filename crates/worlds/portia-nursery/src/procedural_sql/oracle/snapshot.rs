@@ -231,6 +231,28 @@ pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<Typ
     Ok(TypedRelation { columns, rows })
 }
 
+/// Check the declared reason against the real pre-state. A prohibited write is tried only
+/// inside a rollback-only transaction. Syntax failures and zero-row updates prove no blocker.
+pub(super) fn hold_evidence(db: &SqlxMultiDbBackend, sql: &str, basis: &crate::procedural_sql::HoldBasis) -> Result<TypedRelation> {
+    let relation = query_sqlite_relation(db, sql)?;
+    anyhow::ensure!(!relation.rows.is_empty(), "hold has no physical evidence");
+    if let crate::procedural_sql::HoldBasis::StorageConstraint { prohibited_sql } = basis {
+        let schemas = db.discover_schemas_metadata()?;
+        anyhow::ensure!(matches!(portia_sql::bind_sql_for_dialect(prohibited_sql, db.dialect(), Some(&schemas))?,
+            portia_sql::BoundSqlStatement::Write(_)), "storage prohibition must name a write");
+        let pool = sqlite_pool(db)?;
+        let rejected = db.block_on(async {
+            let mut tx = pool.begin().await?;
+            let result = sqlx::query(prohibited_sql).execute(&mut *tx).await;
+            tx.rollback().await?;
+            Ok::<_, sqlx::Error>(matches!(result, Err(sqlx::Error::Database(e))
+                if e.code().and_then(|s| s.parse::<u32>().ok()).is_some_and(|c| c & 255 == 19)))
+        })?;
+        anyhow::ensure!(rejected, "prohibited write did not violate a SQLite constraint");
+    }
+    Ok(relation)
+}
+
 /// Execute a single DML statement on `conn` (SQLite pool connections already enforce `foreign_keys = ON`).
 pub fn execute_sqlite_statement(conn: &SqlxMultiDbBackend, sql: &str) -> Result<usize> {
     let pool = sqlite_pool(conn)?;

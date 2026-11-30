@@ -163,6 +163,7 @@ fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> Scena
         CausalWorldState {
             projection,
             operational_rows: 160.try_into().unwrap(),
+            disturbances: Default::default(),
         },
     );
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
@@ -671,6 +672,7 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
         WorldPartition::HeldOutEval,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Receiving {
                 evidence: ReceiptEvidence::OffDatabase,
             },

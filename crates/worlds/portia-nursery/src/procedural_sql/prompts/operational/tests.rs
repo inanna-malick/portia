@@ -66,6 +66,44 @@ fn operational_node(world: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBran
 }
 
 #[test]
+fn observed_dispatch_handoff_commissions_only_the_callback_count() {
+    use crate::procedural_sql::NodeOracleSpec;
+    use InteractionChannel::{HumanColleague, SubagentIpc};
+    use OperationalPromptFlavor::Plain;
+    let observations = [
+        "Our earlier check found a missed departure at ",
+        "上次核查发现有班次漏发。",
+        "En la revisión anterior detectamos una salida perdida.",
+        "先ほどの確認で、出発できなかった便が見つかりました。",
+        "Предыдущая проверка выявила пропущенный рейс.",
+        "Bei der letzten Prüfung ist eine ausgefallene Fahrt aufgefallen.",
+        "Le contrôle précédent a relevé un départ manqué.",
+        "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.",
+    ];
+    for frontier in [DispatchFrontier::ShiftComplete, DispatchFrontier::IngestLagging] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Dispatch { frontier, observed_miss: true },
+            operational_rows: 25.try_into().unwrap(),
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
+        let node = operational_node(&world, StoryBeat::Resolution);
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("closing handoff requires a read") };
+        assert!(reference_sql.contains("COUNT(DISTINCT"));
+        for lang in ScenarioLanguage::ALL {
+            for channel in [HumanColleague, SubagentIpc] {
+                let prompt = render_operational_request(&world, &node, channel, lang, Plain).unwrap().user_prompt;
+                let observation = if channel == SubagentIpc { "The earlier check found a missed departure." } else { observations[lang.index()] };
+                assert!(prompt.starts_with(observation), "{channel:?} {lang:?}: {prompt}");
+                assert!(prompt.ends_with(['?', '？']), "{prompt}");
+                if channel == SubagentIpc || lang == ScenarioLanguage::English {
+                    assert!(prompt.contains("need a callback"), "{prompt}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn operational_twins_preserve_every_contract_across_languages_and_projection_branches() {
     use InteractionChannel::{HumanColleague, SubagentIpc};
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
@@ -74,6 +112,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
         let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             };
@@ -175,6 +214,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
         WorldPartition::CalibrationTrain,
         841,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
@@ -235,6 +275,7 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
             WorldPartition::CalibrationTrain,
             841,
             CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             },

@@ -32,6 +32,7 @@ fn world_at_scale(
         partition,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection,
             operational_rows: NonZeroU16::new(rows).unwrap(),
         },

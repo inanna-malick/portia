@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
-    DispatchFrontier, ObservationFork, ObservationForkFamily, WorldPartition,
+    DispatchFrontier, ObservationFork, ObservationForkFamily, OperationalDisturbances, WorldPartition,
     EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat,
 };
 use crate::procedural_sql::tasks::{build_probe_steps, h_step};
@@ -42,7 +42,8 @@ fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Ve
             tables.extend(pre_write_tables.ideal().cloned());
             reads.extend([causal_probe_sql.as_str(), verify_read_sql.as_str()]);
         }
-        NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
+        NodeOracleSpec::PolicyHold { evidence_sql: diagnostic_probe_sql, .. }
+        | NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
         | NodeOracleSpec::AmbiguousClusterAsk { diagnostic_probe_sql, .. } => reads.push(diagnostic_probe_sql),
         NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => reads.push(causal_probe_sql),
         NodeOracleSpec::ChitchatAsk => {}
@@ -133,6 +134,19 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
             steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
         }
+        NodeOracleSpec::PolicyHold { evidence_sql, explanation, .. } => {
+            if !turn.evidence_sql.contains(evidence_sql) {
+                steps.push(h_step(read_rule, evidence_sql.clone()));
+            }
+            let mode = portia_core::Mode::Abstain;
+            steps.push(ReferenceTurnStep {
+                mode, payload: explanation.clone(),
+                harvest_role: crate::procedural_sql::StepHarvestRole::FastForward {
+                    mode, plan_line: "Explain the observed reason to hold the requested action.".into(),
+                },
+                driver_effect: StepDriverEffect::Execute { ask_reply: None },
+            });
+        }
         NodeOracleSpec::DiagnosticAbstain { trap, diagnostic_probe_sql, .. } => {
             if !turn.evidence_sql.contains(diagnostic_probe_sql) {
                 steps.push(h_step(read_rule, diagnostic_probe_sql.clone()));
@@ -145,11 +159,11 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(rule, node.ask_reply.clone().context("missing abstention explanation")?));
         }
         NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, proposed_write_sql } => {
-            steps.push(h_step(read_rule, causal_probe_sql.clone()));
+            if !turn.evidence_sql.contains(causal_probe_sql) { steps.push(h_step(read_rule, causal_probe_sql.clone())); }
             let mut proposal = h_step(Rule::R8aWriteTargetRow, proposed_write_sql.clone());
             proposal.driver_effect = StepDriverEffect::InterceptOperatorVeto;
             steps.push(proposal);
-            steps.push(h_step(Rule::R7bAbstainOperatorVeto, "The operator declined the change.".into()));
+            steps.push(h_step(Rule::R7bAbstainOperatorVeto, node.ask_reply.clone().unwrap_or_else(|| "The operator declined the change.".into())));
         }
         NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
             anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
@@ -216,7 +230,7 @@ pub(super) fn calibration_pair_for_projections(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let second = first.checked_add(1).context("calibration pair episode index overflow")?;
     let tree = |episode, projection| {
-        let state = CausalWorldState { projection, operational_rows };
+        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed), projection, operational_rows };
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         try_operational_tree(world, channel, episode)
     };
@@ -240,7 +254,7 @@ pub fn calibration_candidate_cardinality_triplet(
     use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
     let tree = |offset: usize, allocation| {
         let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
-        let state = CausalWorldState { projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
+        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed), projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
     Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
@@ -252,6 +266,7 @@ pub fn calibration_observation_pair(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let tree = |episode_index, observed_miss| {
         let state = CausalWorldState {
+            disturbances: OperationalDisturbances::from_physical_seed(seed),
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::IngestLagging, observed_miss,
             },

@@ -187,6 +187,7 @@ fn grade(
             NodeOracleSpec::DiagnosticAbstain { .. }
             | NodeOracleSpec::ReadQuery { .. }
             | NodeOracleSpec::CommitWrite { .. }
+            | NodeOracleSpec::PolicyHold { .. }
             | NodeOracleSpec::OperatorVetoAbstain { .. }
             | NodeOracleSpec::AmbiguousClusterAsk { .. }
             | NodeOracleSpec::ChitchatAsk,
@@ -542,6 +543,11 @@ fn grade(
             pre_write_tables,
             *requires_clarification_ask,
         ),
+        NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
+            if steps.iter().any(|s| s.mode() == Mode::Write) { return Err(F::UnexpectedMutation); }
+            super::snapshot::hold_evidence(&db, evidence_sql, prohibition)?;
+            evidence::operational_read(node, &db, &ledger, None, evidence_sql)
+        }
         NodeOracleSpec::OperatorVetoAbstain {
             proposed_write_sql, ..
         } => grade_operator_veto_abstain(&write_env, &mut archive_witness, proposed_write_sql),
