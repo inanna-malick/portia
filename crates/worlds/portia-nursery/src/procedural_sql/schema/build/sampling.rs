@@ -1,20 +1,15 @@
-//! Composable `proptest` [`Strategy`] combinators constructing [`ProceduralWorldSpec`]s across
-//! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s with
-//! stratified `PkStorageKind` & `QuotingStyle` decks, strict `1..=2`-table World 1-1 (`0` noise
-//! distractors, `nullable_real = false`), `<= 8`-table `OpaqueGibberish`, and non-clobbering
-//! `FloorRelic` selection (`LegacyDeprecatedColCruft` active on `CursedEnterprise`).
+//! Low-level SQLite fixture sampling, used to exercise catalog and legacy storage behavior.
 
-use std::collections::BTreeSet;
-
+use crate::procedural_sql::tree::{stratified_archetype_schedule, stratified_calibration_act_schedule};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use proptest::prelude::*;
 
-use super::acts::{arb_nursery_act, NurseryAct, XHardFlavor};
-use super::archetypes::{arb_schema_archetype, SchemaArchetype};
-use super::modifiers::{FloorRelic, SchemaVisibility};
-use super::{draw_strategy, seeded_test_runner};
+use crate::procedural_sql::tree::{arb_nursery_act, NurseryAct, XHardFlavor};
+use crate::procedural_sql::tree::{arb_schema_archetype, SchemaArchetype};
+use crate::procedural_sql::tasks::{FloorRelic, SchemaVisibility};
+use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
-    domain_count, domain_index_for_archetype, domains_for_archetype, mix64, WorldPartition,
+    domain_count, domain_index_for_archetype, mix64, WorldPartition,
 };
 use crate::procedural_sql::schema::{
     PkStorageKind, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
@@ -571,46 +566,73 @@ pub fn world_spec_for_act_with_visibility(
     spec
 }
 
-/// Disjoint per-archetype starting offsets so `build_three_act_eval_portfolio` assigns 36
-/// pairwise-distinct `HeldOutEval` domains across `EarlyGame (16) + MainGame (10) + XHard (5 + 5)`.
+
+/// Build a [`ProceduralWorldSpec`] for `(partition, band, episode_index, seed)` drawn from
+/// [`arb_world_spec_for_band`] (keeping `CalibrationTrain` `episode_index == 0` multi-table +
+/// composite-PK capable for 1-episode 20-rule smoke harvests).
 #[must_use]
-pub const fn eval_archetype_base_offsets(act: NurseryAct) -> [usize; 3] {
-    match act {
-        NurseryAct::EarlyGame => [0, 0, 0],
-        NurseryAct::MainGame => [4, 6, 6],
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => [7, 10, 9],
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => [8, 12, 11],
+pub fn stratified_world_spec_for_band(
+    partition: WorldPartition,
+    band: Option<BiasedScaleBand>,
+    episode_index: usize,
+    seed: u64,
+) -> ProceduralWorldSpec {
+    let ep_seed = mix64(seed, (episode_index as u64).wrapping_add(1));
+    let domain_index = episode_index % domain_count(partition);
+
+    if partition == WorldPartition::CalibrationTrain && band.is_none() && episode_index == 0 {
+        let mut sv = RogueliteStressVector::sweet_spot_baseline();
+        sv.row_haystack_size = 10;
+        sv.ambiguity_cluster_cardinality = 3;
+        sv.identifier_swarm_collision = 5;
+        sv.column_width_arity = 12;
+        sv.deprecated_decoy_columns = 2;
+        sv.schema_graph_topology = 6;
+        sv.fk_chain_depth = 3;
+        return ProceduralWorldSpec::from_stress_vector(
+            partition,
+            0,
+            sv,
+            PkStorageKind::CompositeTwoColWithoutRowid,
+            QuotingStyle::CleanSnakeCase,
+            true,
+            ep_seed,
+        );
     }
+
+    if partition == WorldPartition::CalibrationTrain && band.is_none() {
+        let act_deck = stratified_calibration_act_schedule(8, seed ^ 0xCA11_AC70);
+        let arch_deck = stratified_archetype_schedule(8, seed ^ 0xCA11_A4C8);
+        let slot = episode_index % 8;
+        return world_spec_for_act(
+            partition,
+            act_deck[slot],
+            arch_deck[slot],
+            episode_index,
+            episode_index,
+            seed,
+        );
+    }
+
+    let mut runner = seeded_test_runner(ep_seed);
+    let mut spec = draw_strategy(
+        &mut runner,
+        arb_world_spec_for_band(partition, band, domain_index),
+    );
+    if partition == WorldPartition::CalibrationTrain && episode_index == 0 {
+        spec.stress_vector.ambiguity_cluster_cardinality =
+            spec.stress_vector.ambiguity_cluster_cardinality.max(2);
+        spec = spec.with_topology(RelationalTopology::ThreeTableHierarchy);
+    }
+    spec
 }
 
-/// Deterministically permute `HeldOutEval` archetype domain slots under `domain_perm_seed`.
+/// Build a stratified [`ProceduralWorldSpec`] across the balanced 3-Act schedule (`band = None`).
 #[must_use]
-pub fn permuted_eval_archetype_slot(
-    archetype: SchemaArchetype,
-    cursor: usize,
-    domain_perm_seed: u64,
-    exclude_domains: &BTreeSet<String>,
-) -> usize {
-    let entries = domains_for_archetype(WorldPartition::HeldOutEval, archetype);
-    let n = entries.len();
-    let arch_salt = match archetype {
-        SchemaArchetype::CanonicalApp => 0xCA40_11CA_u64,
-        SchemaArchetype::NicheSoftwareOps => 0x41C8_E095_u64,
-        SchemaArchetype::WildGuildAndPhysical => 0x711D_601D_u64,
-    };
-    let mut runner = seeded_test_runner(mix64(domain_perm_seed, arch_salt));
-    let order = draw_strategy(&mut runner, Just((0..n).collect::<Vec<_>>()).prop_shuffle());
-    if exclude_domains.is_empty() {
-        return order[cursor % n];
-    }
-    let filtered: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&slot| !exclude_domains.contains(entries[slot].1.domain_slug))
-        .collect();
-    if filtered.is_empty() {
-        order[cursor % n]
-    } else {
-        filtered[cursor % filtered.len()]
-    }
+pub fn stratified_world_spec(
+    partition: WorldPartition,
+    episode_index: usize,
+    seed: u64,
+) -> ProceduralWorldSpec {
+    stratified_world_spec_for_band(partition, None, episode_index, seed)
 }

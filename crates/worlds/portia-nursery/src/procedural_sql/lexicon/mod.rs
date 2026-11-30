@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 pub use crate::partition::WorldPartition;
-use super::roguelite_deck::SchemaArchetype;
+use super::tree::SchemaArchetype;
 use super::schema::QuotingStyle;
 
 macro_rules! domain_roots {
