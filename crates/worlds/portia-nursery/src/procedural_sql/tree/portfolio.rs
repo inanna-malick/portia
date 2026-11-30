@@ -373,8 +373,19 @@ impl BranchTreeConfig {
             WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
         };
         let mut tree = sampled_tree(self.channel, purpose, self.seed, self.episode_index, self.scale_band);
-        tree.nodes.retain(|node| node.depth() < self.max_depth.max(1));
-        tree.nodes.truncate(self.max_total_nodes.max(1));
+        let mut new_indices = vec![None; tree.nodes.len()];
+        let mut retained = 0usize;
+        tree.nodes.retain_mut(|node| {
+            if node.depth() >= self.max_depth.max(1) || retained >= self.max_total_nodes.max(1) {
+                return false;
+            }
+            new_indices[node.node_id()] = Some(retained);
+            node.coord.node_id = retained;
+            node.coord.parent_node_id = node.coord.parent_node_id.map(|id|
+                new_indices[id].expect("the world tree's parent precedes its children"));
+            retained += 1;
+            true
+        });
         tree.max_depth = tree.nodes.iter().map(|node| node.depth() + 1).max().unwrap_or(1);
         tree
     }
