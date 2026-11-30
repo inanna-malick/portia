@@ -216,13 +216,13 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
         assert!(fractional_mutants > 0);
         // Drive each replacement SQL through the whole warm lineage, including any
         // required clarification, then score the recorded final SQLite cursor.
-        let grade = |node_id: usize, sql: &str| {
-            let mut candidate = tree.clone();
+        let grade = |stored: &ScenarioBranchTree, observed: &ScenarioBranchTree, node_id: usize, sql: &str| {
+            let mut candidate = observed.clone();
             let last_read = candidate.nodes[node_id].reference_steps.iter_mut().rev()
                 .find(|step| step.mode == portia_core::Mode::Read).unwrap();
             last_read.payload = sql.to_owned();
             let replay = replay_lineage_on_live_driver(&candidate, node_id).unwrap();
-            evaluate_node_submission(&tree.world, &tree.nodes[node_id], NodeSubmission::TurnTrace {
+            evaluate_node_submission(&stored.world, &stored.nodes[node_id], NodeSubmission::TurnTrace {
                 inherited_history: &replay.inherited_history,
                 steps: TraceSteps::Recorded(&replay.observed_steps),
                 pre_sqlite_path: None,
@@ -230,16 +230,50 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
             })
         };
         for sql in [&avg, &divided] {
-            assert!(grade(1, sql).is_pass(), "episode {episode_index}: {sql}");
-            assert!(grade(2, sql).is_pass(), "episode {episode_index}: {sql}");
+            assert!(grade(&tree, &tree, 1, sql).is_pass(), "episode {episode_index}: {sql}");
+            assert!(grade(&tree, &tree, 2, sql).is_pass(), "episode {episode_index}: {sql}");
         }
-        assert!(grade(2, &decision).is_pass());
-        assert!(!grade(1, &truncated).is_pass());
+        assert!(grade(&tree, &tree, 2, &decision).is_pass());
+        assert!(!grade(&tree, &tree, 1, &truncated).is_pass());
         if !unfinished_jobs {
-            assert!(!grade(2, &truncated).is_pass(), "truncation cannot prove a point at the threshold");
+            assert!(!grade(&tree, &tree, 2, &truncated).is_pass(), "truncation cannot prove a point at the threshold");
             let rounded_decision = format!("SELECT SUM({elapsed})/COUNT(*)<=120 {source}");
-            assert!(!grade(2, &rounded_decision).is_pass());
+            assert!(!grade(&tree, &tree, 2, &rounded_decision).is_pass());
         }
+
+        // The published v4 SQL used integer division for points, rays, and the
+        // aggregate observation grounding the operator's reply. Keep those bytes
+        // intact while grading an accurate submission against the same physical rows.
+        let mut archive = tree.clone();
+        let complication = &mut archive.nodes[1];
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &mut complication.oracle else { panic!() };
+        *reference_sql = truncated.clone();
+        let turn = complication.scenario.as_mut().unwrap();
+        if let Some(grounding) = &mut turn.ask_grounding {
+            let old = format!("SELECT COUNT(*)-COUNT(j.{end}),SUM({elapsed})/COUNT(*),COUNT(*) {source}");
+            let original_step = complication.reference_steps.iter_mut()
+                .find(|step| step.payload == turn.evidence_sql[0]).unwrap();
+            original_step.payload = old.clone();
+            turn.evidence_sql = vec![old.clone()];
+            grounding.required_reads = vec![old];
+        }
+        let endpoint_step = complication.reference_steps.iter_mut().rev()
+            .find(|step| step.mode == portia_core::Mode::Read).unwrap();
+        endpoint_step.payload = truncated.clone();
+        let ReadObligation::Threshold { witnesses, .. } = &mut archive.nodes[2].scenario.as_mut().unwrap().read_obligation else { panic!() };
+        witnesses[0] = BoundWitness::LowerSql(truncated.clone());
+        let old_coarse = format!("SELECT SUM(CASE WHEN j.{end} IS NULL THEN d.{clock}-j.{start} ELSE 0 END)/COUNT(*) {source}");
+        witnesses[1] = BoundWitness::LowerSql(old_coarse);
+        if !unfinished_jobs { *witnesses.last_mut().unwrap() = BoundWitness::PointSql(truncated.clone()); }
+        let sealed = serde_json::to_vec(&archive).unwrap();
+        let stored: ScenarioBranchTree = serde_json::from_slice(&sealed).unwrap();
+        assert!(grade(&stored, &tree, 1, &avg).is_pass());
+        assert!(grade(&stored, &tree, 2, &divided).is_pass());
+        assert!(!grade(&stored, &tree, 1, &truncated).is_pass());
+        if !unfinished_jobs {
+            assert!(!grade(&stored, &tree, 2, &truncated).is_pass());
+        }
+        assert_eq!(serde_json::to_vec(&stored).unwrap(), sealed);
     }
 }
 
