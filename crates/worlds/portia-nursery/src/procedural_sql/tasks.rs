@@ -13,7 +13,7 @@ pub use causal::*;
 
 pub use portia_core::EpistemicRuleTag;
 pub use state::{
-    AgentSessionMemory, FocusedPrimaryRecord, NodeOracleSpec,
+    AgentSessionMemory, FocusedPrimaryRecord, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, ReferenceTurnStep,
     StepDriverEffect, StepHarvestRole, VetoedDeleteSpec,
 };
