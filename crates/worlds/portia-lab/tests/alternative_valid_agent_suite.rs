@@ -105,6 +105,22 @@ fn alternative_valid_agent_suite() {
             .env_remove("PORTIA_JUDGE_UNGRADED")
             .env("XDG_CACHE_HOME", dir.join("offline_cache")));
         let report = json(&graded);
+        let live_report = json(&live);
+        let rescued: Vec<_> = live_report["episodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|ep| ep["nodes"].as_array().unwrap())
+            .filter(|node| node["lineage"] == "checkpoint_rescued")
+            .collect();
+        let rescue_probe_aborts = rescued
+            .iter()
+            .filter(|node| {
+                node["verdict"]["failed"]["failure"]["aborted"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("mode Probe is sealed"))
+            })
+            .count();
         let episodes = report["episodes"].as_array().unwrap();
         let arcs = episodes
             .iter()
@@ -126,7 +142,9 @@ fn alternative_valid_agent_suite() {
         measurements.push(json!({
             "channel": channel, "bank_file_sha256": bank_sha, "policy_manifest_sha256": policy_sha,
             "bank_content_sha256": report["bank_content_sha256"],
-            "structural": json(&live)["overall"], "offline_regrade": report["overall"],
+            "structural": live_report["overall"], "offline_regrade": report["overall"],
+            "checkpoint_rescued_rooms": rescued.len(),
+            "checkpoint_rescued_sealed_probe_aborts": rescue_probe_aborts,
             "fully_passing_unbroken_arcs": arcs, "available_arcs": episodes.len()
         }));
     }
@@ -152,13 +170,13 @@ fn alternative_valid_agent_suite() {
 }
 
 #[test]
-fn independent_history_ignores_rescues_and_checks_actual_replayed_observations() {
+fn public_projection_checks_replayed_observations_and_candidate_history() {
     run(Command::new("python3")
         .arg("-B")
         .arg(fixture().join("test_projection.py")));
 }
 
-fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
+fn run_through(ep: usize, node: usize, dir: &Path, controls: Option<&Value>) -> Value {
     std::fs::create_dir_all(dir).unwrap();
     let mut candidate = worker(&fixture(), dir);
     candidate.push_str(" --audit");
@@ -183,9 +201,9 @@ fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
             "--only-episode",
         ])
         .arg(ep.to_string())
+        .arg("--only-node")
+        .arg(node.to_string())
         .args([
-            "--only-node",
-            "1",
             "--structural-only",
             "--cartridge",
             "none",
@@ -205,7 +223,11 @@ fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
             "the changed action must actually execute"
         );
     }
-    let rep = json(&out);
+    json(&out)
+}
+
+fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
+    let rep = run_through(ep, 1, dir, controls);
     let rooms = rep["episodes"][0]["nodes"].as_array().unwrap();
     assert_eq!(rooms.len(), 2);
     assert_eq!(rooms[0]["verdict"], "perfect", "preserve the real ancestor");
@@ -234,6 +256,72 @@ fn public_decision(dir: &Path, projection: &str) -> (String, String) {
         "expected one candidate decision for {projection}"
     );
     matching.pop().unwrap()
+}
+
+#[test]
+fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_parent() {
+    let scratch = tempfile::tempdir().unwrap();
+    let out = std::env::var_os("PORTIA_ALTERNATIVE_OUT_DIR")
+        .map(|v| PathBuf::from(v).join("controls-replayed-catalog"));
+    let root = out.as_deref().unwrap_or_else(|| scratch.path());
+    let baseline = root.join("baseline");
+    run_through(0, 1, &baseline, None);
+    let (before_count, roster) = public_decision(&baseline, " AS roster_ceiling ");
+    // The real question is whether a departure was missed. Report only the
+    // roster size to induce an invalid parent without reading the answer key.
+    let wrong_count = json!({(before_count): [
+        ["Read", roster],
+        ["Result", "RETURN rows\nSummary: Scheduled runs on the requested roster."]
+    ]});
+    let rescued = root.join("rescued");
+    let report = run_through(0, 2, &rescued, Some(&wrong_count));
+    let rooms = report["episodes"][0]["nodes"].as_array().unwrap();
+    assert_eq!(rooms.len(), 3);
+    assert_eq!(rooms[0]["verdict"], "perfect");
+    assert_eq!(rooms[1]["verdict"]["failed"]["failure"], "result_mismatch");
+    let child = &rooms[2];
+    assert_eq!(child["lineage"], "checkpoint_rescued");
+    assert_eq!(report["overall"]["unbroken_passed"], 1);
+
+    let history = child["inherited_history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    let replay = history
+        .iter()
+        .flat_map(|room| room["turns"].as_array().unwrap());
+    let mut descriptions = serde_json::Map::new();
+    assert!(replay.clone().any(|t| t["action"]["mode"] == "read"));
+    for turn in replay.filter(|t| t["action"]["mode"] == "probe") {
+        let sql = turn["action"]["sql"].as_str().unwrap();
+        if let Some(name) = sql
+            .strip_prefix("DESCRIBE ")
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            let response = turn["observation"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("<|im_start|>user\n<tool_response>\n")
+                .unwrap()
+                .strip_suffix("\n</tool_response><|im_end|>\n")
+                .unwrap();
+            descriptions.insert(name.trim_matches('"').to_owned(), json!(response));
+        }
+    }
+    assert!(!descriptions.is_empty());
+    let starting_inputs: Vec<_> = std::fs::read_dir(rescued.join("inputs"))
+        .unwrap()
+        .map(|f| json(&f.unwrap().path()))
+        .filter(|s| s["prompt"] == child["user_prompt"] && s["turns"] == json!([]))
+        .collect();
+    assert_eq!(
+        starting_inputs.len(),
+        1,
+        "child must reach its public decision policy"
+    );
+    let state = &starting_inputs[0];
+    assert_eq!(state["catalog"], Value::Object(descriptions));
+    assert_eq!(state["history"], json!([]));
+    assert_eq!(child["turns"][0]["action"]["mode"], "read");
+    assert_eq!(child["verdict"], "perfect");
 }
 
 #[test]

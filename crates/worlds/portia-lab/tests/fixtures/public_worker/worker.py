@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from wire import PublicSession, canonical, digest, store
+from wire import PAYLOAD, PublicSession, canonical, digest, store
 
 
 # The test worker serializes the bytes it actually displayed. The matched
@@ -15,7 +15,7 @@ TAGS = {"Probe": "sql", "Read": "sql", "Write": "sql", "Ask": "to_user", "Abstai
 
 
 def store_room(session, archive):
-    key = digest(session.public_prefix)
+    key = session.prefix_hash.hexdigest()
     checksum = store(archive, session.snapshot())
     pointer = archive / (key + ".receipt")
     if pointer.exists() and pointer.read_text() != checksum:
@@ -23,7 +23,6 @@ def store_room(session, archive):
     tmp = pointer.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(checksum)
     tmp.replace(pointer)
-    session.ancestor_digest = key
 
 
 def token_for_span(text, vocabulary):
@@ -40,19 +39,23 @@ def token_for_span(text, vocabulary):
     return token
 
 
-def restore(session, batches, archive, vocabulary):
+def restore(session, pen, batches, archive, vocabulary):
     for tokens in batches:
-        if len(tokens) == 1 and tokens[0] >= (1 << 31):
+        sampled = len(tokens) == 1 and tokens[0] >= (1 << 31)
+        if sampled:
             text = (vocabulary / str(tokens[0])).read_text()
+            if tokens[0] != (int(digest(text)[:8], 16) | (1 << 31)):
+                raise ValueError("sampled vocabulary digest mismatch")
+        elif tokens == [4]:
+            text = ""
+        elif tokens and all(FIRST_BYTE <= token < FIRST_BYTE + 256 for token in tokens):
+            text = bytes(token - FIRST_BYTE for token in tokens).decode()
         else:
-            piece = bytes(t - FIRST_BYTE for t in tokens if FIRST_BYTE <= t < FIRST_BYTE + 256)
-            if not piece:
-                continue
-            text = piece.decode()
-        session.track_public_span(text)
-        if not text.endswith(("\n</result>", "\n</to_user>")):
+            raise ValueError("unrecognized token in public wire replay")
+        session.prefill(pen, text, replayed=True)
+        if not sampled or pen != PAYLOAD or not text.endswith(("\n</result>", "\n</to_user>")):
             continue
-        key = digest(session.public_prefix)
+        key = session.prefix_hash.hexdigest()
         pointer = archive / (key + ".receipt")
         if pointer.exists():
             checksum = pointer.read_text()
@@ -60,7 +63,6 @@ def restore(session, batches, archive, vocabulary):
             if digest(snapshot) != checksum:
                 raise ValueError("public history digest mismatch")
             session.restored(snapshot)
-            session.ancestor_digest = key
 
 
 def main():
@@ -99,13 +101,15 @@ def main():
             reply = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
         elif op == "reset_session":
             sessions[slot] = PublicSession()
+        elif op == "begin_task":
+            session.begin_task()
         elif req.get("token_batches"):
             batches = req["token_batches"]
-            restore(session, batches, history, vocabulary)
+            restore(session, req["pen"], batches, history, vocabulary)
             reply["token_ids"] = [x for batch in batches for x in batch]
         elif op in ("prefill", "prefill_untraced"):
             text = req.get("text", "")
-            if op == "prefill": session.prefill(text)
+            session.prefill(req["pen"], text)
             reply["token_ids"] = [FIRST_BYTE + x for x in text.encode()] or [4]
         elif op == "sample_token":
             if session.stage == 0:
@@ -141,10 +145,9 @@ def main():
             pieces = [(" "+mode.upper()+"]", 60), ("Check the observed records.\n", 198), (f"{payload}\n</{TAGS[mode]}>", 522)]
             piece, end = pieces[session.stage]
             ids = [token_for_span(piece, vocabulary)]
-            if session.stage == 2:
-                session.track_public_span(piece)
-                if mode in ("Abstain", "Result"):
-                    store_room(session, history)
+            session.prefill(req["pen"], piece)
+            if session.stage == 2 and mode in ("Abstain", "Result"):
+                store_room(session, history)
             ids.append(end)
             reply = {"status": "sampled_token", "token_id": ids[0], "token_piece": piece, "token_ids": ids}
             session.stage = (session.stage + 1) % 3
