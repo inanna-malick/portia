@@ -164,6 +164,12 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
         t.tag
     );
     expect(&complete, 1, false, &[&co_returned], true);
+    let minute = t.name("through_min");
+    let max_frontier = frontier.replacen(&format!("SELECT {minute}"), &format!("SELECT MAX({minute})"), 1);
+    let max_context = co_returned.replace(&frontier, &max_frontier);
+    expect(&complete, 1, false, &[&max_context], true);
+    expect(&complete, 1, false, &[&max_context.replace(&format!("MAX({minute})"), &format!("MAX({minute})+1"))], false);
+    expect(&complete, 1, false, &[&max_context.replace(&t.sql("$shift=7"), &t.sql("$shift>=7"))], false);
     let partial = tree(DbProjectionOp::Dispatch {
         frontier: DispatchFrontier::IngestLagging,
         observed_miss: false,
@@ -242,6 +248,37 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     });
     expect(&posted, 1, false, &[&matched], true);
     expect(&posted, 1, false, &[&tallies], true);
+    // The real receipt key can have zero or one matching movement. The count
+    // and its Boolean still have different meanings through projection wrappers.
+    for correct in [true, false] {
+        let test = if correct { ">0" } else { "=0" };
+        let case = tallies.replace("CAST(COUNT(*)>0 AS INTEGER)",
+            &format!("CASE WHEN COUNT(*){test} THEN 1 ELSE 0 END"));
+        let outer = format!("SELECT * FROM ({})", tallies.replace(">0", test));
+        let cte = format!("WITH scores(n, flag) AS ({case}) SELECT flag AS decision,n AS total FROM scores");
+        for sql in [case, outer, cte] {
+            for (tree, reads) in [(&missing, vec![ledger.as_str(), &sql]), (&posted, vec![sql.as_str()])] {
+                expect(tree, 1, false, &reads, correct);
+            }
+        }
+    }
+    for sql in [
+        tallies.replace("CAST(COUNT(*)>0 AS INTEGER)", "COUNT(*)"),
+        tallies.replace("CAST(COUNT(*)>0 AS INTEGER)", "0"),
+        tallies.replace("CAST(COUNT(*)>0 AS INTEGER) AS posted",
+            "CAST(COUNT(*)=0 AS INTEGER) AS posted, 7 AS shift"),
+    ] {
+        expect(&missing, 1, false, &[&ledger, &sql], false);
+    }
+    let receipt_rows = t.sql(&format!("SELECT $receipt,$order_id,$bin,$shift FROM $receipts WHERE $order_id={} AND $bin={} AND $shift=7", t.tag, t.site));
+    let scoped_pair = t.sql(&format!("SELECT COUNT(*) AS matches, COUNT(*)>0 AS posted, 7 AS shift FROM $receipts x JOIN $movements m ON x.$receipt=m.$receipt AND x.$order_id=m.$order_id AND x.$bin=m.$bin AND x.$shift=m.$shift WHERE x.$order_id={} AND x.$bin={} AND x.$shift=7 AND x.$receipt={}", t.tag, t.site, t.receipt_a()));
+    expect(&missing, 1, false, &[&ledger, &receipt_rows, &scoped_pair], true);
+    expect(&missing, 1, false, &[&ledger, &scoped_pair], false);
+    let only_peer = format!("{receipt_rows} AND {receipt}={}", t.receipt_b());
+    expect(&missing, 1, false, &[&ledger, &only_peer, &scoped_pair], false);
+    for wrong in [scoped_pair.replace(">0", "=0"), scoped_pair.replace("7 AS shift", "6 AS shift")] {
+        expect(&missing, 1, false, &[&ledger, &receipt_rows, &wrong], false);
+    }
     let other_orders = matched.replace(
         &t.sql(&format!("$order_id={}", t.tag)),
         &t.sql("$order_id>0"),

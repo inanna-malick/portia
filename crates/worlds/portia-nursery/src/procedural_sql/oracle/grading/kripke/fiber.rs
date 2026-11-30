@@ -3,6 +3,7 @@
 pub(in crate::procedural_sql::oracle::grading) mod covered_slice;
 mod subset_mean;
 mod event_rows;
+mod event_context;
 mod projections;
 #[cfg(test)]
 mod physical_tests;
@@ -217,7 +218,7 @@ struct Candidate<'a> {
     scalar_projections: Vec<projections::Projections>,
     event_proofs: Vec<event_rows::EventProof>,
     event_fields: Vec<Option<Vec<String>>>,
-    event_count_decision: Option<event_rows::CountDecision>,
+    event_columns: event_rows::EventColumns,
     coverage_seen: Vec<bool>,
     ordered: bool,
     alternate_projections: &'a [Vec<usize>],
@@ -304,7 +305,7 @@ impl Candidate<'_> {
                     surviving.fill(false);
                     return Ok(());
                 };
-                exact = self.event_count_decision.is_none() && single_cell(&reference)
+                exact = matches!(self.event_columns, event_rows::EventColumns::Ordinary) && single_cell(&reference)
                     .is_some_and(|value| self.exact_projection.retain_decision(&actual, value));
                 if base {
                     anyhow::ensure!(
@@ -324,7 +325,7 @@ impl Candidate<'_> {
                     }
                     // A disclosed tally and its decision must both agree with the actual
                     // event population. A lone scalar cannot validate a contradictory pair.
-                    if self.event_count_decision.is_some() && !matches!(law, BoundWitness::EventRows { .. }) {
+                    if !matches!(self.event_columns, event_rows::EventColumns::Ordinary) && !matches!(law, BoundWitness::EventRows { .. }) {
                         *eligible = false;
                         continue;
                     }
@@ -332,7 +333,7 @@ impl Candidate<'_> {
                         BoundWitness::LowerSql(sql) => (sql, Some(true)),
                         BoundWitness::UpperSql(sql) => (sql, Some(false)),
                         BoundWitness::PointSql(sql) => (sql, None),
-                        BoundWitness::EventRows { sql, .. } => {
+                        BoundWitness::EventRows { sql, negative_coverage } => {
                             if *comparison != ThresholdComparison::AtLeast || *target != 1
                                 || !decision && !self.coverage_seen[index] || self.visible.rows_truncated {
                                 *eligible = false;
@@ -344,7 +345,11 @@ impl Candidate<'_> {
                                 *eligible = false;
                                 continue;
                             }
-                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref(), self.event_count_decision);
+                            let guard = match (self.event_columns, negative_coverage) {
+                                (event_rows::EventColumns::WithPossibleCoverage { .. }, Some((sql, _, _))) => Some(query(conn, sql).await?),
+                                _ => None,
+                            };
+                            let paths = self.event_proofs[index].inspect(&actual, &events, self.event_fields[index].as_deref(), self.event_columns, guard.as_ref().and_then(single_cell));
                             *eligible = self.scalar_projections[index].retain(paths);
                             continue;
                         }
@@ -573,11 +578,11 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         sql: rebound.as_deref().unwrap_or(receipt.sql),
         visible: &receipt.page,
         event_fields,
-        event_count_decision: if matches!(&turn.read_obligation, ReadObligation::Threshold {
+        event_columns: if matches!(&turn.read_obligation, ReadObligation::Threshold {
             comparison: ThresholdComparison::AtLeast, target: 1, ..
         }) && witnesses.iter().any(|w| matches!(w, BoundWitness::EventRows { .. })) {
-            event_rows::CountDecision::parse(receipt.sql)
-        } else { None },
+            event_rows::EventColumns::inspect(db, receipt.sql, receipt.page.relation.columns.len(), ledger)?
+        } else { Default::default() },
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
         exact_projection: Default::default(),
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),
@@ -626,7 +631,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     for (i, witness) in witnesses.iter().enumerate() {
         surviving[i + 1] &= candidate.scalar_projections[i].unambiguous();
         if matches!(witness, BoundWitness::EventRows { .. }) {
-            surviving[i + 1] &= candidate.event_proofs[i].contrasted();
+            surviving[i + 1] &= candidate.event_proofs[i].contrasted(candidate.event_columns);
         }
     }
     OracleCheck::require(surviving.into_iter().any(|s| s), F::ResultMismatch)
