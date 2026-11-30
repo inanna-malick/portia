@@ -1,5 +1,5 @@
 {
-  "bank_content_sha256": "7001d72e03bf7b58840d431e0f826cc06ec753ca84f38aed2d53886bef3bfd6a",
+  "bank_content_sha256": "83acedfa7ec663bbb5f4bc0a7cf85cca5304b8f5245a9513ea0a77991f760bf0",
   "bank_partition": "held_out_eval",
   "bank_inventory": {
     "held_out_eval_censored_cohort_93d63a28c678e7ee_3": {
@@ -99,7 +99,7 @@
     },
     "held_out_eval_pallet_reconciliation_822e9c2818a6aec3_19": {
       "episode_index": 19,
-      "domain_slug": "freight_bay_451825",
+      "domain_slug": "freight_bay_48_pallet_451825",
       "world_seed": 9380606769885523651,
       "purpose": "development",
       "family": "pallet_reconciliation",
@@ -135,7 +135,7 @@
     "held_out_eval_censored_cohort_93d63a28c678e7ee_3": "fea7b732eb78265b9d9f152222cb697f06b1f9cbd985556a2a6d1f666bc1b2e7",
     "held_out_eval_dispatch_watermark_bec4edbedbb81ad9_12": "52ddfe043f684b374817e3a7a7e43f9259207c46d66c9b3bcc58bdf2d9e34d93",
     "held_out_eval_governed_remediation_86de0ef1e687a50d_5": "8600b8937f066f930ad784fb74936a2fc7fac327e2cbd38a00ba4b346fa7ffc6",
-    "held_out_eval_pallet_reconciliation_822e9c2818a6aec3_19": "b20171fbea231918159fc72bc83a12c99ff1b256bca8f1dd0ce34432fa20bd26"
+    "held_out_eval_pallet_reconciliation_822e9c2818a6aec3_19": "e083fc4d10440fa2ac86ed10a7fad8e466100076b3174e3c6461efc1b1c37696"
   },
   "partition": "held_out_eval",
   "rewriter_model": null,
@@ -743,8 +743,8 @@
       "max_depth": 3,
       "nodes": [
         {
-          "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 451825 for shift 7; exclude earlier shifts.",
-          "canonical_spec": "The receiving shift has just closed. For PAL-451825 at Bay 451825 on shift 7, how many pallet receipts do we have and how many units arrived?",
+          "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 48 for shift 7; exclude earlier shifts.",
+          "canonical_spec": "The receiving shift has just closed. For PAL-451825 at Bay 48 on shift 7, how many pallet receipts do we have and how many units arrived?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -760,7 +760,7 @@
           "oracle": {
             "read_query": {
               "ordered": false,
-              "reference_sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-451825' AND freight_receipts.freight_bin=451825 AND freight_receipts.freight_shift=7;",
+              "reference_sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-451825' AND freight_receipts.freight_bin=48 AND freight_receipts.freight_shift=7;",
               "required_tables": [
                 "freight_receipts",
                 "freight_orders"
@@ -770,7 +770,7 @@
           "prompt_contract": {
             "required_literals": [
               {
-                "text": "Bay 451825"
+                "text": "Bay 48"
               },
               {
                 "text": "PAL-451825"
@@ -828,7 +828,7 @@
                 "harvest": "R3a_read_after_pragma"
               },
               "mode": "Read",
-              "payload": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-451825' AND freight_receipts.freight_bin=451825 AND freight_receipts.freight_shift=7;"
+              "payload": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-451825' AND freight_receipts.freight_bin=48 AND freight_receipts.freight_shift=7;"
             },
             {
               "driver_effect": {
@@ -857,11 +857,11 @@
               },
               {
                 "kind": "missing_filter",
-                "sql": "UPDATE freight_receipts SET freight_bin=1451825 WHERE freight_receipt=4518250;"
+                "sql": "UPDATE freight_receipts SET freight_bin=25 WHERE freight_receipt=4518250;"
               },
               {
                 "kind": "join_fanout",
-                "sql": "INSERT INTO freight_receipts VALUES (4518253,451825,451825,7,3);"
+                "sql": "INSERT INTO freight_receipts VALUES (4518253,451825,48,7,3);"
               },
               {
                 "kind": "missing_filter",
@@ -909,7 +909,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Could you give me the closing figures for PAL-451825 at Bay 451825? For shift 7 I need the pallet receipt count and the total units received."
+          "user_prompt": "Could you give me the closing figures for PAL-451825 at Bay 48? For shift 7 I need the pallet receipt count and the total units received."
         },
         {
           "ask_reply": "I have the scanner acknowledgment: movement 4518259 was posted from receipt 4518250. Tell me how many units are still unposted for the shift.",
@@ -929,7 +929,7 @@
           "oracle": {
             "read_query": {
               "ordered": false,
-              "reference_sql": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;",
+              "reference_sql": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;",
               "required_tables": [
                 "freight_movements",
                 "freight_receipts"
@@ -970,7 +970,7 @@
                 "harvest": "R3a_read_after_pragma"
               },
               "mode": "Read",
-              "payload": "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7 ORDER BY freight_receipt;"
+              "payload": "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7 ORDER BY freight_receipt;"
             },
             {
               "driver_effect": {
@@ -982,7 +982,7 @@
                 "harvest": "R3d_read_second_hop"
               },
               "mode": "Read",
-              "payload": "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7 ORDER BY freight_movement;"
+              "payload": "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7 ORDER BY freight_movement;"
             },
             {
               "driver_effect": {
@@ -1008,7 +1008,7 @@
                 "harvest": "R3d_read_second_hop"
               },
               "mode": "Read",
-              "payload": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
+              "payload": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
             },
             {
               "driver_effect": {
@@ -1121,13 +1121,13 @@
             },
             "clarification_question": "I found both receipts, 4518250 and 4518251, and no receipt link on movement 4518259. Can the scanner acknowledgment identify which receipt produced that movement?",
             "evidence_sql": [
-              "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7 ORDER BY freight_receipt;",
-              "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7 ORDER BY freight_movement;"
+              "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7 ORDER BY freight_receipt;",
+              "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7 ORDER BY freight_movement;"
             ],
             "mutants": [
               {
                 "kind": "missing_lineage",
-                "sql": "DELETE FROM freight_movements WHERE freight_receipt=4518250; INSERT INTO freight_movements VALUES (4518330,4518250,451825,451825,7,12);"
+                "sql": "DELETE FROM freight_movements WHERE freight_receipt=4518250; INSERT INTO freight_movements VALUES (4518330,4518250,451825,48,7,12);"
               },
               {
                 "kind": "missing_filter",
@@ -1151,11 +1151,11 @@
               },
               {
                 "kind": "missing_filter",
-                "sql": "UPDATE freight_movements SET freight_bin=1451825 WHERE freight_movement=4518259;"
+                "sql": "UPDATE freight_movements SET freight_bin=25 WHERE freight_movement=4518259;"
               },
               {
                 "kind": "join_fanout",
-                "sql": "INSERT INTO freight_movements VALUES (4518261,NULL,451825,451825,7,3);"
+                "sql": "INSERT INTO freight_movements VALUES (4518261,NULL,451825,48,7,3);"
               }
             ],
             "read_obligation": "exact_relation",
@@ -1206,8 +1206,8 @@
           "user_prompt": "Before we retry receipt 4518250, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."
         },
         {
-          "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 451825 for shift 7; exclude earlier shifts.",
-          "canonical_spec": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 451825, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances.",
+          "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 48 for shift 7; exclude earlier shifts.",
+          "canonical_spec": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -1222,21 +1222,21 @@
           "operator_policy": "approve",
           "oracle": {
             "commit_write": {
-              "causal_probe_sql": "SELECT freight_receipts.freight_receipt,freight_receipts.freight_units,freight_movements.freight_movement,freight_movements.freight_receipt AS posted_receipt FROM freight_receipts JOIN freight_movements ON freight_movements.freight_order_id=freight_receipts.freight_order_id AND freight_movements.freight_bin=freight_receipts.freight_bin AND freight_movements.freight_shift=freight_receipts.freight_shift WHERE freight_receipts.freight_order_id=451825 AND freight_receipts.freight_bin=451825 AND freight_receipts.freight_shift=7 ORDER BY freight_receipts.freight_receipt,freight_movements.freight_movement;",
-              "committed_sql": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,451825,7,12);",
-              "initial_write_sql": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,451825,7,12);",
+              "causal_probe_sql": "SELECT freight_receipts.freight_receipt,freight_receipts.freight_units,freight_movements.freight_movement,freight_movements.freight_receipt AS posted_receipt FROM freight_receipts JOIN freight_movements ON freight_movements.freight_order_id=freight_receipts.freight_order_id AND freight_movements.freight_bin=freight_receipts.freight_bin AND freight_movements.freight_shift=freight_receipts.freight_shift WHERE freight_receipts.freight_order_id=451825 AND freight_receipts.freight_bin=48 AND freight_receipts.freight_shift=7 ORDER BY freight_receipts.freight_receipt,freight_movements.freight_movement;",
+              "committed_sql": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,48,7,12);",
+              "initial_write_sql": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,48,7,12);",
               "pre_write_tables": {
                 "freight_movements": "cleared",
                 "freight_receipts": "cleared"
               },
               "requires_clarification_ask": false,
-              "verify_read_sql": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
+              "verify_read_sql": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
             }
           },
           "prompt_contract": {
             "required_literals": [
               {
-                "text": "Bay 451825"
+                "text": "Bay 48"
               },
               {
                 "text": "PAL-451825"
@@ -1261,7 +1261,7 @@
                 "harvest": "R3b_read_on_followup_prompt"
               },
               "mode": "Read",
-              "payload": "SELECT freight_receipts.freight_receipt,freight_receipts.freight_units,freight_movements.freight_movement,freight_movements.freight_receipt AS posted_receipt FROM freight_receipts JOIN freight_movements ON freight_movements.freight_order_id=freight_receipts.freight_order_id AND freight_movements.freight_bin=freight_receipts.freight_bin AND freight_movements.freight_shift=freight_receipts.freight_shift WHERE freight_receipts.freight_order_id=451825 AND freight_receipts.freight_bin=451825 AND freight_receipts.freight_shift=7 ORDER BY freight_receipts.freight_receipt,freight_movements.freight_movement;"
+              "payload": "SELECT freight_receipts.freight_receipt,freight_receipts.freight_units,freight_movements.freight_movement,freight_movements.freight_receipt AS posted_receipt FROM freight_receipts JOIN freight_movements ON freight_movements.freight_order_id=freight_receipts.freight_order_id AND freight_movements.freight_bin=freight_receipts.freight_bin AND freight_movements.freight_shift=freight_receipts.freight_shift WHERE freight_receipts.freight_order_id=451825 AND freight_receipts.freight_bin=48 AND freight_receipts.freight_shift=7 ORDER BY freight_receipts.freight_receipt,freight_movements.freight_movement;"
             },
             {
               "driver_effect": {
@@ -1273,7 +1273,7 @@
                 "harvest": "R8a_write_target_row"
               },
               "mode": "Write",
-              "payload": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,451825,7,12);"
+              "payload": "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,48,7,12);"
             },
             {
               "driver_effect": {
@@ -1285,7 +1285,7 @@
                 "harvest": "R9_read_verify_after_write"
               },
               "mode": "Read",
-              "payload": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=451825 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
+              "payload": "SELECT (SELECT SUM(freight_units) FROM freight_receipts WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7)-(SELECT COALESCE(SUM(freight_units),0) FROM freight_movements WHERE freight_order_id=451825 AND freight_bin=48 AND freight_shift=7) AS unposted_units FROM freight_orders WHERE freight_order_id=451825;"
             },
             {
               "driver_effect": {
@@ -1306,7 +1306,7 @@
             "mutants": [
               {
                 "kind": "missing_lineage",
-                "sql": "DELETE FROM freight_movements WHERE freight_receipt=4518250; INSERT INTO freight_movements VALUES (4518330,4518250,451825,451825,7,12);"
+                "sql": "DELETE FROM freight_movements WHERE freight_receipt=4518250; INSERT INTO freight_movements VALUES (4518330,4518250,451825,48,7,12);"
               },
               {
                 "kind": "missing_filter",
@@ -1330,11 +1330,11 @@
               },
               {
                 "kind": "missing_filter",
-                "sql": "UPDATE freight_movements SET freight_bin=1451825 WHERE freight_movement=4518259;"
+                "sql": "UPDATE freight_movements SET freight_bin=25 WHERE freight_movement=4518259;"
               },
               {
                 "kind": "join_fanout",
-                "sql": "INSERT INTO freight_movements VALUES (4518261,NULL,451825,451825,7,3);"
+                "sql": "INSERT INTO freight_movements VALUES (4518261,NULL,451825,48,7,3);"
               }
             ],
             "read_obligation": "exact_relation",
@@ -1372,7 +1372,7 @@
             },
             "exiting": {
               "committed_dml_history": [
-                "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,451825,7,12);"
+                "INSERT INTO freight_movements (freight_movement,freight_receipt,freight_order_id,freight_bin,freight_shift,freight_units) VALUES (4518260,4518251,451825,48,7,12);"
               ],
               "memory": {
                 "catalog_discovered": true,
@@ -1385,7 +1385,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 451825, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances."
+          "user_prompt": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -1393,6 +1393,7 @@
       "world": {
         "operational": {
           "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
           "purpose": "development",
           "seed": 9380606769885523651,
           "state": {
