@@ -1,6 +1,7 @@
 """Offline unit tests for `v6_compiler.compile_v6_cartridge` orchestration helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -423,6 +424,76 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         contaminated = {'0': compiler.SupplementalFusionRows(['Base'], torch.ones(1, 1), (0,))}
         with self.assertRaisesRegex(ValueError, 'held-out static fusion exceeds tolerance'):
             compiler._verify_static_guard(dynamic, static, tensors, meta, {1}, contaminated)
+
+    def test_static_publication_measures_the_serialized_router_on_its_own_native_history(self):
+        from tests.v6_compiler.test_propagator import _ToySwiGLUMLP
+
+        class RouterModel(nn.Module):
+            def __init__(self, recurrent):
+                super().__init__()
+                block = nn.Module()
+                block.mlp = _ToySwiGLUMLP(1, 1)
+                self.layers = nn.ModuleList([block])
+                self.recurrent = recurrent
+
+            def forward(self, input_ids, past_key_values=None, **kwargs):
+                state = torch.zeros(1) if past_key_values is None else past_key_values
+                x = torch.ones_like(input_ids, dtype=torch.float32).unsqueeze(-1) + state
+                delta = self.layers[0].mlp(x)
+                return SimpleNamespace(past_key_values=state + self.recurrent * delta.sum())
+
+        tapes = [read_tape(w, False) for w in (0, 1, 3)]
+        for index, tape in enumerate(tapes):
+            tape.decision.update(rule='R3', warranted=True, router_row=index, positive_router_row=index)
+        meta = dict(row_trajectory_ids=[0, 1, 3, 1], capture_row_banks=['OrientTrunk'] * 3 + ['ModePayload:Read'],
+                    obligations=[dict(bank_name='OrientTrunk', obligation_id='R3', positive_prompt_indices=[0, 1, 2])],
+                    oracle_decisions=[t.decision for t in tapes])
+        plan = dict(target_layer=0, orient_router=dict(min_guard_margin=1.5))
+        tensors = {'activations.0': torch.ones(4, 1)}
+        geometry = {'0': compiler.SupplementalFusionRows(['Base'], torch.ones(1, 1), (0,))}
+        router = dict(slot_lo=1, slot_hi=2, obligation_id='R3', w_gate=[[2.]], w_up=[[.01]], w_down=[[.01]])
+        for case, gate, foreign_down, recurrent in [
+                ('passing', 2., 0., 0), ('flipped', -2., 0., 0),
+                ('changed_history', 2., -.01, 1), ('missing_world', 2., 0., 0)]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                # The other bank deliberately uses the same rule ID. Its gate cannot certify R3.
+                foreign = dict(router, w_gate=[[2.]], w_up=[[1.]], w_down=[[foreign_down]])
+                dynamic = dict(base_intermediate_size=1, widened_slots=2,
+                               banks={'ModePayload:Read': {'0': [foreign]}, 'OrientTrunk': {'0': [router]}})
+                static = dict(base_intermediate_size=1, widened_slots=2, banks={}, permanent_static={'0': [
+                    foreign, dict(router, slot_lo=2, slot_hi=3, w_gate=[[gate]])]})
+                model = RouterModel(recurrent)
+                dynamic_rails = dict(status='passed', failures=[])
+                compiler.verify_published_router(dynamic_rails, model, dynamic, plan, meta['obligations'], tapes[1:],
+                                                 row_worlds=meta['row_trajectory_ids'], decisions=meta['oracle_decisions'])
+                self.assertEqual(dynamic_rails['deployed_held_out_router']['rules']['R3']['gate_min'], 2.)
+                path = Path(root) / 'cartridge.json'
+                guard_tapes = tapes[1:2] if case == 'missing_world' else tapes[1:]
+                result = compiler._publish_static_candidate(path, {'static_manifest': static}, dynamic, tensors,
+                                 meta, {1, 3}, geometry, model=model, plan=plan, guard_tapes=guard_tapes)
+                self.assertLess(result['held_out']['max_bisimulation_error_l2_bf16'], .10)
+                measured = result['held_out_router']
+                self.assertEqual(measured['required_min'], 1.5)
+                self.assertEqual(measured['permanent_router_slots'], {'R3': [[2, 3]]})
+                self.assertEqual(measured['coverage']['R3']['expected_worlds'], [1, 3])
+                if case == 'passing':
+                    self.assertEqual(result['status'], 'passed')
+                    self.assertEqual(json.loads(path.read_text()), static)
+                    self.assertEqual(result['candidate_sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+                    self.assertEqual(measured['rules']['R3']['gate_min'], 2.)
+                    self.assertEqual(measured['rules']['R3']['bf16_all_columns_gate_min'], 2.)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                    self.assertEqual(measured['status'], 'failed')
+                    if case == 'missing_world':
+                        self.assertEqual(measured['coverage']['R3']['missing_physical_rows'], [2])
+                    else:
+                        self.assertLess(measured['rules']['R3']['gate_min'], 1.5)
+                        self.assertLess(measured['rules']['R3']['bf16_all_columns_gate_min'], 1.5)
+                    if case == 'flipped':
+                        self.assertEqual(measured['rules']['R3']['gate_min'], -2.)
+                        self.assertLess(result['held_out']['max_bisimulation_error_l2_bf16'], .001)
 
     def test_capture_with_all_banks_still_requires_sql_detach(self):
         read = 'ModePayload:Read'

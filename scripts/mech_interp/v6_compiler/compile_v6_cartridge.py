@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 from typing import Any, Sequence
 
@@ -304,6 +305,25 @@ def _render_guard_binding(binding, path):
     plt.close(fig)
 
 
+def _fused_bank_slices(dynamic, layer, fused):
+    """S4 packs permanent slots first, then source banks alphabetically and entries by slot."""
+    start = len((dynamic.get('permanent_static') or {}).get(layer, []))
+    slices = {}
+    for bank, layers in sorted(dynamic['banks'].items()):
+        source = sorted(layers.get(layer, []), key=lambda entry: entry['slot_lo'])
+        stop = start + len(source)
+        if source:
+            for old, new in zip(source, fused[start:stop], strict=True):
+                if (old.get('obligation_id') != new.get('obligation_id') or
+                        old['slot_hi'] - old['slot_lo'] != new['slot_hi'] - new['slot_lo']):
+                    raise ValueError(f'static slots lost {bank} obligation provenance on layer {layer}')
+            slices[bank] = slice(start, stop)
+        start = stop
+    if start != len(fused):
+        raise ValueError(f'static slots lost bank provenance on layer {layer}')
+    return slices
+
+
 @torch.no_grad()
 def _verify_static_guard(dynamic, static, tensors, meta, guard, replay):
     """Evaluate frozen fused slots on odd worlds, including the measured SQL release rows."""
@@ -322,13 +342,8 @@ def _verify_static_guard(dynamic, static, tensors, meta, guard, replay):
                    if layers.get(layer)}
         permanent = weights((dynamic.get('permanent_static') or {}).get(layer, []))
         fused_mats = weights(fused)
-        offset = len(permanent)
-        fused_by_bank = {}
-        for bank, entries in sources.items():
-            fused_by_bank[bank] = fused_mats[offset:offset + len(entries)]
-            offset += len(entries)
-        if offset != len(fused_mats):
-            raise ValueError(f"static slots lost bank provenance on layer {layer}")
+        slices = _fused_bank_slices(dynamic, layer, fused)
+        fused_by_bank = {bank: fused_mats[span] for bank, span in slices.items()}
         groups = []
         if f'activations.{layer}' in tensors:
             groups.append((tensors[f'activations.{layer}'][indices], bank_labels))
@@ -372,6 +387,35 @@ def _verify_static_guard(dynamic, static, tensors, meta, guard, replay):
         raise ValueError(f"held-out static fusion exceeds tolerance: bf16={max_error}, cross-bank={max_leak}")
     return dict(world_ids=sorted(guard), layer_rows=count, max_bisimulation_error_l2_bf16=max_error,
                 max_cross_bank_leak_l2_f32=max_leak)
+
+
+def _publish_static_candidate(path, fused, dynamic, tensors, meta, guard, replay, *, model, plan, guard_tapes):
+    """Publish the verified bytes only after parity and native router margins both pass."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    summary = {key: value for key, value in fused.items() if key != 'static_manifest'}
+    with TemporaryDirectory(prefix='.v6-static-', dir=path.parent) as stage:
+        staged = Path(stage) / path.name
+        write_json(staged, fused.pop('static_manifest'), compact=True)
+        with staged.open('rb') as source:
+            summary['candidate_sha256'] = hashlib.file_digest(source, 'sha256').hexdigest()
+            source.seek(0)
+            candidate = json.load(source)
+        summary['held_out'] = _verify_static_guard(dynamic, candidate, tensors, meta, guard, replay)
+        layer = str(plan['target_layer'])
+        ranges = _fused_bank_slices(dynamic, layer, candidate['permanent_static'].get(layer, []))
+        rails = dict(status='passed', failures=[])
+        try:
+            verify_published_router(rails, model, candidate, plan, meta['obligations'], guard_tapes,
+                                    row_worlds=meta['row_trajectory_ids'], decisions=meta['oracle_decisions'],
+                                    permanent_router_slice=ranges.get('OrientTrunk', slice(0, 0)))
+        except (ValueError, RuntimeError) as exc:
+            rails['deployed_held_out_router'] = dict(status='failed', reason=str(exc))
+            rails['failures'].append(str(exc))
+        summary['held_out_router'] = rails['deployed_held_out_router']
+        if rails['failures']:
+            return dict(summary, status='failed', failures=rails['failures'])
+        staged.replace(path)
+    return dict(summary, status='passed', static_cartridge_path=str(path))
 
 
 def _supplemental_fusion_layers(manifest, tensors):
@@ -692,13 +736,8 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
                                               model=model, probe_token_ids=probe_ids)
             stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{cart_suffix}.json"
             held_out_replay = _capture_supplemental_bank_rows(model, pruned_manifest, supp_layers, guard_tapes)
-            guard_fusion = _verify_static_guard(pruned_manifest, fused["static_manifest"], tensors,
-                                                meta, guard, held_out_replay)
-            write_json(stat_path, fused["static_manifest"], compact=True)
-            static_summary = {k: v for k, v in fused.items() if k != "static_manifest"}
-            static_summary["held_out"] = guard_fusion
-            static_summary["status"] = "passed"
-            static_summary["static_cartridge_path"] = str(stat_path)
+            static_summary = _publish_static_candidate(stat_path, fused, pruned_manifest, tensors, meta, guard,
+                                                      held_out_replay, model=model, plan=plan, guard_tapes=guard_tapes)
             print(f"[{args.tag}] S4 Static Fusion: {static_summary}", flush=True)
         except Exception as exc:
             static_summary = {"status": "skipped_or_exceeded_tol", "reason": str(exc)}
