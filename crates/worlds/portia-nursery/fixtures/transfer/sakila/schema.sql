@@ -17,8 +17,7 @@ CREATE TABLE actor (
   last_update TIMESTAMP NOT NULL,
   PRIMARY KEY  (actor_id)
   );
-CREATE INDEX idx_actor_last_name ON actor(last_name)
-;
+CREATE INDEX idx_actor_last_name ON actor(last_name);
 CREATE TABLE film (
   film_id INTEGER NOT NULL,
   title VARCHAR(255) NOT NULL,
@@ -43,10 +42,8 @@ CREATE TABLE film (
   CONSTRAINT fk_film_language FOREIGN KEY (language_id) REFERENCES language (language_id) ,
   CONSTRAINT fk_film_language_original FOREIGN KEY (original_language_id) REFERENCES language (language_id)
 );
-CREATE INDEX idx_fk_language_id ON film(language_id)
-;
-CREATE INDEX idx_fk_original_language_id ON film(original_language_id)
-;
+CREATE INDEX idx_fk_language_id ON film(language_id);
+CREATE INDEX idx_fk_original_language_id ON film(original_language_id);
 CREATE TABLE film_actor (
   actor_id INT NOT NULL,
   film_id  INT NOT NULL,
@@ -55,10 +52,8 @@ CREATE TABLE film_actor (
   CONSTRAINT fk_film_actor_actor FOREIGN KEY (actor_id) REFERENCES actor (actor_id) ON DELETE NO ACTION ON UPDATE CASCADE,
   CONSTRAINT fk_film_actor_film FOREIGN KEY (film_id) REFERENCES film (film_id) ON DELETE NO ACTION ON UPDATE CASCADE
 );
-CREATE INDEX idx_fk_film_actor_actor ON film_actor(actor_id) 
-;
-CREATE INDEX idx_fk_film_actor_film ON film_actor(film_id)
-;
+CREATE INDEX idx_fk_film_actor_actor ON film_actor(actor_id);
+CREATE INDEX idx_fk_film_actor_film ON film_actor(film_id);
 CREATE TABLE film_category (
   film_id INT NOT NULL,
   category_id INT  NOT NULL,
@@ -67,7 +62,5 @@ CREATE TABLE film_category (
   CONSTRAINT fk_film_category_film FOREIGN KEY (film_id) REFERENCES film (film_id) ON DELETE NO ACTION ON UPDATE CASCADE,
   CONSTRAINT fk_film_category_category FOREIGN KEY (category_id) REFERENCES category (category_id) ON DELETE NO ACTION ON UPDATE CASCADE
 );
-CREATE INDEX idx_fk_film_category_category ON film_category(category_id)
-;
-CREATE INDEX idx_fk_film_category_film ON film_category(film_id)
-;
+CREATE INDEX idx_fk_film_category_category ON film_category(category_id);
+CREATE INDEX idx_fk_film_category_film ON film_category(film_id);

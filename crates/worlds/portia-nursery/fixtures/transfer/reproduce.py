@@ -53,7 +53,8 @@ def export(dataset, cache):
     for table, predicate in TABLES[dataset].items():
         objects = db.execute("SELECT type,sql FROM sqlite_schema WHERE tbl_name=? AND sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END,name", (table,))
         for kind, declaration in objects:
-            (after_rows if kind == "trigger" else ddl).append(declaration + ";")
+            statement = "\n".join(line.rstrip() for line in declaration.splitlines())
+            (after_rows if kind == "trigger" else ddl).append(statement + ";")
         columns = db.execute(f'PRAGMA table_info("{table}")').fetchall()
         key = ",".join('"'+c[1]+'"' for c in sorted(columns,key=lambda c:c[5]) if c[5])
         values = ",".join(f'quote("{c[1]}")' for c in columns)
