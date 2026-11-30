@@ -228,3 +228,79 @@ fn physical_row_counts_measure_shrink_progress_after_materialization() {
 }
 
 mod disturbances;
+
+#[test]
+fn public_labels_replay_unversioned_sqlite_records_and_survive_shrinking() {
+    use crate::procedural_sql::schema::causal::domains;
+    let seed = 5_106_535_459_602_277_645;
+    for partition in WorldPartition::ALL {
+        for projection in [
+            DbProjectionOp::Billing { retained_history: true },
+            DbProjectionOp::Cohort { unfinished_jobs: true },
+            DbProjectionOp::CohortRollup { window_scoped_cap: true },
+            DbProjectionOp::Rollup { retry_fanout: false, period_closed: false },
+            DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
+        ] {
+            let fresh = ProceduralSqlWorld::from_causal(partition, seed, state(projection));
+            let mut archived = serde_json::to_value(&fresh).unwrap();
+            assert_eq!(archived["operational"].as_object_mut().unwrap().remove("public_labels").unwrap(), "business_names_v1");
+            let historical: ProceduralSqlWorld = serde_json::from_value(archived.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&historical).unwrap(), archived);
+            let relation = |world: &ProceduralSqlWorld| {
+                let m = world.operational().unwrap();
+                match projection {
+                    DbProjectionOp::Billing { .. } => { let n = domains::billing::names(m); (n.account[0], n.account[2], n.focal) }
+                    DbProjectionOp::Cohort { .. } => { let n = domains::jobs::names(m); (n.release[0], n.release[2], n.scope) }
+                    DbProjectionOp::CohortRollup { .. } => { let n = domains::audience::names(m); (n.window[0], n.window[2], n.scope) }
+                    DbProjectionOp::Rollup { .. } => { let n = domains::rollup::names(m); (n.group[0], n.group[2], n.slow) }
+                    DbProjectionOp::Workspace { .. } => { let n = domains::workspace::names(m); (n.account[0], n.account[2], n.name) }
+                    _ => unreachable!(),
+                }
+            };
+            let old_name = relation(&historical).2;
+            let new_name = relation(&fresh).2;
+            assert!(old_name.ends_with(&seed.to_string()));
+            assert!(new_name.len() < 32 && !new_name.contains(&seed.to_string()));
+            assert_ne!(new_name, old_name);
+            for original in [&fresh, &historical] {
+                let (table, field, label) = relation(original);
+                let mut reduced = *original.causal_state().unwrap();
+                reduced.operational_rows = 12.try_into().unwrap();
+                let smaller = original.with_causal_state(reduced).unwrap();
+                assert_eq!(relation(&smaller).2, label);
+                for world in [original, &smaller] {
+                    let result = query_sqlite_relation(&world.open_in_memory().unwrap(),
+                        &format!("SELECT {field} FROM {table} WHERE {field}='{label}'")).unwrap();
+                    assert_eq!(result.rows.len(), 1, "{table} {label}");
+                }
+            }
+            let other = ProceduralSqlWorld::from_causal(partition, seed+1, state(projection));
+            assert_ne!(relation(&other).2, new_name);
+            eprintln!("{partition:?} public label: {new_name}");
+        }
+    }
+}
+
+#[test]
+fn generated_training_and_eval_twins_keep_world_seeds_off_public_wires() {
+    use crate::procedural_sql::{build_three_act_eval_portfolio, calibration_corpus};
+    let mut corpus = build_three_act_eval_portfolio(7, None);
+    assert_eq!(corpus.iter().map(|t| t.nodes.len()).sum::<usize>(), 216);
+    corpus.extend(calibration_corpus(None, 12, 7, None));
+    let mut rooms = 0;
+    for tree in corpus {
+        let private = tree.world.seed().to_string();
+        assert!(!tree.world.seed_sql().contains(&private));
+        let twin = tree.project_subagent_twin().unwrap();
+        assert_eq!(tree.world, twin.world);
+        for node in tree.nodes.iter().chain(&twin.nodes) {
+            let public = serde_json::to_string(&(
+                &node.user_prompt, &node.canonical_spec, &node.prompt_contract, &node.ask_reply,
+                &node.operator_policy, &node.reference_steps, &node.scenario, &node.oracle,
+            )).unwrap();
+            assert!(!public.contains(&private), "private seed in {:?} room {}", tree.channel, node.node_id());
+            rooms += 1;
+        }
+    }
+    eprintln!("Checked {rooms} training and evaluation channel surfaces");
+}
