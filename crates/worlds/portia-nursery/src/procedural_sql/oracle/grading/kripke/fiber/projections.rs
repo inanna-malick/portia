@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 pub(super) enum Projection {
     Scalar(usize),
     DecisionLabel { column: usize, vocabulary: usize },
+    Claim { column: usize, vocabulary: Option<usize>, lower: Option<usize>, upper: Option<usize> },
     Interval(usize, usize),
     LabelledInterval { labels: usize, values: usize },
     EventRows,
@@ -29,10 +30,15 @@ impl Projections {
     /// A labelled decision must use one column and one Boolean vocabulary on
     /// both sides of the physical threshold. An invariant text label proves no decision.
     pub(super) fn retain_decision(&mut self, actual: &TypedRelation, value: &SqlScalar) -> bool {
+        let paths = self.decision_paths(actual, value);
+        self.retain(paths)
+    }
+
+    fn decision_paths(&mut self, actual: &TypedRelation, value: &SqlScalar) -> BTreeSet<Projection> {
         let decision = match super::integer(value) {
             Some(0) => false,
             Some(1) => true,
-            _ => return false,
+            _ => return BTreeSet::new(),
         };
         self.decision_polarities[usize::from(decision)] = true;
         let mut paths = scalar(actual, value);
@@ -59,6 +65,43 @@ impl Projections {
                 }
             }
         }
+        paths
+    }
+
+    /// Each contextual column must remain the same endpoint in every world. With just
+    /// one unlabelled endpoint, use the endpoint that certifies the universal claim.
+    pub(super) fn retain_claim(
+        &mut self, actual: &TypedRelation, value: &SqlScalar, lo: &SqlScalar, hi: &SqlScalar,
+        cmp: super::ThresholdComparison,
+    ) -> bool {
+        let mut paths = BTreeSet::new();
+        let [row] = actual.rows.as_slice() else { return false };
+        for decision in self.decision_paths(actual, value) {
+            let (column, vocabulary) = match decision {
+                Projection::Scalar(i) => (i, None),
+                Projection::DecisionLabel { column, vocabulary } => (column, Some(vocabulary)),
+                _ => continue,
+            };
+            let context: Vec<_> = (0..row.len()).filter(|i| *i != column).collect();
+            let mut record = |lower: Option<usize>, upper: Option<usize>| {
+                if lower.is_none_or(|i| same_number(&row[i], lo) && endpoint(&actual.columns[i]) != Some(Endpoint::Upper))
+                    && upper.is_none_or(|i| same_number(&row[i], hi) && endpoint(&actual.columns[i]) != Some(Endpoint::Lower)) {
+                    paths.insert(Projection::Claim { column, vocabulary, lower, upper });
+                }
+            };
+            match context.as_slice() {
+                [] => record(None, None),
+                [i] => {
+                    let increasing = matches!(cmp, super::ThresholdComparison::AtLeast | super::ThresholdComparison::GreaterThan);
+                    match endpoint(&actual.columns[*i]).unwrap_or(if increasing { Endpoint::Lower } else { Endpoint::Upper }) {
+                        Endpoint::Lower => record(Some(*i), None),
+                        Endpoint::Upper => record(None, Some(*i)),
+                    }
+                }
+                [a, b] => { record(Some(*a), Some(*b)); record(Some(*b), Some(*a)); }
+                _ => {}
+            }
+        }
         self.retain(paths)
     }
 
@@ -66,7 +109,7 @@ impl Projections {
         self.paths.as_ref().is_none_or(|paths| {
             paths.len() == 1
                 && paths.iter().all(|path| {
-                    !matches!(path, Projection::DecisionLabel { .. })
+                    !matches!(path, Projection::DecisionLabel { .. } | Projection::Claim { vocabulary: Some(_), .. })
                         || self.decision_polarities == [true; 2]
                 })
         })
@@ -99,10 +142,10 @@ enum Endpoint {
 // has no declared lower/upper role if the query reorders them on a mutant.
 fn endpoint(label: &str) -> Option<Endpoint> {
     match label.trim().to_ascii_lowercase().as_str() {
-        "lo" | "low" | "lower" | "min" | "minimum" | "lower_bound" | "lower bound" => {
+        "lo" | "floor" | "low" | "lower" | "min" | "minimum" | "lower_bound" | "lower bound" => {
             Some(Endpoint::Lower)
         }
-        "hi" | "high" | "upper" | "max" | "maximum" | "upper_bound" | "upper bound" => {
+        "hi" | "ceiling" | "high" | "upper" | "max" | "maximum" | "upper_bound" | "upper bound" => {
             Some(Endpoint::Upper)
         }
         _ => None,

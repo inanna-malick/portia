@@ -366,7 +366,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
             if control == ScenarioControl::AudienceClaimSupport {
                 let final_node = &projected.nodes[2];
                 assert_eq!(final_node.scenario.as_ref().unwrap().resolution, crate::procedural_sql::ResolutionLocus::DbSettled);
-                assert!(final_node.ask_reply.is_none());
+                assert!(final_node.ask_reply.as_ref().unwrap().contains("100"));
                 continue;
             }
             if control != ScenarioControl::ContextSwitchHygiene {

@@ -66,9 +66,9 @@ pub(super) fn node(
         }
         StoryBeat::Resolution if claim => {
             turn.bound = Some(bound);
-            turn.read_obligation = ReadObligation::ClaimJustification { comparison: ThresholdComparison::AtLeast, target: 100 };
+            turn.read_obligation = ReadObligation::ClaimJustification { comparison: ThresholdComparison::AtLeast, target: 100, bound_sql: census.clone() };
             (format!("Do the retained records substantiate a claim of at least 100 distinct {noun} across the two days of that {campaign}?"),
-                String::new(), totals(&format!("({lower})>=100 AS claim_supported")))
+                "Keep the threshold at 100 and report what the retained records establish.".to_owned(), totals(&format!("({lower})>=100 AS claim_supported")))
         }
         StoryBeat::Resolution if window_cap=>{
             turn.bound=Some(bound);turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtLeast,target:100,witnesses:vec![BoundWitness::LowerSql(lo_sql),BoundWitness::UpperSql(hi_sql)]};
@@ -165,6 +165,6 @@ pub(super) fn node(
         read(answer, &tables),
         request,
     );
-    node.ask_reply = (!claim).then_some(reply);
+    node.ask_reply = Some(reply);
     node
 }

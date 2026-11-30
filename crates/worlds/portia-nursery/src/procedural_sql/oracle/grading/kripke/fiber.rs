@@ -291,15 +291,18 @@ impl Candidate<'_> {
                     exact &= is_sharp(bound, &reference) && visible_matches;
                 }
             }
-            ReadObligation::ClaimJustification { comparison, target } => {
+            ReadObligation::ClaimJustification { comparison, target, bound_sql } => {
                 let bound = self.turn.bound.as_ref().ok_or_else(|| anyhow::anyhow!("claim lacks a certified bound"))?;
                 let value = single_cell(&reference).ok_or_else(|| anyhow::anyhow!("claim requires a scalar decision"))?;
                 if base {
                     let warranted = fiber_decision(bound, *comparison, *target) == Some(true);
                     anyhow::ensure!(integer(value) == Some(i64::from(warranted)), "claim decision contradicts the certified bound");
                 }
-                exact = (!base || visible_matches) && actual.columns.len() == 1
-                    && self.exact_projection.retain_decision(&actual, value);
+                let bounds = query(conn, bound_sql).await?;
+                let [endpoints] = bounds.rows.as_slice() else { anyhow::bail!("claim requires one scoped interval") };
+                let [lo, hi] = endpoints.as_slice() else { anyhow::bail!("claim requires both endpoints") };
+                exact = (!base || visible_matches && is_sharp(bound, &bounds))
+                    && self.exact_projection.retain_claim(&actual, value, lo, hi, *comparison);
             }
             ReadObligation::Threshold {
                 comparison,
