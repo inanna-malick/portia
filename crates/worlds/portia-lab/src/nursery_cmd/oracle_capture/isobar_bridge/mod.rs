@@ -126,7 +126,8 @@ fn recorded_sql(turn: &[EpisodeWireSpan; 4]) -> Option<String> {
     let wire: String = turn.iter().map(|span| span.text.as_str()).collect();
     let assistant = wire.strip_prefix("<|im_start|>assistant\n")?
         .strip_suffix(portia_core::relay::TURN_CLOSE_SUFFIX)?.strip_suffix(route.close_tag())?;
-    let (_, sql) = assistant.rsplit_once(route.open_tag())?;
+    // The route opener is a whole wire line. A SQL literal may itself contain `<sql>`.
+    let (_, sql) = assistant.split_once("\n<sql>\n")?;
     let sql = sql.trim();
     (!sql.is_empty()).then(|| sql.to_owned())
 }

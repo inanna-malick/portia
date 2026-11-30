@@ -73,6 +73,24 @@ fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> 
     candidate
 }
 
+#[test]
+fn generated_calibration_seeds_balance_each_physical_family_without_moving_existing_folds() {
+    let partition = WorldPartition::CalibrationTrain;
+    assert_eq!(partition.operational_world_fold(5851), 3981970818);
+    for seed in [0, 0x9982, 0xCA11_B000_2026_1116] {
+        for blocks in [2, 4] {
+            for slot in 0..ArcTemplate::REPORTED.len() {
+                let selections = (0..blocks).map(|block| {
+                    let index = block * ArcTemplate::REPORTED.len() + slot;
+                    sampled_seed(OperationalWorldPurpose::Calibration, seed, index)
+                }).collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(selections.len(), blocks);
+                assert_eq!(selections.iter().filter(|&&s| partition.operational_world_fold(s) % 2 == 0).count(), blocks / 2);
+            }
+        }
+    }
+}
+
 fn operational_rows(seed: u64, band: Option<BiasedScaleBand>) -> NonZeroU16 {
     use BiasedScaleBand::*;
     let (min, width) = match band {
