@@ -51,7 +51,7 @@ use std::path::PathBuf;
     name = "portia-lab",
     version,
     about = "Portia Lab — Unified Procedural Scenario-Tree Evaluator, Counterfactual Calibration Harvester, & Rust AST Harness (`portia-lab nursery`)",
-    after_help = "Examples:\n  portia-lab nursery --self-check --act three-act --jobs 4\n  portia-lab nursery --act three-act --synth-user luna --save-bank-json /tmp/eval_bank_220.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/captures_2b.json --model Qwen/Qwen3.5-2B-Base --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_220.json --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/nursery_2b.json --out-md /tmp/nursery_2b.md\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 14 --model Qwen/Qwen3.5-2B-Base"
+    after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/captures_2b.json --model Qwen/Qwen3.5-2B-Base --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/nursery_2b.json --out-md /tmp/nursery_2b.md\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 14 --model Qwen/Qwen3.5-2B-Base"
 )]
 pub struct LabCli {
     #[command(subcommand)]
@@ -64,13 +64,22 @@ pub enum LabCommands {
     /// Run the unified procedural $O(b^d)$ or 3-Act branching scenario-tree evaluator (`deterministic`, `oracle`, `luna`, `openai`), `--oracle-capture-out` calibration harvester, scenario-bank builder (`--save-bank-json` / `--load-bank-json`), or `--app rust-ast` harness.
     #[command(
         name = "nursery",
-        after_help = "Examples:\n  portia-lab nursery --self-check --act three-act --jobs 4\n  portia-lab nursery --act three-act --synth-user luna --save-bank-json /tmp/eval_bank_220.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_220.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
+        after_help = "Examples:\n  portia-lab nursery --self-check --act standard --jobs 4\n  portia-lab nursery --act standard --synth-user luna --save-bank-json /tmp/eval_bank_216.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_216.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
     )]
     Nursery {
-        #[arg(long, default_value_t = 8)]
-        episodes: usize,
+        #[arg(long)]
+        episodes: Option<usize>,
         #[arg(long, default_value = "sql")]
         app: String,
+        /// Language of a generated human SQL surface (en, zh, es, ja, ru, de, fr, id).
+        #[arg(long)]
+        language: Option<String>,
+        /// Operational wording variant: plain or shift-handoff.
+        #[arg(long)]
+        flavor: Option<String>,
+        /// Save the selected human surface alongside the clean English bank at --save-bank-json.
+        #[arg(long, value_name = "PATH")]
+        save_surface_twin_json: Option<PathBuf>,
         /// Interaction channel (`colleague` human workplace simulator or `subagent` LLM-to-LLM IPC delegation).
         #[arg(long, default_value = "colleague")]
         channel: String,
@@ -78,7 +87,7 @@ pub enum LabCommands {
         synth_user: String,
         #[arg(long, default_value = "stratified")]
         scale_band: String,
-        /// Optional 3-Act Roguelite curriculum filter (`early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `three-act` / `all-acts`).
+        /// SQL portfolio: standard (216 turns), development (12), controls, or an act filter.
         #[arg(long)]
         act: Option<String>,
         /// Run matching SQL rooms, replaying their ancestors for context only.

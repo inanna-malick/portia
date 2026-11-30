@@ -681,6 +681,24 @@ pub(super) fn diagnostic(
     };
 
     let unmutated_reads = ledger.unmutated_reads_before(None);
+    if let Some(turn) = &node.scenario {
+        use crate::procedural_sql::CalibrationExercise;
+        let missing = match turn.calibration_exercise {
+            Some(CalibrationExercise::MissingRecord { .. }) => Some(true),
+            Some(CalibrationExercise::RestrictedParent { .. }) => Some(false),
+            _ => None,
+        };
+        if let Some(missing) = missing {
+            for (sql, page) in &unmutated_reads {
+                if page.relation.rows.is_empty() == missing
+                    && kripke::fiber::equivalent_diagnostic_read(db, turn, sql, page, probe)
+                        .map_err(|err| F::Evaluation(err.to_string()))? {
+                    return Ok(OracleCheck::default());
+                }
+            }
+            return Err(F::MissingDiagnosticWitness);
+        }
+    }
 
     match trap {
         AbstainTrapKind::ReadOnlySessionMutation => {

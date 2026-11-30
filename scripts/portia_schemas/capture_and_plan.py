@@ -37,6 +37,31 @@ def row_trajectory_ids(data: object) -> list[int]:
     return [item.uint(_U32_MAX) for item in Field(data).get("row_trajectory_ids", []).items()]
 
 
+def verify_calibration_worlds(data: object) -> None:
+    """Cross-check the physical inputs of new seed-based folds before a fit/guard split."""
+    root = Field(data)
+    if "calibration_worlds" not in root.obj():
+        return
+    receipts = root.get("calibration_worlds")
+    owners, seeds, episodes = {}, {}, set()
+    for row in receipts.items():
+        world = row.get("world_id").uint(_U32_MAX)
+        seed = row.get("seed").uint(2**64 - 1)
+        episode = row.get("episode_index").uint()
+        if episode in episodes or seed != seeds.setdefault(world, seed):
+            row.fail("duplicate episode or conflicting seed for calibration fold")
+        episodes.add(episode)
+        for name in ("physical_sha256", "pair_neutral_sha256"):
+            field = row.get(name)
+            digest = field.text()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                field.fail("expected a canonical SHA-256 digest")
+            if owners.setdefault(digest, world) != world:
+                field.fail("same physical SQL world declared in independent calibration folds")
+    if not seeds or set(row_trajectory_ids(data)) != seeds.keys():
+        receipts.fail("world receipts must cover exactly the captured row folds")
+
+
 def _digest_sources(plan: Field) -> Iterator[Field]:
     yield plan
     legacy = plan.get("legacy_sql_plan", None)

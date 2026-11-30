@@ -2,6 +2,7 @@
 //! construction (`--act`), and `H = 0` live-SQLite verification (`replay_lineage_on_live_driver` +
 //! `evaluate_node_submission`) for `--save-bank-json` / `--load-bank-json`.
 
+mod grammar;
 mod identity;
 pub use identity::{BankTreeInventory, ScenarioBankIdentity};
 
@@ -12,9 +13,9 @@ use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
+    build_act_eval_suite_excluding_domains_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
-    evaluate_node_submission, mix64, replay_lineage_on_live_driver, BranchTreeConfig,
+    evaluate_node_submission, replay_lineage_checking_target_steps, BranchTreeConfig,
     InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -27,6 +28,13 @@ pub const NURSERY_SCENARIO_BANK_SCHEMA_V3: &str = "portia-nursery-bank-v3";
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 
+/// Public utterance selection applied to operational scenario nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioPromptSurface {
+    pub language: ScenarioLanguage,
+    pub flavor: portia_nursery::procedural_sql::prompts::OperationalPromptFlavor,
+}
+
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank
 /// saved via `--save-bank-json` and replayed via `--load-bank-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +46,8 @@ pub struct NurseryScenarioBankJson {
     pub channel: InteractionChannel,
     pub seed: u64,
     pub rewriter_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ScenarioPromptSurface>,
     pub trees: Vec<ScenarioBranchTree>,
     #[serde(default)]
     pub canonical_intents_by_tree: BTreeMap<String, BTreeMap<usize, String>>,
@@ -133,7 +143,7 @@ impl NurseryScenarioBankJson {
                 .filter(|n| !n.is_blind_schema())
                 .map(|n| n.node_id())
                 .collect();
-            tree.regenerate_sessions_as_blind(&roots);
+            tree.regenerate_sessions_as_blind(&roots)?;
             for nid in originally_named {
                 if tree.nodes[nid].is_blind_schema() {
                     canonical.remove(&nid);
@@ -156,13 +166,10 @@ impl NurseryScenarioBankJson {
     }
 }
 
-/// Build the `WorldPartition::HeldOutEval` scenario-tree suite for a [`NurseryActFilter`]:
-/// - `early`: `80` nodes across `16` `EarlyGame` worlds
-/// - `main`: `80` nodes across `10` `MainGame` worlds
-/// - `xhard`: `60` nodes (`30 CursedEnterprise + 30 MechanicalDungeon`) across `10` `XHard` worlds
-/// - `xhard-enterprise`: `30` nodes across `5` `XHard(CursedEnterprise)` worlds
-/// - `xhard-dungeon`: `30` nodes across `5` `XHard(MechanicalDungeon)` worlds
-/// - `three-act` / `all-acts`: `220` nodes across `36` unseen worlds (`build_three_act_eval_portfolio`)
+/// Build a selected held-out SQL portfolio. Standard contains six families with
+/// twelve complete three-beat worlds per family. Development contains four
+/// complete worlds using a distinct seed namespace. Control worlds carry their
+/// own persisted purpose and are reported independently.
 #[must_use]
 pub fn build_act_trees_for_filter(
     act_filter: NurseryActFilter,
@@ -184,63 +191,17 @@ pub fn build_act_trees_for_filter_and_channel(
     seed: u64,
     blind_schema: bool,
 ) -> Vec<ScenarioBranchTree> {
-    let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
+    use portia_nursery::procedural_sql::tree::{
+        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+    };
     match act_filter {
-        NurseryActFilter::Early => {
-            build_act_eval_suite_for_channel(channel, NurseryAct::EarlyGame, 80, seed, visibility)
-        }
-        NurseryActFilter::Main => {
-            build_act_eval_suite_for_channel(channel, NurseryAct::MainGame, 80, seed, visibility)
-        }
-        NurseryActFilter::XHardEnterprise => build_act_eval_suite_for_channel(
-            channel,
-            NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-            30,
-            seed,
-            visibility,
-        ),
-        NurseryActFilter::XHardDungeon => build_act_eval_suite_for_channel(
-            channel,
-            NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-            30,
-            seed,
-            visibility,
-        ),
-        NurseryActFilter::XHard => {
-            let empty_exclusions = BTreeSet::new();
-            let mut out = build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-                30,
-                seed,
-                mix64(seed, 0xCE99_0003),
-                visibility,
-                &empty_exclusions,
-            );
-            let base = out.len();
-            let dungeon = build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-                30,
-                seed,
-                mix64(seed, 0xAD99_0004),
-                visibility,
-                &empty_exclusions,
-            );
-            for (offset, mut tree) in dungeon.into_iter().enumerate() {
-                let ep_idx = base + offset;
-                tree.episode_index = ep_idx;
-                tree.tree_id = format!(
-                    "eval_{}_{ep_idx:03}_{}",
-                    tree.act.slug(),
-                    tree.world.domain_slug()
-                );
-                out.push(tree);
-            }
-            out
-        }
-        NurseryActFilter::ThreeAct => {
+        NurseryActFilter::Development => build_development_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Controls => build_control_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Early | NurseryActFilter::Main | NurseryActFilter::XHard
+        | NurseryActFilter::XHardEnterprise | NurseryActFilter::XHardDungeon | NurseryActFilter::ThreeAct => {
+            let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
             build_three_act_eval_portfolio_for_channel(channel, seed, visibility)
+                .into_iter().filter(|tree| act_filter.matches_tree(tree)).collect()
         }
     }
 }
@@ -263,14 +224,10 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
         !bank.trees.is_empty(),
         "NurseryScenarioBankJson must contain at least one ScenarioBranchTree"
     );
-    if bank.partition == WorldPartition::CalibrationTrain
-        && bank.trees.len() > MAX_ORACLE_TRAIN_EPISODES
-    {
-        bail!(
-            "CalibrationTrain bank has {} trees (max allowed is {})",
-            bank.trees.len(),
-            MAX_ORACLE_TRAIN_EPISODES
-        );
+    if bank.partition == WorldPartition::CalibrationTrain {
+        let n = crate::nursery_cmd::oracle_capture::calibration_world_count(&bank.trees)?;
+        ensure!(n <= MAX_ORACLE_TRAIN_EPISODES,
+            "CalibrationTrain bank has {n} independent worlds (max allowed is {MAX_ORACLE_TRAIN_EPISODES})");
     }
 
     bank.inventory()?;
@@ -290,6 +247,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
             tree.channel,
             bank.channel
         );
+        let mut grammar = tree.world.operational().map(|_| grammar::ReferenceSqlGrammar::new()).transpose()?;
         let rewritten_map = bank.canonical_intents_by_tree.get(&tree.tree_id);
         for node in &tree.nodes {
             let nid = node.node_id();
@@ -323,7 +281,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     tree.tree_id
                 );
                 ensure!(
-                    node.subagent_brief_style.is_some(),
+                    node.scenario.is_some() || node.subagent_brief_style.is_some(),
                     "SubagentIpc bank tree {} node {nid} missing subagent_brief_style",
                     tree.tree_id
                 );
@@ -354,7 +312,12 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     },
                 )?;
             }
-            let replay = replay_lineage_on_live_driver(tree, nid).with_context(|| {
+            let replay = replay_lineage_checking_target_steps(tree, nid, |driver, index, step| {
+                if let Some(grammar) = &mut grammar {
+                    grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
+                }
+                Ok(())
+            }).with_context(|| {
                 format!(
                     "live SQLite lineage replay failed on tree {} node {nid} ({})",
                     tree.tree_id,
@@ -459,6 +422,7 @@ pub(super) fn rewrite_trees_into_bank(
         trees = base_trees;
     }
     Ok(NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
         partition,
         channel,
@@ -607,21 +571,6 @@ pub fn select_stratified_canary_trees(
     chosen.into_iter().cloned().collect()
 }
 
-fn act_matches_filter(act: NurseryAct, filter: NurseryActFilter) -> bool {
-    match filter {
-        NurseryActFilter::Early => act == NurseryAct::EarlyGame,
-        NurseryActFilter::Main => act == NurseryAct::MainGame,
-        NurseryActFilter::XHardEnterprise => {
-            act == NurseryAct::XHard(XHardFlavor::CursedEnterprise)
-        }
-        NurseryActFilter::XHardDungeon => {
-            act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon)
-        }
-        NurseryActFilter::XHard => matches!(act, NurseryAct::XHard(_)),
-        NurseryActFilter::ThreeAct => true,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_eval_scenario_bank(
     act_filter: Option<NurseryActFilter>,
@@ -686,7 +635,7 @@ pub fn build_eval_scenario_bank_for_channel(
             .canary_bank
             .trees
             .iter()
-            .filter(|t| act_filter.is_none_or(|f| act_matches_filter(t.act, f)))
+            .filter(|t| act_filter.is_none_or(|f| f.matches_tree(t)))
             .cloned()
             .collect();
         ensure!(

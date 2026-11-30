@@ -213,7 +213,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         );
         bank.trees
             .iter()
-            .filter(|t| act_filter.is_none_or(|f| f.matches_act(t.act)))
+            .filter(|t| act_filter.is_none_or(|f| f.matches_tree(t)))
             .cloned()
             .collect()
     } else {

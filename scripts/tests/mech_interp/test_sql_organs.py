@@ -756,16 +756,17 @@ class GateTests(unittest.TestCase):
         tokenizer = fixture_tokenizer()
         spec = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4)
         plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
-                    scale_tier='2b', payload_diodes=dict(result_array_open_diode=spec))
+                    scale_tier='2b', orient_router=dict(min_guard_margin=1.75), payload_diodes=dict(result_array_open_diode=spec))
         meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
                     _opened_sidecar_bytes_sha256='test-sidecar', _opened_capture_bytes_sha256='test-snapshot',
-                    obligations=[dict(layer=1)], widened_slots=8,
+                    obligations=[dict(layer=1, bank_name='OrientTrunk', obligation_id='R0')], widened_slots=8,
                     row_trajectory_ids=[world for world in range(12) for _ in range(4)],
                     capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
                     nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))
         tensors = {f'{name}.{layer}': torch.zeros(48, 2) for name in ('activations', 'residuals') for layer in (0, 1)}
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
-        for legacy, failure in ((False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'),
+        for legacy, failure in ((False, 'held-out router gate_min'), (False, 'held-out router bf16_all_columns_gate_min'),
+                                (False, 'missing held-out router positives'), (False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'),
                                 (True, None), (False, 'nonzero off-target boundary grazing'), (False, 'requires a recurrent cache'),
                                 (False, 'no token covers observation close'), (False, 'observation-to-assistant')):
             final_rung = {'nonzero off-target boundary grazing': 'v5c', 'requires a recurrent cache': 'v5b',
@@ -795,7 +796,11 @@ class GateTests(unittest.TestCase):
                 stub('evaluate_existing_cartridge_on_split')
                 cv_pairs = dict(status='fit_only', total_pairs=12, used_pairs=6)
                 all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
-                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics={},
+                pos = dict(count=0 if failure == 'missing held-out router positives' else 1,
+                           gate_min=-8.96 if failure == 'held-out router gate_min' else 1.75,
+                           bf16_all_columns_gate_min=1.5 if failure == 'held-out router bf16_all_columns_gate_min' else 1.75)
+                cv_diag = dict(R0=dict(bank='OrientTrunk', guard_pos=pos))
+                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics=cv_diag,
                      sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
                     manifest=full, guard_inputs={}, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
                 if final_rung != 'v5a':
@@ -884,7 +889,10 @@ class GateTests(unittest.TestCase):
                                       off_target_act_max=.019, witness_retained_fractions=self.passing_fractions()))
         def assess(*, interior=0.019, aux=0.019, receipt=guard, metrics=machines):
             return rails.assess_rails(manifest, receipt, {} if aux is None else {'R0': {'bg_max_act': aux}},
-                                      dict(max_compiled_interior_act=interior), metrics)
+                                      dict(max_compiled_interior_act=interior), metrics,
+                                      plan={}, obligations=[dict(bank_name='OrientTrunk', obligation_id='R0')],
+                                      core_cv=dict(R0=dict(bank='OrientTrunk', guard_pos=dict(
+                                          count=1, gate_min=1.5, bf16_all_columns_gate_min=1.5))))
 
         self.assertEqual(assess()['status'], 'passed')
         silence = dict(max_compiled_interior_act=0., rows=[dict(id='ModePayload:Abstain[pos=0_MISSING]',

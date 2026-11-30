@@ -63,6 +63,7 @@ struct PhysicalCatalog {
     schema_trait: String,
     schemas: Vec<TableSchema>,
     inventory: WorldIdentifierInventory,
+    base_rows: usize,
     ddl: String,
     seeds: String,
 }
@@ -124,6 +125,37 @@ pub(crate) fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> R
     })
 }
 
+impl OperationalSqlWorld {
+    fn projection_sql(&self) -> (String, String, String) {
+        use causal::{domains, tracers};
+        match self.state.projection {
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
+                tracers::ddl_sql(self),
+                tracers::seed_sql(self),
+                tracers::domain_slug(self),
+            ),
+            DbProjectionOp::Billing { .. }
+            | DbProjectionOp::Cohort { .. }
+            | DbProjectionOp::CohortRollup { .. }
+            | DbProjectionOp::Rollup { .. }
+            | DbProjectionOp::Workspace { .. } => (
+                domains::ddl_sql(self),
+                domains::seed_sql(self),
+                domains::domain_slug(self),
+            ),
+        }
+    }
+
+    /// Canonical materializer inputs with the branch axis neutralized. Raw seeds,
+    /// episode slots and question wording are deliberately absent from this witness.
+    pub fn calibration_baseline_sql(&self) -> (String, String) {
+        let mut baseline = self.clone();
+        baseline.state.projection = self.state.projection.fold_baseline();
+        let (ddl, seeds, _) = baseline.projection_sql();
+        (ddl, seeds)
+    }
+}
+
 impl ProceduralSqlWorld {
     pub(super) fn from_classic(world: ClassicSqlWorld) -> Self {
         Self(WorldStorage::Classic(Box::new(world)))
@@ -152,28 +184,12 @@ impl ProceduralSqlWorld {
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
-        use causal::{domains, tracers};
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
         ensure!(!matches!(operational.purpose, OperationalWorldPurpose::Control(_))
             || matches!(operational.state.projection, DbProjectionOp::Billing { retained_history: true }),
             "billing controls require retained price history");
-        let (ddl, seeds, domain_slug) = match operational.state.projection {
-            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
-                tracers::ddl_sql(&operational),
-                tracers::seed_sql(&operational),
-                tracers::domain_slug(&operational),
-            ),
-            DbProjectionOp::Billing { .. }
-            | DbProjectionOp::Cohort { .. }
-            | DbProjectionOp::CohortRollup { .. }
-            | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => (
-                domains::ddl_sql(&operational),
-                domains::seed_sql(&operational),
-                domains::domain_slug(&operational),
-            ),
-        };
+        let (ddl, seeds, domain_slug) = operational.projection_sql();
         let db = SqlxMultiDbBackend::open_in_memory()?;
         db.execute_raw_setup(&setup_sql(&ddl, &seeds))
             .with_context(|| format!("materialize operational SQL world {domain_slug}"))?;
@@ -190,7 +206,7 @@ impl ProceduralSqlWorld {
             "operational SQL world {domain_slug} contains no relations"
         );
         let mut inventory = WorldIdentifierInventory::default();
-        inventory.extend_from_sqlite(&db)?;
+        let base_rows = inventory.extend_from_sqlite(&db)?;
         let family = serde_json::to_value(operational.state.projection.arc())?;
         let family = family
             .as_str()
@@ -206,6 +222,7 @@ impl ProceduralSqlWorld {
             schema_trait,
             schemas,
             inventory,
+            base_rows,
             ddl,
             seeds,
         });
@@ -255,6 +272,11 @@ impl ProceduralSqlWorld {
             WorldStorage::Operational { catalog, .. } => Some(catalog),
             WorldStorage::Classic(_) => None,
         }
+    }
+
+    /// Exact rows in seeded base tables; several requested sizes may materialize the same world.
+    pub fn operational_physical_rows(&self) -> Option<usize> {
+        self.physical_catalog().map(|catalog| catalog.base_rows)
     }
 
     pub fn operational_schemas(&self) -> Option<&[TableSchema]> {

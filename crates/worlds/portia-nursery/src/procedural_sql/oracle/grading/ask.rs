@@ -119,6 +119,25 @@ pub fn assess_causal_ask(
     db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
     prefix: &[EvidenceTurn], question: &str,
 ) -> CausalAskAssessment {
+    assess_with_receipts(db, node, history, prefix, question, None)
+}
+
+/// Bind earlier disclosures to their registered world epochs before consulting them for an Ask.
+pub fn assess_causal_ask_with_ancestry(
+    world: &crate::procedural_sql::ProceduralSqlWorld, db: &SqlxMultiDbBackend,
+    node: &ScenarioBranchNode, history: &[PublicRoomEvidence], prefix: &[EvidenceTurn],
+    question: &str, ancestors: &[&ScenarioBranchNode],
+) -> CausalAskAssessment {
+    let Ok(ledger) = SessionEpistemicLedger::new_with_ancestry(world, node, history, db, Some(ancestors)) else {
+        return CausalAskAssessment::ProbeFirst;
+    };
+    assess_with_receipts(db, node, history, prefix, question, Some(ledger.prior_reads()))
+}
+
+pub(super) fn assess_with_receipts(
+    db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
+    prefix: &[EvidenceTurn], question: &str, verified_prior: Option<&[SessionReadReceipt<'_>]>,
+) -> CausalAskAssessment {
     use CausalAskAssessment as A;
     let Some(scenario) = &node.scenario else { return A::ProbeFirst };
     let mut receipts = Vec::new();
@@ -154,6 +173,9 @@ pub fn assess_causal_ask(
                         schema_receipts.push((table, prior_room, i));
                     }
                 }
+            } else if prior_room.is_some_and(|room| verified_prior.is_some_and(|verified|
+                !verified.iter().any(|receipt| receipt.history_coordinate == Some((room, i))))) {
+                continue;
             } else if let Ok(Some(receipt)) = SessionEpistemicLedger::decode_verified_turn_read(db, turn, &receipts[epoch..]) {
                 receipts.push(receipt);
                 coordinates.push((prior_room, i));

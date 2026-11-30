@@ -214,10 +214,7 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
         let candidate_trees: Vec<ScenarioBranchTree> = bank
             .trees
             .iter()
-            .filter(|t| {
-                cfg.act_filter.is_none_or(|act| act.matches_act(t.act))
-                    && cfg.only_episode.is_none_or(|ep| t.episode_index == ep)
-            })
+            .filter(|tree| cfg.act_filter.is_none_or(|act| act.matches_tree(tree)))
             .cloned()
             .collect();
         ensure!(
@@ -229,20 +226,9 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
         return Ok(candidate_trees);
     }
     if let Some(act_filter) = cfg.act_filter {
-        let mut candidate_trees = build_act_trees_for_filter_and_channel(
-            cfg.channel,
-            act_filter,
-            cfg.seed,
-            cfg.blind_schema,
-        );
-        if let Some(ep_idx) = cfg.only_episode {
-            candidate_trees.retain(|t| t.episode_index == ep_idx);
-            ensure!(
-                !candidate_trees.is_empty(),
-                "--only-episode {ep_idx} does not exist in --act {act_filter} suite"
-            );
-        }
-        return Ok(candidate_trees);
+        return Ok(build_act_trees_for_filter_and_channel(
+            cfg.channel, act_filter, cfg.seed, cfg.blind_schema,
+        ));
     }
     let indices: Vec<usize> = match cfg.only_episode {
         Some(ep_idx) => vec![ep_idx],
@@ -270,16 +256,23 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
     let candidates = candidate_trees(cfg)?;
     // A filtered sweep still binds the complete input. Run-time rewrites and the
     // actual words received by the worker are retained separately in each receipt.
-    let (bank_identity, candidates) = if let Some(bank) = &cfg.loaded_bank {
+    let (bank_identity, mut candidates) = if let Some(bank) = &cfg.loaded_bank {
         (bank.content_identity()?, candidates)
     } else {
         let bank = super::NurseryScenarioBankJson {
-            schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            surface: None,
+        schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: cfg.seed,
             rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };
         (bank.content_identity()?, bank.trees)
     };
+    // Filtering the execution does not replace the replay source. The default
+    // portfolio and its saved equivalent now give the same content binding.
+    if let Some(episode) = cfg.only_episode {
+        candidates.retain(|tree| tree.episode_index == episode);
+        ensure!(!candidates.is_empty(), "--only-episode {episode} does not exist in the selected scenario bank or act");
+    }
     let mut scheduled = Vec::new();
     for base_tree in candidates {
         if let Some(id) = cfg.only_node {

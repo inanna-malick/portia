@@ -402,6 +402,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Mode::Abstain, 1.52),
     ]);
     ModeWideRouterPlan {
+        min_guard_margin: default_min_guard_margin(),
         protected_contrast_pairs: pairs.iter().map(|&(a, b)| [a, b]).collect(),
         mode_readout_mixes,
         mode_prior_betas,

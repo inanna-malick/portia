@@ -462,6 +462,9 @@ impl RoomClarification {
 
     pub(in crate::nursery_cmd) fn reply_to(&self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend, question: &str) -> ClarifyDecision {
         use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment as A};
+        if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
+            return ClarifyDecision::YieldTerminalAsk;
+        }
         if node.scenario.is_none() { return self.reply(node); }
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
         match assess_causal_ask(db, node, &self.causal_history, &self.causal_turns, question) {
@@ -522,6 +525,18 @@ mod tests {
     use super::*;
     use portia_core::SessionInterruptReply::{ApproveWrite, VetoWrite};
     use portia_nursery::procedural_sql::build_three_act_eval_portfolio;
+
+    #[test]
+    fn operational_greeting_yields_without_resume_or_database_observation() {
+        use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
+        let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
+        let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+        let clarifier = RoomClarification::new(&tree.world, greeting, driver.backend(), &[]).unwrap();
+        let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload);
+        assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
+        assert!(reply.resume().is_none());
+    }
 
     #[test]
     fn revise_guard_routes_errors_and_rejects_the_unrevised_effect() {

@@ -163,6 +163,12 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     assert_eq!(json, serde_json::to_string(&p_2b_repeat).unwrap());
         let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
         assert_eq!(decoded, p_2b);
+        assert_eq!(decoded.orient_router.min_guard_margin, 1.5);
+        let mut legacy = serde_json::to_value(&decoded).unwrap();
+        legacy["orient_router"].as_object_mut().unwrap().remove("min_guard_margin");
+        assert_eq!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy.clone()).unwrap(), decoded);
+        legacy["orient_router"]["min_guard_margin"] = 0.into();
+        assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy).is_err());
         let cap_plan = decoded.circuit.capture_plan().unwrap();
         assert_eq!(cap_plan.stages.len(), 2);
         assert_eq!(cap_plan.epistemic_buses.len(), 1);

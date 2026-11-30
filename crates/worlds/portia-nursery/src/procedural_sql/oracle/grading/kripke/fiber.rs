@@ -360,9 +360,15 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
 pub(in crate::procedural_sql::oracle::grading) fn equivalent_witness_read(
     db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
 ) -> anyhow::Result<bool> {
-    if visible.rows_truncated || visible.relation.rows.is_empty() {
-        return Ok(false);
-    }
+    if visible.relation.rows.is_empty() { return Ok(false); }
+    equivalent_diagnostic_read(db, turn, sql, visible, reference)
+}
+
+/// Missing targets can be proved by observing the correctly scoped empty relation.
+pub(in crate::procedural_sql::oracle::grading) fn equivalent_diagnostic_read(
+    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
+) -> anyhow::Result<bool> {
+    if visible.rows_truncated { return Ok(false); }
     let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
     if sources.is_empty() || !sources.is_subset(&read_tables(db, [sql]).map_err(anyhow::Error::msg)?) {
         return Ok(false);

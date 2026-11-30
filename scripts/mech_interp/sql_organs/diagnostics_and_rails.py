@@ -315,7 +315,32 @@ def _nonfinite_metrics(value, path):
         yield path
 
 
-def assess_rails(manifest, guard, coaxial, silence, machines):
+def _held_out_router_rail(plan, obligations, diagnostics):
+    # Legacy v1 plans predate explicit publication margins and used the +1.5 contract.
+    limit = plan.get('orient_router', {}).get('min_guard_margin', 1.5)
+    rules = {ob['obligation_id'] for ob in obligations if ob.get('bank_name') == 'OrientTrunk'}
+    failures, measured = [], {}
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        failures.append('frozen plan must declare a finite positive held-out router margin')
+    elif not rules:
+        failures.append('no OrientTrunk obligations for held-out router verification')
+    else:
+        for rule in sorted(rules):
+            record = diagnostics.get(rule, {})
+            pos = record.get('guard_pos', {})
+            count = pos.get('count')
+            if record.get('bank') != 'OrientTrunk' or type(count) is not int or count < 1:
+                failures.append(f'{rule}: missing held-out router positives')
+                continue
+            measured[rule] = {key: pos.get(key) for key in ('count', 'gate_min', 'bf16_all_columns_gate_min')}
+            for key in ('gate_min', 'bf16_all_columns_gate_min'):
+                value = pos.get(key)
+                if type(value) not in (int, float) or not math.isfinite(value) or value < limit:
+                    failures.append(f'{rule}: held-out router {key}={value} must be >= {limit}')
+    return dict(scope='fit-world core evaluated on guard-world positives', required_min=limit, rules=measured), failures
+
+
+def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obligations=(), core_cv=None):
     expected = sum(entry['slot_hi'] - entry['slot_lo'] for layers in manifest['banks'].values()
                    for entries in layers.values() for entry in entries)
     aux = [m['bg_max_act'] for m in coaxial.values() if isinstance(m, dict) and 'bg_max_act' in m]
@@ -368,7 +393,9 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
         leak = machines['machine2'].get('off_target_read_act_max')
         if type(leak) not in (int, float) or not 0 <= leak < .02:
             failures.append('Machine2 off-target Read activation missing, nonfinite or outside [0, 0.02)')
-    return dict(status='failed' if failures else 'passed', failures=failures,
+    router, router_failures = _held_out_router_rail(plan or {}, obligations, core_cv or {})
+    failures.extend(router_failures)
+    return dict(status='failed' if failures else 'passed', failures=failures, held_out_router=router,
                 aux_bg_max=max(aux, default=None), max_compiled_interior_act=interior,
                 min_eyelid_cos=None, off_target_boundary_grazing_count=sum(grazing.values()) if machines else None,
                 grazing_by_machine=grazing, expected_columns=expected,

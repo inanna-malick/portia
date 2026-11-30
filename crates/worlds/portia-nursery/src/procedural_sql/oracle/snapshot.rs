@@ -259,15 +259,20 @@ fn multiset_diff(left: &[Vec<SqlScalar>], right: &[Vec<SqlScalar>]) -> Vec<Vec<S
 }
 
 impl crate::procedural_sql::WorldIdentifierInventory {
-    /// Read physical names and text values, including columns projected by SQLite views.
-    pub fn extend_from_sqlite(&mut self, db: &SqlxMultiDbBackend) -> Result<()> {
+    /// Read names and text values from SQLite tables and views. Return the exact number
+    /// of base-table rows scanned, excluding projections of rows by views.
+    pub fn extend_from_sqlite(&mut self, db: &SqlxMultiDbBackend) -> Result<usize> {
         let pool = sqlite_pool(db)?;
-        let relations: Vec<String> = db.block_on(sqlx::query_scalar(
-            "SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        let relations: Vec<(String, String)> = db.block_on(sqlx::query_as(
+            "SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetch_all(pool))?;
-        for name in relations {
+        let mut base_rows = 0;
+        for (name, kind) in relations {
             self.tables_lower.insert(name.to_ascii_lowercase());
             let relation = query_sqlite_relation(db, &format!("SELECT * FROM {}", crate::procedural_sql::qi(&name)))?;
+            if kind == "table" {
+                base_rows += relation.rows.len();
+            }
             self.columns_lower.extend(relation.columns.iter().map(|name| name.to_ascii_lowercase()));
             let temporal_columns: Vec<String> = db.block_on(sqlx::query_scalar(
                 "SELECT name FROM pragma_table_xinfo(?) WHERE upper(trim(type)) IN ('DATE','DATETIME','TIME','TIMESTAMP')"
@@ -294,7 +299,7 @@ impl crate::procedural_sql::WorldIdentifierInventory {
                 }
             }
         }
-        Ok(())
+        Ok(base_rows)
     }
 
     /// Union the materialized identifiers and text values of all SQLite files in a corpus.

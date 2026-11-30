@@ -330,11 +330,10 @@ pub fn build_three_act_eval_portfolio(
 
 /// Build a `1:1` twinned `(human_portfolio, subagent_portfolio)` evaluation pair over the exact
 /// same underlying `HeldOutEval` worlds, scenario trees, task kinds, and shadow-SQLite oracles.
-#[must_use]
 pub fn build_twinned_eval_portfolio(
     seed: u64,
     blind_schema: bool,
-) -> (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>) {
+) -> anyhow::Result<(Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>)> {
     let vis = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
     let mut human = build_three_act_eval_portfolio_for_channel(
         InteractionChannel::HumanColleague,
@@ -343,14 +342,14 @@ pub fn build_twinned_eval_portfolio(
     );
     for tree in &mut human {
         if tree.nodes.iter().any(|node| node.task_kind.is_chitchat()) {
-            tree.nodes = tree.twin_nodes(InteractionChannel::HumanColleague);
+            tree.nodes = tree.twin_nodes(InteractionChannel::HumanColleague)?;
         }
     }
     let subagent = human
         .iter()
         .map(ScenarioBranchTree::project_subagent_twin)
-        .collect();
-    (human, subagent)
+        .collect::<anyhow::Result<_>>()?;
+    Ok((human, subagent))
 }
 
 /// Build the full 216-node, six-family held-out evaluation portfolio under `channel`.
@@ -374,8 +373,19 @@ impl BranchTreeConfig {
             WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
         };
         let mut tree = sampled_tree(self.channel, purpose, self.seed, self.episode_index, self.scale_band);
-        tree.nodes.retain(|node| node.depth() < self.max_depth.max(1));
-        tree.nodes.truncate(self.max_total_nodes.max(1));
+        let mut new_indices = vec![None; tree.nodes.len()];
+        let mut retained = 0usize;
+        tree.nodes.retain_mut(|node| {
+            if node.depth() >= self.max_depth.max(1) || retained >= self.max_total_nodes.max(1) {
+                return false;
+            }
+            new_indices[node.node_id()] = Some(retained);
+            node.coord.node_id = retained;
+            node.coord.parent_node_id = node.coord.parent_node_id.map(|id|
+                new_indices[id].expect("the world tree's parent precedes its children"));
+            retained += 1;
+            true
+        });
         tree.max_depth = tree.nodes.iter().map(|node| node.depth() + 1).max().unwrap_or(1);
         tree
     }

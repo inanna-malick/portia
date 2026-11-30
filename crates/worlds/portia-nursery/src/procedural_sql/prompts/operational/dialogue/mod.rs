@@ -9,6 +9,7 @@ use crate::procedural_sql::{
 use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, SessionInterruptReply};
 mod clarification;
+mod controls;
 mod replies;
 
 pub(super) struct Clarification {
@@ -26,11 +27,26 @@ pub fn apply_operational_node_overlay(
     lang: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
 ) -> Result<()> {
+    if node
+        .scenario
+        .as_ref()
+        .is_some_and(|turn| turn.calibration_exercise.is_some())
+    {
+        // The compiler authored this surface for a distinct training rule.
+        return Ok(());
+    }
     let lang = if channel.is_subagent() {
         ScenarioLanguage::English
     } else {
         lang
     };
+    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
+        world.operational().map(|m| m.purpose)
+    {
+        if controls::apply(world, node, control, channel, lang, flavor)? {
+            return Ok(());
+        }
+    }
     let prompt = render_operational_request(world, node, channel, lang, flavor)
         .context("operational prompt overlay requires a matching story and physical world")?;
     let model = world.operational().context("operational world missing")?;
@@ -49,7 +65,13 @@ pub fn apply_operational_node_overlay(
         for language in ScenarioLanguage::ALL {
             let version = clarification::render(model, turn, language)?;
             accepted.insert(version.question);
-            accepted.insert(version.paraphrase);
+            if turn
+                .ask_grounding
+                .as_ref()
+                .is_some_and(|rule| rule.required_citations.is_empty())
+            {
+                accepted.insert(version.paraphrase);
+            }
         }
     }
     let question = clarify.as_ref().map(|c| c.question.as_str());
