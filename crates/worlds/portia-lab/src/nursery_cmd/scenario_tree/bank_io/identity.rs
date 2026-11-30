@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BankTreeInventory {
     pub episode_index: usize,
     pub domain_slug: String,
-    pub domain_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_index: Option<usize>,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -35,6 +36,23 @@ fn canonical_digest(value: &mut Value) -> Result<String> {
 }
 
 impl NurseryScenarioBankJson {
+    pub(in crate::nursery_cmd::scenario_tree) fn verify_distinct_worlds(
+        &self,
+        checked: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        for tree in &self.trees {
+            if let Some(world) = tree.world.operational() {
+                // The complete physical world recipe includes partition, seed, and projection choices.
+                if checked.insert(serde_json::to_vec(world)?) {
+                    tree.world.verify_witnesses().with_context(|| {
+                        format!("verifying physical witnesses for tree {}", tree.tree_id)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn materialized_value(&self) -> Result<Value> {
         // Invoke the derived material-only serializer. The public Serialize impl
         // adds publication metadata after hashing these fields.
@@ -67,7 +85,7 @@ impl NurseryScenarioBankJson {
                 tree.tree_id
             );
             ensure!(
-                tree.world.spec.partition == self.partition
+                tree.world.partition() == self.partition
                     && tree.channel == self.channel
                     && tree
                         .nodes
@@ -99,8 +117,11 @@ impl NurseryScenarioBankJson {
                         tree.tree_id.clone(),
                         BankTreeInventory {
                             episode_index: tree.episode_index,
-                            domain_slug: tree.world.domain_slug.clone(),
-                            domain_index: tree.world.spec.domain_index,
+                            domain_slug: tree.world.domain_slug().to_owned(),
+                            domain_index: tree
+                                .world
+                                .classic()
+                                .map(|classic| classic.spec.domain_index),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -148,6 +169,8 @@ impl NurseryScenarioBankJson {
 
 impl Serialize for NurseryScenarioBankJson {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::ser::Error::custom)?;
         self.published_document()
             .map_err(serde::ser::Error::custom)?
             .serialize(serializer)
@@ -159,6 +182,8 @@ impl<'de> Deserialize<'de> for NurseryScenarioBankJson {
         let raw = portia_core::exo::tml_v0::deserialize_strict_json_value(deserializer)?;
         let bank = Self::deserialize(&raw).map_err(serde::de::Error::custom)?;
         validate_published_document(raw, &bank).map_err(serde::de::Error::custom)?;
+        bank.verify_distinct_worlds(&mut BTreeSet::new())
+            .map_err(serde::de::Error::custom)?;
         Ok(bank)
     }
 }
@@ -172,7 +197,8 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
         // Reading historical v3 material for a new sweep cannot supply provenance
         // for an old run. The fresh report binds the upgraded material.
         ensure!(
-            metadata.iter().all(|key| !object.contains_key(*key)) && !object.contains_key("materialized_sql_sha256_by_tree"),
+            metadata.iter().all(|key| !object.contains_key(*key))
+                && !object.contains_key("materialized_sql_sha256_by_tree"),
             "bank identity metadata requires the current publication format"
         );
         bank.inventory()?;
@@ -245,9 +271,9 @@ impl ScenarioBankIdentity {
             );
             let material = material_by_id[ep.tree_id.as_str()];
             ensure!(
-                ep.table_count == material.world.spec.table_count
-                    && ep.columns_per_table == material.world.spec.columns_per_table
-                    && ep.schema_trait == material.world.spec.schema_trait_slug(),
+                ep.table_count == material.world.table_count()
+                    && ep.columns_per_table == material.world.columns_per_table()
+                    && ep.schema_trait == material.world.schema_trait_slug(),
                 "mismatched report world {}",
                 ep.tree_id
             );
