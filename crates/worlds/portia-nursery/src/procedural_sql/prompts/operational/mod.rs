@@ -88,7 +88,7 @@ pub fn render_operational_request(
             cohorts::audience(model, turn.beat, lang, &mut anchors)
         }
         DbProjectionOp::Rollup { .. } => governance::rollup(model, turn.beat, lang, &mut anchors),
-        DbProjectionOp::Workspace { .. } => {
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
             governance::workspace(model, turn.beat, lang, &mut anchors)
         }
     };
@@ -105,11 +105,11 @@ pub fn render_operational_request(
     }
     let mut prompt_contract = node.prompt_contract.clone();
     prompt_contract.target_cardinality = match (projection, turn.beat) {
-        (DbProjectionOp::Workspace { .. }, StoryBeat::Complication)
+        (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, StoryBeat::Complication)
         | (DbProjectionOp::Rollup { .. }, StoryBeat::Resolution) => {
             TargetCardinality::AllMatchingRows
         }
-        (DbProjectionOp::Workspace { .. }, StoryBeat::Resolution)
+        (DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. }, StoryBeat::Resolution)
         | (
             DbProjectionOp::Receiving {
                 evidence:

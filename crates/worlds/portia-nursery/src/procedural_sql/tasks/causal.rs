@@ -206,6 +206,7 @@ pub enum CalibrationExercise {
     ChooseRecord,
     RelatedCount,
     FollowupLabel,
+    StatementRecipient,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

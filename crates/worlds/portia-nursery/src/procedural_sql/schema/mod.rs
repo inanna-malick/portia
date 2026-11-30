@@ -28,7 +28,7 @@ mod seed;
 mod spec;
 
 use build::shuffled_ranks;
-pub use causal::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence};
+pub use causal::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, StatementRecipientStorage};
 pub use catalog::{
     AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, TableBlueprint, ViewBlueprint,
     WorldCatalog,

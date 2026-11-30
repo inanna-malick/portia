@@ -83,7 +83,7 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
                 say!(l; "Change only the test flag on the identified deliveries and rerun the original report.", "只修改刚才那些投递的测试标记，再重算原报告。", "Cambia únicamente el indicador de prueba de esas entregas y vuelve a generar el informe original.", "特定した送達のテスト印だけを変え、元の報告を再集計してください。", "Измените только тестовую отметку найденных доставок и заново составьте исходный отчёт.", "Ändere bei den ermittelten Zustellungen nur die Testmarkierung und berechne den ursprünglichen Bericht neu.", "Ne change que le marquage de test des livraisons identifiées et recalcule le rapport initial.", "Ubah hanya penanda uji pada pengiriman yang ditemukan, lalu hitung kembali laporan awal.")
             }
         },
-        DbProjectionOp::Workspace { .. } => match beat {
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => match beat {
             StoryBeat::Opening => {
                 say!(l; "Count the active seat assignments independently of the cached count.", "请另外核算仍有效的席位，不要直接取缓存的数量。", "Cuenta las licencias activas independientemente del número en caché.", "有効な席の割り当て数を、キャッシュとは別に数えてください。", "Посчитайте действующие назначения мест отдельно от числа в кэше.", "Zähle die aktiven Platzzuweisungen unabhängig vom Cache.", "Compte les licences actives indépendamment de la valeur en cache.", "Hitung penetapan lisensi aktif secara terpisah dari angka dalam cache.")
             }

@@ -301,3 +301,46 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         }
     }
 }
+
+/// Record the ordinary generated roots through the capture driver. The test transport
+/// supplies deterministic model output while SQLite, tokenization and bank recording are live.
+#[test]
+fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -> anyhow::Result<()> {
+    use portia_nursery::procedural_sql::tree::calibration_schema_disclosure_pair;
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!("Skipping offline schema-fork BPE test: no cached Qwen tokenizer");
+        return Ok(());
+    };
+    let tokenizer_path = snapshot.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&tokenizer_path)?;
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &tokenizer_path, tokenizer.tok_env().tok_trie().vocab_size());
+    let channel = InteractionChannel::HumanColleague;
+    let seed = 811;
+    let trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
+    let config = OracleCaptureHarvestConfig {
+        episodes: 2, seed, channel, checkpoint_dir: Some(checkpoint), jobs: 1,
+        load_bank_trees: Some(trees.to_vec()), target_layer: Some(22), max_plan_tokens: 16,
+        ..Default::default()
+    };
+    let output = dir.path().join("capture.json");
+    let receipt = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _|
+        Ok(StdioQwenWorkerClient::spawn_shell(&worker)?))?;
+    let capture: Value = serde_json::from_slice(&fs::read(output)?)?;
+    let pairs = &capture["sibling_pairs"];
+    assert_eq!(receipt.verified_observation_pairs, 1, "{}", pairs["rejected"]);
+    assert_eq!(pairs["family_coverage"]["schema_disclosure"]["verified"], 1);
+    let fork = &pairs["records"][0];
+    assert_eq!(fork["family"], "schema_disclosure");
+    let arms = &fork["original_arms"];
+    assert_receipted_fork(&tokenizer, fork, arms);
+    let mut rules: Vec<_> = arms.as_array().unwrap().iter().map(|arm| {
+        assert_eq!(arm["target_sql_step"], 1);
+        assert_eq!(arm["entry"], "cold");
+        arm["rule"].as_str().unwrap()
+    }).collect();
+    rules.sort_unstable();
+    assert_eq!(rules, ["R2c_probe_second_table_cold_join", "R3a_read_after_pragma"]);
+    Ok(())
+}

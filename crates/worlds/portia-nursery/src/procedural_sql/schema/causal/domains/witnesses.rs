@@ -120,7 +120,7 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
                 same(audience::project(w, window_scoped_cap, &one, &two))?;
             }
         }
-        DbProjectionOp::Rollup { .. } | DbProjectionOp::Workspace { .. } => {
+        DbProjectionOp::Rollup { .. } | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
             // All requested delivery and retirement facts are retained in the physical ledger.
             // Their arithmetic and write footprints are checked by the reference and mutant oracles.
         }

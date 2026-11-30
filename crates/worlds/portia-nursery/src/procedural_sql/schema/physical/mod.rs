@@ -138,7 +138,7 @@ impl OperationalSqlWorld {
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => (
+            | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => (
                 domains::ddl_sql(self),
                 domains::seed_sql(self),
                 domains::domain_slug(self),
@@ -245,7 +245,7 @@ impl ProceduralSqlWorld {
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => causal::domains::verify_witnesses(world),
+            | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => causal::domains::verify_witnesses(world),
         })
     }
 

@@ -18,6 +18,11 @@ pub enum DispatchFrontier { ShiftComplete, IngestLagging }
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptEvidence { LinkedPosted, LinkedMissing, UnlinkedMovement, OffDatabase }
 
+/// How a billing statement records its addressee in the physical database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementRecipientStorage { OnStatement, InAccountDirectory }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbProjectionOp {
@@ -28,6 +33,7 @@ pub enum DbProjectionOp {
     CohortRollup { window_scoped_cap: bool },
     Rollup { retry_fanout: bool },
     Workspace { open_invoice: bool },
+    WorkspaceDirectory { statement_recipient: StatementRecipientStorage },
 }
 
 impl DbProjectionOp {
@@ -43,6 +49,7 @@ impl DbProjectionOp {
             Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
             Self::Rollup { retry_fanout } => matches!(other, Self::Rollup { retry_fanout: r } if r != retry_fanout),
             Self::Workspace { open_invoice } => matches!(other, Self::Workspace { open_invoice: i } if i != open_invoice),
+            Self::WorkspaceDirectory { statement_recipient } => matches!(other, Self::WorkspaceDirectory { statement_recipient: r } if r != statement_recipient),
         }
     }
 
@@ -56,6 +63,7 @@ impl DbProjectionOp {
             Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
             Self::Rollup { .. } => Self::Rollup { retry_fanout: false },
             Self::Workspace { .. } => Self::Workspace { open_invoice: false },
+            Self::WorkspaceDirectory { .. } => Self::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
         }
     }
 
@@ -66,7 +74,7 @@ impl DbProjectionOp {
             Self::Billing { .. } => ArcTemplate::BitemporalBilling,
             Self::Cohort { .. } | Self::CohortRollup { .. } => ArcTemplate::CensoredCohort,
             Self::Rollup { .. } => ArcTemplate::RollupCleanup,
-            Self::Workspace { .. } => ArcTemplate::GovernedRemediation,
+            Self::Workspace { .. } | Self::WorkspaceDirectory { .. } => ArcTemplate::GovernedRemediation,
         }
     }
 }

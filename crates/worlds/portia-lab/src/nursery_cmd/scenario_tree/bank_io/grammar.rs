@@ -94,6 +94,9 @@ mod tests {
         ] {
             projections.push(DbProjectionOp::Receiving { evidence });
         }
+        use portia_nursery::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
+        projections.extend([OnStatement, InAccountDirectory]
+            .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient }));
         for axis in [false, true] {
             projections.extend([
                 DbProjectionOp::Billing {
@@ -114,8 +117,11 @@ mod tests {
             .transpose()?;
         let mut failures = Vec::new();
         for projection in projections {
+            let partition = if matches!(projection, DbProjectionOp::WorkspaceDirectory { .. }) {
+                WorldPartition::CalibrationTrain
+            } else { WorldPartition::HeldOutEval };
             let world = ProceduralSqlWorld::try_from_causal(
-                WorldPartition::HeldOutEval,
+                partition,
                 77,
                 CausalWorldState {
                     projection,
@@ -128,6 +134,11 @@ mod tests {
                 verifier.tokenizer = tokenizer.clone();
             }
             for node in &tree.nodes {
+                if partition == WorldPartition::CalibrationTrain
+                    && !node.scenario.as_ref().is_some_and(|turn| turn.calibration_exercise ==
+                        Some(portia_nursery::procedural_sql::CalibrationExercise::StatementRecipient)) {
+                    continue;
+                }
                 replay_lineage_checking_target_steps(
                     &tree,
                     node.node_id(),

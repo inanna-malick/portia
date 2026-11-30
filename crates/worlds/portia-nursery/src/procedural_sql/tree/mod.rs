@@ -10,7 +10,7 @@ pub mod calibration;
 mod calibration_warm;
 mod operational;
 mod portfolio;
-pub use operational::{calibration_observation_pair, operational_tree, try_operational_tree};
+pub use operational::{calibration_observation_pair, calibration_schema_disclosure_pair, operational_tree, try_operational_tree};
 pub(crate) use operational::operational_plan;
 
 pub use calibration::{
@@ -223,6 +223,7 @@ impl ScenarioBranchNode {
                         | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
                         | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
                         | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
+                        (Exercise::StatementRecipient, NodeOracleSpec::ReadQuery { .. }) => matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::WorkspaceDirectory { .. })),
                         (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
                         _ => false,
                     }, "node {id} training exercise and physical oracle disagree");

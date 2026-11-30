@@ -205,6 +205,30 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
     Ok(tree)
 }
 
+/// Materialize each intervention from the same physical seed while retaining distinct episode IDs.
+pub(super) fn calibration_pair_for_projections(
+    channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
+    projections: [DbProjectionOp; 2],
+) -> Result<[ScenarioBranchTree; 2]> {
+    let second = first.checked_add(1).context("calibration pair episode index overflow")?;
+    let tree = |episode, projection| {
+        let state = CausalWorldState { projection, operational_rows };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+        try_operational_tree(world, channel, episode)
+    };
+    Ok([tree(first, projections[0])?, tree(second, projections[1])?])
+}
+
+/// Two forms of the same licensing statement: one records the issued name, the other its directory key.
+pub fn calibration_schema_disclosure_pair(
+    channel: InteractionChannel, seed: u64, episode_index: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 2]> {
+    use crate::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
+    let projections = [OnStatement, InAccountDirectory]
+        .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient });
+    calibration_pair_for_projections(channel, seed, episode_index, operational_rows, projections)
+}
+
 /// Paired calibration trees for the same shift with and without an observed miss.
 pub fn calibration_observation_pair(
     channel: InteractionChannel, seed: u64, episode_index: usize, operational_rows: NonZeroU16,
