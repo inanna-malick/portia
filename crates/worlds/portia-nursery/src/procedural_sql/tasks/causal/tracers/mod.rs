@@ -9,6 +9,8 @@ use portia_sql::SqlScalar;
 
 mod dispatch;
 mod receiving;
+#[cfg(test)]
+mod tests;
 
 pub(crate) struct Turn {
     causal: CausalTurn,
