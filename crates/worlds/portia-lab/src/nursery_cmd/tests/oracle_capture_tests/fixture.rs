@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(in crate::nursery_cmd::tests) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
-    let (d, m, vocab) = (80usize, 32usize, 38_000usize);
+    write_oracle_checkpoint(dir, 38_000);
+}
+
+fn write_oracle_checkpoint(dir: &Path, vocab: usize) {
+    let (d, m) = (80usize, 32usize);
     std::fs::create_dir_all(dir).expect("create synth checkpoint dir");
     let cfg = json!({
         "model_type": "qwen3_5",
@@ -230,23 +234,46 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
         }
     }
 
+    write_worker_command(dir, route_map, payloads, None)
+}
+
+pub(super) fn write_checkpoint_tokenized_worker(dir: &Path, tokenizer: &Path, vocab_size: usize) -> String {
+    write_oracle_checkpoint(dir, vocab_size);
+    std::fs::copy(tokenizer, dir.join("tokenizer.json")).unwrap();
+    write_worker_command(dir, BTreeMap::new(), Default::default(), Some(tokenizer))
+}
+
+fn write_worker_command(
+    dir: &Path,
+    route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)>,
+    payloads: std::collections::BTreeSet<(&str, String)>,
+    tokenizer: Option<&Path>,
+) -> String {
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
     let header_pieces: BTreeMap<_, _> = Mode::ALL.into_iter()
         .flat_map(portia_runtime::canonical_mode_header_tokens_with_pieces).collect();
-    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces)).unwrap()).unwrap();
+    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("python3 {:?} {:?}", py_path, map_path)
 }
 
-const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import hashlib, json, sys
+const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
 
-ROUTE_MAP, payloads, header_pieces = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+ROUTE_MAP, payloads, header_pieces, tokenizer_path = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 payload_indices = {tuple(key): index for index, key in enumerate(payloads)}
 pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
 pieces.update({198: b"\n", 201: b" Extra sentence."})
 byte_base = 37000
 pieces.update({byte_base + byte: bytes([byte]) for byte in range(256)})
+tokenizer = None
+if tokenizer_path:
+    from llguidance import LLTokenizer
+    with open(tokenizer_path, encoding="utf-8") as f:
+        tokenizer = LLTokenizer(f.read())
+def token_bytes(tid):
+    return tokenizer.decode_bytes([tid]) if tokenizer else pieces[tid]
+
 payload_ids = [tid for tid in range(1000, byte_base) if tid not in pieces]
 D = 80
 RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27]
@@ -281,7 +308,7 @@ def payload_layer_state(idx):
     pre[74], res[75] = 2.0, 8.0
     return {"pre_mlp": pre, "residual": res}
 
-kv_slots = {"default": ""}
+kv_slots = {"default": b""}
 active_slot = "default"
 cur_mode, cur_write_dim, router_bg_step, plan_step = "READ", 76, 0, 0
 lit_queue, cur_next_idx, cur_next_top = [], 60, [200]
@@ -303,7 +330,7 @@ for raw_line in sys.stdin:
         if existed:
             kv_slots[dst_id] = kv_slots[src_id]
         else:
-            kv_slots[dst_id] = ""
+            kv_slots[dst_id] = b""
         resp = {"status": "kv_slot_cloned", "src_kv_slot": src_id, "dst_kv_slot": dst_id, "existed": existed}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
@@ -317,29 +344,31 @@ for raw_line in sys.stdin:
         continue
     active_slot = norm_slot(req.get("kv_slot"))
     if active_slot not in kv_slots:
-        kv_slots[active_slot] = ""
+        kv_slots[active_slot] = b""
     if op == "reset_session":
-        kv_slots[active_slot] = ""
+        kv_slots[active_slot] = b""
         router_bg_step, plan_step, lit_queue = 0, 0, []
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "prefill":
         if req.get("reset_kv"):
-            kv_slots[active_slot] = ""
+            kv_slots[active_slot] = b""
         txt = req.get("text", "")
         if req.get("token_batches"):
             tids = [tid for batch in req["token_batches"] for tid in batch]
-            txt = b"".join(pieces[tid] for tid in tids).decode()
+            txt = b"".join(token_bytes(tid) for tid in tids).decode()
         else:
-            tids = [byte_base + byte for byte in txt.encode()]
-        kv_slots[active_slot] += txt
-        session_text = kv_slots[active_slot]
+            tids = tokenizer.tokenize_str(txt, parse_special=True) if tokenizer else [byte_base + byte for byte in txt.encode()]
+        kv_slots[active_slot] += txt.encode()
+        session_text = kv_slots[active_slot].decode()
         cap_layers = req.get("capture_layers") or []
         captured, top_ids = {}, []
         if cap_layers:
             lk = str(cap_layers[0])
             if session_text.endswith(OPEN_CURSOR):
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
-                rule_indices, cur_write_dim = ROUTE_MAP[norm_key]
+                rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
+                if tokenizer:
+                    top_ids = [18104]  # A fixed unmasked READ prediction supplies a reproducible routing mismatch.
                 digest = hashlib.sha256(session_text.encode("utf-8")).digest()
                 pre, res = [0.0] * D, [0.0] * D
                 for idx in rule_indices:
@@ -361,7 +390,13 @@ for raw_line in sys.stdin:
     elif op == "sample_token":
         phase = req.get("phase")
         if phase == "PlanBody":
-            if plan_step == 0:
+            if tokenizer:
+                text = [" Check", ".", "\n"][min(plan_step, 2)]
+                tid, = tokenizer.tokenize_str(text, parse_special=True)
+                plan_step += 1
+                cur_next_idx, cur_next_top = 66, [tid]
+                resp = {"status": "sampled_token", "token_id": tid, "token_piece": text, "token_ids": [tid], "top_token_ids": [tid]}
+            elif plan_step == 0:
                 plan_step, cur_next_idx, cur_next_top = 1, 66, [201]
                 tid, piece = 310 + MODES.index(cur_mode), f" Execute on-policy {cur_mode} step."
                 pieces[tid] = piece.encode()
@@ -374,7 +409,12 @@ for raw_line in sys.stdin:
             if gspec and gspec.get("kind") == "literal_set":
                 target = gspec["spec"][0]
                 mode_idx = MODES.index(cur_mode)
-                if target.startswith("\n</"):
+                if tokenizer:
+                    decoder = codecs.getincrementaldecoder("utf-8")()
+                    lit_queue = [(tid, decoder.decode(token_bytes(tid)), 28 + mode_idx, [200])
+                                 for tid in tokenizer.tokenize_str(target, parse_special=True)]
+                    assert not decoder.decode(b"", final=True)
+                elif target.startswith("\n</"):
                     lit_queue = [(210 + mode_idx, "\n", 41 + mode_idx, [200]), (300 + mode_idx, target[1:], 60, [200])]
                 elif cur_mode == "WRITE" and len(target) > 7:
                     up = target.lstrip().upper()
@@ -393,18 +433,19 @@ for raw_line in sys.stdin:
                         lit_queue = [(217, target[:6], 49, comp), (218, rest_sel[:sp_end], 69, [200]), (101, rest_sel[sp_end:], 28 + mode_idx, [200])]
                 else:
                     lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
-                if not target.startswith("\n</"):
+                if not tokenizer and not target.startswith("\n</"):
                     base = 4 * payload_indices[cur_mode, target]
                     lit_queue = [(tid if tid in (220, 221, 222) else payload_ids[base + pos], piece, dim, top)
                                  for pos, (tid, piece, dim, top) in enumerate(lit_queue)]
             tid, piece, cur_next_idx, cur_next_top = lit_queue.pop(0)
-            assert pieces.setdefault(tid, piece.encode()) == piece.encode()
+            if not tokenizer:
+                assert pieces.setdefault(tid, piece.encode()) == piece.encode()
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [200]}
         else:
             resp = {"status": "error", "message": f"unexpected phase {phase!r}"}
     elif op == "consume_token":
         tid, pen, cap_layers = int(req["token_id"]), req.get("pen"), req.get("capture_layers") or []
-        kv_slots[active_slot] += pieces[tid].decode()
+        kv_slots[active_slot] += token_bytes(tid)
         captured, top_ids = {}, []
         if pen == "RouterPen":
             cur_mode = FIRST_TIDS.get(tid, cur_mode)

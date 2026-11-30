@@ -1,0 +1,230 @@
+//! Exercise both entry points to a real SQLite dispatch observation with the checkpoint BPE.
+use super::fixture::write_checkpoint_tokenized_worker;
+use crate::nursery_cmd::oracle_capture::run_oracle_capture_harvest_with_factory;
+use crate::nursery_cmd::OracleCaptureHarvestConfig;
+use lark_bpe_proptest::TokenizerHarness;
+use portia_compiler::cartridge_compile::{
+    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
+};
+use portia_core::{ObservationWireChunk, RouteTag};
+use portia_nursery::{procedural_sql::tree::calibration_observation_pair, InteractionChannel};
+use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
+use serde_json::Value;
+use std::{collections::BTreeSet, fs, num::NonZeroU16, path::Path};
+
+fn assert_receipted_fork(tokenizer: &TokenizerHarness, fork: &Value, arms: &Value) {
+    let tapes: [Vec<EpisodeWireSpan>; 2] = std::array::from_fn(|arm| {
+        serde_json::from_value(arms[arm]["history_spans"].clone()).unwrap()
+    });
+    let span = fork["first_differing_span"].as_u64().unwrap() as usize;
+    assert_eq!(tapes[0].len(), span + 1);
+    assert_eq!(tapes[1].len(), span + 1);
+    let trie = tokenizer.tok_env().tok_trie();
+    let mut offset = 0;
+    for (index, (left, right)) in tapes[0].iter().zip(&tapes[1]).enumerate() {
+        assert_eq!(left.resolved_bank, right.resolved_bank);
+        assert_eq!(left.requested_bank, right.requested_bank);
+        assert_eq!(left.producer_bank, right.producer_bank);
+        assert_eq!(left.pen, right.pen);
+        for wire in [left, right] {
+            assert!(!wire.token_ids.is_empty());
+            assert_eq!(trie.decode(&wire.token_ids), wire.text.as_bytes());
+        }
+        if index < span {
+            assert_eq!(left.text, right.text);
+            assert_eq!(left.token_ids, right.token_ids);
+            offset += left.token_ids.len();
+        }
+    }
+    let [left, right] = tapes.each_ref().map(|tape| &tape[span]);
+    for observation in [left, right] {
+        assert!(matches!(
+            observation.kind,
+            EpisodeSpanKind::ToolObservation {
+                route: RouteTag::ToDatabase,
+                ..
+            }
+        ));
+    }
+    assert_ne!(
+        ObservationWireChunk::extract_tool_response_body(&left.text).unwrap(),
+        ObservationWireChunk::extract_tool_response_body(&right.text).unwrap(),
+    );
+    let first = left
+        .token_ids
+        .iter()
+        .zip(&right.token_ids)
+        .position(|(a, b)| a != b)
+        .unwrap();
+    assert_eq!(fork["token_in_span"], first);
+    assert_eq!(fork["first_differing_token"], offset + first);
+    assert_ne!(arms[0]["warrant"], arms[1]["warrant"]);
+    assert_eq!(arms[0]["sql"], arms[1]["sql"]);
+    let target: String = tapes[0][span - 4..span]
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert!(target.contains(arms[0]["sql"].as_str().unwrap()));
+}
+
+fn assert_capture(checkpoint_tokenizer: &TokenizerHarness, path: &Path) {
+    let capture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(capture["status"], "diagnostic_activations");
+    let sidecar = path
+        .parent()
+        .unwrap()
+        .join(capture["activations_safetensors"].as_str().unwrap());
+    let matrices = portia_compiler::read_activation_sidecar(&sidecar).unwrap();
+    let pairs = &capture["sibling_pairs"];
+    let records = pairs["records"].as_array().unwrap();
+    assert_eq!(
+        records.len(),
+        2,
+        "attempted {}, unmatched {}",
+        pairs["attempted_pairs"],
+        pairs["unmatched_families"]
+    );
+    assert_eq!(pairs["world_ids"].as_array().unwrap().len(), records.len());
+    assert_eq!(
+        pairs["router_rows"].as_array().unwrap().len(),
+        records.len()
+    );
+    let labels = capture["oracle_decisions"].as_array().unwrap();
+    let mut entries = BTreeSet::new();
+    for (index, pair) in records.iter().enumerate() {
+        let arms = &pair["original_arms"];
+        assert_receipted_fork(checkpoint_tokenizer, pair, arms);
+        assert_ne!(pair["trajectories"][0], pair["trajectories"][1]);
+        let entry = arms[0]["entry"].as_str().unwrap();
+        entries.insert(entry);
+        assert_eq!(arms[0]["entry"], arms[1]["entry"]);
+        assert_ne!(arms[0]["episode_index"], arms[1]["episode_index"]);
+        assert_eq!(arms[0]["node_id"], if entry == "warm" { 1 } else { 3 });
+        let shrunk = &pair["shrunk"];
+        assert_receipted_fork(checkpoint_tokenizer, &shrunk["fork"], &shrunk["arms"]);
+        assert_eq!(
+            shrunk["arms"][0]["state"]["operational_rows"],
+            shrunk["arms"][1]["state"]["operational_rows"]
+        );
+        assert!(
+            shrunk["arms"][0]["state"]["operational_rows"]
+                .as_u64()
+                .unwrap()
+                < shrunk["original_operational_rows"].as_u64().unwrap()
+        );
+        eprintln!(
+            "dispatch {:?}, {entry}, reference SQL step {}, first different token {}, SQL rows {} -> {}",
+            shrunk["channel"], arms[0]["target_sql_step"], pair["first_differing_token"],
+            shrunk["original_operational_rows"], shrunk["arms"][0]["state"]["operational_rows"]
+        );
+        let mut agreements = BTreeSet::new();
+        for (arm, sign) in ["pos", "neg"].into_iter().enumerate() {
+            let row = pairs["router_rows"][index][arm].as_u64().unwrap() as usize;
+            let decision = labels
+                .iter()
+                .find(|label| label["router_row"] == row)
+                .unwrap();
+            let world = &pairs["world_ids"][index];
+            assert_eq!(decision["world_id"], *world);
+            assert_eq!(shrunk["world_id"], *world);
+            assert_eq!(shrunk["episode_indices"][arm], arms[arm]["episode_index"]);
+            assert_eq!(arms[arm]["world_id"], *world);
+            assert_eq!(capture["row_trajectory_ids"][row], *world);
+            assert_eq!(decision["entry"], entry);
+            assert_eq!(decision["trajectory_id"], pair["trajectories"][arm]);
+            assert_eq!(decision["trajectory_id"], arms[arm]["trajectory_id"]);
+            assert_eq!(decision["rule"], arms[arm]["rule"]);
+            assert_eq!(decision["warranted"], true);
+            assert_eq!(decision["raw_top_token_ids"][0], 18104);
+            let agrees = decision["model_agrees"].as_bool().unwrap();
+            assert_eq!(agrees, arms[arm]["warrant"][0] == "Read");
+            assert_eq!(shrunk["arms"][arm]["original_failure_reproduced"], !agrees);
+            agreements.insert(agrees);
+            let lanes = &matrices[&format!("sibling_pairs.post_{sign}_mean.22")];
+            assert_eq!(lanes.len(), records.len());
+            assert_eq!(lanes[index], matrices["activations.22"][row]);
+        }
+        assert_eq!(agreements, BTreeSet::from([false, true]));
+    }
+    assert_eq!(entries, BTreeSet::from(["cold", "warm"]));
+    let err = compile_cartridge_with_plan_validator(
+        path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &path.with_extension("cartridge.json"),
+        portia_sql::recipes::validate_sql_plan,
+    )
+    .expect_err("a targeted dispatch capture cannot compile as a complete production cartridge");
+    assert!(
+        err.to_string()
+            .contains("targeted diagnostic capture lacks"),
+        "{err}"
+    );
+}
+
+#[test]
+fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_bpe() {
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!(
+            "Skipping dispatch checkpoint BPE replay because the tokenizer is unavailable offline."
+        );
+        return;
+    };
+    let tokenizer_path = snapshot.join("tokenizer.json");
+    if !tokenizer_path.is_file() {
+        eprintln!(
+            "Skipping dispatch checkpoint BPE replay because {} is missing.",
+            tokenizer_path.display()
+        );
+        return;
+    }
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&tokenizer_path).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let checkpoint = temp.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(
+        &checkpoint,
+        &tokenizer_path,
+        tokenizer.tok_env().tok_trie().vocab_size(),
+    );
+    let seed = 5851;
+    for (channel, slug) in [
+        (InteractionChannel::HumanColleague, "human"),
+        (InteractionChannel::SubagentIpc, "ipc"),
+    ] {
+        let trees =
+            calibration_observation_pair(channel, seed, 0, NonZeroU16::new(150).unwrap()).unwrap();
+        let mut previous = None;
+        for jobs in [1, 2] {
+            let dir = temp.path().join(slug).join(jobs.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("capture.json");
+            let config = OracleCaptureHarvestConfig {
+                episodes: trees.len(),
+                seed,
+                channel,
+                load_bank_trees: Some(trees.to_vec()),
+                checkpoint_dir: Some(checkpoint.clone()),
+                jobs,
+                shrink_failures: true,
+                target_layer: Some(22),
+                max_plan_tokens: 16,
+                ..OracleCaptureHarvestConfig::default()
+            };
+            let worker = worker.clone();
+            let receipt = run_oracle_capture_harvest_with_factory(&config, &path, move |_, _| {
+                Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
+            })
+            .unwrap_or_else(|err| panic!("dispatch {channel:?} jobs={jobs}: {err:#}"));
+            assert_eq!(receipt.verified_observation_pairs, 2, "{receipt:?}");
+            assert_capture(&tokenizer, &path);
+            let bytes = [
+                fs::read(&path).unwrap(),
+                fs::read(dir.join("capture.json.activations.safetensors")).unwrap(),
+            ];
+            if let Some(prior) = previous {
+                assert!(bytes == prior, "capture JSON or packed tensors diverged between jobs=1 and jobs=2 for {channel:?}");
+            }
+            previous = Some(bytes);
+        }
+    }
+}
