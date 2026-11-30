@@ -145,7 +145,7 @@ fn sakila(case: Case, beat: StoryBeat) -> Commission {
                     let group=[("title",SqlScalar::Text(title.to_owned())),("length",SqlScalar::Int(minutes)),("rental_duration",SqlScalar::Int(days))].map(|(column,value)| AskObservedFact{table:"film".into(),column:column.into(),value});
                     let q=format!("For {title}, do you mean running time in minutes or the rental period in days?");
                     c.clarification=Some((fields,q,"I mean playback time. Give the running time in minutes.".into(),
-                        AskGrounding{same_row_facts:vec![group.to_vec()],question_topics:vec!["running time".into(),"rental period".into()], otherwise_reply:Some("I'm asking about a duration. Which two figures does the desk card show?".into()),..Default::default()}));
+                        AskGrounding{same_row_facts:vec![group.to_vec()],question_topics:vec!["running time in minutes or".into(),"running time or".into(),"minutes or days".into(),"playback length or".into(),"checkout period or".into()], otherwise_reply:Some("I'm asking about a duration. Which two figures does the desk card show?".into()),..Default::default()}));
                     c
                 }
                 StoryBeat::Resolution => Commission::read(format!("Now find up to three other {rating} films with at least {minutes} minutes of running time. Exclude {title}, list title and minutes, shortest first, then by film ID."),
