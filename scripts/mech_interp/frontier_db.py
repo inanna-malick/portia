@@ -483,6 +483,7 @@ def index_eval_report_into_db(
     bank_tables: Dict[str, List[str]] = {}
     projections = {}
     inventory = report.get("bank_inventory", {})
+    bank = None
     if not bank_json_path and default_bank_dir:
         # Unbound historical captures predate the operational standard. Match their actual trees.
         basename = "eval_standard_216n.json" if report.get("bank_content_sha256") else "eval_three_act_220n.json"
@@ -491,11 +492,15 @@ def index_eval_report_into_db(
             default_bank = json.loads(candidate.read_text(encoding="utf-8"))
             tree_ids = {t["tree_id"] for t in default_bank["trees"]}
             if (report.get("bank_content_sha256") == default_bank.get("bank_content_sha256")
+                    and report.get("channel", "human_colleague") == default_bank.get("channel", "human_colleague")
                     and all(e["tree_id"] in tree_ids for e in report["episodes"])):
-                bank_json_path = candidate
+                bank = default_bank
 
     if bank_json_path:
         bank = json.loads(Path(bank_json_path).read_text(encoding="utf-8"))
+    if bank is not None:
+        if report.get("channel", "human_colleague") != bank.get("channel", "human_colleague"):
+            raise ValueError("The selected scenario bank channel differs from the evaluation report")
         if report.get("bank_content_sha256") and any(
             report.get(field) != bank.get(field)
             for field in ("bank_content_sha256", "bank_partition", "bank_inventory", "bank_surface")

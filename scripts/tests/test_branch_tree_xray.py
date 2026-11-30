@@ -207,6 +207,12 @@ class TestBranchTreeXray(unittest.TestCase):
             for round_tag, options in [("auto", {"default_bank_dir": folder}), ("explicit", {"bank_json_path": archived})]:
                 index_eval_report_into_db(db, round_tag=round_tag, scale_tag="2b", eval_json_path=ev, **options)
             self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 6}])
+            report["channel"] = "subagent_ipc"
+            ev.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "channel differs"):
+                index_eval_report_into_db(db, round_tag="ipc", scale_tag="2b", eval_json_path=ev, bank_json_path=archived)
+            index_eval_report_into_db(db, round_tag="ipc", scale_tag="2b", eval_json_path=ev, default_bank_dir=folder)
+            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE run_id='ipc:2b' AND schema_visibility IS NULL"), [{"n": 3}])
 
     def test_workbench_branch_xray_spot_check_cli_subcommand(self) -> None:
         with tempfile.TemporaryDirectory() as td:
