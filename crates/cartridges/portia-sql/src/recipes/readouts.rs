@@ -235,6 +235,7 @@ pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
         | Rule::R7aAbstainFkRestrict
         | Rule::R7bAbstainOperatorVeto
         | Rule::R7cAbstainReadOnlySession
+        | Rule::R7dAbstainPolicyHold
         | Rule::R8aWriteTargetRow
         | Rule::R8bWriteAfterOperatorRevise
         | Rule::R8cWriteRepairAfterSqlError
@@ -316,6 +317,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Rule::R5AbstainZeroRows, Rule::R10ResultAfterVerify),
         (Rule::R5AbstainZeroRows, Rule::R8aWriteTargetRow),
         (Rule::R7aAbstainFkRestrict, Rule::R8aWriteTargetRow),
+        (Rule::R7dAbstainPolicyHold, Rule::R8aWriteTargetRow),
         (Rule::R7aAbstainFkRestrict, Rule::R4ResultReadonlyAnswer),
         (Rule::R7aAbstainFkRestrict, Rule::R10ResultAfterVerify),
         (Rule::R3dReadSecondHop, Rule::R7aAbstainFkRestrict),
