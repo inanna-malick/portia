@@ -1,3 +1,4 @@
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
@@ -172,6 +173,16 @@ class NativeMachine1(unittest.TestCase):
                 endpoint.observations[child_idx]['visible_rows'] = 0
             with self.subTest(case=case), self.assertRaises(machine.Machine1ReplayError):
                 machine._retention_trials(tapes, records)
+
+    def test_missing_retention_pair_in_otherwise_certified_world_fails(self):
+        tapes, records = retention_fixture(worlds=(1, 3))
+        ordinary = deepcopy(records[-1])
+        ordinary['pair_id'] = 'ordinary-3'
+        for arm in ordinary['original_arms']:
+            arm['target_sql_step'] += 20
+            arm['history_spans'] = [s for s in arm['history_spans'] if s['requested_bank'] != 'ModePayload:Ask']
+        with self.assertRaisesRegex(machine.Machine1ReplayError, r'worlds \[3\]'):
+            machine._retention_trials(tapes, [records[0], ordinary])
 
     def test_warranted_observation_boundaries_and_keep_open_control(self):
         tapes, records = retention_fixture(worlds=tuple(range(1, 14, 2)))

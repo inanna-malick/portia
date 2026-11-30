@@ -919,7 +919,7 @@ def _retention_trials(tapes, verified_pairs):
     """Join the independently verified Result fork endpoints to their measured ambiguity ancestor."""
     steps = {(t.decision['trajectory_id'], t.decision['reference_step']): t for t in tapes}
     rows = {t.decision['router_row']: t for t in tapes}
-    trials, coverage = {}, {}
+    trials, coverage, eligible_worlds = {}, {}, set()
     for record in verified_pairs:
         if record['family'] != 'result_presence':
             continue
@@ -929,6 +929,7 @@ def _retention_trials(tapes, verified_pairs):
         world = arms[0]['world_id']
         if world % 2 == 0:
             continue
+        eligible_worlds.add(world)
         parents = [steps.get((a['trajectory_id'], a['target_sql_step'] - 1)) for a in arms]
         # The certified arms carry their original requested banks independently of the
         # selected decision tapes. A missing R6 decision must not erase a nominated trial.
@@ -990,6 +991,9 @@ def _retention_trials(tapes, verified_pairs):
             counts[label] += 1
     if not trials:
         raise Machine1ReplayError('Machine1 found no verified held-out R6 → one/zero Result fork')
+    missing = eligible_worlds.difference(map(int, coverage))
+    if missing:
+        raise Machine1ReplayError(f'Machine1 missing paired R6 retention in certified Result fork worlds {sorted(missing)}')
     return trials, coverage
 
 
