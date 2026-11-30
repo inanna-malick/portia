@@ -254,18 +254,32 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
         # 3. End-to-end `compile_fisher_cartridge_from_captures` across OrientTrunk, ModePlan (step0 ledge,
         # step0 obligation diode, period closer, readonly_plan_step0_diode), and ModePayload (Result diode + Read diode):
         # Set `anti_echo_nullspace: False` first to verify exact unembedding `s = w` vs `1 + w` readout directions!
-        n_rows = 28
+        # Historical harvester layout: each turn begins with a supervised router
+        # decision, then its router background, plan tokens and payload tokens.
+        row_banks = []
+
+        def append_turn(mode: str, plan_size: int, payload_size: int) -> tuple[int, range, range]:
+            decision = len(row_banks)
+            row_banks.extend(["OrientTrunk"] * 2)
+            plan_rows = range(len(row_banks), len(row_banks) + plan_size)
+            row_banks.extend([f"ModePlan:{mode}"] * plan_size)
+            payload_rows = range(len(row_banks), len(row_banks) + payload_size)
+            row_banks.extend([f"ModePayload:{mode}"] * payload_size)
+            return decision, plan_rows, payload_rows
+
+        probe, _, _ = append_turn("Probe", 3, 3)
+        read, read_plan, read_payload = append_turn("Read", 4, 4)
+        readonly, readonly_plan, readonly_payload = append_turn("Result", 4, 8)
+        verified, verified_plan, verified_payload = append_turn("Result", 3, 8)
+        router_turns = [
+            ("R1_probe_catalog_initial", "Probe", probe),
+            ("R3a_read_after_pragma", "Read", read),
+            ("R4_result_readonly_answer", "Result", readonly),
+            ("R10_result_after_verify", "Result", verified),
+        ]
+        n_rows = len(row_banks)
         x_mat = rng.normal(0.0, 1.0, size=(n_rows, d)).round(5).tolist()
         r_mat = (rng.normal(0.0, 0.02, size=(n_rows, d))).round(5).tolist()  # tiny residual norm so `rms_norm_eps` matters!
-        row_banks = (
-            ["OrientTrunk"] * 4          # 0..3: R1, R4, bg, bg
-            + ["OrientTrunk"]            # 4: R4 episode 1 start
-            + ["ModePlan:Result"] * 4    # 5..8: R4 ModePlan:Result
-            + ["ModePayload:Result"] * 8 # 9..16: non-empty R4 ModePayload:Result (pos=2 at row 11)
-            + ["ModePlan:Result"] * 3    # 17..19: R10 ModePlan:Result
-            + ["ModePayload:Result"] * 8 # 20..27: empty R10 ModePayload:Result (pos=2 at row 22)
-        )
-        assert len(row_banks) == n_rows
 
         def _make_bundle(fam: str, *, use_anti_echo: bool = False, eps_val: float = 1e-6) -> dict:
             ae_wg = rng.normal(0.0, 1.0, size=(8, d)).round(5).tolist()
@@ -294,7 +308,7 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 },
                 "step_zero_induction_ledges": [
                     {
-                        "name": "ledge_plan_res",
+                        "name": "ledge_plan_probe",
                         "bank_name": "ModePlan:Probe",
                         "preceding_bank_name": "OrientTrunk",
                         "promote_token_id": 5369,
@@ -338,8 +352,8 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "residuals": {"1": r_mat},
                 "row_trajectory_ids": [0] * n_rows,
                 "capture_row_banks": row_banks,
-                "nonempty_result_pos2_indices": [11],
-                "empty_result_pos2_indices": [22],
+                "nonempty_result_pos2_indices": [readonly_payload[2]],
+                "empty_result_pos2_indices": [verified_payload[2]],
                 "lowered_circuit_plan": plan,
                 "compiler_weight_geometry": {
                     "norm_weight": norm_w,
@@ -353,38 +367,28 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 },
                 "obligations": [
                     {
-                        "obligation_id": "R1_probe_catalog_initial",
+                        "obligation_id": rule,
                         "bank_name": "OrientTrunk",
-                        "expected_mode": "Probe",
+                        "expected_mode": mode,
                         "layer": 1,
-                        "slot_lo": 32,
-                        "slot_hi": 34,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [1, 4],
-                        "background_prompt_indices": [2, 3],
+                        "slot_lo": 32 + 2 * index,
+                        "slot_hi": 34 + 2 * index,
+                        "positive_prompt_indices": [cursor],
+                        "negative_prompt_indices": [row for _, other, row in router_turns if other != mode],
+                        "background_prompt_indices": [row + 1 for _, _, row in router_turns],
                         "v_target": [],
-                    },
-                    {
-                        "obligation_id": "R4_result_readonly_answer",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Result",
-                        "layer": 1,
-                        "slot_lo": 34,
-                        "slot_hi": 36,
-                        "positive_prompt_indices": [1, 4],
-                        "negative_prompt_indices": [0],
-                        "background_prompt_indices": [2, 3],
-                        "v_target": [],
-                    },
+                    }
+                    for index, (rule, mode, cursor) in enumerate(router_turns)
+                ] + [
                     {
                         "obligation_id": "plan_read_step0_5369",
                         "bank_name": "ModePlan:Read",
                         "expected_mode": "Read",
                         "layer": 1,
-                        "slot_lo": 36,
-                        "slot_hi": 38,
-                        "positive_prompt_indices": [5, 6],
-                        "negative_prompt_indices": [7, 8],
+                        "slot_lo": 40,
+                        "slot_hi": 42,
+                        "positive_prompt_indices": [read_plan[0]],
+                        "negative_prompt_indices": list(read_plan[1:]),
                         "background_prompt_indices": [],
                         "readout_contrast": {
                             "promote_token_ids": [5369],
@@ -397,10 +401,10 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                         "bank_name": "ModePlan:Read",
                         "expected_mode": "Read",
                         "layer": 1,
-                        "slot_lo": 38,
-                        "slot_hi": 40,
-                        "positive_prompt_indices": [8],
-                        "negative_prompt_indices": [6, 7],
+                        "slot_lo": 42,
+                        "slot_hi": 44,
+                        "positive_prompt_indices": [read_plan[-1]],
+                        "negative_prompt_indices": list(read_plan[:-1]),
                         "background_prompt_indices": [],
                         "readout_contrast": {
                             "promote_token_ids": [198],
@@ -413,10 +417,10 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                         "bank_name": "ModePayload:Read",
                         "expected_mode": "Read",
                         "layer": 1,
-                        "slot_lo": 40,
-                        "slot_hi": 42,
-                        "positive_prompt_indices": [9],
-                        "negative_prompt_indices": [10, 12],
+                        "slot_lo": 44,
+                        "slot_hi": 46,
+                        "positive_prompt_indices": [read_payload[0]],
+                        "negative_prompt_indices": list(read_payload[1:]),
                         "background_prompt_indices": [],
                         "readout_contrast": {
                             "promote_token_ids": [24624],
@@ -436,10 +440,16 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
             p_q3.write_text(json.dumps(b_q3), encoding="utf-8")
             p_q35.write_text(json.dumps(b_q35), encoding="utf-8")
 
-            res_q3 = compile_fisher_cartridge_from_captures(p_q3, include_mode_plan=True)
-            res_q35 = compile_fisher_cartridge_from_captures(p_q35, include_mode_plan=True)
+            res_q3 = compile_fisher_cartridge_from_captures(p_q3, include_mode_plan=True, retain_guard_inputs=True)
+            res_q35 = compile_fisher_cartridge_from_captures(p_q35, include_mode_plan=True, retain_guard_inputs=True)
             self.assertEqual(res_q3["manifest"]["header"]["rmsnorm_convention"], "direct_weight")
             self.assertEqual(res_q35["manifest"]["header"]["rmsnorm_convention"], "one_plus_offset")
+            for result in (res_q3, res_q35):
+                negatives = result["guard_inputs"]["neg_indices_by_bank"]
+                self.assertIn(verified_plan[0], negatives["ModePlan:Result"])
+                self.assertNotIn(readonly_plan[0], negatives["ModePlan:Result"])
+                self.assertIn(verified_payload[2], negatives["ModePayload:Result"])
+                self.assertNotIn(readonly_payload[2], negatives["ModePayload:Result"])
 
             # Verify exact `s = w` (not `1 + w`!) readout direction on ModePayload:Read (`:3057`),
             # ModePlan:Read step0 (`:2949`) + period closer (`:2388`), ModePlan:Result (`:2388, :2787`),
@@ -454,7 +464,7 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
             self.assertTrue(torch.allclose(wd_pay_q3, exp_pay_read, atol=1e-5))
             self.assertLess(float(torch.dot(wd_pay_q3, wd_pay_q35).item()), 0.995)
 
-            for bank_check in ("OrientTrunk", "ModePlan:Read", "ModePlan:Result", "ModePayload:Result"):
+            for bank_check in ("OrientTrunk", "ModePlan:Probe", "ModePlan:Read", "ModePlan:Result", "ModePayload:Result"):
                 ents_3 = res_q3["manifest"]["banks"][bank_check]["1"]
                 ents_35 = res_q35["manifest"]["banks"][bank_check]["1"]
                 self.assertEqual(len(ents_3), len(ents_35))
