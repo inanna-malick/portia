@@ -18,6 +18,9 @@ pub(super) fn domain_node(
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
+    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) = world.operational().map(|w| w.purpose) {
+        return causal::controls::node(world, control, beat, coord, session, entering);
+    }
     match world.causal_state().expect("operational world").projection {
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
@@ -92,7 +95,7 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
     } else {
         None
     };
-    if turn.resolution != ResolutionLocus::DbSettled {
+    if turn.resolution != ResolutionLocus::DbSettled || turn.ask_grounding.as_ref().is_some_and(|g| g.known_conflict.is_some()) {
         let question = turn.clarification_question.as_ref().context("unresolved turn lacks a grounded question")?;
         let answer = node.ask_reply.as_ref().context("unresolved turn lacks an operator reply")?;
         let mut ask = h_step(Rule::R6AskAmbiguousCandidates, question.clone());
@@ -153,6 +156,10 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
 fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> Result<ScenarioBranchNode> {
     let mut node = domain_node(world, beat, coord, session, entering);
     hydrate_reference(world, &mut node)?;
+    if !matches!(world.operational().map(|w| w.purpose), Some(crate::procedural_sql::OperationalWorldPurpose::Control(_))) {
+        use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
+        apply_operational_node_overlay(world, &mut node, session.channel, session.actor.language, OperationalPromptFlavor::Plain)?;
+    }
     Ok(node)
 }
 
@@ -161,8 +168,7 @@ pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChann
 }
 
 fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
-    let state = world.causal_state().context("operational tree requires a causal world")?;
-    let arc = state.projection.arc();
+    let arc = world.operational().context("operational tree requires a causal world")?.story_arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
     session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
     let mut entering = NodeWorldState::initial(&world);

@@ -107,6 +107,20 @@ pub fn build_development_eval_portfolio_for_channel(channel: InteractionChannel,
         sampled_tree(channel, OperationalWorldPurpose::Development, seed, episode, None)).collect()
 }
 
+/// The three clarification controls share the same public rates and rows. Only the request
+/// and its intended resolution differ. The topic-switch arc is reported independently.
+pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
+    use crate::procedural_sql::ScenarioControl::*;
+    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice].into_iter()
+        .enumerate().map(|(episode, control)| {
+            let purpose = OperationalWorldPurpose::Control(control);
+            let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
+            let state = CausalWorldState { projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
+            super::operational_tree(world, channel, episode)
+        }).collect()
+}
+
 /// Configuration for [`BranchTreeConfig::materialize`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BranchTreeConfig {

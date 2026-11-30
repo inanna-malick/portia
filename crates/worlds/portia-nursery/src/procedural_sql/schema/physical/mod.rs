@@ -47,6 +47,16 @@ pub struct OperationalSqlWorld {
     pub state: CausalWorldState,
 }
 
+impl OperationalSqlWorld {
+    pub const fn story_arc(&self) -> crate::procedural_sql::ArcTemplate {
+        if matches!(self.purpose, OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)) {
+            crate::procedural_sql::ArcTemplate::ContextSwitchHygiene
+        } else {
+            self.state.projection.arc()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PhysicalCatalog {
     domain_slug: String,
@@ -145,6 +155,9 @@ impl ProceduralSqlWorld {
         use causal::{domains, tracers};
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
+        ensure!(!matches!(operational.purpose, OperationalWorldPurpose::Control(_))
+            || matches!(operational.state.projection, DbProjectionOp::Billing { retained_history: true }),
+            "billing controls require retained price history");
         let (ddl, seeds, domain_slug) = match operational.state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
                 tracers::ddl_sql(&operational),
