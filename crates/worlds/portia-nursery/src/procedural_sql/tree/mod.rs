@@ -401,6 +401,7 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
 fn loaded_operational_tree() -> ScenarioBranchTree {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
         operational_rows: 25.try_into().unwrap(),
     };
@@ -520,6 +521,7 @@ fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
     use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
         operational_rows: 25.try_into().unwrap(),
     };

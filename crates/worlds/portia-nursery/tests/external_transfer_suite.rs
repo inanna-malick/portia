@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 fn external_source_versions_and_partition_are_enforced() {
     let fixture = ExternalTransferFixture::Chinook;
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Transfer {
             fixture,
             case: ExternalTransferCase::CatalogA,

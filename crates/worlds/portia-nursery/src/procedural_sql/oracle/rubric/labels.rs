@@ -718,6 +718,7 @@ mod operational_labels {
     #[test]
     fn blind_evidence_distinguishes_physical_fields_without_disclosing_identifiers() {
         let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 41, CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
             operational_rows: 160u16.try_into().unwrap(),
         });

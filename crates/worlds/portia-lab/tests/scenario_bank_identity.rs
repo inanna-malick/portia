@@ -219,6 +219,7 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
         partition,
         seed,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
                 observed_miss: true,

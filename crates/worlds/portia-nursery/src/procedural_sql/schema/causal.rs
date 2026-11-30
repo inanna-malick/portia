@@ -93,10 +93,26 @@ impl DbProjectionOp {
     }
 }
 
+/// Independently removable changes to a procedurally generated business schema.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationalDisturbances {
+    pub nullable_facet: bool,
+    pub linked_history: bool,
+}
+
+impl OperationalDisturbances {
+    pub const fn is_empty(&self) -> bool {
+        !self.nullable_facet && !self.linked_history
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalWorldState {
     pub projection: DbProjectionOp,
     pub operational_rows: NonZeroU16,
+    #[serde(default, skip_serializing_if = "OperationalDisturbances::is_empty")]
+    pub disturbances: OperationalDisturbances,
 }
 
 /// Serialize a physical witness after checking every SQLite foreign key.

@@ -74,6 +74,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
         let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             };
@@ -175,6 +176,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
         WorldPartition::CalibrationTrain,
         841,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
@@ -235,6 +237,7 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
             WorldPartition::CalibrationTrain,
             841,
             CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             },
