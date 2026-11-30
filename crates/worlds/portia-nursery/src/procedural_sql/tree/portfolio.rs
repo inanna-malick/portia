@@ -438,6 +438,22 @@ pub fn calibration_corpus_for_channel(
         let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
         let rows = operational_rows(world_seed, band);
         match ArcTemplate::REPORTED[index % ArcTemplate::REPORTED.len()] {
+            ArcTemplate::PalletReconciliation => {
+                // Retain the original off-database and unresolved histories as separate episodes.
+                // The two linked arms always share one independent world and the same fold.
+                let replicate = index / ArcTemplate::REPORTED.len();
+                if matches!(projection(ArcTemplate::PalletReconciliation, replicate), DbProjectionOp::Receiving {
+                    evidence: ReceiptEvidence::OffDatabase | ReceiptEvidence::UnlinkedMovement,
+                }) {
+                    let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
+                    tree.episode_index = episode;
+                    corpus.push(tree);
+                }
+                let projections = [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing]
+                    .map(|evidence| DbProjectionOp::Receiving { evidence });
+                corpus.extend(super::operational::calibration_pair_for_projections(channel, world_seed, corpus.len(), rows, projections)
+                    .expect("receipt posting pair must materialize"));
+            }
             ArcTemplate::DispatchWatermark => corpus.extend(super::calibration_observation_pair(
                 channel, world_seed, episode, rows,
             ).expect("dispatch calibration pair must materialize")),
