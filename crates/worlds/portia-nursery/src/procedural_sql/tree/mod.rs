@@ -20,7 +20,7 @@ pub use calibration::{
 pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
     build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
     BranchTreeConfig,
@@ -206,8 +206,8 @@ impl ScenarioBranchNode {
         use super::tasks::AbstainTrapKind;
         let id = self.node_id();
         match (world.causal_state(), &self.scenario, &self.task_kind) {
-            (Some(state), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
-                anyhow::ensure!(*arc == turn.arc && turn.arc == state.projection.arc(),
+            (Some(_), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
+                anyhow::ensure!(*arc == turn.arc && world.operational().is_some_and(|w| turn.arc == w.story_arc()),
                     "node {id} story arc does not match its world and task");
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),

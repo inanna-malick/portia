@@ -83,7 +83,7 @@ pub use tree::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
-    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
     build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
     BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
