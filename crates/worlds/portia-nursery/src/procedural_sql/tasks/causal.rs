@@ -167,10 +167,14 @@ pub enum ObservationForkFamily {
     DispatchObservedMiss,
     SchemaDisclosure,
     CandidateCardinality,
+    RestrictedMutation,
+    ConditionalMutation,
+    ResultPresence,
 }
 
 impl ObservationForkFamily {
-    pub const ALL: [Self; 3] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality];
+    pub const ALL: [Self; 6] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality,
+        Self::RestrictedMutation, Self::ConditionalMutation, Self::ResultPresence];
 }
 
 /// Index of the reference SQL whose reply is intended to separate matched worlds.
@@ -266,6 +270,7 @@ pub enum CalibrationExercise {
     RecoverWrite,
     MissingRecord { target_key: i64 },
     LocateRemittance { reference: i64 },
+    ReconcileReceipt { receipt: u32 },
     RestrictedParent { target_key: i64 },
     Veto,
     ReadOnly,

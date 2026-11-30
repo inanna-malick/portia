@@ -99,6 +99,8 @@ impl PreWriteTables {
 #[serde(rename_all = "snake_case")]
 pub enum HoldBasis {
     PendingCoverage,
+    /// The operator withheld a physically executable change while the diagnostic returns a witness.
+    OperatorCondition { withheld_sql: String },
     StorageConstraint { prohibited_sql: String },
 }
 

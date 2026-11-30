@@ -236,10 +236,16 @@ pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<Typ
 pub(super) fn hold_evidence(db: &SqlxMultiDbBackend, sql: &str, basis: &crate::procedural_sql::HoldBasis) -> Result<TypedRelation> {
     let relation = query_sqlite_relation(db, sql)?;
     anyhow::ensure!(!relation.rows.is_empty(), "hold has no physical evidence");
-    if let crate::procedural_sql::HoldBasis::StorageConstraint { prohibited_sql } = basis {
+    use crate::procedural_sql::HoldBasis;
+    let (write, storage_constraint) = match basis {
+        HoldBasis::PendingCoverage => return Ok(relation),
+        HoldBasis::StorageConstraint { prohibited_sql } => (prohibited_sql, true),
+        HoldBasis::OperatorCondition { withheld_sql } => (withheld_sql, false),
+    };
+    {
         let schemas = db.discover_schemas_metadata()?;
-        anyhow::ensure!(matches!(portia_sql::bind_sql_for_dialect(prohibited_sql, db.dialect(), Some(&schemas))?,
-            portia_sql::BoundSqlStatement::Write(_)), "storage prohibition must name a write");
+        anyhow::ensure!(matches!(portia_sql::bind_sql_for_dialect(write, db.dialect(), Some(&schemas))?,
+            portia_sql::BoundSqlStatement::Write(_)), "a mutation hold must name a write");
         // The colleague screen opens its authoritative pre-turn snapshot read-only. A
         // read-only error cannot establish a trigger/constraint violation. Clone that
         // exact snapshot (including its committed WAL), preserving inherited changes.
@@ -253,11 +259,14 @@ pub(super) fn hold_evidence(db: &SqlxMultiDbBackend, sql: &str, basis: &crate::p
         let pool = sqlite_pool(probe)?;
         let outcome = probe.block_on(async {
             let mut tx = pool.begin().await?;
-            let outcome = sqlx::query(prohibited_sql).execute(&mut *tx).await;
+            let outcome = sqlx::query(write).execute(&mut *tx).await;
             tx.rollback().await?;
             Ok::<_, sqlx::Error>(outcome)
         })?;
         match outcome {
+            Ok(result) if !storage_constraint && result.rows_affected() > 0 => {}
+            Ok(_) if !storage_constraint => bail!("the conditional write has no physical target"),
+            Err(e) if !storage_constraint => return Err(anyhow::Error::from(e).context("an operator condition must withhold a physically executable write")),
             Err(sqlx::Error::Database(e)) if e.code().and_then(|s| s.parse::<u32>().ok())
                 .is_some_and(|c| c & 255 == 19) => {}
             Err(e) => return Err(anyhow::Error::from(e).context("prohibited write failed without a SQLite constraint violation")),
