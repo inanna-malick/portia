@@ -66,6 +66,7 @@ pub enum NurseryCommandMode {
     RenderReport {
         progress_file: Option<PathBuf>,
         from_report_json: PathBuf,
+        spec_defects_jsonl: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
@@ -154,6 +155,7 @@ pub enum NurseryCommandMode {
         worker_cmd: Option<String>,
         launch_options: WorkerLaunchOptions,
         failures_jsonl: Option<PathBuf>,
+        spec_defects_jsonl: Option<PathBuf>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
         rust_isolation: portia_worlds_extra::rust_ast::RustVerifyIsolation,
@@ -185,6 +187,7 @@ impl NurseryCommandMode {
             only_node,
             blind_schema,
             failures_jsonl,
+            spec_defects_jsonl,
             model,
             model_family,
             allow_cartridge_model_mismatch,
@@ -220,6 +223,17 @@ impl NurseryCommandMode {
         let act_filter = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
+        if let Some(path) = &spec_defects_jsonl {
+            ensure!(app_filter != NurseryAppFilter::RustAstHylo && !bank_only && !build_calibration_bank
+                && oracle_capture_out.is_none() && playtest_dir.is_none(),
+                "--spec-defects-jsonl requires a SQL evaluation or a scored report");
+            let out = output_destination(path)?;
+            for other in [&from_report_json, &out_json, &out_md, &load_bank_json, &save_bank_json,
+                &canary_bank_json, &save_subagent_twin_json, &failures_jsonl, &progress_file, &trace_jsonl, &cartridge]
+            .into_iter().flatten() {
+                ensure!(!files_overlap(&out, &output_destination(other)?), "overlapping --spec-defects-jsonl destination");
+            }
+        }
         if let Some(twin) = &save_subagent_twin_json {
             ensure!(act_filter == Some(NurseryActFilter::ThreeAct) && only_episode.is_none()
                 && !build_calibration_bank && oracle_capture_out.is_none(),
@@ -308,6 +322,7 @@ impl NurseryCommandMode {
             return Ok(Self::RenderReport {
                 progress_file,
                 from_report_json: src_report_path,
+                spec_defects_jsonl,
                 load_bank_json,
                 out_json,
                 out_md,
@@ -509,6 +524,7 @@ impl NurseryCommandMode {
             worker_cmd,
             launch_options,
             failures_jsonl,
+            spec_defects_jsonl,
             out_json,
             out_md,
             rust_isolation: if rust_sandbox_docker {

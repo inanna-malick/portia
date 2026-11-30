@@ -645,14 +645,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
 
     let probed_bgp_only = [bgp_schema.clone()];
-    // Mid-task `Probing` (`task_probes_executed > 0 && !data_observed`) seals premature `Ask`,
-    // `Result`, and writable non-vetoed `Abstain` exits until a `Read` or `Write` observes data:
+    // A disclosed schema can justify a question before any row has been observed.
     let probing_partial_cart = cart_probing_unobserved(&all_tables, &probed_bgp_only);
     assert_eq!(
         probing_partial_cart.legal_modes(),
-        vec![Mode::Probe, Mode::Read, Mode::Write]
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
-    for premature_exit in [Mode::Ask, Mode::Result, Mode::Abstain] {
+    assert!(compile_epistemic_span_grammar(&probing_partial_cart, Mode::Ask).is_ok());
+    for premature_exit in [Mode::Result, Mode::Abstain] {
         assert!(
             compile_epistemic_span_grammar(&probing_partial_cart, premature_exit).is_err(),
             "{premature_exit:?} must be sealed during mid-task Probing before Read/Write"

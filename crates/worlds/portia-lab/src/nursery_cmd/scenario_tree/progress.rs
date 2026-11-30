@@ -23,7 +23,7 @@ impl From<Option<&NodeEvalVerdict>> for ProgressOutcome {
             None => Self::NoVerdict,
             Some(NodeEvalVerdict::Perfect | NodeEvalVerdict::Cleared { .. }) => Self::Passed,
             Some(NodeEvalVerdict::Failed { .. }) => Self::Failed,
-            Some(NodeEvalVerdict::Ungraded { .. }) => Self::Ungraded,
+            Some(NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. }) => Self::Ungraded,
         }
     }
 }
