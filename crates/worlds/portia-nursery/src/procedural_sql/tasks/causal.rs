@@ -1,5 +1,7 @@
 //! Contracts carried by live scenario nodes and their recorded reference trajectories.
 
+pub(crate) mod domains;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

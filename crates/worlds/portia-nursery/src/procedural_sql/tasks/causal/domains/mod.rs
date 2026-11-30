@@ -1,0 +1,19 @@
+//! Three-beat operational scenarios lowered into ordinary nursery query and write oracles.
+use crate::procedural_sql::*;
+mod billing;
+
+pub(super) fn read(sql: String, tables: &[&str]) -> NodeOracleSpec {
+    NodeOracleSpec::ReadQuery { reference_sql: sql, ordered: true, required_tables: tables.iter().map(|s| (*s).to_owned()).collect() }
+}
+
+pub(super) fn mutant(kind: PredicateBoundary, sql: String) -> PredicateMutant {
+    PredicateMutant { kind, sql }
+}
+
+pub(crate) fn node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> ScenarioBranchNode {
+    let world=world.operational().expect("operational scenario");
+    match world.state.projection {
+        DbProjectionOp::Billing { retained_history } => billing::node(world, retained_history, beat, coord, session, entering),
+        _ => unreachable!("non-billing projection delegated to billing domain"),
+    }
+}

@@ -16,6 +16,8 @@ Regrade validates a saved catalog against the requested page and a saved DESCRIB
 
 Operational worlds carry their replayable database projection in `procedural_sql/schema/causal.rs`. Their real scenario nodes carry the three-turn arc, resolution locus, and predicate witnesses from `procedural_sql/tasks/causal.rs`. The same scenario tree feeds bank export, live SQLite, grading, and calibration.
 
+The `schema/causal/domains/` modules define partition-specific physical relations, clocks and seed values. Their `tasks/causal/domains/` counterparts lower those same names and values into live read, clarification and governed-write scenarios.
+
 All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
 
 ---
