@@ -15,7 +15,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
     build_act_eval_suite_excluding_domains_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
-    evaluate_node_submission, replay_lineage_checking_target_steps, BranchTreeConfig,
+    evaluate_node_submission_with_ancestry, replay_lineage_checking_target_steps, BranchTreeConfig,
     InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -327,7 +327,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     node.task_kind.slug()
                 )
             })?;
-            let verdict = evaluate_node_submission(
+            let verdict = evaluate_node_submission_with_ancestry(
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
@@ -336,6 +336,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
+                &tree.ancestors_of(nid)?,
             );
             if !verdict.is_perfect() {
                 let detail = verdict.failure_reason().unwrap_or_else(|| {

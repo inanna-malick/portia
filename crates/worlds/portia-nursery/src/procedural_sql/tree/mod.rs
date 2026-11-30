@@ -661,6 +661,14 @@ impl ScenarioBranchTree {
             .collect()
     }
 
+    /// Registered branch from its root through the immediate parent. These private
+    /// scenario definitions let the verifier reconstruct the epoch of each public receipt.
+    pub fn ancestors_of(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
+        let mut lineage = self.lineage_to(node_id)?;
+        lineage.pop();
+        Ok(lineage)
+    }
+
     pub fn lineage_to(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
         anyhow::ensure!(node_id < self.nodes.len(), "node {node_id} not found in tree {}", self.tree_id);
         let mut chain = Vec::new();

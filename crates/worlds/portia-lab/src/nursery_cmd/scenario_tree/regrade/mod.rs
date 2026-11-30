@@ -10,7 +10,7 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, ensure, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
+    evaluate_node_submission_with_ancestry, execute_sqlite_statement, write_node_pre_state_sqlite_file,
     EvidenceTurn, NodeEvalVerdict, NodeSubmission, TraceSteps, OracleFailure,
     PublicRoomEvidence, ScenarioBranchTree,
 };
@@ -101,13 +101,15 @@ pub fn regrade_report_with_bank(
         };
         let scratch = tempfile::tempdir()?;
         let mut snapshots = BTreeMap::<usize, PathBuf>::new();
-        let has_legacy_children = ep.nodes.iter().any(|rec| {
-            rec.parent_node_id.is_some()
-                && rec.lineage != super::LineageContinuity::CheckpointRescued
-                && rec
-                    .inherited_history
-                    .iter()
-                    .all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)))
+        let operational = tree.world.operational().is_some();
+        let rescue_tree = ep.nodes.iter().any(|r| r.lineage == super::LineageContinuity::CheckpointRescued).then(|| {
+            // The checkpoint driver ran against the issued surface. Runtime rewriting can
+            // legitimately change these public requests on top of a sealed source bank.
+            let mut material = tree.clone();
+            for recorded in &ep.nodes {
+                material.nodes[recorded.node_id].user_prompt.clone_from(&recorded.user_prompt);
+            }
+            material
         });
         let mut public_histories = BTreeMap::<usize, Vec<PublicRoomEvidence>>::new();
         let mut order: Vec<usize> = (0..ep.nodes.len()).collect();
@@ -125,25 +127,23 @@ pub fn regrade_report_with_bank(
             let parent = node.parent_node_id();
             let rescue = rec.lineage == super::LineageContinuity::CheckpointRescued;
 
-            if has_legacy_children {
-                let legacy_history = rec
-                    .inherited_history
-                    .iter()
-                    .all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)));
-                if let Some(history) = parent
-                    .filter(|_| !rescue && legacy_history)
-                    .and_then(|id| public_histories.get(&id))
-                {
-                    rec.inherited_history.clone_from(history);
+            if !rescue {
+                match parent {
+                    Some(id) => {
+                        let history = public_histories.get(&id).with_context(|| format!("{} lacks evidence for parent {id}", coordinate()))?;
+                        if !operational && rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_))) {
+                            rec.inherited_history.clone_from(history);
+                        } else if operational {
+                            ensure!(rec.inherited_history == *history, "{} inherited evidence differs from its recorded parent chain", coordinate());
+                        }
+                    }
+                    None if operational => ensure!(rec.inherited_history.is_empty(), "{} root reports inherited evidence", coordinate()),
+                    None => {}
                 }
-                let mut child_history = rec.inherited_history.clone();
-                child_history.push(PublicRoomEvidence::Room {
-                    request: rec.user_prompt.clone(),
-                    turns: ev_turns.clone(),
-                });
-                public_histories.insert(rec.node_id, child_history);
             }
-
+            let mut child_history = rec.inherited_history.clone();
+            child_history.push(PublicRoomEvidence::Room { request: rec.user_prompt.clone(), turns: ev_turns.clone() });
+            public_histories.insert(rec.node_id, child_history);
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => {
                     let inherited = snapshots.get(&id).cloned().with_context(|| {
@@ -164,10 +164,13 @@ pub fn regrade_report_with_bank(
                         .path()
                         .join(format!("{}_pre.sqlite", node.node_id()));
                     if rescue && node.depth() > 0 {
-                        super::node_runner::synthesize_checkpoint_lineage_with_style(tree, node.node_id(),
+                        let canonical = super::node_runner::synthesize_checkpoint_lineage_with_style(
+                            rescue_tree.as_ref().context("missing checkpoint source")?, node.node_id(),
                             &portia_core::relay::BankResolutionPolicy::default(),
                             portia_core::QwenTurnWireStyle::PreThinkWithPlan, Some(&path))
                             .with_context(coordinate)?;
+                        ensure!(!operational || rec.inherited_history == canonical.inherited_history,
+                            "{} inherited evidence differs from its registered rescue checkpoint", coordinate());
                     } else {
                         write_node_pre_state_sqlite_file(&tree.world, node, &path).with_context(coordinate)?;
                     }
@@ -185,7 +188,7 @@ pub fn regrade_report_with_bank(
 
             let mut visible_node = node.clone();
             visible_node.user_prompt.clone_from(&rec.user_prompt);
-            let raw_verdict = evaluate_node_submission(
+            let raw_verdict = evaluate_node_submission_with_ancestry(
                 &tree.world,
                 &visible_node,
                 NodeSubmission::TurnTrace {
@@ -194,6 +197,7 @@ pub fn regrade_report_with_bank(
                     pre_sqlite_path: Some(&pre),
                     post_sqlite_path: Some(&post),
                 },
+                &tree.ancestors_of(node.node_id())?,
             );
             let data_verdict = if let NodeEvalVerdict::Failed {
                 failure: OracleFailure::Aborted(reason),

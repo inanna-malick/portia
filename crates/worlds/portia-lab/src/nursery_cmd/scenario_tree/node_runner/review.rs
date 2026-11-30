@@ -2,7 +2,7 @@
 use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectEvidence, SpecDefectReview, SpecWitnessTurn};
 use anyhow::{ensure, Result};
 use portia_nursery::procedural_sql::{
-    assess_causal_ask, execute_sqlite_statement, open_node_effective_pre_state_backend,
+    assess_causal_ask_with_ancestry, execute_sqlite_statement, open_node_effective_pre_state_backend,
     AskResolution, CausalAskAssessment, ClearanceCode, EvidenceTurn, NodeEvalVerdict,
     ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
 };
@@ -20,6 +20,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         return Ok(Vec::new());
     }
     let (db, _scratch) = open_node_effective_pre_state_backend(&tree.world, node, Some(pre))?;
+    let ancestors = tree.ancestors_of(node.node_id())?;
     let mut reviews = Vec::new();
     let mut visible = node.clone();
     if visible.canonical_spec.is_none() {
@@ -39,7 +40,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         }
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
-        let basis = match assess_causal_ask(&db, &visible, inherited, &turns[..index], question) {
+        let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
             CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic | CausalAskAssessment::Required => continue,
             CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
                 locus: scenario.resolution,

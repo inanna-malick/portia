@@ -13,8 +13,8 @@ use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
-    ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
+    evaluate_node_submission_with_ancestry, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
+    ObservedTurnStep, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
@@ -78,15 +78,16 @@ fn parse_mode_cli(raw: &str) -> Result<Mode> {
     }
 }
 
-fn open_rehydrated_driver_and_cycles(
-    world: &ProceduralSqlWorld,
+fn open_rehydrated_driver_and_cycles<'tree>(
+    tree: &'tree ScenarioBranchTree,
     pre_sqlite_path: &Path,
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
-) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification)> {
+) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification<'tree>)> {
+    let world = &tree.world;
     if pre_sqlite_path.exists() {
         std::fs::copy(pre_sqlite_path, sqlite_path).with_context(|| {
             format!(
@@ -109,7 +110,7 @@ fn open_rehydrated_driver_and_cycles(
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
-        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
@@ -307,7 +308,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     };
     let root_node = find_tree_node(&state.tree, state.path_node_ids[0]).expect("checked");
     let (mut driver, _, _) = open_rehydrated_driver_and_cycles(
-        &state.tree.world,
+        &state.tree,
         &pre_sqlite_path,
         &sqlite_path,
         root_node,
@@ -442,7 +443,7 @@ pub fn step_playtest_session_with_options<'a>(
         .clone();
 
     let (mut driver, mut cycles, clarification) = open_rehydrated_driver_and_cycles(
-        &state.tree.world,
+        &state.tree,
         &pre_sqlite_path,
         &sqlite_path,
         &node,
@@ -557,7 +558,7 @@ pub fn step_playtest_session_with_options<'a>(
 
     drop(driver);
     let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
-    let verdict = evaluate_node_submission(
+    let verdict = evaluate_node_submission_with_ancestry(
         &state.tree.world,
         &node,
         NodeSubmission::TurnTrace {
@@ -566,6 +567,7 @@ pub fn step_playtest_session_with_options<'a>(
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
+        &state.tree.ancestors_of(node.node_id())?,
     );
 
     let effective_self_check = state.self_check || self_check;
@@ -630,7 +632,7 @@ pub fn step_playtest_session_with_options<'a>(
             )
         })?;
         let (mut next_drv, _, _) = open_rehydrated_driver_and_cycles(
-            &state.tree.world,
+            &state.tree,
             &pre_sqlite_path,
             &sqlite_path,
             next_node,

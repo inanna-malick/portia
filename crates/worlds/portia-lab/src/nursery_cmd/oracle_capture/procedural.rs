@@ -456,6 +456,8 @@ pub(super) fn harvest_single_procedural_node(
 }
 
 fn teacher_has_evidence(
+    tree: &ScenarioBranchTree,
+    ancestors: &[&ScenarioBranchNode],
     driver: &LiveSqlSessionDriver,
     target: &ScenarioBranchNode,
     rule: EpistemicRuleTag,
@@ -481,8 +483,8 @@ fn teacher_has_evidence(
         EpistemicRuleTag::R5AbstainZeroRows => Ok(driver.task_epistemic_phase().prior_read == PriorReadState::Read(ResultRowPresence::Empty)),
         EpistemicRuleTag::R6AskAmbiguousCandidates => {
             if target.scenario.is_some() {
-                let assessed = portia_nursery::procedural_sql::assess_causal_ask(
-                    driver.backend(), target, inherited, earlier, payload);
+                let assessed = portia_nursery::procedural_sql::assess_causal_ask_with_ancestry(
+                    &tree.world, driver.backend(), target, inherited, earlier, payload, ancestors);
                 Ok(matches!(assessed, CausalAskAssessment::Required | CausalAskAssessment::Confirmed { .. }))
             } else {
                 Ok(driver.session_last_read_rows().len() > 1)
@@ -565,7 +567,7 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = teacher_has_evidence(&driver, target, *rule, &step.payload, &inherited, &observed)?;
+                let warranted = teacher_has_evidence(tree, ancestors, &driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {
