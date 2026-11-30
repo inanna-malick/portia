@@ -342,6 +342,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     child.reference_steps = child_steps.clone();
 
     let bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,

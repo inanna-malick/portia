@@ -104,6 +104,7 @@ pub(super) fn play_script(
     let log = tmp.path().join("replies.jsonl");
     std::fs::write(&log, "").unwrap();
     let bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 7,
