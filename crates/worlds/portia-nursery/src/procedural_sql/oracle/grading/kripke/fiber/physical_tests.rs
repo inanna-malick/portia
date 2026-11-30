@@ -444,3 +444,17 @@ fn retained_assignment_accepts_total_credit_and_missing_assignment_requires_each
         expect(&tree, 2, false, &[&late_rates], false);
     }
 }
+
+#[test]
+fn missing_billing_history_allows_the_retained_tier_and_start_date_after_the_directive() {
+    let tree = tree(DbProjectionOp::Billing { retained_history: false });
+    let reference = reference(&tree, 1);
+    let current = format!("WITH current(account, tier, starts) AS ({reference}) SELECT tier, starts FROM current");
+    expect(&tree, 1, true, &[&current], true);
+    expect(&tree, 1, false, &[&current], false);
+    let fixed_date = current.replace("SELECT tier, starts FROM current", "SELECT tier, '2026-11-04' FROM current");
+    expect(&tree, 1, true, &[&fixed_date], false);
+    let names = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational().unwrap());
+    let other_account = current.replace(&names.focal, &format!("Peer {}", names.focal));
+    expect(&tree, 1, true, &[&other_account], false);
+}
