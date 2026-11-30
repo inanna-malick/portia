@@ -14,11 +14,11 @@ use portia_core::Mode;
 /// This keeps DESCRIBE's counts, ranges and null sketches identical ahead of the lookup,
 /// including on minimal row-budget replays that enumerate up to six distinct values.
 fn prior_shift_arrivals(t: &Tracer) -> Vec<String> {
-    let bay = t.tag;
+    let (order, bay) = (t.tag, t.site);
     let (first, second) = (t.receipt_b() + 10, t.receipt_b() + 11);
     vec![
-        t.sql(&format!("INSERT INTO $receipts VALUES ({first},{bay},{bay},6,4),({second},{bay},{bay},6,9);")),
-        t.sql(&format!("INSERT INTO $movements VALUES ({first},{first},{bay},{bay},6,4),({second},{second},{bay},{bay},6,9);")),
+        t.sql(&format!("INSERT INTO $receipts VALUES ({first},{order},{bay},6,4),({second},{order},{bay},6,9);")),
+        t.sql(&format!("INSERT INTO $movements VALUES ({first},{first},{order},{bay},6,4),({second},{second},{order},{bay},6,9);")),
     ]
 }
 
@@ -55,8 +55,8 @@ impl ReceiptLookup {
             Some(ResultPresence) => {
                 let request = if resolution == ResolutionLocus::HumanIntentChoice {
                     let other = t.receipt_b();
-                    let bay = t.tag;
-                    let candidates = t.sql(&format!("SELECT $receipt,$units FROM $receipts WHERE $bin={bay} AND $order_id={bay} AND $shift=7 ORDER BY $receipt;"));
+                    let (order, bay) = (t.tag, t.site);
+                    let candidates = t.sql(&format!("SELECT $receipt,$units FROM $receipts WHERE $bin={bay} AND $order_id={order} AND $shift=7 ORDER BY $receipt;"));
                     turn.evidence_sql.push(candidates.clone());
                     turn.ask_grounding = Some(AskGrounding {
                         required_reads: vec![candidates],
@@ -65,7 +65,7 @@ impl ReceiptLookup {
                     });
                     turn.clarification_question = Some(format!("Receipts {id} and {other} both arrived on shift 7. Which receipt should I use?"));
                     reply = Some(format!("Use pallet receipt {id}. Please include all linked movement numbers and posted units."));
-                    format!("I need the posted movement details for one of the PAL-{bay} pallet receipts at Bay {bay} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units.")
+                    format!("I need the posted movement details for one of the PAL-{order} pallet receipts at Bay {bay} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units.")
                 } else {
                     format!("List the movement numbers and posted units linked to pallet receipt {id}. Return any matching records, including an empty list if there are none.")
                 };

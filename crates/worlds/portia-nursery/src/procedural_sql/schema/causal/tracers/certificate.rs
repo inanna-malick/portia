@@ -17,14 +17,13 @@ impl Tracer {
         let LiveSqlxPool::Sqlite(pool) = db.pool() else {
             anyhow::bail!("witness requires SQLite");
         };
-        let bin = self.tag;
         match self.projection {
             DbProjectionOp::Dispatch { .. } => {
                 // One authentic in-window observation is sufficient for existence on this append-only feed.
                 // To exclude all hidden misses requires certified coverage of the same source, site and shift.
                 let query=self.sql("SELECT EXISTS(SELECT 1 FROM $events e JOIN $runs r ON e.$run=r.$run WHERE r.$site=? AND r.$shift=7 AND e.$source='$carrier' AND e.$kind='$miss' AND e.$valid_min>=0 AND e.$valid_min<360), MAX($through_min) FROM $frontiers WHERE $site=? AND $shift=7 AND $source='$carrier' AND $certified=1");
                 let (miss, through): (i64, Option<i64>) =
-                    db.block_on(sqlx::query_as(&query).bind(bin).bind(bin).fetch_one(pool))?;
+                    db.block_on(sqlx::query_as(&query).bind(self.site).bind(self.site).fetch_one(pool))?;
                 let upper = i64::from(miss != 0 || through.is_none_or(|v| v < 360));
                 Ok((miss, upper, AlgebraicBoundLaw::CertifiedAppendOnlyCoverage))
             }
@@ -33,14 +32,14 @@ impl Tracer {
                 let movements=self.sql("SELECT $receipt,$units FROM $movements WHERE $order_id=? AND $shift=7 AND $bin=?");
                 let received: Vec<(i64, i64)> = db.block_on(
                     sqlx::query_as(&receipts)
-                        .bind(bin)
-                        .bind(bin)
+                        .bind(self.tag)
+                        .bind(self.site)
                         .fetch_all(pool),
                 )?;
                 let posted: Vec<(Option<i64>, i64)> = db.block_on(
                     sqlx::query_as(&movements)
-                        .bind(bin)
-                        .bind(bin)
+                        .bind(self.tag)
+                        .bind(self.site)
                         .fetch_all(pool),
                 )?;
                 let (a, b) = (i64::from(self.receipt_a()), i64::from(self.receipt_b()));

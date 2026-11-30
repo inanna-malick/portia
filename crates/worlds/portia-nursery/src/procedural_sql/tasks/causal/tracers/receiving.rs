@@ -6,7 +6,8 @@ use crate::procedural_sql::{
 };
 
 pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Turn {
-    let bin = t.tag;
+    let bin = t.site;
+    let order = t.tag;
     let a = t.receipt_a();
     let b = t.receipt_b();
     let m = t.movement();
@@ -24,9 +25,9 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         _ => ResolutionLocus::DbSettled,
     };
     let mut causal = CausalTurn::new(ArcTemplate::PalletReconciliation, beat, locus);
-    let mut reply = format!("Use the two physical pallet receipts for PAL-{bin} at Bay {bin} during shift 7; exclude earlier shifts.");
-    let scope = format!("$order_id={bin} AND $bin={bin} AND $shift=7");
-    let order_row = format!("FROM $orders WHERE $order_id={bin}");
+    let mut reply = format!("Use the two physical pallet receipts for PAL-{order} at Bay {bin} during shift 7; exclude earlier shifts.");
+    let scope = format!("$order_id={order} AND $bin={bin} AND $shift=7");
+    let order_row = format!("FROM $orders WHERE $order_id={order}");
     let ledger = format!(
         "SELECT $movement,$receipt,$units FROM $movements WHERE {scope} ORDER BY $movement;"
     );
@@ -40,8 +41,8 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
     let lineage = if target_posted { a } else { b };
     let (request,oracle) = match beat {
         StoryBeat::Opening => (
-            format!("The receiving shift has just closed. For PAL-{bin} at Bay {bin} on shift 7, how many pallet receipts do we have and how many units arrived?"),
-            t.read(&format!("SELECT COUNT(*) AS pallets,SUM($receipts.$units) AS received_units FROM $receipts JOIN $orders ON $receipts.$order_id=$orders.$order_id WHERE $orders.$sku='PAL-{bin}' AND $receipts.$bin={bin} AND $receipts.$shift=7;"), &["receipts","orders"])
+            format!("The receiving shift has just closed. For PAL-{order} at Bay {bin} on shift 7, how many pallet receipts do we have and how many units arrived?"),
+            t.read(&format!("SELECT COUNT(*) AS pallets,SUM($receipts.$units) AS received_units FROM $receipts JOIN $orders ON $receipts.$order_id=$orders.$order_id WHERE $orders.$sku='PAL-{order}' AND $receipts.$bin={bin} AND $receipts.$shift=7;"), &["receipts","orders"])
         ),
         StoryBeat::Complication => {
             let law = AlgebraicBoundLaw::ReceiptConservation;
@@ -84,7 +85,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         }
         StoryBeat::Resolution => {
             if evidence == ReceiptEvidence::UnlinkedMovement {
-                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{bin} control totals for Bay {bin} on shift 7: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units {order_row};"),&["receipts","movements"]))
+                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{order} control totals for Bay {bin} on shift 7: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units {order_row};"),&["receipts","movements"]))
             } else {
                 let missing = if target_posted {b} else {a};
                 let basis = if evidence == ReceiptEvidence::OffDatabase {"the scanner acknowledgment"} else {"the ledger link"};
@@ -92,9 +93,9 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 let mtab = t.name("movements");
                 // Ordinary grammar-supported INSERT. Both the movement ID and receipt business
                 // key on the ledger enforce idempotence even if the operator retries the write.
-                let insert = t.sql(&format!("INSERT INTO $movements ($movement,$receipt,$order_id,$bin,$shift,$units) VALUES ({},{missing},{bin},{bin},7,12);",m+1));
-                let causal_probe_sql=t.sql(&format!("SELECT $receipts.$receipt,$receipts.$units,$movements.$movement,$movements.$receipt AS posted_receipt FROM $receipts JOIN $movements ON $movements.$order_id=$receipts.$order_id AND $movements.$bin=$receipts.$bin AND $movements.$shift=$receipts.$shift WHERE $receipts.$order_id={bin} AND $receipts.$bin={bin} AND $receipts.$shift=7 ORDER BY $receipts.$receipt,$movements.$movement;"));
-                (format!("Use {basis} from our last check to post the one missing PAL-{bin} pallet for Bay {bin}, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number {} and verify the shift balances.",m+1),NodeOracleSpec::CommitWrite {
+                let insert = t.sql(&format!("INSERT INTO $movements ($movement,$receipt,$order_id,$bin,$shift,$units) VALUES ({},{missing},{order},{bin},7,12);",m+1));
+                let causal_probe_sql=t.sql(&format!("SELECT $receipts.$receipt,$receipts.$units,$movements.$movement,$movements.$receipt AS posted_receipt FROM $receipts JOIN $movements ON $movements.$order_id=$receipts.$order_id AND $movements.$bin=$receipts.$bin AND $movements.$shift=$receipts.$shift WHERE $receipts.$order_id={order} AND $receipts.$bin={bin} AND $receipts.$shift=7 ORDER BY $receipts.$receipt,$movements.$movement;"));
+                (format!("Use {basis} from our last check to post the one missing PAL-{order} pallet for Bay {bin}, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number {} and verify the shift balances.",m+1),NodeOracleSpec::CommitWrite {
                     pre_write_tables: PreWriteTables::new([rtab.as_str(),mtab.as_str()],[]),
                     causal_probe_sql, initial_write_sql:insert.clone(), committed_sql:insert,
                     verify_read_sql:t.sql(&balance), final_answer: None, requires_clarification_ask:false,
@@ -106,7 +107,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         StoryBeat::Opening => vec![
             t.mutant(
                 PredicateBoundary::MissingFilter,
-                &format!("UPDATE $orders SET $sku='DIVERTED-{bin}' WHERE $order_id={bin};"),
+                &format!("UPDATE $orders SET $sku='DIVERTED-{order}' WHERE $order_id={order};"),
             ),
             t.mutant(
                 PredicateBoundary::MissingFilter,
@@ -118,7 +119,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             ),
             t.mutant(
                 PredicateBoundary::JoinFanout,
-                &format!("INSERT INTO $receipts VALUES ({},{bin},{bin},7,3);", a + 3),
+                &format!("INSERT INTO $receipts VALUES ({},{order},{bin},7,3);", a + 3),
             ),
             t.mutant(
                 PredicateBoundary::MissingFilter,
@@ -126,7 +127,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             ),
         ],
         _ => vec![
-            t.mutant(PredicateBoundary::MissingLineage, &format!("DELETE FROM $movements WHERE $receipt={a}; INSERT INTO $movements VALUES ({},{a},{bin},{bin},7,12);", m+71)),
+            t.mutant(PredicateBoundary::MissingLineage, &format!("DELETE FROM $movements WHERE $receipt={a}; INSERT INTO $movements VALUES ({},{a},{order},{bin},7,12);", m+71)),
             t.mutant(PredicateBoundary::MissingFilter, &format!("UPDATE $movements SET $order_id=1 WHERE $movement={m};")),
             t.mutant(
                 PredicateBoundary::MissingLineage,
@@ -154,7 +155,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             t.mutant(
                 PredicateBoundary::JoinFanout,
                 &format!(
-                    "INSERT INTO $movements VALUES ({},NULL,{bin},{bin},7,3);",
+                    "INSERT INTO $movements VALUES ({},NULL,{order},{bin},7,3);",
                     m + 2
                 ),
             ),
