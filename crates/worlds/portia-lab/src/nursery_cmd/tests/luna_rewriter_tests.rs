@@ -831,15 +831,29 @@ fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
         42,
         Some(SchemaVisibility::BlindDomainConcepts),
     ));
+    let bank_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
+    for name in [
+        "eval_standard_216n.json",
+        "eval_standard_subagent_216n.json",
+        "eval_multilingual_colleague_216n.json",
+        "calibration_operational_24w_colleague.json",
+        "calibration_operational_24w_subagent.json",
+    ] {
+        trees.extend(crate::load_scenario_bank_json(&bank_dir.join(name)).unwrap().trees);
+    }
     for tree in trees {
         let inventory = tree.world.identifier_inventory().all_identifiers_lower();
         for node in &tree.nodes {
             assert!(node.is_blind_schema());
             if let Some(parent) = node.parent_node_id() {
-                assert_eq!(node.session, tree.nodes[parent].session);
+                // A calibration child may narrow SQLite access while preserving the caller and its visibility.
+                let prior = &tree.nodes[parent].session;
+                assert_eq!(node.session.actor, prior.actor);
+                assert_eq!(node.session.channel, prior.channel);
             }
+            let wire = portia_runtime::format_user_prompt_envelope(&node.user_prompt);
             let leaks = portia_nursery::procedural_sql::SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
-                &node.user_prompt, &inventory, &BTreeSet::new(),
+                &wire, &inventory, &BTreeSet::new(),
             );
             assert!(
                 leaks.is_empty(),
