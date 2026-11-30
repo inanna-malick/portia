@@ -197,6 +197,10 @@ pub struct BucketStats {
     pub nodes: usize,
     #[serde(default)]
     pub ungraded: usize,
+    #[serde(default)]
+    pub flagged_spec_defects: usize,
+    #[serde(default)]
+    pub needs_review: usize,
     pub passed: usize,
     #[serde(default)]
     pub colleague_satisfied: usize,
@@ -216,6 +220,12 @@ pub struct BucketStats {
 }
 
 impl BucketStats {
+    fn record_receipt(&mut self, rec: &ScenarioNodeReceipt, happy: bool) {
+        self.record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+        self.flagged_spec_defects += usize::from(rec.spec_reviews.iter().any(spec_defect::SpecDefectReview::is_confirmed));
+        self.needs_review += usize::from(matches!(rec.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::NeedsReview));
+    }
+
     pub fn graded_nodes(&self) -> usize {
         self.nodes.saturating_sub(self.ungraded)
     }
@@ -388,39 +398,39 @@ impl StratifiedBucketAccumulator {
     pub(super) fn record(&mut self, rec: &ScenarioNodeReceipt) {
         let happy = rec.is_colleague_satisfied();
         self.difficulty.entry(rec.difficulty_tier).or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.overall
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_act
             .entry(NurseryActTier::from(rec.act))
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         if let NurseryAct::XHard(flavor) = rec.act {
             self.by_act_flavor
                 .entry(flavor)
                 .or_default()
-                .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+                .record_receipt(rec, happy);
         }
         self.by_archetype
             .entry(rec.schema_archetype)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_schema_trait
             .entry(rec.schema_trait.clone())
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_task_kind
             .entry(rec.task_kind.slug())
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_language
             .entry(rec.language)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_depth
             .entry(rec.depth)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
     }
 }
 
