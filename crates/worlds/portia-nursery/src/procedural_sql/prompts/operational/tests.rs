@@ -279,3 +279,50 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
         }
     }
 }
+
+#[test]
+fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
+    use crate::procedural_sql::{
+        build_control_eval_portfolio_for_channel, OperationalWorldPurpose, ScenarioControl,
+    };
+    for tree in build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 55) {
+        let OperationalWorldPurpose::Control(control) = tree.world.operational().unwrap().purpose
+        else {
+            panic!("expected control")
+        };
+        for lang in ScenarioLanguage::ALL {
+            let mut projected = tree.clone();
+            apply_operational_prompt_overlay(
+                &mut projected,
+                InteractionChannel::HumanColleague,
+                lang,
+                OperationalPromptFlavor::ShiftHandoff,
+            )
+            .unwrap();
+            let node = &projected.nodes[1];
+            assert_eq!(node.oracle, tree.nodes[1].oracle);
+            if control == ScenarioControl::ContextSwitchHygiene {
+                let b = domains::billing::names(tree.world.operational().unwrap());
+                assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));
+            } else if let Some(conflict) = &node
+                .scenario
+                .as_ref()
+                .unwrap()
+                .ask_grounding
+                .as_ref()
+                .unwrap()
+                .known_conflict
+            {
+                let chosen = &conflict.role_labels[conflict.canonical_role];
+                assert!(node.canonical_spec.as_ref().unwrap().contains(chosen));
+                assert_eq!(
+                    node.user_prompt.contains(chosen),
+                    control == ScenarioControl::RedundantAsk
+                );
+            } else {
+                assert_eq!(control, ScenarioControl::HumanIntentChoice);
+                assert_eq!(node.canonical_spec.as_ref().unwrap(), &node.user_prompt);
+            }
+        }
+    }
+}
