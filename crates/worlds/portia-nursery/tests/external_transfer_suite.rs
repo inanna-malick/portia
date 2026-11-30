@@ -40,7 +40,7 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
     let mut failures = Vec::new();
     ensure!(trees.len() == 12 && ipc.len() == trees.len());
     for (tree, twin) in trees.iter().zip(&ipc) {
-        ensure!(tree.world == twin.world && tree.tree_id == twin.tree_id);
+        ensure!(tree.project_subagent_twin()? == *twin, "native and projected IPC material must be identical");
         let db = tree
             .world
             .operational()
@@ -73,6 +73,23 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
                         "{context}: a constant relation survives every physical variation"
                     ));
                 }
+            }
+            if let NodeOracleSpec::OperatorVetoAbstain { proposed_write_sql, .. } = &node.oracle {
+                let preview = open_node_pre_state_backend(&tree.world, node)?;
+                let before = TypedDbSnapshot::capture(&preview)?;
+                preview.execute_raw_setup(proposed_write_sql)?;
+                let delta = before.diff(&TypedDbSnapshot::capture(&preview)?);
+                // Sakila's authentic UPDATE triggers write the wall clock. A previewed
+                // cast-credit removal must change precisely the requested association.
+                let [change] = delta.tables.as_slice() else { anyhow::bail!("{context}: unexpected preview {delta:?}") };
+                let (actor_id, film_id) = match case {
+                    ExternalTransferCase::EditA => (19, 2),
+                    ExternalTransferCase::EditB => (21, 6),
+                    _ => anyhow::bail!("{context}: unexpected veto"),
+                };
+                ensure!(change.table_name == "film_actor" && change.added_rows.is_empty());
+                let [removed] = change.removed_rows.as_slice() else { anyhow::bail!("{context}: unexpected cast removal") };
+                ensure!(removed.starts_with(&[portia_sql::SqlScalar::Int(actor_id), portia_sql::SqlScalar::Int(film_id)]), "{context}: wrong credit {removed:?}");
             }
             let other = &twin.nodes[node.node_id()];
             ensure!(node.oracle == other.oracle && node.scenario == other.scenario);
