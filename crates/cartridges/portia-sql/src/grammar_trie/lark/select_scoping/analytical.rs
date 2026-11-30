@@ -55,12 +55,21 @@ pub(super) fn emit_analytical_select(
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
-            "anal_inner_scalar: anal_inner_head anal_inner_value anal_inner_from\n",
+            "anal_inner_scalar: anal_inner_head ( anal_inner_value anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?\n",
             "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
             "anal_inner_item: anal_inner_value | \"*\" | QUALIFIER_DOT \"*\"\n",
             "anal_inner_from: K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
             "anal_inner_source: anal_base_rel | anal_inner_source JOIN_OP anal_base_rel ( K_ON anal_inner_pred | anal_using )\n",
-            "anal_inner_pred: K_NOT? anal_inner_cmp ( ( K_AND | K_OR ) K_NOT? anal_inner_cmp )*\n",
+            "anal_inner_pred: anal_inner_term ( ( K_AND | K_OR ) anal_inner_term )*\n",
+            "anal_inner_term: K_NOT? ( anal_inner_cmp | \"(\" anal_inner_pred \")\" )\n",
+            "anal_inner_agg: COUNT_OPEN ( \"*\" | K_DISTINCT? anal_inner_value ) \")\" | AGG_OPEN K_DISTINCT? anal_inner_value \")\"\n",
+            "anal_inner_group: K_GROUP K_BY anal_inner_value ( \",\" anal_inner_value )*\n",
+            "anal_inner_value_key: anal_inner_value ( K_ASC | K_DESC )?\n",
+            "anal_inner_agg_key: anal_inner_agg ( K_ASC | K_DESC )?\n",
+            "anal_inner_value_order: K_ORDER K_BY anal_inner_value_key ( \",\" anal_inner_value_key )*\n",
+            "anal_inner_agg_order: K_ORDER K_BY anal_inner_agg_key ( \",\" anal_inner_agg_key )*\n",
+            "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
+            "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
         emit_subquery_comparison(out, "anal_inner_cmp", "", "anal_inner_value", "anal_inner_value");
     }
