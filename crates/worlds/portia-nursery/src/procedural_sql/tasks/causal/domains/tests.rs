@@ -180,6 +180,14 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             );
             let db = w.open_in_memory().unwrap();
             let before = answers(&db, &room(&w, StoryBeat::Opening));
+            let slow = before
+                .iter()
+                .max_by(|a, b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap()))
+                .unwrap();
+            let layout = crate::procedural_sql::schema::causal::domains::rollup::names(
+                w.operational().unwrap(),
+            );
+            assert_eq!(slow[0], layout.slow);
             let dirty = answers(&db, &room(&w, StoryBeat::Complication));
             assert_eq!(dirty.len(), 2);
             let end = room(&w, StoryBeat::Resolution);
