@@ -78,7 +78,17 @@ pub(super) fn turn(
             } else {
                 causal.read_obligation = ReadObligation::Threshold {
                     comparison: ThresholdComparison::AtLeast, target:1,
-                    witnesses: vec![BoundWitness::LowerSql(t.sql(&observed_sql)),BoundWitness::UpperSql(t.sql(&upper_sql))],
+                    witnesses: vec![
+                        BoundWitness::LowerSql(t.sql(&observed_sql)),
+                        BoundWitness::UpperSql(t.sql(&upper_sql)),
+                        BoundWitness::EventRows {
+                            sql: t.sql(&format!("SELECT $events.*,$runs.$site,$runs.$shift,$runs.$due {matching_events};")),
+                            negative_coverage: Some((
+                                t.sql(&format!("SELECT MAX($through_min) FROM $frontiers WHERE {horizon};")),
+                                ThresholdComparison::AtLeast, 360,
+                            )),
+                        },
+                    ],
                 };
                 // An observed miss is decisive even on the incomplete feed; a negative needs the horizon.
                 if observed { t.read(&observed_sql, &["runs", "events"]) } else { t.read(&upper_sql, &["runs", "events", "frontiers"]) }
@@ -122,6 +132,9 @@ pub(super) fn turn(
         ]
     } else {
         vec![
+            t.mutant(PredicateBoundary::MissingLineage, &format!("UPDATE $events SET $event=$event+{} WHERE $event={n}; INSERT INTO $events VALUES ({},{n},'$carrier','$miss',84,90);",u32::from(n)+40,u32::from(n)+3)),
+            // Remove every qualifying miss, including a second miss on another rostered run.
+            t.mutant(PredicateBoundary::EmptyParent, &format!("UPDATE $events SET $kind='$scan' WHERE $source='$carrier' AND $kind='$miss' AND $run IN (SELECT $run FROM $runs WHERE $site={site} AND $shift=7);")),
             // Remove only completeness. On an empty stream bare EXISTS still returns false.
             t.mutant(PredicateBoundary::WindowBoundary, &format!("UPDATE $frontiers SET $through_min=100 WHERE {horizon};")),
             t.mutant(PredicateBoundary::MissingFilter,&format!("UPDATE $events SET $kind='$miss',$source='$test' WHERE $run={n};")),
