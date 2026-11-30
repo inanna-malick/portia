@@ -29,6 +29,7 @@ pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     current_reads: Vec<SessionReadReceipt<'a>>,
     cursor: Option<usize>,
     current_epoch_start: usize,
+    pub(super) covered_slice_directive_at: Option<usize>,
 }
 
 impl<'a> SessionEpistemicLedger<'a> {
@@ -97,6 +98,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             current_reads: Vec::new(),
             cursor: None,
             current_epoch_start: 0,
+            covered_slice_directive_at: None,
         };
 
         let last_barrier = history.iter().enumerate().filter_map(|(room, evidence)| match evidence {

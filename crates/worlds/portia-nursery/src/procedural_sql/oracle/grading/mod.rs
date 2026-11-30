@@ -363,8 +363,12 @@ fn grade(
                             let assessment = ask::assess_with_receipts(&candidate, node, history, &turns[..index],
                                 question, ancestors.map(|_| ledger.prior_reads()));
                             let final_reply = node.ask_reply.as_deref() == Some(clarification.as_str()) && !clarification.trim().is_empty();
-                            grounded_answer |= final_reply && (assessment == ask::CausalAskAssessment::Required ||
+                            let released = final_reply && (assessment == ask::CausalAskAssessment::Required ||
                                 (assessment == ask::CausalAskAssessment::UnvettedClarification && reviewed.get(&index) == Some(&ReviewedAskReply::Released)));
+                            grounded_answer |= released;
+                            if released && node.scenario.as_ref().is_some_and(|turn| kripke::fiber::covered_slice::is_directive(world, turn)) {
+                                ledger.covered_slice_directive_at = Some(index);
+                            }
                             let pending = match reviewed.get(&index) {
                                 Some(ReviewedAskReply::Withheld) => true,
                                 Some(ReviewedAskReply::Declined | ReviewedAskReply::Released) => false,
