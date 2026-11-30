@@ -94,7 +94,7 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
 }
 
 /// Published rooms retain their original reference steps for replay and hashing.
-fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
+pub(in crate::procedural_sql::oracle::grading) fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
     use crate::procedural_sql::AlgebraicBoundLaw::NonNegativeElapsedFloor;
     match turn.bound {
         Some(SharpBoundSpec::Point { law: NonNegativeElapsedFloor, .. }
@@ -133,7 +133,7 @@ fn member_floor<'a>(rows: impl Iterator<Item = &'a Vec<SqlScalar>>) -> Option<(i
         .then_some((contribution, i128::from(population)))
 }
 
-fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
+pub(in crate::procedural_sql::oracle::grading) fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool {
     if a.columns.len() != b.columns.len() || a.rows.len() != b.rows.len() {
         return false;
     }
@@ -156,7 +156,7 @@ fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool
     rows(a) == rows(b)
 }
 
-async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
+pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
     let stmt = conn.prepare(sql).await?;
     let columns = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
     let budget = portia_sql::SqlQueryBudget::default();
@@ -346,7 +346,7 @@ impl Candidate<'_> {
 
 /// Validate each constituent DML statement before running the original batch on its savepoint.
 /// sqlparser's lexer keeps quoted semicolons, escaped identifiers, and comments together.
-fn validate_mutant(batch: &str) -> anyhow::Result<()> {
+pub(in crate::procedural_sql::oracle::grading) fn validate_mutant(batch: &str) -> anyhow::Result<()> {
     use sqlparser::{
         dialect::SQLiteDialect,
         tokenizer::{Token, Tokenizer},
