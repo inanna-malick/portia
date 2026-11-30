@@ -281,10 +281,10 @@ where
     }
 
     let cfg_snapshot = config.clone();
-    let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
-        units.iter().cloned().enumerate().collect();
+    let capture_units = units.clone();
 
-    let (setup, ordered_shards, mut replay_worker) = run_on_lab_runtime(async move {
+    let output = output_path.to_path_buf();
+    let (setup, ordered_shards, mut replay_worker, checkpoints) = run_on_lab_runtime(async move {
         let mut workers = prewarm_workers(worker_count, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
@@ -292,6 +292,11 @@ where
             workers.iter_mut().map(|(_, worker)| worker),
             &cfg_snapshot,
         )?;
+        let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
+            &output, &setup, &cfg_snapshot, &capture_units,
+            workers.iter().map(|(_, worker)| worker))?);
+        let worker_checkpoints = Arc::clone(&checkpoints);
+        let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
         let (aux_l, layer, hidden_dim, max_plan) = (
             setup.aux_layer,
             setup.resolved_layer,
@@ -301,7 +306,7 @@ where
 
         let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan)
+                worker_checkpoints.run(idx, || execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
@@ -309,7 +314,7 @@ where
         // A requested joint replay uses one original worker. Release every other slot.
         let replay_worker = cfg_snapshot.shrink_failures.then(|| returned.pop()).flatten().map(|(_, worker)| worker);
         drop(returned);
-        Ok((setup, shards, replay_worker))
+        Ok((setup, shards, replay_worker, checkpoints))
     })?;
 
     let mut combined = OnPolicyOracleHarvester::new_merge_sink(
@@ -321,15 +326,17 @@ where
     .with_wire_style(setup.wire_style);
     combined.worker = replay_worker.as_mut();
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
-    super::finalize_oracle_capture_harvest(
+    let result = super::finalize_oracle_capture_harvest(
         combined,
         &setup,
         config,
         &units,
         train_episodes_harvested,
         branch_nodes_harvested,
-        output_path,
-    )
+        &checkpoints,
+    )?;
+    checkpoints.finish()?;
+    Ok(result)
 }
 
 pub fn run_oracle_capture_harvest_configured(

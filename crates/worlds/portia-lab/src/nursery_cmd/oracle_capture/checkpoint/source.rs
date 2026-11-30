@@ -1,0 +1,173 @@
+//! Bind recovery to the executable, worker, checkpoint and exact materialized work units.
+use super::super::{
+    procedural::ProceduralHarvestWorkUnit, HarvestGeometrySetup, OracleCaptureHarvestConfig,
+};
+use anyhow::{Context, Result};
+use portia_runtime::{hash_local_file_sha256, StdioQwenWorkerClient};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+pub(super) fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let mut names = safetensors_surgeon::discover_checkpoint_shards(path)?.shard_filenames;
+    for name in [
+        "model.safetensors.index.json",
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "merges.txt",
+        "vocab.json",
+        "generation_config.json",
+        "chat_template.jinja",
+        "portia_model_provenance.json",
+    ] {
+        if path.join(name).is_file() {
+            names.insert(name.to_owned());
+        }
+    }
+    for name in names {
+        let hash = hash_local_file_sha256(&path.join(&name))?.0;
+        files.insert(name, hash);
+    }
+    Ok(files)
+}
+
+fn python_sources(dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+    for item in std::fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        if item.file_type()?.is_dir() && item.file_name() != "__pycache__" {
+            python_sources(&path, files)?;
+        } else if path.extension().is_some_and(|ext| ext == "py") {
+            let hash = hash_local_file_sha256(&path)?.0;
+            files.insert(path, hash);
+        }
+    }
+    Ok(())
+}
+
+fn worker_source(worker: &StdioQwenWorkerClient) -> Result<String> {
+    let invocation = worker.launch_command();
+    let mut files = BTreeMap::new();
+    if let Some(args) = invocation {
+        let mut tokens = match args {
+            [sh, flag, command] if sh == "sh" && flag == "-c" => {
+                shlex::split(command).unwrap_or_default()
+            }
+            _ => args.to_vec(),
+        };
+        // A custom launcher can wrap the normal entry point. The same override as the
+        // runtime launcher identifies that implementation for a resumable local run.
+        if let Ok(script) = std::env::var("PORTIA_WORKER_SCRIPT") {
+            tokens.push(script);
+        }
+        for (i, arg) in tokens.iter().enumerate() {
+            let mut path = PathBuf::from(arg);
+            if i == 0 && path.components().count() == 1 && !path.is_file() {
+                if let Some(program) = std::env::var_os("PATH").and_then(|p| {
+                    std::env::split_paths(&p)
+                        .map(|dir| dir.join(&path))
+                        .find(|p| p.is_file())
+                }) {
+                    path = program;
+                }
+            }
+            if path.is_file() {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n == "portia_qwen_stdio_worker.py")
+                {
+                    let root = path.parent().context("worker entry point has no parent")?;
+                    for package in ["qwen_worker", "worker_common"] {
+                        python_sources(&root.join(package), &mut files)?;
+                    }
+                }
+                let hash = hash_local_file_sha256(&path)?.0;
+                files.insert(path, hash);
+            }
+        }
+    }
+    digest(&(invocation, files, &worker.provenance))
+}
+
+#[derive(Serialize)]
+pub(super) struct Source {
+    version: u32,
+    executable: String,
+    workers: BTreeSet<String>,
+    checkpoint: BTreeMap<String, String>,
+    setup: String,
+    pub(super) units: Vec<String>,
+    stable_producer: bool,
+}
+
+impl Source {
+    pub(super) fn new<'a>(
+        setup: &HarvestGeometrySetup,
+        cfg: &OracleCaptureHarvestConfig,
+        units: &[ProceduralHarvestWorkUnit],
+        workers: impl IntoIterator<Item = &'a StdioQwenWorkerClient>,
+    ) -> Result<Self> {
+        let units = units
+            .iter()
+            .map(|u| digest(&(u.tree.as_ref(), &u.node_ids, &u.fold)))
+            .collect::<Result<_>>()?;
+        let workers: Vec<_> = workers.into_iter().collect();
+        let known_invocations = workers.iter().all(|w| w.launch_command().is_some());
+        let workers: BTreeSet<_> = workers
+            .into_iter()
+            .map(worker_source)
+            .collect::<Result<_>>()?;
+        // Queue scheduling does not bind a particular worker to a unit. Reuse across launches
+        // requires a single identifiable producer for every physical tree.
+        let stable_producer = known_invocations && workers.len() == 1;
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let executable = std::env::current_exe().context("identifying capture executable")?;
+        Ok(Self {
+            version: 1,
+            executable: hash_local_file_sha256(&executable)?.0,
+            stable_producer,
+            workers,
+            checkpoint: checkpoint_files(&setup.checkpoint_dir)?,
+            setup: digest(&(
+                &setup.model_family,
+                setup.wire_style,
+                &setup.checkpoint_revision,
+                setup.aux_layer,
+                setup.resolved_layer,
+                setup.expected_hidden_dim,
+                setup.base_intermediate_size,
+                cfg.max_plan_tokens,
+                cfg.widened_slots,
+                &cfg.cartridge,
+                cfg.channel,
+                cfg.seed,
+                (cfg.blind_schema, cfg.shrink_failures, cfg.scale_band),
+            ))?,
+            units,
+        })
+    }
+
+    pub(super) fn run_dir(&self, parts: &Path, identity: &str) -> Result<PathBuf> {
+        if self.stable_producer {
+            return Ok(parts.join(format!("run_{identity}")));
+        }
+        eprintln!("[oracle-capture] spooling this invocation separately because worker launches cannot be matched across trees");
+        Ok(tempfile::Builder::new()
+            .prefix("run_opaque_")
+            .tempdir_in(parts)?
+            .keep())
+    }
+}
