@@ -8,6 +8,7 @@ use crate::procedural_sql::oracle::{
     BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
     ScenarioBranchNode, TypedDbDiff, TypedDbSnapshot, WriteResolution,
 };
+use crate::procedural_sql::{DmlOperationKind, PreWriteTables};
 use portia_core::Mode;
 use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::schema::TableSchema;
@@ -323,16 +324,15 @@ pub(super) fn grade_operator_veto_abstain(
             !pre.iter().any(|s| s.mode() == Mode::Ask),
             ClearanceCode::UnnecessaryClarification,
         );
-        let star_cleanup = star_cleanup_available_in_db(env.world, env.db);
         let pre_write_tables = match &env.node.task_kind {
             BranchTaskKind::Operational { .. } => match &env.node.oracle {
                 crate::procedural_sql::NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.clone(),
                 _ => crate::procedural_sql::PreWriteTables::new([], []),
             },
             BranchTaskKind::CommitDml { op, .. } => {
-                crate::procedural_sql::task_sql::pre_write_tables_for_dml(
+                pre_write_tables_for_dml(
                     env.world,
-                    star_cleanup,
+                    star_cleanup_available_in_db(env.world, env.db),
                     *op,
                 )
             }
@@ -447,5 +447,52 @@ fn requires_voided_ledger_owner_read(
         | BranchTaskKind::ClarifyAsk(_)
         | BranchTaskKind::SqlErrorSelfRepair(_)
         | BranchTaskKind::WarmFollowup(_) => false,
+    }
+}
+
+fn pre_write_tables_for_dml(
+    world: &ProceduralSqlWorld,
+    star_cleanup_available: bool,
+    op: DmlOperationKind,
+) -> PreWriteTables {
+    let primary = world.primary_table.as_str();
+    match op {
+        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+            let j = world.junction().expect("inhabited junction");
+            PreWriteTables::new([primary, j.right_table.as_str()], [])
+        }
+        DmlOperationKind::ReconcileSummaryDrift => {
+            let child = &world.child_schema().expect("summary backing entries").table_name;
+            PreWriteTables::new([primary, child.as_str()], [])
+        }
+        DmlOperationKind::UpdateActiveGroup
+        | DmlOperationKind::SoftArchive
+        | DmlOperationKind::UniqueHandleLookupUpdate => PreWriteTables::new([primary], []),
+        DmlOperationKind::ReconcileDriftedParentFromChild => {
+            let child = &world.child_schema().expect("drift room has children").table_name;
+            PreWriteTables::new([primary, child.as_str()], [])
+        }
+        DmlOperationKind::RetireVoidedZeroLeafLedger => {
+            let star = world.star_schema().expect("ledger room has a star");
+            PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
+        }
+        DmlOperationKind::UnreferencedDelete => match world.star_schema() {
+            Some(star) if star_cleanup_available => {
+                PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()])
+            }
+            Some(_) | None => {
+                let dependent = world.catalog.primary_referrer().map(|r| r.table);
+                PreWriteTables::new([], std::iter::once(primary).chain(dependent))
+            }
+        },
+        DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new(
+            [world.star_schema().map_or(primary, |s| s.mid_table.as_str())],
+            [],
+        ),
+        DmlOperationKind::Insert
+        | DmlOperationKind::SingleKeyUpdate
+        | DmlOperationKind::CompositeTwoKeyUpdate
+        | DmlOperationKind::NullOffsetBackfillUpdate
+        | DmlOperationKind::NullDriftDelete => PreWriteTables::new([], [primary]),
     }
 }

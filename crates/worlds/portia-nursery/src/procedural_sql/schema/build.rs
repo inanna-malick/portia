@@ -2,6 +2,8 @@
 //! prevalence, unified `slot_ord` PK combinator, `IdentifierSwarm` near-miss centering around
 //! `NeedleDepth`, and multi-row set-predicate seeding.
 
+pub(super) mod sampling;
+
 use std::collections::BTreeSet;
 
 use crate::procedural_sql::{MidLedgerId, PrimaryEntityId};
@@ -371,9 +373,9 @@ impl ProceduralSqlWorld {
 
         let focal_limit = spec.haystack_row_count.min(14);
         let mut focal_runner =
-            crate::procedural_sql::roguelite_deck::seeded_test_runner(mix64(spec.seed, 0x464f_4341));
+            crate::roguelite_lattice::sampling::proptest_support::seeded_test_runner(mix64(spec.seed, 0x464f_4341));
         let focal_count =
-            crate::procedural_sql::roguelite_deck::draw_strategy(&mut focal_runner, min_focal..=focal_limit);
+            crate::roguelite_lattice::sampling::proptest_support::draw_strategy(&mut focal_runner, min_focal..=focal_limit);
         let extra_haystack_count = spec.haystack_row_count.saturating_sub(focal_count);
         let needle_index = spec
             .stress_vector
