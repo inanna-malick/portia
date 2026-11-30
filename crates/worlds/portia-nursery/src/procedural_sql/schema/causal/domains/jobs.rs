@@ -57,7 +57,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
         noun,
         batch,
         key,
-        rows: (rows - launches).max(1),
+        rows: (rows - launches).max(2 * launches / 5 + 1),
         launches,
         clock: 1_790_000_000 + (w.seed % 90_000) as i64,
         jitter: (w.seed % 23 + 1) as i64,
@@ -100,19 +100,31 @@ pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: 
     };
     let launches = b.launches;
     let done = launches * 3 / 5;
+    let pending = launches - done;
+    let unrelated = n - pending;
+    let (alternate_start, alternate_end) = if unfinished {
+        (
+            format!("{clock}-300"),
+            format!("{clock}-180+(2*(x%2)-1)*{delta}"),
+        )
+    } else {
+        (format!("{clock}-3300"), "NULL".to_owned())
+    };
     let active = if unfinished {
         format!("x>{done}")
     } else {
         "0".into()
     };
     // Complete sessions have varying durations; their paired deviations sum to zero.
-    // The 100 focal rows follow all background entries in physical primary-key order.
-    format!("INSERT INTO {d} VALUES ({k},'{scope}',{clock}),({k}+1,'Predecessor {scope}',{clock}-86400);
+    // The focal/peer completion swap is beyond the preview and preserves every column marginal.
+    format!("INSERT INTO {d} VALUES ({k},'{scope}',{clock}),({k}+1,'Adjacent {scope}',{clock});
 INSERT INTO {m} VALUES({k}),({k}+1);
 INSERT INTO {l} VALUES({k},{k},{k}),({k}+1,{k}+1,{k}),({k}+2,{k},{k}+1);
-WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{unrelated})
 INSERT INTO {r} SELECT {k}+x,{k}+2,{clock}-87000,{clock}-86600 FROM seq;
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{launches})
 INSERT INTO {r} SELECT {k}+{n}+x,{k}+(x%2),CASE WHEN {active} THEN {clock}-3300 ELSE {clock}-300 END,
-CASE WHEN {active} THEN {projected_finish} ELSE {clock}-180+(2*(x%2)-1)*{delta} END FROM seq;")
+CASE WHEN {active} THEN {projected_finish} ELSE {clock}-180+(2*(x%2)-1)*{delta} END FROM seq;
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{pending})
+INSERT INTO {r} SELECT {k}+{n}+{launches}+x,{k}+2,{alternate_start},{alternate_end} FROM seq;")
 }
