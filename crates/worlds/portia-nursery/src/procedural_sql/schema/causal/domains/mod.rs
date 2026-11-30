@@ -1,6 +1,8 @@
 //! Operational relations for the billing, deployment, analytics, and access-control arcs.
 use crate::procedural_sql::{DbProjectionOp, OperationalSqlWorld, WorldPartition};
 pub(crate) mod billing;
+pub(crate) mod jobs;
+pub(crate) mod audience;
 
 pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
     let partition = match world.partition {
@@ -13,6 +15,8 @@ pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
 pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
     match world.state.projection {
         DbProjectionOp::Billing { .. } => billing::ddl(world),
+        DbProjectionOp::Cohort { .. } => jobs::ddl(world),
+        DbProjectionOp::CohortRollup { .. } => audience::ddl(world),
         _ => unreachable!("non-billing projection delegated to billing domain"),
     }
 }
@@ -20,6 +24,8 @@ pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
 pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
     match world.state.projection {
         DbProjectionOp::Billing { retained_history } => billing::seed(world, retained_history),
+        DbProjectionOp::Cohort { unfinished_jobs } => jobs::seed(world, unfinished_jobs),
+        DbProjectionOp::CohortRollup { window_scoped_cap } => audience::seed(world, window_scoped_cap),
         _ => unreachable!("non-billing projection delegated to billing domain"),
     }
 }
