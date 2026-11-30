@@ -398,6 +398,24 @@ fn every_reported_endpoint_must_support_the_claim_and_the_attendance_ask_stays_r
             ),
             CausalAskAssessment::Redundant
         );
+        let only_neighbor = format!("SELECT d.{date}, d.{people} FROM {windows} w JOIN {days} d USING({key}) WHERE w.{tag}='Prior {}'", b.scope);
+        assert_eq!(
+            ask_after_reads(&tree.world, node, &[only_neighbor], actual_question),
+            CausalAskAssessment::ProbeFirst
+        );
+        let observed_prefix = &public.observed_steps[..public.observed_steps.len() - 1];
+        assert_eq!(
+            assess_causal_ask_with_ancestry(
+                &tree.world,
+                &db,
+                node,
+                &public.inherited_history,
+                observed_prefix,
+                "Are individually signed attendance records available from another team?",
+                &tree.ancestors_of(END).unwrap()
+            ),
+            CausalAskAssessment::NeedsReview
+        );
         let reply = node.ask_reply.as_deref().unwrap();
         assert!(!reply.trim().is_empty() && !reply.contains("75"));
         let mut attempted = tree.clone();
