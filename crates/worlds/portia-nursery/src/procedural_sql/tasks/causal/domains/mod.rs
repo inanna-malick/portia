@@ -5,6 +5,8 @@ mod jobs;
 mod audience;
 mod rollup;
 mod workspace;
+#[cfg(test)]
+mod tests;
 
 pub(super) fn read(sql: String, tables: &[&str]) -> NodeOracleSpec {
     NodeOracleSpec::ReadQuery { reference_sql: sql, ordered: true, required_tables: tables.iter().map(|s| (*s).to_owned()).collect() }
