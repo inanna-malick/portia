@@ -597,14 +597,19 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         replay_lineage_checking_target_steps, CalibrationExercise, ScenarioLanguage, SessionAccessMode,
     };
     for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
-        let bank = build_calibration_scenario_bank_for_channel(channel, None, 1, 42, None, 1, false)?;
+        let bank = if let Some(dir) = std::env::var_os("PORTIA_SEALED_NURSERY_BANK_DIR") {
+            let name = if channel.is_subagent() { "subagent" } else { "colleague" };
+            crate::load_scenario_bank_json(&std::path::Path::new(&dir).join(format!("calibration_operational_24w_{name}.json")))?
+        } else {
+            build_calibration_scenario_bank_for_channel(channel, None, 1, 42, None, 1, false)?
+        };
+        for tree in &bank.trees { bank.prepare_tree(tree.clone(), None, true, None, 1, None)?; }
         let tree = &bank.trees[0];
         let node = tree.nodes.iter().find(|n| n.parent_node_id().is_some() &&
             n.scenario.as_ref().and_then(|t| t.calibration_exercise) == Some(CalibrationExercise::ReadOnly)).unwrap();
         let nid = node.node_id();
         let parent = node.parent_node_id().unwrap();
         assert!(!tree.nodes[parent].is_read_only());
-        bank.prepare_tree(tree.clone(), None, true, None, 1, None)?;
         bank.content_identity()?;
         replay_lineage_checking_target_steps(tree, parent, |driver, _, _| {
             assert!(!driver.backend().is_read_only());
