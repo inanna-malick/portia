@@ -640,9 +640,39 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
     tree.nodes[1].reference_steps[1].payload =
         format!("{} AND \"{facet}\" = 777;", update.trim_end_matches(';'));
 
+    let scratch = tempfile::tempdir().unwrap();
+    let worker = super::live_clarification::write_scripted_worker(scratch.path(), tree, 1, None, None);
+    let manifest = scratch.path().join("test-cartridge.json");
+    let slot = serde_json::json!({"0": [{"slot_lo": 32, "slot_hi": 33,
+        "w_gate": [[0.25]], "w_up": [[0.5]], "w_down": [[0.25]]}]});
+    std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({
+        "model_id": "Qwen/Qwen3.5-0.8B-Base", "base_intermediate_size": 32, "widened_slots": 1,
+        "banks": {"OrientTrunk": slot, "ModePayload:Ask": slot, "Prefill:ToolObs": slot}
+    })).unwrap()).unwrap();
     let run = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        loaded_bank: Some(bank.clone()), self_check: true, ..Default::default()
+        loaded_bank: Some(bank.clone()), structural_only: true, jobs: 1,
+        cartridge: portia_core::CartridgeRequestSpec::ExplicitFile(manifest),
+        worker_cmd: Some(format!("python3 -u {}", worker.display())), ..Default::default()
     }).unwrap();
+    let journal = std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap();
+    let mut committed = Vec::new();
+    let mut replayed = Vec::new();
+    let mut reply_span = None;
+    for line in journal.lines() {
+        let (room, bank, ids, batches, text): (usize,String,Vec<u32>,bool,String) = serde_json::from_str(line).unwrap();
+        if room == 0 && text.contains(answer) {
+            reply_span = Some((bank.clone(), ids[0]));
+        }
+        let entries = ids.into_iter().map(|id| (bank.clone(), id));
+        if room == 0 {
+            committed.extend(entries);
+        } else if room == 1 && batches {
+            replayed.extend(entries);
+        }
+    }
+    assert_eq!(committed, replayed, "child must restore every acknowledged parent token under the same mounted bank");
+    assert!(replayed.contains(&reply_span.unwrap()));
+    assert!(replayed.iter().any(|(bank,_)| bank == "ModePayload:Ask"));
     let regraded = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
     for report in [&run, &regraded] {
         let parent = &report.episodes[0].nodes[0];
@@ -660,9 +690,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         assert_eq!(report.overall.needs_review, 1);
     }
     assert_eq!(run.episodes[0].nodes[0].spec_reviews, regraded.episodes[0].nodes[0].spec_reviews);
-    let mut simulated_structural_worker_report = run;
-    simulated_structural_worker_report.self_check = false;
-    let offline = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(simulated_structural_worker_report, &bank).unwrap();
+    let offline = regraded.clone();
     assert_eq!(offline.episodes[0].nodes[0].verdict, NodeEvalVerdict::NeedsReview);
     assert_eq!(offline.overall, regraded.overall);
     assert_eq!(offline.episodes[0].nodes[1], regraded.episodes[0].nodes[1]);
@@ -682,6 +710,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         review.judge = Some(serde_json::from_value(receipt).unwrap());
         let judged = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(archived, &bank).unwrap();
         assert_eq!(judged.episodes[0].nodes[1], offline.episodes[0].nodes[1]);
+        assert_eq!(std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(), journal);
         assert!(judged.episodes[0].nodes[0].verdict.is_pass(), "{:?}", judged.episodes[0].nodes[0].verdict);
         assert_eq!(judged.overall.passed, 2);
         assert_eq!(judged.overall.ungraded, 0);

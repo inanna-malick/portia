@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const WORKER: &str = r#"
-import json, sys
+import hashlib, json, sys, zlib
 from pathlib import Path
 root = Path(__file__).parent
+manifest = root / "test-cartridge.json"
 rooms = json.loads((root / "rooms.json").read_text())
 room = -1
 for line in sys.stdin:
@@ -19,7 +20,11 @@ for line in sys.stdin:
     op = request["op"]
     response = {"status": "prefilled", "token_ids": [4]}
     if op == "runtime_metadata":
-        response = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
+        provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": manifest.exists()}
+        if manifest.exists():
+            provenance["cartridge_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        response = {"status": "runtime_metadata", "provenance": provenance,
+                    "available_banks": list(json.loads(manifest.read_text())["banks"]) if manifest.exists() else []}
     elif op == "reset_session":
         room += 1
         index = 0
@@ -40,6 +45,12 @@ for line in sys.stdin:
             if observation.startswith(("NUDGED: ", "CLARIFIED: ")):
                 with (root / "replies.jsonl").open("a") as stream:
                     print(json.dumps([room, observation.split(": ", 1)[1]]), file=stream)
+    if manifest.exists() and op in ("prefill", "prefill_untraced", "consume_token"):
+        batches = bool(request.get("token_batches"))
+        if op != "consume_token" and not batches:
+            response["token_ids"] = [5000 + zlib.crc32(request.get("text", "").encode()) % 50000]
+        with (root / "replay.jsonl").open("a") as journal:
+            print(json.dumps([room, request.get("bank"), response["token_ids"], batches, request.get("text", "")]), file=journal)
     print(json.dumps(response), flush=True)
 "#;
 
@@ -56,13 +67,9 @@ fn play(
     result
 }
 
-pub(super) fn play_script(
-    tree: &ScenarioBranchTree,
-    leaf: usize,
-    early_ask: Option<usize>,
-    leaf_script: Option<&[(Mode, String)]>,
-) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
-    let tmp = tempfile::tempdir().unwrap();
+pub(super) fn write_scripted_worker(
+    dir: &std::path::Path, tree: &ScenarioBranchTree, leaf: usize, early_ask: Option<usize>, leaf_script: Option<&[(Mode, String)]>,
+) -> std::path::PathBuf {
     let rooms: Vec<Vec<Value>> = tree
         .lineage_to(leaf).unwrap()
         .iter()
@@ -95,14 +102,26 @@ pub(super) fn play_script(
         })
         .collect();
     std::fs::write(
-        tmp.path().join("rooms.json"),
+        dir.join("rooms.json"),
         serde_json::to_vec(&rooms).unwrap(),
     )
     .unwrap();
-    let worker = tmp.path().join("worker.py");
+    let worker = dir.join("worker.py");
     std::fs::write(&worker, WORKER).unwrap();
-    let log = tmp.path().join("replies.jsonl");
+    let log = dir.join("replies.jsonl");
     std::fs::write(&log, "").unwrap();
+    worker
+}
+
+pub(super) fn play_script(
+    tree: &ScenarioBranchTree,
+    leaf: usize,
+    early_ask: Option<usize>,
+    leaf_script: Option<&[(Mode, String)]>,
+) -> (Vec<ScenarioNodeReceipt>, Vec<(usize, String)>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = write_scripted_worker(tmp.path(), tree, leaf, early_ask, leaf_script);
+    let log = tmp.path().join("replies.jsonl");
     let bank = NurseryScenarioBankJson {
         surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
