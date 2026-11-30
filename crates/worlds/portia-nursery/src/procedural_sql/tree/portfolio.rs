@@ -11,7 +11,7 @@ use super::{NurseryAct, ScenarioBranchTree, XHardFlavor};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
 use crate::procedural_sql::prompts::InteractionChannel;
 use crate::procedural_sql::{ArcTemplate, CausalWorldState, DbProjectionOp, DispatchFrontier,
-    OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
+    OperationalDisturbances, OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
 
 const WORLDS_PER_FAMILY: usize = 12;
 
@@ -107,9 +107,14 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     episode: usize, band: Option<BiasedScaleBand>) -> ScenarioBranchTree {
     let families = ArcTemplate::REPORTED;
     let replicate = episode / families.len();
+    // Rotate across all four schema shapes in every four independent seeds per family.
+    // Swapping the two low replicate bits keeps the schema schedule distinct from the act schedule.
+    let offset = mix64(seed, (episode % families.len()) as u64);
+    let stratum = replicate / 4 + 2 * (replicate % 2) + (replicate % 4) / 2;
+    let disturbances = OperationalDisturbances::from_stratum(offset.wrapping_add(stratum as u64));
     let seed = sampled_seed(purpose, seed, episode);
     let state = CausalWorldState {
-        disturbances: Default::default(),
+        disturbances,
         projection: projection(families[episode % families.len()], replicate),
         operational_rows: operational_rows(seed, band),
     };
@@ -134,7 +139,7 @@ pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, see
         .enumerate().map(|(episode, control)| {
             let purpose = OperationalWorldPurpose::Control(control);
             let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
-            let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(world_seed), projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
             let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
             super::operational_tree(world, channel, episode)
         }).collect()
