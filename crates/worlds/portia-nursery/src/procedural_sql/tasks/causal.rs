@@ -131,7 +131,7 @@ pub struct AskGrounding {
     /// Complete physical relations required before the operator may disclose the missing fact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_reads: Vec<String>,
-    /// Every scalar must have been disclosed. Uncatalogued wording must cite each value explicitly.
+    /// Every scalar must have been disclosed. The independent judge compares its use in unseen wording against the actual earlier observations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_citations: Vec<portia_sql::SqlScalar>,
     /// Complete localized paraphrases which request the authored clarification.
