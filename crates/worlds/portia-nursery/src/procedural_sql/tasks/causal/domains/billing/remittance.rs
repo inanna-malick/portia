@@ -229,7 +229,8 @@ mod tests {
     #[test]
     fn identical_prefixes_reveal_distinct_remittance_actions_and_real_payment_guards() -> Result<()>
     {
-        for (rows, seed) in [(150, 71), (7, 4)] {
+        let mut followups = std::collections::BTreeMap::new();
+        for (rows, seed) in [(150, 71), (1, 71), (7, 4)] {
             let triplet = tree::calibration_candidate_cardinality_triplet(
                 InteractionChannel::HumanColleague,
                 seed,
@@ -281,6 +282,18 @@ mod tests {
                     let db = open_node_pre_state_backend(&world.world, n)?;
                     let candidates = query_sqlite_relation(&db, &n.reference_steps[step].payload)?;
                     assert_eq!(candidates.rows.len(), [0, 1, 3][arm]);
+                    ensure!(query_sqlite_relation(&db, "PRAGMA foreign_key_check")?.rows.is_empty());
+                    // The nominated diagnostic, actual candidate IDs, authorized response,
+                    // following SQL and executed receipts must survive a nuisance-size shrink.
+                    let signature = serde_json::to_vec(&(
+                        &n.reference_steps[step..], &n.ask_reply, &candidates,
+                        &receipt.observed_steps[step..], &n.oracle,
+                    ))?;
+                    if let Some(wider) = followups.insert((seed, arm, entry), signature.clone()) {
+                        assert_eq!(wider, signature, "resizing changed a remittance branch");
+                    }
+                    let relation = Allocations::new(world.world.operational().unwrap());
+                    assert!(relation.statement(1) > relation.billing.key + i64::from(u16::MAX));
                     assert_eq!(
                         n.reference_steps[step + 1].mode,
                         [Mode::Abstain, Mode::Read, Mode::Ask][arm]
