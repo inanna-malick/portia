@@ -20,6 +20,26 @@ const FIXTURE: &str = concat!(
     "/tests/fixtures/ask_qualification"
 );
 const ORIGINAL_SHA: &str = "229d460a8ca65a280cb25d807d9deafcf8605e11ec91a14887f6c5f2c8844837";
+const V4_FRESH_SHA: &str = "5f07283284882b91ddcd726d43e543bdcd6b67bcc22183ee6b0b25b2f4dba4fa";
+const V5_FRESH_SHA: &str = "6a95c1b1115e3f30cd94771fc12db5dbe9f877b4cc902ae95d0930b02c77395d";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rubric {
+    V3,
+    V4,
+    V5,
+}
+
+impl Rubric {
+    fn version(self) -> &'static str {
+        match self {
+            Self::V3 => "sql-public-clarification-v3",
+            Self::V4 => "sql-public-clarification-v4",
+            Self::V5 => "sql-public-clarification-v5",
+        }
+    }
+}
+
 const CASES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/ask_qualification/cases.json"
@@ -97,7 +117,9 @@ struct Trial {
     receipt: Option<SpecDefectJudgeReceipt>,
 }
 
-struct RecordingJudge {
+struct RecordingJudge<'a> {
+    rubric: Rubric,
+    contract_sha256: Option<&'a str>,
     live: Option<CodexExecChatTransport>,
     replay: Option<Trial>,
     request_sha256: Option<String>,
@@ -106,7 +128,7 @@ struct RecordingJudge {
     public_input: serde_json::Value,
 }
 
-impl ChatCompletionTransport for RecordingJudge {
+impl ChatCompletionTransport for RecordingJudge<'_> {
     fn complete_chat(&mut self, _: &ChatCompletionRequest) -> Result<String> {
         anyhow::bail!("missing qualification response schema")
     }
@@ -132,7 +154,20 @@ impl ChatCompletionTransport for RecordingJudge {
                     .iter()
                     .all(|k| obj.contains_key(*k)))
         );
-        let digest = super::digest(&(request, schema.context("missing judge schema")?))?;
+        let response_schema = schema.context("missing judge schema")?;
+        if let Some(expected) = self.contract_sha256 {
+            let measured = super::digest(&(
+                &request.model,
+                self.rubric.version(),
+                &request.messages[0].content,
+                response_schema,
+            ))?;
+            ensure!(
+                measured == expected,
+                "replayed judge contract differs from the qualification manifest"
+            );
+        }
+        let digest = super::digest(&(request, response_schema))?;
         self.request_sha256 = Some(digest.clone());
         let outcome = if let Some(live) = &mut self.live {
             live.complete_chat_with_schema(request, schema)
@@ -176,9 +211,20 @@ fn run_trial(
     mut review: SpecDefectReview,
     replay: Option<Trial>,
     dir: &Path,
-    legacy_v3: bool,
+    rubric: Rubric,
+    contract_sha256: Option<&str>,
 ) -> Result<Trial> {
+    ensure!(
+        rubric == Rubric::V5 || replay.is_some(),
+        "only the current rubric can run a live qualification"
+    );
+    let public_input = match rubric {
+        Rubric::V3 | Rubric::V4 => review.evidence.blind_ask_input_legacy(),
+        Rubric::V5 => review.evidence.blind_ask_input(),
+    };
     let mut transport = RecordingJudge {
+        rubric,
+        contract_sha256,
         live: replay
             .is_none()
             .then(|| CodexExecChatTransport::from_luna_env(Some(DEFAULT_CODEX_LUNA_MODEL))),
@@ -186,22 +232,24 @@ fn run_trial(
         request_sha256: None,
         response: None,
         transport_error: None,
-        public_input: review.evidence.blind_ask_input(),
+        public_input,
     };
-    let adjudication = if legacy_v3 {
-        ensure!(
-            transport.replay.is_some(),
-            "v3 has been retired from live qualification"
-        );
-        review.adjudicate_using(
-            None,
-            Some(&mut transport),
-            dir,
-            "sql-public-clarification-v3",
-            super::spec_defect::LEGACY_ASK_INSTRUCTIONS,
-        )
-    } else {
-        review.adjudicate_at(None, Some(&mut transport), dir)
+    let adjudication = match rubric {
+        Rubric::V5 => review.adjudicate_at(None, Some(&mut transport), dir),
+        Rubric::V3 | Rubric::V4 => {
+            let instructions = if rubric == Rubric::V3 {
+                super::spec_defect::LEGACY_ASK_INSTRUCTIONS
+            } else {
+                super::spec_defect::V4_ASK_INSTRUCTIONS
+            };
+            review.adjudicate_using(
+                None,
+                Some(&mut transport),
+                dir,
+                rubric.version(),
+                instructions,
+            )
+        }
     };
     let adjudication_error = adjudication.err().map(|error| format!("{error:#}"));
     let request_sha256 = transport
@@ -261,11 +309,12 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
     let out = std::path::PathBuf::from(
         std::env::var("PORTIA_ASK_QUALIFICATION_OUT").context("select a new output directory")?,
     );
+    check_v5_inputs()?;
     fs::create_dir(&out)?;
     let panel = std::env::var("PORTIA_ASK_QUALIFICATION_PANEL")
-        .context("select the frozen v4 fresh or regression panel")?;
+        .context("select a frozen v5 panel (original, v4, or fresh)")?;
     let (contents, hash) = panel_cases(&panel)?;
-    let cases = frozen_cases(&contents, &hash)?;
+    let cases = frozen_cases(&contents, hash)?;
     fs::write(out.join("cases.json"), contents)?;
     let ordered: Vec<_> = cases.iter().collect();
     std::thread::scope(|scope| -> Result<()> {
@@ -275,7 +324,14 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
                 let out = &out;
                 scope.spawn(move || -> Result<()> {
                     for (id, (review, _)) in chunk.iter().copied() {
-                        let trial = run_trial(id, review.clone(), None, &out.join("cache"), false)?;
+                        let trial = run_trial(
+                            id,
+                            review.clone(),
+                            None,
+                            &out.join("cache"),
+                            Rubric::V5,
+                            None,
+                        )?;
                         fs::write(
                             out.join(format!("{id}.json")),
                             serde_json::to_vec_pretty(&trial)?,
@@ -314,68 +370,126 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
 
 #[test]
 fn frozen_blind_ask_qualification_replays_all_original_findings() -> Result<()> {
-    replay_panel(Path::new(FIXTURE), CASES, ORIGINAL_SHA, true)
+    let cases = frozen_cases(CASES, ORIGINAL_SHA)?;
+    replay_panel(Path::new(FIXTURE), &cases, Rubric::V3, None)?;
+    Ok(())
 }
 
-fn panel_cases(panel: &str) -> Result<(String, String)> {
-    match panel {
-        "regressions" => Ok((CASES.to_string(), ORIGINAL_SHA.to_string())),
-        "fresh" => Ok((
-            fs::read_to_string(Path::new(FIXTURE).join("v4/cases.json"))?,
-            FRESH_SHA.to_string(),
-        )),
-        _ => anyhow::bail!("unknown v4 qualification panel"),
-    }
+fn panel_cases(panel: &str) -> Result<(String, &'static str)> {
+    let (file, sha) = match panel {
+        "original" => return Ok((CASES.to_string(), ORIGINAL_SHA)),
+        "v4" => ("v4/cases.json", V4_FRESH_SHA),
+        "fresh" => ("v5/cases.json", V5_FRESH_SHA),
+        _ => anyhow::bail!("unknown v5 qualification panel: {panel}"),
+    };
+    Ok((fs::read_to_string(Path::new(FIXTURE).join(file))?, sha))
 }
-const FRESH_SHA: &str = "5f07283284882b91ddcd726d43e543bdcd6b67bcc22183ee6b0b25b2f4dba4fa";
+
+fn check_v5_inputs() -> Result<()> {
+    let mut questions = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for panel in ["original", "v4", "fresh"] {
+        let (contents, sha) = panel_cases(panel)?;
+        for (id, (review, _)) in frozen_cases(&contents, sha)? {
+            ensure!(
+                ids.insert(id) && questions.insert(review.evidence.question),
+                "duplicate v5 question across frozen qualification panels"
+            );
+        }
+    }
+    ensure!(questions.len() == 72, "incomplete v5 qualification panels");
+    Ok(())
+}
+
+#[test]
+fn all_v5_qualification_questions_are_frozen_and_disjoint() -> Result<()> {
+    check_v5_inputs()
+}
 
 #[test]
 fn v4_blind_ask_qualification_replays_both_frozen_panels() -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("ask_qualification_v4.json"))?;
+    let manifest = serde_json::from_str(include_str!("ask_qualification_v4.json"))?;
+    verify_release(
+        "v4",
+        Rubric::V4,
+        &manifest,
+        &[("regressions", "original"), ("fresh", "v4")],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn v5_blind_ask_qualification_replays_all_three_frozen_panels() -> Result<()> {
+    let manifest = serde_json::from_str(include_str!("ask_qualification_v5.json"))?;
+    let qualified = verify_release(
+        "v5",
+        Rubric::V5,
+        &manifest,
+        &[("original", "original"), ("v4", "v4"), ("fresh", "fresh")],
+    )?;
     ensure!(
-        manifest["request_contract_sha256"] == super::spec_defect::public_ask_contract_digest()?
+        qualified == super::spec_defect::public_ask_qualified(),
+        "official judge qualification differs from its replayed findings"
     );
+    Ok(())
+}
+
+fn verify_release(
+    release: &str,
+    rubric: Rubric,
+    manifest: &serde_json::Value,
+    panels: &[(&str, &str)],
+) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    ensure!(
+        manifest["model"] == DEFAULT_CODEX_LUNA_MODEL
+            && manifest["rubric_version"] == rubric.version()
+    );
+    ensure!(
+        manifest["panels"]
+            .as_object()
+            .context("missing qualification panels")?
+            .len()
+            == panels.len()
+    );
+    let contract = manifest["request_contract_sha256"]
+        .as_str()
+        .context("missing request contract hash")?;
     let mut qualified = true;
     let mut questions = BTreeSet::new();
-    for panel in ["regressions", "fresh"] {
-        let (contents, sha) = panel_cases(panel)?;
-        let fixture = Path::new(FIXTURE).join("v4").join(panel);
-        replay_panel(&fixture, &contents, &sha, false)?;
-        let signed = &manifest["panels"][panel];
+    let mut ids = BTreeSet::new();
+    for &(name, source) in panels {
+        let (contents, sha) = panel_cases(source)?;
+        let cases = frozen_cases(&contents, sha)?;
+        for (id, (review, _)) in &cases {
+            ensure!(
+                ids.insert(id.clone()) && questions.insert(review.evidence.question.clone()),
+                "duplicate candidate across qualification panels"
+            );
+        }
+        let fixture = Path::new(FIXTURE).join(release).join(name);
+        let score = replay_panel(&fixture, &cases, rubric, Some(contract))?;
+        let signed = &manifest["panels"][name];
         let trials = fs::read(fixture.join("trials.json"))?;
         ensure!(
             signed["cases_sha256"] == sha
                 && signed["trials_sha256"] == format!("{:x}", Sha256::digest(&trials))
         );
-        let result: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.join("score.json"))?)?;
-        for key in [
-            "accepted_valid",
-            "rejected_invalid",
-            "transport_errors",
-            "invalid_findings",
-        ] {
-            ensure!(
-                signed[key] == result[key],
-                "qualification receipt changed {key} in {panel}"
-            );
-        }
-        qualified &= result["qualified"] == true;
-        for id in frozen_cases(&contents, &sha)?.keys() {
-            ensure!(
-                questions.insert(id.clone()),
-                "duplicate candidate across the regression and fresh panels"
-            );
-        }
+        ensure!(
+            serde_json::from_value::<Score>(signed.clone())? == score,
+            "qualification manifest differs from the original responses in {name}"
+        );
+        qualified &= score.qualified;
     }
-    ensure!(qualified == super::spec_defect::public_ask_qualified());
-    Ok(())
+    Ok(qualified)
 }
 
-fn replay_panel(fixture: &Path, contents: &str, sha: &str, legacy_v3: bool) -> Result<()> {
-    let cases = frozen_cases(contents, sha)?;
+fn replay_panel(
+    fixture: &Path,
+    cases: &BTreeMap<String, (SpecDefectReview, SpecDefectDecision)>,
+    rubric: Rubric,
+    contract_sha256: Option<&str>,
+) -> Result<Score> {
     let dir = tempfile::tempdir()?;
     let trials: Vec<Trial> = serde_json::from_slice(&fs::read(fixture.join("trials.json"))?)?;
     for trial in &trials {
@@ -387,14 +501,15 @@ fn replay_panel(fixture: &Path, contents: &str, sha: &str, legacy_v3: bool) -> R
             review.clone(),
             Some(trial.clone()),
             dir.path(),
-            legacy_v3,
+            rubric,
+            contract_sha256,
         )?;
         ensure!(actual == *trial, "offline ruling changed for {}", trial.id);
     }
     let recorded: Score = serde_json::from_slice(&fs::read(fixture.join("score.json"))?)?;
     ensure!(
-        score(&cases, &trials)? == recorded,
+        score(cases, &trials)? == recorded,
         "published qualification result changed"
     );
-    Ok(())
+    Ok(recorded)
 }
