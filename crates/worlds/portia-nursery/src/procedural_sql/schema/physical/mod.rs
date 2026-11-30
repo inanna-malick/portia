@@ -10,10 +10,39 @@ use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use super::{causal, CausalWorldState, ClassicSqlWorld, DbProjectionOp};
 use crate::procedural_sql::{query_sqlite_relation, WorldIdentifierInventory, WorldPartition};
 
+/// Sampling role recorded in the bank along with the concrete SQLite world.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalWorldPurpose {
+    Calibration,
+    Standard,
+    Development,
+    Control(ScenarioControl),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioControl {
+    ContextSwitchHygiene,
+    FlaggedSpecDefect,
+    RedundantAsk,
+    HumanIntentChoice,
+}
+
+impl OperationalWorldPurpose {
+    pub const fn partition(self) -> WorldPartition {
+        match self {
+            Self::Calibration => WorldPartition::CalibrationTrain,
+            Self::Standard | Self::Development | Self::Control(_) => WorldPartition::HeldOutEval,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationalSqlWorld {
     pub partition: WorldPartition,
+    pub purpose: OperationalWorldPurpose,
     pub seed: u64,
     pub state: CausalWorldState,
 }
@@ -86,15 +115,21 @@ impl ProceduralSqlWorld {
         seed: u64,
         state: CausalWorldState,
     ) -> Result<Self> {
-        Self::hydrate(OperationalSqlWorld {
-            partition,
-            seed,
-            state,
-        })
+        let purpose = match partition {
+            WorldPartition::CalibrationTrain => OperationalWorldPurpose::Calibration,
+            WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
+        };
+        Self::for_purpose(purpose, seed, state)
+    }
+
+    pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
+        Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state })
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         use causal::{domains, tracers};
+        ensure!(operational.purpose.partition() == operational.partition,
+            "operational purpose and lexical partition disagree");
         let (ddl, seeds, domain_slug) = match operational.state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
                 tracers::ddl_sql(&operational),
