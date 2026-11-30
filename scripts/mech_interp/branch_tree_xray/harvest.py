@@ -299,7 +299,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
                 if fail_closed_capture:
                     for ep_chk in parsed.get("episodes", []):
                         for n_chk in ep_chk.get("nodes", []):
-                            if n_chk.get("node_kind") == "category_arm" and not _pkg._is_pass_verdict(n_chk.get("verdict")):
+                            if n_chk.get("node_kind") == "category_arm" and _pkg._is_failed_verdict(n_chk.get("verdict")):
                                 ptids_chk = n_chk.get("prompt_token_ids")
                                 if not isinstance(ptids_chk, list) or len(ptids_chk) == 0:
                                     raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
@@ -448,7 +448,7 @@ def discover_differential_branch_pairs(
 
         for pid, children in by_parent.items():
             passed_c = [c for c in children if _pkg._is_pass_verdict(c.get("verdict"))]
-            failed_c = [c for c in children if not _pkg._is_pass_verdict(c.get("verdict"))]
+            failed_c = [c for c in children if _pkg._is_failed_verdict(c.get("verdict"))]
             if not failed_c:
                 continue
             fallback_pc = (

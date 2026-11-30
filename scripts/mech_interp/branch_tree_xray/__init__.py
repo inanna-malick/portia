@@ -39,6 +39,8 @@ from ..frontier_db import (
     _extract_turn_mode_and_payload,
     _infer_expected_vs_observed_modes,
     _is_pass_verdict,
+    _is_failed_verdict,
+    _verdict_tier,
 )
 from ..model_hooks import (
     CartridgeBankMounter,

@@ -411,7 +411,7 @@ def reconstruct_node_lineage_spans(
 def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_limit: int = 6) -> Dict[str, Any]:
     """
     Audit `ungraded == 0`, count `unbroken` vs `checkpoint_rescued` vs `broken_ancestor` by depth,
-    verify every unbroken `d >= 1` child has a passing parent and non-empty `inherited_history`,
+    verify every unbroken `d >= 1` child has a physically usable parent and non-empty `inherited_history`,
     and extract sample verbatim reconstructed context windows for visual spot-checking.
     """
     by_depth: Dict[int, Dict[str, int]] = {}
@@ -425,14 +425,16 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
             lin = str(n.get("lineage", "unknown"))
             verdict = n.get("verdict")
             passed = _pkg._is_pass_verdict(verdict)
-            ungraded = (isinstance(verdict, dict) and "ungraded" in verdict) or str(verdict).lower() == "ungraded"
+            ungraded = _pkg._verdict_tier(verdict) == "ungraded"
+            pending = _pkg._verdict_tier(verdict) == "needs_review"
 
             bucket = by_depth.setdefault(
-                d, {"nodes": 0, "passed": 0, "ungraded": 0, "unbroken": 0, "checkpoint_rescued": 0, "broken_ancestor": 0}
+                d, {"nodes": 0, "passed": 0, "ungraded": 0, "needs_review": 0, "unbroken": 0, "checkpoint_rescued": 0, "live_after_ancestor_rescue": 0, "broken_ancestor": 0}
             )
             bucket["nodes"] += 1
             bucket["passed"] += int(passed)
             bucket["ungraded"] += int(ungraded)
+            bucket["needs_review"] += int(pending)
             if lin in bucket:
                 bucket[lin] += 1
 
@@ -449,10 +451,12 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
             if d > 0:
                 pid = n.get("parent_node_id")
                 p_node = nodes_by_id.get(int(pid)) if pid is not None else None
-                if p_node is not None and _pkg._is_pass_verdict(p_node.get("verdict")) and lin == "checkpoint_rescued":
-                    anomalies.append(
-                        f"{ep['tree_id']} n={n['node_id']} d={d} was checkpoint_rescued despite passing parent n={pid}"
-                    )
+                if p_node is not None:
+                    usable = p_node.get("completed_with_usable_poststate", _pkg._is_pass_verdict(p_node.get("verdict")))
+                    if lin == "checkpoint_rescued" and usable:
+                        anomalies.append(f"{ep['tree_id']} n={n['node_id']} d={d} was checkpoint_rescued despite usable parent n={pid}")
+                    if lin == "unbroken" and (not usable or p_node.get("lineage") != "unbroken"):
+                        anomalies.append(f"{ep['tree_id']} n={n['node_id']} d={d} marked unbroken without usable unbroken parent n={pid}")
                 if lin == "unbroken" and not n.get("inherited_history"):
                     anomalies.append(
                         f"{ep['tree_id']} n={n['node_id']} d={d} marked unbroken with empty inherited_history"

@@ -345,7 +345,7 @@ def main() -> None:
         )
         ix.add_argument("--db", required=True, help="Output SQLite path (e.g. frontier.sqlite)")
         ix.add_argument("--round", required=True, help="Round tag (e.g. r4a, r5a)")
-        ix.add_argument("--bank-json", default="artifacts/nursery_bank/eval_three_act_220n.json")
+        ix.add_argument("--bank-json", help="Exact sealed source or an explicitly selected archived bank")
         ix.add_argument(
             "--run",
             action="append",
@@ -364,6 +364,7 @@ def main() -> None:
                 eval_json_path=ev_p,
                 failures_jsonl_path=fl_p,
                 bank_json_path=ix_args.bank_json,
+                default_bank_dir=Path("artifacts/nursery_bank"),
             )
             print(f"[frontier-db] Indexed {res['run_id']} ({res['rooms_indexed']} rooms) -> {res['db_path']}")
         return
