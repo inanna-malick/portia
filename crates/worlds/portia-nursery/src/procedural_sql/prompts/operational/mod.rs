@@ -100,7 +100,10 @@ pub fn render_operational_request(
         .clone()
         .unwrap_or_else(|| node.user_prompt.clone());
     if lang == ScenarioLanguage::English {
-        if let Some(variant) = governance::english_request(model, turn.beat) {
+        let variant = governance::english_request(model, turn.beat)
+            .or_else(|| accounts::english_request(model, turn.beat))
+            .or_else(|| cohorts::english_request(model, turn.beat));
+        if let Some(variant) = variant {
             user_prompt = variant;
         } else if !ipc {
             user_prompt.clone_from(&canonical_spec);

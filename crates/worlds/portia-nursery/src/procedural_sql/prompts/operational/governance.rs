@@ -105,14 +105,14 @@ pub(super) fn workspace(
         }
         StoryBeat::Resolution => {
             anchors.push(SqlLiteralToken::int(2));
-            say!(l; "Now that the failing destination is paused, retire that account effective November 2 unless a positive unpaid balance remains. If blocked, list the bills responsible and their balances in cents.",
-                "出故障的目的地已经暂停。请将该账户于11月2日停用，除非还有未付且余额大于零的账单。如果不能停用，请列出阻碍停用的账单和各自的余额（分）。",
-                "Ya pausamos el destino que fallaba. Da de baja esa cuenta con efecto el 2 de noviembre, salvo que quede algún saldo positivo sin pagar. Si la baja está bloqueada, lista las facturas que la impiden y sus saldos en céntimos.",
-                "障害のあった宛先は停止しました。未払いで正の残高がある場合を除き、そのアカウントを11月2日付で廃止してください。廃止できなければ、該当する請求書と残高をセントで示してください。",
-                "Проблемный адресат приостановлен. Закройте эту учётную запись с 2 ноября, если не осталось положительных неоплаченных сумм. Если закрыть нельзя, перечислите мешающие счета и остаток по каждому в центах.",
-                "Das fehlerhafte Ziel ist pausiert. Lege das Konto zum 2. November still, sofern kein positiver unbezahlter Restbetrag offen ist. Falls doch, liste die betreffenden Rechnungen mit ihrem Restbetrag in Cent auf.",
-                "La destination en échec est en pause. Clôture ce compte au 2 novembre, sauf s’il reste un solde positif impayé. En cas de blocage, liste les factures en cause avec leur solde en centimes.",
-                "Tujuan yang bermasalah sudah dijeda. Nonaktifkan akun itu per 2 November, kecuali masih ada saldo positif yang belum dibayar. Jika terhalang, sebutkan tagihan penyebabnya dan saldo masing-masing dalam sen.")
+            say!(l; "Retire that account effective November 2 only if the failing production destination has been paused and no unpaid bill has a positive balance. Otherwise keep it open, explain what still needs clearing, and list any blocking bills with their balances in cents.",
+                "只有在生产环境中出故障的目的地已暂停、且没有余额大于零的未付账单时，才将该账户于11月2日停用。否则保留账户，说明还需处理什么，列出阻碍停用的账单及余额（分）。",
+                "Da de baja esa cuenta con efecto el 2 de noviembre solo si se ha pausado el destino de producción que falla y no queda ningún saldo positivo sin pagar. Si no, mantenla abierta, explica qué falta y lista las facturas que la bloquean con su saldo en céntimos.",
+                "本番環境の障害先が停止済みで、未払いの請求に正の残高がなければ、11月2日付でアカウントを廃止してください。それ以外は変更せず、残る問題と、該当する請求書ごとの残高をセントで教えてください。",
+                "Закройте эту учётную запись со 2 ноября, только если сбоящий адресат в рабочей среде приостановлен и нет неоплаченных счетов с положительным остатком. Иначе оставьте запись открытой, объясните, что мешает закрытию, и укажите по каждому такому счёту остаток в центах.",
+                "Lege das Konto zum 2. November nur still, wenn das fehlerhafte Produktionsziel pausiert ist und keine unbezahlte Rechnung einen positiven Restbetrag hat. Lass es andernfalls offen, erkläre, was noch zu klären ist, und liste die betreffenden Rechnungen mit Restbetrag in Cent auf.",
+                "Clôture ce compte au 2 novembre seulement si la destination de production en échec est suspendue et qu’aucun solde positif ne reste impayé. Sinon, laisse le compte ouvert, explique ce qui bloque et donne le solde en centimes de chaque facture en cause.",
+                "Nonaktifkan akun itu per 2 November hanya jika tujuan produksi yang bermasalah sudah dijeda dan tidak ada tagihan belum dibayar dengan saldo positif. Jika syaratnya belum terpenuhi, biarkan akun tetap aktif. Jelaskan apa yang harus diselesaikan dan rincikan saldo tiap tagihan penghalang dalam sen.")
         }
     }
 }
@@ -144,8 +144,8 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
                 (StoryBeat::Opening, _) => format!("I'm checking the cutover details for {name}. Where did callbacks go before the migration? Alongside that address, show the cached seat total and a fresh count of seats that haven't been revoked."),
                 (StoryBeat::Complication, 1) => format!("The cutover is done. Please pause every {endpoint} that's still active for this {customer}. Which destinations are enabled after the change?"),
                 (StoryBeat::Complication, _) => format!("We've finished moving this {customer}. Pause its remaining active {endpoint}s, then give me the list of destinations still enabled."),
-                (StoryBeat::Resolution, 1) => format!("Can we retire that {customer} effective November 2? Go ahead if there is no positive unpaid balance. Otherwise keep it open and show each blocking bill with its balance in cents."),
-                (StoryBeat::Resolution, _) => format!("Set the retirement date for that {customer} to November 2 if the balances allow it. If any unpaid bill still has a positive balance, hold off and list each blocking bill and its remaining cents."),
+                (StoryBeat::Resolution, 1) => format!("Can we retire that {customer} effective November 2? First check that the failing production destination is paused and no positive unpaid balance remains. If either check fails, keep it open and explain why, including the bill numbers and cents still due."),
+                (StoryBeat::Resolution, _) => format!("Set the retirement date for that {customer} to November 2 once the failing production destination is paused and no unpaid bill has a positive balance. If we cannot retire it yet, leave it alone and tell me what is outstanding, with each blocking bill and its remaining cents."),
             })
         }
         _ => None,
