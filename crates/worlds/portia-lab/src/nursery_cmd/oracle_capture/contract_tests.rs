@@ -16,6 +16,51 @@ use portia_runtime::CaptureBoundary;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
 
 #[test]
+fn capture_protocol_uses_the_explicit_family_on_every_legacy_runtime_worker() {
+    use portia_compiler::model_identity::RuntimeProvenance;
+    use portia_core::{ModelFamily, QwenTurnWireStyle};
+
+    let path = "/tmp/anonymous-checkpoint";
+    let reported = RuntimeProvenance {
+        requested_model: path.into(),
+        resolved_model_path: Some(path.into()),
+        resolved_model_family: Some(ModelFamily::parse_flexible("Qwen/Qwen3.5-0.8B").unwrap()),
+        ..Default::default()
+    };
+    let missing = RuntimeProvenance { resolved_model_family: None, ..reported.clone() };
+    let mut workers = [missing.clone(), reported.clone(), missing];
+    super::bind_capture_protocols("qwen3.5-0.8b", &mut workers).unwrap();
+    assert_eq!(workers[1], reported);
+    for worker in [&workers[0], &workers[2]] {
+        assert_eq!(worker.requested_model, "Qwen/Qwen3.5-0.8B");
+        assert_eq!(worker.resolved_model_path.as_deref(), Some(path));
+        assert!(worker.resolved_model_family.is_none());
+        assert_eq!(worker.protocol_family(), reported.resolved_model_family);
+        assert_eq!(worker.qwen_turn_wire_style(), QwenTurnWireStyle::PostThinkDirect);
+    }
+}
+
+#[test]
+fn capture_protocol_rejects_conflicts_beyond_the_first_worker_even_if_styles_match() {
+    use portia_compiler::model_identity::RuntimeProvenance;
+    use portia_core::ModelFamily;
+
+    let worker = |family| RuntimeProvenance {
+        resolved_model_family: Some(ModelFamily::parse_flexible(family).unwrap()),
+        ..Default::default()
+    };
+    for requested in ["Qwen/Qwen3.5-0.8B-Base", "/tmp/anonymous-checkpoint"] {
+        let mut workers = [worker("0.8b-base"), worker("2b-base")];
+        let before = workers.clone();
+        let err = super::bind_capture_protocols(requested, &mut workers).unwrap_err();
+        assert!(err.to_string().contains("worker 1"));
+        assert_eq!(workers, before);
+    }
+    let mut wrong = worker("0.8b-base");
+    assert!(super::bind_capture_protocols("Qwen/Qwen3.5-0.8B", [&mut wrong]).is_err());
+}
+
+#[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
     assert_eq!(EpistemicRuleTag::ALL.len(), 20);
     assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
