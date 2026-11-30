@@ -31,10 +31,7 @@ pub(super) fn node(
     let incidents = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin} FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} ORDER BY {i}.{iid};");
     let mut turn = CausalTurn::new(ArcTemplate::RollupCleanup, beat, ResolutionLocus::DbSettled);
     if beat == StoryBeat::Complication {
-        if w.state.disturbances.between_turn_drift {
-            // The delivery source corrects its measured latency after the opening report.
-            turn.before_turn_sql.push(format!("UPDATE {i} SET {mins}={mins}+37 WHERE {iid}={k}+{n}+2;"));
-        }
+        turn.before_turn_sql.extend(w.modifier_external_commit());
         turn.evidence_sql.push(avg.clone());
     }
     turn.mutants = vec![

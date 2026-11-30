@@ -19,6 +19,10 @@ pub(crate) struct Workspace {
     pub cached_seats: i64,
 }
 impl Workspace {
+    pub(crate) fn migration_adjustment(w: &OperationalSqlWorld) -> i64 {
+        if matches!(w.state.projection, DbProjectionOp::Workspace {open_invoice: true, ..}) && w.state.disturbances.between_turn_drift { 57 } else { 0 }
+    }
+    pub(crate) fn balance_after_migration(&self, w: &OperationalSqlWorld) -> i64 { self.balance + Self::migration_adjustment(w) }
     pub(crate) fn blocking_bill(&self) -> i64 { self.key + self.rows + 1 }
 }
 pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {

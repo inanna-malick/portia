@@ -182,9 +182,10 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     let answer_shape = (offset >> 8).wrapping_add(replicate as u64) & 15;
     let disturbances = OperationalDisturbances::from_stratum(schema_shape | (answer_shape << 2));
     let seed = sampled_seed(purpose, seed, episode);
+    let projection = projection(families[episode % families.len()], replicate);
     let state = CausalWorldState {
-        disturbances,
-        projection: projection(families[episode % families.len()], replicate),
+        disturbances: disturbances.for_projection(projection),
+        projection,
         operational_rows: operational_rows(seed, band),
     };
     let world = ProceduralSqlWorld::for_purpose(purpose, seed, state)

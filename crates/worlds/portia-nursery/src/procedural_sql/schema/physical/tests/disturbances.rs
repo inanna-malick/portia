@@ -185,3 +185,88 @@ fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
     ensure!(reads > 0);
     Ok(())
 }
+
+#[test]
+fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
+    use crate::procedural_sql::{
+        evaluate_node_submission, open_node_pre_state_backend, replay_lineage_on_live_driver,
+        tree::try_operational_tree, InteractionChannel, NodeOracleSpec, NodeSubmission,
+        OperationalAnswerModifier::*, OperationalDisturbances, ScenarioBranchTree, TraceSteps,
+    };
+    let billing = DbProjectionOp::Billing { retained_history: true };
+    let rollup = DbProjectionOp::Rollup { retry_fanout: false, period_closed: false };
+    let dispatch = DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false };
+    let jobs = DbProjectionOp::Cohort { unfinished_jobs: true };
+    let workspace = DbProjectionOp::Workspace { open_invoice: true, staging_failure: false };
+    for (modifier, projection, id) in [
+        (ThreeValuedNullExclusion, billing, 0), (ThreeValuedNullExclusion, rollup, 0),
+        (JoinFanout, billing, 0), (JoinFanout, rollup, 0),
+        (LaggingFrontier, dispatch, 1), (LaggingFrontier, jobs, 1),
+        (BetweenTurnDrift, workspace, 2), (BetweenTurnDrift, rollup, 1),
+    ] {
+        let make = |enabled| -> Result<ScenarioBranchTree> {
+            let mut disturbances = OperationalDisturbances::default();
+            modifier.set(&mut disturbances, enabled);
+            let w = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 180_077, CausalWorldState {
+                projection, disturbances, operational_rows: 155.try_into()?,
+            })?;
+            try_operational_tree(w, InteractionChannel::HumanColleague, 0)
+        };
+        let (old, new) = (make(false)?, make(true)?);
+        let room = &new.nodes[id];
+        let current = replay_lineage_on_live_driver(&new, id)?;
+        let stale = replay_lineage_on_live_driver(&old, id)?;
+        let grade = |steps: &[_]| evaluate_node_submission(&new.world, room, NodeSubmission::TurnTrace {
+            inherited_history: &current.inherited_history, steps: TraceSteps::Recorded(steps),
+            pre_sqlite_path: None, post_sqlite_path: None,
+        });
+        let good = grade(&current.observed_steps);
+        let bad = grade(&stale.observed_steps);
+        assert!(good.is_perfect(), "{modifier:?}/{projection:?} valid: {good:?}");
+        assert!(!bad.is_pass(), "{modifier:?}/{projection:?} stale: {bad:?}");
+        let outcome = |tree: &ScenarioBranchTree| -> Result<_> {
+            let room = &tree.nodes[id];
+            let sql = match &room.oracle {
+                NodeOracleSpec::ReadQuery {reference_sql, ..} if projection != dispatch => reference_sql,
+                NodeOracleSpec::PolicyHold {evidence_sql, ..} => evidence_sql,
+                _ => &room.scenario.as_ref().unwrap().evidence_sql[0],
+            };
+            Ok(query_sqlite_relation(&open_node_pre_state_backend(&tree.world, room)?, sql)?.rows)
+        };
+        assert_ne!(outcome(&new)?, outcome(&old)?, "{modifier:?}/{projection:?}");
+        eprintln!("{modifier:?}/{projection:?}: valid={good:?}; stale={bad:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn two_posting_modifiers_compose_and_reject_naive_sums_on_sqlite() -> Result<()> {
+    use crate::procedural_sql::{evaluate_node_submission, tree::try_operational_tree, InteractionChannel, NodeOracleSpec, NodeSubmission};
+    use crate::procedural_sql::schema::causal::domains::billing;
+    for (nullable,fanout,expected) in [(false,false,5),(true,false,12),(false,true,9),(true,true,16)] {
+        let mut state = state(DbProjectionOp::Billing {retained_history:true});
+        state.disturbances.three_valued_null_exclusion = nullable;
+        state.disturbances.join_fanout = fanout;
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 77, state)?;
+        let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
+        let room = &tree.nodes[0];
+        let NodeOracleSpec::ReadQuery {reference_sql, ..} = &room.oracle else { unreachable!() };
+        let db = tree.world.open_in_memory()?;
+        let rows = query_sqlite_relation(&db, reference_sql)?.rows;
+        assert_eq!(rows[0][0], portia_sql::SqlScalar::Int(expected));
+        if nullable && fanout {
+            let world = tree.world.operational().unwrap();
+            let b = billing::names(world);
+            let [bill,id,day,_,qty,cents] = b.bill;
+            let [_,account,..] = b.account;
+            let [journal,_,exception] = billing::posting_columns(world).unwrap();
+            let naive = format!("SELECT SUM({bill}.{qty}),SUM({bill}.{cents}) FROM {bill} JOIN {journal} ON {journal}.{id}={bill}.{id} WHERE {bill}.{account}={} AND {bill}.{day}='2026-10-31' AND COALESCE({journal}.{exception},'')<>'void';", b.key);
+            let null_wrong = reference_sql.replace(&format!("COALESCE({journal}.{exception},'')"), &format!("{journal}.{exception}"));
+            for wrong in [naive, null_wrong] {
+                assert_ne!(query_sqlite_relation(&db,&wrong)?.rows, rows);
+                assert!(!evaluate_node_submission(&tree.world,room,NodeSubmission::SingleSql(&wrong)).is_pass());
+            }
+        }
+    }
+    Ok(())
+}

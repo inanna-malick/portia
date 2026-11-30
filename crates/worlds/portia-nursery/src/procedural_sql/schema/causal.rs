@@ -110,6 +110,31 @@ pub struct OperationalDisturbances {
     pub between_turn_drift: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalAnswerModifier { ThreeValuedNullExclusion, JoinFanout, LaggingFrontier, BetweenTurnDrift }
+
+impl OperationalAnswerModifier {
+    pub const ALL: [Self; 4] = [Self::ThreeValuedNullExclusion, Self::JoinFanout, Self::LaggingFrontier, Self::BetweenTurnDrift];
+    pub fn enabled(self, axes: OperationalDisturbances) -> bool {
+        match self {
+            Self::ThreeValuedNullExclusion => axes.three_valued_null_exclusion,
+            Self::JoinFanout => axes.join_fanout,
+            Self::LaggingFrontier => axes.lagging_frontier,
+            Self::BetweenTurnDrift => axes.between_turn_drift,
+        }
+    }
+    pub fn set(self, axes: &mut OperationalDisturbances, value: bool) {
+        let field = match self {
+            Self::ThreeValuedNullExclusion => &mut axes.three_valued_null_exclusion,
+            Self::JoinFanout => &mut axes.join_fanout,
+            Self::LaggingFrontier => &mut axes.lagging_frontier,
+            Self::BetweenTurnDrift => &mut axes.between_turn_drift,
+        };
+        *field = value;
+    }
+}
+
 impl OperationalDisturbances {
     pub(crate) const fn from_stratum(stratum: u64) -> Self {
         Self { nullable_facet: stratum & 1 != 0, linked_history: stratum & 2 != 0,
@@ -122,6 +147,14 @@ impl OperationalDisturbances {
         Self::from_stratum(crate::procedural_sql::lexicon::mix64(seed >> 1, 0x5343_4845_4d41))
     }
 
+    pub(crate) fn for_projection(mut self, projection: DbProjectionOp) -> Self {
+        let billing_or_rollup = matches!(projection, DbProjectionOp::Billing { .. } | DbProjectionOp::Rollup { .. });
+        self.three_valued_null_exclusion &= billing_or_rollup;
+        self.join_fanout &= billing_or_rollup;
+        self.lagging_frontier &= matches!(projection, DbProjectionOp::Dispatch { .. } | DbProjectionOp::Cohort { .. });
+        self.between_turn_drift &= matches!(projection, DbProjectionOp::Rollup { .. } | DbProjectionOp::Workspace { .. });
+        self
+    }
     pub const fn is_empty(&self) -> bool {
         !self.nullable_facet && !self.linked_history && !self.three_valued_null_exclusion && !self.join_fanout && !self.lagging_frontier && !self.between_turn_drift
     }
