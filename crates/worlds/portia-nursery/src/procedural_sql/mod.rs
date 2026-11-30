@@ -14,6 +14,9 @@ pub mod task_sql;
 pub mod tasks;
 pub mod tree;
 
+pub use schema::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence};
+pub use tasks::{AlgebraicBoundLaw, ArcTemplate, CausalTurn, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
+
 use proptest::prelude::*;
 
 pub use crate::partition::{

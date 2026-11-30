@@ -37,6 +37,7 @@ fn build_world_and_room(
     let plan = synthesize_node_plan(&world, &session, &starting, &turn_spec);
     let exiting = plan.post_state;
     let node = ScenarioBranchNode {
+        scenario: None,
         coord: BranchNodeCoord {
             node_id: 0,
             parent_node_id: None,

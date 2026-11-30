@@ -19,6 +19,7 @@ use crate::roguelite_lattice::IdentifierSwarm;
 use super::lexicon::{self, domain_pack, mix64};
 
 mod build;
+mod causal;
 mod catalog;
 mod ddl;
 mod inventory;
@@ -26,6 +27,7 @@ mod seed;
 mod spec;
 
 use build::shuffled_ranks;
+pub use causal::{CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence};
 pub use catalog::{
     AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, TableBlueprint, ViewBlueprint,
     WorldCatalog,
@@ -52,6 +54,8 @@ const fn default_has_metric_check() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProceduralSqlWorld {
     pub spec: ProceduralWorldSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<CausalWorldState>,
     pub domain_slug: String,
     pub domain_concept: String,
     pub primary_metric_concept: String,

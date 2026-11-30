@@ -1,7 +1,10 @@
 //! Algebraic task taxonomy, 20-rule `EpistemicRuleTag` harvest tags, `BranchTaskKind::min_act`
 //! curriculum gates, and SQLite-backed `NodeWorldState` (`tasks/state.rs`).
 
+mod causal;
 mod state;
+
+pub use causal::*;
 
 pub use portia_core::EpistemicRuleTag;
 pub use state::{

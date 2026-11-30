@@ -12,6 +12,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                      plan: portia_nursery::procedural_sql::SynthesizedNodePlan|
      -> ScenarioBranchNode {
         ScenarioBranchNode {
+            scenario: None,
             coord: BranchNodeCoord {
                 node_id,
                 parent_node_id,

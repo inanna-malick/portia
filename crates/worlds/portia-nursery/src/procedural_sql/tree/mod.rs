@@ -88,6 +88,8 @@ pub struct BranchNodeCoord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioBranchNode {
     pub coord: BranchNodeCoord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<super::tasks::CausalTurn>,
     pub session: SessionEnvelope,
     pub floor_relics: Vec<FloorRelic>,
     pub turn_hazards: Vec<TurnHazardCard>,
@@ -508,6 +510,7 @@ pub(crate) fn push_synthesized_node(
 
     nodes.push(ScenarioBranchNode {
         coord,
+        scenario: None,
         session,
         floor_relics: if plan.task_kind.is_chitchat() {
             Vec::new()

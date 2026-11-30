@@ -700,6 +700,7 @@ impl ProceduralSqlWorld {
         let domain_idx = spec.domain_index as i64;
         let mut world = Self {
             spec,
+            causal: None,
             domain_slug: pack.domain_slug.to_string(),
             domain_concept: pack.domain_concept.to_string(),
             primary_metric_concept: pack.primary_metric_concept.to_string(),
