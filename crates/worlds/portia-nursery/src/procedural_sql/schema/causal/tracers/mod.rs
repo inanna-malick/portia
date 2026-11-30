@@ -57,7 +57,7 @@ impl Tracer {
                 WorldPartition::CalibrationTrain => 1,
                 WorldPartition::HeldOutEval => 25,
             };
-            let dock = crate::procedural_sql::lexicon::mix64(world.seed >> 1, 0x4241_59);
+            let dock = crate::procedural_sql::lexicon::mix64(world.seed >> 1, 0x0042_4159);
             let offset = (dock % 24) as u32;
             tracer.site = first_bay + offset;
             tracer.peer_site = first_bay + (offset + 1) % 24;

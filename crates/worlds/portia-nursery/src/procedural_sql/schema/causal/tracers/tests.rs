@@ -81,12 +81,13 @@ fn same_sku_receipts_conserve_stock_and_unlinked_completions_project_identically
         ReceiptEvidence::UnlinkedMovement,
         ReceiptEvidence::OffDatabase,
     ] {
-        let t = Tracer::new(
-            WorldPartition::CalibrationTrain,
-            15,
-            DbProjectionOp::Receiving { evidence },
-            156,
-        );
+        let state = crate::procedural_sql::CausalWorldState {
+            projection: DbProjectionOp::Receiving { evidence },
+            disturbances: Default::default(),
+            operational_rows: 156.try_into().unwrap(),
+        };
+        let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 15, state);
+        let t = Tracer::from_world(world.operational().unwrap());
         t.verify_fiber().unwrap();
         let a = t.receipt_completion(false);
         let b = t.receipt_completion(true);
@@ -112,8 +113,8 @@ fn same_sku_receipts_conserve_stock_and_unlinked_completions_project_identically
             t.receipt_a()
         };
         let insert = t.sql(&format!(
-            "INSERT INTO $movements VALUES ({},{missing},{n},{n},7,12);",
-            t.movement() + 1
+            "INSERT INTO $movements VALUES ({},{missing},{n},{},7,12);",
+            t.movement() + 1, t.site
         ));
         db.execute_raw_setup(&insert).unwrap();
         db.execute_raw_setup(&insert).unwrap();

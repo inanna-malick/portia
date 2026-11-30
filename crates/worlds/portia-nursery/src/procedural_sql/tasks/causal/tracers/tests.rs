@@ -108,12 +108,13 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
         ReceiptEvidence::OffDatabase,
     ] {
         for seed in [12, 13] {
-            let t = Tracer::new(
-                WorldPartition::CalibrationTrain,
-                seed,
-                DbProjectionOp::Receiving { evidence },
-                155,
-            );
+            let state = crate::procedural_sql::CausalWorldState {
+                projection: DbProjectionOp::Receiving { evidence },
+                disturbances: Default::default(),
+                operational_rows: 155.try_into().unwrap(),
+            };
+            let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, seed, state);
+            let t = Tracer::from_world(world.operational().unwrap());
             for beat in StoryBeat::ALL {
                 check_read_and_mutants(&t, receiving::turn(&t, beat, evidence));
             }
