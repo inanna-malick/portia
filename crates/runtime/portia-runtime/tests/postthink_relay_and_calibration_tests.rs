@@ -787,9 +787,14 @@ fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
 
 #[test]
 fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
-    for (first_id, suffix) in [(151_668, ""), (151_668, "\n"), (151_668, "\n[MODE:"), (151_668, "x"), (151_668, "</think>"), (portia_core::bpe::TOKEN_IM_START, "")] {
+    for (ids, suffix, budget) in [
+        (vec![151_668, 101], "", 16), (vec![151_668, 101], "\n", 16), (vec![151_668, 101], "\n[MODE:", 16),
+        (vec![151_668, 101], "x", 16), (vec![151_668, 101], "</think>", 16), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16),
+        (vec![], "", 16), (vec![151_668, 101], "", 2),
+    ] {
+        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3;
         let reply = GenerateRawTokensReply {
-            emitted_token_ids: vec![first_id, 101],
+            emitted_token_ids: ids,
             text: format!("خبار</think>{suffix}"),
             stop_reason: QwenStopReason::OtherStopToken,
             raw_stop_token_id: Some(TOKEN_IM_END),
@@ -806,7 +811,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             0,
             &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
             Mode::Probe,
-            CalibrationPlanMode::OnPolicy { max_plan_tokens: 8 },
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: budget },
             probe_payload(),
             &CaptureRequest::none(),
         );
@@ -820,13 +825,13 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
         let live = drive_single_relay_turn(
             &mut worker,
             0,
-            32,
+            budget,
             &UnconstrainedGrammarCartridge,
             &CaptureRequest::none(),
             None,
             |_| {},
         );
-        if suffix.is_empty() && first_id == 151_668 {
+        if valid {
             assert_eq!(result.unwrap().generated_plan_line, "خبار");
             let (turn, _) = live.unwrap();
             assert_eq!(turn.plan, "خبار");
@@ -834,7 +839,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             let mut target = common::ScriptedWorker::new(worker.policy.clone());
             portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
             assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::Base, batches, .. }
-                if batches == &[vec![100, TOKEN_NEWLINE, first_id, 101]]));
+                if batches == &[vec![100, TOKEN_NEWLINE, 151_668, 101]]));
             let err = drive_single_relay_turn(&mut worker, 0, 3, &UnconstrainedGrammarCartridge,
                 &CaptureRequest::none(), None, |_| {}).unwrap_err();
             assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded { tokens_generated: 3, .. })));
@@ -842,11 +847,13 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
         } else {
             for err in [result.unwrap_err(), live.unwrap_err()] {
                 assert!(err.to_string().contains("restore the pre-turn prefix or reset KV"));
-                assert!(matches!(
-                    err.downcast_ref::<CoreProtocolError>(),
-                    Some(CoreProtocolError::BoundaryViolation(_))
-                ));
+                if budget == 2 {
+                    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded { tokens_generated: 3, token_budget: 2, .. })));
+                } else {
+                    assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
+                }
             }
+            assert!(worker.consumes.is_empty());
             assert!(!worker
                 .prefills
                 .iter()

@@ -72,6 +72,12 @@ impl Default for EpisodeConfig {
     }
 }
 
+impl EpisodeConfig {
+    pub(super) fn initial_kv_has_tool_obs(&self) -> bool {
+        !self.reset_policy.resets_kv() && self.prior_kv_has_tool_obs
+    }
+}
+
 /// Live streaming event emitted by [`crate::episode::EpisodeMachine`] for CLI/TUI/JSONL
 /// observers without coupling `portia-runtime` to `ratatui` or `portia-cli`.
 #[derive(Debug, Clone, PartialEq)]

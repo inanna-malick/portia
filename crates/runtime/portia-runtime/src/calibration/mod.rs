@@ -82,10 +82,11 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let policy = worker.bank_resolution_policy();
     let wire_style = worker.provenance().qwen_turn_wire_style();
     for (index, entry) in history.iter().enumerate() {
-        if let CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: recorded, .. } = entry {
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: recorded, spans } = entry {
             if *recorded != wire_style {
                 return Err(CalibrationError::HistoryWireStyleMismatch { index, recorded: *recorded, requested: wire_style }.into());
             }
+            crate::wire::validate_replay_banks(&policy, spans.as_slice())?;
         }
     }
     let restored_k = match prefix_cache.as_deref_mut() {
@@ -565,10 +566,10 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             };
             let mut raw_think = match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
+                    crate::SessionRunError::check_raw_thinking_budget(&reply, 0, max_plan_tokens, POST_THINK_TURN_OPEN_PREFILL)?;
+                    let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
-                    if let Some(body) =
-                        thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?
-                    {
+                    if let Some(body) = body {
                         return Ok(body.to_owned());
                     }
                     if let Some(stop_tid) = reply

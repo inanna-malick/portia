@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QwenCoalgebraEnv {
+    wire_style: portia_core::QwenTurnWireStyle,
     version: u64,
     catalog_probed: bool,
     row_read: bool,
@@ -16,6 +17,7 @@ struct QwenCoalgebraEnv {
 impl From<&MockDomainEnv> for QwenCoalgebraEnv {
     fn from(m: &MockDomainEnv) -> Self {
         Self {
+            wire_style: Default::default(),
             version: m.version,
             catalog_probed: m.catalog_probed,
             row_read: m.row_read,
@@ -57,7 +59,7 @@ impl QwenCoalgebraEnv {
                 m.begin_new_task();
             }
         }
-        self = Self::from(&m);
+        self = Self { wire_style: self.wire_style, ..Self::from(&m) };
         self
     }
 
@@ -72,7 +74,7 @@ impl QwenCoalgebraEnv {
                 .clone()
                 .ok_or_else(|| -> BoxedEnvError { "unexpected Ask callback".into() })
         });
-        Ok((Self::from(&m), obs))
+        Ok((Self { wire_style: self.wire_style, ..Self::from(&m) }, obs))
     }
 }
 
@@ -94,7 +96,7 @@ impl CoalgebraDomainEnv<QwenChatMlProtocol> for QwenCoalgebraEnv {
         for &mode in legal_modes.as_slice() {
             payload_grammars.insert(mode, m.payload_grammar_spec(mode)?);
         }
-        Ok(QwenTurnGrammarSpec::try_new(legal_modes, payload_grammars)?)
+        Ok(QwenTurnGrammarSpec::try_new(legal_modes, payload_grammars)?.with_wire_style(self.wire_style))
     }
 
     fn classify_turn(
@@ -156,6 +158,49 @@ fn build_initial_qwen_prefill(
         chunk: seg.chunk,
         token_batches: Vec::new(),
         kv_disposition: seg.kv_disposition,
+    }
+}
+
+#[test]
+fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
+    use portia_core::bpe::TOKEN_THINK_CLOSE;
+    use portia_core::relay::{POST_THINK_COLD_EMPTY_OPEN_PREFILL, POST_THINK_TURN_OPEN_PREFILL};
+    let policy = BankResolutionPolicy::AllRequestedMounted;
+    let prompt = "Inspect accounts.";
+    for (reset_policy, prior_kv_has_tool_obs, warm) in [
+        (SessionResetPolicy::ResetModelAndEnvSession, true, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, false, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, true, true),
+    ] {
+        let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
+        let worker = || {
+            let mut worker = ScriptedWorker::new(policy.clone());
+            worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".into());
+            for (thinking, mode, payload) in [(warm, Mode::Probe, "SHOW TABLES;"), (true, Mode::Read, "SELECT id FROM accounts;")] {
+                if thinking {
+                    worker.samples.push_back((TOKEN_THINK_CLOSE, "</think>".into(), vec![]));
+                }
+                worker.samples.extend([(mode.qwen35_first_token_id(), format!(" {}]", mode.as_str()), vec![]),
+                    (700, format!("{payload}\n</sql>"), vec![])]);
+            }
+            worker
+        };
+        let mut live_env = MockDomainEnv::default();
+        let mut env = QwenCoalgebraEnv::from(&live_env).prepare_for_session(reset_policy);
+        env.wire_style = portia_core::QwenTurnWireStyle::PostThinkDirect;
+        let initial = EpisodeStep::begin_with_bank_resolution(env, build_initial_qwen_prefill(prompt, reset_policy, &policy), config.clone(), policy.clone()).unwrap();
+        let (_, _, live) = drive_episode_with_worker(&mut live_env, &mut worker(), prompt, config, None, |_, _| unreachable!(), |_| {}).unwrap();
+        let openings: Vec<_> = live.iter().filter(|span| matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::TurnOpenPrefill, .. }))
+            .map(|span| span.text.as_str()).collect();
+        assert_eq!(openings, [if warm { POST_THINK_TURN_OPEN_PREFILL } else { POST_THINK_COLD_EMPTY_OPEN_PREFILL }, POST_THINK_TURN_OPEN_PREFILL]);
+        let mut tape = EpisodeReplayTape::default();
+        let (_, _, sync) = drive_episode_sync(initial.clone(), &mut worker(), |env, req| env.exec_step(req), |_, _| unreachable!(), Some(&mut tape)).unwrap();
+        let (_, _, asynchronous) = block_on_ready(drive_episode_async(initial.clone(), &mut worker(),
+            |env, req| std::future::ready(env.exec_step(req)), |_, _| async { unreachable!() }, None)).unwrap();
+        let (_, _, replay) = replay_episode_from_tape(initial, &tape).unwrap();
+        assert_eq!(sync, live);
+        assert_eq!(asynchronous, live);
+        assert_eq!(replay, live);
     }
 }
 

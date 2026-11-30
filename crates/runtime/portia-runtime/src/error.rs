@@ -151,6 +151,8 @@ pub enum CalibrationError {
     EmptyForcedRouteSuffix,
     #[error("worker returned no token IDs for a nonempty calibration prefill; cannot record exact replay")]
     MissingPrefillIds,
+    #[error("invalid recorded calibration turn at history index {index}: {detail}")]
+    InvalidRecordedTurn { index: usize, detail: &'static str },
     #[error("recorded calibration turn at history index {index} uses {recorded:?}, requested {requested:?}")]
     HistoryWireStyleMismatch {
         index: usize,

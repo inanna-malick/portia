@@ -291,12 +291,11 @@ impl RelayMachine<QwenChatMlProtocol> {
         candidate.push_str(token_piece);
 
         let mut completed = false;
-        let mut wire_piece = token_piece;
         if let Some((tag_pos, matched_tag)) =
             find_any_close_tag_outside_literals(&candidate, mode, mode.route_tag())
         {
             let after_tag = &candidate[tag_pos + matched_tag.len()..];
-            if !after_tag.trim().is_empty() {
+            if !after_tag.is_empty() {
                 return Err(CoreProtocolError::BoundaryViolation(format!(
                     "trailing bytes {:?} after closing route tag {}",
                     after_tag, matched_tag
@@ -311,16 +310,13 @@ impl RelayMachine<QwenChatMlProtocol> {
                     "empty payload body before closing route tag".to_string(),
                 ));
             }
-            if !after_tag.is_empty() && token_piece.len() >= after_tag.len() {
-                wire_piece = &token_piece[..token_piece.len() - after_tag.len()];
-            }
             self.state.payload_buf = body_only;
             completed = true;
         } else {
             self.state.payload_buf = candidate;
         }
 
-        self.state.full_wire_text.push_str(wire_piece);
+        self.state.full_wire_text.push_str(token_piece);
         let consumer_bank = if completed { CartridgeBank::Base } else { bank };
 
         let record = PenSpanRecord {
@@ -329,7 +325,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             pen: PenOwner::PayloadPen,
             producer_bank: Some(bank),
             consumer_bank,
-            text: wire_piece.to_string(),
+            text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
         self.state.spans.push(record.clone());

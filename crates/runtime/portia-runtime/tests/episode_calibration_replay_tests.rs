@@ -25,10 +25,30 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
         let mut cache = CalibrationPrefixSlotCache::new();
         capture(&mut worker, Some(&mut cache), &history).unwrap();
         assert_eq!(cache.slot_entries("cal_pfx_0"), Some(history.as_slice()));
-        worker.provenance.resolved_model_family = Some(target.into());
         worker.ops.clear();
         worker.active_kv_slot = "untouched".into();
         let slots = worker.slot_step_counters.clone();
+        let corruptions: &[fn(&mut [portia_runtime::EpisodeWireSpan; 4])] = &[
+            |spans| spans.swap(0, 1),
+            |spans| spans[1].requested_bank = CartridgeBank::ModePlan(Mode::Write),
+            |spans| { spans[1].resolved_bank = CartridgeBank::OrientTrunk; spans[1].producer_bank = Some(CartridgeBank::OrientTrunk); },
+            |spans| spans[2].text.clear(),
+            |spans| spans[2].token_ids.clear(),
+            |spans| spans[0].text.replace_range(..1, "!"),
+            |spans| spans[3].text.push(' '),
+            |spans| { spans[2].text.push_str("<|im_"); spans[3].text.insert_str(0, "end|>\n"); },
+        ];
+        for corrupt in corruptions {
+            let mut malformed = history.clone();
+            let CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } = &mut malformed[1] else { unreachable!() };
+            corrupt(std::sync::Arc::make_mut(spans));
+            assert!(capture(&mut worker, Some(&mut cache), &malformed).is_err());
+            assert!(worker.ops.is_empty());
+            assert_eq!(worker.active_kv_slot, "untouched");
+            assert_eq!(worker.slot_step_counters, slots);
+            assert_eq!(cache.len(), 1);
+        }
+        worker.provenance.resolved_model_family = Some(target.into());
         for cache in [None, Some(&mut cache)] {
             let err = capture(&mut worker, cache, &history).unwrap_err();
             assert!(matches!(err, portia_runtime::RuntimeError::Calibration(

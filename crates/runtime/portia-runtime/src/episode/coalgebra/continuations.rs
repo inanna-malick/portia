@@ -34,6 +34,10 @@ impl<
                 lift_turn_step(self.env_state, self.ledger, next_turn_step)
             }
             None => {
+                if self.pending_req.kv_disposition == KvPrefillDisposition::ResetSessionKv {
+                    self.ledger.kv_has_tool_obs = false;
+                }
+                self.ledger.kv_has_tool_obs |= matches!(self.span_kind, EpisodeSpanKind::ToolObservation { .. });
                 let inferred_mode = match &self.span_kind {
                     EpisodeSpanKind::ToolObservation { .. } => self
                         .ledger

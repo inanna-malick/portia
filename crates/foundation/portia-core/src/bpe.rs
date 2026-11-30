@@ -93,7 +93,12 @@ impl QwenThinkingTokens {
     }
 
     pub fn checked_raw_body<'a>(self, text: &'a str, ids: &[u32]) -> Result<Option<&'a str>, CoreProtocolError> {
-        self.checked_emitted_body(text, ids).map_err(|err| CoreProtocolError::BoundaryViolation(format!(
+        let result = if !text.is_empty() && ids.is_empty() {
+            Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into()))
+        } else {
+            self.checked_emitted_body(text, ids)
+        };
+        result.map_err(|err| CoreProtocolError::BoundaryViolation(format!(
             "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"
         )))
     }

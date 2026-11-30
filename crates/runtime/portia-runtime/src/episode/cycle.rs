@@ -94,7 +94,7 @@ pub struct SessionSummaryReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionRunError {
-    #[error("TokenBudgetExceeded: emitted {tokens_generated}/{token_budget} tokens in {phase_at_exhaustion}")]
+    #[error("TokenBudgetExceeded: emitted {tokens_generated}/{token_budget} tokens in {phase_at_exhaustion}{recovery}", recovery = if phase_at_exhaustion == "ThinkingBody" { "; restore the pre-turn prefix or reset KV before retrying" } else { "" })]
     TokenBudgetExceeded {
         tokens_generated: usize,
         token_budget: usize,
@@ -123,6 +123,25 @@ pub enum SessionRunError {
         tokens_generated: usize,
         phase_at_cancel: String,
     },
+}
+
+impl SessionRunError {
+    pub(crate) fn check_raw_thinking_budget(
+        reply: &portia_core::relay::GenerateRawTokensReply,
+        prior_samples: usize,
+        token_budget: usize,
+        prefix: &str,
+    ) -> Result<usize, Self> {
+        let samples = reply.emitted_token_ids.len() + usize::from(reply.raw_stop_token_id.is_some());
+        let tokens_generated = prior_samples.saturating_add(samples);
+        if tokens_generated > token_budget {
+            return Err(Self::TokenBudgetExceeded {
+                tokens_generated, token_budget, phase_at_exhaustion: "ThinkingBody".into(),
+                partial_text: format!("{prefix}{}", reply.text),
+            });
+        }
+        Ok(samples)
+    }
 }
 
 /// Duplicate-turn policy for Qwen modes.

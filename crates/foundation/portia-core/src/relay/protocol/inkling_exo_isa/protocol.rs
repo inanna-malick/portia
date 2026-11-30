@@ -20,6 +20,7 @@ impl WireProtocol for InklingExoIsaProtocol {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
+        _has_prior_tool_obs: bool,
     ) -> TurnCoalgebraStep<Self> {
         let resolved_spec = ExoIsaTurnRequestSpec {
             role_stance_bank: bank_resolution.resolve(spec.role_stance_bank),

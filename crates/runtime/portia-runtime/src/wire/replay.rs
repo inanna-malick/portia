@@ -11,8 +11,8 @@ use crate::stdio_client::WorkerTransport;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
-    BankResolutionPolicy, CompletedRelayTurn, QwenTurnWireStyle, RelayPhase, TypedTurnAction,
-    POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_OPEN_PREFILL,
+    verify_single_pen_schedule, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, QwenTurnWireStyle, RelayPhase, TypedTurnAction,
+    POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
 };
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 
@@ -187,19 +187,20 @@ pub fn emit_replay_spans_for_completed_turn_with_style(
         bank_policy,
         wire_style,
     );
-    fold_recorded_turn(&mut spans, wire_style, turn.spans.iter().map(|span| {
-        (span.phase, span.consumer_bank, span.text.as_str(), span.token_ids.as_slice())
-    }))?;
+    fold_recorded_turn(&mut spans, wire_style, &turn.spans)?;
     Ok(spans)
 }
 
-pub(crate) fn fold_recorded_turn<'a>(
+pub(crate) fn fold_recorded_turn(
     spans: &mut [EpisodeWireSpan; 4],
     style: QwenTurnWireStyle,
-    records: impl Iterator<Item = (RelayPhase, CartridgeBank, &'a str, &'a [u32])>,
+    records: &[PenSpanRecord],
 ) -> Result<()> {
-    let mut records = records.peekable();
-    let recorded = records.peek().and_then(|(_, _, text, _)| QwenTurnWireStyle::from_turn_open_prefill(text));
+    verify_single_pen_schedule(records)?;
+    if !records.last().is_some_and(|record| record.phase == RelayPhase::TurnComplete && record.text == TURN_CLOSE_SUFFIX) {
+        return Err(RuntimeError::invalid_transition("recorded turn lacks terminal turn-close prefill"));
+    }
+    let recorded = records.first().and_then(|record| QwenTurnWireStyle::from_turn_open_prefill(&record.text));
     if recorded != Some(style) {
         return Err(RuntimeError::invalid_transition(format!(
             "recorded turn wire style {recorded:?} does not match requested {style:?}"
@@ -208,8 +209,8 @@ pub(crate) fn fold_recorded_turn<'a>(
     for span in spans.iter_mut() {
         span.text.clear();
     }
-    let mut records = records.enumerate().peekable();
-    while let Some((record_index, (phase, bank, text, ids))) = records.next() {
+    for (record_index, record) in records.iter().enumerate() {
+        let (phase, bank, text, ids) = (record.phase, record.consumer_bank, &record.text, &record.token_ids);
         if !text.is_empty() && ids.is_empty() {
             return Err(RuntimeError::invalid_transition(format!(
                 "missing token IDs for nonempty record {record_index} ({phase:?}); use synthetic text replay for unrecorded turns"
@@ -220,7 +221,7 @@ pub(crate) fn fold_recorded_turn<'a>(
             RelayPhase::ModeLabel => usize::from(style.is_post_think()),
             RelayPhase::PostThinkingPrefill | RelayPhase::PostModePrefill | RelayPhase::PlanBody => 1,
             RelayPhase::PostPlanPrefill => 2,
-            RelayPhase::PayloadBody if matches!(records.peek(), Some((_, (RelayPhase::PayloadBody, ..)))) => 2,
+            RelayPhase::PayloadBody if records.get(record_index + 1).is_some_and(|next| next.phase == RelayPhase::PayloadBody) => 2,
             RelayPhase::PayloadBody | RelayPhase::TurnComplete => 3,
         };
         let span = &mut spans[index];
@@ -408,13 +409,7 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
     }
     let mut disp = initial_disposition;
     let policy = worker.bank_resolution_policy();
-    for span in spans.iter().filter(|span| !span.token_ids.is_empty()) {
-        if policy.resolve(span.requested_bank) != span.resolved_bank {
-            return Err(RuntimeError::invalid_transition(format!(
-                "worker cannot reproduce recorded bank {:?} for {:?}", span.resolved_bank, span.kind
-            )));
-        }
-    }
+    validate_replay_banks(&policy, spans)?;
     let mut remaining = spans;
     while let Some((span, rest)) = remaining.split_first() {
         let bank = policy.resolve(span.requested_bank);
@@ -433,6 +428,17 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
             remaining = tail;
         }
         disp = KvPrefillDisposition::AppendIntraTurnKv;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_replay_banks(policy: &BankResolutionPolicy, spans: &[EpisodeWireSpan]) -> Result<()> {
+    for span in spans.iter().filter(|span| !span.token_ids.is_empty()) {
+        if policy.resolve(span.requested_bank) != span.resolved_bank {
+            return Err(RuntimeError::invalid_transition(format!(
+                "worker cannot reproduce recorded bank {:?} for {:?}", span.resolved_bank, span.kind
+            )));
+        }
     }
     Ok(())
 }

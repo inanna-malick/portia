@@ -14,7 +14,7 @@ pub use replay::{
 };
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
-pub(crate) use replay::fold_recorded_turn;
+pub(crate) use replay::{fold_recorded_turn, validate_replay_banks};
 
 use crate::error::Result;
 pub use portia_core::ObservationWireChunk;

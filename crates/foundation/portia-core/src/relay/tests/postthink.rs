@@ -192,6 +192,11 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
         .step_trunk_token(TOKEN_SPACE_PRO, " PROBE]")
         .unwrap();
     batched.flush_harness_prefill(|_| vec![4]).unwrap();
+    for tail in [" ", "\n", "\t", "<|im_end|>"] {
+        assert!(matches!(batched.step_trunk_token(55, &format!("SHOW TABLES;\n</sql>{tail}")),
+            Err(CoreProtocolError::BoundaryViolation(_))));
+        assert_eq!(batched.phase(), RelayPhase::PayloadBody);
+    }
     batched
         .step_trunk_token(55, "SHOW TABLES;\n</sql>")
         .unwrap();
@@ -349,6 +354,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let step0 = QwenChatMlProtocol::begin_turn_coalgebra(
         BankResolutionPolicy::AllRequestedMounted,
         &post_spec,
+        true,
     );
     let TurnCoalgebraStep::Prefill { req: r0, cont: c0 } = step0 else {
         panic!("expected TurnOpenPrefill");

@@ -3,15 +3,15 @@
 
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::CapturedLayerState;
-use crate::wire::{EpisodeWireSpan, ObservationWireChunk};
+use crate::wire::{emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk};
 use portia_core::coords::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
     TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT,
     TOKEN_SPACE_WRITE,
 };
-use portia_core::Mode;
-use portia_core::relay::QwenTurnWireStyle;
+use portia_core::{CartridgeBank, Mode};
+use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, POST_MODE_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -107,6 +107,41 @@ impl CalibrationHistoryEntry {
     }
 }
 
+fn validate_recorded_turn(index: usize, style: QwenTurnWireStyle, spans: &[EpisodeWireSpan; 4]) -> Result<()> {
+    let invalid = |detail| CalibrationError::InvalidRecordedTurn { index, detail };
+    let CartridgeBank::ModePayload(mode) = spans[2].requested_bank else {
+        return Err(invalid("expected ModePayload at span 2").into());
+    };
+    let template = emit_replay_spans_for_turn_with_style(0, mode, "", "", &BankResolutionPolicy::AllRequestedMounted, style);
+    for (position, (span, expected)) in spans.iter().zip(&template).enumerate() {
+        if !matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index, .. } if collapsed_index == position)
+            || span.requested_bank != expected.requested_bank || span.pen != expected.pen
+            || span.inferred_mode != expected.inferred_mode || span.producer_bank != expected.producer_bank.map(|_| span.resolved_bank)
+        {
+            return Err(invalid("unexpected collapsed span order, bank, mode or pen").into());
+        }
+        if span.text.is_empty() {
+            return Err(invalid("empty recorded span").into());
+        }
+        if span.token_ids.is_empty() {
+            return Err(CalibrationError::MissingPrefillIds.into());
+        }
+    }
+    let valid_open = match style {
+        QwenTurnWireStyle::PreThinkWithPlan => spans[0].text == template[0].text && spans[1].text.starts_with(POST_MODE_FRAMING),
+        QwenTurnWireStyle::PostThinkDirect => spans[0].text.strip_prefix(POST_THINK_TURN_OPEN_PREFILL)
+            .is_some_and(|thinking| matches!(portia_core::bpe::exact_thinking_body(thinking), Ok(Some(_)))) && spans[1].text == template[1].text,
+    };
+    let wire: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let body = wire.strip_prefix("<|im_start|>assistant\n").and_then(|rest| rest.strip_suffix(TURN_CLOSE_SUFFIX));
+    if !valid_open || !spans[3].text.ends_with(TURN_CLOSE_SUFFIX) || !body.is_some_and(|body| {
+        body.ends_with(mode.route_tag().close_tag()) && !body.contains("<|im_start|>") && !body.contains("<|im_end|>")
+    }) {
+        return Err(invalid("malformed assistant turn or ChatML boundary").into());
+    }
+    Ok(())
+}
+
 /// Validate that `history` starts with `UserPrompt`, strictly alternates `user <-> assistant` roles,
 /// and ends on a `user`-role entry (`UserPrompt` or `ToolObs`) right before the captured assistant turn.
 pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Result<()> {
@@ -118,10 +153,8 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
     }
     let mut prev_user = false;
     for (idx, entry) in history.iter().enumerate() {
-        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } = entry {
-            if spans.iter().any(|span| !span.text.is_empty() && span.token_ids.is_empty()) {
-                return Err(CalibrationError::MissingPrefillIds.into());
-            }
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans, wire_style } = entry {
+            validate_recorded_turn(idx, *wire_style, spans)?;
         }
         let is_user = entry.is_user_role();
         if idx > 0 && is_user == prev_user {

@@ -131,6 +131,7 @@ impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
 #[derive(Debug, Clone)]
 pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
     pub config: EpisodeConfig,
+    pub kv_has_tool_obs: bool,
     pub bank_resolution: BankResolutionPolicy,
     pub turn_index: usize,
     pub turn_tokens_generated: usize,
@@ -156,6 +157,7 @@ impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
         bank_resolution: BankResolutionPolicy,
     ) -> Self {
         Self {
+            kv_has_tool_obs: config.initial_kv_has_tool_obs(),
             config,
             bank_resolution,
             turn_index: 0,
@@ -171,6 +173,7 @@ impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
 impl<P: WireProtocol, Obs: PartialEq> PartialEq for EpisodeLedger<P, Obs> {
     fn eq(&self, other: &Self) -> bool {
         self.bank_resolution == other.bank_resolution
+            && self.kv_has_tool_obs == other.kv_has_tool_obs
             && self.turn_index == other.turn_index
             && self.turn_tokens_generated == other.turn_tokens_generated
             && self.state_version_before == other.state_version_before

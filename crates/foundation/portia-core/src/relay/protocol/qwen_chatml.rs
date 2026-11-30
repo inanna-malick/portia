@@ -310,10 +310,13 @@ impl WireProtocol for QwenChatMlProtocol {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
+        has_prior_tool_obs: bool,
     ) -> TurnCoalgebraStep<Self> {
-        let mut state = QwenRelayState::with_wire_style(bank_resolution, spec.wire_style);
-        state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
-        build_harness_prefill_step(RelayMachine { state }, spec.clone())
+        let mut relay = RelayMachine::for_qwen_turn(
+            bank_resolution, spec.wire_style, crate::bpe::QwenThinkingTokens::for_family(None), has_prior_tool_obs,
+        );
+        relay.state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
+        build_harness_prefill_step(relay, spec.clone())
     }
 
     fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {

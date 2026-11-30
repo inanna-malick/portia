@@ -110,7 +110,7 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
     #[must_use]
     pub fn new_for_protocol(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
         Self {
-            kv_has_tool_obs: !config.reset_policy.resets_kv() && config.prior_kv_has_tool_obs,
+            kv_has_tool_obs: config.initial_kv_has_tool_obs(),
             config,
             phase: EpisodePhase::NeedsInitialPrefill {
                 user_prompt: user_prompt.into(),
@@ -475,13 +475,16 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                     wire_style,
                 );
                 let records = self.spans.iter().filter_map(|span| {
-                    if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, .. } = span.kind {
-                        (index == turn_index).then_some((phase, span.resolved_bank, span.text.as_str(), span.token_ids.as_slice()))
+                    if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, span_index } = span.kind {
+                        (index == turn_index).then(|| portia_core::relay::PenSpanRecord {
+                            step_index: span_index, phase, pen: span.pen, producer_bank: span.producer_bank,
+                            consumer_bank: span.resolved_bank, text: span.text.clone(), token_ids: span.token_ids.clone(),
+                        })
                     } else {
                         None
                     }
-                });
-                crate::wire::fold_recorded_turn(&mut replay, wire_style, records)?;
+                }).collect::<Vec<_>>();
+                crate::wire::fold_recorded_turn(&mut replay, wire_style, &records)?;
                 Ok(replay)
             })
             .collect()
