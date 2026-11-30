@@ -36,7 +36,7 @@ pub(in crate::procedural_sql::oracle::grading) fn is_directive(
         })
 }
 
-fn parsed(sql: &str) -> Option<Box<Query>> {
+pub(super) fn parsed(sql: &str) -> Option<Box<Query>> {
     let mut statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
     match statements.pop()? {
         Statement::Query(q) if statements.is_empty() => Some(q),
@@ -44,7 +44,7 @@ fn parsed(sql: &str) -> Option<Box<Query>> {
     }
 }
 
-fn frontier_field(q: &Query) -> Option<(&str, &str)> {
+pub(super) fn frontier_field(q: &Query) -> Option<(&str, &str)> {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return None;
     };

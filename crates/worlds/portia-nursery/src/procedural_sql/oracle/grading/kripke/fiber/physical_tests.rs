@@ -164,6 +164,9 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
         t.tag
     );
     expect(&complete, 1, false, &[&co_returned], true);
+    let cross_shift = frontier.replace(&t.sql("$shift=7"), &t.sql("$shift IN (7,8)"));
+    let wrong_cutoff = format!("{cross_shift} ORDER BY {} DESC LIMIT 1", t.name("through_min"));
+    expect(&complete, 1, false, &[&frontier, &co_returned.replace(&frontier, &wrong_cutoff)], false);
     let minute = t.name("through_min");
     let max_frontier = frontier.replacen(&format!("SELECT {minute}"), &format!("SELECT MAX({minute})"), 1);
     let max_context = co_returned.replace(&frontier, &max_frontier);
@@ -248,6 +251,16 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     });
     expect(&posted, 1, false, &[&matched], true);
     expect(&posted, 1, false, &[&tallies], true);
+    for input in ["1".into(), "'movement'".into(), t.name("movement")] {
+        let count = tallies.replace("COUNT(*)", &format!("COUNT({input})"));
+        expect(&missing, 1, false, &[&ledger, &count], true);
+        expect(&posted, 1, false, &[&count], true);
+        expect(&missing, 1, false, &[&ledger, &count.replace(">0", "=0")], false);
+    }
+    for input in ["NULL", "DISTINCT 1"] {
+        let count = tallies.replace("COUNT(*)", &format!("COUNT({input})"));
+        expect(&posted, 1, false, &[&count], false);
+    }
     // The real receipt key can have zero or one matching movement. The count
     // and its Boolean still have different meanings through projection wrappers.
     for correct in [true, false] {
