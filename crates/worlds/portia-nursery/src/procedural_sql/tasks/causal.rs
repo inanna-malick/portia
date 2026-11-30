@@ -333,8 +333,9 @@ impl CausalTurn {
             .then_some(world.state.projection)
     }
 
-    /// The retained assignment settles the total credit. The signed relation also
-    /// identifies the tier, which only the missing-history question requests per row.
+    /// Older signed billing references carry the subscriber or tier used to group the
+    /// answer. The requested credit, or the retained tier and date after disclosure,
+    /// can also be returned without this identifying context.
     pub(crate) fn read_reference_for_cursor<'a>(
         &self,
         world: &crate::procedural_sql::ProceduralSqlWorld,
@@ -342,15 +343,18 @@ impl CausalTurn {
         reference: &'a str,
     ) -> std::borrow::Cow<'a, str> {
         use crate::procedural_sql::DbProjectionOp;
-        if column_count == Some(1)
-            && self.beat == StoryBeat::Resolution
-            && self.read_obligation == ReadObligation::ExactRelation
-            && matches!(self.story_projection(world), Some(DbProjectionOp::Billing { retained_history: true }))
-        {
-            let relation = reference.trim_end().trim_end_matches(';');
-            format!("WITH credit_by_tier(tier, cents) AS ({relation}) SELECT SUM(cents) FROM credit_by_tier").into()
-        } else {
-            reference.into()
+        if self.read_obligation != ReadObligation::ExactRelation {
+            return reference.into();
+        }
+        let relation = reference.trim_end().trim_end_matches(';');
+        match (self.story_projection(world), self.beat, self.resolution, column_count) {
+            (Some(DbProjectionOp::Billing { retained_history: true }), StoryBeat::Resolution,
+                ResolutionLocus::DbSettled, Some(1)) =>
+                format!("WITH credit_by_tier(tier, cents) AS ({relation}) SELECT SUM(cents) FROM credit_by_tier").into(),
+            (Some(DbProjectionOp::Billing { retained_history: false }), StoryBeat::Complication,
+                ResolutionLocus::EvidenceStraddlesTarget, Some(2)) =>
+                format!("WITH assignment(subscriber, tier, starts_on) AS ({relation}) SELECT tier, starts_on FROM assignment").into(),
+            _ => reference.into(),
         }
     }
 
