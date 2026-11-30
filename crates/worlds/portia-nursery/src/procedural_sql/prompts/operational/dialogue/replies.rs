@@ -1,7 +1,7 @@
 use super::*;
 use crate::procedural_sql::DispatchFrontier;
 
-pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage) -> String {
+pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage, policy: &WriteApprovalPolicy) -> String {
     match model.state.projection {
         DbProjectionOp::Transfer { .. } => unreachable!("the fixed external suite preserves the authored operator"),
         DbProjectionOp::Dispatch {
@@ -91,6 +91,27 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             StoryBeat::Complication => {
                 let b = domains::workspace::names(model);
                 let (prod, stage) = (b.prod, b.stage);
+                match policy {
+                    WriteApprovalPolicy::Approve => return say!(l;
+                        "Go ahead and pause both destinations. Confirm which ones are enabled afterward.",
+                        "两个目的地都可以暂停，之后确认哪些还启用着。",
+                        "Adelante, pausa los dos destinos. Confirma cuáles quedan habilitados.",
+                        "両方の宛先を停止して構いません。対応後にどれが有効か確認してください。",
+                        "Да, приостановите оба адресата и подтвердите, какие остались включены.",
+                        "Pausiere beide Ziele und bestätige anschließend, welche noch aktiv sind.",
+                        "Tu peux suspendre les deux destinations. Confirme lesquelles restent actives ensuite.",
+                        "Silakan jeda kedua tujuan itu. Setelahnya, pastikan mana yang masih aktif."),
+                    WriteApprovalPolicy::Veto => return say!(l;
+                        "Hold off on both. Finance still needs callbacks while bills have positive unpaid balances. Leave the destinations as they are.",
+                        "两个都先别停。只要账单还有未付余额，财务就需要回调。请保持两个目的地的现状。",
+                        "No pauses ninguno. Finanzas necesita los avisos mientras queden facturas con saldo pendiente. Deja los destinos como están.",
+                        "どちらも停止しないでください。請求に未払い残高がある間、経理がコールバックを使います。宛先はそのままでお願いします。",
+                        "Ни один не приостанавливайте. Пока по счетам есть непогашенные суммы, финансовому отделу нужны обратные вызовы. Оставьте оба адресата как есть.",
+                        "Lass beide laufen. Solange Rechnungsbeträge ausstehen, braucht die Buchhaltung die Rückmeldungen. Ändere die Ziele vorerst nicht.",
+                        "Ne suspends aucune des deux. La compta a besoin des rappels tant que des factures ont un solde impayé. Laisse les destinations en l’état.",
+                        "Jangan jeda keduanya. Bagian keuangan masih memerlukan callback selama ada tagihan dengan saldo terutang. Biarkan kedua tujuan seperti semula."),
+                    WriteApprovalPolicy::Revise { .. } => {}
+                }
                 match (model.seed >> 12) % 3 {
                     1 => return say!(l; "Leave {stage} running; it's healthy. It's the failing {prod} destination I want paused. Show me where both stand afterward.",
                         "{stage} 正常，别停。要暂停的是出故障的 {prod}。处理后把两边的状态都发给我。",
@@ -113,7 +134,14 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
                 say!(l; "The {stage} destination is healthy. Pause only the failing {prod} destination and show the status of both.", "标为 {stage} 的目的地正常。只暂停出故障的 {prod} 目的地，再列出两者的状态。", "El destino {stage} funciona bien. Pausa solo el destino {prod} que falla y muestra el estado de ambos.", "{stage} の宛先は正常です。障害のある {prod} の宛先だけを一時停止し、両方の状態を示してください。", "Адресат {stage} исправен. Приостановите только сбойный адресат {prod} и покажите состояние обоих.", "Das Ziel {stage} ist in Ordnung. Pausiere nur das fehlerhafte Ziel {prod} und zeige den Status beider Ziele.", "La destination {stage} fonctionne. Mets en pause uniquement la destination {prod} en échec et indique l’état des deux.", "Tujuan {stage} sehat. Jeda hanya tujuan {prod} yang bermasalah dan tampilkan status keduanya.")
             }
             StoryBeat::Resolution => {
-                say!(l; "Exclude paid and zero-balance bills from the blockers. Keep the healthy destination intact.", "已付清和余额为零的账单不算阻碍。正常的目的地保持原样。", "Excluye de los bloqueos las facturas pagadas y las de saldo cero. Conserva el destino que funciona.", "支払い済みと残高ゼロの請求書は支障の一覧から除き、正常な宛先は維持してください。", "Оплаченные и нулевые счета не препятствуют закрытию. Исправный адресат сохраните.", "Bezahlte Rechnungen und solche ohne Restbetrag blockieren nichts. Lass das funktionierende Ziel intakt.", "Écarte les factures payées ou à solde nul des blocages. Préserve la destination en bon état.", "Keluarkan tagihan lunas dan bersaldo nol dari daftar penghalang. Pertahankan tujuan yang sehat.")
+                say!(l; "Check the failing production destination and any unpaid bills with positive balances. Leave the account open if either check blocks retirement.",
+                    "检查生产环境中出故障的目的地和仍有余额的未付账单。任一条件未满足，就保留账户。",
+                    "Comprueba el destino de producción que falla y las facturas impagadas con saldo positivo. Mantén abierta la cuenta si algo impide la baja.",
+                    "本番環境で障害のある宛先と未払い残高のある請求を確認し、廃止条件を満たさない場合はアカウントを残してください。",
+                    "Проверьте сбоящий рабочий адресат и неоплаченные счета с положительным остатком. Если что-то мешает закрытию, оставьте учётную запись открытой.",
+                    "Prüfe das fehlerhafte Produktionsziel und die unbezahlten Rechnungen mit positivem Restbetrag. Lass das Konto offen, falls etwas die Stilllegung verhindert.",
+                    "Vérifie la destination de production en échec et les factures impayées à solde positif. Si quelque chose bloque la clôture, garde le compte ouvert.",
+                    "Periksa tujuan produksi yang bermasalah dan tagihan belum dibayar dengan saldo positif. Biarkan akun tetap aktif bila ada yang menghalangi penutupan.")
             }
         },
     }
