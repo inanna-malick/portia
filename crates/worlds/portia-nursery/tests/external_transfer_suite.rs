@@ -131,6 +131,7 @@ fn first_three_catalog_tracks_require_both_membership_and_requested_order() {
                 case: ExternalTransferCase::CatalogA,
             },
             operational_rows: 196.try_into().unwrap(),
+            disturbances: Default::default(),
         },
     )
     .unwrap();
