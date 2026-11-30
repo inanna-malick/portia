@@ -50,7 +50,7 @@ impl Allocations {
     }
 
     pub(crate) fn statement(&self, offset: i64) -> i64 {
-        self.billing.key + self.billing.rows + offset
+        self.billing.key + self.billing.operating_statement_offset + offset
     }
 }
 
