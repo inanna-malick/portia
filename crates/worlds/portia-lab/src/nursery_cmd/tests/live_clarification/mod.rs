@@ -163,6 +163,7 @@ fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> Scena
         CausalWorldState {
             projection,
             operational_rows: 160.try_into().unwrap(),
+            disturbances: Default::default(),
         },
     );
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
