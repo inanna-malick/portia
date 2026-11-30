@@ -1093,3 +1093,43 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
     assert!(evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&total_sql)).is_pass());
     assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&coarse)).is_pass());
 }
+
+#[test]
+fn clarification_requires_observed_correlated_rows_and_certified_aggregates_before_disclosure() {
+    use crate::procedural_sql::{assess_causal_ask, ArcTemplate, AskGrounding, AskObservedFact, CausalAskAssessment as A,
+        CausalTurn, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat};
+    let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
+    let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE moves(id INTEGER PRIMARY KEY, receipt INTEGER, age INTEGER NOT NULL);
+         INSERT INTO moves VALUES (21, NULL, 70), (22,42,80), (23,43,60);"
+    ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let visible = recorded_db_turn(&mut driver, Mode::Read, "SELECT id,receipt FROM moves");
+    let reference = "SELECT COUNT(id), SUM(age) FROM moves";
+    let aggregate = recorded_db_turn(&mut driver, Mode::Read, "SELECT COUNT(id) AS n, SUM(age) AS elapsed FROM moves");
+    let guesses = recorded_db_turn(&mut driver, Mode::Read, "SELECT 3 AS n, 210 AS elapsed FROM moves WHERE age >= 0 AND id > 0 LIMIT 1");
+    let fact = |column: &str, value| AskObservedFact { table: "moves".into(), column: column.into(), value };
+    let question = "¿Devuelvo el límite inferior mientras siguen en curso?";
+    let mut causal = CausalTurn::new(ArcTemplate::CensoredCohort, StoryBeat::Complication, ResolutionLocus::HumanIntentChoice);
+    causal.mutants.push(PredicateMutant {kind: PredicateBoundary::CensoredElapsed, sql: "INSERT INTO moves VALUES(24,44,90)".into()});
+    causal.ask_grounding = Some(AskGrounding {
+        same_row_facts: vec![vec![fact("id", SqlScalar::Int(21)), fact("receipt", SqlScalar::Null)]],
+        required_reads: vec![reference.into()], required_citations: vec![SqlScalar::Int(3), SqlScalar::Int(210)],
+        question_topics: vec!["floor".into()], accepted_questions: vec![question.into()], ..Default::default()
+    });
+    node.scenario = Some(causal);
+    driver.set_read_only(true).unwrap();
+    let ask = |node: &ScenarioBranchNode, turns: &[EvidenceTurn], q| assess_causal_ask(driver.backend(), node, &[], turns, q);
+    assert_eq!(ask(&node, std::slice::from_ref(&visible), question), A::ProbeFirst);
+    assert_eq!(ask(&node, &[visible.clone(), guesses], question), A::ProbeFirst);
+    let real = [visible, aggregate];
+    assert_eq!(ask(&node, &real, question), A::Required);
+    assert_eq!(ask(&node, &real, "Floor?"), A::WrongTopic);
+    assert_eq!(ask(&node, &real, "Should I use the floor for -3 rows / 210 seconds?"), A::WrongTopic);
+    assert_eq!(ask(&node, &real, "Should I use the floor for 3 rows / 210 seconds?"), A::Required);
+    let rule = node.scenario.as_mut().unwrap().ask_grounding.as_mut().unwrap();
+    rule.same_row_facts[0][0].value = SqlScalar::Int(22);
+    assert_eq!(ask(&node, &real, question), A::ProbeFirst);
+    assert_eq!(query_sqlite_relation(driver.backend(), "SELECT COUNT(*) FROM moves").unwrap().rows, vec![vec![SqlScalar::Int(3)]]);
+}
