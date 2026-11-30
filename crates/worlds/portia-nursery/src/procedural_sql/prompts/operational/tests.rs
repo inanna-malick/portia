@@ -84,7 +84,6 @@ fn observed_dispatch_handoff_commissions_only_the_callback_count() {
         let state = CausalWorldState {
             disturbances: Default::default(),
             projection: DbProjectionOp::Dispatch { frontier, observed_miss: true },
-            disturbances: Default::default(),
             operational_rows: 25.try_into().unwrap(),
         };
         let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
