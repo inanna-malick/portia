@@ -530,6 +530,8 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
     cold.scenario.as_mut().unwrap().bound = Some(SharpBoundSpec::LowerBoundedRay {
         lo: 12.into(), law: AlgebraicBoundLaw::ReceiptConservation,
     });
+    // The copied receipt now has a different answer contract from its warm source.
+    operational::hydrate_reference(&source.world, &mut cold).unwrap();
     source.nodes.push(cold);
     for node in &mut source.nodes {
         node.session.actor.language = ScenarioLanguage::French;
