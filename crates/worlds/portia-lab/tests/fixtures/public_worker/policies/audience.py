@@ -111,31 +111,42 @@ def decide(s):
 
     def deliverable_in(text):
         text = text.lower()
-        bounds_text = re.sub(
-            r"\bminimum\s+of\s+\d[\d,]*", "", text)
-        bounds_requested = bool(re.search(
-            r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
-            r"\blower\b|\bupper\b", bounds_text))
-        daily_mentioned = bool(re.search(
-            r"\beach\s+day\b|\bseparately\b|\bdaily\b|\bper[- ]day\b|"
-            r"\bon\s+each\s+day\b", text))
-        daily_requested = daily_mentioned and bool(re.search(
-            r"\b(?:show|list|display|return|report|give|provide|get)\b"
-            r"[^.;?!]*\b(?:daily|per[- ]day|each\s+day|separately)\b|"
-            r"\bcount\b[^.;?!]*\b(?:each\s+day|separately)\b|"
-            r"\bhow\s+many\b[^.;?!]*\beach\s+day\b|"
-            r"\bdaily\s+reach\b", text))
-        if bounds_requested:
+        verbs = r"(?:show|list|display|return|report|give|provide|get|count|determine|calculate)"
+        # Separate later directives before removing any supporting clauses.
+        parts = re.split(
+            r"[.;?!]+|(?:,\s*|\s+)(?:and\s+|then\s+|instead\s*,?\s*)"
+            r"(?=(?:please\s+)?" + verbs + r"\b)", text)
+        kind, requested = None, text
+        for part in parts:
+            command = re.search(r"\b" + verbs + r"\b|\bhow\s+many\b", part)
+            obj = part[command.end():] if command else part
+            # Classify the object, excluding evidence, causes and instruments.
+            obj = re.split(
+                r"\b(?:supported\s+by|based\s+on|according\s+to|"
+                r"using|with|from|because|since|so\s+that|"
+                r"in\s+order\s+to|to\s+(?:support|justify|establish))\b",
+                obj, maxsplit=1)[0]
+            bounds_text = re.sub(r"\bminimum\s+of\s+\d[\d,]*", "", obj)
+            bounds_requested = bool(re.search(
+                r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
+                r"\blower\b|\bupper\b", bounds_text))
+            daily_mentioned = bool(re.search(
+                r"\beach\s+day\b|\bseparately\b|\bdaily\b|\bper[- ]day\b|"
+                r"\bon\s+each\s+day\b", obj))
+            daily_requested = daily_mentioned and bool(
+                command or re.search(r"\bdaily\s+reach\b", obj))
             if daily_requested:
-                return "daily", text
-            return "bounds", bounds_text
-        if daily_requested:
-            return "daily", text
-        if re.search(
-                r"\bcombined\b|\baltogether\b|\bboth\s+days\s+together\b|"
-                r"\btwo[- ]day\s+(?:total|reach)\b", text):
-            return "combined", text
-        return None, text
+                kind, requested = "daily", obj
+            elif bounds_requested:
+                kind, requested = "bounds", bounds_text
+            elif re.search(
+                    r"\bcombined\b|\baltogether\b|\bboth\s+days\s+together\b|"
+                    r"\btwo[- ]day\s+(?:total|reach)\b", obj):
+                kind, requested = "combined", obj
+        # "Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster." -> bounds.
+        # "Use 75 as our reporting floor instead. Show both daily counts to support it." -> daily.
+        # "Give the inclusive interval. Instead, show both daily counts." -> daily.
+        return kind, requested
 
     threshold = threshold_in(prompt)
     request = prompt
