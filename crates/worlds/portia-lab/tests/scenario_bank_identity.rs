@@ -300,3 +300,78 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
         wire["bank_content_sha256"]
     );
 }
+
+#[test]
+fn normal_sweeps_keep_requested_limits_and_report_the_complete_source_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let run = |args: &[&str]| {
+        let mut cli = vec![
+            "--self-check", "--seed", "7", "--episodes", "1", "--branch-factor", "4",
+            "--user-turns", "6", "--max-nodes", "2", "--out-json", "shape.json",
+        ];
+        cli.extend_from_slice(args);
+        pass(dir, &cli);
+        read(dir, "shape.json")
+    };
+
+    let direct = run(&[]);
+    let published = run(&["--save-bank-json", "shape-bank.json"]);
+    let loaded = run(&["--load-bank-json", "shape-bank.json"]);
+    let root_only = run(&["--load-bank-json", "shape-bank.json", "--only-node", "0"]);
+    let empty = run(&[
+        "--load-bank-json", "shape-bank.json", "--only-node", "0", "--difficulty-tier", "xhard",
+    ]);
+    let source = serde_json::json!({"max_children_per_parent": 1, "depth_levels": 2});
+    for answer in [&direct, &published, &loaded, &root_only, &empty] {
+        assert_eq!(answer["branch_factor"], 4);
+        assert_eq!(answer["max_depth"], 6);
+        assert_eq!(answer["source_tree_shape"], source);
+        assert_eq!(answer["bank_content_sha256"], direct["bank_content_sha256"]);
+    }
+    assert_eq!(direct["overall"]["nodes"], 2);
+    assert_eq!(root_only["overall"]["nodes"], 1);
+    assert_eq!(empty["total_episodes"], 0);
+    assert_eq!(empty["overall"]["nodes"], 0);
+    assert!(read(dir, "shape-bank.json").get("source_tree_shape").is_none());
+
+    pass(dir, &[
+        "--act", "standard", "--self-check", "--only-episode", "4", "--only-node", "0",
+        "--out-json", "standard-shape.json",
+    ]);
+    let standard = read(dir, "standard-shape.json");
+    assert_eq!(standard["branch_factor"], 3);
+    assert_eq!(standard["max_depth"], 3);
+    assert_eq!(standard["source_tree_shape"], serde_json::json!({
+        "max_children_per_parent": 1, "depth_levels": 3
+    }));
+    assert_eq!(standard["bank_inventory"].as_object().unwrap().len(), 72);
+    assert_eq!(standard["overall"]["nodes"], 1);
+
+    pass(dir, &[
+        "--self-check", "--episodes", "1", "--max-nodes", "1", "--out-json", "root-shape.json",
+    ]);
+    assert_eq!(read(dir, "root-shape.json")["source_tree_shape"], serde_json::json!({
+        "max_children_per_parent": 0, "depth_levels": 1
+    }));
+
+    let mut altered = loaded.clone();
+    altered["source_tree_shape"]["max_children_per_parent"] = 3.into();
+    write(dir, "changed-shape.json", &altered);
+    rejected(dir, &[
+        "--from-report-json", "changed-shape.json", "--load-bank-json", "shape-bank.json",
+    ], "source tree shape does not match bank inventory");
+
+    // Historical v3 files can retain the recorded materialized depth value.
+    let mut archived = loaded;
+    archived.as_object_mut().unwrap().remove("source_tree_shape");
+    archived["max_depth"] = 2.into();
+    write(dir, "old-shape.json", &archived);
+    pass(dir, &[
+        "--from-report-json", "old-shape.json", "--load-bank-json", "shape-bank.json",
+        "--out-json", "regraded-shape.json",
+    ]);
+    let archived = read(dir, "regraded-shape.json");
+    assert_eq!(archived["max_depth"], 2);
+    assert!(archived.get("source_tree_shape").is_none());
+}
