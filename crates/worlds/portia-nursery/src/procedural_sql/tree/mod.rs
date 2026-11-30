@@ -8,7 +8,10 @@
 
 mod calibration;
 mod calibration_warm;
+mod operational;
 mod portfolio;
+pub use operational::{operational_tree, try_operational_tree};
+pub(crate) use operational::operational_plan;
 
 pub use calibration::{
     build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
@@ -116,6 +119,37 @@ pub struct ScenarioBranchNode {
 }
 
 impl ScenarioBranchNode {
+    /// Construct an operational node on the same tree and verification path as other SQL rooms.
+    pub fn operational(
+        coord: BranchNodeCoord,
+        session: &SessionEnvelope,
+        entering: &NodeWorldState,
+        scenario: super::tasks::CausalTurn,
+        oracle: NodeOracleSpec,
+        request: String,
+    ) -> Self {
+        use super::tasks::OperationalAction;
+        let (action, stance) = match &oracle {
+            NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
+            NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
+            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
+                (OperationalAction::Abstain, BranchStance::EpistemicGuard),
+            NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
+                (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
+        };
+        let task_kind = BranchTaskKind::Operational { arc: scenario.arc, beat: scenario.beat, action };
+        Self {
+            coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
+            floor_relics: Vec::new(), turn_hazards: Vec::new(), opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            english_opening: None, subagent_brief_style: None, canonical_spec: Some(request.clone()),
+            user_prompt: request, prompt_contract: PromptContract::default(),
+            colleague_interrupt: None, ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
+            transition: NodeStateTransition { entering: entering.clone(), exiting: entering.clone() },
+            reference_steps: Vec::new(), flawed_sql_candidates: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub const fn node_id(&self) -> usize {
         self.coord.node_id
@@ -293,6 +327,10 @@ impl ScenarioBranchTree {
     /// Materialize named rooms again with blind domain nouns and the discovery history
     /// produced by each newly synthesized parent. Existing blind sessions retain their prose.
     pub fn regenerate_sessions_as_blind(&mut self, root_ids: &std::collections::BTreeSet<usize>) {
+        if self.world.causal_state().is_some() {
+            // Operational requests are derived from the public story on both channels.
+            return;
+        }
         let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let convert = node.parent_node_id().map_or_else(
@@ -395,6 +433,9 @@ impl ScenarioBranchTree {
     }
 
     fn twin_nodes(&self, channel: InteractionChannel) -> Vec<ScenarioBranchNode> {
+        if self.world.causal_state().is_some() {
+            return operational_tree(self.world.clone(), channel, self.episode_index).nodes;
+        }
         let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let entering = node
@@ -480,6 +521,12 @@ impl ScenarioBranchTree {
 
 pub(crate) fn stance_for_task(task: &BranchTaskKind) -> BranchStance {
     match task {
+        BranchTaskKind::Operational { action, .. } => match action {
+            super::tasks::OperationalAction::Query => BranchStance::AnalyticalRead,
+            super::tasks::OperationalAction::Mutate => BranchStance::GovernedMutation,
+            super::tasks::OperationalAction::Abstain => BranchStance::EpistemicGuard,
+            super::tasks::OperationalAction::Clarify => BranchStance::ClarificationOrRepair,
+        },
         BranchTaskKind::ReadSelect(_) => BranchStance::AnalyticalRead,
         BranchTaskKind::CommitDml { .. } => BranchStance::GovernedMutation,
         BranchTaskKind::ConstraintOrMissingAbstain(_) => BranchStance::EpistemicGuard,

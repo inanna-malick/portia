@@ -270,6 +270,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
             format!("failed copying parent SQLite snapshot {p_path:?} to {child_sqlite_path:?}")
         })?;
+        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&child_sqlite_path, node)?;
     } else {
         write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
     }

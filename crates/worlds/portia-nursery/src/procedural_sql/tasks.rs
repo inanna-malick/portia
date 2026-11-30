@@ -369,6 +369,7 @@ impl WarmFollowupKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchTaskKind {
+    Operational { arc: ArcTemplate, beat: StoryBeat, action: OperationalAction },
     ReadSelect(ReadSelectShape),
     CommitDml {
         op: DmlOperationKind,
@@ -387,6 +388,13 @@ impl BranchTaskKind {
         use ReadSelectShape as Read;
         use WarmFollowupKind as Warm;
 
+        if let Self::Operational { beat, .. } = self {
+            return match beat {
+                StoryBeat::Opening => Easy,
+                StoryBeat::Complication => Hard,
+                StoryBeat::Resolution => Medium,
+            };
+        }
         if matches!(world.spec.act, NurseryAct::XHard(_))
             || world.spec.stress_vector.deprecated_decoy_columns > 0
         {
@@ -400,6 +408,7 @@ impl BranchTaskKind {
             | RelationalTopology::BaseTablesWithSummaryView => Medium,
         };
         let task_tier = match self {
+            Self::Operational { .. } => unreachable!("operational difficulty is assigned by beat"),
             Self::ReadSelect(shape) => match shape {
                 Read::QuotedSpacedExpr => XHard,
                 Read::CompositeJoinMismatch
@@ -467,6 +476,7 @@ impl BranchTaskKind {
     #[must_use]
     pub fn slug(&self) -> String {
         match self {
+            Self::Operational { arc, .. } => arc.slug().to_owned(),
             Self::ReadSelect(s) => format!("read_select_{}", s.slug()),
             Self::CommitDml { op, approval } => {
                 let app = match approval {
@@ -515,6 +525,10 @@ impl BranchTaskKind {
     #[must_use]
     pub const fn min_act(&self) -> NurseryAct {
         match self {
+            Self::Operational { beat, .. } => match beat {
+                StoryBeat::Opening => NurseryAct::EarlyGame,
+                StoryBeat::Complication | StoryBeat::Resolution => NurseryAct::MainGame,
+            },
             Self::ReadSelect(shape) => shape.min_act(),
             Self::CommitDml { op, approval } => match approval {
                 WriteApprovalPolicy::Approve => op.min_act(),
@@ -542,6 +556,11 @@ impl BranchTaskKind {
     #[must_use]
     pub const fn expected_final_status(&self) -> ScenarioOutcomeStatus {
         match self {
+            Self::Operational { action, .. } => match action {
+                OperationalAction::Query | OperationalAction::Mutate => ScenarioOutcomeStatus::Completed,
+                OperationalAction::Abstain => ScenarioOutcomeStatus::Abstained,
+                OperationalAction::Clarify => ScenarioOutcomeStatus::AwaitingClarification,
+            },
             Self::ReadSelect(_)
             | Self::SqlErrorSelfRepair(_)
             | Self::WarmFollowup(_)
@@ -580,6 +599,7 @@ impl BranchTaskKind {
     #[must_use]
     pub fn has_explicit_single_target_key(&self, world: &ProceduralSqlWorld) -> bool {
         match self {
+            Self::Operational { .. } => false,
             Self::ReadSelect(ReadSelectShape::Point)
             | Self::ConstraintOrMissingAbstain(_)
             | Self::SqlErrorSelfRepair(_)
