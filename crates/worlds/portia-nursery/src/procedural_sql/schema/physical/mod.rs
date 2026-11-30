@@ -1,0 +1,271 @@
+//! Operational seeds are the persisted source of truth. Schema, identifiers and table widths
+//! come from the same seeded SQLite database the session and shadow oracle will open.
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use portia_sql::{schema::TableSchema, SqlxMultiDbBackend};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+
+use super::{causal, CausalWorldState, ClassicSqlWorld, DbProjectionOp};
+use crate::procedural_sql::{query_sqlite_relation, WorldIdentifierInventory, WorldPartition};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationalSqlWorld {
+    pub partition: WorldPartition,
+    pub seed: u64,
+    pub state: CausalWorldState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PhysicalCatalog {
+    domain_slug: String,
+    schema_trait: String,
+    schemas: Vec<TableSchema>,
+    inventory: WorldIdentifierInventory,
+    ddl: String,
+    seeds: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+enum WorldStorage {
+    Classic(Box<ClassicSqlWorld>),
+    Operational {
+        operational: OperationalSqlWorld,
+        #[serde(skip)]
+        catalog: Arc<PhysicalCatalog>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ProceduralSqlWorld(WorldStorage);
+
+impl<'de> Deserialize<'de> for ProceduralSqlWorld {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("operational").is_some() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Seed {
+                operational: OperationalSqlWorld,
+            }
+            let seed: Seed = serde_json::from_value(value).map_err(D::Error::custom)?;
+            return Self::hydrate(seed.operational).map_err(D::Error::custom);
+        }
+        if value.get("causal").is_some_and(|v| !v.is_null()) {
+            return Err(D::Error::custom(
+                "a classic SQL fixture cannot carry an operational projection",
+            ));
+        }
+        serde_json::from_value(value)
+            .map(Self::from_classic)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl ProceduralSqlWorld {
+    pub(super) fn from_classic(world: ClassicSqlWorld) -> Self {
+        Self(WorldStorage::Classic(Box::new(world)))
+    }
+
+    /// Construct a generated operational world and validate its projection through SQLite.
+    pub fn from_causal(partition: WorldPartition, seed: u64, state: CausalWorldState) -> Self {
+        Self::try_from_causal(partition, seed, state)
+            .expect("generated operational SQL projection must materialize")
+    }
+
+    pub fn try_from_causal(
+        partition: WorldPartition,
+        seed: u64,
+        state: CausalWorldState,
+    ) -> Result<Self> {
+        Self::hydrate(OperationalSqlWorld {
+            partition,
+            seed,
+            state,
+        })
+    }
+
+    fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
+        use causal::{domains, tracers};
+        let (ddl, seeds, domain_slug) = match operational.state.projection {
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
+                tracers::ddl_sql(&operational),
+                tracers::seed_sql(&operational),
+                tracers::domain_slug(&operational),
+            ),
+            DbProjectionOp::Billing { .. }
+            | DbProjectionOp::Cohort { .. }
+            | DbProjectionOp::CohortRollup { .. }
+            | DbProjectionOp::Rollup { .. }
+            | DbProjectionOp::Workspace { .. } => (
+                domains::ddl_sql(&operational),
+                domains::seed_sql(&operational),
+                domains::domain_slug(&operational),
+            ),
+        };
+        let db = SqlxMultiDbBackend::open_in_memory()?;
+        db.execute_raw_setup(&format!("PRAGMA foreign_keys = ON;\n{ddl}\n{seeds}"))
+            .with_context(|| format!("materialize operational SQL world {domain_slug}"))?;
+        ensure!(
+            query_sqlite_relation(&db, "PRAGMA foreign_key_check")?
+                .rows
+                .is_empty(),
+            "operational SQL world {domain_slug} has dangling foreign keys"
+        );
+        let mut schemas = db.discover_schemas_metadata()?;
+        schemas.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+        ensure!(
+            !schemas.is_empty(),
+            "operational SQL world {domain_slug} contains no relations"
+        );
+        let mut inventory = WorldIdentifierInventory::default();
+        inventory.extend_from_sqlite(&db)?;
+        let family = serde_json::to_value(operational.state.projection.arc())?;
+        let family = family
+            .as_str()
+            .context("operational arc has no schema label")?;
+        let max_width = schemas
+            .iter()
+            .map(|s| s.columns.len())
+            .max()
+            .unwrap_or_default();
+        let schema_trait = format!("{family}__t{:02}_c{max_width:02}", schemas.len());
+        let catalog = Arc::new(PhysicalCatalog {
+            domain_slug,
+            schema_trait,
+            schemas,
+            inventory,
+            ddl,
+            seeds,
+        });
+        Ok(Self(WorldStorage::Operational {
+            operational,
+            catalog,
+        }))
+    }
+
+    /// Check the projection fiber on the family's concrete lower and upper histories.
+    pub fn verify_witnesses(&self) -> Result<()> {
+        let Some(world) = self.operational() else {
+            return Ok(());
+        };
+        match world.state.projection {
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+                causal::tracers::verify_witnesses(world)
+            }
+            DbProjectionOp::Billing { .. }
+            | DbProjectionOp::Cohort { .. }
+            | DbProjectionOp::CohortRollup { .. }
+            | DbProjectionOp::Rollup { .. }
+            | DbProjectionOp::Workspace { .. } => causal::domains::verify_witnesses(world),
+        }
+    }
+
+    pub fn operational(&self) -> Option<&OperationalSqlWorld> {
+        match &self.0 {
+            WorldStorage::Operational { operational, .. } => Some(operational),
+            WorldStorage::Classic(_) => None,
+        }
+    }
+
+    pub fn causal_state(&self) -> Option<&CausalWorldState> {
+        self.operational().map(|world| &world.state)
+    }
+
+    pub fn classic(&self) -> Option<&ClassicSqlWorld> {
+        match &self.0 {
+            WorldStorage::Classic(world) => Some(world),
+            WorldStorage::Operational { .. } => None,
+        }
+    }
+
+    fn physical_catalog(&self) -> Option<&PhysicalCatalog> {
+        match &self.0 {
+            WorldStorage::Operational { catalog, .. } => Some(catalog),
+            WorldStorage::Classic(_) => None,
+        }
+    }
+
+    pub fn operational_schemas(&self) -> Option<&[TableSchema]> {
+        self.physical_catalog()
+            .map(|catalog| catalog.schemas.as_slice())
+    }
+    pub(super) fn operational_inventory(&self) -> Option<&WorldIdentifierInventory> {
+        self.physical_catalog().map(|catalog| &catalog.inventory)
+    }
+    pub(super) fn operational_ddl(&self) -> Option<&str> {
+        self.physical_catalog().map(|catalog| catalog.ddl.as_str())
+    }
+    pub(super) fn operational_seeds(&self) -> Option<&str> {
+        self.physical_catalog()
+            .map(|catalog| catalog.seeds.as_str())
+    }
+
+    pub fn partition(&self) -> WorldPartition {
+        match &self.0 {
+            WorldStorage::Classic(world) => world.spec.partition,
+            WorldStorage::Operational { operational, .. } => operational.partition,
+        }
+    }
+    pub fn seed(&self) -> u64 {
+        match &self.0 {
+            WorldStorage::Classic(world) => world.spec.seed,
+            WorldStorage::Operational { operational, .. } => operational.seed,
+        }
+    }
+    pub fn domain_slug(&self) -> &str {
+        match &self.0 {
+            WorldStorage::Classic(world) => &world.domain_slug,
+            WorldStorage::Operational { catalog, .. } => &catalog.domain_slug,
+        }
+    }
+    pub fn table_count(&self) -> usize {
+        match &self.0 {
+            WorldStorage::Classic(world) => world.spec.table_count,
+            WorldStorage::Operational { catalog, .. } => catalog.schemas.len(),
+        }
+    }
+    /// Classic fixtures request a common width. Operational tables have distinct widths,
+    /// so reports use the maximum column count in the physical catalog.
+    pub fn columns_per_table(&self) -> usize {
+        match &self.0 {
+            WorldStorage::Classic(world) => world.spec.columns_per_table,
+            WorldStorage::Operational { catalog, .. } => catalog
+                .schemas
+                .iter()
+                .map(|s| s.columns.len())
+                .max()
+                .unwrap_or_default(),
+        }
+    }
+    pub fn schema_trait_slug(&self) -> String {
+        match &self.0 {
+            WorldStorage::Classic(world) => world.spec.schema_trait_slug(),
+            WorldStorage::Operational { catalog, .. } => catalog.schema_trait.clone(),
+        }
+    }
+}
+
+// Existing fixture constructors and legacy SQL task generators access their physical row
+// roles directly. Shared code must use the world accessors above.
+impl Deref for ProceduralSqlWorld {
+    type Target = ClassicSqlWorld;
+    fn deref(&self) -> &Self::Target {
+        self.classic()
+            .expect("operational SQL world has no classic fixture roles")
+    }
+}
+impl DerefMut for ProceduralSqlWorld {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.0 {
+            WorldStorage::Classic(world) => world,
+            WorldStorage::Operational { .. } => {
+                panic!("operational SQL world has no mutable classic fixture roles")
+            }
+        }
+    }
+}
