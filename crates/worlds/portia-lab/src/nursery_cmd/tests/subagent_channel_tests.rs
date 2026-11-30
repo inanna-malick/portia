@@ -2,7 +2,7 @@
 //! 1. Full 216-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
 //! 2. CLI `--channel colleague | subagent` bank save/load, playtest banner, and fail-closed mismatch checks.
 //! 3. `luna_rewriter` parent-LLM -> subagent IPC rewrite instructions, blind isolation, and paired sibling symmetry.
-//! 4. `oracle_capture` 19-rule `OrientTrunk` + `Mode::Ask` payload/plan harvest & Clarabel SOCP bisimulation.
+//! 4. `oracle_capture` 19-rule `OrientTrunk` and `Mode::Ask` operational capture, including the production compilation gate.
 
 use super::bank_distribution::assert_bank_distribution;
 use super::oracle_capture_tests::fixture::{
@@ -540,7 +540,7 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
 }
 
 #[test]
-fn subagent_ipc_oracle_capture_harvest_compiles_19_rule_orient_trunk_and_ask_payload_with_bisimulation()
+fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payload()
 {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let ckpt_dir = temp_dir.path().join("synth_qwen35_ckpt");
@@ -610,31 +610,21 @@ fn subagent_ipc_oracle_capture_harvest_compiles_19_rule_orient_trunk_and_ask_pay
         "ModePlan(Ask) must remain populated via R6AskAmbiguousCandidates"
     );
 
-    let (compiled_bundle, provenance) = compile_cartridge_with_plan_validator(
-        &capture_json_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &compiled_cartridge_path,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect("compile_cartridge must succeed on 19-rule SubagentIpc capture bundle");
-
-    assert!(
-        provenance.bisim.bisimulation_holds(),
-        "SubagentIpc compiled cartridge must pass bisimulation: {provenance:?}"
-    );
-    let orient_entries = &compiled_bundle.banks
-        [&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk)][&LayerIndex::new(22)];
-    assert_eq!(orient_entries.len(), 19);
-    let orient_slots: usize = orient_entries
-        .iter()
-        .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
-        .sum();
-    assert_eq!(orient_slots, 38);
-    assert!(orient_entries
-        .iter()
-        .all(|e| e.slot_lo >= 32 && e.slot_hi <= 72));
-    let ask_payload_key =
-        portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Ask));
-    assert!(!compiled_bundle.banks[&ask_payload_key][&LayerIndex::new(22)].is_empty());
+    assert!(receipt.diagnostic);
+    let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture_json_path).unwrap()).unwrap();
+    assert_eq!(capture["capture_scope"]["independent_worlds"], 2);
+    let mut slots = BTreeSet::new();
+    for ob in capture["obligations"].as_array().unwrap().iter().filter(|ob| ob["bank_name"] == "OrientTrunk") {
+        let lo = ob["slot_lo"].as_u64().unwrap();
+        let hi = ob["slot_hi"].as_u64().unwrap();
+        assert_eq!(hi - lo, 2);
+        assert!((lo..hi).all(|slot| (32..72).contains(&slot) && slots.insert(slot)));
+    }
+    assert_eq!(slots.len(), 38);
+    let err = compile_cartridge_with_plan_validator(&capture_json_path,
+        CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
+        &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
+    ).expect_err("two independent IPC worlds are diagnostic even with all 19 IPC rules");
+    assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
+    assert!(!compiled_cartridge_path.exists());
 }
