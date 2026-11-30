@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(super) struct HarvesterShard {
+    evidence: super::harvester::evidence::DecisionEvidence,
     turn_counter: usize,
     trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     aux_pre_rows: Vec<Vec<f64>>,
@@ -64,6 +65,7 @@ pub(super) fn execute_work_unit_into_shard(
     }
     harvester.reset_world_prefix_cache()?;
     Ok(HarvesterShard {
+        evidence: harvester.evidence,
         turn_counter: harvester.turn_counter,
         trajectory_counts: harvester.trajectory_counts,
         aux_pre_rows: harvester.aux_pre_rows,
@@ -93,6 +95,7 @@ pub(super) fn merge_shards_in_canonical_order(
 ) {
     for shard in shards {
         let base = target.pre_rows.len();
+        target.evidence.append(shard.evidence, base);
         target.turn_counter += shard.turn_counter;
         for (variant, count) in shard.trajectory_counts {
             *target.trajectory_counts.entry(variant).or_default() += count;
@@ -217,7 +220,7 @@ where
     let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
         units.into_iter().enumerate().collect();
 
-    let (setup, ordered_shards) = run_on_lab_runtime(async move {
+    let (setup, ordered_shards, mut replay_worker) = run_on_lab_runtime(async move {
         let workers = prewarm_workers(worker_count, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
@@ -233,17 +236,17 @@ where
             cfg_snapshot.max_plan_tokens,
         );
 
-        let (shards, returned) =
+        let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
                 execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan)
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
 
-        // Drop all Python worker processes immediately so their host RSS and GPU allocations are
-        // reclaimed before merging shards, extracting checkpoint geometry, and streaming `.safetensors`.
+        // A requested joint replay uses one original worker. Release every other slot.
+        let replay_worker = cfg_snapshot.shrink_failures.then(|| returned.pop()).flatten().map(|(_, worker)| worker);
         drop(returned);
-        Ok((setup, shards))
+        Ok((setup, shards, replay_worker))
     })?;
 
     let mut combined = OnPolicyOracleHarvester::new_merge_sink(
@@ -253,6 +256,7 @@ where
         config.max_plan_tokens,
     )
     .with_wire_style(setup.wire_style);
+    combined.worker = replay_worker.as_mut();
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
     super::finalize_oracle_capture_harvest(
         combined,

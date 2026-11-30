@@ -103,6 +103,7 @@ fn a_flat_fixture_round_trips_but_cannot_impersonate_an_operational_world() {
     let mut mixed = json.clone();
     mixed["operational"] = serde_json::to_value(OperationalSqlWorld {
         seed: 42,
+        purpose: super::OperationalWorldPurpose::Calibration,
         partition: WorldPartition::CalibrationTrain,
         state: state(DbProjectionOp::Receiving {
             evidence: ReceiptEvidence::OffDatabase,

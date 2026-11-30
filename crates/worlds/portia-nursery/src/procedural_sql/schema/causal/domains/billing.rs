@@ -87,9 +87,9 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [i, iid, day, issue, qty, charged] = b.bill;
     format!("CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{label} TEXT NOT NULL UNIQUE);
 CREATE TABLE {p} ({pid} INTEGER PRIMARY KEY,{tier} TEXT NOT NULL UNIQUE);
-CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} TEXT NOT NULL, {to} TEXT, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
-CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} TEXT NOT NULL,{entered} TEXT NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} TEXT NOT NULL,{issue} TEXT NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
+CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} DATE NOT NULL, {to} DATE, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
+CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} DATE NOT NULL,{entered} DATE NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} DATE NOT NULL,{issue} DATE NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
 }
 
 pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
@@ -115,13 +115,17 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     let retained = if history {
         format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');")
     } else {
-        String::new()
+        format!("INSERT INTO {h} VALUES({k}+1,{k},'2026-01-01','2026-11-04');")
     };
     // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
     format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
 INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
+WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+INSERT INTO {a} SELECT {k}-x,'Other {focal} '||x FROM seq;
+WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+INSERT INTO {h} SELECT {k}-x,{k}+(x%2),'2026-01-01',NULL FROM seq;
 {retained}
-INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-01-01',NULL);
+INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-11-04',NULL);
 INSERT INTO {r} VALUES ({k},'2026-01-01','2026-01-01',{price}),({k}+1,'2026-01-01','2026-01-01',{price}),
  ({k},'2026-10-30','2026-11-02',{price}-17),({k}+1,'2026-10-30','2026-11-02',{price}-6),
  ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-13);

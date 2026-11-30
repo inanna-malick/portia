@@ -6,6 +6,8 @@
 
 SQL Fisher scrub and habit fixtures use the live DDL catalog / psql read wire; result payloads fork at token 1, before the line-two `Summary: ` anchor.
 
+On captures with `oracle_decisions`, both Fisher compile CLIs accept `--min-fit-worlds-per-rule` and `--min-fit-trajectories-per-rule`. They count distinct support among warranted positives in the selected fit worlds. `--exclude-warranted-disagreements` withholds fit labels and paired activation contrasts when the captured unmasked mode contradicts the teacher. A shared positive cursor stays present when another eligible decision supports it. The CV and deployment receipts each include their own support counts. Captures with status `diagnostic_activations` support inspection only.
+
 ## Directory Map
 
 - `portia_schemas/` — Frozen, standard-library Python readers for Rust SQL nursery v3 reports, forensic and bank turns, capture metadata, lowered SQL plans, and cartridge manifest headers. File readers reject duplicate JSON keys. `NurseryReport` requires clearance codes and rejects ungraded nodes unless explicitly opted in; even then they have no pass/fail value. Capture metadata rejects conflicting raw sidecar SHA declarations. Manifest headers accept only canonical bank and layer keys. `tests/portia_schemas/` cross-checks key validation against the worker without importing it into the schema package.

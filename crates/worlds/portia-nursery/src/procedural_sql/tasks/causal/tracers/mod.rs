@@ -35,13 +35,17 @@ impl Tracer {
         }
     }
 
+    fn fact(&self, table: &str, column: &str, value: SqlScalar) -> AskObservedFact {
+        AskObservedFact {
+            table: self.name(table),
+            column: self.name(column),
+            value,
+        }
+    }
+
     fn grounding(&self, key: (&str, &str, i64), topics: &[&str], fallback: &str) -> AskGrounding {
         AskGrounding {
-            facts: vec![AskObservedFact {
-                table: self.name(key.0),
-                column: self.name(key.1),
-                value: SqlScalar::Int(key.2),
-            }],
+            facts: vec![self.fact(key.0, key.1, SqlScalar::Int(key.2))],
             question_topics: topics.iter().map(|&s| s.to_owned()).collect(),
             otherwise_reply: Some(fallback.to_owned()),
             ..Default::default()

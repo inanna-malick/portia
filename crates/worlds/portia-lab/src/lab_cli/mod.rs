@@ -179,6 +179,9 @@ pub enum LabCommands {
         from_report_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
+        /// Jointly replay smaller versions of a verified calibration pair when the model chose a different mode.
+        #[arg(long, requires = "oracle_capture_out")]
+        shrink_failures: bool,
         #[arg(long)]
         target_layer: Option<usize>,
         #[arg(long, default_value_t = 1)]

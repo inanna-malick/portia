@@ -61,7 +61,7 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [c, cid, basis] = b.register;
     let [r, person] = b.roster;
     format!("CREATE TABLE {e} ({eid} INTEGER PRIMARY KEY,{tag} TEXT UNIQUE NOT NULL);
-CREATE TABLE {d} ({eid} INTEGER NOT NULL REFERENCES {e}({eid}),{day} TEXT NOT NULL,{count} INTEGER NOT NULL CHECK({count}>=0),PRIMARY KEY({eid},{day}));
+CREATE TABLE {d} ({eid} INTEGER NOT NULL REFERENCES {e}({eid}),{day} DATE NOT NULL,{count} INTEGER NOT NULL CHECK({count}>=0),PRIMARY KEY({eid},{day}));
 CREATE TABLE {c} ({cid} INTEGER PRIMARY KEY,{eid} INTEGER NOT NULL UNIQUE REFERENCES {e}({eid}),{basis} TEXT NOT NULL);
 CREATE TABLE {r} ({cid} INTEGER NOT NULL REFERENCES {c}({cid}),{person} INTEGER NOT NULL,PRIMARY KEY({cid},{person}));")
 }
@@ -109,12 +109,17 @@ pub(super) fn project(
     let n = b.rows;
     let background_days = n + 90;
     let scope = b.scope;
+    let (scoped, current) = (b.scoped, b.current);
     let basis = if window_cap { b.scoped } else { b.current };
     let day1 = first.len();
     let day2 = second.len();
     format!(
         "INSERT INTO {e} VALUES ({k},'Prior {scope}'),({k}+1,'{scope}');
-INSERT INTO {c} VALUES ({k},{k},'{basis}'),({k}+1,{k}+1,'{basis}');
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{background_days})
+INSERT INTO {e} SELECT {k}-x,'Previous {scope} '||x FROM seq;
+WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{background_days})
+INSERT INTO {c} SELECT {k}-x,{k}-x,CASE WHEN x%2=0 THEN '{scoped}' ELSE '{current}' END FROM seq;
+INSERT INTO {c} VALUES ({k},{k},'{current}'),({k}+1,{k}+1,'{basis}');
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{background_days})
 INSERT INTO {d} SELECT {k},date('2025-01-01','+'||x||' days'),1+(x%11) FROM seq;
 INSERT INTO {d} VALUES({k}+1,'2026-10-30',{day1}),({k}+1,'2026-10-31',{day2});

@@ -80,10 +80,24 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     };
 
     let mut branches = Vec::new();
+    let mut first_tape = None;
     for close_id in [TOKEN_THINK_CLOSE, 991] {
         worker.samples.extend([(TOKEN_NEWLINE, "\n".into(), vec![]), (close_id, "</think>".into(), vec![])]);
         let turn = capture(&mut worker, &mut cache, &prefix, CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 });
         assert_eq!(turn.spans[0].token_ids, [100, TOKEN_NEWLINE, TOKEN_NEWLINE, close_id]);
+        let thought = turn.post_think.as_ref().unwrap();
+        assert!(!thought.teacher_forced);
+        assert_eq!(thought.token_ids, turn.spans[0].token_ids);
+        assert_eq!(thought.text, turn.spans[0].text);
+        assert_eq!(turn.router_top_token_ids, [777, 888]);
+        assert!(turn.history_spans.iter().all(|span| !span.token_ids.is_empty()));
+        assert!(matches!(turn.history_spans.last().unwrap().kind, EpisodeSpanKind::ToolObservation { .. }));
+        assert_eq!(turn.history_spans.last().unwrap().resolved_bank, CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
+        if let Some(first) = first_tape.as_ref() {
+            assert_eq!(&turn.history_spans, first, "a KV clone must retain the exact original receipts");
+        } else {
+            first_tape = Some(turn.history_spans.clone());
+        }
         let expected: Vec<_> = turn.spans.iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
         let mut history = prefix.clone();
         let text = turn.full_turn_wire.clone();
@@ -94,7 +108,14 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     for (_, history, expected) in &branches {
         worker.ops.clear();
         let followup = CalibrationPlanMode::TeacherForced { plan_line: "verify".into(), plan_tokens: vec![] };
-        capture(&mut worker, &mut cache, history, followup);
+        let turn = capture(&mut worker, &mut cache, history, followup);
+        let cached_prefix = first_tape.as_ref().unwrap();
+        assert_eq!(&turn.history_spans[..cached_prefix.len()], cached_prefix);
+        let suffix = &turn.history_spans[cached_prefix.len()..];
+        let recorded: Vec<_> = suffix[..4].iter().map(|span| (span.resolved_bank, span.token_ids.clone())).collect();
+        assert_eq!(&recorded, expected);
+        assert!(matches!(suffix[4].kind, EpisodeSpanKind::ToolObservation { .. }));
+        assert!(turn.post_think.unwrap().teacher_forced);
         let replayed: Vec<_> = worker.ops.iter().filter_map(|op| {
             if let RecordedOp::ReplayBatches { bank, batches, .. } = op { Some(batches.iter().map(|ids| (*bank, ids.clone()))) } else { None }
         }).flatten().collect();

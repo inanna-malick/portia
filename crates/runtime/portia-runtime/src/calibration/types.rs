@@ -306,8 +306,32 @@ pub struct CapturedPayloadBoundaryRow {
     pub captured_layers: LayerMap<CapturedLayerState>,
 }
 
+/// Exact framed thinking span consumed on a post-think worker before the mode decision.
+/// The open frame and closing delimiter stay with the body because a BPE token may cross
+/// a text boundary. The unframed inner text is available as `generated_plan_line`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationThinkingTrace {
+    /// Exact model emissions, excluding the separate stop-token instruction and any
+    /// deterministic framing appended by the harness. Absent on teacher-forced turns.
+    pub model_emission: Option<CalibrationThoughtEmission>,
+    pub text: String,
+    pub token_ids: Vec<u32>,
+    pub teacher_forced: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationThoughtEmission {
+    pub text: String,
+    pub token_ids: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibrationTurnCapture {
+    /// Worker-acknowledged history, including cached spans and the last observation.
+    pub history_spans: Vec<EpisodeWireSpan>,
+    /// Raw model top-k at the mode fork, before forcing any oracle label.
+    pub router_top_token_ids: Vec<u32>,
+    pub post_think: Option<CalibrationThinkingTrace>,
     pub wire_style: QwenTurnWireStyle,
     pub oracle_mode: Mode,
     pub generated_plan_line: String,

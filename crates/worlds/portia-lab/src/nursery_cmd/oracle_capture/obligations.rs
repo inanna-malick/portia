@@ -24,6 +24,7 @@ pub(super) struct AssembledOracleObligations {
     pub(super) distinct_router_positives: usize,
     pub(super) distinct_payload_positives: usize,
     pub(super) payload_token_vec: Vec<u32>,
+    pub(super) positive_router_rows: BTreeMap<usize, usize>,
 }
 
 /// Several actions can be admissible at one router cursor. Share its row across rules.
@@ -61,6 +62,8 @@ pub(super) fn assemble_oracle_obligations(
             "20 unimodal OrientTrunk obligations require {payload_slot_base} slots, exceeding widened_slots={widened_slots}"
         );
     }
+    let mut positive_router_rows = BTreeMap::new();
+    let targeted = !harvester.evidence.decisions.is_empty() && !harvester.evidence.has_classic;
     let mut obligations = Vec::with_capacity(EpistemicRuleTag::ALL.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
@@ -76,20 +79,20 @@ pub(super) fn assemble_oracle_obligations(
     // all observed modes (keeping shared prefixes out of `neg_idx`), and assign multi-mode shared
     // prefixes (`admissible_modes.len() > 1`) in `positive_prompt_indices` strictly to the
     // canonical primary trajectory's mode so no vector `X[i*]` forces opposing gates open at once.
-    let mut ordered_router_captures: Vec<(bool, usize, EpistemicRuleTag, Vec<u64>)> = harvester
+    let mut ordered_router_captures: Vec<_> = harvester
         .groups
         .iter()
         .flat_map(|(&rule, rows)| {
             rows.iter().map(move |&row| {
                 let is_alt = harvester.row_trajectory_variants.get(row).copied()
                     != Some(super::CalibrationTrajectoryVariant::CanonicalPrimary);
-                (is_alt, row, rule, activation_key(&harvester.pre_rows[row]))
+                (is_alt, row, rule, (harvester.row_trajectory_ids[row], activation_key(&harvester.pre_rows[row])))
             })
         })
         .collect();
     ordered_router_captures.sort_by_key(|a| (a.0, a.1, a.2));
 
-    let mut canonical_mode_by_key: BTreeMap<Vec<u64>, Mode> = BTreeMap::new();
+    let mut canonical_mode_by_key = BTreeMap::new();
     for (_, _, rule, key) in &ordered_router_captures {
         canonical_mode_by_key
             .entry(key.clone())
@@ -105,7 +108,7 @@ pub(super) fn assemble_oracle_obligations(
         let mode = rule.expected_mode();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
-            if channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk
+            if targeted || (channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk)
             {
                 // `SubagentIpc` omits human small-talk (`Chitchat`) rooms by contract while
                 // keeping `ModePayload(Ask)` + `ModePlan(Ask)` populated via `R6AskAmbiguousCandidates`.
@@ -117,15 +120,17 @@ pub(super) fn assemble_oracle_obligations(
         let pos_idx: Vec<_> = pos_raw
             .into_iter()
             .filter_map(|row| {
-                let key = activation_key(&harvester.pre_rows[row]);
+                let key = (harvester.row_trajectory_ids[row], activation_key(&harvester.pre_rows[row]));
                 let &(cursor_row, ref admissible_modes) = &router_cursors[&key];
                 let keep = admissible_modes.len() <= 1
                     || canonical_mode_by_key.get(&key) == Some(&mode);
+                if keep { positive_router_rows.insert(row, cursor_row); }
                 keep.then_some(cursor_row)
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if pos_idx.is_empty() && targeted { continue; }
         if pos_idx.is_empty() {
             bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
@@ -226,6 +231,7 @@ pub(super) fn assemble_oracle_obligations(
         distinct_router_positives,
         distinct_payload_positives,
         payload_token_vec: payload_tokens.into_iter().collect(),
+        positive_router_rows,
     })
 }
 

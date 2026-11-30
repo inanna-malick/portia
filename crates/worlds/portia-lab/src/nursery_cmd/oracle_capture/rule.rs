@@ -57,6 +57,8 @@ pub struct OracleCaptureHarvestConfig {
     pub scale_band: Option<BiasedScaleBand>,
     #[serde(default)]
     pub blind_schema: bool,
+    #[serde(default)]
+    pub shrink_failures: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_bank_trees: Option<Vec<ScenarioBranchTree>>,
     pub target_layer: Option<usize>,
@@ -81,6 +83,7 @@ impl Default for OracleCaptureHarvestConfig {
             seed: DEFAULT_ORACLE_CAPTURE_SEED,
             scale_band: None,
             blind_schema: false,
+            shrink_failures: false,
             load_bank_trees: None,
             target_layer: None,
             max_plan_tokens: 160,
@@ -126,6 +129,12 @@ pub struct OracleCaptureHarvestReceipt {
     pub branch_nodes_harvested: usize,
     #[serde(default)]
     pub trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
+    #[serde(default)]
+    pub diagnostic: bool,
+    #[serde(default)]
+    pub verified_observation_pairs: usize,
+    #[serde(default)]
+    pub rule_support: BTreeMap<EpistemicRuleTag, super::RuleSupport>,
     pub total_captured_states: usize,
     pub rule_positive_counts: BTreeMap<EpistemicRuleTag, usize>,
     pub payload_positive_counts: BTreeMap<String, usize>,
