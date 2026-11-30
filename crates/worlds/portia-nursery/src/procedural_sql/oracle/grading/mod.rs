@@ -561,9 +561,11 @@ fn grade(
                     return Err(F::InvalidCompletion);
                 };
                 let ordered = turn.read_rows_are_ordered(world, *ordered);
+                let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
+                let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
                 let turn = turn.with_transfer_read_boundaries(world);
                 kripke::fiber::check(&candidate, &turn, &ledger, (payload, *row_source),
-                    recorded.is_some(), reference_sql, (ordered, &[]))
+                    recorded.is_some(), &reference, (ordered, &[]))
             } else {
                 grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
                     is_trace, reference_sql, *ordered, required_tables)
