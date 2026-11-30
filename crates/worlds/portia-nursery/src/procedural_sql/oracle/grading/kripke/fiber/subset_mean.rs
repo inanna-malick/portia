@@ -68,6 +68,30 @@ fn argument<'a>(expr: &'a Expr, name: &str) -> Option<&'a FunctionArgExpr> {
     Some(arg)
 }
 
+/// Historical elapsed-mean references divided two SQLite INTEGER aggregates.
+/// Replay their original population, summands and NULL handling with real division.
+pub(super) fn exact_reference(sql: &str) -> std::borrow::Cow<'_, str> {
+    let Some(mut query) = select_query(sql) else { return sql.into() };
+    let SetExpr::Select(select) = query.body.as_mut() else { return sql.into() };
+    let mut changed = false;
+    for item in &mut select.projection {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else { continue };
+        let Expr::BinaryOp { left, op: BinaryOperator::Divide, right } = expr else { continue };
+        if matches!(argument(left, "sum"), Some(FunctionArgExpr::Expr(_)))
+            && matches!(argument(right, "count"), Some(FunctionArgExpr::Wildcard))
+        {
+            **left = Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: left.clone(),
+                data_type: DataType::Real,
+                format: None,
+            };
+            changed = true;
+        }
+    }
+    if changed { query.to_string().into() } else { sql.into() }
+}
+
 fn tables(select: &Select) -> impl Iterator<Item = (&ObjectName, &Ident)> {
     select
         .from

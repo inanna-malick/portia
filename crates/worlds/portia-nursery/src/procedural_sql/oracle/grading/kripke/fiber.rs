@@ -93,6 +93,16 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
     }
 }
 
+/// Published rooms retain their original reference steps for replay and hashing.
+fn witness_sql<'a>(turn: &CausalTurn, sql: &'a str) -> std::borrow::Cow<'a, str> {
+    use crate::procedural_sql::AlgebraicBoundLaw::NonNegativeElapsedFloor;
+    match turn.bound {
+        Some(SharpBoundSpec::Point { law: NonNegativeElapsedFloor, .. }
+            | SharpBoundSpec::LowerBoundedRay { law: NonNegativeElapsedFloor, .. }) => subset_mean::exact_reference(sql),
+        _ => sql.into(),
+    }
+}
+
 fn member_floor<'a>(rows: impl Iterator<Item = &'a Vec<SqlScalar>>) -> Option<(i128, i128)> {
     let mut contribution = 0_i128;
     let mut population = None;
@@ -295,7 +305,7 @@ impl Candidate<'_> {
                             continue;
                         }
                     };
-                    let support = query(conn, sql).await?;
+                    let support = query(conn, &witness_sql(self.turn, sql)).await?;
                     *eligible = numeric_witness(&actual).is_some_and(|n| Some(n) == numeric_witness(&support));
                     if base {
                         let target = num_rational::BigRational::from_integer((*target).into());
@@ -360,7 +370,7 @@ pub(in crate::procedural_sql::oracle::grading) fn equivalent_witness_read(
     db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
 ) -> anyhow::Result<bool> {
     if visible.relation.rows.is_empty() { return Ok(false); }
-    equivalent_diagnostic_read(db, turn, sql, visible, reference)
+    equivalent_diagnostic_read(db, turn, sql, visible, &witness_sql(turn, reference))
 }
 
 /// Missing targets can be proved by observing the correctly scoped empty relation.
@@ -479,9 +489,10 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
             }
         }
     }
+    let reference = witness_sql(turn, reference);
     let mut candidate = Candidate {
         turn,
-        reference,
+        reference: &reference,
         sql: receipt.sql,
         visible: &receipt.page,
         ordered,
