@@ -50,7 +50,7 @@ pub(super) fn node(
             let (assignment,prompt,relations)=if retained {
                 (assigned,format!("How many cents should we credit that {customer} for all of Saturday's bills using the correction on file by Monday?"),vec![a,h,i,p,r])
             } else {
-                (format!("CROSS JOIN {p}"),format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday."),vec![a,i,p,r])
+                (format!("JOIN {p} ON {p}.{pid} IN (SELECT {pid} FROM {r} WHERE {valid}<={i}.{day} AND {posted}<='2026-11-02')"),format!("Show the possible Saturday credit in cents under each tier for that {customer}, using the corrections recorded by Monday."),vec![a,i,p,r])
             };
             (prompt,"Use actual billed quantities and report cents by tier.".to_owned(),read(format!("SELECT {p}.{tier},SUM({i}.{charged}-{i}.{qty}*{revised}) FROM {ledger} {assignment} WHERE {scope} GROUP BY {p}.{pid},{p}.{tier} ORDER BY {p}.{tier};"),&relations))
         }
