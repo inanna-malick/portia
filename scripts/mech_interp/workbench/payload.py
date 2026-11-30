@@ -156,6 +156,8 @@ def compute_payload_and_plan_cursor_silence(
                 })
 
     # Audit unclaimed step-0 / Result pos=2 bank entries via capture_row_banks runs
+    from ..fisher_compiler.capture import localized_abstain_openers
+    localized = localized_abstain_openers(meta)
     has_result_diode = False
     has_abstain_step0 = False
     for bname, raw_ents in sorted(entries_by_bank.items()):
@@ -210,11 +212,16 @@ def compute_payload_and_plan_cursor_silence(
                     if rb == bname and (not target_trajs or traj_ids[lo_r] in target_trajs)
                     for k in range(lo_r + 1, hi_r)
                 ]
+                foreign = localized.get(grp_ents[0].get("obligation_id"), set())
+                guard_foreign = [i for i in p_s0 if i in foreign]
+                p_s0 = [i for i in p_s0 if i not in foreign]
+                n_s0.extend(guard_foreign)
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 audit_rows.append({
                     "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
                     'cursor_offset': grp_ents[0].get('cursor_offset'),
                     'positive_rows_checked': len(p_s0),
+                    'localized_negative_openers_checked': len(guard_foreign),
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,

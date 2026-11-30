@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
+from .capture import localized_abstain_openers
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -321,6 +322,7 @@ class _SolveInduction:
 
 
         if not self.router_only and self.enable_plan_inspect_coathook and len(self.row_banks) == self.n_rows:
+            localized = localized_abstain_openers(self.meta)
             row_bank_set = set(self.row_banks)
             for ledge in all_ledges:
                 bname_l = ledge["bank_name"]
@@ -342,6 +344,10 @@ class _SolveInduction:
                     and self.row_banks[i] == bname_l and self.row_banks[i - 1] == bname_l
                     and (self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs)
                 ]
+                if ledge["name"] in localized:
+                    foreign = localized[ledge["name"]]
+                    neg_l.extend(i for i in pos_l if i in foreign)
+                    pos_l = [i for i in pos_l if i not in foreign]
                 v_prom = self._tok_eff(int(ledge["promote_token_id"]))
                 supp_vs = [self._tok_eff(int(t)) for t in ledge.get("suppress_token_ids", []) if self._tok_eff(int(t)) is not None]
                 if not pos_l or not neg_l or v_prom is None or not supp_vs:
