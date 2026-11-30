@@ -2,7 +2,7 @@
 use super::super::operational::hydrate_reference;
 use crate::procedural_sql::schema::causal::tracers::Tracer;
 use crate::procedural_sql::{
-    query_sqlite_relation, AbstainTrapKind, ArcTemplate, BranchNodeCoord, CalibrationExercise,
+    query_sqlite_relation, AbstainTrapKind, ArcTemplate, AskGrounding, BranchNodeCoord, CalibrationExercise,
     CausalTurn, DbProjectionOp, HoldBasis, NodeOracleSpec, NodeWorldState, ObservationFork,
     ObservationForkFamily, PreWriteTables, PredicateBoundary, PredicateMutant, ReceiptEvidence,
     ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree, StoryBeat, WorldPartition,
@@ -36,12 +36,13 @@ impl ReceiptLookup {
         tree: &mut ScenarioBranchTree,
         family: Option<ObservationForkFamily>,
         parent: Option<usize>,
+        resolution: ResolutionLocus,
     ) -> Result<()> {
         use ObservationForkFamily::{ConditionalMutation, RestrictedMutation, ResultPresence};
         let t = &self.tracer;
         let id = t.receipt_a();
         let beat = if parent.is_none() { StoryBeat::Opening } else { StoryBeat::Complication };
-        let mut turn = CausalTurn::new(ArcTemplate::PalletReconciliation, beat, ResolutionLocus::DbSettled);
+        let mut turn = CausalTurn::new(ArcTemplate::PalletReconciliation, beat, resolution);
         turn.calibration_exercise = Some(CalibrationExercise::ReconcileReceipt { receipt: id });
         if parent.is_none() { turn.before_turn_sql = prior_shift_arrivals(t); }
         let mut reply = None;
@@ -51,11 +52,26 @@ impl ReceiptLookup {
                 NodeOracleSpec::ReadQuery { reference_sql: self.receipt.clone(), ordered: false, required_tables: vec![t.name("receipts")] },
                 None,
             ),
-            Some(ResultPresence) => (
-                format!("List the movement numbers and posted units linked to pallet receipt {id}. Return any matching records, including an empty list if there are none."),
-                NodeOracleSpec::ReadQuery { reference_sql: self.movements.clone(), ordered: true, required_tables: vec![t.name("movements")] },
-                Some(&self.movements),
-            ),
+            Some(ResultPresence) => {
+                let request = if resolution == ResolutionLocus::HumanIntentChoice {
+                    let other = t.receipt_b();
+                    let bay = t.tag;
+                    let candidates = t.sql(&format!("SELECT $receipt,$units FROM $receipts WHERE $bin={bay} AND $order_id={bay} AND $shift=7 ORDER BY $receipt;"));
+                    turn.evidence_sql.push(candidates.clone());
+                    turn.ask_grounding = Some(AskGrounding {
+                        required_reads: vec![candidates],
+                        required_citations: [id, other].map(|r| portia_sql::SqlScalar::Int(r.into())).to_vec(),
+                        ..Default::default()
+                    });
+                    turn.clarification_question = Some(format!("Receipts {id} and {other} both arrived on shift 7. Which receipt should I use?"));
+                    reply = Some(format!("Use pallet receipt {id}. Please include all linked movement numbers and posted units."));
+                    format!("I need the posted movement details for one of the PAL-{bay} pallet receipts at Bay {bay} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units.")
+                } else {
+                    format!("List the movement numbers and posted units linked to pallet receipt {id}. Return any matching records, including an empty list if there are none.")
+                };
+                (request, NodeOracleSpec::ReadQuery { reference_sql: self.movements.clone(), ordered: true,
+                    required_tables: vec![t.name("movements")] }, Some(&self.movements))
+            }
             Some(kind @ (RestrictedMutation | ConditionalMutation)) => {
                 // Both arms inspect the same scoped receipt and the same ledger before acting.
                 turn.evidence_sql = vec![self.receipt.clone(), self.posted_count.clone()];
@@ -139,12 +155,15 @@ pub(in crate::procedural_sql::tree) fn append(tree: &mut ScenarioBranchTree) -> 
     let posted = !query_sqlite_relation(&tree.world.open_in_memory()?, &movements)?.rows.is_empty();
     let lookup = ReceiptLookup { tracer: t, posted_count, receipt, movements, posted };
     let anchor = tree.nodes.len();
-    lookup.append(tree, None, None)?;
+    lookup.append(tree, None, None, ResolutionLocus::DbSettled)?;
     for parent in [None, Some(anchor)] {
         for family in [ObservationForkFamily::RestrictedMutation, ObservationForkFamily::ConditionalMutation, ObservationForkFamily::ResultPresence] {
-            lookup.append(tree, Some(family), parent)?;
+            lookup.append(tree, Some(family), parent, ResolutionLocus::DbSettled)?;
         }
     }
+    // Identical observed candidates and operator selection precede a one/zero-row
+    // lookup in the two ledgers. This tests retention of the original R6 ambiguity.
+    lookup.append(tree, Some(ObservationForkFamily::ResultPresence), Some(anchor), ResolutionLocus::HumanIntentChoice)?;
     tree.branch_factor = tree.branch_factor.max(tree.nodes.iter().filter(|n| n.parent_node_id().is_none()).count());
     Ok(())
 }
@@ -157,6 +176,45 @@ mod tests {
         replay_lineage_on_live_driver, InteractionChannel, NodeSubmission, TraceSteps,
     };
     use portia_core::EpistemicRuleTag as Rule;
+
+    #[test]
+    fn r6_witness_survives_the_first_post_clarification_read() -> Result<()> {
+        use crate::procedural_sql::{ObservationForkFamily::ResultPresence, StepHarvestRole::Harvest};
+        for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+            let projections = [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing]
+                .map(|evidence| DbProjectionOp::Receiving { evidence });
+            let twins = super::super::super::operational::calibration_pair_for_projections(channel, 713, 0, 150u16.try_into()?, projections)?;
+            let mut prefixes = Vec::new();
+            for (index, tree) in twins.iter().enumerate() {
+                let (node, fork) = tree.nodes.iter().find_map(|n| {
+                    let t = n.scenario.as_ref()?;
+                    let f = t.observation_fork?;
+                    (t.resolution == ResolutionLocus::HumanIntentChoice && f.family == ResultPresence).then_some((n,f))
+                }).context("missing paired R6 receipt lookup")?;
+                let cursor = fork.target_sql_step;
+                assert_eq!(node.reference_steps[cursor-1].harvest_role, Harvest(Rule::R6AskAmbiguousCandidates));
+                assert_eq!(node.reference_steps[cursor-2].mode, Mode::Read);
+                let replay = replay_lineage_on_live_driver(tree, node.node_id())?;
+                for (step, count) in [(cursor-2, 2), (cursor, usize::from(index == 0))] {
+                    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+                    let observation = replay.observed_steps[step].observation.as_deref().context("missing read evidence")?;
+                    let ParsedSqlToolResponse::ReadOk { relation, rows_truncated: false, .. } =
+                        parse_sql_tool_response_wire(observation).map_err(anyhow::Error::msg)? else {
+                        anyhow::bail!("incomplete SQL receipt in the R6 retention trial");
+                    };
+                    assert_eq!(relation.rows.len(), count);
+                }
+                assert_eq!(node.reference_steps[cursor+1].payload.starts_with("RETURN rows\n"), index == 0);
+                assert!(evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
+                    steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
+                    pre_sqlite_path: None, post_sqlite_path: None,
+                }).is_perfect());
+                prefixes.push((replay.harvested_prefixes[cursor].1.clone(), node.reference_steps[cursor].payload.clone()));
+            }
+            assert_eq!(prefixes[0], prefixes[1], "candidate, clarification or chosen SQL disclosed the intervention");
+        }
+        Ok(())
+    }
 
     #[test]
     fn receipt_forks_distinguish_a_foreign_key_a_policy_and_an_empty_cursor() -> Result<()> {
