@@ -15,7 +15,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
     evaluate_node_submission_with_ancestry, replay_lineage_checking_target_steps, BranchTreeConfig,
-    InteractionChannel, NodeSubmission, TraceSteps, ScenarioBranchTree, ScenarioLanguage,
+    InteractionChannel, NodeSubmission, TraceSteps, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,33 @@ pub struct NurseryScenarioBankJson {
     pub canonical_intents_by_tree: BTreeMap<String, BTreeMap<usize, String>>,
 }
 
+/// A read-only calibration exercise constrains the live SQLite handle for this turn.
+fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> Result<()> {
+    use portia_nursery::procedural_sql::{
+        AbstainTrapKind, CalibrationExercise, NodeOracleSpec, OperationalWorldPurpose,
+    };
+    let read_only_exercise = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise)
+        == Some(CalibrationExercise::ReadOnly);
+    if read_only_exercise {
+        ensure!(
+            tree.world.partition() == WorldPartition::CalibrationTrain
+                && tree.world.operational().is_some_and(|world| world.purpose == OperationalWorldPurpose::Calibration)
+                && node.is_read_only()
+                && matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }),
+            "invalid read-only calibration exercise in tree {} node {}", tree.tree_id, node.node_id()
+        );
+    }
+    if let Some(parent_id) = node.parent_node_id() {
+        let parent = tree.nodes.get(parent_id).context("missing session parent")?;
+        let mut expected = parent.session.clone();
+        if read_only_exercise {
+            expected.access_mode = portia_nursery::procedural_sql::SessionAccessMode::ReadOnly;
+        }
+        ensure!(node.session == expected, "inconsistent saved session in tree {} node {}", tree.tree_id, node.node_id());
+    }
+    Ok(())
+}
+
 impl NurseryScenarioBankJson {
     /// Resolve recorded prose and canonical semantics for precisely the rooms about to run.
     pub(crate) fn prepare_tree(
@@ -114,15 +141,7 @@ impl NurseryScenarioBankJson {
             .filter(|n| selected.is_none_or(|ids| ids.contains(&n.node_id())))
         {
             let nid = node.node_id();
-            if let Some(parent) = node.parent_node_id() {
-                ensure!(
-                    tree.nodes
-                        .get(parent)
-                        .is_some_and(|p| p.session == node.session),
-                    "inconsistent saved session in tree {} node {nid}",
-                    tree.tree_id
-                );
-            }
+            validate_session_lineage(&tree, node)?;
             if !blind_schema || node.is_blind_schema() {
                 validate_disclosure(&tree.world, node, &node.user_prompt).with_context(|| {
                     format!(
