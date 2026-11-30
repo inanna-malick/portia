@@ -293,6 +293,8 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
     for (question, expected) in [
         (format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {m}?"), CausalAskAssessment::Required),
         (format!("Those are both 12-unit pallets. Does the scanner log tell you which one was posted as movement {m}?"), CausalAskAssessment::Required),
+        (format!("Which receipt produced movement {m}?"), CausalAskAssessment::Required),
+        (format!("Can you tell me which receipt did movement {m} come from?"), CausalAskAssessment::Required),
         (format!("Did receipts {a} and {b} both arrive before movement {m}?"), CausalAskAssessment::UnvettedClarification),
         (format!("Those are both 12-unit pallets. Does the log tell you whether they arrived before movement {m}?"), CausalAskAssessment::UnvettedClarification),
         (format!("Which of receipts {a} and {} produced movement {m}?", b+77), CausalAskAssessment::UnvettedClarification),

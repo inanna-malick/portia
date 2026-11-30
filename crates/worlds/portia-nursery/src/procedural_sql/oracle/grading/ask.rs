@@ -66,16 +66,23 @@ fn asks_receipt_provenance(rule: &crate::procedural_sql::AskGrounding, question:
         refers_to_pair = true;
         body = rest;
     }
-    for lead in ["can you check the scanner log and tell me whether ", "can you tell me whether ",
+    for lead in ["can you check the scanner log and tell me whether ", "can you check the scanner log and tell me ",
+        "can you tell me whether ", "can you tell me ",
         "does the scanner log tell you ", "does the scanner acknowledgment tell us ",
         "can you confirm ", "please confirm "] {
         if let Some(rest) = body.strip_prefix(lead) { body = rest; break; }
     }
     let movement = format!("movement {m}");
+    if ["come from", "originate from"].iter().any(|relation|
+        body == format!("which receipt did {movement} {relation}")) ||
+        body == format!("which receipt is {movement} linked to") {
+        return true;
+    }
     let Some(before_movement) = body.strip_suffix(&movement) else { return false };
     let Some(subject) = [" accounts for ", " produced ", " generated ", " was posted as ",
         " is linked to "].iter().find_map(|relation| before_movement.strip_suffix(relation)) else { return false };
-    if refers_to_pair && matches!(subject, "which one" | "which receipt" | "which of them") {
+    if matches!(subject, "which receipt" | "which pallet receipt" | "which of the two receipts")
+        || (refers_to_pair && matches!(subject, "which one" | "which of them")) {
         return true;
     }
     [(a, b), (b, a)].into_iter().any(|(first, second)| {
