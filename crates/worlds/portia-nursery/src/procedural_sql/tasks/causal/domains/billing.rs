@@ -56,15 +56,17 @@ pub(super) fn node(
         }
     };
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
-        turn.evidence_sql.push(current);
-        turn.clarification_question=Some("Only the current tier is retained. Should I report its start date and leave the Saturday tier unresolved?".into());
+        let missing = format!("SELECT COUNT(*) FROM {h} h JOIN {a} a ON a.{aid}=h.{aid} WHERE a.{label}='{name}' AND h.{from}<='2026-10-31' AND (h.{to} IS NULL OR h.{to}>'2026-10-31');");
+        turn.evidence_sql = vec![missing.clone(), current.clone()];
+        turn.clarification_question=Some("No retained tier covers Saturday, and the current tier begins on 2026-11-04. Should I report that surviving tier and leave the Saturday tier unresolved?".into());
         turn.ask_grounding = Some(AskGrounding {
             facts: vec![AskObservedFact {
                 table: h.into(),
                 column: from.into(),
                 value: portia_sql::SqlScalar::Text("2026-11-04".into()),
             }],
-            question_topics: vec!["tier".into(), "history".into()],
+            required_reads: vec![missing, current],
+            required_citations: vec![portia_sql::SqlScalar::Text("2026-11-04".into())],
             ..Default::default()
         });
     }
@@ -110,7 +112,7 @@ pub(super) fn node(
             ),
             mutant(
                 PredicateBoundary::MissingLineage,
-                format!("INSERT INTO {h} VALUES ({k},{k},'2025-12-01','2026-01-01');"),
+                format!("INSERT INTO {h} VALUES ({k},{k},'2026-01-02','2026-11-04');"),
             ),
             mutant(
                 PredicateBoundary::EffectiveTime,

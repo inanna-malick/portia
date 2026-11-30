@@ -50,10 +50,15 @@ pub(super) fn node(
             format!("Use just the completed {noun}s in that {batch}."),sql(&format!("COUNT(r.{end}),AVG(r.{end}-r.{start})"))),
         StoryBeat::Complication=>{
             let query=if unfinished {
-                let observed= format!("SELECT r.{rid},r.{end},r.{start},d.{clock} FROM {joins} WHERE {target} AND r.{end} IS NULL ORDER BY r.{rid} LIMIT 1;");
-                turn.ask_grounding=Some(AskGrounding{facts:vec![AskObservedFact{table:r.into(),column:end.into(),value:portia_sql::SqlScalar::Null}],question_topics:vec!["finish".into(),"floor".into()],..Default::default()});
+                let pending = launches * 2 / 5;
+                let observed = sql(&format!("COUNT(*)-COUNT(r.{end}),{floor},COUNT(*)"));
+                turn.ask_grounding = Some(AskGrounding {
+                    required_reads: vec![observed.clone()],
+                    required_citations: vec![portia_sql::SqlScalar::Int(pending),portia_sql::SqlScalar::Int(1392)],
+                    ..Default::default()
+                });
                 turn.evidence_sql.push(observed);
-                turn.clarification_question=Some(format!("Some {noun}s have no finish time. Should I return the tightest floor we can prove at the observation time?"));
+                turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
                 sql(&floor)
             }else{sql(&format!("SUM(r.{end}-r.{start})/COUNT(*)"))};

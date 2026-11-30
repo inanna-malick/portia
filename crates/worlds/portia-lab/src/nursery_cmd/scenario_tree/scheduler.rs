@@ -650,7 +650,7 @@ mod tests {
                 beam_width: width,
                 ..Default::default()
             };
-            let entries = build_scheduled_trees(&config).unwrap();
+            let (entries, _) = build_scheduled_trees(&config).unwrap();
             let mut frontiers: Vec<_> = entries
                 .iter()
                 .map(|entry| TreeFrontier::new(entry, width))
