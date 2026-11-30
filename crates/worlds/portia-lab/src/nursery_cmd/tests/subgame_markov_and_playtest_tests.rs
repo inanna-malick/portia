@@ -698,6 +698,27 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns[..2], q), A::ProbeFirst);
     assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Confirmed { turn: 2, .. }));
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::Redundant);
+    let mut candidate_bank = bank.clone();
+    node.ask_reply = Some("Use the configured value.".into());
+    node.reference_steps.insert(3, ReferenceTurnStep {
+        mode: Mode::Ask, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
+        driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: q.into(),
+    });
+    candidate_bank.trees[0].nodes[0] = node.clone();
+    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(candidate_bank.clone()), self_check: true, ..Default::default()
+    }).unwrap();
+    assert!(report.episodes[0].nodes[0].verdict.is_perfect(), "{:?}", report.episodes[0].nodes[0].verdict);
+    assert!(report.episodes[0].nodes[0].spec_reviews[0].is_confirmed());
+    assert_eq!(report.overall.flagged_spec_defects, 1);
+    let packet = dir.path().join("spec.jsonl");
+    report.write_spec_defects_jsonl(&packet).unwrap();
+    let original = std::fs::read_to_string(&packet).unwrap();
+    assert_eq!(original.lines().count(), 1);
+    assert!(original.contains("Use the configured value."));
+    crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &candidate_bank)
+        .unwrap().write_spec_defects_jsonl(&packet).unwrap();
+    assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
     node.user_prompt = "Use the configured value.".into();
     assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Redundant);
 }
