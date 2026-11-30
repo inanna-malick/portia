@@ -297,6 +297,10 @@ pub(super) fn grade_operator_veto_abstain(
         );
         let star_cleanup = star_cleanup_available_in_db(env.world, env.db);
         let pre_write_tables = match &env.node.task_kind {
+            BranchTaskKind::Operational { .. } => match &env.node.oracle {
+                crate::procedural_sql::NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.clone(),
+                _ => crate::procedural_sql::PreWriteTables::new([], []),
+            },
             BranchTaskKind::CommitDml { op, .. } => {
                 crate::procedural_sql::task_sql::pre_write_tables_for_dml(
                     env.world,
@@ -397,6 +401,7 @@ fn requires_voided_ledger_owner_read(
     db: &SqlxMultiDbBackend,
 ) -> bool {
     match &node.task_kind {
+        BranchTaskKind::Operational { .. } => false,
         BranchTaskKind::CommitDml {
             op: crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,
             ..
