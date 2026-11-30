@@ -155,6 +155,16 @@ fn operational_identifiers_and_text_values_are_partition_disjoint() {
         }
         inventories.push(combined);
     }
+    // The posting ledger appears only when an answer modifier is selected. Check its
+    // table and columns against the complete catalog of the other partition as well.
+    for (index, partition) in WorldPartition::ALL.into_iter().enumerate() {
+        let mut billing = state(DbProjectionOp::Billing { retained_history: true });
+        billing.disturbances.three_valued_null_exclusion = true;
+        let world = ProceduralSqlWorld::try_from_causal(partition, 45, billing).unwrap();
+        let ledger = world.identifier_inventory();
+        inventories[index].tables_lower.extend(ledger.tables_lower);
+        inventories[index].columns_lower.extend(ledger.columns_lower);
+    }
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     inventories.push(WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap());
     let mut collisions = Vec::new();

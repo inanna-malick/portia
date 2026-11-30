@@ -27,7 +27,7 @@ pub(crate) fn posting_columns(w: &OperationalSqlWorld) -> Option<[&'static str; 
     }
     Some(match w.partition {
         WorldPartition::CalibrationTrain => ["haul_statement_postings", "posting_line", "reversal_reason"],
-        WorldPartition::HeldOutEval => ["usage_invoice_postings", "posting_key", "exception_code"],
+        WorldPartition::HeldOutEval => ["usage_invoice_postings", "posting_key", "posting_exception_reason"],
     })
 }
 pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
