@@ -691,7 +691,8 @@ class _SolveManifest:
             "coaxial_l15_metrics": self.coaxial_metrics,
             "bridge_fitted": bool(self.carrier_by_rule),
             "orient_slots_used": self.orient_slot_cursor - self.base_m,
-            "n_trajectories": max(self.traj_ids) + 1 if self.traj_ids else 0,
+            "n_trajectories": len(set(self.traj_ids)),
             "n_stage_pairs_whitened": self.n_stage_pairs,
             "sibling_pair_whitening": self.sibling_pair_diagnostics,
+            **({"oracle_fit_support": self.oracle_fit_report} if self.oracle_fit_report is not None else {}),
         }

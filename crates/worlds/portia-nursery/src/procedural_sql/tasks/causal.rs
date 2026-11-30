@@ -92,6 +92,12 @@ pub struct PredicateMutant {
     pub sql: String,
 }
 
+/// Index of the reference SQL whose reply is intended to separate matched worlds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservationFork {
+    pub target_sql_step: usize,
+}
+
 /// A cell in a physical column whose value must have reached the agent before it asks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AskObservedFact {
@@ -161,6 +167,8 @@ pub struct CausalTurn {
     pub arc: ArcTemplate,
     pub beat: StoryBeat,
     pub resolution: ResolutionLocus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_fork: Option<ObservationFork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
     /// Queries the canonical trajectory performs before its decision or clarification.
@@ -180,7 +188,13 @@ pub struct CausalTurn {
 }
 
 impl CausalTurn {
+    #[must_use]
+    pub const fn with_observation_fork(mut self, target_sql_step: usize) -> Self {
+        self.observation_fork = Some(ObservationFork { target_sql_step });
+        self
+    }
+
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
+        Self { arc, beat, resolution, observation_fork: None, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
     }
 }

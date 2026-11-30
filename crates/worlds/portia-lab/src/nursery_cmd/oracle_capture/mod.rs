@@ -17,6 +17,7 @@ pub(in crate::nursery_cmd) use self::harvester::{
 
 #[cfg(test)]
 mod contract_tests;
+pub(in crate::nursery_cmd) mod isobar_bridge;
 pub(in crate::nursery_cmd) mod harvester;
 pub(crate) mod obligations;
 pub(crate) mod parallel;
@@ -27,7 +28,8 @@ pub use parallel::{
     run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
 };
 
-use self::harvester::OnPolicyOracleHarvester;
+use self::harvester::{evidence, OnPolicyOracleHarvester};
+pub use self::harvester::evidence::RuleSupport;
 use self::procedural::build_procedural_work_units;
 use anyhow::{bail, Context, Result};
 use obligations::assemble_oracle_obligations;
@@ -225,13 +227,17 @@ pub(super) fn run_oracle_capture_harvest_with_units(
 struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
+    oracle_decisions: Vec<evidence::OracleDecision>,
+    rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
+    observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
+    sibling_pairs: evidence::VerifiedPairs,
     capture_row_token_ids: Vec<u32>,
     empty_result_pos2_indices: Vec<usize>,
     nonempty_result_pos2_indices: Vec<usize>,
 }
 
 pub(super) fn finalize_oracle_capture_harvest(
-    harvester: OnPolicyOracleHarvester<'_>,
+    mut harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
     train_episodes_harvested: usize,
@@ -267,7 +273,39 @@ pub(super) fn finalize_oracle_capture_harvest(
             setup.checkpoint_dir
         )
     })?;
-    let geom_matrices = weight_geometry.take_safetensors_matrices();
+    let mut geom_matrices = weight_geometry.take_safetensors_matrices();
+    for decision in &mut harvester.evidence.decisions {
+        decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
+    }
+    let support = evidence::rule_support(&harvester.evidence.decisions);
+    let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
+    if config.shrink_failures && !sibling_pairs.records.is_empty() {
+        let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;
+        isobar_bridge::shrink_captured_pairs(worker, setup, config, &harvester.evidence.candidates, &mut sibling_pairs, |state, seed, episode| {
+            use portia_nursery::procedural_sql::{tree, ProceduralSqlWorld, WorldPartition};
+            let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+            tree::try_operational_tree(world, config.channel, episode)
+        })?;
+    }
+    let verified_observation_pairs = sibling_pairs.records.len();
+    // Each lane contributes one observed pre-MLP vector at its post-observation
+    // routing cursor. Never create pair tensors for unverified or unmatched arms.
+    if verified_observation_pairs > 0 {
+        for (layer, rows) in std::iter::once((setup.resolved_layer, &harvester.pre_rows)).chain(
+            setup.aux_layer.filter(|_| harvester.aux_pre_rows.len() == total_rows)
+                .map(|layer| (layer, &harvester.aux_pre_rows)),
+        ) {
+            for (arm, tag) in ["pos", "neg"].into_iter().enumerate() {
+                let lanes = sibling_pairs.router_rows.iter().map(|indices| rows[indices[arm]].clone()).collect();
+                geom_matrices.insert(format!("sibling_pairs.post_{tag}_mean.{layer}"), lanes);
+            }
+        }
+    }
+    let diagnostic = !harvester.evidence.has_classic
+        && portia_core::EpistemicRuleTag::ALL.iter()
+            .filter(|&&rule| config.channel != portia_nursery::procedural_sql::InteractionChannel::SubagentIpc
+                || rule != portia_core::EpistemicRuleTag::R0ChitchatAsk)
+            .any(|rule| !support.contains_key(rule));
 
     let sidecar_file_name = activation_sidecar_name(output_path)?;
     let sidecar_path = output_path.with_file_name(&sidecar_file_name);
@@ -312,7 +350,7 @@ pub(super) fn finalize_oracle_capture_harvest(
 
     let bundle_json = OracleCaptureBundleJson {
         compile_input: CompileCartridgeInputSpec {
-            status: CaptureStatus::Activations,
+            status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
             activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
             obligations: Some(assembled.obligations),
             required_payload_modes: Mode::ALL
@@ -329,6 +367,10 @@ pub(super) fn finalize_oracle_capture_harvest(
             compiler_weight_geometry: Some(weight_geometry),
             ..CompileCartridgeInputSpec::default()
         },
+        oracle_decisions: harvester.evidence.decisions,
+        rule_support: support.clone(),
+        observation_fork_arms: harvester.evidence.candidates,
+        sibling_pairs,
         capture_row_token_ids: harvester.row_token_ids,
         empty_result_pos2_indices: harvester.empty_result_pos2_indices,
         nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
@@ -348,6 +390,9 @@ pub(super) fn finalize_oracle_capture_harvest(
 
     Ok(OracleCaptureHarvestReceipt {
         trajectory_counts: harvester.trajectory_counts,
+        diagnostic,
+        rule_support: support,
+        verified_observation_pairs,
         status: OracleCaptureHarvestStatus::Ok,
         channel: config.channel,
         model_family: setup.model_family.clone(),

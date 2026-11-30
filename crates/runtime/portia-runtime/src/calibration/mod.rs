@@ -3,6 +3,7 @@
 //! `ConsumeToken` worker RPCs.
 
 mod forced;
+mod history;
 mod plan;
 mod prefix_cache;
 mod types;
@@ -12,14 +13,14 @@ pub use prefix_cache::{CalibrationPrefixSlotCache, MAX_CALIBRATION_PREFIX_SLOTS}
 pub use types::{
     canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
-    CalibrationPlanMode, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
+    CalibrationPlanMode, CalibrationThinkingTrace, CalibrationThoughtEmission, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
 };
 
 use crate::error::{CalibrationError, Result, WorkerFatalError};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{
-    emit_replay_spans_for_turn_with_style, partition_user_prompt_prefill_spans, EpisodeSpanKind,
+    emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan,
 };
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
@@ -30,7 +31,7 @@ use portia_core::relay::{
 };
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
-    PenOwner, PrefillSegmentKind,
+    PenOwner,
 };
 
 fn recorded_prefill_ids(ids: Vec<u32>) -> Result<Vec<u32>> {
@@ -70,7 +71,7 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
 #[allow(clippy::too_many_arguments)]
 pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     worker: &mut W,
-    mut prefix_cache: Option<&mut CalibrationPrefixSlotCache>,
+    prefix_cache: Option<&mut CalibrationPrefixSlotCache>,
     turn_index: usize,
     history: &[CalibrationHistoryEntry],
     oracle_mode: Mode,
@@ -78,114 +79,17 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     forced_payload: ForcedPayloadSpec,
     capture: &CaptureRequest,
 ) -> Result<CalibrationTurnCapture> {
-    validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
     let wire_style = worker.provenance().qwen_turn_wire_style();
-    for (index, entry) in history.iter().enumerate() {
-        if let CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: recorded, spans } = entry {
-            if *recorded != wire_style {
-                return Err(CalibrationError::HistoryWireStyleMismatch { index, recorded: *recorded, requested: wire_style }.into());
-            }
-            crate::wire::validate_replay_banks(&policy, spans.as_slice())?;
-        }
-    }
-    let restored_k = match prefix_cache.as_deref_mut() {
-        Some(cache) => cache.restore_longest_prefix_into_default(worker, history)?,
-        None => 0,
-    };
-    if restored_k == 0 {
-        worker.reset_session()?;
-    }
-
-    // 1. Reconstruct `prefix_wire` in pure Rust for any cloned prefix `history[..restored_k]`
-    //    (0 worker RPCs!), prefill remaining `history[restored_k..]` via `prefill_untraced`,
-    //    optionally snapshot `"default"` into LRU before turn-open, then drive `PreThinkWithPlan`
-    //    or `PostThinkDirect` turn capture.
-    let mut prefix_wire = String::new();
-    let mut cur_disp = KvPrefillDisposition::ResetSessionKv;
-    let mut hist_turn_idx = 0usize;
-    for (entry_idx, entry) in history.iter().enumerate() {
-        let is_cached_prefix = entry_idx < restored_k;
-        match entry {
-            CalibrationHistoryEntry::UserPrompt(prompt) => {
-                for seg in partition_user_prompt_prefill_spans(prompt, cur_disp, &policy) {
-                    prefix_wire.push_str(&seg.text);
-                    if !is_cached_prefix {
-                        worker.prefill_untraced(
-                            seg.resolved_bank,
-                            PenOwner::HarnessPen,
-                            seg.chunk,
-                            seg.kv_disposition,
-                        )?;
-                    }
-                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-                }
-            }
-            CalibrationHistoryEntry::AssistantTurn {
-                mode,
-                plan,
-                payload,
-            } => {
-                let spans = emit_replay_spans_for_turn_with_style(
-                    hist_turn_idx,
-                    *mode,
-                    plan,
-                    payload,
-                    &policy,
-                    wire_style,
-                );
-                hist_turn_idx += 1;
-                for span in spans {
-                    prefix_wire.push_str(&span.text);
-                    if !is_cached_prefix {
-                        worker.prefill_untraced(
-                            span.resolved_bank,
-                            span.pen,
-                            span.to_wire_chunk(),
-                            cur_disp,
-                        )?;
-                    }
-                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-                }
-            }
-            CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } => {
-                for span in spans.iter() {
-                    prefix_wire.push_str(&span.text);
-                }
-                if !is_cached_prefix {
-                    crate::wire::replay_wire_spans_into_worker(worker, spans.as_slice(), cur_disp)?;
-                }
-                hist_turn_idx += 1;
-                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-            }
-            CalibrationHistoryEntry::ToolObs(obs_chunk) => {
-                prefix_wire.push_str(obs_chunk.as_str());
-                if !is_cached_prefix {
-                    let res_bank =
-                        policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-                    worker.prefill_untraced(
-                        res_bank,
-                        PenOwner::HarnessPen,
-                        obs_chunk.clone().into_normalized(),
-                        cur_disp,
-                    )?;
-                }
-                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-            }
-        }
-    }
-
-    if let Some(cache) = prefix_cache {
-        if !history.is_empty() && restored_k < history.len() {
-            let _ = cache.snapshot_default_into_lru(worker, history)?;
-        }
-    }
+    let history_spans = history::prefill_history(worker, prefix_cache, history, wire_style)?;
+    let prefix_wire: String = history_spans.iter().map(|span| span.text.as_str()).collect();
 
     if wire_style == QwenTurnWireStyle::PostThinkDirect {
         return drive_post_think_calibration_turn_after_history(
             worker,
             turn_index,
             &prefix_wire,
+            history_spans,
             oracle_mode,
             plan_mode,
             forced_payload,
@@ -202,6 +106,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         capture,
     )?;
     let router_decision_layers = open_out.captured_layers;
+    let router_top_token_ids = open_out.top_token_ids;
     let mut span0_tids = recorded_prefill_ids(open_out.token_ids)?;
 
     // 2. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk`!
@@ -337,6 +242,9 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
 
     Ok(CalibrationTurnCapture {
         wire_style,
+        history_spans,
+        router_top_token_ids,
+        post_think: None,
         oracle_mode,
         generated_plan_line,
         router_decision_layers,
@@ -353,6 +261,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     turn_index: usize,
     prefix_wire: &str,
+    history_spans: Vec<EpisodeWireSpan>,
     oracle_mode: Mode,
     plan_mode: CalibrationPlanMode,
     forced_payload: ForcedPayloadSpec,
@@ -361,11 +270,13 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
 ) -> Result<CalibrationTurnCapture> {
     let base_res = policy.resolve(CartridgeBank::Base);
     let mut span0_tids = Vec::new();
+    let mut model_emission = None;
     let generated_plan_line = step_post_think_untraced_thinking(
         worker,
         base_res,
         plan_mode,
         &mut span0_tids,
+        &mut model_emission,
     )?;
 
     // 3. Prefill `\n[MODE:` under `OrientTrunk` WITH `capture` -> `router_decision_layers`!
@@ -378,6 +289,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         capture,
     )?;
     let router_decision_layers = mode_open_out.captured_layers;
+    let router_top_token_ids = mode_open_out.top_token_ids;
     let mut span1_tids = recorded_prefill_ids(mode_open_out.token_ids)?;
 
     // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
@@ -486,6 +398,14 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
 
     Ok(CalibrationTurnCapture {
         wire_style: QwenTurnWireStyle::PostThinkDirect,
+        history_spans,
+        router_top_token_ids,
+        post_think: Some(CalibrationThinkingTrace {
+            text: spans[0].text.clone(),
+            token_ids: spans[0].token_ids.clone(),
+            teacher_forced: model_emission.is_none(),
+            model_emission,
+        }),
         oracle_mode,
         generated_plan_line,
         router_decision_layers,
@@ -502,6 +422,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     base_res: CartridgeBank,
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
+    model_emission: &mut Option<CalibrationThoughtEmission>,
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
@@ -569,6 +490,10 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     crate::SessionRunError::check_raw_thinking_budget(&reply, 0, max_plan_tokens, POST_THINK_TURN_OPEN_PREFILL)?;
                     let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
+                    *model_emission = Some(CalibrationThoughtEmission {
+                        text: reply.text.clone(),
+                        token_ids: reply.emitted_token_ids,
+                    });
                     if let Some(body) = body {
                         return Ok(body.to_owned());
                     }
@@ -592,6 +517,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         matches!(wf, WorkerFatalError::UnknownOp { .. })
                     }) =>
                 {
+                    let emitted = model_emission.insert(CalibrationThoughtEmission::default());
                     let mut text = String::new();
                     for step in 0..max_plan_tokens {
                         let sampled = worker.sample_token(
@@ -613,6 +539,10 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             &untraced,
                         )?;
                         span0_tids.push(sampled.token_id);
+                        if sampled.token_id != thinking_tokens.think_close {
+                            emitted.token_ids.push(sampled.token_id);
+                            emitted.text.push_str(&sampled.token_piece);
+                        }
                         if let Some(body) = body {
                             return Ok(body.to_owned());
                         }

@@ -58,6 +58,8 @@ from mech_interp import (
     segment_capture_trajectories,
 )
 from worker_common.banks import canonical_manifest_bank, normalize_bank_key, resolve_fallback_bank_key
+from mech_interp.fisher_compiler import OracleFitPolicy
+from mech_interp.fisher_compiler.capture import require_compilable_capture
 from mech_interp.model_hooks import (
     _get_layers,
     _get_norm_multiplier,
@@ -88,16 +90,19 @@ from .trace import (
 
 
 def cmd_compile_and_xray(args: argparse.Namespace) -> None:
+    oracle_fit = OracleFitPolicy.from_args(args)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     meta, tensors = load_capture_bundle(args.captures)
+    require_compilable_capture(meta)
     layer = int(meta["obligations"][0]["layer"])
     X_all = tensors[f"activations.{layer}"]
     traj_ids = segment_capture_trajectories(meta, X_all.shape[0])
-    n_trajs = max(traj_ids) + 1
-    fit_split = {t for t in range(n_trajs) if t % 2 == 0}
-    guard_split = {t for t in range(n_trajs) if t % 2 == 1}
+    worlds = set(traj_ids)
+    n_trajs = len(worlds)
+    fit_split = {world for world in worlds if world % 2 == 0}
+    guard_split = worlds - fit_split
     print(f"[mech-interp] Segmented {X_all.shape[0]} rows into {n_trajs} trajectories (fit={len(fit_split)}, guard={len(guard_split)})")
 
     model, tokenizer, _ = load_qwen_for_mech_interp(args.model, device="cuda" if torch.cuda.is_available() else "cpu")
@@ -116,6 +121,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
 
     fisher_k1_cv = compile_fisher_cartridge_from_captures(
         args.captures,
+        oracle_fit=oracle_fit,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
         preloaded_bundle=capture_bundle,
@@ -128,6 +134,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     )
     fisher_v3_cv = compile_fisher_cartridge_from_captures(
         args.captures,
+        oracle_fit=oracle_fit,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
         preloaded_bundle=capture_bundle,
@@ -161,6 +168,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     full_fisher_path = Path(args.out_cartridge)
     full_res = compile_fisher_cartridge_from_captures(
         args.captures,
+        oracle_fit=oracle_fit,
         out_cartridge_path=full_fisher_path,
         circuit_plan_path=plan_path_opt,
         prefer_fresh_rust_plan=plan_path_opt is None,
@@ -181,6 +189,8 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     )
 
     summary = {
+        **({"oracle_fit_support": {"cv": fisher_v3_cv["oracle_fit_support"], "full": full_res["oracle_fit_support"]}}
+           if "oracle_fit_support" in fisher_v3_cv else {}),
         "n_trajectories": n_trajs,
         "orient_slots_used": full_res["orient_slots_used"],
         "n_stage_pairs_whitened": full_res["n_stage_pairs_whitened"],
@@ -608,6 +618,7 @@ def main() -> None:
 
     argv = sys.argv[2:] if (len(sys.argv) >= 2 and sys.argv[1] == "compile") else sys.argv[1:]
     p = argparse.ArgumentParser(description="Portia weight-space-lab Mech-Interp & Fisher Compiler Workbench")
+    OracleFitPolicy.add_arguments(p)
     p.add_argument("--captures", required=True, help="Path to captures_*.json")
     p.add_argument("--circuit-plan", default="", help="Optional Rust LoweredSqlCircuitPlan JSON path (decoupled from portia-cli binary)")
     p.add_argument("--conic-cartridge", required=True, help="Existing Rust Clarabel cartridge JSON for comparison")
