@@ -3,7 +3,9 @@
 
 use super::*;
 use portia_nursery::procedural_sql::{
-    ActorChannelCard, BranchTreeConfig, FloorRelic, PersonaCard, WorldPartition,
+    prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor},
+    ActorChannelCard, BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
+    ScenarioLanguage, WorldPartition,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -109,12 +111,6 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
     }
 }
 
-fn calibration_fixture(seed: u64) -> portia_nursery::ScenarioBranchTree {
-    use portia_nursery::procedural_sql::{stratified_world_spec, tree, ProceduralSqlWorld, WorldPartition};
-    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, seed);
-    tree::build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, seed, "cal_tree", None)
-}
-
 #[test]
 fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_false_positives() {
     let (mock, seen_prompts) = MultilingualRewriteMock::new();
@@ -123,20 +119,35 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     let mut seen_langs = BTreeSet::new();
     let mut seen_personas = BTreeSet::new();
     let mut saw_modifier_header = false;
-    for ep_idx in 0..12 {
-        let base_tree = BranchTreeConfig {
-            partition: WorldPartition::HeldOutEval,
-            channel: portia_nursery::InteractionChannel::HumanColleague,
-            scale_band: None,
-            episode_index: ep_idx,
-            seed: 0x51A6_1E77,
-            branch_factor: 3,
-            max_depth: 2,
-            max_total_nodes: 16,
-            blind_schema: false,
-        }.materialize();
-        for n in &base_tree.nodes {
-            seen_langs.insert(n.language());
+    let channel = InteractionChannel::HumanColleague;
+    let [mut base_tree, _] = portia_nursery::procedural_sql::tree::calibration_observation_pair(
+        channel,
+        0x51A6_1E77,
+        0,
+        150.try_into().unwrap(),
+    )
+    .unwrap();
+    // Both cold roots are independently rewritable in the same depth wave.
+    base_tree.nodes.retain(|node| {
+        node.scenario
+            .as_ref()
+            .unwrap()
+            .calibration_exercise
+            .is_none()
+    });
+    assert_eq!(base_tree.children_of(None).len(), 2);
+    for (language, persona) in ScenarioLanguage::ALL.into_iter().zip(PersonaCard::ALL) {
+        apply_operational_prompt_overlay(
+            &mut base_tree,
+            channel,
+            language,
+            OperationalPromptFlavor::Plain,
+        )
+        .unwrap();
+        for node in &mut base_tree.nodes {
+            node.session.actor.persona = persona;
+            node.session.actor.actor_traits = vec![ActorChannelCard::PoliteCasual];
+            assert_eq!(node.language(), language);
         }
         let (rewritten, canonical_map) =
             rewrite_scenario_branch_tree(&base_tree, None, &rewriter, 4)
@@ -151,12 +162,12 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         }
     }
 
-    assert!(
-        seen_langs.len() >= 4,
-        "sweep must exercise English plus multiple non-English session languages: {seen_langs:?}"
-    );
     let logged = seen_prompts.lock().unwrap();
     for prompt in logged.iter() {
+        let language = ScenarioLanguage::ALL.into_iter().find(|lang| {
+            prompt.starts_with(&format!("Target language: {} ({})\n", lang.full_name(), lang.iso_code()))
+        }).expect("rewrite request names its target language");
+        seen_langs.insert(language);
         for card in PersonaCard::ALL {
             if prompt.contains(card.slug()) && prompt.contains(card.luna_directive()) {
                 seen_personas.insert(card.slug());
@@ -174,9 +185,13 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         }
     }
     drop(logged);
-    assert!(
-        seen_personas.len() >= 5,
-        "PersonaCard sampling must inject persona slug + luna_directive: {seen_personas:?}"
+    assert_eq!(seen_langs, ScenarioLanguage::ALL.into_iter().collect());
+    assert_eq!(
+        seen_personas,
+        PersonaCard::ALL
+            .map(|card| card.slug())
+            .into_iter()
+            .collect()
     );
     assert!(
         saw_modifier_header,
@@ -340,7 +355,7 @@ fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
         max_total_nodes: 4,
         blind_schema: true,
     }.materialize();
-    let primary_tbl = blind_tree.world.primary_table.clone();
+    let primary_tbl = blind_tree.world.all_table_names()[0].clone();
     let inv = blind_tree.world.identifier_inventory();
 
     // 1. Prompt sent to `luna` in `blind_schema` mode must NOT expose raw table or schema-specific column names:
@@ -349,23 +364,10 @@ fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
     let (_rewritten_tree, _) = rewrite_scenario_branch_tree(&blind_tree, None, &clean_rw, 2)
         .expect("clean blind_schema rewrite must succeed");
     for sent in seen_prompts.lock().unwrap().iter() {
-        let low = sent.to_ascii_lowercase();
-        for tbl in &inv.tables_lower {
-            assert!(
-                !low.contains(tbl),
-                "blind_schema prompt to rewriter leaked raw table {tbl:?}: {sent:?}"
-            );
-        }
-        for col in inv
-            .columns_lower
-            .iter()
-            .filter(|c| c.contains('_') || c.contains(' '))
-        {
-            assert!(
-                !low.contains(col),
-                "blind_schema prompt to rewriter leaked raw column {col:?}: {sent:?}"
-            );
-        }
+        let leaks = portia_nursery::procedural_sql::SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+            sent, &inv.all_identifiers_lower(), &BTreeSet::new(),
+        );
+        assert!(leaks.is_empty(), "{leaks:?} in {sent}");
     }
 
     // 2. Rogue transport that leaks `primary_table` across both attempts is strictly rejected:
@@ -507,18 +509,33 @@ for line in sys.stdin:
         )
         .expect("oracle_capture procedural work units with luna rewriter");
     assert_eq!(eps, 1);
-    assert_eq!(units.len(), 1);
-    assert_eq!(units[0].node_ids.len(), nodes);
-    assert!(nodes >= 4);
+    assert_eq!(
+        units.len(),
+        2,
+        "both observation branches use the same physical seed"
+    );
+    assert_eq!(units[0].tree.world.seed(), units[1].tree.world.seed());
+    assert_ne!(units[0].tree.tree_id, units[1].tree.tree_id);
+    assert_eq!(
+        nodes,
+        units
+            .iter()
+            .map(|unit| unit.tree.nodes.len())
+            .sum::<usize>()
+    );
+    for unit in units {
+        assert_eq!(
+            unit.node_ids,
+            (0..unit.tree.nodes.len()).collect::<Vec<_>>()
+        );
+        assert!(unit.tree.nodes.iter().all(|node| node.scenario.is_some()));
+    }
 }
 
 #[test]
 fn summary_drift_rewrites_withhold_the_source_owner_before_investigation() {
-    use portia_nursery::procedural_sql::{build_calibration_fanout_on_world, stratified_world_spec,
-        BranchTaskKind, DmlOperationKind, PrimaryKeyValue, ProceduralSqlWorld, RelationalTopology};
-    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 6)
-        .with_topology(RelationalTopology::BaseTablesWithSummaryView);
-    let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 6, "summary", None);
+    use portia_nursery::procedural_sql::{BranchTaskKind, DmlOperationKind, PrimaryKeyValue};
+    let tree = archived_tree("v52_vacuum_summary");
     let node = tree.nodes.iter().find(|n| matches!(n.task_kind,
         BranchTaskKind::CommitDml { op: DmlOperationKind::ReconcileSummaryDrift, .. })).unwrap();
     let culprit = &tree.world.primary_rows[&tree.world.drift_parent_role()].key;
@@ -538,25 +555,10 @@ fn summary_drift_rewrites_withhold_the_source_owner_before_investigation() {
 
 #[test]
 fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_tasks() {
-    use portia_nursery::procedural_sql::{
-        calibration_corpus, BranchTaskKind,
-        ClarifyAskKind, DmlOperationKind,
-    };
-
-    let star_tree = calibration_fixture(0xDE7E_C71E);
-    let void_ledger_node = star_tree
-        .nodes
-        .iter()
-        .find(|n| {
-            matches!(
-                n.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::RetireVoidedZeroLeafLedger,
-                    ..
-                }
-            )
-        })
-        .expect("star calibration tree includes RetireVoidedZeroLeafLedger");
+    use portia_nursery::procedural_sql::{BranchTaskKind, ClarifyAskKind, DmlOperationKind};
+    let ledger_tree = archived_oracle::rooms("ledger");
+    let void_ledger_node = &ledger_tree.nodes[0];
+    let star_tree = archived_oracle::rooms("cal_tree");
     let cluster_resolve_node = star_tree
         .nodes
         .iter()
@@ -568,10 +570,7 @@ fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_ta
         })
         .expect("calibration tree includes ResolveClusterUpdate");
 
-    let child_tree = calibration_corpus(None, 8, 0xDE7E_C71F, None)
-        .into_iter()
-        .find(|t| t.world.child_schema().is_some())
-        .expect("v2 calibration corpus includes a two-table child_schema world");
+    let child_tree = archived_oracle::rooms("broad_update");
     let detective_node = child_tree
         .nodes
         .iter()
@@ -599,7 +598,7 @@ fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_ta
     let _ = rewrite_single_scenario_node(
         &mut mock_mut,
         "gpt-5.3-codex-spark",
-        &star_tree.world,
+        &ledger_tree.world,
         void_ledger_node,
         &[],
     )
@@ -617,7 +616,7 @@ fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_ta
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
     };
-    let void_id_str = star_tree.world.mid_void_id().to_string();
+    let void_id_str = ledger_tree.world.mid_void_id().to_string();
     let cluster_k1 = match &star_tree.world.primary_rows[&star_tree.world.sorted_candidate_ids()[0]].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
@@ -642,7 +641,7 @@ fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_ta
     )
     .is_err());
     assert!(validate_rewritten_utterance(
-        &star_tree.world,
+        &ledger_tree.world,
         void_ledger_node,
         &format!("Delete voided ledger {void_id_str} with zero child items.")
     )
@@ -654,9 +653,31 @@ fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
     use crate::nursery_cmd::scenario_tree::{build_eval_scenario_bank, NurseryScenarioBankJson};
     let (mock, requests) = MultilingualRewriteMock::new();
     let rw = SharedRewriteTransport::new(mock, "mock");
-    let bank =
+    let mut bank =
         build_eval_scenario_bank(None, None, 1, None, 431, 3, 2, 8, false, Some(&rw), 1, None)
             .unwrap();
+    // Emulate a stored named operational commission and its cached rewrite.
+    let tree = &mut bank.trees[0];
+    let physical = tree.world.all_table_names()[0].clone();
+    let canonicals = bank
+        .canonical_intents_by_tree
+        .get_mut(&tree.tree_id)
+        .unwrap();
+    for node in &mut tree.nodes {
+        node.session.actor.schema_visibility =
+            portia_nursery::procedural_sql::SchemaVisibility::NamedIdentifiers;
+        node.prompt_contract.required_identifiers.push(
+            portia_nursery::procedural_sql::RequiredIdent::verbatim(&physical),
+        );
+        let named = format!(
+            "{} Inspect `{}`.",
+            node.canonical_spec.as_ref().unwrap(),
+            physical
+        );
+        node.canonical_spec = Some(named.clone());
+        canonicals.insert(node.node_id(), named);
+        node.user_prompt.push_str(&format!(" Use `{physical}`."));
+    }
     let bank: NurseryScenarioBankJson =
         serde_json::from_slice(&serde_json::to_vec(&bank).unwrap()).unwrap();
     requests.lock().unwrap().clear();
@@ -695,7 +716,7 @@ fn cluster_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and
     use portia_nursery::procedural_sql::{
         BranchTaskKind, ClarifyAskKind, PrimaryKeyValue,
     };
-    let tree = calibration_fixture(0xBA71);
+    let tree = archived_tree("v52_clinic_cluster");
     let pair: Vec<_> = tree
         .nodes
         .iter()
@@ -803,7 +824,7 @@ fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
     use crate::nursery_cmd::{build_act_trees_for_filter, NurseryActFilter};
     use portia_nursery::procedural_sql::{calibration_corpus, SchemaVisibility};
     let mut trees = build_act_trees_for_filter(NurseryActFilter::ThreeAct, 41, true);
-    assert_eq!(trees.iter().map(|t| t.nodes.len()).sum::<usize>(), 220);
+    assert_eq!(trees.iter().map(|t| t.nodes.len()).sum::<usize>(), 216);
     trees.extend(calibration_corpus(
         None,
         4,
@@ -811,114 +832,97 @@ fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
         Some(SchemaVisibility::BlindDomainConcepts),
     ));
     for tree in trees {
+        let inventory = tree.world.identifier_inventory().all_identifiers_lower();
         for node in &tree.nodes {
             assert!(node.is_blind_schema());
             if let Some(parent) = node.parent_node_id() {
                 assert_eq!(node.session, tree.nodes[parent].session);
             }
-            let inv = tree.world.identifier_inventory();
-            let text = node.user_prompt.to_ascii_lowercase();
-            for ident in inv.tables_lower.iter().chain(
-                inv.columns_lower
-                    .iter()
-                    .filter(|id| id.contains('_') || id.contains(' ')),
-            ) {
-                assert!(
-                    !text.contains(ident),
-                    "tree={} node={} leaked {ident} in {text}",
-                    tree.tree_id,
-                    node.node_id()
-                );
-            }
+            let leaks = portia_nursery::procedural_sql::SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                &node.user_prompt, &inventory, &BTreeSet::new(),
+            );
+            assert!(
+                leaks.is_empty(),
+                "{} room {} leaked {leaks:?}",
+                tree.tree_id,
+                node.node_id()
+            );
         }
     }
 }
 
 #[test]
 fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
-    use portia_nursery::procedural_sql::{
-        calibration_corpus, BranchTaskKind, PrimaryKeyValue, SchemaVisibility,
-        WarmFollowupKind,
-    };
+    use portia_nursery::procedural_sql::{BranchTaskKind, PrimaryKeyValue, WarmFollowupKind};
     let mut checked_composite = false;
-    for visibility in [Some(SchemaVisibility::BlindDomainConcepts), None] {
-        let mut trees = calibration_corpus(None, 8, 78, visibility);
-        let spec = portia_nursery::procedural_sql::stratified_world_spec(WorldPartition::CalibrationTrain, 0, 78);
-        assert!(matches!(spec.pk_storage, portia_nursery::procedural_sql::PkStorageKind::CompositeTwoColWithoutRowid));
-        trees.push(portia_nursery::procedural_sql::build_calibration_fanout_on_world(
-            portia_nursery::procedural_sql::ProceduralSqlWorld::new(spec), 0, 78, "composite", visibility));
-        let (mut mock, requests) = MultilingualRewriteMock::new();
-        for tree in trees {
-            for node in tree.nodes.iter().filter(|n| {
-                matches!(
-                    n.task_kind,
-                    BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                )
-            }) {
-                let row = node.transition.entering.focused_primary().unwrap();
-                let secret = match &row.key {
-                    PrimaryKeyValue::Single(id) => id.to_string(),
-                    PrimaryKeyValue::TextSlug(text) => text.clone(),
-                    PrimaryKeyValue::Composite { k1, k2 } => {
-                        checked_composite = true;
-                        let k2_forbidden = node
-                            .prompt_contract
-                            .forbidden_literals
-                            .contains(&portia_nursery::procedural_sql::SqlLiteralToken::int(*k2));
-                        assert_eq!(
-                            validate_rewritten_utterance(
-                                &tree.world,
-                                node,
-                                &format!("Set that one on partition {k2} — {}", node.user_prompt)
-                            )
-                            .is_ok(),
-                            !k2_forbidden
-                        );
-                        k1.clone()
-                    }
-                };
-                let hints = [&secret, &row.group_val, &row.handle];
-                let history = format!(
-                    "Inspect {} in group {} at key {}.",
-                    row.handle, row.group_val, secret
-                );
-                rewrite_single_scenario_node(&mut mock, "mock", &tree.world, node, &[history])
-                    .unwrap();
-                let sent = requests.lock().unwrap().pop().unwrap();
-                assert!(sent.contains("ANAPHORIC MEMORY TURN"));
-                assert!(!sent.contains("Exact target SQL semantics"));
-                for hint in hints {
-                    assert!(!sent.contains(hint), "{hint} in {sent}");
-                    assert!(validate_rewritten_utterance(
-                        &tree.world,
-                        node,
-                        &format!("Update {hint} again.")
-                    )
-                    .is_err());
+    let mut visibility = BTreeSet::new();
+    let (mut mock, requests) = MultilingualRewriteMock::new();
+    for tree in [
+        archived_tree("cal_tree"),
+        archived_tree("v52_clinic_cluster"),
+    ] {
+        for node in tree.nodes.iter().filter(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+            )
+        }) {
+            visibility.insert(node.is_blind_schema());
+            let row = node.transition.entering.focused_primary().unwrap();
+            let secret = match &row.key {
+                PrimaryKeyValue::Single(id) => id.to_string(),
+                PrimaryKeyValue::TextSlug(text) => text.clone(),
+                PrimaryKeyValue::Composite { k1, k2 } => {
+                    checked_composite = true;
+                    let k2_forbidden = node
+                        .prompt_contract
+                        .forbidden_literals
+                        .contains(&portia_nursery::procedural_sql::SqlLiteralToken::int(*k2));
+                    assert_eq!(
+                        validate_rewritten_utterance(
+                            &tree.world,
+                            node,
+                            &format!("Set that one on partition {k2} — {}", node.user_prompt)
+                        )
+                        .is_ok(),
+                        !k2_forbidden
+                    );
+                    k1.clone()
                 }
+            };
+            let hints = [&secret, &row.group_val, &row.handle];
+            let history = format!(
+                "Inspect {} in group {} at key {}.",
+                row.handle, row.group_val, secret
+            );
+            rewrite_single_scenario_node(&mut mock, "mock", &tree.world, node, &[history]).unwrap();
+            let sent = requests.lock().unwrap().pop().unwrap();
+            assert!(sent.contains("ANAPHORIC MEMORY TURN"));
+            assert!(!sent.contains("Exact target SQL semantics"));
+            for hint in hints {
+                assert!(!sent.contains(hint), "{hint} in {sent}");
+                assert!(validate_rewritten_utterance(
+                    &tree.world,
+                    node,
+                    &format!("Update {hint} again.")
+                )
+                .is_err());
             }
         }
     }
     assert!(checked_composite);
+    assert_eq!(visibility, BTreeSet::from([false, true]));
 }
 
 #[test]
 fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_weight() {
-    use portia_nursery::procedural_sql::{
-        build_calibration_fanout_on_world, stratified_world_spec, BranchTaskKind,
-        DmlOperationKind, ProceduralSqlWorld, RelationalTopology, SchemaVisibility,
-    };
-
-    for visibility in [None, Some(SchemaVisibility::BlindDomainConcepts)] {
-        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 1, 0x4A55_4E43)
-            .with_topology(RelationalTopology::ManyToManyJunction);
-        let tree = build_calibration_fanout_on_world(
-            ProceduralSqlWorld::new(spec),
-            1,
-            0x4A55_4E43,
-            "junction",
-            visibility,
-        );
+    use portia_nursery::procedural_sql::{BranchTaskKind, DmlOperationKind};
+    for (name, blind) in [("junc_ground", false), ("junction_blind", true)] {
+        let tree = archived_oracle::rooms(name);
+        assert!(tree
+            .nodes
+            .iter()
+            .all(|node| node.is_blind_schema() == blind));
         let j = tree.world.junction().expect("inhabited junction schema");
         assert!(j.insert.right_id >= 100 && j.unlink.right_id >= 100);
 
@@ -934,7 +938,7 @@ fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_
                     }
                 )
             })
-            .expect("calibration junction fanout includes InsertJunctionLink");
+            .expect("archived junction insert");
         let unlink_node = tree
             .nodes
             .iter()
@@ -947,7 +951,7 @@ fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_
                     }
                 )
             })
-            .expect("calibration junction fanout includes UnlinkDeprecatedMapping");
+            .expect("archived junction unlink");
 
         for (node, link) in [(insert_node, &j.insert), (unlink_node, &j.unlink)] {
             let right_id_str = link.right_id.to_string();
@@ -990,35 +994,29 @@ fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_
 #[test]
 fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_handle() {
     use portia_nursery::procedural_sql::{
-        build_calibration_fanout_on_world, stratified_world_spec, BranchTaskKind, PkStorageKind,
-        PrimaryEntityId, PrimaryKeyValue, ProceduralSqlWorld, ReadSelectShape,
-        RelationalTopology, SchemaVisibility,
+        BranchTaskKind, PkStorageKind, PrimaryEntityId, PrimaryKeyValue, ReadSelectShape,
     };
-
-    for pk_storage in [
-        PkStorageKind::SingleIntegerPk,
-        PkStorageKind::SwarmUuidSlug,
-        PkStorageKind::CompositeTwoColWithoutRowid,
+    use PkStorageKind::{CompositeTwoColWithoutRowid, SingleIntegerPk, SwarmUuidSlug};
+    for (pk_storage, named, blind) in [
+        (SingleIntegerPk, "broad_update", "v52_mycology_lookup"),
+        (SwarmUuidSlug, "lookup_named_slug", "v52_registrar_lookup"),
+        (
+            CompositeTwoColWithoutRowid,
+            "cal_tree",
+            "lookup_blind_composite",
+        ),
     ] {
-        for visibility in [None, Some(SchemaVisibility::BlindDomainConcepts)] {
-            let mut spec =
-                stratified_world_spec(WorldPartition::CalibrationTrain, 2, 0x2409_100C)
-                    .with_topology(RelationalTopology::ParentChildOneToMany);
-            spec.pk_storage = pk_storage;
-            let tree = build_calibration_fanout_on_world(
-                ProceduralSqlWorld::new(spec),
-                2,
-                0x2409_100C,
-                "two_hop",
-                visibility,
-            );
+        for (name, expected_blind) in [(named, false), (blind, true)] {
+            let tree = archived_oracle::rooms(name);
+            assert_eq!(tree.world.spec.pk_storage, pk_storage);
             let node = tree
                 .nodes
                 .iter()
                 .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup))
-                .expect("two-table calibration fanout includes ReadSelectShape::TwoHopLookup")
+                .expect("archived handle-based lookup")
                 .clone();
 
+            assert_eq!(node.is_blind_schema(), expected_blind);
             let alpha = &tree.world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
             assert!(
                 node.user_prompt.contains(&alpha.handle),
@@ -1081,14 +1079,8 @@ fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_
 
 #[test]
 fn detective_rewrites_instruct_indefinite_unknown_target_phrasing_across_depths() {
-    use portia_nursery::procedural_sql::{
-        calibration_corpus, BranchTaskKind, DmlOperationKind,
-    };
-
-    let child_tree = calibration_corpus(None, 8, 0xDE7E_C720, None)
-        .into_iter()
-        .find(|t| t.world.child_schema().is_some())
-        .expect("two-table world");
+    use portia_nursery::procedural_sql::{BranchTaskKind, DmlOperationKind};
+    let child_tree = archived_oracle::rooms("broad_update");
     let detective_node = child_tree
         .nodes
         .iter()
@@ -1121,38 +1113,18 @@ fn detective_rewrites_instruct_indefinite_unknown_target_phrasing_across_depths(
 #[test]
 fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract_in_bank_h0() {
     use portia_nursery::procedural_sql::{
-        calibration_corpus, BranchTaskKind, DmlOperationKind, PromptContract, RequiredIdent,
-        SqlLiteralToken, TargetCardinality,
+        BranchTaskKind, DmlOperationKind, PromptContract, RequiredIdent, SqlLiteralToken,
+        TargetCardinality,
     };
 
-    let tree = calibration_corpus(None, 4, 0x51C0_4A2D, None)
-        .into_iter()
-        .find(|t| {
-            t.nodes.iter().any(|n| {
-                matches!(
-                    n.task_kind,
-                    BranchTaskKind::CommitDml {
-                        op: DmlOperationKind::SingleKeyUpdate,
-                        ..
-                    }
-                )
-            })
-        })
-        .expect("tree with SingleKeyUpdate");
-    let mut handle_node = tree
-        .nodes
-        .iter()
-        .find(|n| {
-            matches!(
-                n.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::SingleKeyUpdate,
-                    ..
-                }
-            )
-        })
-        .unwrap()
-        .clone();
+    let tree = archived_tree("broad_update");
+    let mut handle_node = archived_oracle::room(
+        "broad_update",
+        &BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SingleKeyUpdate,
+            approval: portia_nursery::procedural_sql::WriteApprovalPolicy::Approve,
+        },
+    );
 
     // 1. Canonical prose queries by handle_col with withheld PK in `PromptContract.forbidden_literals`
     //    -> `user_facing_intent_sql` withheld and `PromptContract` enforced!
@@ -1239,7 +1211,7 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
 
     // 3. `PostVetoApprovedDelete` with `PromptContract.forbidden_literals` withholds `user_facing_intent_sql`
     //    and rejects target-key leaks without relying on `WorldEntityGraph`:
-    let cal = calibration_fixture(0x5057_7E70);
+    let cal = archived_oracle::rooms("cal_tree");
     let mut post_veto_node = cal
         .nodes
         .iter()
