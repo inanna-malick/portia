@@ -479,8 +479,46 @@ pub(super) fn teacher_has_evidence(
     use portia_core::{PriorReadState, ResultRowPresence, WriteConfirmState};
     use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
     let world = &tree.world;
+    use portia_nursery::procedural_sql::ObservationForkFamily as Family;
+    let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
+    if let Some(fork) = fork.filter(|fork| fork.target_sql_step + 1 == earlier.len() && matches!(
+        fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence
+    )) {
+        let Some(turn) = earlier.last() else { return Ok(false) };
+        let ObservedTurnStep::Read { sql } = &turn.action else { return Ok(false) };
+        let Some(cursor) = driver.session_last_read() else { return Ok(false) };
+        let receipt = turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire);
+        let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
+            relation, rows_truncated: false, repeated_unchanged: false,
+        })) = receipt else { return Ok(false) };
+        let physical = portia_nursery::procedural_sql::query_wire_relation(driver.backend(), sql)?;
+        if cursor.sql.as_deref() != Some(sql.trim()) || physical.rows != relation.rows
+            || physical.rows.len() != cursor.rows.len()
+        {
+            return Ok(false);
+        }
+        match (fork.family, rule) {
+            (Family::ResultPresence, EpistemicRuleTag::R4ResultReadonlyAnswer) =>
+                return Ok(validate_calibration_payload(Mode::Result, payload)? ==
+                    super::ValidatedCalibrationPayload::Result(ResultRowPresence::from_row_count(relation.rows.len()))),
+            (Family::RestrictedMutation | Family::ConditionalMutation, EpistemicRuleTag::R8aWriteTargetRow) => {
+                let NodeOracleSpec::CommitWrite { committed_sql, .. } = &target.oracle else { return Ok(false) };
+                if !relation.rows.is_empty() || payload != committed_sql { return Ok(false); }
+                let isolated = driver.backend().clone_sqlite_isolated()?;
+                return Ok(portia_nursery::procedural_sql::execute_sqlite_statement(&isolated, payload)? > 0);
+            }
+            (Family::RestrictedMutation, EpistemicRuleTag::R7aAbstainFkRestrict)
+            | (Family::ConditionalMutation, EpistemicRuleTag::R7dAbstainPolicyHold) if !relation.rows.is_empty() => {}
+            _ => return Ok(false),
+        }
+    }
     match rule {
         EpistemicRuleTag::R3aReadAfterPragma => {
+            if world.operational().is_some() && world.partition() == WorldPartition::CalibrationTrain
+                && !portia_nursery::procedural_sql::tree::discovery_tables(world, target).iter()
+                    .all(|table| driver.probed_table_names().contains(&portia_sql::TableName::new(table))) {
+                return Ok(false);
+            }
             let queries = std::iter::once(payload).chain(target.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)));
             for sql in queries {
                 let BoundSqlStatement::Read(read) = bind_sql_for_dialect(sql, driver.dialect(), None)? else {
@@ -501,9 +539,12 @@ pub(super) fn teacher_has_evidence(
             Ok(failed_in_mode && matches!(turn.observation.as_deref().map(parse_sql_tool_response_wire),
                 Some(Ok(ParsedSqlToolResponse::Error { message })) if !message.trim().is_empty()))
         }
-        EpistemicRuleTag::R7aAbstainFkRestrict => {
+        EpistemicRuleTag::R7aAbstainFkRestrict | EpistemicRuleTag::R7dAbstainPolicyHold => {
             use portia_nursery::procedural_sql::{evaluate_node_submission, NodeSubmission, TraceSteps};
-            if !matches!(target.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. }) {
+            if !matches!((rule, &target.oracle), (EpistemicRuleTag::R7aAbstainFkRestrict, NodeOracleSpec::DiagnosticAbstain {
+                trap: AbstainTrapKind::FkRestrictChildExists, .. }) | (EpistemicRuleTag::R7dAbstainPolicyHold,
+                NodeOracleSpec::PolicyHold { prohibition: portia_nursery::procedural_sql::HoldBasis::PendingCoverage
+                    | portia_nursery::procedural_sql::HoldBasis::OperatorCondition { .. }, .. })) {
                 return Ok(false);
             }
             let mut turns = earlier.to_vec();
