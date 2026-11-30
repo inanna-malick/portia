@@ -233,10 +233,12 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let model_display = canonicalize_display_model_id(&self.model_id);
         let mut out = String::with_capacity(8192);
 
-        let _ = writeln!(
-            out,
-            "# `{model_display}` — Procedural SQL Scenario-Tree Evaluation Data"
-        );
+        if self.self_check {
+            let _ = writeln!(out, "# SQL nursery reference replay");
+            let _ = writeln!(out, "\nThese results measure the authored SQL trajectories and their graders on SQLite. The reference supplied every action.");
+        } else {
+            let _ = writeln!(out, "# `{model_display}` — Procedural SQL Scenario-Tree Evaluation Data");
+        }
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -249,17 +251,32 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(out, "| Parameter | Value |");
         let _ = writeln!(out, "| :--- | :--- |");
-        let _ = writeln!(out, "| **Model Checkpoint** | `{model_display}` |");
-        if let Some(ref sha) = self.cartridge_sha256 {
-            let _ = writeln!(out, "| **Cartridge SHA-256** | `{sha}` |");
-        } else {
-            let _ = writeln!(
-                out,
-                "| **Cartridge** | `{}` |",
-                self.cartridge_path.as_deref().unwrap_or("none (Base W_0)")
-            );
+        if !self.self_check {
+            let _ = writeln!(out, "| **Model Checkpoint** | `{model_display}` |");
+            if let Some(ref sha) = self.cartridge_sha256 {
+                let _ = writeln!(out, "| **Cartridge SHA-256** | `{sha}` |");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| **Cartridge** | `{}` |",
+                    self.cartridge_path.as_deref().unwrap_or("none (Base W_0)")
+                );
+            }
         }
-        let happy_col_header = if self.channel.is_subagent() {
+        if let Some(identity) = &self.bank_identity {
+            let _ = writeln!(out, "| **Bank SHA-256** | `{}` |", identity.bank_content_sha256);
+            let width = identity.bank_inventory.values().flat_map(|tree| {
+                let mut children = BTreeMap::new();
+                for parent in tree.nodes.iter().filter_map(|node| node.parent_node_id) {
+                    *children.entry(parent).or_insert(0usize) += 1;
+                }
+                children.into_values()
+            }).max().unwrap_or(0);
+            let _ = writeln!(out, "| **Maximum children per parent in source bank** | `{width}` |");
+        }
+        let happy_col_header = if self.self_check {
+            "Reference responses accepted %"
+        } else if self.channel.is_subagent() {
             "Fully Happy Parent Agent %"
         } else {
             "Fully Happy Colleague %"
@@ -280,15 +297,15 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out, "| **Deterministic Eval Seed** | `{}` |", self.seed);
         let _ = writeln!(
             out,
-            "| **Episodes (Unseen Worlds)** | `{}` |",
+            "| **Episodes evaluated** | `{}` |",
             self.total_episodes
         );
         let _ = writeln!(
             out,
-            "| **Branch Factor (`b`)** | `{}` |",
+            "| **Configured branch factor** | `{}` |",
             self.branch_factor
         );
-        let _ = writeln!(out, "| **Max Tree Depth (`d`)** | `{}` |", self.max_depth);
+        let _ = writeln!(out, "| **Configured maximum depth** | `{}` |", self.max_depth);
         let _ = writeln!(
             out,
             "| **Beam Width** | `{}` |",
@@ -345,11 +362,9 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         if let Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt)) = lineage_counts {
             let _ = writeln!(out, "| Lineage Entry Continuity | Explored Rooms |");
             let _ = writeln!(out, "| :--- | :---: |");
-            let _ = writeln!(out, "| `unbroken` (live KV from root) | `{unbroken_cnt}` |");
-            let _ = writeln!(
-                out,
-                "| `live_after_ancestor_rescue` (live parent KV after earlier rescue) | `{live_after_rescue_cnt}` |"
-            );
+            let continuity = if self.self_check { "reference history from root" } else { "live KV from root" };
+            let _ = writeln!(out, "| `unbroken` ({continuity}) | `{unbroken_cnt}` |");
+            let _ = writeln!(out, "| `live_after_ancestor_rescue` (parent continued after rescue) | `{live_after_rescue_cnt}` |");
             let _ = writeln!(
                 out,
                 "| `checkpoint_rescued` (replayed ancestor reference history) | `{rescued_here_cnt}` |"

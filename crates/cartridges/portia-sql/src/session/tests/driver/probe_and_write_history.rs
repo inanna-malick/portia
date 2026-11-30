@@ -79,7 +79,7 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     assert_eq!(driver.task_db_reads_executed(), 0);
     assert_eq!(
         driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Probe, Mode::Read, Mode::Write]
+        &[Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
     assert!(driver
         .probed_table_names()

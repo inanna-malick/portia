@@ -671,6 +671,7 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
         WorldPartition::HeldOutEval,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Receiving {
                 evidence: ReceiptEvidence::OffDatabase,
             },

@@ -272,7 +272,7 @@ impl ShadowSqliteEpistemicModel {
         let probe_ok = !self.operator_vetoed && (!self.catalog_discovered || !all_probed);
         let ask_ok = !self.operator_vetoed
             && !self.ask_answered_in_task
-            && (task_start || data_observed || pending);
+            && (task_start || any_probed || data_observed || pending);
         let repeat_exhausted = self.unchanged_repeat_read_at_version == Some(self.db_version);
         let relations_saturated = matches!(
             &self.nonverify_reads_at_version,
