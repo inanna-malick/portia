@@ -264,12 +264,21 @@ impl BoundedAnswerEvidence {
         })
     }
 
-    pub fn neutral_caption(row_count: usize) -> String {
-        match row_count {
-            1 => "The table contains one matching row.".to_owned(),
-            n => format!("The table contains {n} matching rows."),
+    pub fn neutral_caption(row_count: usize, language: crate::procedural_sql::ScenarioLanguage) -> String {
+        use crate::procedural_sql::ScenarioLanguage::*;
+        match language {
+            English if row_count == 1 => "The table contains one matching row.".into(),
+            English => format!("The table contains {row_count} matching rows."),
+            Chinese => format!("符合条件的记录有 {row_count} 条。"),
+            Spanish => format!("Número de registros coincidentes: {row_count}."),
+            Japanese => format!("条件に一致する記録は {row_count} 件です。"),
+            Russian => format!("Число подходящих записей: {row_count}."),
+            German => format!("Anzahl passender Datensätze: {row_count}."),
+            French => format!("Nombre d’enregistrements correspondants : {row_count}."),
+            Indonesian => format!("Jumlah entri yang cocok adalah {row_count}."),
         }
     }
+
 }
 
 /// Complete blind client-screen input handed to simulated human colleague `Luna` (`v4`) or
