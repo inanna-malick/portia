@@ -289,7 +289,7 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
     let arrival =
         "Which receipt arrived first? Can the scanner acknowledgment confirm both pallets arrived?";
     assert_eq!(
-        assess_causal_ask(&db, node, &replay.inherited_history, prefix, arrival),
+        assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),
         CausalAskAssessment::WrongTopic
     );
     let before_ledger = &prefix[..prefix
