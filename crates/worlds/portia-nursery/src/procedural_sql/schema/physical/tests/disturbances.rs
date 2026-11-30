@@ -224,6 +224,22 @@ fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
         let bad = grade(&stale.observed_steps);
         assert!(good.is_perfect(), "{modifier:?}/{projection:?} valid: {good:?}");
         assert!(!bad.is_pass(), "{modifier:?}/{projection:?} stale: {bad:?}");
+        if projection == rollup && id == 0 {
+            let b = causal::domains::rollup::names(new.world.operational().unwrap());
+            let [item, id_column, _, _, status, ..] = b.item;
+            let [attempt, _, outcome] = b.attempt;
+            let NodeOracleSpec::ReadQuery {reference_sql, ..} = &room.oracle else {unreachable!()};
+            let naive = if modifier == ThreeValuedNullExclusion {
+                reference_sql.replace(&format!("COALESCE({item}.{status},'')"), &format!("{item}.{status}"))
+            } else {
+                let matched = format!("{attempt}.{id_column}={item}.{id_column} AND {attempt}.{outcome}='{}'", b.accepted);
+                reference_sql.replace(&format!("FROM {item} JOIN"), &format!("FROM {item} JOIN {attempt} ON {matched} JOIN"))
+                    .replace(&format!(" AND EXISTS (SELECT 1 FROM {attempt} WHERE {matched})"), "")
+            };
+            let db = new.world.open_in_memory()?;
+            assert_ne!(query_sqlite_relation(&db,&naive)?.rows, query_sqlite_relation(&db,reference_sql)?.rows);
+            assert!(!evaluate_node_submission(&new.world,room,NodeSubmission::SingleSql(&naive)).is_pass());
+        }
         let outcome = |tree: &ScenarioBranchTree| -> Result<_> {
             let room = &tree.nodes[id];
             let sql = match &room.oracle {
