@@ -2,47 +2,109 @@
 use super::{dimensions, OperationalSqlWorld, WorldPartition};
 
 pub(crate) struct Jobs {
-    pub release: [&'static str;4], // table, key, unique label, observation time (Unix seconds)
-    pub machine: [&'static str;2],
-    pub lease: [&'static str;2],
-    pub run: [&'static str;4], // table, key, start and nullable finish
+    pub release: [&'static str; 4], // table, key, unique label, observation time (Unix seconds)
+    pub machine: [&'static str; 2],
+    pub lease: [&'static str; 2],
+    pub run: [&'static str; 4], // table, key, start and nullable finish
     pub scope: String,
     pub noun: &'static str,
     pub batch: &'static str,
-    pub key:i64, pub rows:i64, pub launches:i64, pub clock:i64, pub jitter:i64,
+    pub key: i64,
+    pub rows: i64,
+    pub launches: i64,
+    pub clock: i64,
+    pub jitter: i64,
 }
-pub(crate) fn names(w:&OperationalSqlWorld)->Jobs {
-    let (key,rows)=dimensions(w);
-    let (release,machine,lease,run,prefix,noun,batch)=match w.partition {
-        WorldPartition::CalibrationTrain=>(["render_batches","batch_no","cut_name","snapshot_second"],["encoder_hosts","encoder_no"],["render_permits","permit_no"],["frame_renders","render_no","started_second","delivered_second"],"Reel","render","render batch"),
-        WorldPartition::HeldOutEval=>(["deployments","release_key","release_tag","sampled_epoch"],["build_agents","agent_key"],["queue_leases","lease_key"],["pipeline_jobs","job_key","launched_epoch","finished_epoch"],"Build","job","deployment"),
+pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
+    let (key, rows) = dimensions(w);
+    let (release, machine, lease, run, prefix, noun, batch) = match w.partition {
+        WorldPartition::CalibrationTrain => (
+            ["render_batches", "batch_no", "cut_name", "snapshot_second"],
+            ["encoder_hosts", "encoder_no"],
+            ["render_permits", "permit_no"],
+            [
+                "frame_renders",
+                "render_no",
+                "started_second",
+                "delivered_second",
+            ],
+            "Reel",
+            "render",
+            "render batch",
+        ),
+        WorldPartition::HeldOutEval => (
+            ["deployments", "release_key", "release_tag", "sampled_epoch"],
+            ["build_agents", "agent_key"],
+            ["queue_leases", "lease_key"],
+            [
+                "pipeline_jobs",
+                "job_key",
+                "launched_epoch",
+                "finished_epoch",
+            ],
+            "Build",
+            "job",
+            "deployment",
+        ),
     };
-    let launches=if rows>=150 {100}else{10};
-    Jobs{release,machine,lease,run,scope:format!("{prefix}-{}",w.seed),noun,batch,key,rows:(rows-launches).max(1),launches,clock:1_790_000_000+(w.seed%90_000) as i64,jitter:(w.seed%23+1) as i64}
+    let launches = if rows >= 150 { 100 } else { 10 };
+    Jobs {
+        release,
+        machine,
+        lease,
+        run,
+        scope: format!("{prefix}-{}", w.seed),
+        noun,
+        batch,
+        key,
+        rows: (rows - launches).max(1),
+        launches,
+        clock: 1_790_000_000 + (w.seed % 90_000) as i64,
+        jitter: (w.seed % 23 + 1) as i64,
+    }
 }
-pub(super) fn ddl(w:&OperationalSqlWorld)->String {
-    let b=names(w);
-    let [d,did,tag,clock]=b.release;let [m,mid]=b.machine;let [l,lid]=b.lease;let [r,rid,start,end]=b.run;
+pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
+    let b = names(w);
+    let [d, did, tag, clock] = b.release;
+    let [m, mid] = b.machine;
+    let [l, lid] = b.lease;
+    let [r, rid, start, end] = b.run;
     format!("CREATE TABLE {d} ({did} INTEGER PRIMARY KEY,{tag} TEXT NOT NULL UNIQUE,{clock} INTEGER NOT NULL);
 CREATE TABLE {m} ({mid} INTEGER PRIMARY KEY);
 CREATE TABLE {l} ({lid} INTEGER PRIMARY KEY,{mid} INTEGER NOT NULL REFERENCES {m}({mid}),{did} INTEGER NOT NULL REFERENCES {d}({did}));
 CREATE TABLE {r} ({rid} INTEGER PRIMARY KEY,{lid} INTEGER NOT NULL REFERENCES {l}({lid}),{start} INTEGER NOT NULL,{end} INTEGER,CHECK({end} IS NULL OR {end}>={start}));")
 }
-pub(super) fn seed(w:&OperationalSqlWorld,unfinished:bool)->String {
-    project(w,unfinished,0)
+pub(super) fn seed(w: &OperationalSqlWorld, unfinished: bool) -> String {
+    project(w, unfinished, 0)
 }
 
 /// Pending jobs finish this many seconds after the snapshot. The completion receipt arrives
 /// after the finish, including when a job finishes in the same second as the snapshot.
-pub(super) fn project(w:&OperationalSqlWorld,unfinished:bool,extra_seconds:u128)->String {
-    let b=names(w);let [d,_,_,_]=b.release;let [m,_]=b.machine;let [l,_]=b.lease;let [r,_,_,_]=b.run;
-    let k=b.key;let n=b.rows;let clock=b.clock;let delta=b.jitter;let scope=b.scope;
-    let finished_at=u128::try_from(clock).expect("positive epoch")+extra_seconds;
-    let receipt_at=finished_at+1;
-    let projected_finish=if receipt_at<=u128::try_from(clock).expect("positive epoch"){finished_at.to_string()}else{"NULL".to_owned()};
-    let launches=b.launches;
-    let done=launches*3/5;
-    let active=if unfinished {format!("x>{done}")}else{"0".into()};
+pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: u128) -> String {
+    let b = names(w);
+    let [d, _, _, _] = b.release;
+    let [m, _] = b.machine;
+    let [l, _] = b.lease;
+    let [r, _, _, _] = b.run;
+    let k = b.key;
+    let n = b.rows;
+    let clock = b.clock;
+    let delta = b.jitter;
+    let scope = b.scope;
+    let finished_at = u128::try_from(clock).expect("positive epoch") + extra_seconds;
+    let receipt_at = finished_at + 1;
+    let projected_finish = if receipt_at <= u128::try_from(clock).expect("positive epoch") {
+        finished_at.to_string()
+    } else {
+        "NULL".to_owned()
+    };
+    let launches = b.launches;
+    let done = launches * 3 / 5;
+    let active = if unfinished {
+        format!("x>{done}")
+    } else {
+        "0".into()
+    };
     // Complete sessions have varying durations; their paired deviations sum to zero.
     // The 100 focal rows follow all background entries in physical primary-key order.
     format!("INSERT INTO {d} VALUES ({k},'{scope}',{clock}),({k}+1,'Predecessor {scope}',{clock}-86400);
