@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
-    DispatchFrontier, ObservationFork, ObservationForkFamily, WorldPartition,
+    DispatchFrontier, ObservationFork, ObservationForkFamily, OperationalDisturbances, WorldPartition,
     EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat,
 };
 use crate::procedural_sql::tasks::{build_probe_steps, h_step};
@@ -216,7 +216,7 @@ pub(super) fn calibration_pair_for_projections(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let second = first.checked_add(1).context("calibration pair episode index overflow")?;
     let tree = |episode, projection| {
-        let state = CausalWorldState { projection, operational_rows };
+        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed), projection, operational_rows };
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         try_operational_tree(world, channel, episode)
     };
@@ -240,7 +240,7 @@ pub fn calibration_candidate_cardinality_triplet(
     use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
     let tree = |offset: usize, allocation| {
         let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
-        let state = CausalWorldState { projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
+        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed), projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
     Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
@@ -252,6 +252,7 @@ pub fn calibration_observation_pair(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let tree = |episode_index, observed_miss| {
         let state = CausalWorldState {
+            disturbances: OperationalDisturbances::from_physical_seed(seed),
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::IngestLagging, observed_miss,
             },

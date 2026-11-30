@@ -19,6 +19,7 @@ use portia_nursery::procedural_sql::{
     BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
     SubagentBriefStyle, WorldPartition,
 };
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -89,7 +90,9 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
 
     let md = report.render_markdown_appendix();
     assert!(md.contains("| **Interaction Channel (`--channel`)** | `subagent` |"));
-    assert!(md.contains("Fully Happy Parent Agent %"));
+    assert!(md.contains("# SQL nursery reference replay"));
+    assert!(md.contains("Maximum children per parent in source bank** | `1`"));
+    assert!(!md.contains("Base W_0"));
     assert!(!md.contains("Fully Happy Colleague %"));
 
     let regraded =
@@ -177,7 +180,7 @@ fn cli_channel_flag_saves_loads_playtests_and_rejects_channel_mismatch() {
         serde_json::from_str(&std::fs::read_to_string(&report_json_path).unwrap()).unwrap();
     assert_eq!(rep_val["channel"], "subagent_ipc");
     let md_txt = std::fs::read_to_string(&report_md_path).unwrap();
-    assert!(md_txt.contains("Fully Happy Parent Agent %"));
+    assert!(md_txt.contains("Reference responses accepted %"));
 
     // 3. Playtest banner shows `Parent:` on `subagent` channel:
     let loaded_sub = load_scenario_bank_json(&subagent_bank_path).unwrap();
@@ -554,7 +557,7 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
     assert!(receipt.diagnostic);
     let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture_json_path).unwrap()).unwrap();
     assert_eq!(capture["capture_scope"]["independent_worlds"], 2);
-    let mut slots = BTreeSet::new();
+    let mut slots = std::collections::BTreeSet::new();
     for ob in capture["obligations"].as_array().unwrap().iter().filter(|ob| ob["bank_name"] == "OrientTrunk") {
         let lo = ob["slot_lo"].as_u64().unwrap();
         let hi = ob["slot_hi"].as_u64().unwrap();

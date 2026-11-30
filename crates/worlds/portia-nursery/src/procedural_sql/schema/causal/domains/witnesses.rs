@@ -6,7 +6,8 @@ use portia_sql::{SqlScalar, SqlxMultiDbBackend};
 
 fn physical(w: &OperationalSqlWorld, seeds: &str) -> Result<SqlxMultiDbBackend> {
     let db = SqlxMultiDbBackend::open_in_memory()?;
-    db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{}", ddl_sql(w), seeds))?;
+    let (extra_ddl, extra_seed) = w.disturbance_sql();
+    db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{extra_ddl}{seeds}{extra_seed}", ddl_sql(w)))?;
     Ok(db)
 }
 fn integer(db: &SqlxMultiDbBackend, sql: String) -> Result<i64> {

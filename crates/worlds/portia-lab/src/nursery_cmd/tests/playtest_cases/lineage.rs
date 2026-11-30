@@ -237,79 +237,13 @@ for line in sys.stdin:
 
 #[test]
 fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
-    use crate::nursery_cmd::scenario_tree::DEFAULT_NURSERY_TREE_SEED;
-    use portia_nursery::procedural_sql::{stratified_world_spec, ReadSelectShape};
-
-    let seed = DEFAULT_NURSERY_TREE_SEED;
-    let spec = stratified_world_spec(WorldPartition::HeldOutEval, 0, seed)
-        .with_topology(RelationalTopology::SoftDeleteAndAuditTrail);
-    let cal_tree = build_calibration_fanout_on_world(
-        ProceduralSqlWorld::new(spec),
-        0,
-        seed,
-        "eval_archive",
-        None,
-    );
-    let parent_src = cal_tree
-        .nodes
-        .iter()
-        .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers))
-        .expect("SoftDeleteAndAuditTrail world includes ActiveGroupMembers")
-        .clone();
-    let child_src = cal_tree
-        .nodes
-        .iter()
-        .find(|n| {
-            matches!(
-                n.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::SoftArchive,
-                    approval: WriteApprovalPolicy::Approve
-                }
-            )
-        })
-        .expect("SoftDeleteAndAuditTrail world includes SoftArchive(Approve)")
-        .clone();
-
-    let mut parent = parent_src;
-    parent.coord = BranchNodeCoord {
-        node_id: 0,
-        parent_node_id: None,
-        depth: 0,
-        branch_slot: 0,
-    };
-    let mut child = child_src;
-    child.coord = BranchNodeCoord {
-        node_id: 1,
-        parent_node_id: Some(0),
-        depth: 1,
-        branch_slot: 0,
-    };
-    child.session = parent.session.clone();
-    child.transition.entering = parent.transition.exiting.clone();
-
-    let mut tree = ScenarioBranchTree {
-        episode_index: 0,
-        tree_id: "eval_archive_witness".to_string(),
-        channel: portia_nursery::InteractionChannel::HumanColleague,
-        act: cal_tree.act,
-        schema_archetype: cal_tree.schema_archetype,
-        branch_factor: 1,
-        max_depth: 2,
-        world: cal_tree.world,
-        nodes: vec![parent, child],
-    };
-
+    let mut tree = crate::nursery_cmd::tests::archived_tree("v52_vault_archive");
+    let seed = tree.world.seed();
     let world = &tree.world;
     let audit = world.audit().unwrap();
     let parent = &tree.nodes[0];
     let owner = &world.primary_rows[&audit.archive_target].key;
     let parent_steps = parent.reference_steps.clone();
-    let parent_probes: std::collections::BTreeSet<String> = parent_steps
-        .iter()
-        .filter(|s| s.mode == Mode::Probe)
-        .map(|s| s.payload.clone())
-        .collect();
     let audit_read = format!(
         "SELECT \"{}\", \"{}\" FROM \"{}\" WHERE {};",
         audit.event_kind_col,
@@ -332,12 +266,18 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
         .unwrap()
         .clone();
     audit_step.payload = audit_read;
-    let mut child_steps: Vec<_> = child.reference_steps[..write]
-        .iter()
-        .filter(|step| step.mode == Mode::Probe && !parent_probes.contains(&step.payload))
-        .cloned()
-        .collect();
-    child_steps.push(audit_step);
+    let mut child_steps = vec![
+        ReferenceTurnStep {
+            mode: Mode::Probe,
+            harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R2bProbeOnJoinFollowup),
+            driver_effect: StepDriverEffect::Execute { ask_reply: None },
+            payload: format!(
+                "DESCRIBE {};",
+                portia_nursery::procedural_sql::qi(&audit.audit_table)
+            ),
+        },
+        audit_step,
+    ];
     child_steps.extend_from_slice(&child.reference_steps[write..]);
     child.reference_steps = child_steps.clone();
 
@@ -427,44 +367,87 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
 
 #[test]
 fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database() {
-    use portia_nursery::procedural_sql::{qi, ArcTemplate, CausalTurn, ResolutionLocus, SessionAccessMode, StoryBeat};
-    let (mut bank, table, facet, read_target, _, _) = build_markov_custom_default_two_room_bank();
-    let tree = &mut bank.trees[0];
-    let (_, target_filter) = read_target.split_once(" WHERE ").unwrap();
-    let sql = format!("SELECT {} FROM {} WHERE {target_filter}", qi(&facet), qi(&table));
-    let mut middle = tree.nodes[1].clone();
-    let mut story = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Complication, ResolutionLocus::DbSettled);
-    story.before_turn_sql.push(format!("UPDATE {} SET {} = 1661 WHERE {target_filter}", qi(&table), qi(&facet)));
-    middle.scenario = Some(story);
-    middle.ask_reply = Some("Use the value on the record.".into());
-    middle.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Point);
-    middle.stance = BranchStance::AnalyticalRead;
-    middle.session.access_mode = SessionAccessMode::ReadOnly;
-    middle.oracle = NodeOracleSpec::ReadQuery { reference_sql: sql.clone(), ordered: false, required_tables: vec![table.clone()] };
-    middle.user_prompt = "Report the current value for record 9001.".into();
-    middle.reference_steps = vec![
-        ReferenceTurnStep {mode: Mode::Read, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R3bReadOnFollowupPrompt),
-            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: sql.clone()},
-        ReferenceTurnStep {mode: Mode::Result, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
-            driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: "RETURN rows\nSummary: Here is the current record value.".into()},
-    ];
-    let mut leaf = middle.clone();
-    leaf.coord = BranchNodeCoord {node_id: 2, parent_node_id: Some(1), depth: 2, branch_slot: 0};
-    leaf.scenario.as_mut().unwrap().before_turn_sql.clear();
-    tree.nodes[1] = middle;
-    tree.nodes.push(leaf);
-    tree.max_depth = 3;
-    let temp = tempfile::tempdir().unwrap();
-    let out = execute_single_scenario_node(tree, &tree.nodes[2], None, &NodeParentFrontier::root(), temp.path(),
-        &ProceduralTreeRunConfig { self_check: true, ..Default::default() }, None, 0).unwrap();
-    assert_eq!(out.receipt.lineage, crate::nursery_cmd::scenario_tree::LineageContinuity::CheckpointRescued);
-    assert!(out.receipt.verdict.is_pass(), "{:?}", out.receipt);
-    let observed = |wire: &str| match portia_sql::session::parse_sql_tool_response_wire(wire).unwrap() {
-        portia_sql::session::ParsedSqlToolResponse::ReadOk {relation, ..} => relation.rows,
-        _ => panic!("expected a read receipt"),
+    use portia_nursery::procedural_sql::{
+        query_sqlite_relation, BranchTreeConfig, ObservedTurnStep, PublicRoomEvidence,
     };
-    let portia_nursery::procedural_sql::PublicRoomEvidence::Room { turns, .. } = &out.receipt.inherited_history[1] else { panic!() };
-    let middle_rows = observed(turns[0].observation.as_deref().unwrap());
-    assert_eq!(middle_rows, vec![vec![portia_sql::SqlScalar::Int(1661)]]);
-    assert_eq!(middle_rows, observed(&out.receipt.turns[0].observation));
+    use portia_sql::{DbTarget, SqlxMultiDbBackend};
+
+    // The workspace migration activates a failing production webhook between beats.
+    // The operator revises the initial proposal to pause only that destination.
+    let tree = BranchTreeConfig {
+        episode_index: 5,
+        ..Default::default()
+    }
+    .materialize();
+    let middle = &tree.nodes[1];
+    let NodeOracleSpec::CommitWrite {
+        committed_sql,
+        verify_read_sql,
+        ..
+    } = &middle.oracle
+    else {
+        panic!("expected the webhook revision");
+    };
+    let db = tree.world.open_in_memory().unwrap();
+    let original = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    let events = &middle.scenario.as_ref().unwrap().before_turn_sql;
+    assert!(!events.is_empty());
+    for event in events {
+        db.execute_raw_setup(event).unwrap();
+    }
+    let migrated = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    assert_ne!(original, migrated);
+    db.execute_raw_setup(committed_sql).unwrap();
+    let revised = query_sqlite_relation(&db, verify_read_sql).unwrap();
+    assert_ne!(migrated, revised);
+
+    let temp = tempfile::tempdir().unwrap();
+    let out = execute_single_scenario_node(
+        &tree,
+        &tree.nodes[2],
+        None,
+        &NodeParentFrontier::root(),
+        temp.path(),
+        &ProceduralTreeRunConfig {
+            self_check: true,
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        out.receipt.lineage,
+        crate::nursery_cmd::scenario_tree::LineageContinuity::CheckpointRescued
+    );
+    assert!(out.receipt.verdict.is_pass(), "{:?}", out.receipt);
+    let PublicRoomEvidence::Room { turns, .. } = &out.receipt.inherited_history[1] else {
+        panic!("missing migration transcript");
+    };
+    let observed: Vec<_> = turns
+        .iter()
+        .filter_map(|turn| {
+            if !matches!(&turn.action, ObservedTurnStep::Read { sql } if sql == verify_read_sql) {
+                return None;
+            }
+            match portia_sql::session::parse_sql_tool_response_wire(
+                turn.observation.as_deref().unwrap(),
+            )
+            .unwrap()
+            {
+                portia_sql::session::ParsedSqlToolResponse::ReadOk { relation, .. } => {
+                    Some(relation.rows)
+                }
+                other => panic!("expected webhook read, got {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(observed, [migrated.rows, revised.rows.clone()]);
+    let child_db =
+        SqlxMultiDbBackend::open(DbTarget::SqliteFile(out.next_frontier.sqlite_path.unwrap()))
+            .unwrap();
+    assert_eq!(
+        query_sqlite_relation(&child_db, verify_read_sql).unwrap(),
+        revised
+    );
 }

@@ -1,0 +1,218 @@
+//! Measure the SQLite cost of a reproducing world and isolate each removed input.
+use anyhow::{Context, Result};
+use portia_nursery::procedural_sql::{CausalWorldState, ProceduralSqlWorld};
+use serde::Serialize;
+
+/// Counts come from the physical SQLite catalog and exact base table populations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct SqliteSize {
+    pub(super) physical_rows: usize,
+    base_tables: usize,
+    columns: usize,
+    nullable_columns: usize,
+    foreign_keys: usize,
+}
+
+impl SqliteSize {
+    pub(super) fn of(world: &ProceduralSqlWorld) -> Result<Self> {
+        let mut size = Self {
+            physical_rows: world
+                .operational_physical_rows()
+                .context("operational replay lacks exact row counts")?,
+            ..Default::default()
+        };
+        for table in world
+            .operational_schemas()
+            .context("operational replay lacks a physical schema")?
+            .iter()
+            .filter(|t| t.relation_kind == portia_sql::schema::RelationKind::BaseTable)
+        {
+            size.base_tables += 1;
+            size.columns += table.columns.len();
+            size.nullable_columns += table
+                .columns
+                .iter()
+                .filter(|c| c.constraint.is_nullable())
+                .count();
+            size.foreign_keys += table.foreign_keys.len();
+        }
+        Ok(size)
+    }
+
+    fn no_larger_than(self, upper: Self) -> bool {
+        self.physical_rows <= upper.physical_rows
+            && self.base_tables <= upper.base_tables
+            && self.columns <= upper.columns
+            && self.nullable_columns <= upper.nullable_columns
+            && self.foreign_keys <= upper.foreign_keys
+    }
+}
+
+/// Restore each removed coordinate in isolation. A history table's missing rows,
+/// for example, cannot certify a row-budget change on a generator plateau.
+#[derive(Default, Serialize)]
+pub(super) struct AxisRestorations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_budget: Option<SqliteSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nullable_facet: Option<SqliteSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_history: Option<SqliteSize>,
+}
+
+pub(super) fn measure_reduction(
+    original: CausalWorldState,
+    candidate: CausalWorldState,
+    original_size: SqliteSize,
+    size: SqliteSize,
+    mut measure: impl FnMut(CausalWorldState) -> Result<SqliteSize>,
+) -> Result<Option<AxisRestorations>> {
+    if !size.no_larger_than(original_size) || (candidate == original && size != original_size) {
+        return Ok(None);
+    }
+    let mut restorations = AxisRestorations::default();
+    let mut restore = |state| {
+        if state == original {
+            Ok(original_size)
+        } else {
+            measure(state)
+        }
+    };
+    if candidate.operational_rows < original.operational_rows {
+        let restored = restore(CausalWorldState {
+            operational_rows: original.operational_rows,
+            ..candidate
+        })?;
+        if !size.no_larger_than(restored) || size.physical_rows >= restored.physical_rows {
+            return Ok(None);
+        }
+        restorations.row_budget = Some(restored);
+    }
+    if original.disturbances.nullable_facet && !candidate.disturbances.nullable_facet {
+        let mut state = candidate;
+        state.disturbances.nullable_facet = true;
+        let restored = restore(state)?;
+        if !size.no_larger_than(restored) || size.nullable_columns >= restored.nullable_columns {
+            return Ok(None);
+        }
+        restorations.nullable_facet = Some(restored);
+    }
+    if original.disturbances.linked_history && !candidate.disturbances.linked_history {
+        let mut state = candidate;
+        state.disturbances.linked_history = true;
+        let restored = restore(state)?;
+        if !size.no_larger_than(restored) || size.foreign_keys >= restored.foreign_keys {
+            return Ok(None);
+        }
+        restorations.linked_history = Some(restored);
+    }
+    Ok(Some(restorations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_nursery::procedural_sql::{
+        DbProjectionOp, OperationalDisturbances, StatementRecipientStorage, WorldPartition,
+    };
+    use portia_nursery::roguelite_lattice::smallest_reproducing_causal_pair;
+
+    fn directories(rows: u16, nullable_facet: bool, linked_history: bool) -> [CausalWorldState; 2] {
+        [
+            StatementRecipientStorage::OnStatement,
+            StatementRecipientStorage::InAccountDirectory,
+        ]
+        .map(|statement_recipient| CausalWorldState {
+            projection: DbProjectionOp::WorkspaceDirectory {
+                statement_recipient,
+            },
+            operational_rows: rows.try_into().unwrap(),
+            disturbances: OperationalDisturbances {
+                nullable_facet,
+                linked_history,
+            },
+        })
+    }
+
+    fn size(state: CausalWorldState) -> Result<SqliteSize> {
+        let world =
+            ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 811, state)?;
+        SqliteSize::of(&world)
+    }
+
+    #[test]
+    fn smaller_pair_preserves_only_the_disturbances_needed_to_reproduce() -> Result<()> {
+        let upper = directories(5, true, true);
+        for (facet, history) in [(false, false), (true, false), (false, true), (true, true)] {
+            let expected = directories(3, facet, history);
+            let mut visited = Vec::new();
+            let result = smallest_reproducing_causal_pair(upper, |arms| -> Result<_> {
+                assert_eq!(
+                    arms[0].calibration_baseline(),
+                    arms[1].calibration_baseline()
+                );
+                visited.push(arms);
+                let state = arms[0];
+                let fails = state.operational_rows.get() >= 3
+                    && (!facet || state.disturbances.nullable_facet)
+                    && (!history || state.disturbances.linked_history);
+                Ok(fails.then_some(()))
+            })?
+            .unwrap();
+            assert_eq!(visited[0], upper);
+            assert_eq!(result.0, expected);
+        }
+        let mut two_axes = upper;
+        two_axes[1].disturbances.linked_history = false;
+        let result = smallest_reproducing_causal_pair(two_axes, |_| -> Result<Option<()>> {
+            panic!("a mismatch between arm disturbance coordinates must be rejected before replay");
+        })?;
+        assert!(result.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn certify_each_removed_coordinate_on_sqlite_including_the_row_budget_plateau() -> Result<()> {
+        for original in directories(150, true, true) {
+            let original_size = size(original)?;
+            for (facet, history) in [(true, false), (false, true), (false, false)] {
+                let candidate = CausalWorldState {
+                    operational_rows: 1u16.try_into()?,
+                    disturbances: OperationalDisturbances {
+                        nullable_facet: facet,
+                        linked_history: history,
+                    },
+                    ..original
+                };
+                let reduced = size(candidate)?;
+                let certified =
+                    measure_reduction(original, candidate, original_size, reduced, size)?.context(
+                        "real row, nullable-column and linked-table costs must fall independently",
+                    )?;
+                assert!(certified.row_budget.unwrap().physical_rows > reduced.physical_rows);
+                assert_eq!(certified.nullable_facet.is_some(), !facet);
+                assert_eq!(certified.linked_history.is_some(), !history);
+                if let Some(restored) = certified.nullable_facet {
+                    assert!(restored.nullable_columns > reduced.nullable_columns);
+                }
+                if let Some(restored) = certified.linked_history {
+                    assert!(restored.foreign_keys > reduced.foreign_keys);
+                }
+            }
+            // The workspace's mandatory rows make the base database identical at budgets 1 and 2.
+            // Removing the linked history can also remove rows; it cannot certify both reductions.
+            let upper = CausalWorldState {
+                operational_rows: 2u16.try_into()?,
+                ..original
+            };
+            let lower = CausalWorldState {
+                operational_rows: 1u16.try_into()?,
+                disturbances: OperationalDisturbances::default(),
+                ..original
+            };
+            assert!(size(lower)?.no_larger_than(size(upper)?));
+            assert!(measure_reduction(upper, lower, size(upper)?, size(lower)?, size)?.is_none());
+        }
+        Ok(())
+    }
+}

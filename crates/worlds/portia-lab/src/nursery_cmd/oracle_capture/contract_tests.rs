@@ -10,16 +10,10 @@ use super::{
 };
 use portia_core::{Mode, SessionInterruptReply};
 use portia_nursery::procedural_sql::{
-    replay_lineage_on_live_driver, BranchTaskKind,
+    calibration_corpus, replay_lineage_on_live_driver, NodeOracleSpec,
 };
 use portia_runtime::CaptureBoundary;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse, ReadPurpose};
-
-fn calibration_fixture(seed: u64) -> portia_nursery::ScenarioBranchTree {
-    use portia_nursery::procedural_sql::{stratified_world_spec, tree, ProceduralSqlWorld, WorldPartition};
-    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, seed);
-    tree::build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, seed, "cal_tree", None)
-}
 
 #[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
@@ -103,38 +97,44 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
 }
 
 #[test]
-fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candidate_symmetry() {
-    let tree = calibration_fixture(DEFAULT_ORACLE_CAPTURE_SEED);
-    let mut rules_seen = std::collections::BTreeSet::new();
-    let mut candidate_before_r4 = 0usize;
-    let mut candidate_before_r8a = 0usize;
-
-    for node in &tree.nodes {
-        let receipt = replay_lineage_on_live_driver(&tree, node.node_id())
-            .expect("procedural calibration lineage must replay cleanly on LiveSqlSessionDriver");
-        for (rule, prefix_wire, prior_read) in &receipt.harvested_prefixes {
-            validate_alternating_chatml_roles(prefix_wire).unwrap();
-            rules_seen.insert(*rule);
-            if *rule == EpistemicRuleTag::R4ResultReadonlyAnswer
-                && !node.is_read_only()
-                && matches!(node.task_kind, BranchTaskKind::ReadSelect(_))
-                && *prior_read == Some(ReadPurpose::Candidate)
-            {
-                candidate_before_r4 += 1;
-            }
-            if *rule == EpistemicRuleTag::R8aWriteTargetRow
-                && !node.is_read_only()
-                && *prior_read == Some(ReadPurpose::Candidate)
-            {
-                candidate_before_r8a += 1;
+fn operational_calibration_covers_all_rules_with_candidate_reads_before_result_and_write() {
+    use std::collections::BTreeSet;
+    let mut rules_seen = BTreeSet::new();
+    let mut read_worlds = BTreeSet::new();
+    let mut write_worlds = BTreeSet::new();
+    for tree in calibration_corpus(None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
+        assert!(tree.world.operational().is_some());
+        for node in &tree.nodes {
+            let receipt = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+            let entry = portia_runtime::format_user_prompt_envelope(&node.user_prompt);
+            for (rule, prefix_wire, prior_read) in &receipt.harvested_prefixes {
+                validate_alternating_chatml_roles(prefix_wire).unwrap();
+                rules_seen.insert(*rule);
+                if node.is_read_only()
+                    || *prior_read != Some(ReadPurpose::Candidate)
+                    || !prefix_wire.contains(&entry)
+                {
+                    continue;
+                }
+                match rule {
+                    EpistemicRuleTag::R4ResultReadonlyAnswer
+                        if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) =>
+                    {
+                        read_worlds.insert(tree.world.seed());
+                    }
+                    EpistemicRuleTag::R8aWriteTargetRow => {
+                        write_worlds.insert(tree.world.seed());
+                    }
+                    _ => {}
+                }
             }
         }
     }
-
-    assert_eq!(rules_seen.len(), EpistemicRuleTag::ALL.len());
-    assert!(
-        candidate_before_r4 >= 3 && candidate_before_r8a >= 3,
-        "expected counterfactual `purpose: candidate` symmetry before R4 ({candidate_before_r4}) and R8a ({candidate_before_r8a})"
+    assert_eq!(rules_seen, EpistemicRuleTag::ALL.into_iter().collect());
+    assert_eq!(read_worlds.len(), 3);
+    assert_eq!(
+        read_worlds, write_worlds,
+        "each independent world must permit both continuations"
     );
 }
 
@@ -144,14 +144,15 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
     use portia_runtime::format_user_prompt_envelope;
 
-    let tree = calibration_fixture(DEFAULT_ORACLE_CAPTURE_SEED);
+    let tree = calibration_corpus(None, 1, DEFAULT_ORACLE_CAPTURE_SEED, None).remove(0);
+    let table = portia_nursery::procedural_sql::qi(&tree.world.all_table_names()[0]);
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let before = driver.database_snapshot().unwrap();
     execute_verified_driver_step(
         &mut driver,
         Mode::Read,
-        &format!("SELECT * FROM \"{}\" LIMIT 1;", tree.world.primary_table),
+        &format!("SELECT * FROM {table} LIMIT 1;"),
         None,
     )
     .unwrap();
@@ -167,7 +168,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     let (_, revise_wire) = execute_verified_driver_step(
         &mut driver,
         Mode::Write,
-        &format!("DELETE FROM \"{}\" WHERE 1 = 0;", tree.world.primary_table),
+        &format!("DELETE FROM {table} WHERE 1 = 0;"),
         Some(&SessionInterruptReply::ReviseWrite {
             operator_note: "Adjust target metric".into(),
         }),
@@ -177,7 +178,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     let (_, veto_wire) = execute_verified_driver_step(
         &mut driver,
         Mode::Write,
-        &format!("DELETE FROM \"{}\" WHERE 1 = 0;", tree.world.primary_table),
+        &format!("DELETE FROM {table} WHERE 1 = 0;"),
         Some(&SessionInterruptReply::VetoWrite),
     )
     .unwrap();
@@ -204,13 +205,14 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
 }
 
 #[test]
-fn alternate_calibration_paths_replay_on_the_same_world() {
+fn archived_alternate_calibration_paths_replay_on_the_same_world() {
     use super::procedural::{calibration_trajectories, CalibrationTrajectoryVariant::*};
-    use portia_nursery::procedural_sql::calibration_corpus;
-
-    let mut saw_scratchpad = false;
-    let mut saw_direct_commit = false;
-    for mut tree in calibration_corpus(None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
+    use crate::nursery_cmd::tests::archived_tree;
+    let mut seen = std::collections::BTreeSet::new();
+    for mut tree in [
+        archived_tree("v52_kiln_paths"),
+        archived_tree("broad_update"),
+    ] {
         for id in 0..tree.nodes.len() {
             let original = tree.nodes[id].reference_steps.clone();
             let alternatives: Vec<_> = calibration_trajectories(&tree.world, &tree.nodes[id])
@@ -221,27 +223,35 @@ fn alternate_calibration_paths_replay_on_the_same_world() {
             for (variant, steps) in alternatives {
                 assert_eq!(steps.last(), original.last());
                 match variant {
-                    TwoHopScratchpadRead => {
+                    TwoHopScratchpadRead | TruncatedBroadReadThenFilteredRead => {
                         assert_eq!(steps.len(), original.len() + 1);
-                        saw_scratchpad = true;
                     }
                     WarmMemoryDirectCommit => {
                         assert_eq!(steps.len() + 1, original.len());
-                        saw_direct_commit = true;
-                    }
-                    TruncatedBroadReadThenFilteredRead => {
-                        assert_eq!(steps.len(), original.len() + 1);
                     }
                     CanonicalPrimary => unreachable!(),
                 }
+                seen.insert(variant);
                 tree.nodes[id].reference_steps = steps;
-                replay_lineage_on_live_driver(&tree, id)
-                    .expect("alternative stays legal on its inherited DB");
+                replay_lineage_on_live_driver(&tree, id).unwrap_or_else(|error| {
+                    panic!(
+                        "{} room {id} trajectory {variant:?}: {error:#}",
+                        tree.tree_id
+                    )
+                });
             }
             tree.nodes[id].reference_steps = original;
         }
     }
-    assert!(saw_scratchpad && saw_direct_commit);
+    assert_eq!(
+        seen,
+        [
+            TwoHopScratchpadRead,
+            WarmMemoryDirectCommit,
+            TruncatedBroadReadThenFilteredRead
+        ]
+        .into()
+    );
 }
 
 #[test]
@@ -407,20 +417,15 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
 fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_plans() {
     use crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage;
     use portia_core::relay::BankResolutionPolicy;
-    use portia_nursery::procedural_sql::build_eval_tree_from_stress_vector;
-    use portia_nursery::RogueliteStressVector;
+    use portia_nursery::procedural_sql::BranchTreeConfig;
     use portia_runtime::plan_ended_complete_sentence;
 
-    let tree = build_eval_tree_from_stress_vector(
-        portia_nursery::WorldPartition::HeldOutEval,
-        26,
-        RogueliteStressVector::sweet_spot_baseline(),
-        0x5EED_2026,
-        2,
-        3,
-        10,
-        false,
-    );
+    let tree = BranchTreeConfig {
+        episode_index: 0,
+        seed: 0x5EED_2026,
+        ..Default::default()
+    }
+    .materialize();
     let deep_node = tree
         .nodes
         .iter()
@@ -729,7 +734,7 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
     for step in &node.reference_steps {
         if step.mode == Mode::Ask {
             let admits = |turns: &[EvidenceTurn], question| super::procedural::teacher_has_evidence(
-                &tree.world, &driver, node, EpistemicRuleTag::R6AskAmbiguousCandidates, question, &[], turns).unwrap();
+                &tree.world, &tree.ancestors_of(node.node_id()).unwrap(), &driver, node, EpistemicRuleTag::R6AskAmbiguousCandidates, question, &[], turns).unwrap();
             assert!(admits(&prior, &step.payload));
             assert!(!admits(&prior, "What is the invoice currency?"));
             prior.last_mut().unwrap().observation = None;

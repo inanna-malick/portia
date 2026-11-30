@@ -11783,7 +11783,302 @@
      "UPDATE kiln_sagger_firings SET soak_ceiling_deg = 211 WHERE firing_batch_no = 'kiln-lot-18-n05';"
     ]
    }
-  ]
+  ],
+  "world": {
+   "spec": {
+    "partition": "calibration_train",
+    "domain_index": 17,
+    "act": "early_game",
+    "schema_archetype": "wild_guild_and_physical",
+    "floor_relics": [],
+    "stress_vector": {
+     "row_haystack_size": 10,
+     "needle_depth": "Mid50Pct",
+     "identifier_swarm_collision": 3,
+     "collision_locus": "PrefixDiff",
+     "column_width_arity": 7,
+     "deprecated_decoy_columns": 0,
+     "schema_graph_topology": 2,
+     "fk_chain_depth": 2,
+     "predicate_clause_arity": 2,
+     "episode_turn_horizon": 3,
+     "chitchat_carry_distance": 0,
+     "operator_review_rounds": 1,
+     "ambiguity_cluster_cardinality": 1
+    },
+    "table_count": 2,
+    "columns_per_table": 7,
+    "decoy_column_count": 0,
+    "haystack_row_count": 10,
+    "pk_storage": "swarm_uuid_slug",
+    "quoting": "clean_snake_case",
+    "nullable_real": false,
+    "topology": "parent_child_one_to_many",
+    "seed": 7582467060064958368
+   },
+   "domain_slug": "kiln_pyrometry",
+   "domain_concept": "ceramic kiln pyrometry",
+   "primary_metric_concept": "soak temperature ceiling",
+   "child_metric_concept": "pyrometer cone reading",
+   "primary_table": "kiln_sagger_firings",
+   "pk": {
+    "text_slug": {
+     "col": "firing_batch_no"
+    }
+   },
+   "handle_col": "kiln_lot_barcode",
+   "group_col": "kiln_soak_cohort",
+   "metric_col": "soak_ceiling_deg",
+   "rate_col": "fuel_burn_tariff",
+   "quoted_extras": null,
+   "nullable_real_cols": null,
+   "primary_facet_cols": [
+    "trace_sample_bp",
+    "lock_version_no"
+   ],
+   "primary_decoy_cols": [],
+   "catalog": {
+    "tables": [
+     {
+      "name": "kiln_sagger_firings",
+      "columns": [
+       "firing_batch_no",
+       "kiln_lot_barcode",
+       "kiln_soak_cohort",
+       "soak_ceiling_deg",
+       "fuel_burn_tariff",
+       "trace_sample_bp",
+       "lock_version_no"
+      ],
+      "definition": "CREATE TABLE \"kiln_sagger_firings\" (\"firing_batch_no\" TEXT PRIMARY KEY NOT NULL, \"kiln_lot_barcode\" TEXT NOT NULL, \"kiln_soak_cohort\" TEXT NOT NULL, \"soak_ceiling_deg\" INTEGER NOT NULL CHECK (\"soak_ceiling_deg\" > 0), \"fuel_burn_tariff\" INTEGER NOT NULL CHECK (\"fuel_burn_tariff\" >= 0), \"trace_sample_bp\" INTEGER NOT NULL DEFAULT 0, \"lock_version_no\" INTEGER NOT NULL DEFAULT 0);\n"
+     },
+     {
+      "name": "pyro_cone_readings",
+      "columns": [
+       "detail_row_no",
+       "firing_batch_no",
+       "observed_tally",
+       "reviewer_memo",
+       "region_code",
+       "priority_tier",
+       "batch_checksum"
+      ],
+      "definition": "CREATE TABLE \"pyro_cone_readings\" (\"detail_row_no\" INTEGER PRIMARY KEY, \"firing_batch_no\" TEXT NOT NULL, \"observed_tally\" INTEGER NOT NULL CHECK (\"observed_tally\" >= 0), \"reviewer_memo\" TEXT NOT NULL, \"region_code\" INTEGER NOT NULL DEFAULT 0, \"priority_tier\" INTEGER NOT NULL DEFAULT 0, \"batch_checksum\" INTEGER NOT NULL DEFAULT 0, FOREIGN KEY (\"firing_batch_no\") REFERENCES \"kiln_sagger_firings\" (\"firing_batch_no\") ON DELETE RESTRICT);\n"
+     }
+    ],
+    "views": [],
+    "graph": {
+     "parent_child_one_to_many": {
+      "table_name": "pyro_cone_readings",
+      "pk_col": "detail_row_no",
+      "fk_cols": {
+       "text_slug": {
+        "col": "firing_batch_no"
+       }
+      },
+      "counted_col": "observed_tally",
+      "note_col": "reviewer_memo",
+      "facet_cols": [
+       "region_code",
+       "priority_tier",
+       "batch_checksum"
+      ],
+      "decoy_cols": []
+     }
+    }
+   },
+   "distractors": [],
+   "primary_rows": {
+    "0": {
+     "key": {
+      "text_slug": "kiln-lot-18-n06"
+     },
+     "handle": "KILN-LOT-15-U11",
+     "group_val": "kiln_crew_north",
+     "metric_val": 198,
+     "rate_val": 17,
+     "order_rank": 30,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 1.25,
+     "drift_real": -0.5,
+     "stamp_val": "2026-04-02T07:00:00Z"
+    },
+    "1": {
+     "key": {
+      "text_slug": "kiln-lot-18-n05"
+     },
+     "handle": "KILN-LOT-15-U05",
+     "group_val": "kiln_crew_south",
+     "metric_val": 74,
+     "rate_val": 26,
+     "order_rank": 10,
+     "check_val": "STATUS_HOLD",
+     "offset_real": -0.25,
+     "drift_real": -1.25,
+     "stamp_val": "2026-04-06T11:30:00Z"
+    },
+    "2": {
+     "key": {
+      "text_slug": "kiln-lot-18-n07"
+     },
+     "handle": "KILN-LOT-15-U29",
+     "group_val": "kiln_crew_north",
+     "metric_val": 54,
+     "rate_val": 44,
+     "order_rank": 20,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": null,
+     "drift_real": -3.75,
+     "stamp_val": null
+    },
+    "3": {
+     "key": {
+      "text_slug": "kiln-lot-18-n09"
+     },
+     "handle": "KILN-LOT-15-U15",
+     "group_val": "kiln_crew_south",
+     "metric_val": 64,
+     "rate_val": 17,
+     "order_rank": 40,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": null,
+     "drift_real": 2.25,
+     "stamp_val": "2026-04-09T15:15:00Z"
+    },
+    "4": {
+     "key": {
+      "text_slug": "kiln-lot-18-n08"
+     },
+     "handle": "KILN-LOT-F4",
+     "group_val": "kiln_crew_north",
+     "metric_val": 12,
+     "rate_val": 23,
+     "order_rank": 15,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 0.0,
+     "drift_real": 0.75,
+     "stamp_val": "2026-04-12T09:45:00Z"
+    },
+    "5": {
+     "key": {
+      "text_slug": "kiln-lot-18-n04"
+     },
+     "handle": "KILN-LOT-F5",
+     "group_val": "kiln_crew_south",
+     "metric_val": 13,
+     "rate_val": 24,
+     "order_rank": 25,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 0.5,
+     "drift_real": 1.5,
+     "stamp_val": "2026-04-15T18:00:00Z"
+    },
+    "6": {
+     "key": {
+      "text_slug": "kiln-lot-18-n03"
+     },
+     "handle": "KILN-LOT-F6",
+     "group_val": "kiln_crew_upland",
+     "metric_val": 14,
+     "rate_val": 25,
+     "order_rank": 35,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 1.0,
+     "drift_real": 2.25,
+     "stamp_val": "2026-04-12T09:45:00Z"
+    },
+    "7": {
+     "key": {
+      "text_slug": "kiln-lot-18-n01"
+     },
+     "handle": "KILN-LOT-F7",
+     "group_val": "kiln_crew_valley",
+     "metric_val": 15,
+     "rate_val": 26,
+     "order_rank": 45,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 1.5,
+     "drift_real": 3.0,
+     "stamp_val": "2026-04-15T18:00:00Z"
+    },
+    "8": {
+     "key": {
+      "text_slug": "kiln-lot-18-n02"
+     },
+     "handle": "KILN-LOT-F8",
+     "group_val": "kiln_crew_central",
+     "metric_val": 16,
+     "rate_val": 27,
+     "order_rank": 55,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 2.0,
+     "drift_real": 3.75,
+     "stamp_val": "2026-04-12T09:45:00Z"
+    }
+   },
+   "identifier_swarm": {
+    "target_identifier": "KILN-LOT-15-U11",
+    "target_index": 1,
+    "locus": "PrefixDiff",
+    "identifiers": [
+     "KILN-LOT-75-U11",
+     "KILN-LOT-15-U11",
+     "KILN-LOT-85-U11"
+    ],
+    "min_hamming_distance": 1
+   },
+   "haystack_rows": [
+    {
+     "key": {
+      "text_slug": "kiln-lot-18-z001"
+     },
+     "handle": "KILN-LOT-75-U11",
+     "group_val": "kiln_crew_north",
+     "metric_val": 17,
+     "rate_val": 5,
+     "order_rank": 50,
+     "check_val": "STATUS_ACTIVE",
+     "offset_real": 0.25,
+     "drift_real": 0.5,
+     "stamp_val": "2026-04-02T07:00:00Z"
+    }
+   ],
+   "group_alpha": "kiln_crew_north",
+   "group_beta": "kiln_crew_south",
+   "dormant_group": "kiln_crew_reserve",
+   "cluster_handle": "KILN-LOT-15-U11",
+   "having_threshold": 173,
+   "missing_key": {
+    "text_slug": "kiln-lot-18-z999"
+   },
+   "base_insert_key": {
+    "text_slug": "kiln-lot-18-n50"
+   },
+   "base_insert_handle": "KILN-LOT-15-U08",
+   "layout": {
+    "mid_ranks": {
+     "AlphaOperating": 2,
+     "AlphaSettled": 0,
+     "BetaOperating": 1,
+     "OwnerCleanup": 5,
+     "BetaVoided": 3,
+     "AlphaReserve": 4
+    },
+    "child_ranks": [
+     2,
+     1,
+     3,
+     0
+    ],
+    "drift_role": 6,
+    "drift_excess": 5
+   },
+   "mid_base_id": 370,
+   "leaf_base_id": 470,
+   "child_base_id": 270,
+   "backfill_stamp": "2026-04-20T08:00:00Z",
+   "has_metric_check": true
+  }
  },
  "lookup_named_slug": {
   "spec": {

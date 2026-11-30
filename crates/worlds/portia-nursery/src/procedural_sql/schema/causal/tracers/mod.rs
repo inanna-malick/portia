@@ -14,6 +14,7 @@ mod tests;
 /// partition-scoped identifier or dispatch code in these static templates.
 pub(crate) struct Tracer {
     pub projection: DbProjectionOp,
+    pub disturbances: crate::procedural_sql::OperationalDisturbances,
     pub rows: u16,
     pub tag: u32,
     prefix: &'static str,
@@ -24,12 +25,14 @@ pub(crate) struct Tracer {
 impl Tracer {
     pub fn from_world(world: &OperationalSqlWorld) -> Self {
         let state = &world.state;
-        Self::new(
+        let mut tracer = Self::new(
             world.partition,
             world.seed,
             state.projection,
             state.operational_rows.get(),
-        )
+        );
+        tracer.disturbances = state.disturbances;
+        tracer
     }
 
     pub fn new(
@@ -54,6 +57,7 @@ impl Tracer {
         // Four event roles and one distractor must remain on even the smallest shrink.
         Self {
             projection,
+            disturbances: Default::default(),
             rows: rows.max(5),
             // Adjacent seeds select distinct hidden histories of exactly the same public site.
             tag: tag_base + ((seed >> 1) % 90_000) as u32,

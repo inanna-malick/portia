@@ -162,6 +162,7 @@ fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
             WorldPartition::CalibrationTrain,
             37,
             CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 160u16.try_into().unwrap(),
             },
@@ -196,6 +197,7 @@ fn tree_at(projection: DbProjectionOp, seed: u64) -> crate::procedural_sql::Scen
         WorldPartition::CalibrationTrain,
         seed,
         CausalWorldState {
+            disturbances: Default::default(),
             projection,
             operational_rows: 155u16.try_into().unwrap(),
         },

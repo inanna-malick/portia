@@ -13,11 +13,10 @@ use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_act_eval_suite_excluding_domains_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
     evaluate_node_submission_with_ancestry, replay_lineage_checking_target_steps, BranchTreeConfig,
-    InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
-    SchemaVisibility, WorldPartition, XHardFlavor,
+    InteractionChannel, NodeSubmission, TraceSteps, ScenarioBranchTree, ScenarioLanguage,
+    SchemaVisibility, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -489,13 +488,7 @@ pub fn build_calibration_scenario_bank_for_channel(
     )
 }
 
-/// Build (and optionally `Luna`-rewrite) a `WorldPartition::HeldOutEval` scenario bank for either
-/// a 3-Act portfolio filter (`--act`) or a standard `O(b^d)` branching configuration.
-/// Paired canary slice specification for rolling fresh + canary evaluation banks (`E1`):
-/// draws `canary_trees` topology-stratified trees from `canary_bank` (rotated by `canary_offset`),
-/// excludes their `domain_slug`s from the fresh `seed` draw so `100%` of trees in the bank have
-/// pairwise-distinct `HeldOutEval` domains, rewrites only the fresh trees via `Luna`, and
-/// preserves byte-exact `user_prompt` + `canonical_intents_by_tree` on the canary trees.
+/// Replace complete fresh worlds with previously published standard worlds, preserving their requests.
 #[derive(Debug, Clone, Copy)]
 pub struct CanaryBankSliceSpec<'a> {
     pub canary_bank: &'a NurseryScenarioBankJson,
@@ -503,78 +496,26 @@ pub struct CanaryBankSliceSpec<'a> {
     pub canary_offset: usize,
 }
 
-fn pick_strided_unique<'a>(
-    pool: &[&'a ScenarioBranchTree],
-    count: usize,
-    offset: usize,
-) -> Vec<&'a ScenarioBranchTree> {
-    if pool.is_empty() || count == 0 {
-        return Vec::new();
-    }
-    let cap = count.min(pool.len());
-    let stride = (pool.len() / cap).max(1);
-    let mut picked_indices = BTreeSet::new();
-    let mut out = Vec::with_capacity(cap);
-    for step in 0..(pool.len() * 2) {
-        if out.len() >= cap {
-            break;
-        }
-        let idx = (offset + step * stride) % pool.len();
-        if picked_indices.insert(idx) {
-            out.push(pool[idx]);
-        }
-    }
-    for (idx, item) in pool.iter().copied().enumerate() {
-        if out.len() >= cap {
-            break;
-        }
-        if picked_indices.insert(idx) {
-            out.push(item);
-        }
-    }
-    out
-}
-
-/// Select `k` topology-stratified canary trees (balanced between single-table and multi-table
-/// schemas when both exist, partitioned cleanly across `offset = 0..`).
+/// Rotate complete worlds through the available scenario families in round-robin order.
 #[must_use]
 pub fn select_stratified_canary_trees(
-    matching: &[ScenarioBranchTree],
-    k: usize,
-    offset: usize,
+    matching: &[ScenarioBranchTree], count: usize, offset: usize,
 ) -> Vec<ScenarioBranchTree> {
-    if matching.is_empty() || k == 0 {
+    if matching.is_empty() || count == 0 {
         return Vec::new();
     }
-    let cap = k.min(matching.len());
-    let single_tbl: Vec<&ScenarioBranchTree> = matching
-        .iter()
-        .filter(|t| t.world.table_count() <= 1)
-        .collect();
-    let multi_tbl: Vec<&ScenarioBranchTree> = matching
-        .iter()
-        .filter(|t| t.world.table_count() > 1)
-        .collect();
-    if !single_tbl.is_empty() && !multi_tbl.is_empty() && cap >= 2 {
-        let want_single = (cap / 2).min(single_tbl.len());
-        let want_multi = (cap - want_single).min(multi_tbl.len());
-        let mut chosen = pick_strided_unique(&single_tbl, want_single, offset);
-        chosen.extend(pick_strided_unique(&multi_tbl, want_multi, offset));
-        let chosen_ids: BTreeSet<&str> = chosen.iter().map(|t| t.tree_id.as_str()).collect();
-        if chosen.len() < cap {
-            let rest: Vec<&ScenarioBranchTree> = matching
-                .iter()
-                .filter(|t| !chosen_ids.contains(t.tree_id.as_str()))
-                .collect();
-            chosen.extend(pick_strided_unique(&rest, cap - chosen.len(), offset));
-        }
-        chosen.sort_by_key(|t| t.episode_index);
-        return chosen.into_iter().cloned().collect();
+    let mut by_family = BTreeMap::new();
+    for tree in matching {
+        let family = tree.world.operational().map(|world| world.story_arc());
+        by_family.entry(family).or_insert_with(Vec::new).push(tree);
     }
-    let all_refs: Vec<&ScenarioBranchTree> = matching.iter().collect();
-    let mut chosen = pick_strided_unique(&all_refs, cap, offset);
-    chosen.sort_by_key(|t| t.episode_index);
-    chosen.into_iter().cloned().collect()
+    let widest = by_family.values().map(Vec::len).max().unwrap_or(0);
+    let rotation: Vec<_> = (0..widest).flat_map(|index| {
+        by_family.values().filter_map(move |group| group.get(index).copied())
+    }).collect();
+    let offset = offset % rotation.len();
+    rotation[offset..].iter().chain(&rotation[..offset])
+        .take(count.min(rotation.len())).map(|tree| (*tree).clone()).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,159 +567,6 @@ pub fn build_eval_scenario_bank_for_channel(
     canary: Option<CanaryBankSliceSpec<'_>>,
 ) -> Result<NurseryScenarioBankJson> {
     let seed = if act_filter == Some(NurseryActFilter::Transfer) { 0 } else { seed };
-    if let Some(canary_spec) = canary.filter(|c| c.canary_trees > 0 && only_episode.is_none()) {
-        ensure!(
-            canary_spec.canary_bank.partition == WorldPartition::HeldOutEval,
-            "--canary-bank-json must have partition HeldOutEval (got {:?})",
-            canary_spec.canary_bank.partition
-        );
-        ensure!(
-            canary_spec.canary_bank.channel == channel,
-            "--canary-bank-json has channel `{}`, which does not match `--channel {}`",
-            canary_spec.canary_bank.channel.cli_slug(),
-            channel.cli_slug()
-        );
-        let matching_canary: Vec<ScenarioBranchTree> = canary_spec
-            .canary_bank
-            .trees
-            .iter()
-            .filter(|t| act_filter.is_none_or(|f| f.matches_tree(t)))
-            .cloned()
-            .collect();
-        ensure!(
-            !matching_canary.is_empty(),
-            "--canary-bank-json contains zero trees matching --act {:?}",
-            act_filter
-        );
-        let selected_canary = select_stratified_canary_trees(
-            &matching_canary,
-            canary_spec.canary_trees,
-            canary_spec.canary_offset,
-        );
-        let canary_nodes: usize = selected_canary.iter().map(|t| t.nodes.len()).sum();
-        let exclude_domains: BTreeSet<String> = selected_canary
-            .iter()
-            .map(|t| t.world.domain_slug().to_owned())
-            .collect();
-        let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
-
-        let fresh_base_trees = match act_filter {
-            Some(NurseryActFilter::Early) => build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::EarlyGame,
-                80usize.saturating_sub(canary_nodes).max(5),
-                seed,
-                seed,
-                visibility,
-                &exclude_domains,
-            ),
-            Some(NurseryActFilter::Main) => build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::MainGame,
-                80usize.saturating_sub(canary_nodes).max(8),
-                seed,
-                seed,
-                visibility,
-                &exclude_domains,
-            ),
-            Some(NurseryActFilter::XHardEnterprise) => {
-                build_act_eval_suite_excluding_domains_for_channel(
-                    channel,
-                    NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-                    30usize.saturating_sub(canary_nodes).max(6),
-                    seed,
-                    seed,
-                    visibility,
-                    &exclude_domains,
-                )
-            }
-            Some(NurseryActFilter::XHardDungeon) => {
-                build_act_eval_suite_excluding_domains_for_channel(
-                    channel,
-                    NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-                    30usize.saturating_sub(canary_nodes).max(6),
-                    seed,
-                    seed,
-                    visibility,
-                    &exclude_domains,
-                )
-            }
-            Some(other_act) => bail!(
-                "--canary-bank-json requires a single-act filter (`early`, `main`, `xhard-enterprise`, or `xhard-dungeon`), got {other_act:?}"
-            ),
-            None => {
-                let fresh_eps = episodes.saturating_sub(selected_canary.len()).max(1);
-                let mut out = Vec::with_capacity(fresh_eps);
-                let mut ep_cursor = 0usize;
-                while out.len() < fresh_eps {
-                    let cand = BranchTreeConfig {
-                        partition: WorldPartition::HeldOutEval,
-                        channel,
-                        scale_band,
-                        episode_index: ep_cursor,
-                        seed,
-                        branch_factor: branch_factor.clamp(1, 4),
-                        max_depth: max_depth.clamp(1, 7),
-                        max_total_nodes: max_total_nodes.max(1),
-                        blind_schema,
-                    }
-                    .materialize();
-                    ep_cursor += 1;
-                    if !exclude_domains.contains(cand.world.domain_slug()) || ep_cursor > 64 {
-                        let mut reindexed = cand;
-                        reindexed.episode_index = out.len();
-                        out.push(reindexed);
-                    }
-                }
-                out
-            }
-        };
-
-        let mut combined = rewrite_trees_into_bank(
-            WorldPartition::HeldOutEval,
-            channel,
-            seed,
-            fresh_base_trees,
-            rewriter,
-            luna_concurrency,
-        )?;
-        if combined.rewriter_model.is_none() {
-            combined.rewriter_model = canary_spec.canary_bank.rewriter_model.clone();
-        }
-        for mut c_tree in selected_canary {
-            let old_tree_id = c_tree.tree_id.clone();
-            let new_ep = combined.trees.len();
-            c_tree.episode_index = new_ep;
-            let new_tree_id = format!(
-                "eval_{}_canary_{new_ep:03}_{}",
-                c_tree.act.slug(),
-                c_tree.world.domain_slug()
-            );
-            if let Some(canon_map) = canary_spec
-                .canary_bank
-                .canonical_intents_by_tree
-                .get(&old_tree_id)
-                .cloned()
-            {
-                combined
-                    .canonical_intents_by_tree
-                    .insert(new_tree_id.clone(), canon_map);
-            } else if let (true, Some(rw)) = (blind_schema, rewriter) {
-                let (rewritten_c, canon_map) =
-                    rewrite_scenario_branch_tree(&c_tree, None, rw, 2)?;
-                c_tree = rewritten_c;
-                if !canon_map.is_empty() {
-                    combined
-                        .canonical_intents_by_tree
-                        .insert(new_tree_id.clone(), canon_map);
-                }
-            }
-            c_tree.tree_id = new_tree_id;
-            combined.trees.push(c_tree);
-        }
-        return Ok(combined);
-    }
-
     let base_trees = if let Some(act) = act_filter {
         let all = build_act_trees_for_filter_and_channel(channel, act, seed, blind_schema);
         if let Some(ep_idx) = only_episode {
@@ -817,6 +605,47 @@ pub fn build_eval_scenario_bank_for_channel(
             })
             .collect()
     };
+    if let Some(canary_spec) = canary.filter(|c| c.canary_trees > 0 && only_episode.is_none()) {
+        let source = canary_spec.canary_bank;
+        ensure!(source.partition == WorldPartition::HeldOutEval,
+            "--canary-bank-json must contain held-out evaluation worlds");
+        ensure!(source.channel == channel,
+            "--canary-bank-json has channel `{}`, which does not match `--channel {}`",
+            source.channel.cli_slug(), channel.cli_slug());
+        ensure!(matches!(act_filter, None | Some(NurseryActFilter::Early | NurseryActFilter::Main
+                | NurseryActFilter::XHardEnterprise | NurseryActFilter::XHardDungeon)),
+            "--canary-bank-json requires a single-act filter or a custom set of episodes");
+        let matching: Vec<_> = source.trees.iter().filter(|tree| {
+            act_filter.is_none_or(|act| act.matches_tree(tree))
+                && tree.world.operational().is_some_and(|world| world.purpose == portia_nursery::procedural_sql::OperationalWorldPurpose::Standard)
+        }).cloned().collect();
+        ensure!(canary_spec.canary_trees <= matching.len() && canary_spec.canary_trees <= base_trees.len(),
+            "requested {} canary worlds, with {} matching source worlds and {} target slots",
+            canary_spec.canary_trees, matching.len(), base_trees.len());
+        let canaries = select_stratified_canary_trees(&matching, canary_spec.canary_trees, canary_spec.canary_offset);
+        let mut fresh = base_trees;
+        let mut preserved = Vec::with_capacity(canaries.len());
+        for mut canary in canaries {
+            let world = canary.world.operational().expect("selected standard world");
+            let slot = fresh.iter().position(|t| t.world.seed() == world.seed)
+                .or_else(|| fresh.iter().position(|t| t.world.operational().is_some_and(|w| w.story_arc() == world.story_arc())))
+                .context("no fresh world of the same family is available for a canary")?;
+            let replaced = fresh.remove(slot);
+            ensure!(canary.nodes.len() == 3 && replaced.nodes.len() == 3, "canary splicing requires complete three-turn arcs");
+            let canonical = source.canonical_intents_by_tree.get(&canary.tree_id).cloned();
+            canary.episode_index = replaced.episode_index;
+            canary.tree_id = format!("eval_{}_canary_{:03}_{}", canary.act.slug(), canary.episode_index, canary.world.domain_slug());
+            preserved.push((canary, canonical));
+        }
+        let mut bank = rewrite_trees_into_bank(WorldPartition::HeldOutEval, channel, seed, fresh, rewriter, luna_concurrency)?;
+        if bank.rewriter_model.is_none() { bank.rewriter_model.clone_from(&source.rewriter_model); }
+        for (canary, canonical) in preserved {
+            if let Some(intents) = canonical { bank.canonical_intents_by_tree.insert(canary.tree_id.clone(), intents); }
+            bank.trees.push(canary);
+        }
+        bank.trees.sort_by_key(|tree| tree.episode_index);
+        return Ok(bank);
+    }
     rewrite_trees_into_bank(
         WorldPartition::HeldOutEval,
         channel,

@@ -667,7 +667,7 @@ mod teacher_evidence_tests {
             let index = node.reference_steps.iter().position(|s| s.harvest_role == StepHarvestRole::Harvest(rule)).unwrap();
             let prior = &replay.observed_steps[..index];
             let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
-                &tree.world, &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
+                &tree.world, &tree.ancestors_of(node.node_id()).unwrap(), &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
             ).unwrap();
             assert!(warranted(prior), "{rule}");
             assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");

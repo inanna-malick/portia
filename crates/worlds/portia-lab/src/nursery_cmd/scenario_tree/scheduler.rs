@@ -294,6 +294,8 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             bank.prepare_tree(base_tree, allowed_nodes.as_ref(), cfg.blind_schema,
                 cfg.rewriter.as_ref(), cfg.luna_concurrency, cfg.load_bank_path.as_deref())?
         } else if let Some(rewriter) = &cfg.rewriter {
+            ensure!(base_tree.world.operational().and_then(|w| w.transfer_dataset()).is_none(),
+                "external transfer requests are frozen and cannot be rewritten");
             rewrite_scenario_branch_tree(&base_tree, allowed_nodes.as_ref(), rewriter, cfg.luna_concurrency)?
         } else {
             (base_tree, BTreeMap::new())
@@ -541,7 +543,9 @@ pub fn run_procedural_nursery_tree_sweep(
         });
     }
 
-    let happy_summary_label = if config.channel.is_subagent() {
+    let happy_summary_label = if config.self_check {
+        "Reference responses accepted %"
+    } else if config.channel.is_subagent() {
         "Fully Happy Parent Agent %"
     } else {
         "Fully Happy Colleague %"
