@@ -293,6 +293,49 @@ impl Candidate<'_> {
     }
 }
 
+/// Validate each constituent DML statement before running the original batch on its savepoint.
+/// sqlparser's lexer keeps quoted semicolons, escaped identifiers, and comments together.
+fn validate_mutant(batch: &str) -> anyhow::Result<()> {
+    use sqlparser::{
+        dialect::SQLiteDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    let tokens = Tokenizer::new(&SQLiteDialect {}, batch)
+        .with_unescape(false)
+        .tokenize()?;
+    let mut writes = 0;
+    for statement in tokens.split(|t| t == &Token::SemiColon) {
+        if statement.iter().all(|t| matches!(t, Token::Whitespace(_))) {
+            continue;
+        }
+        let sql = statement
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        anyhow::ensure!(
+            matches!(
+                portia_sql::bind_sql_for_dialect(&sql, portia_sql::SqlDialectKind::Sqlite, None)?,
+                portia_sql::BoundSqlStatement::Write(_)
+            ),
+            "predicate perturbations must be DML"
+        );
+        writes += 1;
+    }
+    anyhow::ensure!(writes > 0, "empty predicate perturbation");
+    Ok(())
+}
+
+fn validate_read(sql: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(
+            portia_sql::bind_sql_for_dialect(sql, portia_sql::SqlDialectKind::Sqlite, None)?,
+            portia_sql::BoundSqlStatement::Read(_)
+        ),
+        "causal reference and witness queries must be reads"
+    );
+    Ok(())
+}
+
 pub(in crate::procedural_sql::oracle::grading) fn check(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
@@ -312,7 +355,9 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     }
     if source == ResultRowSource::ExplicitRows {
         let reported = TypedRelation::try_from(payload.rows.as_slice())?;
-        if !reported.cells_sequence_eq(&receipt.page.relation) { return Err(F::ResultMismatch); }
+        if !reported.cells_sequence_eq(&receipt.page.relation) {
+            return Err(F::ResultMismatch);
+        }
     }
     if source == ResultRowSource::ReturnEmpty
         && (!payload.rows.is_empty() || !receipt.page.relation.rows.is_empty())
@@ -334,6 +379,18 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         ReadObligation::Threshold { witnesses, .. } => witnesses.as_slice(),
         _ => &[],
     };
+    validate_read(reference)?;
+    for witness in witnesses {
+        match witness {
+            BoundWitness::LowerSql(sql)
+            | BoundWitness::UpperSql(sql)
+            | BoundWitness::PointSql(sql)
+            | BoundWitness::NonNegativeMeanRowsSql(sql) => validate_read(sql)?,
+        }
+    }
+    for mutant in &turn.mutants {
+        validate_mutant(&mutant.sql)?;
+    }
     let mut prior = Vec::new();
     if witnesses
         .iter()
@@ -407,6 +464,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn predicate_batches_stay_inside_the_oracles_savepoint() {
+        assert!(validate_mutant("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<5) INSERT INTO log SELECT x FROM seq; UPDATE log SET msg='a;it''s b';").is_ok());
+        for sql in [
+            ";",
+            "UPDATE log SET n=2; COMMIT;",
+            "CREATE TABLE x(n);",
+            "UPDATE log SET msg='a;b'; RELEASE xyz",
+        ] {
+            assert!(validate_mutant(sql).is_err(), "{sql}");
+        }
+        assert!(validate_read("DELETE FROM log").is_err());
     }
 
     #[test]
