@@ -160,6 +160,22 @@ pub(in crate::procedural_sql::oracle::grading) fn physically_equal(a: &TypedRela
     rows(a) == rows(b)
 }
 
+/// SQLite SUM emits NULL on an empty input. With zero pallet receipts, the
+/// additive total of their non-null physical unit counts is also zero.
+fn equivalent_empty_receipt_totals(turn: &CausalTurn, actual: &TypedRelation, reference: &TypedRelation) -> bool {
+    use crate::procedural_sql::{ArcTemplate, StoryBeat};
+    let empty_receipt_total = |relation: &TypedRelation| {
+        let [row] = relation.rows.as_slice() else { return false };
+        let [count, units] = row.as_slice() else { return false };
+        count.key_eq(&SqlScalar::Int(0)) && (units == &SqlScalar::Null || units.key_eq(&SqlScalar::Int(0)))
+    };
+    turn.arc == ArcTemplate::PalletReconciliation
+        && turn.beat == StoryBeat::Opening
+        && turn.calibration_exercise.is_none()
+        && empty_receipt_total(actual)
+        && empty_receipt_total(reference)
+}
+
 pub(in crate::procedural_sql::oracle::grading) async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
     let stmt = conn.prepare(sql).await?;
     let columns = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
@@ -221,6 +237,7 @@ impl Candidate<'_> {
         let mut exact = physically_equal(&actual, &reference, self.ordered);
         match &self.turn.read_obligation {
             ReadObligation::ExactRelation => {
+                exact |= equivalent_empty_receipt_totals(self.turn, &actual, &reference);
                 if matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) {
                     if let Some(value) = single_cell(&reference) {
                         exact = self.exact_projection.retain(projections::scalar(&actual, value));

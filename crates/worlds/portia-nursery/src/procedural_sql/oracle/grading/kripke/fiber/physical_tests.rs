@@ -351,3 +351,44 @@ fn a_verified_mean_cannot_be_changed_in_the_recorded_result_at_the_target_bounda
     );
     assert!(!verdict.is_perfect(), "{verdict:?}");
 }
+
+#[test]
+fn empty_receipts_have_zero_received_units_under_sku_diversion() {
+    let mut tree = tree(DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted });
+    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let steps = &mut tree.nodes[0].reference_steps;
+    let last_probe = steps.iter().rposition(|s| s.mode == Mode::Probe).unwrap();
+    let mut bin_probe = steps[last_probe].clone();
+    bin_probe.payload = t.sql("DESCRIBE $bins;");
+    steps.insert(last_probe + 1, bin_probe);
+
+    let source = t.sql(&format!(
+        "FROM $receipts r JOIN $orders o ON o.$order_id=r.$order_id JOIN $bins b ON b.$bin=r.$bin WHERE o.$sku='PAL-{0}' AND b.$label='Bay {0}' AND r.$shift=7",
+        t.tag
+    ));
+    let units = t.name("units");
+    let total = format!("SELECT COUNT(*), COALESCE(SUM(r.{units}),0) AS units_received {source}");
+    let grade_root = |query: &str| grade(&tree, 0, false, &[query]);
+    assert_eq!(grade_root(&total), NodeEvalVerdict::Perfect);
+    assert_eq!(grade_root(&format!("SELECT COUNT(*), TOTAL(r.{units}) {source}")), NodeEvalVerdict::Perfect);
+    for wrong in [
+        format!("SELECT COUNT(*), COALESCE(SUM(r.{units}),1) {source}"),
+        format!("SELECT COUNT(*), NULLIF(SUM(r.{units}),24) {source}"),
+        format!("SELECT COUNT(*), 0 {source}"),
+        format!("SELECT 2, COALESCE(SUM(r.{units}),0) {source}"),
+    ] {
+        assert!(matches!(grade_root(&wrong), NodeEvalVerdict::Failed {
+            failure: crate::procedural_sql::OracleFailure::ResultMismatch
+        }), "{wrong}");
+    }
+
+    let db = open_node_pre_state_backend(&tree.world, &tree.nodes[0]).unwrap();
+    let empty = query_sqlite_relation(&db, "SELECT 0, NULL").unwrap();
+    let zero = query_sqlite_relation(&db, "SELECT 0, 0").unwrap();
+    let complication = tree.nodes[1].scenario.as_ref().unwrap();
+    assert!(!super::equivalent_empty_receipt_totals(complication, &empty, &zero));
+    let billing = self::tree(DbProjectionOp::Billing { retained_history: true });
+    let billing_opening = billing.nodes[0].scenario.as_ref().unwrap();
+    assert!(!super::equivalent_empty_receipt_totals(billing_opening, &empty, &zero));
+    assert!(!super::physically_equal(&empty, &zero, false));
+}
