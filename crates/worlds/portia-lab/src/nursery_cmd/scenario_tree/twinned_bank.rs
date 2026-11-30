@@ -384,11 +384,23 @@ mod tests {
         assert!(report
             .render_markdown_appendix()
             .contains("| Development | All | 3 / 3 | 1 / 1 |"));
+        use super::super::scoreboard::ArcFirstBreak;
+        let seed = selected.world.seed();
+        let arc = &dev.by_world_seed[&seed].first_break_by_arc[&selected.tree_id];
+        assert_eq!(arc.get(&2), Some(&ArcFirstBreak::PerfectThroughLeaf));
+        let mut gap = super::super::StructuralScores::default();
+        gap.record(selected, &report.episodes[0].nodes[1..]);
+        let gap = gap.operational.unwrap().development.unwrap();
+        assert_eq!(gap.by_world_seed[&seed].first_break_by_arc[&selected.tree_id][&2],
+            ArcFirstBreak::MissingRoom { node_id: 0, depth: 0 });
         let mut pending = report.episodes[0].nodes.clone();
         pending[1].verdict = NodeEvalVerdict::NeedsReview;
         let mut partial = super::super::StructuralScores::default();
         partial.record(selected, &pending);
         let partial = partial.operational.unwrap().development.unwrap();
+        assert_eq!(partial.by_world_seed[&seed].first_break_by_arc[&selected.tree_id][&2],
+            ArcFirstBreak::Observed { node_id: 1, depth: 1, verdict: NodeEvalVerdict::NeedsReview,
+                lineage: super::super::LineageContinuity::Unbroken });
         assert_eq!(
             (
                 partial.total.rooms.passed,

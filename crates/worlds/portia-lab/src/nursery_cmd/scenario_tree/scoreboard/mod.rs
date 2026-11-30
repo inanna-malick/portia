@@ -1,5 +1,5 @@
 //! Unbroken structural outcomes and coverage for the scheduled worlds.
-use super::ScenarioNodeReceipt;
+use super::{LineageContinuity, ScenarioNodeReceipt};
 use portia_nursery::procedural_sql::{
     ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalDisturbances, OperationalWorldPurpose,
     ScenarioBranchNode, ScenarioBranchTree, ScenarioControl, WarmFollowupKind, WorldPartition,
@@ -42,6 +42,48 @@ pub struct ClusteredWorld {
     pub rooms: CompletionScore,
     pub needs_review: usize,
     pub unbroken_passed_rooms: usize,
+    /// Matched trees can share a physical seed. Identify each path by its tree and leaf.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub first_break_by_arc: BTreeMap<String, BTreeMap<usize, ArcFirstBreak>>,
+}
+
+/// Earliest observed departure from a perfect, unbroken path. A skipped
+/// ancestor prevents attributing the first break to a later room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum ArcFirstBreak {
+    PerfectThroughLeaf,
+    MissingRoom { node_id: usize, depth: usize },
+    Observed {
+        node_id: usize,
+        depth: usize,
+        verdict: NodeEvalVerdict,
+        lineage: LineageContinuity,
+    },
+}
+
+impl ArcFirstBreak {
+    fn along<'a>(
+        nodes: impl IntoIterator<Item = &'a ScenarioBranchNode>,
+        receipts: &BTreeMap<usize, &ScenarioNodeReceipt>,
+    ) -> Self {
+        for node in nodes {
+            let node_id = node.node_id();
+            let depth = node.depth();
+            let Some(receipt) = receipts.get(&node_id) else {
+                return Self::MissingRoom { node_id, depth };
+            };
+            if !receipt.verdict.is_perfect() || !receipt.lineage.unbroken() {
+                return Self::Observed {
+                    node_id,
+                    depth,
+                    verdict: receipt.verdict.clone(),
+                    lineage: receipt.lineage,
+                };
+            }
+        }
+        Self::PerfectThroughLeaf
+    }
 }
 
 impl OperationalCounts {
@@ -78,6 +120,7 @@ impl PortfolioScores {
                 rooms: CompletionScore::default(),
                 needs_review: 0,
                 unbroken_passed_rooms: 0,
+                first_break_by_arc: BTreeMap::new(),
             });
         if !model.state.disturbances.is_empty() {
             world.disturbances.insert(model.state.disturbances);
@@ -95,6 +138,12 @@ impl PortfolioScores {
                 usize::from(matches!(receipt.verdict, NodeEvalVerdict::NeedsReview));
             world.unbroken_passed_rooms +=
                 usize::from(receipt.verdict.is_pass() && receipt.lineage.unbroken());
+        }
+        let by_node = receipts.iter().map(|r| (r.node_id, r)).collect();
+        let breaks = world.first_break_by_arc.entry(tree.tree_id.clone()).or_default();
+        for leaf in tree.nodes.iter().filter(|n| tree.children_of(Some(n.node_id())).is_empty()) {
+            let path = tree.lineage_to(leaf.node_id()).expect("validated operational tree");
+            breaks.insert(leaf.node_id(), ArcFirstBreak::along(path, &by_node));
         }
         // Matched calibration arms reuse a physical seed. Recompute from the
         // distinct worlds so a later arm can turn a complete pass into a fail.
