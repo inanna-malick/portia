@@ -99,8 +99,12 @@ pub fn render_operational_request(
         .canonical_spec
         .clone()
         .unwrap_or_else(|| node.user_prompt.clone());
-    if !ipc && lang == ScenarioLanguage::English {
-        user_prompt.clone_from(&canonical_spec);
+    if lang == ScenarioLanguage::English {
+        if let Some(variant) = governance::english_request(model, turn.beat) {
+            user_prompt = variant;
+        } else if !ipc {
+            user_prompt.clone_from(&canonical_spec);
+        }
     }
     if !ipc && flavor == OperationalPromptFlavor::ShiftHandoff {
         let opener = say!(lang; "One last thing before I hand over.", "交班前我再确认一件事。", "Antes de pasar el relevo, me queda una cosa.", "引き継ぎ前にもう一点お願いします。", "Перед сдачей смены ещё один вопрос.", "Vor der Übergabe hätte ich noch eine Bitte.", "Avant de passer le relais, encore une chose.", "Sebelum serah terima, ada satu hal lagi.");

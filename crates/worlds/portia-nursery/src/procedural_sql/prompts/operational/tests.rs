@@ -385,3 +385,36 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
         }
     }
 }
+
+#[test]
+fn standard_governance_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
+    use crate::procedural_sql::{build_three_act_eval_portfolio, WriteApprovalPolicy};
+    use std::collections::BTreeMap;
+    let bank = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
+    assert_eq!(bank.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 216);
+    let mut surfaces = BTreeMap::<_, BTreeSet<String>>::new();
+    let mut revisions = BTreeSet::new();
+    for tree in bank {
+        let family = match tree.world.operational().unwrap().state.projection {
+            DbProjectionOp::Rollup { .. } => "rollup",
+            DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => "workspace",
+            _ => continue,
+        };
+        for node in &tree.nodes {
+            for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+                let prompt = render_operational_request(&tree.world, node, channel, ScenarioLanguage::English, OperationalPromptFlavor::Plain).unwrap();
+                assert_eq!(Some(&prompt.canonical_spec), node.canonical_spec.as_ref());
+                let normalized = prompt.user_prompt.chars().filter(|c| !c.is_ascii_digit()).collect();
+                surfaces.entry((family, node.scenario.as_ref().unwrap().beat, channel.is_subagent())).or_default().insert(normalized);
+            }
+            if let WriteApprovalPolicy::Revise { operator_note, .. } = &node.operator_policy {
+                revisions.insert(operator_note.clone());
+            }
+        }
+    }
+    assert_eq!(surfaces.len(), 12);
+    for (case, variants) in surfaces {
+        assert!(variants.len() >= 2, "{case:?} reused a single request");
+    }
+    assert!(revisions.len() >= 2);
+}

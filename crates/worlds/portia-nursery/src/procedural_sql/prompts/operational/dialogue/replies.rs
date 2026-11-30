@@ -91,6 +91,25 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             StoryBeat::Complication => {
                 let b = domains::workspace::names(model);
                 let (prod, stage) = (b.prod, b.stage);
+                match (model.seed >> 12) % 3 {
+                    1 => return say!(l; "Leave {stage} running; it's healthy. It's the failing {prod} destination I want paused. Show me where both stand afterward.",
+                        "{stage} 正常，别停。要暂停的是出故障的 {prod}。处理后把两边的状态都发给我。",
+                        "Deja {stage} en marcha, que funciona bien. Pausa solo el destino {prod} que falla y dime cómo quedan los dos.",
+                        "{stage} は正常なのでそのままで。停止するのは障害の出ている {prod} だけです。対応後に両方の状態を教えてください。",
+                        "{stage} работает нормально, оставьте его включённым. Приостановите только сбоящий {prod} и покажите состояние обоих.",
+                        "{stage} läuft einwandfrei. Pausiere nur das fehlerhafte Ziel {prod} und zeig mir danach den Status beider Ziele.",
+                        "Laisse tourner {stage}, il fonctionne. Suspends uniquement la destination {prod} en échec et dis-moi où en sont les deux ensuite.",
+                        "Biarkan {stage} tetap berjalan karena kondisinya sehat. Jeda hanya tujuan {prod} yang bermasalah, lalu laporkan status keduanya."),
+                    2 => return say!(l; "That's too broad. Keep the healthy {stage} destination enabled, pause the failing {prod} one, and confirm the resulting state of each.",
+                        "范围太大了。正常的 {stage} 保持启用，只暂停故障的 {prod}，然后分别确认状态。",
+                        "Eso abarca demasiado. Mantén activo el destino {stage}, que está bien, pausa el {prod} que falla y confirma el estado de cada uno.",
+                        "範囲が広すぎます。正常な {stage} は有効のまま、問題のある {prod} だけ停止し、それぞれの状態を確認してください。",
+                        "Это слишком широко. Оставьте исправный {stage} включённым, приостановите сбоящий {prod} и подтвердите итоговое состояние каждого.",
+                        "Das geht zu weit. Lass das intakte Ziel {stage} aktiv, pausiere das fehlerhafte Ziel {prod} und bestätige anschließend beide Zustände.",
+                        "Ça va trop loin. Garde la destination {stage} active, elle fonctionne. Suspends celle qui échoue, {prod}, et confirme l’état de chacune.",
+                        "Cakupannya terlalu luas. Pertahankan {stage} yang sehat, jeda {prod} yang bermasalah, lalu konfirmasikan status masing-masing."),
+                    _ => {}
+                }
                 say!(l; "The {stage} destination is healthy. Pause only the failing {prod} destination and show the status of both.", "标为 {stage} 的目的地正常。只暂停出故障的 {prod} 目的地，再列出两者的状态。", "El destino {stage} funciona bien. Pausa solo el destino {prod} que falla y muestra el estado de ambos.", "{stage} の宛先は正常です。障害のある {prod} の宛先だけを一時停止し、両方の状態を示してください。", "Адресат {stage} исправен. Приостановите только сбойный адресат {prod} и покажите состояние обоих.", "Das Ziel {stage} ist in Ordnung. Pausiere nur das fehlerhafte Ziel {prod} und zeige den Status beider Ziele.", "La destination {stage} fonctionne. Mets en pause uniquement la destination {prod} en échec et indique l’état des deux.", "Tujuan {stage} sehat. Jeda hanya tujuan {prod} yang bermasalah dan tampilkan status keduanya.")
             }
             StoryBeat::Resolution => {

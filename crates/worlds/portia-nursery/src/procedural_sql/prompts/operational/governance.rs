@@ -116,3 +116,38 @@ pub(super) fn workspace(
         }
     }
 }
+
+/// The same case keeps its wording across channels, repeat renders and physical counterfactuals.
+pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
+    let edition = ((model.seed ^ (model.seed >> 32)) >> 8) % 3;
+    if edition == 0 {
+        return None;
+    }
+    match model.state.projection {
+        DbProjectionOp::Rollup { .. } => {
+            let b = domains::rollup::names(model);
+            let (noun, group) = (b.noun, b.category);
+            Some(match (beat, edition) {
+                (StoryBeat::Opening, 1) => format!("I'm closing out October 2026 for Los Angeles. How long did {noun} take on average, in minutes, for each {group}? Count a confirmed delivery once even if retried. Leave out voids, cancellations and deliveries already marked as tests."),
+                (StoryBeat::Opening, _) => format!("Could you break down October 2026 by {group} for me? Use Los Angeles dates and report the mean time in minutes for {noun}. Include each confirmed delivery once, skipping anything voided, cancelled or already flagged as a test."),
+                (StoryBeat::Complication, 1) => format!("Let's look behind the highest average. In that {group}, which deliveries from test sources made it into the report? For each one I need the source and how many minutes delivery took."),
+                (StoryBeat::Complication, _) => format!("Take the slowest {group} in the breakdown you just gave me. Can you trace the test-source deliveries that still count toward its mean? List each delivery with its source and latency in minutes."),
+                (StoryBeat::Resolution, 1) => format!("Mark those deliveries as tests, just the ones you traced on the slowest {group}. What does the October breakdown of mean latency by {group} look like after that correction?"),
+                (StoryBeat::Resolution, _) => format!("Please correct the test flags for the test-source deliveries we just identified on the slowest {group}. Leave the rest alone and rerun the October averages for every {group}."),
+            })
+        }
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
+            let b = domains::workspace::names(model);
+            let (name, endpoint, customer) = (b.name, b.endpoint, b.customer);
+            Some(match (beat, edition) {
+                (StoryBeat::Opening, 1) => format!("Before we move {name}, can you reconcile its seats for me? Put the cached total alongside the count of seats still assigned, and include the old callback address."),
+                (StoryBeat::Opening, _) => format!("I'm checking the cutover details for {name}. Where did callbacks go before the migration? Alongside that address, show the cached seat total and a fresh count of seats that haven't been revoked."),
+                (StoryBeat::Complication, 1) => format!("The cutover is done. Please pause every {endpoint} that's still active for this {customer}. Which destinations are enabled after the change?"),
+                (StoryBeat::Complication, _) => format!("We've finished moving this {customer}. Pause its remaining active {endpoint}s, then give me the list of destinations still enabled."),
+                (StoryBeat::Resolution, 1) => format!("Can we retire that {customer} effective November 2? Go ahead if there is no positive unpaid balance. Otherwise keep it open and show each blocking bill with its balance in cents."),
+                (StoryBeat::Resolution, _) => format!("Set the retirement date for that {customer} to November 2 if the balances allow it. If any unpaid bill still has a positive balance, hold off and list each blocking bill and its remaining cents."),
+            })
+        }
+        _ => None,
+    }
+}
