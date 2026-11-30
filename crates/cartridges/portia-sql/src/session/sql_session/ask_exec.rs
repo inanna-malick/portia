@@ -78,14 +78,17 @@ impl LiveSqlSessionDriver {
                     self.task.write_confirm,
                 );
             }
-            SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
-                self.task.ask_latch.record_clarification();
+            SessionInterruptReply::ClarifyAnswer(ref text) | SessionInterruptReply::PartialClarification(ref text)
+                if !text.trim().is_empty() => {
+                if matches!(reply, SessionInterruptReply::ClarifyAnswer(_)) {
+                    self.task.ask_latch.record_clarification();
+                }
                 self.task.observations.reset_read_saturation();
                 (
                     text.clone(),
                     "CLARIFIED",
                     AskUserReply::Clarification {
-                        clarification: text,
+                        clarification: text.clone(),
                     },
                 )
             }
@@ -98,7 +101,7 @@ impl LiveSqlSessionDriver {
                     AskUserReply::PrematureNudge { message: text },
                 )
             }
-            SessionInterruptReply::ClarifyAnswer(_)
+            SessionInterruptReply::ClarifyAnswer(_) | SessionInterruptReply::PartialClarification(_)
             | SessionInterruptReply::PrematureAskNudge(_)
             | SessionInterruptReply::ApproveWrite
             | SessionInterruptReply::VetoWrite
