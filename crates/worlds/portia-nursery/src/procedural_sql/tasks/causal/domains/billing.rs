@@ -61,7 +61,7 @@ pub(super) fn node(
         }
     };
     if let Some([journal, ..]) = postings {
-        request.push_str(" Use posted statements only, counting each non-void statement once.");
+        request.push_str(" Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.");
         if resolution != ResolutionLocus::EvidenceStraddlesTarget {
             if let NodeOracleSpec::ReadQuery { required_tables, .. } = &mut oracle {
                 required_tables.push(journal.to_owned());
