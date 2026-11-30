@@ -9,9 +9,9 @@ use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
     DispatchFrontier, ObservationFork, WorldPartition,
-    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
+    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat,
 };
-use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
+use crate::procedural_sql::tasks::{build_probe_steps, h_step};
 
 pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
@@ -225,17 +225,4 @@ pub fn calibration_observation_pair(
 
 pub fn operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> ScenarioBranchTree {
     try_operational_tree(world, channel, episode_index).expect("seeded operational story must have a valid SQLite reference")
-}
-
-pub(crate) fn operational_plan(world: &ProceduralSqlWorld, beat: StoryBeat, session: &SessionEnvelope, entering: &NodeWorldState) -> SynthesizedNodePlan {
-    let depth = beat as usize;
-    let coord = BranchNodeCoord { node_id: depth, depth, parent_node_id: depth.checked_sub(1), branch_slot: 0 };
-    let node = make_node(world, beat, coord, session, entering).expect("operational intent must lower to real SQL");
-    SynthesizedNodePlan {
-        task_kind: node.task_kind, english_opening: node.english_opening, subagent_brief_style: node.subagent_brief_style,
-        user_prompt: node.user_prompt, canonical_spec: node.canonical_spec, prompt_contract: node.prompt_contract,
-        colleague_interrupt: node.colleague_interrupt, ask_reply: node.ask_reply, operator_policy: node.operator_policy,
-        oracle: node.oracle, reference_steps: node.reference_steps, flawed_sql_candidates: node.flawed_sql_candidates,
-        post_state: node.transition.exiting,
-    }
 }

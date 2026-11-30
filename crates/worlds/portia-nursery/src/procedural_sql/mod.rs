@@ -1,16 +1,11 @@
-//! Unified procedural SQL world, partitioned lexicon (`CalibrationTrain` $\perp$ `HeldOutEval`),
-//! 3-Act Roguelite Curriculum deck (`SchemaArchetype`, `NurseryAct`, `PersonaCard`, `ModifierCard`),
-//! `RogueliteStressVector` + `IdentifierSwarm` + `OpaqueGibberish` + `BiasedScaleBand` axes,
-//! counterfactual + `SELECT *` + $O(b^d)$ branching scenario-tree generator, and shadow-SQLite
-//! reference oracle (`portia_nursery::procedural_sql`).
+//! Operational SQLite story generation, localized requests, reference trajectories, and grading.
+//! Classic schemas can be decoded and materialized to inspect previously recorded banks.
 
 pub mod lexicon;
 pub mod oracle;
 pub mod prompt_contract;
 pub mod prompts;
-pub mod roguelite_deck;
 pub mod schema;
-pub mod task_sql;
 pub mod tasks;
 pub mod tree;
 
@@ -45,22 +40,12 @@ pub use prompts::{
     validate_terminal_prose_contract, validate_terminal_prose_wire_safety, AbstainReason,
     EnglishPromptOpening, SubagentBriefStyle,
 };
-pub use roguelite_deck::{
-    arb_act_eval_tree, arb_act_eval_tree_on_world, arb_actor_traits_for_session,
-    arb_encounter_forest_for_world,
-    arb_encounter_rose_tree, arb_encounter_session, arb_encounter_session_for_channel,
-    arb_eval_encounter, arb_eval_language,
-    arb_floor_relics_for_act, arb_floor_relics_for_topology,
-    arb_nursery_act, arb_persona_card,
-    arb_schema_archetype, arb_session_envelope, arb_turn_hazards,
-    arb_world_spec_for_act, arb_world_spec_for_band, arb_xhard_flavor, draw_strategy,
-    eval_archetype_base_offsets, roll_actor_traits, roll_turn_hazards,
-    sample_schema_archetype, seeded_test_runner, stratified_archetype_schedule,
-    stratified_calibration_act_schedule, world_spec_for_act, ActorChannelCard, DiagnosticReadStyle,
-    EncounterSessionSpec, EvalDifficultyTier, EvalEncounterSpec, FloorRelic, ModifierCard,
-    NurseryAct, PersonaCard, SchemaArchetype, SchemaVisibility, SessionAccessMode, SessionEnvelope,
-    TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
-};
+pub use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
+pub use tasks::{ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard,
+    SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, UserActorProfile};
+pub use tree::{arb_nursery_act, arb_schema_archetype, arb_xhard_flavor, EvalDifficultyTier,
+    NurseryAct, SchemaArchetype, XHardFlavor};
+pub use schema::{arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
 pub use schema::{
     qi, sql_ident, sql_str, AuditTrailSchema, ChildTableSchema, DistractorTableSchema,
     JunctionLink, JunctionSchema, MidLedgerId, MidStatus, NullableRealColumns, PkStorageKind,
@@ -71,21 +56,19 @@ pub use schema::{
     MAX_PROCEDURAL_HAYSTACK_ROWS, MAX_PROCEDURAL_TABLES, MIN_PROCEDURAL_COLUMNS,
     MIN_PROCEDURAL_TABLES,
 };
-pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
-    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind,
+    AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind,
     ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape,
     ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind, StepDriverEffect, StepHarvestRole,
-    SynthesizedNodePlan, VetoedDeleteSpec, WarmFollowupKind, WriteApprovalPolicy,
+    VetoedDeleteSpec, WarmFollowupKind, WriteApprovalPolicy,
 };
 pub use tree::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
-    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
     build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
-    calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
+    calibration_corpus_for_channel,
     BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
     DEFAULT_CALIBRATION_V2_WORLD_COUNT,
 };
