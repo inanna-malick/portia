@@ -43,17 +43,16 @@ from mech_interp.workbench.ribbon import (
 
 from .diagnostics_and_rails import (
     _sync_manifest_guard_header, assess_rails, calibration_audit, freeze_plan,
-    render_v5_card, v5_shadow, v5_silence,
+    render_v5_card, v5_shadow, v5_silence, verify_published_router,
 )
-from .machine1_deltanet_eyelid import Machine1ReplayError, compile_machine1_cgs2_and_cardinality_organ, encode_probe_wire, recapture_machine1_grazing
+from .machine1_deltanet_eyelid import compile_machine1_cgs2_and_cardinality_organ, recapture_machine1_grazing
+from .operational_replay import load_operational_tapes
 from .machine2_nope_join_bus import compile_machine2_nope_relational_join_bus
 from .wire_templates import (
-    POST_THINK_WIRE_STYLE,
     PRE_THINK_WIRE_STYLE,
     resolve_qwen_wire_style,
     result_contract,
     result_rows,
-    router_turn_open_prefill,
 )
 
 
@@ -172,7 +171,7 @@ def _report_values(value):
 def _report_replay_failure(out, rung, provenance):
     try:
         yield
-    except Machine1ReplayError as error:
+    except (ValueError, RuntimeError) as error:
         message = f'{rung}: {error}'
         summary = out / 'xray_summary.json'
         write_json(summary, dict(rails=dict(status='failed', failures=[message]), provenance=provenance))
@@ -231,7 +230,6 @@ def _compile_rungs(args, rungs):
     if meta['model_family'] != model_id or not meta.get('_opened_sidecar_bytes_sha256'):
         raise ValueError(f'expected {model_id} capture with verified safetensors')
     wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
-    style_kw = {'wire_style': wire_style} if wire_style != PRE_THINK_WIRE_STYLE else {}
     layer = int(meta['obligations'][0]['layer'])
     x = tensors[f'activations.{layer}']
     traj_ids = meta['row_trajectory_ids']
@@ -263,12 +261,19 @@ def _compile_rungs(args, rungs):
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     print(f"[{args.tag}] {args.plan_source} plan {plan_path}; RETURN fork {fork['fork_token_offset']}; "
           f"Abstain {abstain['promote_token_id']} = {starter_audit[abstain['name']]['decoded_starter']!r}", flush=True)
-    ids, _ = encode_probe_wire(tokenizer, '<|im_start|>user\nInspect schema.<|im_end|>\n' + router_turn_open_prefill(wire_style, cold=True),
-                               wire_style=wire_style, fixture='v5 guard')
+    tapes = load_operational_tapes(meta, tokenizer)
+    fit_tapes = tuple(tape for tape in tapes if tape.world_id in fit)
+    guard_tapes = tuple(tape for tape in tapes if tape.world_id in guard)
+    if not fit_tapes or not guard_tapes:
+        raise ValueError('operational replay requires warranted tapes on both world folds')
+    probe = min(fit_tapes, key=lambda tape: (tape.cursor('router'), tape.fixture))
+    ids = list(probe.ids[:probe.cursor('router') + 1])
     baseline = {'banks': {}} if args.conic_cartridge.lower() in ('none', 'stock') else json.loads(Path(args.conic_cartridge).read_text())
     baseline_diag = evaluate_existing_cartridge_on_split(baseline, meta, x, traj_ids, guard, tensors=tensors, model=model)
-    provenance = dict(model=model_id, checkpoint_path=str(resolved_path), capture=str(args.captures),
-                      wire_style=wire_style,
+    provenance = dict(model=model_id, checkpoint_path=str(resolved_path), checkpoint_revision=meta['checkpoint_revision'], capture=str(args.captures),
+                      wire_style=wire_style, replay_tapes=len(tapes),
+                      recorded_model_thoughts=sum(t.decision['post_think'] is not None and
+                                                  t.decision['post_think'].get('model_emission') is not None for t in tapes),
                       capture_sha256=meta['_opened_capture_bytes_sha256'],
                       sidecar_sha256=meta['_opened_sidecar_bytes_sha256'], plan_path=str(plan_path), plan_source=args.plan_source,
                       sidecar_declared_sha256=(meta.get('activations_safetensors_sha256') or meta.get('sidecar_bytes_sha256')
@@ -277,7 +282,7 @@ def _compile_rungs(args, rungs):
                       fit_world_ids=sorted(fit), guard_world_ids=sorted(guard), pair_weight=args.pair_weight,
                       baseline=args.conic_cartridge, scale_tier=plan['scale_tier'], plan_starters=starter_audit)
     write_json(args.out_root / f'input_audit_{args.tag}.json', provenance)
-    synthetic = {}
+    replay_rows = {}
     machines = {}
     cv_diags = []
     for stage, rung in enumerate(rungs):
@@ -289,15 +294,15 @@ def _compile_rungs(args, rungs):
                            oracle_fit=oracle_fit,
                            model=model, tokenizer=tokenizer, circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
-            core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
+            core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard,
+                                                           retain_guard_inputs=bool(stage), **options)
             cv_diags.append(core_cv['diagnostics'])
-            full = compile_fisher_cartridge_from_captures(args.captures, retain_guard_inputs=bool(stage), **options)
-            manifest = full['manifest']
+            manifest = core_cv['manifest']
             if stage:
                 with _report_replay_failure(out, rung, provenance):
                     ml, obs, recv, eye, metrics = compile_machine1_cgs2_and_cardinality_organ(
                         meta, tensors, manifest, target_layer=plan['target_layer'], model=model, tokenizer=tokenizer,
-                        guard_rows=synthetic, **style_kw)
+                        guard_rows=replay_rows, tapes=fit_tapes)
                 obs = add_machine_entries(manifest, 'Prefill:ToolObs', ml, obs)
                 recv = add_machine_entries(manifest, 'OrientTrunk', ml, recv)
                 eye = add_machine_entries(manifest, 'OrientTrunk', layer, eye)
@@ -305,43 +310,44 @@ def _compile_rungs(args, rungs):
             render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
                 out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
         else:
-            ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
-                target_layer=plan['target_layer'], model=model, tokenizer=tokenizer, guard_rows=synthetic, **style_kw)
+            with _report_replay_failure(out, rung, provenance):
+                ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,
+                    target_layer=plan['target_layer'], model=model, guard_rows=replay_rows, tapes=tapes)
             add_machine_entries(manifest, 'Prefill:ToolObs', ml, join_obs)
             add_machine_entries(manifest, 'ModePayload:Read', ml, read)
             machines['machine2'] = metrics
-        deployed_guard = (_sync_manifest_guard_header(manifest, {**synthetic, **tensors}, model, ids, full['guard_inputs'])
-                          if stage else full['bf16_guard_receipt'])
+        deployed_guard = (_sync_manifest_guard_header(manifest, {**replay_rows, **tensors}, model, ids, core_cv['guard_inputs'])
+                          if stage else core_cv['bf16_guard_receipt'])
         if stage:
             with _report_replay_failure(out, rung, provenance):
                 machines['machine1'].update(recapture_machine1_grazing(model, tokenizer, manifest,
-                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads'], **style_kw))
-        diag_manifest = manifest if stage else core_cv['manifest']
-        cf = compute_ribbon_crossfire_and_tail_margins(diag_manifest, meta, tensors, traj_ids, guard, model=model)
+                                            machines['machine1']['upstream_layer'], obs, recv, eye, machines['machine1']['mem_heads'],
+                                            tapes=guard_tapes, verified_pairs=meta['sibling_pairs']['records']))
+        cf = compute_ribbon_crossfire_and_tail_margins(manifest, meta, tensors, traj_ids, guard, model=model)
         sil = v5_silence(manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
-        shd = v5_shadow(model, tokenizer, manifest, fork, abstain, **style_kw)
+        shd = v5_shadow(model, tokenizer, manifest, fork, abstain, tapes=guard_tapes)
         render_v5_card(sil, shd, out / 'fig6_payload_cursor_shadowing_and_interior_silence.png')
         legacy_control = stage == 0 and args.include_legacy_json_controls
         if legacy_control:
             legacy = out / 'legacy_json_control'; legacy.mkdir(exist_ok=True)
             dn = run_repeated_turn_deltanet_and_gqa_xray(model, tokenizer, manifest, legacy, target_layer=layer)
             render_ribbon_crossfire_and_post_router_gqa_card(cf, dn, legacy / 'fig5_ribbon_crossfire_and_post_router_gqa.png')
-        coaxial = full['coaxial_l15_metrics']
+        coaxial = core_cv['coaxial_l15_metrics']
         rails = assess_rails(manifest, deployed_guard, coaxial, sil, machines, plan=plan,
                              obligations=meta['obligations'], core_cv=cv_diags[-1])
+        verify_published_router(rails, model, manifest, plan, meta['obligations'], guard_tapes,
+                                row_worlds=traj_ids, decisions=meta['oracle_decisions'])
         receipt = dict(rails=rails, **machines, provenance=provenance, crossfire=cf, silence=sil, shadowing=shd,
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
-                       sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening'],
-                                                   full_corpus=full['sibling_pair_whitening']),
-                       **({'oracle_fit_support': {'cv': core_cv['oracle_fit_support'], 'full': full['oracle_fit_support']}}
+                       sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening']),
+                       **({'oracle_fit_support': {'cv': core_cv['oracle_fit_support']}}
                           if 'oracle_fit_support' in core_cv else {}),
-                       supplemental_guard_layers=sorted(set(synthetic) - set(tensors)),
-                       diagnostics_scope=dict(silence='odd worlds, published full-fit weights (not CV)',
-                                              crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),
+                       supplemental_guard_layers=sorted(set(replay_rows) - set(tensors)),
+                       diagnostics_scope=dict(silence='odd worlds, even-fit weights',
+                                              crossfire='odd worlds, even-fit weights'),
                        legacy_json_control_rendered=legacy_control,
                        limitations=['No upstream min-eyelid cosine metric; not a measured zero.',
-                                    'Machine-1 retention is a calibration replay measurement, not a guarantee on arbitrary inputs.',
-                                    'Machine grazing counts use synthetic calibration wires, not held-out worlds.'])
+                                    'Machine-1 retention covers measured native calibration prefixes.'])
         write_json(out / 'xray_summary.json', _report_values(receipt))
         if rails['failures']:
             raise RuntimeError(f"{rung}: {rails['failures']} (see {out}/xray_summary.json)")
