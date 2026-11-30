@@ -18,7 +18,7 @@ use portia_runtime::{
     is_unpatched_base_or_stock_sentinel, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
 };
 use portia_worlds_extra::category::{
-    CategoryGrader, CategoryPartition, ModelObservation, ObservedStopReason,
+    CategoryGrader, CategoryPartition, GenerationTokenBudget, ModelObservation, ObservedStopReason,
     StandardCategoryGrader, ToolCreditPolicy, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID,
     QWEN3_IM_START_TOKEN_ID,
 };
@@ -111,7 +111,7 @@ impl LiveQwenEpochExecutor {
         );
         let resolved_family = resolve_model_family(model, explicit_model_family)?;
         let model_family = resolved_family
-            .clone()
+            .map(String::from)
             .or_else(|| explicit_model_family.map(|s| s.trim().to_string()))
             .unwrap_or_else(|| model.trim().to_string());
         let has_mux = register_mux.is_some();
@@ -347,14 +347,10 @@ impl LiveQwenEpochExecutor {
             other => bail!("expected GeneratedRawTokens response, got {other:?}"),
         };
         let raw_stop_reason = reply.stop_reason;
-        let stop_tag = serde_json::to_value(raw_stop_reason)?
-            .as_str()
-            .unwrap_or("other_stop_token")
-            .to_string();
         let stop_reason = ObservedStopReason::from_qwen_worker_stop(
-            &stop_tag,
-            reply.raw_stop_token_id,
-            max_new_tokens as u32,
+            raw_stop_reason,
+            reply.raw_stop_token_id.map(portia_core::TokenId::new),
+            GenerationTokenBudget(max_new_tokens),
         );
         let side_tokens = TwinSideTokenIds {
             prompt_token_ids: captured_prompt_token_ids,

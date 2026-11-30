@@ -33,7 +33,7 @@ for line in sys.stdin:
     print(json.dumps(reply), flush=True)
 "#).unwrap();
     let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 {:?}", script.path())).unwrap();
-    worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".into());
+    worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
     let mut kv_has_tool_obs = false;
     for (reset, plan) in [(true, "\n"), (false, "Check inventory.")] {
         let receipt = run_synth_user_epistemic_episode(

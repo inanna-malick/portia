@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use crate::schema::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
-use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema};
+use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableRowCount, TableSchema};
 use sqlx::{Row, SqlitePool};
 
 use crate::backend::SqlDialectKind;
@@ -314,15 +314,20 @@ pub(super) async fn discover_sqlite_schemas(
         let without_rowid = without_rowid_lower.contains(&name.to_ascii_lowercase());
         let cols = materialize_base_columns(raw_cols, without_rowid);
 
-        let cnt: i64 = if include_counts {
+        let row_count = if include_counts {
+            const EXACT_COUNT_LIMIT: u32 = 100_000;
             let q = SqlDialectKind::Sqlite.quote_ident(name);
-            sqlx::query_scalar(&format!(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM {q} LIMIT 100000)"
-            ))
-            .fetch_one(pool)
-            .await?
+            let count: u32 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM (SELECT 1 FROM {q} LIMIT ?)"))
+                .bind(EXACT_COUNT_LIMIT + 1)
+                .fetch_one(pool)
+                .await?;
+            if count > EXACT_COUNT_LIMIT {
+                TableRowCount::AtLeast(u64::from(EXACT_COUNT_LIMIT))
+            } else {
+                TableRowCount::Exact(u64::from(count))
+            }
         } else {
-            0
+            TableRowCount::Unknown
         };
 
         let checks = ddl_opt
@@ -340,7 +345,7 @@ pub(super) async fn discover_sqlite_schemas(
             name.clone(),
             TableSchema::new(name.clone(), cols)
                 .with_relation_kind(RelationKind::BaseTable)
-                .with_row_count(cnt.max(0) as usize)
+                .with_row_count(row_count)
                 .with_check_constraints(checks)
                 .with_unique_constraints(uniques)
                 .with_triggers(triggers),

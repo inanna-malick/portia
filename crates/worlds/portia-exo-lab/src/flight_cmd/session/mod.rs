@@ -5,7 +5,7 @@
 use super::breakpoints::{evaluate_turn_breakpoint, FlightPauseReason};
 use crate::gym_cmd::{
     write_episode_anchors_parquet, DeepSweTaskSpec, ExoEpisodeRow, GymError, GymTraceDeck,
-    SweepLeaseId, DEFAULT_VAULT_SPLIT_SEED,
+    RecordedVcsCoordinate, SweepLeaseId, DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use portia_core::coords::{ContainerId, GitCommitSha, GlobalStep, JjOpId};
@@ -214,9 +214,12 @@ pub struct FlightTurnCheckpoint {
     pub actor_id: String,
     pub role_stance: ExoRoleStance,
     pub channel: ExoChannel,
-    pub pre_turn_jj_op_id: JjOpId,
-    pub post_turn_jj_op_id: JjOpId,
-    pub post_turn_jj_commit_id: GitCommitSha,
+    #[serde(default)]
+    pub pre_turn_jj_op_id: RecordedVcsCoordinate<JjOpId>,
+    #[serde(default)]
+    pub post_turn_jj_op_id: RecordedVcsCoordinate<JjOpId>,
+    #[serde(default)]
+    pub post_turn_jj_commit_id: RecordedVcsCoordinate<GitCommitSha>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_turn_snapshot_id: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,7 +236,8 @@ pub struct FlightBranchRecord {
     pub branch_id: String,
     #[serde(alias = "forked_at_step")]
     pub forked_at_turn: GlobalStep,
-    pub restored_jj_op_id: JjOpId,
+    #[serde(default)]
+    pub restored_jj_op_id: RecordedVcsCoordinate<JjOpId>,
     pub child_kv_slot: String,
     pub branch_run_dir: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,10 +336,46 @@ impl FlightSessionState {
         WorkerEndpointSpec::try_from_cli(self.worker_url.as_deref(), self.worker_cmd.as_deref())
     }
 
+    pub(crate) fn pre_turn_coordinate(
+        &self,
+        rec: &ActorTurnStreamRecord,
+    ) -> RecordedVcsCoordinate<JjOpId> {
+        if rec.pre_turn_jj_op_id.is_empty() {
+            if let Some(checkpoint) = self.turn_checkpoints.iter().find(|c| {
+                c.global_step.get() == rec.global_step
+                    && c.turn_id == rec.turn_id
+                    && c.actor_id == rec.actor_id.as_str()
+            }) {
+                return checkpoint.pre_turn_jj_op_id.clone();
+            }
+        }
+        RecordedVcsCoordinate::from_raw(&rec.pre_turn_jj_op_id)
+    }
+
     pub fn load(run_dir: &Path) -> Result<Self, GymError> {
         let path = Self::state_json_path(run_dir);
         let raw = std::fs::read_to_string(&path)?;
         let mut parsed: Self = serde_json::from_str(&raw)?;
+        let records: BTreeMap<_, _> = parsed
+            .turn_records
+            .iter()
+            .map(|r| (r.global_step, r))
+            .collect();
+        for checkpoint in &mut parsed.turn_checkpoints {
+            if let Some(r) = records.get(&checkpoint.global_step.get()) {
+                if r.actor_id.as_str() == checkpoint.actor_id && r.turn_id == checkpoint.turn_id {
+                    checkpoint
+                        .pre_turn_jj_op_id
+                        .recover_from_trace(&r.pre_turn_jj_op_id);
+                    checkpoint
+                        .post_turn_jj_op_id
+                        .recover_from_trace(&r.jj_op_id);
+                    checkpoint
+                        .post_turn_jj_commit_id
+                        .recover_from_trace(&r.jj_commit_id);
+                }
+            }
+        }
         parsed.run_dir = run_dir.to_path_buf();
         Ok(parsed)
     }

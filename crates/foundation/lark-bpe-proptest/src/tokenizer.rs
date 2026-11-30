@@ -176,10 +176,15 @@ impl TokenizerHarness {
     /// Padding and truncation are disabled so verification sees the complete input.
     pub fn from_hf_tokenizer_json(path: &Path) -> Result<Self, GrammarHarnessError> {
         let bytes = std::fs::read(path).map_err(init_error)?;
-        let mut json: Value = serde_json::from_slice(&bytes).map_err(init_error)?;
+        Self::from_hf_tokenizer_json_bytes(&bytes)
+    }
+
+    /// Build the grammar tokenizer from the same checkpoint bytes used by a caller's BPE encoder.
+    pub fn from_hf_tokenizer_json_bytes(bytes: &[u8]) -> Result<Self, GrammarHarnessError> {
+        let mut json: Value = serde_json::from_slice(bytes).map_err(init_error)?;
         let normalized_bytes = normalize_inkling_reserved_special_tokens(&mut json);
         let is_inkling_synthetic_eos = normalized_bytes.is_some();
-        let effective_bytes = normalized_bytes.as_deref().unwrap_or(&bytes);
+        let effective_bytes = normalized_bytes.as_deref().unwrap_or(bytes);
         let eos = identified_eos(&json)?;
         initialize(|| {
             let mut tokenizer =

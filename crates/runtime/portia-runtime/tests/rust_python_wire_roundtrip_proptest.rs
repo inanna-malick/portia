@@ -2281,9 +2281,13 @@ class RespInactiveSlotsPaged(StrictBase):
 class RespError(StrictBase):
     status: Literal["error"]
     message: StrictStr
+    error_kind: Literal["request_error", "worker_poisoned", "other"] | None = None
 
     def to_wire(self) -> dict[str, Any]:
-        return {"status": "error", "message": str(self.message)}
+        out = {"status": "error", "message": str(self.message)}
+        if self.error_kind is not None:
+            out["error_kind"] = self.error_kind
+        return out
 
 
 class RespUnknownOp(StrictBase):
@@ -3369,8 +3373,8 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
     (
         (
             arb_trimmed_slot(),
-            prop::option::of(Just("thinkingmachines/Inkling-2-Mini".to_string())),
-            prop::option::of(Just("thinkingmachines/Inkling-2-Mini".to_string())),
+            prop::option::of(Just(portia_core::ModelFamily::Inkling2Mini)),
+            prop::option::of(Just(portia_core::ModelFamily::Inkling2Mini)),
             prop::option::of(arb_sha256_hex()),
             prop::option::of("[a-zA-Z0-9._/-]{4,24}"),
             any::<bool>(),
@@ -3754,7 +3758,13 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 resident_gpu_slots,
             }
         });
-    let err = arb_hostile_tml_string().prop_map(|message| WorkerResponse::Error { message });
+    let error_kind = proptest::option::of(prop_oneof![
+        Just(portia_runtime::WorkerErrorKind::RequestError),
+        Just(portia_runtime::WorkerErrorKind::WorkerPoisoned),
+        Just(portia_runtime::WorkerErrorKind::Other),
+    ]);
+    let err = (arb_hostile_tml_string(), error_kind)
+        .prop_map(|(message, error_kind)| WorkerResponse::Error { message, error_kind });
     let unk = arb_trimmed_slot().prop_map(|op| WorkerResponse::UnknownOp { op });
 
     prop_oneof![

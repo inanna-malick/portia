@@ -251,7 +251,7 @@ fn gold_obs_from_spec(world: &CategoryWorldSpec, rendered: &RenderedPrompt) -> M
                         ),
                         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
                         stop_reason: ObservedStopReason::MessageEndToken {
-                            token_id: QWEN3_IM_END_TOKEN_ID,
+                            token_id: QWEN3_IM_END_TOKEN_ID.into(),
                         },
                         observed_tool_calls: 0,
                     }
@@ -275,7 +275,7 @@ fn gold_obs_from_spec(world: &CategoryWorldSpec, rendered: &RenderedPrompt) -> M
                     response_text: format!("The final answer is ({}).", correct_label.as_char()),
                     emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
                     stop_reason: ObservedStopReason::MessageEndToken {
-                        token_id: QWEN3_IM_END_TOKEN_ID,
+                        token_id: QWEN3_IM_END_TOKEN_ID.into(),
                     },
                     observed_tool_calls: 0,
                 }
@@ -647,7 +647,7 @@ fn test_bold_answer_prefix_mc_stem_and_continuation_grading() {
                 response_text: format!("{}**", label.as_char()),
                 emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
                 stop_reason: ObservedStopReason::MessageEndToken {
-                    token_id: QWEN3_IM_END_TOKEN_ID,
+                    token_id: QWEN3_IM_END_TOKEN_ID.into(),
                 },
                 observed_tool_calls: 0,
             };

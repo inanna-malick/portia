@@ -168,7 +168,7 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
     assert_eq!(names, ["b"]);
     let too_large = TableSchema::new("x".repeat(MAX_WIRE_PROBE_BYTES), vec![]);
     assert!(render_show_tables_catalog_sql_paged(&[too_large], None, None, None).is_err());
-    for (size, fits) in [(32_643, true), (32_644, false), (32_648, false)] {
+    for (size, fits) in [(32_641, true), (32_642, false), (32_648, false)] {
         let long_name = "a".repeat(size);
         let schemas = [TableSchema::new(&long_name, vec![]), TableSchema::new("b", vec![])];
         let page = render_show_tables_catalog_sql_paged(&schemas, None, Some(1), None);
@@ -185,25 +185,125 @@ fn catalog_pages_advance_past_a_dense_hub_and_count_sanitized_bytes() {
 }
 
 #[test]
+fn catalog_count_precision_preserves_a_real_page_break_and_continuation() {
+    use crate::schema::RelationKind;
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
+    use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
+    let mut schemas = [
+        TableSchema::new("a", vec![]).with_row_count(Exact(0)),
+        TableSchema::new("b", vec![]).with_relation_kind(RelationKind::View),
+        TableSchema::new("c", vec![]).with_relation_kind(RelationKind::View),
+    ];
+    let (short, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+    let wire_len =
+        portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &short).len();
+    // Three raw rows would fit with a one-digit count. Only two fit with its full reserve.
+    let extra = (MAX_WIRE_PROBE_BYTES - wire_len - 8) / 3;
+    for schema in &mut schemas {
+        schema.table_name.push_str(&"x".repeat(extra));
+    }
+    let mut expected = None;
+    for count in [
+        Unknown,
+        Exact(0),
+        Exact(99_999),
+        Exact(100_000),
+        AtLeast(100_000),
+        Estimate(0),
+        Estimate(100_000),
+        AtLeast(u64::MAX),
+    ] {
+        schemas[0].row_count = count;
+        let (body, first, more) =
+            render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
+        assert!(more && body.contains("SHOW TABLES OFFSET 2;"));
+        assert_eq!(
+            first,
+            [
+                schemas[0].table_name.as_str(),
+                schemas[1].table_name.as_str()
+            ]
+        );
+        let normalized = body.replace(&format!("({count} rows"), "(? rows");
+        if let Some(previous) = expected.replace(normalized.clone()) {
+            assert_eq!(previous, normalized);
+        }
+        let (_, rest, more) =
+            render_show_tables_catalog_sql_paged(&schemas, None, None, Some(2)).unwrap();
+        assert!(!more);
+        assert_eq!(rest, [schemas[2].table_name.as_str()]);
+    }
+}
+
+#[test]
+fn singleton_catalog_uses_the_same_frame_budget_for_every_count() {
+    use crate::session::{render_show_tables_catalog_sql_paged, MAX_WIRE_PROBE_BYTES};
+    use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
+    // The full PK metadata is exactly at the frame limit with the longest count token.
+    let mut worst =
+        TableSchema::new("a", vec![col_new("k", "TEXT", true)]).with_row_count(AtLeast(u64::MAX));
+    let (body, _, _) =
+        render_show_tables_catalog_sql_paged(std::slice::from_ref(&worst), None, None, None)
+            .unwrap();
+    let framed_len =
+        portia_core::ObservationWireChunk::from_tool_response_text(Mode::Probe, &body).len();
+    let key_len = MAX_WIRE_PROBE_BYTES - framed_len + 1;
+    for (len, compact) in [(key_len, false), (key_len + 1, true)] {
+        worst.columns[0].name = "k".repeat(len);
+        for count in [
+            Unknown,
+            Exact(0),
+            Exact(99_999),
+            Exact(100_000),
+            AtLeast(100_000),
+            Estimate(0),
+            Estimate(100_000),
+            AtLeast(u64::MAX),
+        ] {
+            worst.row_count = count;
+            let (page, names, more) = render_show_tables_catalog_sql_paged(
+                std::slice::from_ref(&worst),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(names, ["a"]);
+            assert!(!more);
+            assert_eq!(page.contains("fk/pk metadata omitted"), compact, "{count}");
+        }
+    }
+}
+
+#[test]
 fn catalog_count_rollover_preserves_preview_page_and_witness() {
+    use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
     use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page};
     let next = "b".repeat(32_500);
-    for width in [216, 217, 235] {
+    for width in [214, 215, 216, 235] {
         let col = "x".repeat(width);
         let mut previous = None;
-        for count in [9, 10] {
+        for count in [Exact(0), Exact(9), Exact(10), Exact(99_999), Exact(100_000), AtLeast(100_000), Estimate(0), Estimate(100_000), Unknown, AtLeast(u64::MAX)] {
             let mut first = TableSchema::new("a", vec![col_new(&col, "TEXT", false)]);
             first.row_count = count;
             let schemas = [first, TableSchema::new(&next, vec![])];
             let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
             let entries = witnessed_catalog_page(&page, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
-            if width == 235 && count == 10 {
+            if width == 235 && count == Exact(10) {
                 let saved = format!("-- a (9 rows, cols: {col})\n-- (showing 1..1 of 2 tables; SHOW TABLES OFFSET 1;)");
                 assert_eq!(witnessed_catalog_page(&saved, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap()[0].preview_columns, [col.as_str()]);
             }
             assert!(entries[0].preview_columns.is_empty());
             let (alone, _, _) = render_show_tables_catalog_sql_paged(&schemas[..1], None, None, None).unwrap();
-            assert_eq!(alone.contains(", cols: "), width == 216);
+            assert_eq!(alone.contains(", cols: "), width == 214);
+            if width == 216 {
+                // The previous 20-digit reserve admitted this identifier. Only its decimal
+                // wire spelling is evidence of the historical preview.
+                let archived = format!("-- a (9 rows, cols: {col})");
+                let historical = witnessed_catalog_page(&archived, &schemas[..1], None, None, None, SqlDialectKind::Sqlite).unwrap();
+                assert_eq!(historical[0].preview_columns, [col.as_str()]);
+                assert!(witnessed_catalog_page(&archived.replace("9 rows", "~9 rows"), &schemas[..1], None, None, None, SqlDialectKind::Sqlite).is_none());
+            }
             assert_eq!(entries.iter().map(|entry| &entry.schema.table_name).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
             assert!(!more);
             assert_eq!(entries.len(), 2);
@@ -307,7 +407,7 @@ fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
             assert_eq!(page, "-- items (view)");
             assert!(entries[0].preview_columns.is_empty());
         } else {
-            assert_eq!(page, "-- items (0 rows, pk: id, cols: first_col, +1 more)");
+            assert_eq!(page, "-- items (? rows, pk: id, cols: first_col, +1 more)");
             assert_eq!(entries[0].preview_columns, ["first_col"]);
         }
         let filler = TableSchema::new("a", vec![col_new("x".repeat(MAX_WIRE_PROBE_BYTES - 150), "TEXT", true)]);
@@ -315,13 +415,38 @@ fn catalog_witness_matches_view_and_base_previews_at_both_budgets() {
         let schemas = [filler, last];
         let (page, names, more) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
         assert!(!more && names == ["a", "b"]);
-        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (0 rows, pk: id)" };
+        let expected = if kind == RelationKind::View { "-- b (view)" } else { "-- b (? rows, pk: id)" };
         assert_eq!(page.lines().last().unwrap(), expected);
         let entries = witnessed_catalog_entries(&page, &schemas);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].key_identifiers.contains(&"id"), kind == RelationKind::BaseTable);
         assert!(entries[1].preview_columns.is_empty());
     }
+}
+
+#[test]
+fn describe_count_uses_complete_read_evidence_and_validates_recorded_qualifiers() {
+    use crate::session::{render_describe_table_ddl_sketch, witnessed_describe_prefix, LiveSqlSessionDriver};
+    use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
+    let driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE t(id INTEGER); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+         SELECT i+1 FROM n WHERE i < 2001) INSERT INTO t SELECT i FROM n;"
+    ).unwrap();
+    let catalog = driver.inspect_schema_metadata().unwrap();
+    let table = &catalog[0];
+    // The 2,000-row sketch cannot measure this total. A complete COUNT(*) can.
+    let live = render_describe_table_ddl_sketch(Some(driver.backend()), table);
+    assert!(live.starts_with("-- table: t (2001 rows)"));
+    for count in [Unknown, Exact(0), AtLeast(100_000), Estimate(42)] {
+        let recorded = render_describe_table_ddl_sketch(None, &table.clone().with_row_count(count));
+        assert!(recorded.starts_with(&format!("-- table: t ({count} rows)")));
+        assert_eq!(witnessed_describe_prefix(&recorded, &[table], "DESCRIBE t;", SqlDialectKind::Sqlite), 1);
+        let invalid = recorded.replacen(&format!("({count} rows)"), "(>=01 rows)", 1);
+        assert_eq!(witnessed_describe_prefix(&invalid, &[table], "DESCRIBE t;", SqlDialectKind::Sqlite), 0);
+    }
+    let missing = TableSchema::new("missing", table.columns.clone()).with_row_count(Estimate(420));
+    assert!(render_describe_table_ddl_sketch(Some(driver.backend()), &missing)
+        .starts_with("-- table: missing (~420 rows)"));
 }
 
 #[test]

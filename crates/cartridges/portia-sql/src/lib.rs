@@ -37,7 +37,7 @@ pub use grammar_trie::{
     PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionPolicyError, SessionWritePolicy, WriteConfirmReply, WriteConfirmState};
-pub use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, TableSchema};
+pub use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, TableRowCount, TableSchema};
 pub use table_name::{IdentifierCaseSemantics, TableName};
 
 pub use backend::{

@@ -80,7 +80,13 @@ def main() -> int:
         try:
             resp = handle_worker_request(engine, json.loads(line))
         except Exception as exc:  # noqa: BLE001
-            resp = {"status": "error", "message": str(exc)}
+            poisoned = engine._worker_poisoned
+            message = f"worker_poisoned: {engine._worker_poison_reason}" if poisoned else str(exc)
+            resp = {
+                "status": "error",
+                "message": message,
+                "error_kind": "worker_poisoned" if poisoned else "request_error",
+            }
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     engine.close()

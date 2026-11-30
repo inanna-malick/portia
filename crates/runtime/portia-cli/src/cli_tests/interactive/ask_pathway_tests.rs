@@ -2,6 +2,7 @@ use super::make_test_session_event;
 use crate::*;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{CartridgeBank, Mode, WriteConfirmState};
+use portia_sql::TableRowCount;
 
 #[test]
 fn extract_ask_interaction_mode_distinguishes_clarification_from_write_sql_confirm() {
@@ -19,7 +20,7 @@ fn extract_ask_interaction_mode_distinguishes_clarification_from_write_sql_confi
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
-        vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(2)],
+        vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(TableRowCount::Exact(2))],
     );
     assert_eq!(
         tui_state.classify_coroutine_step_effect(0, Mode::Ask, "Which campaign(s) should we target?"),
@@ -58,7 +59,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
-        vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(2)],
+        vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(TableRowCount::Exact(2))],
     )
     .with_debug_sidebar(true);
     chitchat_tui.interactions.push(InteractionItem::UserPrompt {

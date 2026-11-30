@@ -105,6 +105,9 @@ where
     };
     ensure_root_turn_for_flight_action("deflate", &target_rec)?;
 
+    let coordinate = state.pre_turn_coordinate(&target_rec);
+    let target_op = coordinate.rewind_target(target_rec.turn_id)?;
+
     let target_step = GlobalStep::new(target_rec.global_step);
     let ckpt_opt = state
         .turn_checkpoints
@@ -152,7 +155,7 @@ where
         worker,
         &pre_state,
         target_rec.turn_id,
-        &target_rec.pre_turn_jj_op_id,
+        target_op.as_str(),
         &pre_snap,
         prefix_tokens,
         &baseline_tokens,

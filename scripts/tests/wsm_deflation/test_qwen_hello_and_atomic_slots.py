@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -18,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import portia_qwen_stdio_worker as stdio_worker  # noqa: E402
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
 from worker_common.banks import LayerAttentionKind, widen_qwen_mlp_projections  # noqa: E402
@@ -337,12 +339,32 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         eng._mount_bank("GoodBank")
         self.assertEqual(eng.active_bank, "GoodBank")
 
+        input_lines = [
+            {"op": "prefill", "bank": "BadBank", "text": "first"},
+            {"op": "runtime_metadata"},
+            {"op": "prefill", "bank": "CopyFailBank", "text": "second"},
+            {"op": "runtime_metadata"},
+        ]
+        stdout = io.StringIO()
         with (
+            patch.object(stdio_worker, "LiveQwen35Engine", return_value=eng),
+            patch.object(sys, "argv", ["portia_qwen_stdio_worker.py"]),
+            patch.object(sys, "stdin", io.StringIO("\n".join(map(json.dumps, input_lines)))),
+            patch.object(sys, "stdout", stdout),
+            patch.object(eng, "close"),
             patch.object(eng, "_copy_slot_entries", side_effect=_fail_on_layer1),
             patch("qwen_worker.mlp_banks.restore_qwen_mlp_tail_slices", side_effect=RuntimeError("rollback fault")),
         ):
-            with self.assertRaisesRegex(RuntimeError, "Worker poisoned"):
-                eng._mount_bank("CopyFailBank")
+            self.assertEqual(stdio_worker.main(), 0)
+        ordinary, ready, fatal, unhealthy = map(json.loads, stdout.getvalue().splitlines())
+        self.assertEqual(ordinary["status"], "error")
+        self.assertEqual(ordinary["error_kind"], "request_error")
+        self.assertTrue(ready["executable_ready"])
+        self.assertEqual(fatal["status"], "error")
+        self.assertEqual(fatal["error_kind"], "worker_poisoned")
+        self.assertTrue(fatal["message"].startswith("worker_poisoned:"))
+        self.assertIn("rollback fault", fatal["message"])
+        self.assertFalse(unhealthy["executable_ready"])
         self.assertTrue(eng._worker_poisoned)
         meta_poisoned = handle_worker_request(eng, {"op": "runtime_metadata"})
         self.assertFalse(meta_poisoned["executable_ready"])

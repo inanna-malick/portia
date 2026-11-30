@@ -153,9 +153,9 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     }
     assert!(
         parsed_spec.options.sibling_pairs.iter().any(|p| p
-            .post_divergence_pos_mean
+            .post_means
             .as_ref()
-            .is_some_and(|v| v[7].abs() > 40.0)),
+            .is_some_and(|rows| rows.positive[7].abs() > 40.0)),
         "post_divergence_*_mean must remain preserved on SiblingPairObservation for covariance"
     );
 

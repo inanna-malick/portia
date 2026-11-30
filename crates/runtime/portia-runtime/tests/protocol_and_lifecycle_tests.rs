@@ -4,7 +4,7 @@
 mod common;
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
-use portia_arch::model_identity::{default_cartridge_filename, normalize_model_identifier, resolve_worker_python_bin};
+use portia_arch::model_identity::{normalize_model_identifier, resolve_worker_python_bin};
 use portia_core::coords::LayerMap;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -417,16 +417,87 @@ fn cached_turn_grammar_prepares_legal_modes_and_grammars_in_single_env_pass() {
 }
 
 #[test]
+fn stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots() {
+    use portia_runtime::WorkerFatalError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("worker.py");
+    std::fs::write(&script, r#"
+import json, sys
+fatal = json.loads(sys.argv[1])
+for line in sys.stdin:
+    op = json.loads(line)["op"]
+    if op == "reset_session":
+        reply = {"status":"error", "message":"worker_poisoned: ordinary input", "error_kind":"request_error"}
+    elif op == "generate_span_batch":
+        reply = fatal
+    else:
+        reply = {"status":"prefilled", "token_ids":[]}
+    print(json.dumps(reply), flush=True)
+"#).unwrap();
+
+    for fatal in [
+        serde_json::json!({"status":"error", "message":"rollback fault", "error_kind":"worker_poisoned"}),
+        serde_json::json!({"status":"error", "message":"Worker poisoned: bank mount failed (copy) and slice rollback failed (restore)"}),
+        serde_json::json!({"status":"error", "message":"worker_poisoned: unrecoverable bank mount failure"}),
+        serde_json::json!({"status":"error", "message":"worker_poisoned"}),
+        serde_json::json!({"status":"error", "message":"prefill failed (worker_poisoned: rollback fault)"}),
+        serde_json::json!({"status":"error", "message":"mount failed (RuntimeError: Worker poisoned: rollback fault)"}),
+    ] {
+        for from_shared in [false, true] {
+            let client = StdioQwenWorkerClient::spawn_argv(
+                "python3",
+                &[script.display().to_string(), fatal.to_string()],
+                MountedCartridgeState::ShellWorkerAllBanks,
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            let client = Arc::new(Mutex::new(client));
+            let mut peer = SharedStdioWorkerHandle::new(Arc::clone(&client), "peer");
+            let ordinary = peer.reset_session().unwrap_err();
+            assert!(matches!(
+                ordinary.downcast_ref::<WorkerFatalError>(),
+                Some(WorkerFatalError::RemoteWorkerError { .. })
+            ));
+            assert!(peer.is_worker_healthy());
+            client
+                .lock()
+                .unwrap()
+                .query_stdio_worker(&WorkerRequest::RuntimeMetadata)
+                .unwrap();
+
+            let specs = vec![portia_core::relay::protocol::ExoIsaTurnRequestSpec::default()];
+            let error = if from_shared {
+                peer.generate_span_batch_settled(specs, &CaptureRequest::none())
+            } else {
+                client.lock().unwrap().generate_span_batch_settled(specs, &CaptureRequest::none())
+            }
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<WorkerFatalError>(),
+                Some(WorkerFatalError::WorkerPoisoned { .. })
+            ));
+            assert!(!client.lock().unwrap().is_healthy());
+            assert!(!peer.is_worker_healthy());
+            let retired = peer.reset_session().unwrap_err();
+            assert!(matches!(
+                retired.downcast_ref::<WorkerFatalError>(),
+                Some(WorkerFatalError::WorkerPoisoned { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cartridge() {
     assert_eq!(normalize_model_identifier("9b-base"), "Qwen/Qwen3.5-9B-Base");
-    assert_eq!(
-        default_cartridge_filename(Some("Qwen/Qwen3.5-9B-Base")),
-        Some("portia_v3_unified_cartridge_9b_base.json")
-    );
-    assert_eq!(
-        default_cartridge_filename(Some("9b-base")),
-        Some("portia_v3_unified_cartridge_9b_base.json")
-    );
+    for alias in ["Qwen/Qwen3.5-9B-Base", "9b-base"] {
+        let family = portia_core::ModelFamily::parse_flexible(alias).unwrap();
+        assert_eq!(family.default_sql_cartridge_filename(portia_core::SqlCartridgeLookup::IncludeUserInstalled),
+            Some("portia_v3_unified_cartridge_9b_base.json"));
+        assert_eq!(family.default_sql_cartridge_filename(portia_core::SqlCartridgeLookup::ShippedOnly), None);
+    }
 
     let fake_repo = tempfile::tempdir().expect("tempdir");
     let venv_bin = fake_repo.path().join(".venv/bin");
@@ -849,7 +920,8 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                         serde_json::json!({
                             "status": "runtime_metadata",
                             "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
-                            "available_banks": ["OrientTrunk", "ExoPayload:rg"]
+                            "available_banks": ["OrientTrunk", "ExoPayload:rg"],
+                            "executable_ready": true
                         })
                     }
                 }
@@ -860,6 +932,9 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                         "cartridge_mounted": false
                     },
                     "available_banks": []
+                }),
+                "begin_task" => serde_json::json!({
+                    "status": "error", "message": "rollback fault", "error_kind": "worker_poisoned"
                 }),
                 "drop_kv_slot" => serde_json::json!({
                     "status": "kv_slot_dropped",
@@ -872,8 +947,9 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                 }),
             };
             let body_str = out_json.to_string();
+            let status = if op == "begin_task" { "503 Service Unavailable" } else { "200 OK" };
             let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body_str.len(),
                 body_str
             );
@@ -956,6 +1032,19 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
             || handshake_err.to_string().contains("error"),
         "unexpected error: {handshake_err:#}"
     );
+
+    let mut peer = raw_handshaken.fork_kv_slot("poison-peer");
+    assert!(peer.is_executable_ready());
+    let first_error = peer.reset_task_state().unwrap_err();
+    assert!(matches!(first_error.downcast_ref::<portia_runtime::WorkerFatalError>(),
+        Some(portia_runtime::WorkerFatalError::WorkerPoisoned { message }) if message == "rollback fault"));
+    assert!(!raw_handshaken.is_executable_ready());
+    assert!(!peer.is_executable_ready());
+    let followup = raw_handshaken.reset_task_state().unwrap_err();
+    assert!(matches!(followup.downcast_ref::<portia_runtime::WorkerFatalError>(),
+        Some(portia_runtime::WorkerFatalError::WorkerPoisoned { .. })));
+    assert_eq!(seen_paths_and_ops.lock().unwrap().iter().filter(|(_, v)| v["op"] == "begin_task").count(), 1);
+    drop(peer);
 
     if let Ok(mut stop_sock) = std::net::TcpStream::connect(addr) {
         let _ = stop_sock.write_all(b"POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
@@ -2175,6 +2264,71 @@ mod http_cas_and_resilience_suite {
         );
 
         rt.shutdown_background();
+    }
+
+    #[test]
+    fn http_fallback_poison_retires_forks_before_the_next_retry() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt.block_on(TokioTcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let retry_posts = Arc::new(AtomicUsize::new(0));
+        let (arrived, first_retry_post) = std::sync::mpsc::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_count = Arc::clone(&retry_posts);
+        let server_release = Arc::clone(&release);
+        rt.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let count = Arc::clone(&server_count);
+                let release = Arc::clone(&server_release);
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_one_http_request(&mut stream).await.unwrap() else { return };
+                    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let (status, reason, content_type, reply): (_, _, _, &[u8]) = match body["op"].as_str() {
+                        Some("reset_session") if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            arrived.send(()).unwrap();
+                            release.notified().await;
+                            (503, "Unavailable", "text/plain", b"retry")
+                        }
+                        Some("begin_task") if req.path == "/rpc" => {
+                            (404, "Not Found", "text/plain", b"missing endpoint")
+                        }
+                        Some("begin_task") => {
+                            (404, "Not Found", "application/json", br#"{"status":"error","message":"rollback fault","error_kind":"worker_poisoned"}"#)
+                        }
+                        _ => (200, "OK", "application/json", br#"{"status":"prefilled","token_ids":[]}"#),
+                    };
+                    write_http_response(&mut stream, status, reason, content_type, reply).await;
+                });
+            }
+        });
+
+        let mut client = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .unwrap();
+        let mut retrying = client.fork_kv_slot("waiting");
+        let pending = std::thread::spawn(move || retrying.reset_session());
+        first_retry_post
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let first = client.reset_task_state();
+        release.notify_one();
+        let second = pending.join().unwrap();
+        for outcome in [first, second] {
+            assert!(
+                matches!(outcome.unwrap_err().downcast_ref::<portia_runtime::WorkerFatalError>(),
+                Some(portia_runtime::WorkerFatalError::WorkerPoisoned { message }) if message == "rollback fault")
+            );
+        }
+        assert_eq!(retry_posts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

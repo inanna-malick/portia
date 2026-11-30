@@ -96,8 +96,8 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     let full_schema = driver.inspect_schema().unwrap();
     let pop_info = full_schema.iter().find(|s| s.table_name == "pop_facilities").unwrap();
     let view_info = full_schema.iter().find(|s| s.table_name == "v_pops").unwrap();
-    assert_eq!(pop_info.row_count, 2);
-    assert_eq!(view_info.row_count, 0);
+    assert_eq!(pop_info.row_count, crate::TableRowCount::Exact(2));
+    assert_eq!(view_info.row_count, crate::TableRowCount::Unknown);
 }
 
 #[test]

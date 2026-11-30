@@ -367,7 +367,7 @@ impl LiveSqlSessionDriver {
         Ok(snapshot)
     }
 
-    /// Inspect table and column metadata with `row_count: 0` and **zero** row-count queries,
+    /// Inspect table and column metadata with unknown cardinality and **zero** row-count queries,
     /// served from the `(db_version, PRAGMA schema_version)` turn cache when unchanged.
     pub fn inspect_schema_metadata(&self) -> Result<Vec<TableSchemaInfo>> {
         let data = self.backend.sqlite_data_version();

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::schema::ForeignKeyDeleteRule;
+use crate::schema::{ForeignKeyDeleteRule, TableRowCount};
 use portia_core::WriteConfirmState;
 use sea_schema::mysql::def::{
     NumericAttr as MyNum, StringAttr as MyStr, TimeAttr as MyTime, Type as MyType,
@@ -141,6 +141,26 @@ fn sqlite_boolean_affinity_preserves_non_boolean_storage_classes() {
 }
 
 #[test]
+fn sqlite_discovery_marks_exact_bounded_and_unmeasured_row_counts() {
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup("CREATE TABLE items(id INTEGER PRIMARY KEY);").unwrap();
+    let read_count = || db.discover_schemas().unwrap()[0].row_count;
+    assert_eq!(read_count(), TableRowCount::Exact(0));
+    db.execute_raw_setup(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 99999)
+         INSERT INTO items SELECT i FROM n;",
+    ).unwrap();
+    assert_eq!(read_count(), TableRowCount::Exact(99_999));
+    db.execute_raw_setup("INSERT INTO items VALUES (100000);").unwrap();
+    assert_eq!(read_count(), TableRowCount::Exact(100_000));
+    db.execute_raw_setup("INSERT INTO items VALUES (100001);").unwrap();
+    assert_eq!(read_count(), TableRowCount::AtLeast(100_000));
+    assert_eq!(db.discover_schemas_metadata().unwrap()[0].row_count, TableRowCount::Unknown);
+    assert_eq!(db.discover_base_table_schemas().unwrap()[0].row_count, TableRowCount::Unknown);
+    assert_eq!(db.discover_table_schema("items").unwrap().row_count, TableRowCount::Unknown);
+}
+
+#[test]
 fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
@@ -164,7 +184,7 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
             vec![serde_json::json!("v_ledger")],
         ]
     );
-    assert_eq!(schemas.iter().find(|s| s.table_name == "v_ledger").unwrap().row_count, 0);
+    assert_eq!(schemas.iter().find(|s| s.table_name == "v_ledger").unwrap().row_count, TableRowCount::Unknown);
 
     let acct = schemas.iter().find(|s| s.table_name == "accounts").unwrap();
     let (desc_cols, desc_rows) = format_describe_table_rows(acct);
@@ -183,7 +203,7 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     assert_eq!(desc_rows[4][2], serde_json::json!("TIMESTAMP"));
 
     let ledger = schemas.iter().find(|s| s.table_name == "ledger_entries").unwrap();
-    assert_eq!(ledger.row_count, 2);
+    assert_eq!(ledger.row_count, TableRowCount::Exact(2));
     assert_eq!(ledger.foreign_keys.len(), 1);
     assert_eq!(ledger.foreign_keys[0].parent_table, "accounts");
     assert_eq!(ledger.foreign_keys[0].parent_pk_column, "account_id");

@@ -8,18 +8,6 @@ pub fn prefill_context_tree_spans<W: WorkerTransport + ?Sized>(
     Ok(portia_exo::scheduler::engine::cold_replay_context_tree_on_selected_slot(worker, tree)?)
 }
 
-fn parse_jj_op_id_lossless(raw: &str) -> JjOpId {
-    JjOpId::try_new(raw).unwrap_or_else(|_| {
-        JjOpId::try_new("0").expect("`0` is a valid non-empty ASCII hex JjOpId")
-    })
-}
-
-fn parse_git_sha_lossless(raw: &str) -> GitCommitSha {
-    GitCommitSha::try_new(raw).unwrap_or_else(|_| {
-        GitCommitSha::try_new("0000000").expect("`0000000` is a valid 7-hex GitCommitSha")
-    })
-}
-
 fn reconstruct_pre_turn_episode_state_from_node(
     base_initial: &ExoEpisodeState,
     actor_episode: &ExoEpisodeState,
@@ -280,9 +268,9 @@ where
                     actor_id: rec.actor_id.as_str().to_string(),
                     role_stance: rec.role_stance,
                     channel: rec.channel,
-                    pre_turn_jj_op_id: parse_jj_op_id_lossless(&rec.pre_turn_jj_op_id),
-                    post_turn_jj_op_id: parse_jj_op_id_lossless(&rec.jj_op_id),
-                    post_turn_jj_commit_id: parse_git_sha_lossless(&rec.jj_commit_id),
+                    pre_turn_jj_op_id: RecordedVcsCoordinate::from_raw(&rec.pre_turn_jj_op_id),
+                    post_turn_jj_op_id: RecordedVcsCoordinate::from_raw(&rec.jj_op_id),
+                    post_turn_jj_commit_id: RecordedVcsCoordinate::from_raw(&rec.jj_commit_id),
                     pre_turn_snapshot_id: pre_snap,
                     post_turn_snapshot_id: post_snap,
                     pre_turn_episode_state,

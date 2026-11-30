@@ -4298,6 +4298,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers",
  "tokio",
  "url",
 ]

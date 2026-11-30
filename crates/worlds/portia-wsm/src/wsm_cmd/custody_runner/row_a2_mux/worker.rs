@@ -295,9 +295,11 @@ pub(super) fn execute_row_a2_prompts_chunked(
 }
 
 pub(super) fn stop_reason_to_finish_str(stop: QwenStopReason) -> &'static str {
-    if stop == QwenStopReason::LengthCapCensored {
-        "length"
-    } else {
-        "stop"
+    match stop {
+        QwenStopReason::LengthCapCensored => "length",
+        QwenStopReason::ImEnd151645
+        | QwenStopReason::EndOfText151643
+        | QwenStopReason::ImStart151644
+        | QwenStopReason::OtherStopToken => "stop",
     }
 }

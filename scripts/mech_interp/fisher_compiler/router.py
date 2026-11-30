@@ -1,12 +1,14 @@
 """Prepare trajectory geometry, fit router slots and collect guard diagnostics."""
 from __future__ import annotations
 
-from .. import fisher_compiler as _pkg
-
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from portia_schemas._json import Field, read_json_object
 from portia_schemas.capture_and_plan import capture_sidecar_path
+
+from .. import fisher_compiler as _pkg
 from .ribbon import _guarded_carry_gate, _stage_carry_deltas
 
 
@@ -378,6 +380,12 @@ class _SolveRouter:
 
         mode_prior_betas: Dict[str, float] = self.router_plan.get("mode_prior_betas") or {}
         self.mode_readout_mixes: Dict[str, Any] = self.router_plan.get("mode_readout_mixes") or {}
+        boost_policy = self.router_plan
+        if "exit_speaker_boost_rules" not in boost_policy:
+            # Projection of Rust's emitted .orient_router | {exit_speaker_boost_rules}.
+            boost_policy = read_json_object(Path(__file__).with_name("legacy_router_defaults.json"))
+        boost_list = Field(boost_policy, "$.orient_router").get("exit_speaker_boost_rules")
+        exit_speaker_boost_rules = {rule.text() for rule in boost_list.items()}
         sharp_rules = set(self.router_plan.get("sharp_boundary_rules") or [])
         probe_read_neg_modes = {
             "R2c_probe_second_table_cold_join": set(self.router_plan.get("r2c_extra_neg_modes") or []),
@@ -502,16 +510,7 @@ class _SolveRouter:
             if len(my_subcones) > max_here:
                 my_subcones = my_subcones[: max_here - 1] + [_pkg.torch.cat(my_subcones[max_here - 1 :], dim=0)] if max_here > 1 else [_pkg.torch.cat(my_subcones, dim=0)]
             is_sharp = rid in sharp_rules
-            boost_exit_speaker = rid in (
-                "R0_chitchat_ask",
-                "R2b_probe_on_join_followup",
-                "R3a_read_after_pragma",
-                "R4_result_readonly_answer",
-                "R5_abstain_zero_rows",
-                "R6_ask_ambiguous_candidates",
-                "R7a_abstain_fk_restrict",
-                "R10_result_after_verify",
-            )
+            boost_exit_speaker = rid in exit_speaker_boost_rules
             raw_slots_by_rule[rid] = []
             for c_i, Xp_sub in enumerate(my_subcones):
                 if self.orient_slot_cursor + 2 > self.base_m + self.widened_cap:

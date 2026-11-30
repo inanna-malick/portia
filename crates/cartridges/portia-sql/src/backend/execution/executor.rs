@@ -213,8 +213,8 @@ impl SqlxMultiDbBackend {
             .block_on(discover_all_table_schemas(&self.pool, true, true))
     }
 
-    /// Discover all non-system tables and valid user views with `row_count = 0` (`0` count queries),
-    /// foreign keys, and `CHECK` constraints.
+    /// Discover all non-system tables and valid user views with foreign keys and `CHECK`
+    /// constraints. This metadata-only path leaves row counts unknown.
     pub fn discover_schemas_metadata(&self) -> Result<Vec<TableSchema>> {
         self.catalog_discovery_calls.fetch_add(1, Ordering::Relaxed);
         self.runtime
@@ -227,8 +227,7 @@ impl SqlxMultiDbBackend {
         self.catalog_discovery_calls.load(Ordering::Relaxed)
     }
 
-    /// Discover strictly base tables (excluding views) with `row_count = 0`, foreign keys,
-    /// and `CHECK` constraints.
+    /// Discover base table metadata with foreign keys, `CHECK` constraints and unknown row counts.
     pub fn discover_base_table_schemas(&self) -> Result<Vec<TableSchema>> {
         self.runtime
             .block_on(discover_all_table_schemas(&self.pool, false, false))

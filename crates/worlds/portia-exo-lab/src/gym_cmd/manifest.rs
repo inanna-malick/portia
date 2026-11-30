@@ -809,6 +809,12 @@ pub fn import_deepswe_manifest_with_vault_guard(
 /// digests and canonical [`canonical_deepswe_113_vault`] membership rather than trusting the
 /// JSON `split_sha256` header string alone.
 pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymManifestError> {
+    load_gym_manifest_with_digest(path).map(|(manifest, _)| manifest)
+}
+
+pub(super) fn load_gym_manifest_with_digest(
+    path: &Path,
+) -> Result<(DeepSweTaskManifest, String), GymManifestError> {
     let raw = std::fs::read_to_string(path).map_err(|source| GymManifestError::Io {
         path: path.display().to_string(),
         source,
@@ -876,5 +882,5 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
         });
     }
 
-    Ok(manifest)
+    Ok((manifest, hex::encode(Sha256::digest(raw.as_bytes()))))
 }

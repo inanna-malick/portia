@@ -220,8 +220,8 @@ pub(super) fn write_exported_model_provenance(
     };
     if let Some(fam) = prov
         .resolved_model_family
-        .as_deref()
-        .or(prov.cartridge_model_family.as_deref())
+        .as_ref()
+        .or(prov.cartridge_model_family.as_ref())
     {
         obj.insert("model_family".into(), Value::String(fam.to_string()));
     }

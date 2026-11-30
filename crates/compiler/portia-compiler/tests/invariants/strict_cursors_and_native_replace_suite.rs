@@ -22,7 +22,10 @@ use portia_compiler::cartridge_compile::compile_category_v2_bundle;
 use portia_compiler::concolic::label_permuted::{
     LabelPermutedControlReceipt, LabelPermutedValidity, TwinFamilyFitGroup,
 };
-use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
+use portia_compiler::discovery::sibling_cov::{
+    GuardSideObservation, PostDivergenceMeanPair, SiblingCapture, SiblingPairObservation,
+    StrictPreDecisionPair,
+};
 use portia_compiler::export_safetensors::WireNativeMlpReplaceSpecJson;
 use portia_compiler::ir::{
     bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind, Locus,
@@ -379,15 +382,18 @@ fn strict_pre_divergence_cursors_override_opposing_sidecar_activations() {
             post_n[10] = if i == 0 { 0.5 } else { -0.5 };
             SiblingPairObservation {
                 pair_id: format!("strict_pair_{i}"),
-                split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 1.0,
-                k_div: Some(2),
                 layer_idx: Some(0),
                 hook_point: Some(LayerHookPoint::PreMlpNormalized),
-                pre_divergence_pos_row: Some(pre_div_pos[i].clone()),
-                pre_divergence_neg_row: Some(pre_div_neg[i].clone()),
-                post_divergence_pos_mean: Some(post_p),
-                post_divergence_neg_mean: Some(post_n),
+                capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                    offset: 2,
+                    positive: pre_div_pos[i].clone(),
+                    negative: pre_div_neg[i].clone(),
+                }),
+                post_means: Some(PostDivergenceMeanPair {
+                    positive: post_p,
+                    negative: post_n,
+                }),
             }
         })
         .collect();
@@ -556,15 +562,15 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
     let pre_only_pairs: Vec<SiblingPairObservation> = (0..2)
         .map(|i| SiblingPairObservation {
             pair_id: format!("pre_only_cal_{i}"),
-            split: SiblingObservationSplit::CalibrationFit,
             world_weight: 1.0,
-            k_div: Some(0),
             layer_idx: Some(0),
             hook_point: Some(LayerHookPoint::PreMlpNormalized),
-            pre_divergence_pos_row: Some(pos_rows[i].clone()),
-            pre_divergence_neg_row: Some(neg_rows[i].clone()),
-            post_divergence_pos_mean: None,
-            post_divergence_neg_mean: None,
+            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                offset: 0,
+                positive: pos_rows[i].clone(),
+                negative: neg_rows[i].clone(),
+            }),
+            post_means: None,
         })
         .collect();
 
@@ -636,15 +642,20 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
     //   also fails closed (`0` `CalibrationFit` pairs — `DevGuard` never leaks into `ob_fit_pairs`).
     let dev_only_pairs = vec![SiblingPairObservation {
         pair_id: "dev_guard_pre_only".to_string(),
-        split: SiblingObservationSplit::DevGuard,
         world_weight: 1.0,
-        k_div: Some(0),
         layer_idx: Some(0),
         hook_point: Some(LayerHookPoint::PreMlpNormalized),
-        pre_divergence_pos_row: Some(pos_rows[0].clone()),
-        pre_divergence_neg_row: Some(neg_rows[0].clone()),
-        post_divergence_pos_mean: Some(unit_vec(d, 4)),
-        post_divergence_neg_mean: Some(vec![0.0_f64; d]),
+        capture: SiblingCapture::DevGuard {
+            offset: Some(0),
+            observations: GuardSideObservation::Both {
+                positive: pos_rows[0].clone(),
+                negative: neg_rows[0].clone(),
+            },
+        },
+        post_means: Some(PostDivergenceMeanPair {
+            positive: unit_vec(d, 4),
+            negative: vec![0.0_f64; d],
+        }),
     }];
     let dev_gamma_pos_path = tmp.path().join("dev_only_gamma_pos_spec.json");
     std::fs::write(

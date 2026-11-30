@@ -740,7 +740,7 @@ fn sum_2x2(tbl: &PairedTwoByTwoTable) -> usize {
 #[test]
 fn cue_falsifier_table_aggregation_computes_exact_stratified_2x2_cells() {
     let stop = ObservedStopReason::MessageEndToken {
-        token_id: QWEN3_IM_END_TOKEN_ID,
+        token_id: QWEN3_IM_END_TOKEN_ID.into(),
     };
     let obs = vec![
         // root-0 (policy_memo): target cue_only vs stock, both_correct vs neutral, tail reversed; lookalike both_correct
@@ -841,7 +841,7 @@ proptest! {
         budget_exhausted in any::<bool>(),
     ) {
         const GENRES: [&str; 4] = ["policy_memo", "audit_digest", "lab_note", "runbook"];
-        let stop = ObservedStopReason::MessageEndToken { token_id: QWEN3_IM_END_TOKEN_ID };
+        let stop = ObservedStopReason::MessageEndToken { token_id: QWEN3_IM_END_TOKEN_ID.into() };
 
         let mut obs = Vec::with_capacity(raw_roots.len() * 2);
         let mut exp_target_stock = PairedTwoByTwoTable::default();

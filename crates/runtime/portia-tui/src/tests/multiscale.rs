@@ -8,7 +8,7 @@ use portia_core::bpe::TOKEN_IM_START;
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner};
-use portia_sql::TableSchemaInfo;
+use portia_sql::{TableRowCount, TableSchemaInfo};
 use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
@@ -25,7 +25,7 @@ fn minimal_schema() -> Vec<TableSchemaInfo> {
             ColumnSchema::with_cid(1, "holder", CanonicalSqlType::Text, ColumnConstraint::NotNull),
         ],
     )
-    .with_row_count(8)]
+    .with_row_count(TableRowCount::Exact(8))]
 }
 
 fn attach_relay_spans(state: &mut TwoPaneTuiState) {

@@ -25,6 +25,95 @@ fn write_snapshot_fixture(dir: &Path, payload_byte: u8, tok_body: &str) {
 }
 
 #[test]
+fn legacy_runtime_identity_fields_are_strings_while_launch_paths_remain_verbatim() {
+    use portia_compiler::model_identity::RuntimeProvenance;
+    use portia_core::{ModelFamily, QwenTurnWireStyle};
+
+    let snapshot = "/cached/models--Qwen--Qwen3.5-4B/snapshots/rev";
+    let raw = serde_json::json!({
+        "requested_model": "./checkpoint",
+        "resolved_model_path": snapshot,
+        "resolved_model_family": "acme/LocalCheckpoint",
+        "cartridge_model_family": "2b-base"
+    });
+    let prov: RuntimeProvenance = serde_json::from_value(raw).unwrap();
+    assert_eq!(prov.model_family(), Some("acme/LocalCheckpoint".parse().unwrap()));
+    assert_eq!(prov.protocol_family(), Some("4b".parse().unwrap()));
+    assert_eq!(prov.qwen_turn_wire_style(), QwenTurnWireStyle::PostThinkDirect);
+    let json = serde_json::to_value(&prov).unwrap();
+    assert_eq!(json["resolved_model_family"], "acme/LocalCheckpoint");
+    assert_eq!(json["cartridge_model_family"], "Qwen/Qwen3.5-2B-Base");
+    assert_eq!(json["requested_model"], "./checkpoint");
+    assert_eq!(json["resolved_model_path"], snapshot);
+
+    for legacy in ["unknown", "", "/widened/checkpoint"] {
+        let historical: RuntimeProvenance = serde_json::from_value(serde_json::json!({
+            "requested_model": "inkling",
+            "resolved_model_family": legacy,
+            "cartridge_model_family": null
+        })).unwrap();
+        assert_eq!(historical.resolved_model_family, None);
+        assert_eq!(historical.model_family(), Some(ModelFamily::Inkling2Mini));
+    }
+    let local: RuntimeProvenance = serde_json::from_value(serde_json::json!({
+        "requested_model": "models/local", "resolved_model_path": "models/local"
+    })).unwrap();
+    assert_eq!(local.model_family(), None);
+    let custom_snapshot: RuntimeProvenance = serde_json::from_value(serde_json::json!({
+        "resolved_model_path": "/cache/models--Acme--Finetune/snapshots/rev"
+    })).unwrap();
+    assert_eq!(custom_snapshot.model_family(), Some("Acme/Finetune".parse().unwrap()));
+    for invalid in [serde_json::json!(27), serde_json::json!("Qwen/Qwen3-0.8B")] {
+        assert!(serde_json::from_value::<RuntimeProvenance>(serde_json::json!({
+            "resolved_model_family": invalid
+        })).is_err());
+    }
+}
+
+#[test]
+fn recorded_manifest_aliases_match_and_unknown_labels_require_the_mismatch_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("cartridge.json");
+    let write_family = |family: &str| {
+        let manifest = serde_json::json!({
+            "model_id": family, "base_intermediate_size": 16, "widened_slots": 2, "banks": {}
+        });
+        std::fs::write(&artifact, manifest.to_string()).unwrap();
+    };
+
+    write_family("qwen-4b-base");
+    let options = WorkerLaunchOptions::default();
+    let resolved = inspect_runtime_provenance("4b-base", &artifact, &options).unwrap();
+    assert_eq!(resolved.requested_model, "4b-base");
+    assert_eq!(resolved.cartridge_model_family, Some("4b-base".parse().unwrap()));
+    write_family("local-development-model");
+    let error = inspect_runtime_provenance("4b-base", &artifact, &options).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ModelIdentityError>(),
+        Some(ModelIdentityError::CartridgeModelMismatch { .. })));
+    let overridden = WorkerLaunchOptions { allow_cartridge_model_mismatch: true, ..options };
+    assert_eq!(inspect_runtime_provenance("4b-base", &artifact, &overridden).unwrap().cartridge_model_family, None);
+}
+
+#[test]
+fn cartridge_lookup_distinguishes_bundled_files_from_installable_names() {
+    use portia_core::{ModelFamily, SqlCartridgeLookup::{IncludeUserInstalled, ShippedOnly}};
+    for (family, filename, shipped) in [
+        ("08b-base", "08b_base", true), ("2b-base", "2b_base", true),
+        ("4b-base", "4b_base", true), ("9b-base", "9b_base", false),
+        ("08b", "08b", false), ("2b", "2b", false), ("4b", "4b", false), ("9b", "9b", false),
+    ] {
+        let family: ModelFamily = family.parse().unwrap();
+        let filename = format!("portia_v3_unified_cartridge_{filename}.json");
+        assert_eq!(family.default_sql_cartridge_filename(IncludeUserInstalled), Some(filename.as_str()));
+        assert_eq!(family.default_sql_cartridge_filename(ShippedOnly), shipped.then_some(filename.as_str()));
+    }
+    for family in ["27b", "qwen3-4b", "inkling", "acme/LocalCheckpoint"] {
+        let family: ModelFamily = family.parse().unwrap();
+        assert_eq!(family.default_sql_cartridge_filename(IncludeUserInstalled), None);
+    }
+}
+
+#[test]
 fn aliases_and_local_provenance_are_explicit() {
     assert_eq!(normalize_model_identifier("0.8b"), "Qwen/Qwen3.5-0.8B");
     assert_eq!(
@@ -36,9 +125,8 @@ fn aliases_and_local_provenance_are_explicit() {
             "/cache/models--Qwen--Qwen3.5-0.8B-Base/snapshots/abc",
             None
         )
-        .unwrap()
-        .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B-Base")
+        .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B-Base".parse().unwrap())
     );
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(
@@ -47,9 +135,8 @@ fn aliases_and_local_provenance_are_explicit() {
     );
     assert_eq!(
         resolve_model_family(temp.path().to_str().unwrap(), Some("0.8b"))
-            .unwrap()
-            .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B")
+            .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B".parse().unwrap())
     );
     std::fs::write(
         temp.path().join("config.json"),
@@ -58,9 +145,8 @@ fn aliases_and_local_provenance_are_explicit() {
     .unwrap();
     assert_eq!(
         resolve_model_family(temp.path().to_str().unwrap(), None)
-            .unwrap()
-            .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B-Base")
+            .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B-Base".parse().unwrap())
     );
     std::fs::write(
         temp.path().join("config.json"),
@@ -69,9 +155,8 @@ fn aliases_and_local_provenance_are_explicit() {
     .unwrap();
     assert_eq!(
         resolve_model_family(temp.path().to_str().unwrap(), None)
-            .unwrap()
-            .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B-Base")
+            .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B-Base".parse().unwrap())
     );
 }
 
@@ -84,9 +169,8 @@ fn explicit_model_family_cannot_relabel_a_known_checkpoint() {
     ));
     assert_eq!(
         resolve_model_family("0.8b-base", Some("0.8b-base"))
-            .unwrap()
-            .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B-Base")
+            .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B-Base".parse().unwrap())
     );
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -340,9 +424,8 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
     assert!(resolve_model_family(dir.path().to_str().unwrap(), Some("4b-base")).is_err());
     assert_eq!(
         resolve_model_family(dir.path().to_str().unwrap(), Some("qwen3-0.6b-base"))
-            .unwrap()
-            .as_deref(),
-        Some("Qwen/Qwen3-0.6B-Base")
+            .unwrap(),
+        Some("Qwen/Qwen3-0.6B-Base".parse().unwrap())
     );
 
     // 3. R2-19 MeasuredWorkerHello verification & `measured_witness` serde alias:
@@ -370,7 +453,7 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
 
     let expected_prov = RuntimeProvenance {
         requested_model: dir.path().display().to_string(),
-        resolved_model_family: Some("Qwen/Qwen3-0.6B-Base".into()),
+        resolved_model_family: Some("Qwen/Qwen3-0.6B-Base".parse().unwrap()),
         ..Default::default()
     };
     verify_measured_worker_hello(&hello, &expected_prov, Some(dir.path())).unwrap();
@@ -382,6 +465,20 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
     });
     let parsed_prov: RuntimeProvenance = serde_json::from_value(aliased_json).unwrap();
     assert_eq!(parsed_prov.measured_hello.as_ref(), Some(&hello));
+    let provenance = RuntimeProvenance {
+        requested_model: "4b".into(),
+        resolved_model_path: Some("/cache/models--Qwen--Qwen3.5-2B/snapshots/rev".into()),
+        ..parsed_prov
+    };
+    let measured = Some("qwen3-0.6b-base".parse().unwrap());
+    assert_eq!(provenance.model_family(), measured);
+    assert_eq!(provenance.protocol_family(), measured);
+    let custom = RuntimeProvenance {
+        resolved_model_family: Some("acme/custom".parse().unwrap()),
+        ..provenance
+    };
+    assert_eq!(custom.model_family(), Some("acme/custom".parse().unwrap()));
+    assert_eq!(custom.protocol_family(), measured);
 
     // Wrong norm convention, wrong tie_word_embeddings, or stale config SHA-256 fails closed:
     let mut bad_norm = hello.clone();
@@ -421,9 +518,8 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
             r"C:\cache\models--Qwen--Qwen3.5-0.8B-Base\snapshots\abcdef",
             None
         )
-        .unwrap()
-        .as_deref(),
-        Some("Qwen/Qwen3.5-0.8B-Base")
+        .unwrap(),
+        Some("Qwen/Qwen3.5-0.8B-Base".parse().unwrap())
     );
 
     let bad_cfg_dir = tempfile::tempdir().unwrap();
@@ -453,7 +549,7 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
     custom_hello.head_dim = 64;
     let custom_prov = RuntimeProvenance {
         requested_model: dir.path().display().to_string(),
-        resolved_model_family: Some("acme/qwen3-06b-custom".into()),
+        resolved_model_family: Some("acme/qwen3-06b-custom".parse().unwrap()),
         ..Default::default()
     };
     assert!(verify_measured_worker_hello(&custom_hello, &custom_prov, Some(dir.path())).is_err());

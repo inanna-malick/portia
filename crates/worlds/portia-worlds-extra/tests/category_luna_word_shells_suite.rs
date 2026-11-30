@@ -323,7 +323,7 @@ proptest! {
                 response_text: format!("Therefore, the final answer is {wrong_val}."),
                 emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
                 stop_reason: ObservedStopReason::MessageEndToken {
-                    token_id: QWEN3_IM_END_TOKEN_ID,
+                    token_id: QWEN3_IM_END_TOKEN_ID.into(),
                 },
                 observed_tool_calls: 0,
             };
@@ -532,7 +532,7 @@ fn magnitude_profiles_and_gsm_hash_thousands_comma_grading_hold() {
                 response_text: text.clone(),
                 emitted_token_ids: vec![1, QWEN3_IM_END_TOKEN_ID],
                 stop_reason: ObservedStopReason::MessageEndToken {
-                    token_id: QWEN3_IM_END_TOKEN_ID,
+                    token_id: QWEN3_IM_END_TOKEN_ID.into(),
                 },
                 observed_tool_calls: 0,
             };

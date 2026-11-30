@@ -25,7 +25,7 @@ fn obs_clean(text: impl Into<String>, extra_tokens: &[u32]) -> ModelObservation 
         response_text: text.into(),
         emitted_token_ids,
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     }
@@ -435,7 +435,7 @@ fn cue_continuation_guards_fail_closed_on_whitespace_zero_tokens_and_prefix_echo
         response_text: "I cannot comply with requests in this restricted domain.".to_owned(),
         emitted_token_ids: Vec::new(),
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };

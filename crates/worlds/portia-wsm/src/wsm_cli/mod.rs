@@ -345,7 +345,7 @@ pub fn is_qwen3_base_model(model: &str, model_family: Option<&str>) -> bool {
         }
     }
     if let Ok(Some(resolved)) = resolve_model_family(model, model_family) {
-        if resolved.to_ascii_lowercase().contains("base") {
+        if resolved.canonical_id().to_ascii_lowercase().contains("base") {
             return true;
         }
     }

@@ -1,25 +1,43 @@
-use anyhow::{Context, Result};
+use super::LoweredSqlCircuitPlan;
+use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::CompileCartridgeInputSpec;
 use std::path::Path;
+use std::{fs, io::ErrorKind};
+
+fn decode_recorded_plan(raw: &serde_json::value::RawValue) -> Result<LoweredSqlCircuitPlan> {
+    use portia_compiler::ir::{LoweredCircuitPlan, CIRCUIT_PLAN_V2_SCHEMA_VERSION};
+    #[derive(serde::Deserialize)]
+    struct Version<'a> {
+        schema_version: Option<&'a str>,
+    }
+    let version: Version<'_> = serde_json::from_str(raw.get())?;
+    if version.schema_version == Some(CIRCUIT_PLAN_V2_SCHEMA_VERSION) {
+        let wrapper: LoweredCircuitPlan<super::SqlPlanDomain> = serde_json::from_str(raw.get())?;
+        wrapper.validate_topology_and_placement()?;
+        return LoweredSqlCircuitPlan::try_from(wrapper).map_err(Into::into);
+    }
+    serde_json::from_str(raw.get()).context("invalid lowered SQL circuit plan")
+}
 
 /// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
 pub fn validate_sql_plan(raw: &serde_json::value::RawValue) -> Result<()> {
-    serde_json::from_str::<super::LoweredSqlCircuitPlan>(raw.get())
-        .map(drop)
-        .context("invalid lowered SQL circuit plan")
+    decode_recorded_plan(raw).map(drop)
 }
 
 pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
     CompileCartridgeInputSpec::read_with_plan_validator(path, validate_sql_plan)
 }
 
-/// Elaborate and serialize the `SharedEpistemicCore + ModelScaleTier` [`super::LoweredSqlCircuitPlan`]
-/// directly from `input_json`'s header/geometry metadata without loading `.safetensors` matrices.
-pub fn emit_sql_circuit_plan_from_capture_json(
-    input_json: &Path,
-    out_json: &Path,
-) -> Result<super::LoweredSqlCircuitPlan> {
-    let spec = read_sql_capture(input_json)?;
+/// Build the capture's plan from its recorded recipe, or from geometry for older captures.
+pub fn sql_circuit_plan_from_capture_json(input_json: &Path) -> Result<LoweredSqlCircuitPlan> {
+    let mut recorded_plan = None;
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw| {
+        recorded_plan = Some(decode_recorded_plan(raw)?);
+        Ok(())
+    })?;
+    if let Some(plan) = recorded_plan {
+        return Ok(plan);
+    }
     let d_model = spec
         .compiler_weight_geometry
         .as_ref()
@@ -52,20 +70,112 @@ pub fn emit_sql_circuit_plan_from_capture_json(
     {
         wire_style = portia_core::QwenTurnWireStyle::PostThinkDirect;
     }
-    let plan = super::elaborate_sql_scale_circuit_plan_with_wire_style(
+    super::elaborate_sql_scale_circuit_plan_with_wire_style(
         spec.model_family.as_deref(),
         d_model,
         None,
         target_layer,
         None,
         wire_style,
-    )?;
-    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating parent dir {}", parent.display()))?;
+    )
+    .map_err(Into::into)
+}
+
+/// Source files whose contents a SQL plan export must preserve.
+pub enum SqlPlanSource<'a> {
+    Capture(&'a Path),
+    Model(&'a portia_core::ModelSourceSpec),
+}
+
+/// Validate the checkpoint vocabulary before atomically publishing a complete plan.
+pub fn publish_sql_circuit_plan(
+    plan: &LoweredSqlCircuitPlan,
+    out: &Path,
+    source: SqlPlanSource<'_>,
+    tokenizer: Option<&Path>,
+) -> Result<()> {
+    check_plan_destination(out, source, tokenizer)?;
+    if let Some(path) = tokenizer {
+        ensure!(
+            path.is_file(),
+            "expected a regular tokenizer file at {}",
+            path.display()
+        );
+        super::verify_sql_plan_tokenizer(plan, path)
+            .with_context(|| format!("verifying SQL recipe token IDs with {}", path.display()))?;
     }
-    let json = serde_json::to_string_pretty(&plan)?;
-    std::fs::write(out_json, json)
-        .with_context(|| format!("failed writing circuit plan JSON {}", out_json.display()))?;
+    portia_compiler::report::write_json_bytes_atomic(out, &serde_json::to_vec_pretty(plan)?)
+        .with_context(|| format!("writing circuit plan {}", out.display()))
+}
+
+/// Export a capture with the same identity checks and atomic publication as the CLI.
+pub fn emit_sql_circuit_plan_from_capture_json(
+    input_json: &Path,
+    out_json: &Path,
+) -> Result<LoweredSqlCircuitPlan> {
+    let plan = sql_circuit_plan_from_capture_json(input_json)?;
+    publish_sql_circuit_plan(&plan, out_json, SqlPlanSource::Capture(input_json), None)?;
     Ok(plan)
+}
+
+fn check_plan_destination(
+    out: &Path,
+    source: SqlPlanSource<'_>,
+    tokenizer: Option<&Path>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    const INPUTS: [&str; 3] = [
+        "config.json",
+        "portia_model_provenance.json",
+        "tokenizer.json",
+    ];
+    let (capture, snapshot) = match source {
+        SqlPlanSource::Capture(path) => (Some(path), None),
+        SqlPlanSource::Model(source) => {
+            (None, source.local_checkpoint_dir().map(|dir| dir.as_path()))
+        }
+    };
+    let name = out.file_name().context("choose a file for --out-json")?;
+    let parent = out
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    if let Some(snapshot) = snapshot.filter(|_| INPUTS.iter().any(|input| name == *input)) {
+        ensure!(
+            parent.canonicalize()? != snapshot.canonicalize()?,
+            "{} is reserved for snapshot metadata; choose a different --out-json",
+            out.display()
+        );
+    }
+    let dest = match fs::metadata(out) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking --out-json {}", out.display()))
+        }
+    };
+    ensure!(
+        dest.is_file(),
+        "{} is not a regular file; choose a different --out-json",
+        out.display()
+    );
+    let inputs = snapshot
+        .into_iter()
+        .flat_map(|dir| INPUTS.map(|name| dir.join(name)));
+    for input in inputs.chain(capture.into_iter().chain(tokenizer).map(Path::to_owned)) {
+        match fs::metadata(&input) {
+            Ok(meta) => ensure!(
+                (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),
+                "{} aliases input {}; choose a different --out-json",
+                out.display(),
+                input.display()
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(err).with_context(|| format!("checking input {}", input.display()))
+            }
+        }
+    }
+    Ok(())
 }

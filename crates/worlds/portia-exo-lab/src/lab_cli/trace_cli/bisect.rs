@@ -36,8 +36,7 @@ fn resolve_replay_archive_path_for_attempt(
     bundle_dir: Option<&Path>,
     raw_selector: Option<&str>,
     selected_attempt: Option<&ObservedBisectAttempt>,
-    total_attempts_in_trace: usize,
-    attempts_for_same_task: usize,
+    attempts: &attempts::BisectAttempts,
 ) -> Result<PathBuf, TraceCliError> {
     if let Some(arch) = explicit_archive {
         if arch.is_file() {
@@ -48,6 +47,15 @@ fn resolve_replay_archive_path_for_attempt(
         });
     }
 
+    let total_attempts_in_trace = attempts.len();
+    let attempts_for_same_task = selected_attempt
+        .and_then(ObservedBisectAttempt::effective_task_id)
+        .map_or(0, |tid| {
+            attempts
+                .values()
+                .filter(|a| a.attempt_id == tid || a.matches_task_selector(&tid))
+                .count()
+        });
     if let Some(att) = selected_attempt {
         if let Some(ref rec_arch) = att.recorded_archive_path {
             if rec_arch.is_file() {
@@ -71,6 +79,15 @@ fn resolve_replay_archive_path_for_attempt(
                         ),
                     });
                 }
+                if attempts.values().any(|other| {
+                    other.attempt_id == att.attempt_id
+                        && other.task_id != att.task_id
+                        && other.recorded_archive_path.as_ref() == Some(rec_arch)
+                }) {
+                    return Err(TraceCliError::BisectFailed {
+                        detail: format!("replay archive {} is recorded for multiple attempts; pass --archive <PATH> explicitly", rec_arch.display()),
+                    });
+                }
                 return Ok(rec_arch.clone());
             }
         }
@@ -82,8 +99,12 @@ fn resolve_replay_archive_path_for_attempt(
 
         if let Some(att) = selected_attempt {
             let aid = att.attempt_id.as_str();
-            let exact_aid: Vec<&(String, PathBuf)> =
-                sub_archives.iter().filter(|(n, _)| n == aid).collect();
+            // A directory named only for a repeated attempt label cannot identify its task.
+            let unique_aid = attempts.values().filter(|a| a.attempt_id == aid).count() == 1;
+            let exact_aid: Vec<&(String, PathBuf)> = sub_archives
+                .iter()
+                .filter(|(n, _)| unique_aid && n == aid)
+                .collect();
             if exact_aid.len() == 1 {
                 return Ok(exact_aid[0].1.clone());
             }
@@ -247,14 +268,13 @@ fn fallback_milestones_from_jj_op_log(ws_root: &Path) -> Vec<JjMilestoneNode> {
         .into_iter()
         .enumerate()
         .map(|(idx, op_id)| {
-            let op_str = op_id.as_str().to_owned();
             JjMilestoneNode {
                 milestone_index: idx,
                 global_step: u32::try_from(idx).unwrap_or(0),
                 actor_id: ActorId::root(),
                 turn_id: TurnId(u32::try_from(idx).unwrap_or(0)),
-                jj_op_id: op_str.clone(),
-                jj_commit_id: op_str,
+                jj_op_id: crate::gym_cmd::RecordedVcsCoordinate::Valid(op_id),
+                jj_commit_id: crate::gym_cmd::RecordedVcsCoordinate::Missing,
             }
         })
         .collect()
@@ -301,8 +321,7 @@ pub(super) fn run_trace_bisect_subcommand(
     let check_owned = check_cmd.to_string();
 
     let payload = run_on_lab_runtime(async move {
-        let mut attempts: std::collections::BTreeMap<String, ObservedBisectAttempt> =
-            std::collections::BTreeMap::new();
+        let mut attempts = attempts::BisectAttempts::new();
         let mut open_deck: Option<GymTraceDeck> = None;
 
         if let Some(ref src) = sources_opt {
@@ -321,17 +340,10 @@ pub(super) fn run_trace_bisect_subcommand(
                         if trimmed_ep.is_empty() {
                             continue;
                         }
-                        let entry = attempts.entry(trimmed_ep.to_string()).or_insert_with(|| {
-                            ObservedBisectAttempt {
-                                attempt_id: trimmed_ep.to_string(),
-                                ..ObservedBisectAttempt::default()
-                            }
-                        });
-                        entry.has_sqlite = true;
                         let trimmed_tid = tid.trim();
-                        if !trimmed_tid.is_empty() {
-                            entry.task_id = Some(trimmed_tid.to_string());
-                        }
+                        let owner = (!trimmed_tid.is_empty()).then(|| trimmed_tid.to_owned());
+                        attempts::observe_attempt(&mut attempts, trimmed_ep.to_owned(), owner)
+                            .has_sqlite = true;
                     }
 
                     let turn_ep_rows = sqlx::query(
@@ -345,15 +357,9 @@ pub(super) fn run_trace_bisect_subcommand(
                         if trimmed_ep.is_empty() {
                             continue;
                         }
-                        let entry = attempts.entry(trimmed_ep.to_string()).or_insert_with(|| {
-                            ObservedBisectAttempt {
-                                attempt_id: trimmed_ep.to_string(),
-                                ..ObservedBisectAttempt::default()
-                            }
-                        });
-                        entry.has_sqlite = true;
-                        if entry.task_id.is_none() {
-                            entry.task_id = infer_task_id_from_attempt_id(trimmed_ep);
+                        if !attempts.values().any(|a| a.attempt_id == trimmed_ep) {
+                            attempts::observe_attempt(&mut attempts, trimmed_ep.to_owned(), None)
+                                .has_sqlite = true;
                         }
                     }
                 }
@@ -373,23 +379,12 @@ pub(super) fn run_trace_bisect_subcommand(
         )
         .map_err(anyhow::Error::new)?;
 
-        let attempts_for_same_task = selected_attempt
-            .as_ref()
-            .and_then(ObservedBisectAttempt::effective_task_id)
-            .map_or(0, |tid| {
-                attempts
-                    .values()
-                    .filter(|a| a.attempt_id == tid || a.matches_task_selector(&tid))
-                    .count()
-            });
-
         let archive_path = resolve_replay_archive_path_for_attempt(
             explicit_arch_owned.as_deref(),
             dir_for_resolve.as_deref(),
             selector_owned.as_deref(),
             selected_attempt.as_ref(),
-            attempts.len(),
-            attempts_for_same_task,
+            &attempts,
         )
         .map_err(anyhow::Error::new)?;
 
@@ -451,7 +446,7 @@ pub(super) fn run_trace_bisect_subcommand(
                 m.global_step.to_string(),
                 m.actor_id.as_str().to_string(),
                 m.turn_id.0.to_string(),
-                m.jj_op_id.chars().take(12).collect::<String>(),
+                m.jj_op_id.preview(12),
             ),
             None => (
                 "-".to_string(),

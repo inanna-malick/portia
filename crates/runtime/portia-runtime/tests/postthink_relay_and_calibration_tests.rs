@@ -58,7 +58,7 @@ impl PostThinkMockWorker {
             policy,
             provenance: RuntimeProvenance {
                 requested_model: "Qwen/Qwen3.5-4B".to_string(),
-                resolved_model_family: Some("Qwen/Qwen3.5-4B".to_string()),
+                resolved_model_family: Some("Qwen/Qwen3.5-4B".parse().unwrap()),
                 ..RuntimeProvenance::default()
             },
             active_slot: "default".to_string(),
@@ -543,7 +543,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         BankResolutionPolicy::AllRequestedMounted,
         RawMode::Unsupported,
     );
-    mock_fallback.provenance.resolved_model_family = Some("Qwen/Qwen3-4B".into());
+    mock_fallback.provenance.resolved_model_family = Some("Qwen/Qwen3-4B".parse().unwrap());
     mock_fallback.sampled_queue = VecDeque::from([
         (
             RelayPhase::ThinkingBody,
@@ -563,7 +563,11 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         Mode::Read,
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
         ForcedPayloadSpec::PreTokenized {
-            body_tokens: vec![(910, "SELECT 1;".to_string())],
+            body_tokens: vec![
+                (910, "SELECT".into()),
+                (912, " country".into()),
+                (913, " FROM t;".into()),
+            ],
             close_tag_tokens: vec![
                 (TOKEN_NEWLINE, "\n".to_string()),
                 (911, "</sql>".to_string()),
@@ -574,6 +578,12 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     .expect("mock fallback calibration");
     assert_eq!(cap_fb.generated_plan_line, "Fallback thought.\n");
     assert!(cap_fb.plan_rows.is_empty());
+    let column = cap_fb
+        .payload_rows
+        .iter()
+        .find(|row| row.boundary == portia_runtime::CaptureBoundary::AfterSelect)
+        .expect("direct projection capture on the post-think schedule");
+    assert_eq!((column.position, column.target_token_id), (1, 912));
     assert_eq!(
         mock_fallback.last_raw_req.unwrap().stop_token_ids,
         [QWEN3_THINK_CLOSE, QWEN3_IM_END, 151_643]

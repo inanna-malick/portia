@@ -14,17 +14,14 @@ use crate::category::discourse::DiscourseWorldSpec;
 use crate::category::morphism::TwinPair;
 use crate::category::reduction::{Certificate, OpenScorePolicy, ReductionWorldSpec};
 use crate::category::world::{CategoryWorldSpec, OptionLabel};
+use portia_core::{QwenStopReason, TokenId};
 use serde::{Deserialize, Serialize};
 
-pub const QWEN3_ENDOFTEXT_TOKEN_ID: u32 = 151_643;
-
-pub const QWEN3_IM_START_TOKEN_ID: u32 = 151_644;
-
-pub const QWEN3_IM_END_TOKEN_ID: u32 = 151_645;
-
-pub const QWEN3_TOOL_CALL_OPEN_TOKEN_ID: u32 = 151_657;
-
-pub const QWEN3_TOOL_CALL_CLOSE_TOKEN_ID: u32 = 151_658;
+pub use portia_core::bpe::{
+    QWEN3_EOS_ENDOFTEXT as QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END as QWEN3_IM_END_TOKEN_ID,
+    QWEN3_IM_START as QWEN3_IM_START_TOKEN_ID, QWEN3_TOOL_CALL_CLOSE as QWEN3_TOOL_CALL_CLOSE_TOKEN_ID,
+    QWEN3_TOOL_CALL_OPEN as QWEN3_TOOL_CALL_OPEN_TOKEN_ID,
+};
 
 /// Tool-call credit policy separating pure static checkpoints (`Row A1`, where emitting
 /// `<tool_call>` `151657` earns `0` credit) from declared fixed-tensor executor runs (`Row A2`).
@@ -36,74 +33,54 @@ pub enum ToolCreditPolicy {
     RowA2AllowDeclaredTool,
 }
 
+/// Requested maximum number of newly generated tokens for an observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GenerationTokenBudget(pub usize);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservedStopReason {
-    MessageEndToken { token_id: u32 },
-    EndOfTextToken { token_id: u32 },
-    NextRoleTurnLeak { token_id: u32 },
-    MaxTokensCap { cap: u32 },
-    OtherStopToken { token_id: u32 },
+    MessageEndToken { token_id: TokenId },
+    EndOfTextToken { token_id: TokenId },
+    NextRoleTurnLeak { token_id: TokenId },
+    MaxTokensCap { cap: GenerationTokenBudget },
+    OtherStopToken { token_id: TokenId },
     TextOnlyUnspecified,
 }
 
 impl ObservedStopReason {
-    /// Classify a raw Qwen3 stop token and cap-censorship flag into a typed [`ObservedStopReason`].
+    /// Classify an observed token when the source only records the token ID.
     #[must_use]
-    pub const fn from_qwen_stop_token(
-        stop_token_id: Option<u32>,
-        hit_max_tokens_cap: bool,
-    ) -> Self {
-        match stop_token_id {
-            Some(QWEN3_IM_END_TOKEN_ID) => Self::MessageEndToken {
-                token_id: QWEN3_IM_END_TOKEN_ID,
-            },
-            Some(QWEN3_ENDOFTEXT_TOKEN_ID) => Self::EndOfTextToken {
-                token_id: QWEN3_ENDOFTEXT_TOKEN_ID,
-            },
-            Some(QWEN3_IM_START_TOKEN_ID) => Self::NextRoleTurnLeak {
-                token_id: QWEN3_IM_START_TOKEN_ID,
-            },
-            Some(token_id) => {
-                if hit_max_tokens_cap {
-                    Self::MaxTokensCap { cap: token_id }
-                } else {
-                    Self::OtherStopToken { token_id }
-                }
-            }
-            None => {
-                if hit_max_tokens_cap {
-                    Self::MaxTokensCap { cap: 0 }
-                } else {
-                    Self::TextOnlyUnspecified
-                }
-            }
+    pub const fn from_qwen_stop_token(token_id: TokenId) -> Self {
+        match token_id.get() {
+            QWEN3_IM_END_TOKEN_ID => Self::MessageEndToken { token_id },
+            QWEN3_ENDOFTEXT_TOKEN_ID => Self::EndOfTextToken { token_id },
+            QWEN3_IM_START_TOKEN_ID => Self::NextRoleTurnLeak { token_id },
+            _ => Self::OtherStopToken { token_id },
         }
     }
 
-    /// Bridge a JSON-RPC worker `"stop_reason"` wire tag (`"im_end_151645"`, `"endoftext_151643"`,
-    /// `"im_start_151644"`, `"other_stop_token"`, `"length_cap_censored"`) into [`ObservedStopReason`].
+    /// Retain the worker's termination reason even when it consumed the stop token.
     #[must_use]
     pub fn from_qwen_worker_stop(
-        stop_reason: &str,
-        raw_stop_token_id: Option<u32>,
-        max_new_tokens: u32,
+        stop_reason: QwenStopReason,
+        raw_stop_token_id: Option<TokenId>,
+        budget: GenerationTokenBudget,
     ) -> Self {
         match stop_reason {
-            "im_end_151645" => Self::MessageEndToken {
-                token_id: raw_stop_token_id.unwrap_or(QWEN3_IM_END_TOKEN_ID),
+            QwenStopReason::ImEnd151645 => Self::MessageEndToken {
+                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_IM_END_TOKEN_ID)),
             },
-            "endoftext_151643" => Self::EndOfTextToken {
-                token_id: raw_stop_token_id.unwrap_or(QWEN3_ENDOFTEXT_TOKEN_ID),
+            QwenStopReason::EndOfText151643 => Self::EndOfTextToken {
+                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_ENDOFTEXT_TOKEN_ID)),
             },
-            "im_start_151644" => Self::NextRoleTurnLeak {
-                token_id: raw_stop_token_id.unwrap_or(QWEN3_IM_START_TOKEN_ID),
+            QwenStopReason::ImStart151644 => Self::NextRoleTurnLeak {
+                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_IM_START_TOKEN_ID)),
             },
-            "length_cap_censored" => Self::MaxTokensCap {
-                cap: max_new_tokens,
-            },
-            "other_stop_token" => Self::from_qwen_stop_token(raw_stop_token_id, false),
-            _ => Self::from_qwen_stop_token(raw_stop_token_id, false),
+            QwenStopReason::OtherStopToken => raw_stop_token_id
+                .map_or(Self::TextOnlyUnspecified, Self::from_qwen_stop_token),
+            QwenStopReason::LengthCapCensored => Self::MaxTokensCap { cap: budget },
         }
     }
 }
@@ -124,7 +101,7 @@ impl ModelObservation {
             || matches!(
                 self.stop_reason,
                 ObservedStopReason::OtherStopToken {
-                    token_id: QWEN3_TOOL_CALL_OPEN_TOKEN_ID | QWEN3_TOOL_CALL_CLOSE_TOKEN_ID
+                    token_id: TokenId(QWEN3_TOOL_CALL_OPEN_TOKEN_ID | QWEN3_TOOL_CALL_CLOSE_TOKEN_ID)
                 }
             )
             || self.emitted_token_ids.iter().any(|&tid| {
@@ -140,13 +117,13 @@ impl ModelObservation {
             self.stop_reason,
             ObservedStopReason::NextRoleTurnLeak { .. }
                 | ObservedStopReason::OtherStopToken {
-                    token_id: QWEN3_IM_START_TOKEN_ID
+                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
                 }
                 | ObservedStopReason::MessageEndToken {
-                    token_id: QWEN3_IM_START_TOKEN_ID
+                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
                 }
                 | ObservedStopReason::EndOfTextToken {
-                    token_id: QWEN3_IM_START_TOKEN_ID
+                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
                 }
         ) || self.emitted_token_ids.contains(&QWEN3_IM_START_TOKEN_ID)
             || self.response_text.contains("<|im_start|>")

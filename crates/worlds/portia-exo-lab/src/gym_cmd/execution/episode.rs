@@ -1,12 +1,10 @@
 use super::*;
 
-/// Resolve `tokenizer.json` from an explicit `--tokenizer-json` file/directory override (when
-/// provided) or from `model`'s local path / HuggingFace Hub cache, loading both [`HfPlainBpeEncoder`]
-/// and [`TokenizerHarness`] fail-closed with [`GymError::TokenizerResolution`].
-pub fn resolve_plain_bpe_encoder(
+/// An absent implicit tokenizer permits offline report inspection. An explicit override must exist.
+pub(crate) fn read_gym_tokenizer(
     model: &str,
     explicit_tokenizer_json: Option<&Path>,
-) -> Result<(Arc<dyn PlainBpeEncoder>, TokenizerHarness, PathBuf), GymError> {
+) -> Result<Option<(PathBuf, Vec<u8>)>, GymError> {
     let tok_path = if let Some(explicit) =
         explicit_tokenizer_json.filter(|p| !p.as_os_str().is_empty())
     {
@@ -24,24 +22,59 @@ pub fn resolve_plain_bpe_encoder(
                 ),
             });
         }
-        candidate
+        Some(candidate)
     } else {
         resolve_tokenizer_json_for_model(model)
             .or_else(|| find_latest_hf_snapshot(model).map(|dir| dir.join("tokenizer.json")))
             .filter(|p| p.is_file())
-            .ok_or_else(|| GymError::TokenizerResolution {
-                model: model.to_string(),
-                detail: "no tokenizer.json found in local path or HuggingFace Hub cache (pass `--tokenizer-json <PATH>`)"
-                    .to_string(),
-            })?
     };
+    tok_path
+        .map(|path| {
+            let bytes = std::fs::read(&path).map_err(|err| GymError::TokenizerResolution {
+                model: model.to_string(),
+                detail: format!("{}: {err}", path.display()),
+            })?;
+            Ok((path, bytes))
+        })
+        .transpose()
+}
 
+/// Load the BPE and grammar encoders from one snapshot of the selected tokenizer.
+pub fn resolve_plain_bpe_encoder(
+    model: &str,
+    explicit_tokenizer_json: Option<&Path>,
+) -> Result<(Arc<dyn PlainBpeEncoder>, TokenizerHarness, PathBuf), GymError> {
+    resolve_bound_plain_bpe_encoder(model, explicit_tokenizer_json, None)
+}
+
+pub(super) fn resolve_bound_plain_bpe_encoder(
+    model: &str,
+    explicit_tokenizer_json: Option<&Path>,
+    binding: Option<&crate::flight_cmd::PatchEvalArmBinding>,
+) -> Result<(Arc<dyn PlainBpeEncoder>, TokenizerHarness, PathBuf), GymError> {
+    let (tok_path, bytes) = read_gym_tokenizer(model, explicit_tokenizer_json)?
+        .ok_or_else(|| GymError::TokenizerResolution {
+            model: model.to_string(),
+            detail: "no tokenizer.json found in local path or HuggingFace Hub cache (pass `--tokenizer-json <PATH>`)".to_string(),
+        })?;
+    if let Some(binding) = binding {
+        let digest = hex::encode(Sha256::digest(&bytes));
+        if binding.tokenizer_sha256.as_ref() != Some(&digest) {
+            return Err(GymError::TokenizerResolution {
+                model: model.to_string(),
+                detail: format!(
+                    "{} differs from the tokenizer in the gym run binding",
+                    tok_path.display()
+                ),
+            });
+        }
+    }
     let encoder =
-        HfPlainBpeEncoder::from_file(&tok_path).map_err(|err| GymError::TokenizerResolution {
+        HfPlainBpeEncoder::from_json_bytes(&bytes).map_err(|err| GymError::TokenizerResolution {
             model: model.to_string(),
             detail: format!("{}: {err}", tok_path.display()),
         })?;
-    let harness = TokenizerHarness::from_hf_tokenizer_json(&tok_path).map_err(|err| {
+    let harness = TokenizerHarness::from_hf_tokenizer_json_bytes(&bytes).map_err(|err| {
         GymError::TokenizerResolution {
             model: model.to_string(),
             detail: format!(
@@ -232,9 +265,7 @@ where
         .await?;
     }
 
-    let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
     let sched_cfg = ActorSchedulerConfig {
-        max_total_turns,
         kv_slot_prefix: exec_opts.kv_slot_prefix.clone(),
         capture_bundle_dir: episode_staging_dir.clone(),
         capture_anchor_kinds: if episode_staging_dir.is_some() {
@@ -242,7 +273,7 @@ where
         } else {
             Vec::new()
         },
-        ..ActorSchedulerConfig::default()
+        ..cfg.scheduler_config()
     };
 
     let deadline = exec_opts

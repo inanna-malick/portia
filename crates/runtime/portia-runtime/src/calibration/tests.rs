@@ -150,7 +150,7 @@ fn sentence_end_plan_capture_typed_history_prefill_parity_and_after_select_bound
         ForcedPayloadSpec::PreTokenized {
             body_tokens: vec![
                 (700, "SELECT".into()),
-                (701, " record_id".into()),
+                (701, " country".into()),
                 (702, " FROM t;".into()),
             ],
             close_tag_tokens: vec![(198, "\n".into()), (703, "</sql>".into())],
@@ -188,6 +188,56 @@ fn sentence_end_plan_capture_typed_history_prefill_parity_and_after_select_bound
         cap.full_turn_wire
     ))
     .unwrap();
+}
+
+#[test]
+fn after_select_uses_the_first_bpe_step_of_a_direct_projection() {
+    fn check(pieces: &[&str], target: Option<usize>, omitted: &[usize], background: &[usize]) {
+        let tokens: Vec<_> = pieces.iter().map(|p| (1, (*p).to_owned())).collect();
+        let close = [(2, "\n".into()), (3, "</sql>".into())];
+        let bounds = classify_payload_capture_boundaries(&tokens, &close);
+        let targets: Vec<_> = bounds
+            .iter()
+            .filter_map(|(i, b)| (b == &CaptureBoundary::AfterSelect).then_some(*i))
+            .collect();
+        assert_eq!(targets, target.into_iter().collect::<Vec<_>>(), "{pieces:?}");
+        assert_eq!(bounds.get(&0), Some(&CaptureBoundary::Opener));
+        for &index in omitted {
+            assert!(!bounds.contains_key(&index), "{pieces:?} step {index}");
+        }
+        for &index in background {
+            assert_eq!(bounds.get(&index), Some(&CaptureBoundary::Background), "{pieces:?}");
+        }
+        for subtoken_index in 0..close.len() {
+            assert_eq!(
+                bounds.get(&(pieces.len() + subtoken_index)),
+                Some(&CaptureBoundary::CloseTag { subtoken_index })
+            );
+        }
+    }
+
+    for column in [" country", " counted_items", " Count", " \"COUNT\"", " `COUNT`"] {
+        check(&["SELECT", column, " FROM t;"], Some(1), &[], &[2]);
+    }
+    check(&["SELECT", " co", "untry", " FROM t;"], Some(1), &[], &[2, 3]);
+    check(&["sE", "lEcT", " ", " co", "untry", " FROM t;"], Some(3), &[1, 2], &[4, 5]);
+    check(&["SELECT ", "", "国", "名", " FROM t;"], Some(1), &[], &[2, 3, 4]);
+    check(&["/*ä*/\n", "SELECT", " t", ".", "\"é\"", " AS x FROM t;"], Some(2), &[1], &[3, 4, 5]);
+    check(&["SELECT co", "untry", " FROM t;"], None, &[1], &[2]);
+    check(&["SEL", "ECT co", "untry", " FROM t;"], None, &[1, 2], &[3]);
+    check(&["SELECT", " /* SELECT */ ", "country", " FROM t;"], Some(2), &[1], &[3]);
+    check(&["SELECT", " t", ".", "*", " FROM t;"], None, &[1], &[2, 3, 4]);
+    check(&["SELECT", " CO", "UNT", "(", "*", ");"], None, &[1], &[2, 3, 4, 5]);
+    check(&["SELECT", " CO", "UNT", " /*x*/ ", "(a) FROM t;"], None, &[1], &[2, 3, 4]);
+    for expr in [" SUM(a)", " *", " DISTINCT a", " ALL a", " 1", " a+b", " 'abc'"] {
+        check(&["SELECT", expr, " FROM t;"], None, &[1], &[2]);
+    }
+    let prose = [(1, "SELECT".into()), (2, " country".into()), (3, " from the menu.".into())];
+    let close = [(4, "\n</to_user>".into())];
+    assert_eq!(
+        classify_payload_capture_boundaries(&prose, &close).get(&1),
+        Some(&CaptureBoundary::Background),
+    );
 }
 
 #[test]

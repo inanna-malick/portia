@@ -1,0 +1,12 @@
+{
+  "exit_speaker_boost_rules": [
+    "R0_chitchat_ask",
+    "R2b_probe_on_join_followup",
+    "R3a_read_after_pragma",
+    "R4_result_readonly_answer",
+    "R5_abstain_zero_rows",
+    "R6_ask_ambiguous_candidates",
+    "R7a_abstain_fk_restrict",
+    "R10_result_after_verify"
+  ]
+}

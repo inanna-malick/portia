@@ -63,11 +63,10 @@ pub fn extract_raw_config_model_types(raw: &serde_json::Value) -> Vec<String> {
 
 pub fn verify_config_model_type_compatible_with_family(
     model_type: &str,
-    canonical_family: &str,
+    canonical_family: &ModelFamily,
 ) -> Result<()> {
-    let parsed_fam = ModelFamily::parse_flexible(canonical_family).ok();
     if is_inkling2_model_type(model_type) {
-        if !parsed_fam.as_ref().is_some_and(ModelFamily::is_inkling) {
+        if !canonical_family.is_inkling() {
             return Err(ModelIdentityError::ModelFamilyConflict {
                 declared: canonical_family.to_string(),
                 discovered: INKLING_2_MINI_MODEL_ID.to_string(),
@@ -76,8 +75,8 @@ pub fn verify_config_model_type_compatible_with_family(
         }
     } else if is_qwen3_dense_model_type(model_type) {
         if matches!(
-            parsed_fam,
-            Some(ModelFamily::Qwen3_5 { .. } | ModelFamily::Inkling2Mini)
+            canonical_family,
+            ModelFamily::Qwen3_5 { .. } | ModelFamily::Inkling2Mini
         ) {
             return Err(ModelIdentityError::ModelFamilyConflict {
                 declared: canonical_family.to_string(),
@@ -87,8 +86,8 @@ pub fn verify_config_model_type_compatible_with_family(
         }
     } else if is_qwen35_hybrid_model_type(model_type)
         && matches!(
-            parsed_fam,
-            Some(ModelFamily::Qwen3 { .. } | ModelFamily::Inkling2Mini)
+            canonical_family,
+            ModelFamily::Qwen3 { .. } | ModelFamily::Inkling2Mini
         )
     {
         return Err(ModelIdentityError::ModelFamilyConflict {
@@ -100,26 +99,14 @@ pub fn verify_config_model_type_compatible_with_family(
     Ok(())
 }
 
-/// Extract canonical model family from `config.json` `model_type` (checking both top-level and `text_config`).
-pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for mt_str in extract_raw_config_model_types(raw) {
-        if let Some(mt) = canonical_family_for_model_type(&mt_str) {
-            let s = mt.to_string();
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeProvenance {
     pub requested_model: String,
-    pub resolved_model_family: Option<String>,
-    pub cartridge_model_family: Option<String>,
+    #[serde(deserialize_with = "deserialize_family_hint")]
+    pub resolved_model_family: Option<ModelFamily>,
+    #[serde(deserialize_with = "deserialize_family_hint")]
+    pub cartridge_model_family: Option<ModelFamily>,
     pub cartridge_sha256: Option<String>,
     pub cartridge_path: Option<String>,
     pub model_mismatch_override: bool,
@@ -139,36 +126,57 @@ pub struct RuntimeProvenance {
     pub measured_hello: Option<MeasuredWorkerHello>,
 }
 
+/// Older workers echoed a local path or opaque launch label in optional identity fields.
+/// Preserve missing identity while still rejecting malformed explicit repository declarations.
+fn deserialize_family_hint<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ModelFamily>, D::Error> {
+    let raw = Option::<String>::deserialize(d)?;
+    super::parse_recorded_model_family(raw.as_deref()).map_err(serde::de::Error::custom)
+}
+
 impl RuntimeProvenance {
-    /// Resolve the first known family from runtime identity, measured hello, or launch hints.
+    fn family_candidates(&self) -> impl Iterator<Item = ModelFamily> + '_ {
+        let resolved_path = self.resolved_model_path.as_deref();
+        let requested = self.requested_model.as_str();
+        let hints = [
+            self.measured_hello.as_ref().map(|h| h.canonical_model_family.as_str()),
+            (Some(requested) != resolved_path).then_some(requested),
+        ];
+        self.resolved_model_family
+            .clone()
+            .into_iter()
+            .chain(hints.into_iter().flatten().filter_map(|hint| {
+                super::family_from_hint(hint).ok().flatten()
+            }))
+            .chain(resolved_path.into_iter().filter_map(|path| {
+                if portia_core::ModelSourceSpec::looks_like_filesystem_path(path) {
+                    super::family_from_hint(path).ok().flatten()
+                } else {
+                    // A two-component local path has the same spelling as a custom repo ID.
+                    ModelFamily::parse_flexible(path)
+                        .ok()
+                        .filter(|family| !matches!(family, ModelFamily::CustomRepo(_)))
+                }
+            }))
+    }
+
+    /// Resolve the checkpoint identity, including custom repositories, before consulting launch hints.
     #[must_use]
     pub fn model_family(&self) -> Option<ModelFamily> {
-        for cand in [
-            self.resolved_model_family.as_deref(),
-            self.measured_hello
-                .as_ref()
-                .map(|h| h.canonical_model_family.as_str()),
-            Some(self.requested_model.as_str()),
-            self.resolved_model_path.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() {
-                if let Ok(fam) = ModelFamily::parse_flexible(trimmed) {
-                    if !matches!(fam, ModelFamily::CustomRepo(_)) {
-                        return Some(fam);
-                    }
-                }
-            }
-        }
-        None
+        self.family_candidates().next()
+    }
+
+    /// A custom repository can still carry a known protocol through a measured hello or snapshot hint.
+    #[must_use]
+    pub fn protocol_family(&self) -> Option<ModelFamily> {
+        self.family_candidates()
+            .find(|family| !matches!(family, ModelFamily::CustomRepo(_)))
     }
 
     #[must_use]
     pub fn qwen_turn_wire_style(&self) -> portia_core::QwenTurnWireStyle {
-        self.model_family()
+        self.protocol_family()
             .map_or_else(Default::default, |family| family.default_qwen_wire_style())
     }
 }

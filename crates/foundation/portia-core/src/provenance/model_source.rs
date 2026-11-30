@@ -140,6 +140,13 @@ impl fmt::Display for CanonicalRepoId {
     }
 }
 
+/// Whether lookup is limited to SQL cartridges distributed with Portia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlCartridgeLookup {
+    ShippedOnly,
+    IncludeUserInstalled,
+}
+
 /// Closed-domain model architecture & family identity (`0` `Option<String>` model-family mush!).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -217,24 +224,26 @@ impl ModelFamily {
     }
 
     #[must_use]
-    pub const fn default_sql_cartridge_filename(&self) -> Option<&'static str> {
-        match self {
-            Self::Qwen3_5 {
-                scale: QwenScaleBand::B0_8,
-                variant: QwenTuningVariant::Base,
-            } => Some("portia_v3_unified_cartridge_08b_base.json"),
-            Self::Qwen3_5 {
-                scale: QwenScaleBand::B2,
-                variant: QwenTuningVariant::Base,
-            } => Some("portia_v3_unified_cartridge_2b_base.json"),
-            Self::Qwen3_5 {
-                scale: QwenScaleBand::B4,
-                variant: QwenTuningVariant::Base,
-            } => Some("portia_v3_unified_cartridge_4b_base.json"),
-            Self::Qwen3 { .. }
-            | Self::Qwen3_5 { .. }
-            | Self::Inkling2Mini
-            | Self::CustomRepo(_) => None,
+    pub const fn default_sql_cartridge_filename(
+        &self,
+        lookup: SqlCartridgeLookup,
+    ) -> Option<&'static str> {
+        use QwenScaleBand::{B0_8, B2, B4, B9};
+        use QwenTuningVariant::{Base, Instruct};
+        use SqlCartridgeLookup::IncludeUserInstalled;
+        let Self::Qwen3_5 { scale, variant } = self else {
+            return None;
+        };
+        match (scale, variant, lookup) {
+            (B0_8, Base, _) => Some("portia_v3_unified_cartridge_08b_base.json"),
+            (B2, Base, _) => Some("portia_v3_unified_cartridge_2b_base.json"),
+            (B4, Base, _) => Some("portia_v3_unified_cartridge_4b_base.json"),
+            (B9, Base, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_9b_base.json"),
+            (B0_8, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_08b.json"),
+            (B2, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_2b.json"),
+            (B4, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_4b.json"),
+            (B9, Instruct, IncludeUserInstalled) => Some("portia_v3_unified_cartridge_9b.json"),
+            _ => None,
         }
     }
 

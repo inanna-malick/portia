@@ -740,6 +740,51 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         for frac in receipt["witness_retained_fractions"].values():
             self.assertAlmostEqual(frac, 0.5, places=4)
 
+    def test_exit_speaker_policy_reaches_orient_solver_from_legacy_and_custom_plans(self):
+        from mech_interp import fisher_compiler as fisher
+
+        for source, boosts in (("embedded_v1", None), ("embedded_v2", [0, 1]),
+                               ("explicit_v2", None), ("explicit_v1", [])):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                meta, tensors = _build_postthink_9b_capture_bundle()
+                save_file(tensors, root / "acts.safetensors")
+                meta["activations_safetensors"] = "acts.safetensors"
+                plan = meta["lowered_circuit_plan"]
+                plan["ribbon_bridge"]["wires"] = []  # One direct solver call per obligation.
+                ids = [ob["obligation_id"] for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"]
+                sharp = {1, 2}
+                router = plan["orient_router"]
+                router["sharp_boundary_rules"] = [ids[i] for i in sorted(sharp)]
+                plan_path = None
+                if boosts is not None:
+                    router["exit_speaker_boost_rules"] = [ids[i] for i in boosts]
+                wire = ({"schema_version": "portia-circuit-plan-v2",
+                         "domain_spec": {"domain": "sql", "legacy_sql_plan": plan}}
+                        if source.endswith("_v2") else plan)
+                meta["lowered_circuit_plan"] = wire
+                if source.startswith("explicit_"):
+                    plan_path = root / "plan.json"
+                    plan_path.write_text(json.dumps(wire))
+                    del meta["lowered_circuit_plan"]
+                cap_path = root / "capture.json"
+                cap_path.write_text(json.dumps(meta))
+                with patch.object(fisher, "try_resolve_portia_cli_binary", return_value=None), \
+                     patch.object(fisher, "solve_fisher_reverse_bias_slot_pair",
+                                  wraps=fisher.solve_fisher_reverse_bias_slot_pair) as solver:
+                    compile_fisher_cartridge_from_captures(cap_path, fit_trajs={0}, guard_trajs={1},
+                                                           circuit_plan_path=plan_path)
+                orient = [call.kwargs for call in solver.call_args_list if call.kwargs.get("irls_bg_thresh") == -6.5
+                          and "min_pos_row_cap" in call.kwargs and call.kwargs["min_pos_row_cap"] in (None, 58.0)]
+                self.assertEqual(len(orient), len(ids))
+                for i, kwargs in enumerate(orient):
+                    boosted = i in ([1, 2, 3] if boosts is None else boosts)
+                    self.assertEqual(kwargs["pos_weight"], 95.0 * (1.55 if boosted else 1.0))
+                    self.assertEqual(kwargs["g_pos"], 4.85 if boosted else 4.2)
+                    self.assertEqual(kwargs["min_pos_row_cap"], 58.0 if boosted else None)
+                    self.assertEqual(kwargs["irls_steps"], 7 if boosted or i in sharp else 5)
+                    self.assertEqual(kwargs["neg_weight"], 85.0 * (1.55 if i in sharp else 1.0))
+
     def test_compile_and_guard_postthink_capture_with_zero_modeplan_rows(self) -> None:
         for include_empty_plan_obs, omit_period in ((True, False), (False, True)):
             with self.subTest(empty_plan_obs=include_empty_plan_obs, omit_period=omit_period), tempfile.TemporaryDirectory() as tmp:

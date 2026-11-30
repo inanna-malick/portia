@@ -1,11 +1,16 @@
 //! Multi-arm `stock / sham / patch` A/B evaluation (`portia-lab gym --patch-eval-spec <SPEC.json>`, `D-09`).
 
 use crate::gym_cmd::{
-    run_gym_command, GymError, GymRunConfig, GymSuiteFilter, GymSweepReport,
+    read_gym_tokenizer, run_gym_command_with_binding, GymError, GymRunConfig, GymSuiteFilter,
+    GymSweepReport,
 };
-use crate::lab_cli::write_json_atomic_persist;
-use portia_compiler::model_identity::resolve_default_worker_python;
+use crate::lab_cli::{episodes_jsonl_path_for_out_json, write_json_atomic_persist};
+use portia_compiler::model_identity::{
+    normalize_model_identifier, resolve_default_worker_python, WorkerLaunchOptions,
+};
 use portia_core::exo::{CartridgeRequestSpec, D1ExperimentArm};
+use portia_core::{ModelFamily, TmlReasoningEffort};
+use portia_runtime::resolve_and_inspect_worker_cartridge;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,27 +20,175 @@ use std::path::{Path, PathBuf};
 pub const GYM_PATCH_EVAL_SCHEMA_VERSION: &str = "portia-gym-patch-eval-v1";
 pub const PATCH_EVAL_ARM_BINDING_FILENAME: &str = "arm_run_binding.json";
 
-/// Persisted per-arm configuration & artifact digest binding (`<arm_dir>/arm_run_binding.json`, `B9`)
-/// verified before `--resume` reuses completed rows under an arm directory.
+/// Effective configuration persisted alongside every gym ledger, including each named A/B arm.
+/// Resume validates the binding before reading a completed result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEvalArmBinding {
     pub model: String,
+    pub checkpoint_revision: Option<String>,
     pub suite: GymSuiteFilter,
-    pub arm_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_name: Option<String>,
     pub canonical_bundle_arm: D1ExperimentArm,
     pub cartridge_spec: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    pub seed: u64,
+    pub effort: TmlReasoningEffort,
+    pub max_turns: u32,
+    pub catastrophe_max_turns: u32,
+    pub max_orient_thinking_tokens: usize,
+    pub max_plan_gear_tokens: usize,
+    pub max_tool_payload_tokens: usize,
+    pub soft_fold_context_tokens: usize,
+    pub hard_fold_context_tokens: usize,
+    pub doorway_charter_max_tokens: usize,
+    pub agent_timeout_secs_override: Option<u64>,
+    pub mine_siblings_k: usize,
+    pub tokenizer_sha256: Option<String>,
 }
 
-fn sha256_file_if_exists(path: &Path) -> Result<Option<String>, GymError> {
-    if !path.is_file() {
-        return Ok(None);
+impl PatchEvalArmBinding {
+    /// Resolve the same effective cartridge as worker startup, including environment and model defaults.
+    /// A standalone report has no named A/B arm.
+    pub fn from_config(cfg: &GymRunConfig, arm_name: Option<&str>) -> Result<Self, GymError> {
+        let manifest_path = cfg.manifest_json.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "gym binding requires a task manifest",
+            )
+        })?;
+        let manifest_sha256 = hex::encode(Sha256::digest(std::fs::read(manifest_path)?));
+        Self::from_manifest_digest(cfg, arm_name, manifest_sha256)
     }
-    let bytes = std::fs::read(path)?;
-    Ok(Some(hex::encode(Sha256::digest(&bytes))))
+
+    pub(crate) fn from_manifest_digest(
+        cfg: &GymRunConfig,
+        arm_name: Option<&str>,
+        manifest_sha256: String,
+    ) -> Result<Self, GymError> {
+        if let Some(name) = arm_name {
+            sanitize_patch_eval_arm_dir_name(name)?;
+        }
+        let options = WorkerLaunchOptions {
+            model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_owned()),
+            ..WorkerLaunchOptions::default()
+        };
+        let cartridge = resolve_and_inspect_worker_cartridge(
+            &cfg.model,
+            &cfg.cartridge_request_spec(),
+            &options,
+        )?;
+        let checkpoint_revision = cartridge.provenance().checkpoint_revision.clone();
+        let cartridge_spec = cartridge
+            .report_cartridge_path()
+            .unwrap_or_else(|| "none".to_owned());
+        let tokenizer_sha256 = read_gym_tokenizer(&cfg.model, cfg.tokenizer_json.as_deref())?
+            .map(|(_, bytes)| hex::encode(Sha256::digest(bytes)));
+        let scheduler = cfg.scheduler_config();
+        let profile = scheduler.resource_profile;
+        Ok(Self {
+            model: normalize_model_identifier(&cfg.model),
+            checkpoint_revision,
+            suite: cfg.suite.clone(),
+            arm_name: arm_name.map(str::to_owned),
+            canonical_bundle_arm: cfg.arm,
+            cartridge_spec,
+            cartridge_sha256: cartridge.expected_sha256,
+            manifest_sha256: Some(manifest_sha256),
+            seed: cfg.seed,
+            effort: cfg.effort,
+            max_turns: scheduler.max_total_turns,
+            catastrophe_max_turns: profile.breakpoints.catastrophe_max_turns,
+            max_orient_thinking_tokens: profile.max_orient_thinking_tokens,
+            max_plan_gear_tokens: profile.max_plan_gear_tokens,
+            max_tool_payload_tokens: profile.max_tool_payload_tokens,
+            soft_fold_context_tokens: scheduler.soft_fold_context_tokens,
+            hard_fold_context_tokens: scheduler.hard_fold_context_tokens,
+            doorway_charter_max_tokens: profile.doorway_charter_max_tokens,
+            agent_timeout_secs_override: cfg.agent_timeout_secs_override,
+            mine_siblings_k: cfg.mine_siblings_k,
+            tokenizer_sha256,
+        })
+    }
+
+    fn binding_path(&self, out: &Path) -> PathBuf {
+        // A standalone invocation targeting an A/B report must consult its original binding.
+        // Otherwise two stale sidecars could independently claim the same ledger.
+        if self.arm_name.is_some()
+            || (out.file_name().is_some_and(|name| name == "report.json")
+                && out.parent().and_then(Path::parent).and_then(Path::file_name)
+                    .is_some_and(|name| name == "arms"))
+        {
+            return out.with_file_name(PATCH_EVAL_ARM_BINDING_FILENAME);
+        }
+        let mut path = out.as_os_str().to_owned();
+        path.push(".run_binding.json");
+        PathBuf::from(path)
+    }
+
+    /// Fail before using, replacing or labeling any nonempty ledger or summary.
+    /// An earlier partial binding cannot establish the missing settings of existing results.
+    fn validate_existing(&self, out: &Path, resume: bool) -> Result<bool, GymError> {
+        let path = self.binding_path(out);
+        let matches = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).is_ok_and(|mut stored| {
+                // Completed results can travel without the model's tokenizer cache. Any pending
+                // generation still requires a tokenizer matching the binding before worker launch.
+                if resume && self.tokenizer_sha256.is_none() {
+                    stored.tokenizer_sha256 = None;
+                }
+                stored == *self
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        if !matches {
+            for result in [out.to_owned(), episodes_jsonl_path_for_out_json(out)] {
+                match std::fs::metadata(&result) {
+                    Ok(meta) if meta.len() > 0 => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "cannot use {}: run binding {} is missing or differs in model, cartridge, task manifest, or generation settings",
+                                result.display(), path.display()
+                            ),
+                        ).into());
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Serialize writers for a report across binding creation, ledger updates and final publication.
+    pub(crate) fn reserve(&self, out: &Path, resume: bool) -> Result<std::fs::File, GymError> {
+        self.validate_existing(out, resume)?;
+        let binding_path = self.binding_path(out);
+        let mut lock_path = out.as_os_str().to_owned();
+        lock_path.push(".run.lock");
+        if let Some(parent) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock().map_err(|err| {
+            std::io::Error::other(format!("cannot lock gym report {}: {err}", out.display()))
+        })?;
+        if !self.validate_existing(out, resume)? {
+            write_json_atomic_persist(&binding_path, self)
+                .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))?;
+        }
+        Ok(lock)
+    }
 }
 
 /// Single arm inside a containerized `DeepSWE` [`GymPatchEvalSpec`].
@@ -226,7 +379,7 @@ pub fn derive_patch_eval_arm_config(
 ///
 /// If `<SPEC.json>` is a prompt-level `inkling_lab` `PatchEvalSpecManifest` (contains `"prompts"` or
 /// `"overlays"` without `"arms"`), delegates directly to `python -m inkling_lab eval-patch`;
-/// otherwise runs each containerized `DeepSWE` arm through [`run_gym_command`] in its own isolated
+/// otherwise runs each containerized `DeepSWE` arm through [`crate::gym_cmd::run_gym_command`] in its own isolated
 /// `<parent>/arms/<sanitized_arm_name>/` artifact subdirectory and assembles a paired A/B comparison report.
 pub fn run_gym_patch_eval_spec(
     spec_path: &Path,
@@ -333,36 +486,23 @@ pub fn run_gym_patch_eval_spec(
     let eff_model = spec.model.unwrap_or_else(|| base_cfg.model.clone());
     let eff_suite = spec.suite.unwrap_or_else(|| base_cfg.suite.clone());
     let eff_manifest = spec.manifest_json.or_else(|| base_cfg.manifest_json.clone());
-    let manifest_sha256 = match eff_manifest.as_deref() {
-        Some(mp) => sha256_file_if_exists(mp)?,
-        None => None,
-    };
-
+    let manifest_path = eff_manifest.as_deref().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "gym patch evaluation requires a task manifest",
+        )
+    })?;
+    let manifest_sha256 = hex::encode(Sha256::digest(std::fs::read(manifest_path)?));
     let mut seen_arm_dirs = BTreeSet::new();
-    for arm_spec in &spec.arms {
+    let mut prepared_arms = Vec::with_capacity(spec.arms.len());
+    for arm_spec in spec.arms {
         let slug = sanitize_patch_eval_arm_dir_name(&arm_spec.name)?;
         if !seen_arm_dirs.insert(slug.clone()) {
             return Err(GymError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "duplicate patch-eval-spec arm directory slug {slug:?} (from arm name {:?})",
-                    arm_spec.name
-                ),
+                format!("duplicate patch-eval-spec arm directory slug {slug:?} (from arm name {:?})", arm_spec.name),
             )));
         }
-    }
-
-    let mut raw_arm_reports: Vec<(
-        GymPatchEvalArmSpec,
-        String,
-        Option<String>,
-        GymSweepReport,
-    )> = Vec::with_capacity(spec.arms.len());
-    let mut stock_rate_opt: Option<f64> = None;
-    let mut per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
-    let mut per_task_outcomes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-
-    for arm_spec in spec.arms {
         let arm_cfg = derive_patch_eval_arm_config(
             base_cfg,
             &arm_spec,
@@ -370,46 +510,31 @@ pub fn run_gym_patch_eval_spec(
             &eff_suite,
             eff_manifest.as_deref(),
         )?;
-        let cart_spec_label = match CartridgeRequestSpec::from_optional_cli_path(
-            arm_cfg.cartridge.as_deref(),
-        ) {
-            CartridgeRequestSpec::UnpatchedBase => "none".to_string(),
-            CartridgeRequestSpec::AutoDefaultForModel => "auto_default".to_string(),
-            CartridgeRequestSpec::ExplicitFile(ref p) => p.to_string_lossy().to_string(),
-        };
-        let cart_sha256 = match arm_cfg.cartridge.as_deref() {
-            Some(p) if p != Path::new("none") => sha256_file_if_exists(p)?,
-            _ => None,
-        };
-        let binding = PatchEvalArmBinding {
-            model: eff_model.clone(),
-            suite: eff_suite.clone(),
-            arm_name: arm_spec.name.clone(),
-            canonical_bundle_arm: arm_spec.arm,
-            cartridge_spec: cart_spec_label.clone(),
-            cartridge_sha256: cart_sha256.clone(),
-            manifest_sha256: manifest_sha256.clone(),
-        };
-        if let Some(ref arm_out_p) = arm_cfg.out_json {
-            let binding_path = arm_out_p.with_file_name(PATCH_EVAL_ARM_BINDING_FILENAME);
-            if arm_cfg.resume && binding_path.is_file() {
-                let prev_txt = std::fs::read_to_string(&binding_path)?;
-                let prev_binding: PatchEvalArmBinding = serde_json::from_str(&prev_txt)?;
-                if prev_binding != binding {
-                    return Err(GymError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "cannot `--resume` patch-eval arm {:?} after changing arm configuration or cartridge digest (previous={prev_binding:?}, current={binding:?}, B9)",
-                            arm_spec.name
-                        ),
-                    )));
-                }
-            }
-            write_json_atomic_persist(&binding_path, &binding)
-                .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))?;
+        let binding = PatchEvalArmBinding::from_manifest_digest(
+            &arm_cfg,
+            Some(&arm_spec.name),
+            manifest_sha256.clone(),
+        )?;
+        if let Some(out) = &arm_cfg.out_json {
+            binding.validate_existing(out, arm_cfg.resume)?;
         }
+        prepared_arms.push((arm_spec, arm_cfg, binding));
+    }
 
-        let rep = run_gym_command(&arm_cfg)?;
+    let mut raw_arm_reports: Vec<(
+        GymPatchEvalArmSpec,
+        String,
+        Option<String>,
+        GymSweepReport,
+    )> = Vec::with_capacity(prepared_arms.len());
+    let mut stock_rate_opt: Option<f64> = None;
+    let mut per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut per_task_outcomes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    for (arm_spec, arm_cfg, binding) in prepared_arms {
+        let rep = run_gym_command_with_binding(&arm_cfg, Some(&binding))?;
+        let cart_spec_label = binding.cartridge_spec;
+        let cart_sha256 = binding.cartridge_sha256;
         if arm_spec.arm == D1ExperimentArm::Stock && stock_rate_opt.is_none() {
             stock_rate_opt = Some(rep.pass_rate);
         }
@@ -473,7 +598,7 @@ pub fn run_gym_patch_eval_spec(
         schema_version: GYM_PATCH_EVAL_SCHEMA_VERSION.to_string(),
         model: eff_model,
         suite: eff_suite,
-        manifest_sha256,
+        manifest_sha256: Some(manifest_sha256),
         arms: arm_summaries,
         per_task_verdicts,
         per_task_outcomes,

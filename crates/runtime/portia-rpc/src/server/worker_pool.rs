@@ -63,15 +63,15 @@ fn try_compute_local_checkpoint_key(
         return None;
     }
     let worker_model_id = model_source.worker_model_id();
-    let fam_str = model_source
+    let family = model_source
         .family()
-        .map(ModelFamily::canonical_id)
+        .cloned()
         .or_else(|| resolve_model_family(&worker_model_id, explicit_family).ok().flatten());
     let env_dt = std::env::var("PORTIA_DTYPE")
         .ok()
         .and_then(|raw| ComputeDtype::parse_canonical(&raw).ok())
         .unwrap_or(ComputeDtype::Bfloat16);
-    compute_snapshot_compatibility_key(&resolved_dir, fam_str.as_deref(), env_dt, None)
+    compute_snapshot_compatibility_key(&resolved_dir, family.map(String::from).as_deref(), env_dt, None)
         .ok()
 }
 

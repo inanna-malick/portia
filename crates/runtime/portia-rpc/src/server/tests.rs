@@ -266,7 +266,8 @@ fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
         .unwrap()
         .execute_raw_setup(
             "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);
-             INSERT INTO widgets VALUES (1, 'valve', 12), (2, 'gasket', 30);",
+             INSERT INTO widgets VALUES (1, 'valve', 12), (2, 'gasket', 30);
+             CREATE VIEW widgets_view AS SELECT id FROM widgets;",
         )
         .unwrap();
     let mock_worker = dir.path().join("noop_worker.py");
@@ -347,6 +348,14 @@ fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
     };
     assert_eq!(insp["total_tokens_in_kv"], json!(0));
     assert_eq!(insp["task_count"], json!(0));
+    let tables = insp["sqlite_state"]["tables"].as_array().unwrap();
+    for (name, expected) in [
+        ("widgets", portia_sql::TableRowCount::Exact(2)),
+        ("widgets_view", portia_sql::TableRowCount::Unknown),
+    ] {
+        let table = tables.iter().find(|table| table["table_name"] == name).unwrap();
+        assert_eq!(table["row_count"], json!(expected));
+    }
 }
 
 #[test]

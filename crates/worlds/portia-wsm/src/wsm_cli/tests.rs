@@ -7,7 +7,7 @@ use crate::wsm_cmd::custody_runner::HashedCustodyItemVerdict;
 use clap::Parser;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
-use portia_worlds_extra::category::CategoryPartition;
+use portia_worlds_extra::category::{CategoryPartition, GenerationTokenBudget, ObservedStopReason};
 use portia_runtime::StdioQwenWorkerClient;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -192,7 +192,7 @@ for line in sys.stdin:
     elif op == "generate_raw_tokens":
         assert req.get("prefix_slot_id") == "default", f"expected prefix_slot_id=default, got {req}"
         assert not req.get("prompt_token_ids"), f"unexpected double-prefill prompt_token_ids in {req}"
-        if prefills == 6:
+        if prefills == 6 or req["max_new_tokens"] != 64:
             resp = {
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [1, 2],
@@ -262,6 +262,16 @@ for line in sys.stdin:
     assert_eq!(cue_rep.target_onset_vs_stock.cue_only_correct, 0);
     assert_eq!(cue_rep.lookalike_onset_vs_stock.both_correct, 0);
     assert_eq!(cue_rep.lookalike_onset_vs_stock.cue_only_correct, 0);
+
+    let (capped, _) = exec
+        .generate_continuation_observation("Budget test", "", usize::MAX)
+        .unwrap();
+    assert_eq!(
+        capped.stop_reason,
+        ObservedStopReason::MaxTokensCap {
+            cap: GenerationTokenBudget(usize::MAX),
+        }
+    );
 }
 
 #[test]

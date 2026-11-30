@@ -52,7 +52,8 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
     let resolved_family_hint = worker
         .provenance
         .resolved_model_family
-        .clone()
+        .as_ref()
+        .map(portia_core::ModelFamily::canonical_id)
         .or_else(|| model_family.map(str::to_owned));
     let stop_token_ids = resolve_row_a2_stop_token_ids(
         worker.measured_hello(),

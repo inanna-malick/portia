@@ -9,7 +9,7 @@ use portia_core::{Mode, SessionWritePolicy, WriteConfirmState};
 use portia_sql::{
     DbAccessMode, DbTarget, EpisodeObservation, LiveSqlSessionDriver, ObservationOperation,
     QualifiedTableRef, ReadPurpose, SqlDialectKind, SqlQueryBudget,
-    SqlWriteOp, SqlxMultiDbBackend, TableName,
+    SqlWriteOp, SqlxMultiDbBackend, TableName, TableRowCount,
 };
 
 struct EphemeralDockerContainer {
@@ -294,6 +294,13 @@ fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server(
     ] {
         admin.execute_raw_setup(ddl).expect(ddl);
     }
+    let orders = admin.discover_schemas().unwrap().into_iter()
+        .find(|table| table.table_name == "orders").unwrap();
+    assert!(matches!(orders.row_count, TableRowCount::Estimate(_)));
+    assert!(orders.triggers.iter().any(|trigger| trigger.starts_with("audit_order:")));
+    let orders_metadata = admin.discover_schemas_metadata().unwrap().into_iter()
+        .find(|table| table.table_name == "orders").unwrap();
+    assert_eq!(orders_metadata.row_count, TableRowCount::Unknown);
     let writer = SqlxMultiDbBackend::open_target_with_access(
         DbTarget::MySqlUrl(format!("mysql://app_writer:pw@127.0.0.1:{host_port}/appdb")),
         DbAccessMode::ReadWrite,
@@ -372,7 +379,8 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
     };
 
     pg.execute_raw_setup(
-        "CREATE TABLE orders (order_id INT PRIMARY KEY, item TEXT NOT NULL);
+        "CREATE TABLE count_probe (id INT) WITH (autovacuum_enabled = false);
+         CREATE TABLE orders (order_id INT PRIMARY KEY, item TEXT NOT NULL);
          CREATE TABLE audit_trail (audit_id SERIAL PRIMARY KEY, order_id INT NOT NULL, tag TEXT NOT NULL);
          CREATE FUNCTION fn_deferred_audit() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -386,6 +394,11 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
              FOR EACH ROW EXECUTE FUNCTION fn_deferred_audit();",
     )
     .unwrap();
+    let stats = || pg.discover_schemas().unwrap().into_iter()
+        .find(|table| table.table_name == "count_probe").unwrap().row_count;
+    assert_eq!(stats(), TableRowCount::Unknown);
+    pg.execute_raw_setup("VACUUM count_probe;").unwrap();
+    assert_eq!(stats(), TableRowCount::Estimate(0));
 
     let ok_out = pg
         .execute_guarded_write(

@@ -95,13 +95,12 @@ fn build_obligation_solver_options(
         }
     } else {
         for sp in ob_fit_pairs {
-            if let (Some(ref rp), Some(ref rn)) =
-                (&sp.pre_divergence_pos_row, &sp.pre_divergence_neg_row)
-            {
-                if rp.len() == d && rn.len() == d {
+            if let Some(rows) = sp.pre_decision() {
+                if rows.positive.len() == d && rows.negative.len() == d {
                     midpoints.push(
-                        rp.iter()
-                            .zip(rn.iter())
+                        rows.positive
+                            .iter()
+                            .zip(&rows.negative)
                             .map(|(&a, &b)| 0.5 * (a + b))
                             .collect(),
                     );
@@ -218,7 +217,7 @@ pub(in super::super) fn compile_obligation_records(
         }
         let ob_fit_pairs: Vec<SiblingPairObservation> = ob_pairs
             .iter()
-            .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
+            .filter(|p| p.split() == SiblingObservationSplit::CalibrationFit)
             .cloned()
             .collect();
         if spec.sibling_cov_gamma > 0.0 && !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
@@ -230,15 +229,11 @@ pub(in super::super) fn compile_obligation_records(
         } else {
             geom.base_guard_neg_rows.clone()
         };
-        for sp in ob_pairs
-            .iter()
-            .filter(|p| p.split == SiblingObservationSplit::DevGuard)
-        {
-            if let Some(ref r) = sp.pre_divergence_pos_row {
-                ob_guard_rows.push(r.clone());
-            }
-            if let Some(ref rn) = sp.pre_divergence_neg_row {
-                ob_dev_neg_rows.push(rn.clone());
+        for sp in &ob_pairs {
+            if let SiblingCapture::DevGuard { observations, .. } = &sp.capture {
+                let (positive, negative) = observations.rows();
+                ob_guard_rows.extend(positive.cloned());
+                ob_dev_neg_rows.extend(negative.cloned());
             }
         }
         let guard_mat = (!ob_guard_rows.is_empty())
@@ -259,7 +254,10 @@ pub(in super::super) fn compile_obligation_records(
                 .into());
             }
             if !ob_fit_pairs.is_empty() || ob.positive_activations.is_empty() {
-                Some(extract_strict_pre_divergence_cursors(&ob_fit_pairs, d)?)
+                Some(extract_strict_pre_divergence_cursors(
+                    &strict_pre_decision_pairs(&ob_fit_pairs)?,
+                    d,
+                )?)
             } else {
                 None
             }

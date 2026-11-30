@@ -290,10 +290,10 @@ class _MlpBankAndDeviceMixin:
             except BaseException as restore_exc:
                 self._worker_poisoned = True  # type: ignore[attr-defined]
                 self._worker_poison_reason = (  # type: ignore[attr-defined]
-                    f"Worker poisoned: bank mount failed ({exc}) and slice rollback failed ({restore_exc})"
+                    f"bank mount failed ({exc}) and slice rollback failed ({restore_exc})"
                 )
                 self.active_bank = "Poisoned"
-                raise RuntimeError(self._worker_poison_reason) from restore_exc
+                raise RuntimeError(f"worker_poisoned: {self._worker_poison_reason}") from restore_exc
             raise
 
     def _mount_bank(self, bank: Any) -> None:

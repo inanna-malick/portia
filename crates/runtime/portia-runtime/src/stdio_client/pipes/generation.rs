@@ -112,13 +112,7 @@ impl SharedStdioWorkerHandle {
                 }
                 Ok(outcomes)
             }
-            WorkerResponse::Error { message } => {
-                if message.contains("worker_poisoned") {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mark_unhealthy_poisoned();
-                }
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),

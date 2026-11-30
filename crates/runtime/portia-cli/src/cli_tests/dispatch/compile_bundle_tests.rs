@@ -8,6 +8,8 @@ use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RES
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
+const TOKENIZER: &[u8] = include_bytes!("../../../tests/fixtures/sql_recipe_tokenizer.json");
+
 const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#;
 
 fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
@@ -63,7 +65,7 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let mut dense: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
     dense["text_config"]["model_type"] = "qwen3_5_text".into();
     std::fs::write(dir.path().join("config.json"), dense.to_string()).unwrap();
-    std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), TOKENIZER).unwrap();
     run_compile(&out, &["--emit-circuit-plan", "--model", snapshot]).unwrap();
     let local = std::fs::read(&out).unwrap();
     run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"]).unwrap();
@@ -233,7 +235,7 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
     let capture = dir.path().join("capture.json");
     fs::write(&capture, r#"{"activations":{"6":[[0.25,0.5]]}}"#).unwrap();
     let tokenizer = dir.path().join("tokenizer.json");
-    let original = br#"{"model":{"type":"BPE"}}"#;
+    let original = TOKENIZER;
     fs::write(&tokenizer, original).unwrap();
     let hard = dir.path().join("hard.json");
     let link = dir.path().join("link.json");
@@ -253,6 +255,125 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
         assert_eq!(fs::read(&tokenizer).unwrap(), original);
         assert_eq!(fs::read(out).unwrap(), original);
     }
+}
+
+#[test]
+fn capture_publication_protects_each_input_alias_and_existing_readers() {
+    use std::{fs, io::Read, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    let bytes = br#"{"activations":{"6":[[0.25,0.5]]}}"#;
+    fs::write(&capture, bytes).unwrap();
+    let hard = dir.path().join("hard.json");
+    let link = dir.path().join("link.json");
+    fs::hard_link(&capture, &hard).unwrap();
+    symlink(&capture, &link).unwrap();
+    let flags = [
+        "--input-json",
+        capture.to_str().unwrap(),
+        "--emit-circuit-plan",
+    ];
+    for alias in [&capture, &hard, &link] {
+        let error = run_compile(alias, &flags).unwrap_err();
+        assert!(error.to_string().contains("aliases input"), "{error:#}");
+        assert!(
+            portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(&capture, alias).is_err()
+        );
+        assert_eq!(fs::read(alias).unwrap(), bytes);
+    }
+    assert!(link.is_symlink());
+
+    let out = dir.path().join("plan.json");
+    fs::write(&out, b"previous").unwrap();
+    let mut existing = fs::File::open(&out).unwrap();
+    run_compile(&out, &flags).unwrap();
+    let mut previous = String::new();
+    existing.read_to_string(&mut previous).unwrap();
+    assert_eq!(previous, "previous");
+    let plan = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture).unwrap();
+    assert_eq!(
+        fs::read(out).unwrap(),
+        serde_json::to_vec_pretty(&plan).unwrap()
+    );
+}
+
+#[test]
+fn capture_export_preserves_the_recorded_router_selection() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.json");
+    let out = dir.path().join("plan.json");
+    run_compile(&out, &["--emit-circuit-plan", "--model", "2b-base"]).unwrap();
+    let mut recorded: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    let selection = "exit_speaker_boost_rules";
+    let defaults = recorded["orient_router"][selection].clone();
+    for rules in [
+        None,
+        Some(serde_json::json!([])),
+        Some(serde_json::json!(["R0_chitchat_ask"])),
+    ] {
+        let router = recorded["orient_router"].as_object_mut().unwrap();
+        router.remove(selection);
+        if let Some(value) = &rules {
+            router.insert(selection.into(), value.clone());
+        }
+        let wrapped = serde_json::json!({
+            "schema_version": "portia-circuit-plan-v2",
+            "placement": {"placement_kind": "dynamic_runtime_span"},
+            "domain_spec": {"domain": "sql", "legacy_sql_plan": recorded},
+        });
+        for wire_plan in [&recorded, &wrapped] {
+            let metadata = serde_json::json!({"lowered_circuit_plan": wire_plan});
+            fs::write(&capture, metadata.to_string()).unwrap();
+            run_compile(
+                &out,
+                &[
+                    "--input-json",
+                    capture.to_str().unwrap(),
+                    "--emit-circuit-plan",
+                ],
+            )
+            .unwrap();
+            let emitted: serde_json::Value =
+                serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+            assert_eq!(
+                emitted["orient_router"][selection],
+                *rules.as_ref().unwrap_or(&defaults)
+            );
+            assert_eq!(emitted["d_model"], 2048);
+        }
+    }
+}
+
+#[test]
+fn tokenizer_mismatches_leave_the_prior_export_intact() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("plan.json");
+    let tokenizer = dir.path().join("tokenizer.json");
+    let flags = [
+        "--emit-circuit-plan",
+        "--model",
+        "0.8b-base",
+        "--tokenizer",
+        tokenizer.to_str().unwrap(),
+    ];
+    fs::write(&tokenizer, TOKENIZER).unwrap();
+    run_compile(&out, &flags).unwrap();
+    let previous = fs::read(&out).unwrap();
+    for piece in ["Abst", " Ins", " \n"] {
+        let mut spec: serde_json::Value = serde_json::from_slice(TOKENIZER).unwrap();
+        let vocab = spec["model"]["vocab"].as_object_mut().unwrap();
+        let id = vocab.remove(piece).unwrap();
+        vocab.insert("wrong".into(), id);
+        fs::write(&tokenizer, spec.to_string()).unwrap();
+        let error = run_compile(&out, &flags).unwrap_err();
+        assert!(format!("{error:#}").contains("tokenizer.json"), "{error:#}");
+        assert_eq!(fs::read(&out).unwrap(), previous);
+    }
+    fs::write(&tokenizer, b"{}").unwrap();
+    assert!(run_compile(&out, &flags).is_err());
+    assert_eq!(fs::read(&out).unwrap(), previous);
 }
 
 #[test]

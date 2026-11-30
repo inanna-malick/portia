@@ -15,7 +15,7 @@ use crate::gym_cmd::{
     mine_visit41_siblings_at_turn_with_arm, resolve_and_verify_exo_static_bins_dir,
     run_separate_verifier_container_with_tasks_dir, write_episode_anchors_parquet, ExoEpisodeRow,
     FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymTraceDeck,
-    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, SiblingMiningReceipt, SweepLeaseId,
+    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, RecordedVcsCoordinate, SiblingMiningReceipt, SweepLeaseId,
     Visit41WhiteningSpec, JJ_REPLAY_ARCHIVE_FILENAME,
 };
 use crate::lab_cli::write_json_atomic_persist;
@@ -177,8 +177,10 @@ pub fn render_flight_status_card(state: &FlightSessionState) -> String {
     }
     let last_turn = state.turn_records.last();
     let last_actor = last_turn.map_or("root", |r| r.actor_id.as_str());
-    let last_op = last_turn.map_or("-", |r| r.jj_op_id.as_str());
-    let last_op_short: String = last_op.chars().take(12).collect();
+    let last_op_short = last_turn.map_or_else(
+        || "-".to_owned(),
+        |r| RecordedVcsCoordinate::<JjOpId>::from_raw(&r.jj_op_id).preview(12),
+    );
     let last_v41 = last_turn
         .and_then(|r| r.v41_whitened_max_lag4_cos)
         .map_or_else(|| "n/a".to_string(), |v| format!("{v:.3}"));
@@ -242,8 +244,8 @@ pub fn render_flight_turn_zoom_card(
             .join(", ")
     };
 
-    let pre_short: String = rec.pre_turn_jj_op_id.chars().take(10).collect();
-    let post_short: String = rec.jj_op_id.chars().take(10).collect();
+    let pre_short = state.pre_turn_coordinate(rec).preview(10);
+    let post_short = RecordedVcsCoordinate::<JjOpId>::from_raw(&rec.jj_op_id).preview(10);
     let v41_str = rec
         .v41_whitened_max_lag4_cos
         .map_or_else(|| "n/a".to_string(), |v| format!("{v:.3}"));

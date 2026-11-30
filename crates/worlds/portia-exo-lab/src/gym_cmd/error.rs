@@ -53,6 +53,11 @@ pub enum GymVerifierError {
 
 #[derive(Debug, Error)]
 pub enum GymError {
+    #[error("turn {turn} has no usable recorded jj operation for rewind (raw: {raw:?})")]
+    UnusableRewindCoordinate {
+        turn: portia_exo::TurnId,
+        raw: Option<String>,
+    },
     #[error(transparent)]
     Manifest(#[from] GymManifestError),
     #[error(transparent)]

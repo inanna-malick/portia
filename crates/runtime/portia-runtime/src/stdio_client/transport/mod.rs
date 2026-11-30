@@ -21,10 +21,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
     fn reset_task_state(&mut self) -> Result<()> {
         match self.send_raw_rpc(&WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message } => {
-                if message.contains("worker_poisoned") {
-                    self.mark_unhealthy_poisoned();
-                }
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -82,10 +79,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 resident_gpu_slots,
             }),
             WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
-            WorkerResponse::Error { message } => {
-                if message.contains("worker_poisoned") {
-                    self.mark_unhealthy_poisoned();
-                }
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

@@ -4,7 +4,7 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 
 - `src/bpe_encoder.rs`: shared plain-token encoders and tokenizer artifact selection. `src/hf_cache.rs` searches cache roots in order and checks every shard of an indexed snapshot before selecting it. RPC and the Python worker must select the same revision; a partial `refs/main` cannot mask a complete fallback. Keep model-visible error policy in the Exo adapter.
 - `src/model_identity/mod.rs`: family resolution, cartridge sentinels, worker launch options and Python executable selection.
-- `src/model_identity/provenance.rs`: model-type checks, runtime provenance and compatibility errors.
+- `src/model_identity/provenance.rs`: model-type checks, runtime provenance and compatibility errors. Resolved checkpoint and cartridge families use `ModelFamily` and serialize as strings. The launch request and checkpoint path retain their original text.
 - `src/model_identity/shard_hash.rs`: raw config/tokenizer digests and sampled checkpoint identity using `safetensors-surgeon`.
 
 - `src/model_identity/inspect.rs`: fail-closed manifest inspection and worker hello verification.

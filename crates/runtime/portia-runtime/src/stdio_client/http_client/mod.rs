@@ -144,6 +144,7 @@ pub fn normalize_worker_rpc_endpoints(raw_url: &str) -> Result<(String, Option<S
 }
 
 struct HttpWorkerSharedCore {
+    poisoned_reason: std::sync::OnceLock<String>,
     blob_client: HttpBlobClient,
     active_endpoint: Mutex<String>,
     fallback_endpoint: Option<String>,
@@ -284,6 +285,7 @@ impl HttpInklingWorkerClient {
         let blob_client = HttpBlobClient::from_client_and_origin(client, origin_url);
 
         let core = Arc::new(HttpWorkerSharedCore {
+            poisoned_reason: std::sync::OnceLock::new(),
             blob_client,
             active_endpoint: Mutex::new(primary),
             fallback_endpoint: fallback,
@@ -533,7 +535,10 @@ impl HttpInklingWorkerClient {
                     reg.remove(s);
                 }
             }
-            if Arc::strong_count(&self.core) > 1 && !self.cancel_token.is_cancelled() {
+            if Arc::strong_count(&self.core) > 1
+                && !self.cancel_token.is_cancelled()
+                && self.core.poisoned_reason.get().is_none()
+            {
                 let client = self.core.blob_client.reqwest_client().clone();
                 let url = self.endpoint_url();
                 for s in slots {

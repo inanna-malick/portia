@@ -175,7 +175,7 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
         let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
         let worker = || {
             let mut worker = ScriptedWorker::new(policy.clone());
-            worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".into());
+            worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
             for (thinking, mode, payload) in [(warm, Mode::Probe, "SHOW TABLES;"), (true, Mode::Read, "SELECT id FROM accounts;")] {
                 if thinking {
                     worker.samples.push_back((TOKEN_THINK_CLOSE, "</think>".into(), vec![]));

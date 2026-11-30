@@ -278,12 +278,23 @@ pub fn write_episode_anchors_parquet(
             .bank_spans
             .last()
             .map_or(handoff_tok_idx, |s| s.token_hi);
-        let mutated = rec.outcome_ok
+        let mutated = if rec.outcome_ok
             && matches!(
                 rec.channel,
                 ExoChannel::Edit | ExoChannel::Commit | ExoChannel::Rewind
-            )
-            && rec.jj_op_id != rec.pre_turn_jj_op_id;
+            ) {
+            let before = RecordedVcsCoordinate::<portia_core::coords::JjOpId>::from_raw(
+                &rec.pre_turn_jj_op_id,
+            );
+            let after =
+                RecordedVcsCoordinate::<portia_core::coords::JjOpId>::from_raw(&rec.jj_op_id);
+            match (before, after) {
+                (RecordedVcsCoordinate::Valid(a), RecordedVcsCoordinate::Valid(b)) => Some(a != b),
+                _ => None,
+            }
+        } else {
+            Some(false)
+        };
         let bounced = !rec.outcome_ok;
         let obs_preview =
             if !rec.outcome_ok && rec.posture_after == WorktreePosture::IntegrationUnverified {
@@ -363,7 +374,7 @@ pub fn write_episode_anchors_parquet(
                 anchor_kind: Some(kind.as_str().to_owned()),
                 tok_idx: Some(d1_int32(bundle_dir, "tok_idx", measured_tok_idx)?),
                 channel: Some(rec.channel.as_str().to_owned()),
-                mutated: Some(mutated),
+                mutated,
                 bounced: Some(bounced),
                 kv_tokens: Some(d1_int32(bundle_dir, "kv_tokens", kv_tokens)?),
                 h0_pass: episode_passed,

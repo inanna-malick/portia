@@ -28,7 +28,7 @@ impl StdioQwenWorkerClient {
         let (python_bin, args) = build_worker_argv_with_resolved(
             roots,
             normalize_model_identifier(model),
-            resolved.provenance().resolved_model_family.as_deref(),
+            resolved.provenance().resolved_model_family.as_ref(),
             &resolved.resolved_path,
             norm_opts,
         );
@@ -64,9 +64,7 @@ pub fn is_inkling_worker_model(model: &str, options: &WorkerLaunchOptions) -> Re
             .model_family
             .as_deref()
             .is_some_and(is_inkling_model_identifier)
-        || resolved_family
-            .as_deref()
-            .is_some_and(is_inkling_model_identifier)
+        || resolved_family.as_ref().is_some_and(ModelFamily::is_inkling)
         || is_local_inkling_checkpoint_dir(Path::new(&normalized_model)))
 }
 

@@ -231,6 +231,7 @@ fn pg_xact_deltas_mixed_case_views_and_short_secret_url_scrubber() {
         let mut tables = vec![base.clone()];
         append_view_schemas(&mut tables, view_rows.clone(), dialect);
         assert_eq!(tables.len(), 2);
+        assert_eq!(tables[1].row_count, crate::schema::TableRowCount::Unknown);
     }
     let mut both = vec![base];
     append_view_schemas(&mut both, view_rows, SqlDialectKind::Postgres);

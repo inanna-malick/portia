@@ -167,6 +167,8 @@ where
         });
     }
 
+    let coordinate = RecordedVcsCoordinate::from_raw(pre_turn_jj_op_id);
+    let pre_turn_jj_op_id = coordinate.rewind_target(turn_id)?.as_str();
     let tip_digest = sandbox.tracked_tree_digest().await?;
     let t_usize = usize::try_from(turn_id.0).unwrap_or(0);
     let base_spec = state_at_t_minus_1.open_turn_spec(t_usize).map_err(|e| {

@@ -344,6 +344,20 @@ pub fn classify_payload_capture_boundaries(
         return positions;
     }
     let full_body: String = body_tokens.iter().map(|(_, p)| p.as_str()).collect();
+    let sql_head = || {
+        let close: String = close_tag_tokens
+            .iter()
+            .map(|(_, piece)| piece.as_str())
+            .collect();
+        if portia_core::RouteTag::ToDatabase
+            .accepted_close_tags()
+            .contains(&close.trim())
+        {
+            portia_core::relay::select_projection_head(&full_body)
+        } else {
+            None
+        }
+    };
     positions.insert(0, CaptureBoundary::Opener);
     positions.insert(
         body_tokens.len(),
@@ -391,21 +405,40 @@ pub fn classify_payload_capture_boundaries(
                 .entry((body_tokens.len() / 2).max(2))
                 .or_insert(CaptureBoundary::Background);
         }
-    } else if body_tokens.len() >= 2 && body_tokens[0].1.trim().eq_ignore_ascii_case("SELECT") {
-        let second = body_tokens[1].1.trim_start();
-        let starts_ident = second
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"' || c == '`');
-        if starts_ident && !second.to_ascii_uppercase().starts_with("COUNT") {
-            positions.insert(1, CaptureBoundary::AfterSelect);
+    } else if let Some(head) = sql_head() {
+        let mut byte = 0;
+        let mut pending_utf8 = None;
+        let mut background_from = body_tokens.len();
+        for (index, (_, piece)) in body_tokens.iter().enumerate() {
+            let start = byte;
+            byte += piece.len();
+            // Without a separable decision (e.g. "SELECT co", "untry"), resume
+            // ordinary sampling once the whole starter has been consumed.
+            if start >= head.starter_bytes.end {
+                background_from = index;
+                break;
+            }
+            if piece.is_empty() {
+                // The streaming decoder can consume several IDs before it emits a Unicode scalar.
+                pending_utf8.get_or_insert(index);
+                continue;
+            }
+            let first_step = pending_utf8.take().unwrap_or(index);
+            if start >= head.keyword_end
+                && (start..byte).contains(&head.starter_bytes.start)
+                && full_body[start..head.starter_bytes.start].trim().is_empty()
+            {
+                if head.is_direct_column {
+                    positions.entry(first_step).or_insert(CaptureBoundary::AfterSelect);
+                }
+                // The decision occupies one BPE step, including for a split aggregate.
+                // Every later step is part of the ordinary SQL body.
+                background_from = first_step + 1;
+                break;
+            }
         }
-        // Keep `pos = 1` strictly disjoint from `Background` so `SELECT COUNT(*)` / `SELECT *`
-        // never assign negative gate targets at the `AfterSelect` decision cursor (`i != 1`).
-        for interior_pos in 2..body_tokens.len() {
-            positions
-                .entry(interior_pos)
-                .or_insert(CaptureBoundary::Background);
+        for pos in background_from..body_tokens.len() {
+            positions.insert(pos, CaptureBoundary::Background);
         }
     } else if body_tokens.len() > 2 {
         let interior_len = body_tokens.len() - 1;

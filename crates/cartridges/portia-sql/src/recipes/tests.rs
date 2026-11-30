@@ -13,6 +13,20 @@ fn dark_ribbon_wire_rejects_unknown_rule_and_twin() {
 }
 
 #[test]
+fn router_boost_rules_round_trip_legacy_empty_and_custom_plans() {
+    let router = shared_orient_router_plan();
+    let mut wire = serde_json::to_value(&router).unwrap();
+    wire.as_object_mut().unwrap().remove("exit_speaker_boost_rules");
+    let restored: ModeWideRouterPlan = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(restored, router);
+    for explicit in [serde_json::json!([]), serde_json::json!([Rule::R1ProbeCatalogInitial])] {
+        wire["exit_speaker_boost_rules"] = explicit;
+        let restored: ModeWideRouterPlan = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), wire);
+    }
+}
+
+#[test]
 fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b_9b() {
     let p_08b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(15), 22, None)
         .expect("0.8B circuit plan");
@@ -34,12 +48,20 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     assert_eq!(p_9b.scale_tier, ModelScaleTier::Large9BPlus);
 
     // Shared epistemic core invariants hold across all 4 model tiers:
+    let legacy_defaults: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../scripts/mech_interp/fisher_compiler/legacy_router_defaults.json"
+    ))
+    .expect("Python legacy router defaults");
     for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
         assert_eq!(
             p.causal_stage_count, 2,
             "expected 2 causal capture stages (aux >> target)"
         );
         assert_eq!(p.ribbon_bridge.wires.len(), 13);
+        assert_eq!(
+            serde_json::to_value(&p.orient_router).unwrap()["exit_speaker_boost_rules"],
+            legacy_defaults["exit_speaker_boost_rules"]
+        );
         assert_eq!(p.orient_router.mode_prior_betas[&Mode::Read], 0.96);
         assert_eq!(p.orient_router.r2c_extra_neg_modes, [Mode::Read]);
         assert_eq!(p.orient_router.r3a_extra_neg_modes, [Mode::Probe]);

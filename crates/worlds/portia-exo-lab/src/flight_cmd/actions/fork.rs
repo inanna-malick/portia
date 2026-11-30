@@ -64,7 +64,7 @@ async fn fork_deepswe_container_at_op(
     task: &crate::gym_cmd::DeepSweTaskSpec,
     parent_cid: &ContainerId,
     branch_id: &str,
-    pre_turn_jj_op_id: &str,
+    pre_turn_jj_op_id: &JjOpId,
 ) -> Result<(ContainerId, String, ContainerDropGuard), GymError> {
     let verified_bins = resolve_and_verify_exo_static_bins_dir()?;
 
@@ -186,7 +186,7 @@ async fn fork_deepswe_container_at_op(
     )
     .await?;
     let mut child_sb = JjSandbox::init_or_attach(guest, WorkspaceLease::default()).await?;
-    child_sb.rewind_to_op(pre_turn_jj_op_id).await?;
+    child_sb.rewind_to_op(pre_turn_jj_op_id.as_str()).await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), child_sb.port().shutdown()).await;
 
     Ok((child_cid, committed_image, guard))
@@ -246,6 +246,9 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         ));
     }
 
+    let coordinate = state.pre_turn_coordinate(&rec);
+    let target_op = coordinate.rewind_target(rec.turn_id)?;
+
     let branch_idx = state.branches.len() + 1;
     let branch_id = branch_name_opt
         .map(str::trim)
@@ -282,40 +285,6 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         .and_then(|c| c.pre_turn_snapshot_id.clone())
         .unwrap_or_else(|| SnapshotId::new(format!("{parent_root_slot}_pre_t{}", rec.turn_id.0)));
 
-    if let Some(ref mut w) = worker_opt {
-        let cloned_ok = w
-            .clone_kv_slot(parent_root_slot.as_str(), &child_root_slot)
-            .is_ok();
-        w.select_kv_slot(&child_root_slot);
-        let replay_ok = if cloned_ok
-            && !portia_exo::scheduler::engine::tree_has_any_deflated_turn(
-                &restored_ep_state.context_tree,
-            ) {
-            let bank_policy = w.bank_resolution_policy();
-            let expected_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
-                &restored_ep_state.context_tree,
-                &bank_policy,
-                prefix_tokens,
-            );
-            w.replay_from_snapshot_with_sha(
-                pre_snap,
-                prefix_tokens,
-                Some(expected_sha),
-                Vec::new(),
-                None,
-            )
-            .is_ok()
-        } else {
-            false
-        };
-        if !replay_ok {
-            if let Err(error) = prefill_context_tree_spans(*w, &restored_ep_state.context_tree) {
-                let _ = w.drop_kv_slot(&child_root_slot);
-                return Err(error);
-            }
-        }
-    }
-
     let mut container_guard_opt: Option<ContainerDropGuard> = None;
     let mut forked_container_id: Option<ContainerId> = None;
 
@@ -331,16 +300,10 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
                 DisposableSandboxDir::fork_from_sandbox(workspace_root, &child_ws)
                     .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
             let child_ws_path = child_disposable.into_path_buf();
-            if child_ws_path.join(".jj").is_dir() {
-                let target_op_id = JjOpId::try_new(&rec.pre_turn_jj_op_id).map_err(|e| {
-                    GymError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        e.to_string(),
-                    ))
+            restore_local_jj_op_and_checkout(&child_ws_path, target_op)
+                .map_err(|detail| portia_exo::SandboxError::JjFailure {
+                    op: "restore_local_jj_op_and_checkout".into(), detail,
                 })?;
-                restore_local_jj_op_and_checkout(&child_ws_path, &target_op_id)
-                    .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
-            }
             FlightTargetSpec::LocalWorkspace {
                 workspace_root: child_ws_path,
                 prompt: prompt.clone(),
@@ -360,7 +323,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
                 task,
                 container_id,
                 &branch_id,
-                &rec.pre_turn_jj_op_id,
+                target_op,
             )
             .await?;
             forked_container_id = Some(child_cid.clone());
@@ -442,12 +405,44 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     }
     child_state.save_atomic()?;
 
-    let restored_op = JjOpId::try_new(&rec.pre_turn_jj_op_id)
-        .unwrap_or_else(|_| JjOpId::try_new("0").expect("`0` is a valid JjOpId"));
+    if let Some(ref mut w) = worker_opt {
+        let cloned_ok = w
+            .clone_kv_slot(parent_root_slot.as_str(), &child_root_slot)
+            .is_ok();
+        w.select_kv_slot(&child_root_slot);
+        let replay_ok = if cloned_ok
+            && !portia_exo::scheduler::engine::tree_has_any_deflated_turn(
+                &child_state.root_context_tree,
+            ) {
+            let bank_policy = w.bank_resolution_policy();
+            let expected_sha = portia_exo::compute_resolved_token_tape_prefix_sha256(
+                &child_state.root_context_tree,
+                &bank_policy,
+                prefix_tokens,
+            );
+            w.replay_from_snapshot_with_sha(
+                pre_snap,
+                prefix_tokens,
+                Some(expected_sha),
+                Vec::new(),
+                None,
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        if !replay_ok {
+            if let Err(error) = prefill_context_tree_spans(*w, &child_state.root_context_tree) {
+                let _ = w.drop_kv_slot(&child_root_slot);
+                return Err(error);
+            }
+        }
+    }
+
     let branch_rec = FlightBranchRecord {
         branch_id,
         forked_at_turn: target_step,
-        restored_jj_op_id: restored_op,
+        restored_jj_op_id: coordinate,
         child_kv_slot: child_root_slot,
         branch_run_dir,
         child_container_id: forked_container_id,
@@ -455,6 +450,9 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     state.branches.push(branch_rec.clone());
     if let Err(err) = state.save_atomic() {
         state.branches.pop();
+        if let Some(w) = worker_opt {
+            let _ = w.drop_kv_slot(&branch_rec.child_kv_slot);
+        }
         return Err(err);
     }
     if let Some(mut guard) = container_guard_opt {

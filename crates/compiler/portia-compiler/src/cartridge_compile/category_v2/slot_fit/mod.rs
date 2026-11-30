@@ -8,7 +8,8 @@ use super::spec::{
 use crate::concolic::label_permuted::TwinFamilyFitGroup;
 use crate::discovery::sibling_cov::{
     extract_strict_pre_divergence_cursors, fit_weighted_sibling_midpoint_covariance,
-    SiblingMidpointCovarianceReceipt, SiblingObservationSplit, SiblingPairObservation,
+    strict_pre_decision_pairs, SiblingCapture, SiblingMidpointCovarianceReceipt,
+    SiblingObservationSplit, SiblingPairObservation,
 };
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;

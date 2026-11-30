@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn aggregate_cue_falsifier_stratifies_target_lookalike_and_genre_tables() {
-        let stop = ObservedStopReason::MessageEndToken { token_id: 151_645 };
+        let stop = ObservedStopReason::MessageEndToken { token_id: 151_645.into() };
         let rows = vec![
             CueFalsifierObservation {
                 root_id: "r0".into(),

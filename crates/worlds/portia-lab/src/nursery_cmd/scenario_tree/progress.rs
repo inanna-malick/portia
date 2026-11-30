@@ -9,6 +9,25 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressOutcome {
+    NoVerdict,
+    Passed,
+    Failed,
+    Ungraded,
+}
+
+impl From<Option<&NodeEvalVerdict>> for ProgressOutcome {
+    fn from(verdict: Option<&NodeEvalVerdict>) -> Self {
+        match verdict {
+            None => Self::NoVerdict,
+            Some(NodeEvalVerdict::Perfect | NodeEvalVerdict::Cleared { .. }) => Self::Passed,
+            Some(NodeEvalVerdict::Failed { .. }) => Self::Failed,
+            Some(NodeEvalVerdict::Ungraded { .. }) => Self::Ungraded,
+        }
+    }
+}
+
 enum Event {
     Started {
         slot: usize,
@@ -18,7 +37,7 @@ enum Event {
     },
     Finished {
         slot: usize,
-        counts: Option<(bool, bool)>,
+        outcome: ProgressOutcome,
         at: Instant,
     },
 }
@@ -69,15 +88,9 @@ impl SlotEvents {
 
     pub(super) fn finished(&self, slot: usize, verdict: Option<&NodeEvalVerdict>) {
         if let Some(tx) = &self.0 {
-            let counts = verdict.map(|grade| {
-                (
-                    grade.is_pass(),
-                    matches!(grade, NodeEvalVerdict::Failed { .. }),
-                )
-            });
             let _ = tx.send(Message::Slot(Event::Finished {
                 slot,
-                counts,
+                outcome: verdict.into(),
                 at: Instant::now(),
             }));
         }
@@ -146,13 +159,16 @@ impl Wave {
                 self.active.insert(slot, (at, episode, node));
                 return None;
             }
-            Event::Finished { slot, counts, at } => {
+            Event::Finished { slot, outcome, at } => {
                 self.clock = self.clock.max(at);
                 self.active.remove(&slot);
-                let (passed, failed) = counts?;
+                match outcome {
+                    ProgressOutcome::NoVerdict => return None,
+                    ProgressOutcome::Passed => self.passed += 1,
+                    ProgressOutcome::Failed => self.failed += 1,
+                    ProgressOutcome::Ungraded => {}
+                }
                 self.done += 1;
-                self.passed += usize::from(passed);
-                self.failed += usize::from(failed);
                 self.clock
             }
         };
@@ -258,6 +274,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_outcome_releases_the_slot_and_counts_one_or_zero_verdicts() {
+        use portia_nursery::procedural_sql::OracleFailure;
+
+        let start = Instant::now();
+        for (verdict, expected) in [
+            (None, (0, 0, 0)),
+            (Some(NodeEvalVerdict::Perfect), (1, 1, 0)),
+            (
+                Some(NodeEvalVerdict::Cleared {
+                    codes: Default::default(),
+                }),
+                (1, 1, 0),
+            ),
+            (
+                Some(NodeEvalVerdict::Failed {
+                    failure: OracleFailure::EmptyTrace,
+                }),
+                (1, 0, 1),
+            ),
+            (
+                Some(NodeEvalVerdict::Ungraded {
+                    reason: String::new(),
+                }),
+                (1, 0, 0),
+            ),
+        ] {
+            let mut wave = Wave::new(start);
+            wave.record(
+                0,
+                1,
+                Event::Started {
+                    slot: 0,
+                    episode: 0,
+                    node: 0,
+                    at: start,
+                },
+            );
+            let tick = wave.record(
+                0,
+                1,
+                Event::Finished {
+                    slot: 0,
+                    outcome: verdict.as_ref().into(),
+                    at: start + Duration::from_secs(60),
+                },
+            );
+            assert!(wave.active.is_empty());
+            assert_eq!((wave.done, wave.passed, wave.failed), expected);
+            assert_eq!(tick.is_some(), verdict.is_some());
+        }
+    }
+
+    #[test]
     fn ticks_on_tenths_or_first_completion_after_sixty_seconds() {
         let start = Instant::now();
         let mut state = Wave::new(start);
@@ -267,7 +336,7 @@ mod tests {
                 20,
                 Event::Finished {
                     slot: 0,
-                    counts: Some((true, false)),
+                    outcome: ProgressOutcome::Passed,
                     at: start + Duration::from_secs(seconds),
                 },
             )
@@ -311,7 +380,7 @@ mod tests {
                 15,
                 Event::Finished {
                     slot: 1,
-                    counts: Some((false, true)),
+                    outcome: ProgressOutcome::Failed,
                     at: start + Duration::from_secs(60),
                 },
             )
@@ -334,7 +403,7 @@ mod tests {
                 Event::Finished {
                     at: start + Duration::from_secs(seconds),
                     slot,
-                    counts: Some((true, false)),
+                    outcome: ProgressOutcome::Passed,
                 },
             )
         };

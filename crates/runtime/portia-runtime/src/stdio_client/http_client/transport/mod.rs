@@ -56,7 +56,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
         let slot = self.active_kv_slot.clone();
         match self.send_raw_rpc_on_slot(slot.as_deref(), &WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -153,7 +153,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 seq_len: 0,
                 prefix_sha256: None,
             }),
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -219,11 +219,10 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 let mut fallback_dropped = Vec::new();
                 for s in matching_owned {
                     let single_req = WorkerRequest::DropKvSlot { kv_slot: s.clone() };
-                    if matches!(
-                        self.send_raw_rpc_on_slot(None, &single_req),
-                        Ok(WorkerResponse::KvSlotDropped { existed: true, .. })
-                    ) {
-                        fallback_dropped.push(s);
+                    match self.send_raw_rpc_on_slot(None, &single_req) {
+                        Ok(WorkerResponse::KvSlotDropped { existed: true, .. }) => fallback_dropped.push(s),
+                        Err(err @ RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })) => return Err(err),
+                        Ok(_) | Err(_) => {}
                     }
                 }
                 Ok(fallback_dropped)
@@ -266,7 +265,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 resident_gpu_slots,
             }),
             WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

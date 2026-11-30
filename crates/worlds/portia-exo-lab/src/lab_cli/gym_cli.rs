@@ -1,6 +1,7 @@
 //! Fault-isolated `portia-lab gym` checkpoint ledger (`<out_json>.episodes.jsonl`), atomic
 //! `tempfile::NamedTempFile` summary persistence, and `--resume` completed-task skip orchestration.
 
+use crate::gym_cmd::forensics::{consistent_attempt_id, deserialize_attempt_id};
 use crate::gym_cmd::manifest::import_deepswe_manifest_with_vault_guard;
 use crate::gym_cmd::{
     canary_5_task_ids, canonical_deepswe_113_vault, DeepSweTaskSpec, GymEpisodeForensicPacket,
@@ -106,6 +107,9 @@ impl Serialize for GymEpisodeLedgerRecord {
         use serde::ser::SerializeMap;
         match self {
             Self::Completed { task_id, episode } => {
+                episode
+                    .validate_task_id(Some(task_id))
+                    .map_err(serde::ser::Error::custom)?;
                 let aid = episode
                     .episode_id
                     .as_deref()
@@ -151,11 +155,9 @@ impl<'de> Deserialize<'de> for GymEpisodeLedgerRecord {
         #[derive(Deserialize)]
         struct RawLedgerRecord {
             status: String,
-            task_id: String,
-            #[serde(default)]
+            task_id: Option<String>,
+            #[serde(flatten, deserialize_with = "deserialize_attempt_id")]
             attempt_id: Option<String>,
-            #[serde(default)]
-            episode_id: Option<String>,
             #[serde(default)]
             episode: Option<Box<GymEpisodeForensicPacket>>,
             #[serde(default)]
@@ -163,27 +165,22 @@ impl<'de> Deserialize<'de> for GymEpisodeLedgerRecord {
         }
 
         let raw = RawLedgerRecord::deserialize(deserializer)?;
-        let top_aid = raw
-            .attempt_id
-            .or(raw.episode_id)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
+        if let Some(ep) = raw.episode.as_ref() {
+            ep.validate_task_id(raw.task_id.as_deref())
+                .map_err(serde::de::Error::custom)?;
+        }
+        let inner_id = raw.episode.as_ref().and_then(|ep| ep.episode_id.as_deref());
+        let attempt_id = consistent_attempt_id([inner_id, raw.attempt_id.as_deref()])
+            .map_err(serde::de::Error::custom)?
+            .map(str::to_owned);
         match raw.status.as_str() {
             "completed" => {
                 let mut ep = raw
                     .episode
                     .ok_or_else(|| serde::de::Error::missing_field("episode"))?;
-                let has_ep_id = ep
-                    .episode_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-                if !has_ep_id {
-                    ep.episode_id = top_aid;
-                }
+                ep.episode_id = attempt_id;
                 Ok(Self::Completed {
-                    task_id: raw.task_id,
+                    task_id: ep.task_id.clone(),
                     episode: ep,
                 })
             }
@@ -192,8 +189,10 @@ impl<'de> Deserialize<'de> for GymEpisodeLedgerRecord {
                     .error
                     .ok_or_else(|| serde::de::Error::missing_field("error"))?;
                 Ok(Self::Errored {
-                    task_id: raw.task_id,
-                    attempt_id: top_aid,
+                    task_id: raw
+                        .task_id
+                        .ok_or_else(|| serde::de::Error::missing_field("task_id"))?,
+                    attempt_id,
                     error,
                 })
             }
@@ -209,7 +208,8 @@ impl GymEpisodeLedgerRecord {
     #[must_use]
     pub fn task_id(&self) -> &str {
         match self {
-            Self::Completed { task_id, .. } | Self::Errored { task_id, .. } => task_id,
+            Self::Completed { episode, .. } => &episode.task_id,
+            Self::Errored { task_id, .. } => task_id,
         }
     }
 
@@ -319,11 +319,13 @@ pub use portia_arch::report::write_json_atomic_persist;
 pub fn load_resumable_completed_episodes(
     ledger_path: &Path,
 ) -> Result<BTreeMap<String, GymEpisodeForensicPacket>> {
-    if !ledger_path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let file = std::fs::File::open(ledger_path)
-        .with_context(|| format!("failed opening {}", ledger_path.display()))?;
+    let file = match std::fs::File::open(ledger_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed opening {}", ledger_path.display()))
+        }
+    };
     let reader = BufReader::new(file);
     let mut completed = BTreeMap::new();
     for (line_no, line_res) in reader.lines().enumerate() {
@@ -338,15 +340,15 @@ pub fn load_resumable_completed_episodes(
         if trimmed.is_empty() {
             continue;
         }
-        let rec: GymEpisodeLedgerRecord = serde_json::from_str(trimmed).with_context(|| {
-            format!(
-                "invalid GymEpisodeLedgerRecord at {}:{}: {trimmed}",
+        let rec: GymEpisodeLedgerRecord = serde_json::from_str(trimmed).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid GymEpisodeLedgerRecord at {}:{}: {err}",
                 ledger_path.display(),
                 line_no + 1
             )
         })?;
-        if let GymEpisodeLedgerRecord::Completed { task_id, episode } = rec {
-            completed.insert(task_id, *episode);
+        if let GymEpisodeLedgerRecord::Completed { episode, .. } = rec {
+            completed.insert(episode.task_id.clone(), *episode);
         }
     }
     Ok(completed)
@@ -450,11 +452,19 @@ where
         );
     }
 
+    for (task_id, packet) in &completed_by_id {
+        packet
+            .validate_task_id(Some(task_id))
+            .map_err(anyhow::Error::msg)?;
+    }
     let ledger_path = out_json.as_deref().map(episodes_jsonl_path_for_out_json);
     if !resume {
         if let Some(ref lp) = ledger_path {
-            if lp.exists() {
-                let _ = std::fs::remove_file(lp);
+            if let Err(err) = std::fs::remove_file(lp) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err)
+                        .with_context(|| format!("failed clearing ledger {}", lp.display()));
+                }
             }
         }
     }
@@ -474,6 +484,8 @@ where
                 let task_id = pending_ids[idx].clone();
                 match res {
                     Ok(pkt) => {
+                        pkt.validate_task_id(Some(&task_id))
+                            .map_err(anyhow::Error::msg)?;
                         errored_by_id.remove(&task_id);
                         errored_attempt_by_id.remove(&task_id);
                         completed_by_id.insert(task_id.clone(), pkt.clone());
@@ -622,11 +634,7 @@ pub fn execute_gym_command_mode(mode: GymCommandMode) -> Result<()> {
             Ok(())
         }
         GymCommandMode::SuiteSweep(cfg) => {
-            let out_json = cfg.out_json.clone();
             let report = crate::gym_cmd::run_gym_command(&cfg)?;
-            if let Some(ref path) = out_json {
-                write_json_atomic_persist(path, &report)?;
-            }
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

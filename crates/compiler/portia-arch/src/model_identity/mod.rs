@@ -1,6 +1,7 @@
 //! Model and cartridge identity is deployment metadata, never task content.
 
 use anyhow::{Context, Result};
+use portia_core::{ModelFamily, SqlCartridgeLookup};
 use std::path::{Path, PathBuf};
 
 mod inspect;
@@ -51,7 +52,7 @@ impl ModelIdentityError {
     #[must_use]
     pub fn missing_cartridge(
         model: impl Into<String>,
-        family: Option<&str>,
+        family: Option<&ModelFamily>,
         explicit_path: Option<&Path>,
     ) -> Self {
         let model = model.into();
@@ -60,7 +61,9 @@ impl ModelIdentityError {
                 "cartridge file not found at {:?} for {model}; verify the path or pass --cartridge none for unpatched Base W_0",
                 path
             )
-        } else if let Some(default_file) = default_cartridge_filename(family) {
+        } else if let Some(default_file) = family
+            .and_then(|family| family.default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled))
+        {
             format!(
                 "no compiled SQL cartridge found at artifacts/{default_file} for {model}; compile or download artifacts/{default_file}, pass --cartridge <path>, or pass --cartridge none for unpatched Base W_0"
             )
@@ -129,22 +132,10 @@ fn is_invalid_qwen_family_alias(raw: &str) -> bool {
     looks_qwen && portia_core::ModelFamily::parse_flexible(trimmed).is_err()
 }
 
-fn canonical_repo_id(s: &str) -> bool {
-    let parts: Vec<_> = s.split('/').collect();
-    parts.len() == 2
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && *p != "."
-                && *p != ".."
-                && p.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        })
-}
-
 fn validate_hf_models_component(
     component: &str,
     original: &str,
-) -> std::result::Result<Option<String>, ModelIdentityError> {
+) -> std::result::Result<Option<ModelFamily>, ModelIdentityError> {
     let Some(repo) = component.strip_prefix("models--") else {
         return Ok(None);
     };
@@ -157,16 +148,12 @@ fn validate_hf_models_component(
             original.trim().to_string(),
         ));
     }
-    let family = normalize_model_identifier(&raw_repo);
-    if canonical_repo_id(&family) {
-        return Ok(Some(family));
-    }
-    Ok(None)
+    Ok(ModelFamily::parse_flexible(&raw_repo).ok())
 }
 
 fn extract_hf_snapshot_repo_id(
     raw_path: &str,
-) -> std::result::Result<Option<String>, ModelIdentityError> {
+) -> std::result::Result<Option<ModelFamily>, ModelIdentityError> {
     let components: Vec<&str> = raw_path
         .trim()
         .split(['/', '\\'])
@@ -187,34 +174,49 @@ fn extract_hf_snapshot_repo_id(
     Ok(None)
 }
 
-pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Option<String>> {
-    let declared = if let Some(family) = explicit {
-        if is_invalid_qwen_family_alias(family) {
-            return Err(ModelIdentityError::InvalidModelFamily(family.trim().to_string()).into());
-        }
-        if let Some(snapshot_family) = extract_hf_snapshot_repo_id(family)? {
-            let _ = snapshot_family;
-        }
-        let family = normalize_model_identifier(family);
-        if !canonical_repo_id(&family) {
-            return Err(ModelIdentityError::InvalidModelFamily(family).into());
-        }
-        Some(family)
-    } else {
-        None
-    };
-    if is_invalid_qwen_family_alias(model) {
-        return Err(ModelIdentityError::InvalidModelFamily(model.trim().to_string()).into());
+fn family_from_hint(raw: &str) -> Result<Option<ModelFamily>, ModelIdentityError> {
+    if portia_core::ModelSourceSpec::looks_like_filesystem_path(raw) {
+        return Ok(extract_hf_snapshot_repo_id(raw)?.or_else(|| ModelFamily::parse_flexible(raw).ok()));
     }
+    if is_invalid_qwen_family_alias(raw) {
+        return Err(ModelIdentityError::InvalidModelFamily(raw.trim().to_owned()));
+    }
+    Ok(ModelFamily::parse_flexible(raw).ok())
+}
+
+/// Read optional family metadata emitted by older workers and manifests. Some recorded a
+/// launch label or local checkpoint path when the architecture was unknown.
+pub fn parse_recorded_model_family(
+    raw: Option<&str>,
+) -> Result<Option<ModelFamily>, ModelIdentityError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let family = family_from_hint(raw)?;
+    if family.is_none()
+        && raw.contains('/')
+        && !portia_core::ModelSourceSpec::looks_like_filesystem_path(raw)
+    {
+        return Err(ModelIdentityError::InvalidModelFamily(raw.to_owned()));
+    }
+    Ok(family)
+}
+
+pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Option<ModelFamily>> {
+    let declared = explicit
+        .map(|raw| {
+            if portia_core::ModelSourceSpec::looks_like_filesystem_path(raw) {
+                return Err(ModelIdentityError::InvalidModelFamily(raw.trim().to_owned()));
+            }
+            family_from_hint(raw)?
+                .ok_or_else(|| ModelIdentityError::InvalidModelFamily(raw.trim().to_owned()))
+        })
+        .transpose()?;
+    let model_hint = family_from_hint(model)?;
     let model = normalize_model_identifier(model);
     let path = Path::new(&model);
     let mut identities = Vec::new();
-    let mut config_model_types: Vec<String> = Vec::new();
-    if !path.exists() && canonical_repo_id(&model) {
-        identities.push(model.clone());
-    }
-    if let Some(snapshot_family) = extract_hf_snapshot_repo_id(&model)? {
-        identities.push(snapshot_family);
+    let mut config_model_types = Vec::new();
+    if !path.exists() || portia_core::ModelSourceSpec::looks_like_filesystem_path(&model) {
+        identities.extend(model_hint);
     }
     for (file, key) in [
         ("portia_model_provenance.json", "model_family"),
@@ -225,29 +227,23 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
             let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&source)?)
                 .with_context(|| format!("invalid model provenance {}", source.display()))?;
             if let Some(val_str) = raw.get(key).and_then(serde_json::Value::as_str) {
-                if is_invalid_qwen_family_alias(val_str) {
-                    return Err(ModelIdentityError::InvalidModelFamily(val_str.to_string()).into());
-                }
-                let normalized_val = normalize_model_identifier(val_str);
-                if canonical_repo_id(&normalized_val) {
-                    identities.push(normalized_val);
-                } else if let Some(snapshot_family) = extract_hf_snapshot_repo_id(val_str)? {
-                    identities.push(snapshot_family);
-                }
+                identities.extend(family_from_hint(val_str)?);
             }
             if file == "config.json" {
-                identities.extend(provenance::extract_config_model_type_families(&raw));
-                config_model_types.extend(provenance::extract_raw_config_model_types(&raw));
+                config_model_types = provenance::extract_raw_config_model_types(&raw);
+                if config_model_types.iter().any(|mt| is_inkling2_model_type(mt)) {
+                    identities.push(ModelFamily::Inkling2Mini);
+                }
             }
         }
     }
-    let mut inferred: Option<String> = None;
+    let mut inferred: Option<ModelFamily> = None;
     for identity in identities {
         if let Some(previous) = &inferred {
             if previous != &identity {
                 return Err(ModelIdentityError::ModelFamilyConflict {
-                    declared: previous.clone(),
-                    discovered: identity,
+                    declared: previous.to_string(),
+                    discovered: identity.to_string(),
                 }
                 .into());
             }
@@ -258,35 +254,19 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
     if let (Some(declared), Some(discovered)) = (&declared, &inferred) {
         if declared != discovered {
             return Err(ModelIdentityError::ModelFamilyConflict {
-                declared: declared.clone(),
-                discovered: discovered.clone(),
+                declared: declared.to_string(),
+                discovered: discovered.to_string(),
             }
             .into());
         }
     }
     let final_family = inferred.or(declared);
-    if let Some(ref fam_str) = final_family {
+    if let Some(family) = &final_family {
         for mt in &config_model_types {
-            provenance::verify_config_model_type_compatible_with_family(mt, fam_str)?;
+            provenance::verify_config_model_type_compatible_with_family(mt, family)?;
         }
     }
     Ok(final_family)
-}
-
-#[must_use]
-pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> {
-    let normalized = family.map(normalize_model_identifier);
-    match normalized.as_deref() {
-        Some("Qwen/Qwen3.5-0.8B") => Some("portia_v3_unified_cartridge_08b.json"),
-        Some("Qwen/Qwen3.5-2B") => Some("portia_v3_unified_cartridge_2b.json"),
-        Some("Qwen/Qwen3.5-4B") => Some("portia_v3_unified_cartridge_4b.json"),
-        Some("Qwen/Qwen3.5-9B") => Some("portia_v3_unified_cartridge_9b.json"),
-        Some("Qwen/Qwen3.5-0.8B-Base") => Some("portia_v3_unified_cartridge_08b_base.json"),
-        Some("Qwen/Qwen3.5-2B-Base") => Some("portia_v3_unified_cartridge_2b_base.json"),
-        Some("Qwen/Qwen3.5-4B-Base") => Some("portia_v3_unified_cartridge_4b_base.json"),
-        Some("Qwen/Qwen3.5-9B-Base") => Some("portia_v3_unified_cartridge_9b_base.json"),
-        _ => None,
-    }
 }
 
 /// Return `true` when `path` is a regular file with execute permission (`+x` on Unix).

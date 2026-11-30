@@ -10,7 +10,7 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
     let instruct = "Qwen/Qwen3.5-4B";
     for (source, target) in [(base, instruct), (instruct, base)] {
         let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
-        worker.provenance.resolved_model_family = Some(source.into());
+        worker.provenance.resolved_model_family = Some(source.parse().unwrap());
         let capture = |worker: &mut ScriptedWorker, cache: Option<&mut CalibrationPrefixSlotCache>, history: &[CalibrationHistoryEntry]| {
             drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, Mode::Probe,
                 CalibrationPlanMode::TeacherForced { plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
@@ -48,7 +48,7 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
             assert_eq!(worker.slot_step_counters, slots);
             assert_eq!(cache.len(), 1);
         }
-        worker.provenance.resolved_model_family = Some(target.into());
+        worker.provenance.resolved_model_family = Some(target.parse().unwrap());
         for cache in [None, Some(&mut cache)] {
             let err = capture(&mut worker, cache, &history).unwrap_err();
             assert!(matches!(err, portia_runtime::RuntimeError::Calibration(
@@ -67,7 +67,7 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     use portia_runtime::{drive_calibration_turn_with_prefix_cache, CalibrationPrefixSlotCache};
 
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
-    worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".into());
+    worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
     let mut cache = CalibrationPrefixSlotCache::new();
     let obs = CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"));
     let prefix = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into()), CalibrationHistoryEntry::AssistantTurn {

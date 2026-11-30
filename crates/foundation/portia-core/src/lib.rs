@@ -86,7 +86,7 @@ pub use provenance::{
     CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, LayerAttentionKind,
     MeasuredWorkerHello, ModelFamily, ModelSourceSpec, OutputHeadBinding, ProvenanceAttestation,
     ProvenanceError, QueryLayout, QwenScaleBand, QwenToolTokenWitness, QwenTuningVariant,
-    RmsNormWeightConvention,
+    RmsNormWeightConvention, SqlCartridgeLookup,
 };
 pub use relay::{
     partition_qwen_sibling_tokens, Bf16LayerForwardInspection, DeflatedSiblingsWireReply,

@@ -679,6 +679,17 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
     );
     assert!(bisect.probes_executed <= 5);
 
+    let tip = std::fs::read(repo.join("calc.py")).unwrap();
+    let mut damaged = milestones[..9].to_vec();
+    damaged[4].jj_op_id = portia_exo_lab::RecordedVcsCoordinate::Missing;
+    let error = bisect_jj_milestones(&mut sandbox, &damaged, async |_, _| Ok(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, portia_exo_lab::GymError::UnusableRewindCoordinate {
+        turn: TurnId(4), raw: None
+    }));
+    assert_eq!(std::fs::read(repo.join("calc.py")).unwrap(), tip);
+
     // 2. 1-RTT `GenerateDeflatedSiblings` sibling mining + `.safetensors` basis + `k_div` + `FirstUnforcedLocus`:
     let shared_thinking = "Inspect calc.\nNext: edit";
     let fail_payload = serde_json::to_string(&EditRequest {

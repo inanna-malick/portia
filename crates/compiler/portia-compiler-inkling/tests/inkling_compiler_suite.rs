@@ -160,9 +160,8 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
     assert_eq!(canonical_family_for_model_type("inkling2_loop"), Some(INKLING_2_MINI_MODEL_ID));
     assert_eq!(
         resolve_model_family("/cache/models--thinkingmachines--Inkling-2-Mini/snapshots/abcdef01", None)
-            .unwrap()
-            .as_deref(),
-        Some(INKLING_2_MINI_MODEL_ID)
+            .unwrap(),
+        Some(portia_core::ModelFamily::Inkling2Mini)
     );
 
     let tmp = tempfile::tempdir().unwrap();

@@ -236,6 +236,12 @@ pub struct PenSpanWindow {
     pub token_hi: usize,
 }
 
+// v1 SQLite trace rows use empty text for an unrecorded coordinate. Also accept
+// null and omitted fields in historical JSON and preserve every nonempty string.
+fn raw_vcs_coordinate<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
+}
+
 /// Streaming per-turn telemetry record emitted by [`super::ActorScheduler`] into `turns_stream.jsonl` and
 /// SQLite (`exo_turns`) with zero `2,304`-float vectors (`D1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,8 +254,11 @@ pub struct ActorTurnStreamRecord {
     pub role_stance: ExoRoleStance,
     pub channel: ExoChannel,
     pub bank_spans: Vec<PenSpanWindow>,
+    #[serde(default, deserialize_with = "raw_vcs_coordinate")]
     pub pre_turn_jj_op_id: String,
+    #[serde(default, deserialize_with = "raw_vcs_coordinate")]
     pub jj_op_id: String,
+    #[serde(default, deserialize_with = "raw_vcs_coordinate")]
     pub jj_commit_id: String,
     pub rng_seed: u64,
     pub posture_after: WorktreePosture,

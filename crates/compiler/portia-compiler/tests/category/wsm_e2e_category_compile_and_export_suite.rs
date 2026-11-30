@@ -18,7 +18,9 @@ use portia_compiler::cartridge_compile::{
     compile_category_v2_bundle, is_category_v2_compile_input,
 };
 use portia_compiler::concolic::label_permuted::TwinFamilyFitGroup;
-use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
+use portia_compiler::discovery::sibling_cov::{
+    PostDivergenceMeanPair, SiblingCapture, SiblingPairObservation, StrictPreDecisionPair,
+};
 use portia_compiler::export_safetensors::{
     export_cartridge_to_safetensors_dir_with_receipt, export_zero_widen_checkpoint,
     ExportSafetensorsOptions, ProjectedDenseEditSpec, QwenExportPlacement,
@@ -222,15 +224,18 @@ fn build_category_fixture_data(d: usize) -> CategoryFixtureData {
 
             SiblingPairObservation {
                 pair_id: format!("sib_{i}"),
-                split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 1.0 + (i as f64) * 0.5,
-                k_div: Some(1),
                 layer_idx: None,
                 hook_point: None,
-                pre_divergence_pos_row: Some(pre_pos),
-                pre_divergence_neg_row: Some(pre_neg),
-                post_divergence_pos_mean: Some(post_pos),
-                post_divergence_neg_mean: Some(post_neg),
+                capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                    offset: 1,
+                    positive: pre_pos,
+                    negative: pre_neg,
+                }),
+                post_means: Some(PostDivergenceMeanPair {
+                    positive: post_pos,
+                    negative: post_neg,
+                }),
             }
         })
         .collect();
@@ -949,9 +954,9 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
 
     // 4. [witness]: Sidecar byte-tamper & `DevGuard` sibling pair both fail closed.
     let mut dev_guard_val = uncond_val;
-    let mut bad_pair = fx.sibling_pairs[0].clone();
-    bad_pair.split = SiblingObservationSplit::DevGuard;
-    dev_guard_val["sibling_pairs"] = json!([bad_pair]);
+    let mut guard = serde_json::to_value(&fx.sibling_pairs[0]).unwrap();
+    guard["split"] = "dev_guard".into();
+    dev_guard_val["sibling_pairs"] = json!([guard]);
     dev_guard_val["sibling_cov_gamma"] = json!(5.0);
     let dev_guard_spec = tmp.path().join("dev_guard_bad.json");
     std::fs::write(&dev_guard_spec, serde_json::to_vec_pretty(&dev_guard_val).unwrap()).unwrap();

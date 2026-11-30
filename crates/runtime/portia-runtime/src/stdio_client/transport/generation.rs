@@ -86,10 +86,7 @@ impl StdioQwenWorkerClient {
                 }
                 Ok(outcomes)
             }
-            WorkerResponse::Error { message } => {
-                if message.contains("worker_poisoned") {
-                    self.mark_unhealthy_poisoned();
-                }
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),

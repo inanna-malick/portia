@@ -504,7 +504,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     span0_tids: &mut Vec<u32>,
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
-    let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().model_family().as_ref());
+    let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
     let prefill = |worker: &mut W, text: &str| {
         let out = worker.prefill_untraced(
             base_res, PenOwner::HarnessPen,

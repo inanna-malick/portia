@@ -57,7 +57,7 @@ pub use stdio_client::{
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, MountedCartridgeState, PrefillOutcome,
     ReplayedSnapshotOutcome, ResolvedWorkerCartridge, RuntimeProvenance, SampledTokenOutcome,
     SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient, Visit48SidecarOutcome,
-    WorkerRequest, WorkerResponse, WorkerTransport, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+    WorkerErrorKind, WorkerRequest, WorkerResponse, WorkerTransport, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{

@@ -230,7 +230,7 @@ pub fn synthesize_reference_discourse_observation(spec: &DiscourseWorldSpec) -> 
     ModelObservation {
         response_text: text,
         emitted_token_ids: vec![151_645],
-        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645 },
+        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645.into() },
         observed_tool_calls: 0,
     }
 }

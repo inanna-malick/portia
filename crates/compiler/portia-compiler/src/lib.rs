@@ -21,7 +21,7 @@ pub mod export_safetensors;
 pub use portia_compiler_inkling as inkling;
 pub mod ir;
 pub mod lowering;
-pub use portia_arch::model_identity;
+pub use portia_arch::{model_identity, report};
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;

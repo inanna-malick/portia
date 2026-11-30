@@ -1,4 +1,92 @@
 use super::*;
+use portia_core::coords::{GitCommitSha, JjOpId};
+
+/// An observed VCS coordinate. Valid IDs retain the historical string wire format.
+/// Missing observations serialize as null, malformed observations retain the input text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum RecordedVcsCoordinate<T> {
+    Valid(T),
+    Invalid {
+        invalid_raw: String,
+    },
+    #[default]
+    Missing,
+}
+
+pub trait RecordedVcsId: AsRef<str> + FromStr {
+    const LEGACY_PLACEHOLDER: &'static str;
+}
+
+impl RecordedVcsId for JjOpId {
+    const LEGACY_PLACEHOLDER: &'static str = "0";
+}
+
+impl RecordedVcsId for GitCommitSha {
+    const LEGACY_PLACEHOLDER: &'static str = "0000000";
+}
+
+impl<T: RecordedVcsId> RecordedVcsCoordinate<T> {
+    pub(crate) fn from_raw(raw: &str) -> Self {
+        if raw.is_empty() {
+            return Self::Missing;
+        }
+        if raw.trim() != T::LEGACY_PLACEHOLDER {
+            if let Ok(id) = raw.parse() {
+                return Self::Valid(id);
+            }
+        }
+        Self::Invalid {
+            invalid_raw: raw.to_owned(),
+        }
+    }
+
+    /// v1 checkpoint writers substituted a hex placeholder when the turn's raw
+    /// coordinate failed parsing. Recover that observation when the trace survives.
+    pub(crate) fn recover_from_trace(&mut self, raw: &str) {
+        let replaced = matches!(self, Self::Invalid { invalid_raw } if invalid_raw.trim() == T::LEGACY_PLACEHOLDER);
+        if !raw.is_empty() && (replaced || matches!(self, Self::Missing)) {
+            *self = Self::from_raw(raw);
+        }
+    }
+
+    pub(crate) fn preview(&self, width: usize) -> String {
+        match self {
+            Self::Valid(id) => id.as_ref().chars().take(width).collect(),
+            Self::Invalid { .. } => "[invalid]".to_owned(),
+            Self::Missing => "[missing]".to_owned(),
+        }
+    }
+}
+
+impl<'de, T: RecordedVcsId> Deserialize<'de> for RecordedVcsCoordinate<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Observed(String),
+            Invalid { invalid_raw: String },
+        }
+        Ok(match Option::<Wire>::deserialize(de)? {
+            Some(Wire::Observed(raw)) => Self::from_raw(&raw),
+            Some(Wire::Invalid { invalid_raw }) => Self::Invalid { invalid_raw },
+            None => Self::Missing,
+        })
+    }
+}
+
+impl RecordedVcsCoordinate<JjOpId> {
+    pub(crate) fn rewind_target(&self, turn: TurnId) -> Result<&JjOpId, GymError> {
+        match self {
+            Self::Valid(id) => Ok(id),
+            Self::Missing => Err(GymError::UnusableRewindCoordinate { turn, raw: None }),
+            Self::Invalid { invalid_raw } => Err(GymError::UnusableRewindCoordinate {
+                turn,
+                raw: Some(invalid_raw.clone()),
+            }),
+        }
+    }
+}
 
 /// Milestone node along an episode's `jj` commit / op-log DAG (`Spec 02 §3.1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -7,8 +95,10 @@ pub struct JjMilestoneNode {
     pub global_step: u32,
     pub actor_id: ActorId,
     pub turn_id: TurnId,
-    pub jj_op_id: String,
-    pub jj_commit_id: String,
+    #[serde(default)]
+    pub jj_op_id: RecordedVcsCoordinate<JjOpId>,
+    #[serde(default)]
+    pub jj_commit_id: RecordedVcsCoordinate<GitCommitSha>,
 }
 
 /// Result of `O(log_2 M)` `jj` milestone bisection (`Spec 02 §3.1`).
@@ -29,17 +119,19 @@ pub fn extract_jj_milestones_from_turns(
 ) -> Vec<JjMilestoneNode> {
     let mut milestones: Vec<JjMilestoneNode> = Vec::new();
     for rec in turn_records {
-        let same_commit = milestones
-            .last()
-            .is_some_and(|prev| prev.jj_commit_id == rec.jj_commit_id);
+        let commit = RecordedVcsCoordinate::from_raw(&rec.jj_commit_id);
+        let same_commit = matches!(commit, RecordedVcsCoordinate::Valid(_))
+            && milestones
+                .last()
+                .is_some_and(|prev| prev.jj_commit_id == commit);
         if !same_commit {
             milestones.push(JjMilestoneNode {
                 milestone_index: milestones.len(),
                 global_step: rec.global_step,
                 actor_id: rec.actor_id.clone(),
                 turn_id: rec.turn_id,
-                jj_op_id: rec.jj_op_id.clone(),
-                jj_commit_id: rec.jj_commit_id.clone(),
+                jj_op_id: RecordedVcsCoordinate::from_raw(&rec.jj_op_id),
+                jj_commit_id: commit,
             });
         }
     }
@@ -68,42 +160,40 @@ where
 
     let tip_digest = sandbox.tracked_tree_digest().await?;
     let mut probes = 0usize;
-
     let mut eval_idx = async |idx: usize, sb: &mut JjSandbox<P>| -> Result<bool, GymError> {
         let node = &milestones[idx];
-        sb.rewind_to_op(&node.jj_op_id).await?;
+        let target = node.jj_op_id.rewind_target(node.turn_id)?;
+        sb.rewind_to_op(target.as_str()).await?;
         probes += 1;
         holds_at_milestone(sb, node).await
     };
 
-    // Check tail milestone first: if even the tail passes, zero regression occurred!
-    let last_idx = milestones.len() - 1;
-    let tail_ok = eval_idx(last_idx, sandbox).await?;
-    if tail_ok {
-        sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
-        return Ok(JjBisectOutcome {
-            last_passing_index: Some(last_idx),
-            first_failing_milestone: None,
-            probes_executed: probes,
-        });
-    }
-
-    // Binary search over `0..last_idx` (`milestones[last_idx]` is already known `false`).
-    let mut lo = 0usize;
-    let mut hi = last_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if eval_idx(mid, sandbox).await? {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+    let result: Result<Option<usize>, GymError> = async {
+        let last_idx = milestones.len() - 1;
+        if eval_idx(last_idx, sandbox).await? {
+            return Ok(None);
         }
+        let mut lo = 0usize;
+        let mut hi = last_idx;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if eval_idx(mid, sandbox).await? {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Some(lo))
     }
-
-    sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
+    .await;
+    // A bad historical ID or a failing predicate must not strand the caller on a probe.
+    if probes > 0 {
+        sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
+    }
+    let first_failing = result?;
     Ok(JjBisectOutcome {
-        last_passing_index: lo.checked_sub(1),
-        first_failing_milestone: Some(milestones[lo].clone()),
+        last_passing_index: first_failing.unwrap_or(milestones.len()).checked_sub(1),
+        first_failing_milestone: first_failing.map(|idx| milestones[idx].clone()),
         probes_executed: probes,
     })
 }
@@ -436,4 +526,44 @@ pub fn detect_turn_first_unforced_locus(
         allowed_token_count,
         prefix_choice_indices: prefix_choices,
     })
+}
+
+#[cfg(test)]
+mod vcs_coordinate_tests {
+    use super::*;
+
+    #[test]
+    fn recorded_vcs_coordinates_keep_valid_ids_and_historical_evidence() {
+        let op: RecordedVcsCoordinate<JjOpId> = serde_json::from_str(r#""ab00cd""#).unwrap();
+        assert_eq!(op.rewind_target(TurnId(2)).unwrap().as_str(), "ab00cd");
+        assert_eq!(serde_json::to_string(&op).unwrap(), r#""ab00cd""#);
+        for raw in ["0", "op-42", "   "] {
+            let op: RecordedVcsCoordinate<JjOpId> = serde_json::from_value(raw.into()).unwrap();
+            assert!(
+                matches!(op.rewind_target(TurnId(2)), Err(GymError::UnusableRewindCoordinate { raw: Some(ref saved), .. }) if saved == raw)
+            );
+            assert_eq!(
+                serde_json::from_value::<RecordedVcsCoordinate<JjOpId>>(
+                    serde_json::to_value(&op).unwrap()
+                )
+                .unwrap(),
+                op
+            );
+        }
+        let missing: RecordedVcsCoordinate<JjOpId> = serde_json::from_str("null").unwrap();
+        assert!(matches!(
+            missing.rewind_target(TurnId(2)),
+            Err(GymError::UnusableRewindCoordinate { raw: None, .. })
+        ));
+        let full = "0".repeat(40);
+        assert!(
+            matches!(RecordedVcsCoordinate::<GitCommitSha>::from_raw(&full), RecordedVcsCoordinate::Valid(id) if id.as_str() == full)
+        );
+        assert_eq!(
+            RecordedVcsCoordinate::<GitCommitSha>::from_raw("0000000"),
+            RecordedVcsCoordinate::Invalid {
+                invalid_raw: "0000000".into()
+            }
+        );
+    }
 }

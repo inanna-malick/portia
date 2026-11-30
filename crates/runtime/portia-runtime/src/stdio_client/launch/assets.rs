@@ -167,28 +167,30 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
             }
             Err(ModelIdentityError::missing_cartridge(
                 normalized_model,
-                family.as_deref(),
+                family.as_ref(),
                 Some(exp),
             )
             .into())
         }
         CartridgeRequestSpec::AutoDefaultForModel => {
-            if let Some(found) = default_cartridge_filename(family.as_deref()).and_then(|name| {
-                roots
-                    .iter()
-                    .map(|r| r.join("artifacts").join(name))
-                    .find(|p| p.is_file())
+            if let Some(filename) = family.as_ref().and_then(|f| {
+                f.default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled)
             }) {
-                return Ok(found);
+                if let Some(found) = roots.iter()
+                    .map(|root| root.join("artifacts").join(filename))
+                    .find(|path| path.is_file())
+                {
+                    return Ok(found);
+                }
             }
             if is_inkling_model_identifier(&normalized_model)
-                || family.as_deref().is_some_and(is_inkling_model_identifier)
+                || family.as_ref().is_some_and(ModelFamily::is_inkling)
                 || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
             {
                 return Ok(PathBuf::from("none"));
             }
             Err(
-                ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), None)
+                ModelIdentityError::missing_cartridge(normalized_model, family.as_ref(), None)
                     .into(),
             )
         }
@@ -225,10 +227,12 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<
     }
     let normalized = normalize_model_identifier(model);
     let family = resolve_model_family(&normalized, None).ok().flatten();
-    if let Some(default_file) = default_cartridge_filename(family.as_deref()) {
+    if let Some(default_file) = family.as_ref().and_then(|f| {
+        f.default_sql_cartridge_filename(SqlCartridgeLookup::IncludeUserInstalled)
+    }) {
         format!("{default_file} (default)")
     } else if is_inkling_model_identifier(&normalized)
-        || family.as_deref().is_some_and(is_inkling_model_identifier)
+        || family.as_ref().is_some_and(ModelFamily::is_inkling)
     {
         "none (Base W_0, default)".to_string()
     } else {
@@ -251,7 +255,7 @@ pub fn resolve_default_worker_argv(
 pub(super) fn build_worker_argv_with_resolved(
     roots: &[PathBuf],
     normalized_model: String,
-    resolved_family: Option<&str>,
+    resolved_family: Option<&ModelFamily>,
     resolved_cart: &Path,
     options: &WorkerLaunchOptions,
 ) -> (String, Vec<String>) {
@@ -278,7 +282,7 @@ pub(super) fn build_worker_argv_with_resolved(
             .model_family
             .as_deref()
             .is_some_and(is_inkling_model_identifier)
-        || resolved_family.is_some_and(is_inkling_model_identifier)
+        || resolved_family.is_some_and(ModelFamily::is_inkling)
         || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
     {
         "scripts/portia_inkling_stdio_worker.py"
@@ -328,7 +332,7 @@ pub(super) fn resolve_worker_argv_with_options(
     Ok(build_worker_argv_with_resolved(
         &roots,
         normalized_model,
-        resolved_family.as_deref(),
+        resolved_family.as_ref(),
         &resolved_cart,
         &norm_opts,
     ))

@@ -17,7 +17,10 @@ use portia_compiler::cartridge_compile::compile_category_v2_bundle;
 use portia_compiler::concolic::label_permuted::{
     LabelPermutedControlReceipt, LabelPermutedValidity, TwinFamilyFitGroup,
 };
-use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
+use portia_compiler::discovery::sibling_cov::{
+    GuardSideObservation, PostDivergenceMeanPair, SiblingCapture, SiblingPairObservation,
+    StrictPreDecisionPair,
+};
 use portia_compiler::ir::{
     CircuitDomainSpec, CircuitPlacementKind, Locus, LoweredCircuitPlan, Organ, PlanTopologyWitness,
     StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
@@ -582,30 +585,38 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
         post_n[11] = nuis;
         SiblingPairObservation {
             pair_id: id.to_string(),
-            split: SiblingObservationSplit::CalibrationFit,
             world_weight: 1.0,
-            k_div: Some(1),
             layer_idx: Some(0),
             hook_point: Some(LayerHookPoint::PreMlpNormalized),
-            pre_divergence_pos_row: Some(pos_e1[0].clone()),
-            pre_divergence_neg_row: Some(neg_e1[0].clone()),
-            post_divergence_pos_mean: Some(post_p),
-            post_divergence_neg_mean: Some(post_n),
+            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                offset: 1,
+                positive: pos_e1[0].clone(),
+                negative: neg_e1[0].clone(),
+            }),
+            post_means: Some(PostDivergenceMeanPair {
+                positive: post_p,
+                negative: post_n,
+            }),
         }
     };
 
     let mk_dev_guard_pair = |pos_row: Vec<f64>| -> SiblingPairObservation {
         SiblingPairObservation {
             pair_id: "dev_guard_holdout".to_string(),
-            split: SiblingObservationSplit::DevGuard,
             world_weight: 1.0,
-            k_div: Some(1),
             layer_idx: Some(0),
             hook_point: Some(LayerHookPoint::PreMlpNormalized),
-            pre_divergence_pos_row: Some(pos_row),
-            pre_divergence_neg_row: Some(neg_e1[0].clone()),
-            post_divergence_pos_mean: Some(unit_vec(d, 4)),
-            post_divergence_neg_mean: Some(vec![0.0_f64; d]),
+            capture: SiblingCapture::DevGuard {
+                offset: Some(1),
+                observations: GuardSideObservation::Both {
+                    positive: pos_row,
+                    negative: neg_e1[0].clone(),
+                },
+            },
+            post_means: Some(PostDivergenceMeanPair {
+                positive: unit_vec(d, 4),
+                negative: vec![0.0_f64; d],
+            }),
         }
     };
 
@@ -651,6 +662,37 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
         ctrl_entry.w_gate[0][9].abs() <= 1e-6 && ctrl_entry.w_up[0][9].abs() <= 1e-6,
         "DevGuard pre_divergence_pos_row must stay 100% held-out from diode training"
     );
+
+    // Each held-out sign must independently reach its corresponding guard audit.
+    for (good_side, missing_side, rejected_row) in [
+        (
+            "pre_divergence_pos_row",
+            "pre_divergence_neg_row",
+            neg_e1[0].clone(),
+        ),
+        (
+            "pre_divergence_neg_row",
+            "pre_divergence_pos_row",
+            pos_e1[0].clone(),
+        ),
+    ] {
+        let mut one_side = mk_spec(pos_e1[0].clone());
+        let guard = &mut one_side["sibling_pairs"][2];
+        guard[missing_side] = Value::Null;
+        guard["k_div"] = Value::Null;
+        let path = tmp.path().join(format!("guard_{good_side}.json"));
+        let out = tmp.path().join(format!("compiled_{good_side}.json"));
+        std::fs::write(&path, serde_json::to_vec(&one_side).unwrap()).unwrap();
+        compile_category_v2_bundle(&path, false, &out).expect("aligned one-sided guard");
+        one_side["sibling_pairs"][2][good_side] = json!(rejected_row);
+        std::fs::write(&path, serde_json::to_vec(&one_side).unwrap()).unwrap();
+        let rejected_out = tmp.path().join(format!("rejected_{good_side}.json"));
+        assert!(
+            compile_category_v2_bundle(&path, false, &rejected_out).is_err(),
+            "{good_side}"
+        );
+        assert!(!rejected_out.exists());
+    }
 
     // 2. [witness A]: Orthogonal `DevGuard` `pre_divergence_pos_row` (`+4.0*e_9`, `g == 0.0 < 0.5`)
     // MUST fail closed instead of refitting on `DevGuard`!

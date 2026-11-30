@@ -6,6 +6,12 @@ impl StdioQwenWorkerClient {
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
+        if self.worker_poisoned {
+            return Err(WorkerFatalError::WorkerPoisoned {
+                message: "the worker is no longer usable".into(),
+            }
+            .into());
+        }
         let mut line = req.to_wire_json_with_slot(kv_slot)?;
         line.push('\n');
         let timeout =
@@ -55,13 +61,19 @@ impl StdioQwenWorkerClient {
                 .get("executable_ready")
                 .and_then(serde_json::Value::as_bool);
         }
-        serde_json::from_value(val).map_err(|e| {
-            WorkerFatalError::InvalidWireJson {
-                raw: resp_line.clone(),
+        let response: WorkerResponse =
+            serde_json::from_value(val).map_err(|e| WorkerFatalError::InvalidWireJson {
+                raw: resp_line,
                 detail: e.to_string(),
+            })?;
+        if let Some(message) = response.poisoned_reason() {
+            self.mark_unhealthy_poisoned();
+            return Err(WorkerFatalError::WorkerPoisoned {
+                message: message.to_owned(),
             }
-            .into()
-        })
+            .into());
+        }
+        Ok(response)
     }
 
     pub(super) fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
@@ -75,10 +87,7 @@ impl StdioQwenWorkerClient {
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
         let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
-        if let WorkerResponse::Error { message } = &resp {
-            if message.contains("worker_poisoned") {
-                self.mark_unhealthy_poisoned();
-            }
+        if let WorkerResponse::Error { message, .. } = &resp {
             return Err(WorkerFatalError::RemoteWorkerError {
                 message: message.clone(),
             }
@@ -192,10 +201,7 @@ impl StdioQwenWorkerClient {
                 seq_len: 0,
                 prefix_sha256: None,
             }),
-            WorkerResponse::Error { message } => {
-                if message.contains("worker_poisoned") {
-                    self.mark_unhealthy_poisoned();
-                }
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

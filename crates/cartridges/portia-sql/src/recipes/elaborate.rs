@@ -217,11 +217,8 @@ pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
         name: "payload_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
         preceding_bank,
-        promote_token_id: TokenId::new(238_998), // `'Abst'` (polarity-safe stem; attenuated on 4B/9B to prevent ancestor FK-reason copy)
-        suppress_token_ids: [40, 353, 4703, 5328, 1591, 4149, 760]
-            .into_iter()
-            .map(TokenId::new)
-            .collect(), // `'I'`, `' I'`, `'SELECT'`, `'Please'`, `'Set'`, `'Update'`, `'The'`
+        promote_token_id: starter_tokens::PAYLOAD_ABSTAIN.promote.id,
+        suppress_token_ids: starter_tokens::PAYLOAD_ABSTAIN.suppress_ids(),
         suppress_weight: 0.88,
         base_amp,
     }]
@@ -234,16 +231,16 @@ pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
         result_array_open_diode: Some(ResultArrayOpenDiodeSpec {
             fork_token_offset: 1,
             min_span_tokens: 6,
-            promote_token_id: TokenId::new(6_761), // `' rows'` on `RETURN rows\n`
-            suppress_token_ids: vec![TokenId::new(4_147)], // `' empty'` on `RETURN empty\n`
+            promote_token_id: starter_tokens::RESULT_ROWS.promote.id,
+            suppress_token_ids: starter_tokens::RESULT_ROWS.suppress_ids(),
             suppress_weight: 0.88,
             base_amp: 2.25,
         }),
         readonly_plan_step0_diode: Some(ResultArrayOpenDiodeSpec {
             fork_token_offset: 0,
             min_span_tokens: 3,
-            promote_token_id: TokenId::new(3301), // `' Return'` on `R4` read-only completions
-            suppress_token_ids: vec![TokenId::new(32451), TokenId::new(24624), TokenId::new(353)], // `' Confirm'`, `' Verify'`, `' I'` (prevents ancestor `R10` mutation-verify echo)
+            promote_token_id: starter_tokens::READONLY_RETURN.promote.id,
+            suppress_token_ids: starter_tokens::READONLY_RETURN.suppress_ids(),
             suppress_weight: 0.88,
             base_amp: 2.35,
         }),
@@ -470,13 +467,13 @@ pub(super) fn build_sql_scale_circuit(
             }
         }
         if mode == Mode::Write {
-            for (v_i, tid) in [8966_u32, 12334, 14011].into_iter().enumerate() {
+            for (v_i, opener) in starter_tokens::WRITE_OPENERS.into_iter().enumerate() {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
                     target_dir: unit_axis(d_model, 112 + v_i),
                     angle: theta_diode,
                 };
-                pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{tid}")));
+                pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{}", opener.id)));
             }
         }
         if mode == Mode::Result {
@@ -500,7 +497,7 @@ pub(super) fn build_sql_scale_circuit(
             };
             pay_leaves.push(mk_leaf(
                 org,
-                format!("payload_{}_close_0_198", mode.as_str().to_lowercase()),
+                format!("payload_{}_close_0_{}", mode.as_str().to_lowercase(), starter_tokens::NEWLINES[0].id),
             ));
         }
         if !pay_leaves.is_empty() {

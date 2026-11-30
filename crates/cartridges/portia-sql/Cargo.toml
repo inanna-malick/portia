@@ -6,7 +6,7 @@ license-file.workspace = true
 
 [features]
 default = ["compiler-bridge"]
-compiler-bridge = ["dep:portia-compiler"]
+compiler-bridge = ["dep:portia-compiler", "dep:tokenizers"]
 
 [[test]]
 name = "v2_pointer_asid_suite"
@@ -16,6 +16,7 @@ required-features = ["compiler-bridge"]
 portia-sql-types.workspace = true
 portia-core.workspace = true
 portia-compiler = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
 portia-runtime.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

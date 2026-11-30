@@ -5,7 +5,7 @@ use super::http_policy::{
     is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
     send_cancel_slots_best_effort_async, HttpAttemptError,
 };
-use super::HttpInklingWorkerClient;
+use super::{HttpInklingWorkerClient, HttpWorkerSharedCore};
 use crate::error::{Result, WorkerFatalError};
 use crate::stdio_client::pipes::effective_timeout_for_request;
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
@@ -13,41 +13,6 @@ use backon::Retryable;
 use portia_core::relay::protocol::DeflatedSiblingsWireRequest;
 use std::time::Instant;
 use uuid::Uuid;
-
-fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<WorkerResponse> {
-    let trimmed = body_str.trim();
-    if trimmed.is_empty() {
-        return Err(WorkerFatalError::HttpTransport(format!(
-            "HTTP worker returned empty body (status {http_status})"
-        ))
-        .into());
-    }
-    let val: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|e| WorkerFatalError::InvalidWireJson {
-            raw: trimmed.chars().take(512).collect(),
-            detail: format!("HTTP {http_status}: {e}"),
-        })?;
-
-    if !(200..300).contains(&http_status) {
-        if let Ok(WorkerResponse::Error { message }) = serde_json::from_value::<WorkerResponse>(val)
-        {
-            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
-        }
-        return Err(WorkerFatalError::HttpTransport(format!(
-            "HTTP {http_status}: {}",
-            trimmed.chars().take(512).collect::<String>()
-        ))
-        .into());
-    }
-
-    serde_json::from_value(val).map_err(|e| {
-        WorkerFatalError::InvalidWireJson {
-            raw: trimmed.chars().take(512).collect(),
-            detail: e.to_string(),
-        }
-        .into()
-    })
-}
 
 fn is_daemon_json_error_body(raw: &str) -> bool {
     matches!(
@@ -172,12 +137,78 @@ fn infer_cancel_target_for_request(
     }
 }
 
+impl HttpWorkerSharedCore {
+    fn record_poison(&self, message: &str) -> WorkerFatalError {
+        let reason = self.poisoned_reason.get_or_init(|| message.to_owned());
+        self.heartbeat_cancel.cancel();
+        WorkerFatalError::WorkerPoisoned {
+            message: reason.clone(),
+        }
+    }
+
+    fn check_worker_health(&self) -> std::result::Result<(), WorkerFatalError> {
+        match self.poisoned_reason.get() {
+            Some(message) => Err(WorkerFatalError::WorkerPoisoned {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl HttpInklingWorkerClient {
+    fn parse_http_worker_response(
+        &self,
+        body_str: &str,
+        http_status: u16,
+    ) -> Result<WorkerResponse> {
+        let trimmed = body_str.trim();
+        if trimmed.is_empty() {
+            return Err(WorkerFatalError::HttpTransport(format!(
+                "HTTP worker returned empty body (status {http_status})"
+            ))
+            .into());
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| WorkerFatalError::InvalidWireJson {
+                raw: trimmed.chars().take(512).collect(),
+                detail: format!("HTTP {http_status}: {e}"),
+            })?;
+
+        let response = serde_json::from_value::<WorkerResponse>(val);
+        if let Some(message) = response
+            .as_ref()
+            .ok()
+            .and_then(WorkerResponse::poisoned_reason)
+        {
+            return Err(self.core.record_poison(message).into());
+        }
+        if !(200..300).contains(&http_status) {
+            if let Ok(WorkerResponse::Error { message, .. }) = response {
+                return Err(WorkerFatalError::RemoteWorkerError { message }.into());
+            }
+            return Err(WorkerFatalError::HttpTransport(format!(
+                "HTTP {http_status}: {}",
+                trimmed.chars().take(512).collect::<String>()
+            ))
+            .into());
+        }
+
+        response.map_err(|e| {
+            WorkerFatalError::InvalidWireJson {
+                raw: trimmed.chars().take(512).collect(),
+                detail: e.to_string(),
+            }
+            .into()
+        })
+    }
+
     pub(super) fn send_raw_rpc_on_slot(
         &self,
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
+        self.core.check_worker_health()?;
         let body_json = req.to_wire_json_with_slot(kv_slot)?;
         let base_timeout =
             effective_timeout_for_request(self.rpc_timeout, self.rpc_timeout_explicit, req);
@@ -204,10 +235,12 @@ impl HttpInklingWorkerClient {
             }
         };
 
+        let core = self.core.clone();
         let (status, resp_text, latched_fallback) = run_http_future(async move {
             let send_with_retries = |target_url: String, payload: String, rid: String| {
                 let c = client.clone();
                 let tok = cancel_tok.clone();
+                let core = &core;
                 async move {
                     (|| {
                         let c_inner = c.clone();
@@ -216,6 +249,7 @@ impl HttpInklingWorkerClient {
                         let rid_inner = rid.clone();
                         let tok_inner = tok.clone();
                         async move {
+                            core.check_worker_health().map_err(HttpAttemptError::Fatal)?;
                             if tok_inner.is_cancelled() {
                                 return Err(HttpAttemptError::Cancelled);
                             }
@@ -241,6 +275,11 @@ impl HttpInklingWorkerClient {
                                 classify_reqwest_err(e, &format!("read {u_inner} body"), attempt_to)
                             })?;
                             if is_transient_http_status(code) {
+                                if let Ok(reply) = serde_json::from_str::<WorkerResponse>(&text) {
+                                    if let Some(message) = reply.poisoned_reason() {
+                                        return Err(HttpAttemptError::Fatal(core.record_poison(message)));
+                                    }
+                                }
                                 return Err(HttpAttemptError::Transient(format!(
                                     "POST {u_inner} returned HTTP {code}: {}",
                                     text.chars().take(256).collect::<String>()
@@ -267,7 +306,7 @@ impl HttpInklingWorkerClient {
                     if let Some(alt) = fallback_url.filter(|u| u != &primary_url) {
                         let (alt_code, alt_text) =
                             send_with_retries(alt.clone(), body_json, request_id).await?;
-                        if alt_code != 404 {
+                        if alt_code != 404 || is_daemon_json_error_body(&alt_text) {
                             return Ok((alt_code, alt_text, Some(alt)));
                         }
                     }
@@ -308,7 +347,7 @@ impl HttpInklingWorkerClient {
         if let Some(latched) = latched_fallback {
             *lock_unpoisoned(&self.core.active_endpoint) = latched;
         }
-        parse_http_worker_response(&resp_text, status)
+        self.parse_http_worker_response(&resp_text, status)
     }
 
     pub fn query_http_worker_on_slot(
@@ -317,7 +356,7 @@ impl HttpInklingWorkerClient {
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
         let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
-        if let WorkerResponse::Error { message } = &resp {
+        if let WorkerResponse::Error { message, .. } = &resp {
             return Err(WorkerFatalError::RemoteWorkerError {
                 message: message.clone(),
             }

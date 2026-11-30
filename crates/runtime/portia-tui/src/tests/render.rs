@@ -8,7 +8,7 @@ use portia_core::bpe::TOKEN_IM_START;
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner, WriteConfirmState};
-use portia_sql::{DriverObservation, ObservationOperation, TableName, TableSchemaInfo};
+use portia_sql::{DriverObservation, ObservationOperation, TableName, TableRowCount, TableSchemaInfo};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
@@ -78,7 +78,7 @@ pub(super) fn sample_schema() -> Vec<TableSchemaInfo> {
             ColumnSchema::with_cid(1, "slug", CanonicalSqlType::Text, ColumnConstraint::NotNull),
         ],
     )
-    .with_row_count(3);
+    .with_row_count(TableRowCount::Exact(3));
 
     let ledger = TableSchemaInfo::new(
         "ledger_entries",
@@ -115,7 +115,7 @@ pub(super) fn sample_schema() -> Vec<TableSchemaInfo> {
             ),
         ],
     )
-    .with_row_count(42)
+    .with_row_count(TableRowCount::Exact(42))
     .with_foreign_keys(vec![ForeignKeyEdge {
         child_table: "ledger_entries".to_string(),
         constraint_id: None,
@@ -264,6 +264,35 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
     assert!(!frame.contains("Tab:"));
     assert!(!frame.contains("248045"));
     assert!(!frame.contains("PANE 2: CONTEXT WINDOW"));
+}
+
+#[test]
+fn welcome_and_trace_preserve_schema_row_count_precision() {
+    let tables = vec![
+        TableSchemaInfo::new("empty", vec![]).with_row_count(TableRowCount::Exact(0)),
+        TableSchemaInfo::new("large", vec![]).with_row_count(TableRowCount::AtLeast(100_000)),
+        TableSchemaInfo::new("sampled", vec![]).with_row_count(TableRowCount::Estimate(42)),
+        TableSchemaInfo::new("report", vec![])
+            .with_relation_kind(portia_sql::schema::RelationKind::View),
+    ];
+    let mut state = new_test_state(":memory:", tables);
+    for mode in [SidebarMode::Hidden, SidebarMode::RawTokenTrace] {
+        state.set_sidebar_mode(mode);
+        let lines = crate::build_left_interaction_lines(&state, 256);
+        let text: String = lines.iter()
+            .flat_map(|line| &line.contents)
+            .map(|span| span.text.as_str())
+            .collect();
+        for (name, count) in [
+            ("empty", "0"), ("large", ">=100000"), ("sampled", "~42"), ("report", "?"),
+        ] {
+            let expected = match mode {
+                SidebarMode::Hidden => format!("{name} ({count})"),
+                SidebarMode::RawTokenTrace => format!("{name} (0 cols, {count} rows)"),
+            };
+            assert!(text.contains(&expected), "missing {expected} in {text}");
+        }
+    }
 }
 
 #[test]

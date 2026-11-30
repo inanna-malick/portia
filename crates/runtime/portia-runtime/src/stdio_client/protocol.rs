@@ -361,6 +361,16 @@ mod available_banks_wire_serde {
     }
 }
 
+/// Discriminates worker-wide failures from errors that allow the next request to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerErrorKind {
+    RequestError,
+    WorkerPoisoned,
+    #[serde(other)]
+    Other,
+}
+
 /// Dumb-tensor JSON-over-stdio response returned by the Qwen or Inkling stdio worker.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,10 +525,34 @@ pub enum WorkerResponse {
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<WorkerErrorKind>,
     },
     UnknownOp {
         op: String,
     },
+}
+
+impl WorkerResponse {
+    pub(super) fn poisoned_reason(&self) -> Option<&str> {
+        let Self::Error {
+            message,
+            error_kind,
+        } = self
+        else {
+            return None;
+        };
+        match error_kind {
+            Some(WorkerErrorKind::WorkerPoisoned) => Some(message),
+            Some(WorkerErrorKind::RequestError | WorkerErrorKind::Other) => None,
+            None => {
+                // Legacy peers included these diagnostics in plain or wrapped exception messages.
+                let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
+                (message.contains("Worker poisoned:") || words.any(|w| w == "worker_poisoned"))
+                    .then_some(message)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

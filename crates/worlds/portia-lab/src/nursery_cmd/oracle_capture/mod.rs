@@ -103,7 +103,8 @@ pub(super) fn prepare_harvest_geometry(
     let model_family = worker
         .provenance
         .resolved_model_family
-        .clone()
+        .as_ref()
+        .map(portia_core::ModelFamily::canonical_id)
         .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
     let provenance_style = worker.provenance.qwen_turn_wire_style();
     let wire_style = if provenance_style.is_post_think() {

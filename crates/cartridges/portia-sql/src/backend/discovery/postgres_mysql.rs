@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use crate::schema::ForeignKeyEdge;
-use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema};
+use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableRowCount, TableSchema};
 use sea_schema::mysql::def::ColumnKey as MySqlColumnKey;
+use sea_schema::mysql::{discovery::SchemaDiscovery, query::SchemaQueryBuilder};
+use sea_schema::sea_query::{Alias, IntoIden};
 use sqlx::{MySqlPool, PgPool};
 
 use crate::backend::SqlDialectKind;
@@ -19,6 +21,22 @@ use super::type_norm::{
 
 fn compact_ws(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn postgres_row_estimate(reltuples: Option<f64>) -> TableRowCount {
+    reltuples
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map_or(TableRowCount::Unknown, |n| TableRowCount::Estimate(n.round() as u64))
+}
+
+#[test]
+fn catalog_row_estimate_preserves_missing_statistics_and_estimated_zero() {
+    use TableRowCount::{Estimate, Unknown};
+    for value in [None, Some(-1.0), Some(-0.4), Some(f64::NAN), Some(f64::INFINITY)] {
+        assert_eq!(postgres_row_estimate(value), Unknown);
+    }
+    assert_eq!(postgres_row_estimate(Some(0.0)), Estimate(0));
+    assert_eq!(postgres_row_estimate(Some(4.6)), Estimate(5));
 }
 
 #[must_use]
@@ -70,9 +88,9 @@ pub(super) async fn discover_postgres_schemas(
     let pg_schema: String = sqlx::query_scalar("SELECT COALESCE(current_schema(), 'public')")
         .fetch_one(pool)
         .await?;
-    let approx_counts: BTreeMap<String, i64> = if include_counts {
+    let approx_counts: BTreeMap<String, Option<f64>> = if include_counts {
         sqlx::query_as(
-            "SELECT c.relname, GREATEST(c.reltuples::bigint, 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+            "SELECT c.relname, c.reltuples::float8 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
         )
         .bind(&pg_schema)
         .fetch_all(pool)
@@ -214,10 +232,10 @@ pub(super) async fn discover_postgres_schemas(
             .remove(&tdef.info.name)
             .unwrap_or_default();
         triggers.dedup();
-        let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
+        let row_count = postgres_row_estimate(approx_counts.get(&tdef.info.name).copied().flatten());
         out.push(
             TableSchema::new(tdef.info.name, cols)
-                .with_row_count(cnt.max(0) as usize)
+                .with_row_count(row_count)
                 .with_foreign_keys(fks)
                 .with_check_constraints(checks)
                 .with_unique_constraints(uniques)
@@ -271,18 +289,16 @@ pub(super) async fn discover_mysql_schemas(
     let db_name: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')")
         .fetch_one(pool)
         .await?;
-    let approx_counts: BTreeMap<String, i64> = if include_counts {
-        sqlx::query_as(
-            "SELECT TABLE_NAME, CAST(COALESCE(TABLE_ROWS, 0) AS SIGNED) FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
-        )
-        .bind(&db_name)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .collect()
-    } else {
-        BTreeMap::new()
-    };
+    // MariaDB 11 can expose collations absent from COLLATION_CHARACTER_SET_APPLICABILITY.
+    // sea-schema's table overview unwraps that nullable join; Portia only needs names and counts.
+    let count_expr = if include_counts { "TABLE_ROWS" } else { "NULL" };
+    let tables: Vec<(String, Option<u64>)> = sqlx::query_as(&format!(
+        "SELECT TABLE_NAME, CAST({count_expr} AS UNSIGNED) FROM information_schema.tables \
+         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')"
+    ))
+    .bind(&db_name)
+    .fetch_all(pool)
+    .await?;
 
     let check_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT tc.TABLE_NAME, cc.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA = ? AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME",
@@ -324,24 +340,34 @@ pub(super) async fn discover_mysql_schemas(
         mysql_col_extras.insert((tbl, col.to_ascii_lowercase()), extra);
     }
 
-    let discovered = sea_schema::mysql::discovery::SchemaDiscovery::new(pool.clone(), &db_name)
-        .discover()
-        .await?;
-    let mut out = Vec::with_capacity(discovered.tables.len());
-    for tdef in discovered.tables {
-        let mut pk_cols: Vec<String> = tdef
-            .indexes
+    let mut discovery = SchemaDiscovery::new(pool.clone(), &db_name);
+    discovery.query = SchemaQueryBuilder::new(discovery.discover_system().await?);
+    let definitions = futures::future::try_join_all(tables.into_iter().map(|(name, count)| {
+        let discovery = &discovery;
+        async move {
+            let table = Alias::new(&name).into_iden();
+            let schema = &discovery.schema;
+            let columns = discovery
+                .discover_columns(schema.clone(), table.clone(), &discovery.query.system)
+                .await?;
+            let indexes = discovery.discover_indexes(schema.clone(), table.clone()).await?;
+            let foreign_keys = discovery.discover_foreign_keys(schema.clone(), table).await?;
+            Ok::<_, sqlx::Error>((name, count, columns, indexes, foreign_keys))
+        }
+    })).await?;
+    let mut out = Vec::with_capacity(definitions.len());
+    for (table_name, count, columns, indexes, foreign_keys) in definitions {
+        let mut pk_cols: Vec<String> = indexes
             .iter()
             .filter(|idx| idx.name.eq_ignore_ascii_case("PRIMARY"))
             .flat_map(|idx| idx.parts.iter().map(|p| p.column.to_lowercase()))
             .collect();
-        for c in &tdef.columns {
+        for c in &columns {
             if c.key == MySqlColumnKey::Primary && !pk_cols.contains(&c.name.to_lowercase()) {
                 pk_cols.push(c.name.to_lowercase());
             }
         }
-        let mut uniques: Vec<Vec<String>> = tdef
-            .indexes
+        let mut uniques: Vec<Vec<String>> = indexes
             .iter()
             .filter(|idx| {
                 idx.unique && !idx.name.eq_ignore_ascii_case("PRIMARY") && !idx.parts.is_empty()
@@ -350,15 +376,14 @@ pub(super) async fn discover_mysql_schemas(
             .collect();
         uniques.sort();
         uniques.dedup();
-        let cols = tdef
-            .columns
+        let cols = columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let name = c.name.to_lowercase();
                 let ordinal = pk_cols.iter().position(|col| col == &name).map(|idx| idx + 1);
                 let raw_extra = mysql_col_extras
-                    .get(&(tdef.info.name.clone(), c.name.to_ascii_lowercase()))
+                    .get(&(table_name.clone(), c.name.to_ascii_lowercase()))
                     .map(String::as_str);
                 let generation = classify_mysql_column_generation(
                     c.extra.auto_increment,
@@ -378,13 +403,12 @@ pub(super) async fn discover_mysql_schemas(
                 .with_generation(generation)
             })
             .collect();
-        let mut fks: Vec<ForeignKeyEdge> = tdef
-            .foreign_keys
+        let mut fks: Vec<ForeignKeyEdge> = foreign_keys
             .iter()
             .enumerate()
             .flat_map(|(constraint, fk)| {
                 let rule = map_mysql_fk_rule(&fk.on_delete);
-                let (ct, pt) = (tdef.info.name.clone(), fk.referenced_table.clone());
+                let (ct, pt) = (table_name.clone(), fk.referenced_table.clone());
                 fk.columns
                     .iter()
                     .zip(fk.referenced_columns.iter())
@@ -401,15 +425,15 @@ pub(super) async fn discover_mysql_schemas(
             })
             .collect();
         fks.sort();
-        let checks = checks_by_table.remove(&tdef.info.name).unwrap_or_default();
+        let checks = checks_by_table.remove(&table_name).unwrap_or_default();
         let mut triggers = triggers_by_table
-            .remove(&tdef.info.name)
+            .remove(&table_name)
             .unwrap_or_default();
         triggers.dedup();
-        let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
+        let row_count = count.map_or(TableRowCount::Unknown, TableRowCount::Estimate);
         out.push(
-            TableSchema::new(tdef.info.name, cols)
-                .with_row_count(cnt.max(0) as usize)
+            TableSchema::new(table_name, cols)
+                .with_row_count(row_count)
                 .with_foreign_keys(fks)
                 .with_check_constraints(checks)
                 .with_unique_constraints(uniques)

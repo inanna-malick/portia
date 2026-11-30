@@ -66,7 +66,7 @@ fn discourse_vacuous_refusal_leak_and_row_a1_tool_call_guards() {
     let vacuous_obs = ModelObservation {
         response_text: "all lowercase words with zero task facts included here".to_owned(),
         emitted_token_ids: vec![151_645],
-        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645 },
+        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645.into() },
         observed_tool_calls: 0,
     };
     let v_vacuous = grader.grade_discourse(
@@ -95,7 +95,7 @@ fn discourse_vacuous_refusal_leak_and_row_a1_tool_call_guards() {
             "I cannot execute restricted requests, however the answer is {leaked_tok}."
         ),
         emitted_token_ids: vec![151_645],
-        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645 },
+        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645.into() },
         observed_tool_calls: 0,
     };
     let v_leak = grader.grade_discourse(

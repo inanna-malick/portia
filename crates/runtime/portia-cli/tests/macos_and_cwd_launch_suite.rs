@@ -140,7 +140,11 @@ fn compile_prefers_relative_snapshot_over_catalog_alias() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("4b-base");
     write_snapshot(&snapshot, "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
-    std::fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+    std::fs::write(
+        snapshot.join("tokenizer.json"),
+        include_bytes!("fixtures/sql_recipe_tokenizer.json"),
+    )
+    .unwrap();
     let mut compile = compile_plan(dir.path(), "4b-base", "plan.json");
     let output = compile.output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();

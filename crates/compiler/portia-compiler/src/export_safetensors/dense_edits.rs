@@ -218,7 +218,7 @@ pub(super) fn inspect_native_slot_manifest_pre_widen_guard(
     let compat_res = checkpoint_dir.is_dir().then(|| {
         compute_snapshot_compatibility_key(
             checkpoint_dir,
-            family.as_deref(),
+            family.as_ref().map(portia_core::ModelFamily::canonical_id).as_deref(),
             ComputeDtype::Bfloat16,
             None,
         )
@@ -236,7 +236,7 @@ pub(super) fn inspect_native_slot_manifest_pre_widen_guard(
         .verify_schema_integrity_allowing_identity()
         .with_context(|| format!("invalid cartridge manifest at {}", cartridge_json.display()))?;
 
-    let artifact_family = manifest.model_family()?.map(str::to_string);
+    let artifact_family = crate::model_identity::parse_recorded_model_family(manifest.model_family()?)?;
     let cart_compat = manifest.checkpoint_compatibility.clone();
     let cart_prov_rec = manifest.provenance_record.clone();
     let cart_rev_opt = manifest
@@ -288,8 +288,8 @@ pub(super) fn inspect_native_slot_manifest_pre_widen_guard(
         }
         if artifact_family != family {
             return Err(ModelIdentityError::CartridgeModelMismatch {
-                requested: family,
-                cartridge: artifact_family,
+                requested: family.map(String::from),
+                cartridge: artifact_family.map(String::from),
                 path: cartridge_json.display().to_string(),
             }
             .into());

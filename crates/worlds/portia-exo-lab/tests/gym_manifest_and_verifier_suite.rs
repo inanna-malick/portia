@@ -374,6 +374,258 @@ fn static_elf_bundle_verifier_accepts_static_bins_and_rejects_symlinks_and_pt_in
     );
 }
 
+fn checkpoint_packet(
+    root: &Path,
+    tid: &str,
+    passed: bool,
+) -> portia_exo_lab::GymEpisodeForensicPacket {
+    build_gym_forensic_packet(
+        tid,
+        2,
+        ExoEpistemicState::default(),
+        FinalizedPatchReceipt {
+            task_id: tid.to_string(),
+            container_id: format!("cid-{tid}"),
+            patch_path: root.join(format!("{tid}.patch")),
+            patch_bytes: 42,
+            salvaged_via_fallback: false,
+            container_removed: true,
+            jj_replay_archive_path: None,
+            jj_replay_archive_warning: None,
+        },
+        Some(GymVerifierReceipt {
+            task_id: tid.to_string(),
+            verdict: if passed {
+                GymVerifierVerdict::Passed
+            } else {
+                GymVerifierVerdict::Failed
+            },
+            reward: if passed { 1.0 } else { 0.0 },
+            exit_code: Some(0),
+            duration_ms: 15,
+            verifier_stdout_tail: String::new(),
+            verifier_stderr_tail: String::new(),
+        }),
+        None,
+    )
+}
+
+#[test]
+fn ledger_rejects_conflicting_identities_and_preserves_legacy_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = tmp.path().join("episodes.jsonl");
+    let original = serde_json::json!({
+        "status": "completed", "task_id": "task-1", "episode": checkpoint_packet(tmp.path(), "task-1", true)
+    });
+    for alias in ["attempt_id", "episode_id", "run_id"] {
+        let mut legacy = original.clone();
+        legacy[alias] = "first-attempt".into();
+        std::fs::write(&ledger, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load_resumable_completed_episodes(&ledger).unwrap();
+        assert_eq!(
+            loaded["task-1"].episode_id.as_deref(),
+            Some("first-attempt")
+        );
+
+        for inner_alias in ["episode_id", "attempt_id", "run_id"] {
+            let mut conflict = legacy.clone();
+            conflict["episode"][inner_alias] = "different-attempt".into();
+            std::fs::write(&ledger, serde_json::to_vec(&conflict).unwrap()).unwrap();
+            assert!(
+                load_resumable_completed_episodes(&ledger).is_err(),
+                "{alias} vs {inner_alias}"
+            );
+        }
+    }
+
+    let mut agreeing = original.clone();
+    agreeing["episode"]["episode_id"] = "first-attempt".into();
+    agreeing["episode"]["attempt_id"] = "first-attempt".into();
+    agreeing["run_id"] = "first-attempt".into();
+    agreeing["attempt_id"] = "first-attempt".into();
+    std::fs::write(&ledger, serde_json::to_vec(&agreeing).unwrap()).unwrap();
+    assert_eq!(
+        load_resumable_completed_episodes(&ledger).unwrap()["task-1"]
+            .episode_id
+            .as_deref(),
+        Some("first-attempt")
+    );
+
+    let other = serde_json::json!({
+        "status": "completed", "task_id": "task-2", "run_id": "first-attempt",
+        "episode": checkpoint_packet(tmp.path(), "task-2", true)
+    });
+    std::fs::write(&ledger, format!("{agreeing}\n{other}\n")).unwrap();
+    let loaded = load_resumable_completed_episodes(&ledger).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded["task-2"].episode_id, loaded["task-1"].episode_id);
+
+    for receipt in ["patch_receipt", "verifier_receipt"] {
+        let mut conflict = original.clone();
+        conflict["episode"][receipt]["task_id"] = "other-task".into();
+        std::fs::write(&ledger, conflict.to_string()).unwrap();
+        assert!(load_resumable_completed_episodes(&ledger).is_err(), "{receipt}");
+    }
+
+    let mut conflicting_task = original.clone();
+    conflicting_task["task_id"] = "other-task".into();
+    let mut conflicting_outer = original.clone();
+    conflicting_outer["attempt_id"] = "first".into();
+    conflicting_outer["episode_id"] = "second".into();
+    let mut conflicting_inner = original;
+    conflicting_inner["episode"]["episode_id"] = "first".into();
+    conflicting_inner["episode"]["run_id"] = "second".into();
+    for row in [conflicting_task, conflicting_outer, conflicting_inner] {
+        std::fs::write(&ledger, serde_json::to_vec(&row).unwrap()).unwrap();
+        assert!(load_resumable_completed_episodes(&ledger).is_err());
+    }
+}
+
+#[test]
+fn single_task_gym_resume_validates_identity_before_skipping_a_completed_episode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tid = canary_5_task_ids()[0];
+    let manifest_path = tmp.path().join("manifest.json");
+    let manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_owned(),
+        split_sha256: frozen_deepswe_dev30_sha256().to_owned(),
+        tasks: vec![DeepSweTaskSpec {
+            task_id: tid.to_owned(),
+            task_image: "task:fixture".into(),
+            verifier_image: None,
+            workdir: "/app".into(),
+            base_git_rev: None,
+            instruction_markdown: "Fix the issue.".into(),
+            agent_timeout_secs: 60,
+            verifier_timeout_secs: 60,
+            cpus: 1,
+            memory_mb: 512,
+        }],
+    };
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report_path = tmp.path().join("report.json");
+    let checkpoint = tmp.path().join("inkling-checkpoint");
+    std::fs::create_dir(&checkpoint).unwrap();
+    let tokenizer = checkpoint.join("tokenizer.json");
+    std::fs::write(&tokenizer, b"{}").unwrap();
+    let cfg = GymRunConfig {
+        manifest_json: Some(manifest_path.clone()),
+        suite: GymSuiteFilter::SingleTask(tid.to_owned()),
+        model: checkpoint.to_str().unwrap().to_owned(),
+        cartridge: Some("none".into()),
+        out_json: Some(report_path.clone()),
+        resume: true,
+        ..GymRunConfig::default()
+    };
+    let row = GymEpisodeLedgerRecord::Completed {
+        task_id: tid.to_owned(),
+        episode: Box::new(checkpoint_packet(tmp.path(), tid, true)),
+    };
+    let ledger = episodes_jsonl_path_for_out_json(&report_path);
+    let ledger_bytes = serde_json::to_vec(&row).unwrap();
+    std::fs::write(&ledger, &ledger_bytes).unwrap();
+    let binding_path = tmp.path().join("report.json.run_binding.json");
+    assert!(run_gym_command(&cfg).is_err());
+    let fresh = GymRunConfig {
+        resume: false,
+        ..cfg.clone()
+    };
+    assert!(run_gym_command(&fresh).is_err());
+    assert_eq!(std::fs::read(&ledger).unwrap(), ledger_bytes);
+    assert!(!binding_path.exists());
+    assert!(!report_path.exists());
+
+    assert!(portia_exo_lab::PatchEvalArmBinding::from_config(&cfg, Some("")).is_err());
+    let binding = portia_exo_lab::PatchEvalArmBinding::from_config(&cfg, None).unwrap();
+    assert!(serde_json::to_value(&binding).unwrap().get("arm_name").is_none());
+    assert!(binding.tokenizer_sha256.is_some());
+    let binding_bytes = serde_json::to_vec(&binding).unwrap();
+    std::fs::write(&binding_path, &binding_bytes).unwrap();
+    let report =
+        run_gym_command(&cfg).expect("matching settings reuse the completed task without a worker");
+    assert_eq!(report.passed_tasks, 1);
+    assert_eq!(report.episodes[0].task_id, tid);
+    let original_report = std::fs::read(&report_path).unwrap();
+    let original_binding = std::fs::read(&binding_path).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp.path().join("report.json.run.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(run_gym_command(&cfg).is_err(), "concurrent writer");
+    drop(lock);
+
+    std::fs::write(&tokenizer, b"{}\n").unwrap();
+    assert!(run_gym_command(&cfg).is_err(), "changed model-local tokenizer");
+    assert_eq!(std::fs::read(&binding_path).unwrap(), original_binding);
+    std::fs::rename(&tokenizer, checkpoint.join("uncached.json")).unwrap();
+    assert_eq!(
+        run_gym_command(&cfg).unwrap().passed_tasks, 1,
+        "offline completed result"
+    );
+    assert_eq!(std::fs::read(&binding_path).unwrap(), original_binding);
+    std::fs::write(&tokenizer, b"{}").unwrap();
+    let changed = [
+        GymRunConfig {
+            seed: cfg.seed + 1,
+            resume: false,
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            seed: cfg.seed + 1,
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            effort: TmlReasoningEffort::MEDIUM,
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            max_turns: cfg.max_turns + 1,
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            agent_timeout_secs_override: Some(300),
+            ..cfg.clone()
+        },
+        GymRunConfig {
+            model: "different-checkpoint".into(),
+            ..cfg.clone()
+        },
+    ];
+    for candidate in changed {
+        assert!(run_gym_command(&candidate).is_err());
+        assert_eq!(std::fs::read(&binding_path).unwrap(), original_binding);
+        assert_eq!(std::fs::read(&report_path).unwrap(), original_report);
+    }
+    for budget in [
+        "max_orient_thinking_tokens",
+        "max_plan_gear_tokens",
+        "max_tool_payload_tokens",
+        "soft_fold_context_tokens",
+        "hard_fold_context_tokens",
+        "catastrophe_max_turns",
+        "doorway_charter_max_tokens",
+    ] {
+        let mut historical: serde_json::Value = serde_json::from_slice(&original_binding).unwrap();
+        historical[budget] = (historical[budget].as_u64().unwrap() + 1).into();
+        let historical_bytes = serde_json::to_vec(&historical).unwrap();
+        std::fs::write(&binding_path, &historical_bytes).unwrap();
+        assert!(run_gym_command(&cfg).is_err(), "{budget}");
+        assert_eq!(std::fs::read(&binding_path).unwrap(), historical_bytes);
+        assert_eq!(std::fs::read(&report_path).unwrap(), original_report);
+    }
+    std::fs::write(&binding_path, &original_binding).unwrap();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(run_gym_command(&cfg).is_err(), "changed manifest digest");
+    assert_eq!(std::fs::read(ledger).unwrap(), ledger_bytes);
+    assert_eq!(std::fs::read(binding_path).unwrap(), original_binding);
+    assert_eq!(std::fs::read(report_path).unwrap(), original_report);
+}
+
 #[tokio::test]
 async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skipping_completed_tasks() {
     use anyhow::anyhow;
@@ -400,37 +652,7 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
     let ordered_ids: Vec<String> = all_tasks.iter().map(|t| t.task_id.clone()).collect();
 
     let tmp_root = tmp.path().to_path_buf();
-    let mk_packet = move |tid: &str, passed: bool| {
-        build_gym_forensic_packet(
-            tid,
-            2,
-            ExoEpistemicState::default(),
-            FinalizedPatchReceipt {
-                task_id: tid.to_string(),
-                container_id: format!("cid-{tid}"),
-                patch_path: tmp_root.join(format!("{tid}.patch")),
-                patch_bytes: 42,
-                salvaged_via_fallback: false,
-                container_removed: true,
-                jj_replay_archive_path: None,
-                jj_replay_archive_warning: None,
-            },
-            Some(GymVerifierReceipt {
-                task_id: tid.to_string(),
-                verdict: if passed {
-                    GymVerifierVerdict::Passed
-                } else {
-                    GymVerifierVerdict::Failed
-                },
-                reward: if passed { 1.0 } else { 0.0 },
-                exit_code: Some(0),
-                duration_ms: 15,
-                verifier_stdout_tail: String::new(),
-                verifier_stderr_tail: String::new(),
-            }),
-            None,
-        )
-    };
+    let mk_packet = move |tid: &str, passed: bool| checkpoint_packet(&tmp_root, tid, passed);
 
     let workers = vec![(0usize, ()), (1usize, ())];
     let mk_p1 = mk_packet.clone();

@@ -37,7 +37,7 @@ pub use morphism::{
 };
 pub use oracle::{
     extract_selected_option_label, grade_continuation_after_cue, CategoryGrader, CategoryVerdict,
-    ContentFailureKind, ContentVerdict, ContractVerdict, ExpectedRoute, ModelObservation,
+    ContentFailureKind, ContentVerdict, ContractVerdict, ExpectedRoute, GenerationTokenBudget, ModelObservation,
     ObservedRoute, ObservedStopReason, RouteVerdict, Scoreability, StandardCategoryGrader,
     TerminationVerdict, ToolCreditPolicy, TwinOutcomeClass, TwinPairVerdict,
     QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,

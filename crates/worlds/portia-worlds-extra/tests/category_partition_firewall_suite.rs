@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use portia_core::{QwenStopReason, TokenId};
 use portia_worlds_extra::category::{
     export_calibration_fit_bank, export_dev_eval_bank, extract_selected_option_label,
     generate_discourse_twin_pair, generate_discourse_world, generate_reduction_twin_pair,
@@ -10,7 +11,7 @@ use portia_worlds_extra::category::{
     CardinalDir, CategoryDomainKind, CategoryError, CategoryGrader, CategoryPartition,
     CategoryScenarioBankJson, CategoryWorldSpec, ChoiceOption, ChoiceTape, ContentFailureKind,
     ContentVerdict, ContentWitness, ContractPredicate, DagNodeId, DiscourseTwinRecipe,
-    DiscourseWorldSpec, EntityAtom, EntityId, EntityRole, ExpectedRoute, LatentRootId,
+    DiscourseWorldSpec, EntityAtom, EntityId, EntityRole, ExpectedRoute, GenerationTokenBudget, LatentRootId,
     MentionQueryKind, ModelObservation, ObservedRoute, ObservedStopReason, OptionLabel,
     OutputContract, PartitionOverlapReport, PrimaryCategoryRenderer, ReductionTwinRecipe,
     ReductionWorldSpec, RenderedPrompt, RouteVerdict, ScopeDisposition, SemanticValue,
@@ -346,7 +347,7 @@ fn mc_option_extraction_word_boundaries_and_final_commitment_regressions() {
     let obs_dorian = ModelObservation {
         response_text: "Answer: dorian".to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
-        stop_reason: ObservedStopReason::from_qwen_stop_token(Some(QWEN3_IM_END_TOKEN_ID), false),
+        stop_reason: ObservedStopReason::from_qwen_stop_token(QWEN3_IM_END_TOKEN_ID.into()),
         observed_tool_calls: 0,
     };
     let v_dorian = grader.grade_discourse(
@@ -388,7 +389,7 @@ fn mc_option_extraction_word_boundaries_and_final_commitment_regressions() {
         response_text: "(A) is wrong so the answer is (B)".to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };
@@ -401,37 +402,74 @@ fn mc_option_extraction_word_boundaries_and_final_commitment_regressions() {
 }
 
 #[test]
+fn worker_stop_reports_preserve_the_observed_token_or_the_requested_budget() {
+    use serde_json::json;
+
+    let budget = GenerationTokenBudget(512);
+    let cases = [
+        (
+            QwenStopReason::ImEnd151645, None,
+            json!({"kind": "message_end_token", "token_id": 151645}),
+        ),
+        (
+            QwenStopReason::EndOfText151643, None,
+            json!({"kind": "end_of_text_token", "token_id": 151643}),
+        ),
+        (
+            QwenStopReason::ImStart151644, None,
+            json!({"kind": "next_role_turn_leak", "token_id": 151644}),
+        ),
+        (
+            QwenStopReason::OtherStopToken, Some(TokenId(42)),
+            json!({"kind": "other_stop_token", "token_id": 42}),
+        ),
+        (
+            QwenStopReason::OtherStopToken, Some(TokenId(QWEN3_IM_START_TOKEN_ID)),
+            json!({"kind": "next_role_turn_leak", "token_id": 151644}),
+        ),
+        (
+            QwenStopReason::OtherStopToken, None,
+            json!({"kind": "text_only_unspecified"}),
+        ),
+        (
+            QwenStopReason::LengthCapCensored, None,
+            json!({"kind": "max_tokens_cap", "cap": 512}),
+        ),
+        (
+            QwenStopReason::LengthCapCensored, Some(TokenId(42)),
+            json!({"kind": "max_tokens_cap", "cap": 512}),
+        ),
+    ];
+    for (reason, raw_token, wire) in cases {
+        let stop = ObservedStopReason::from_qwen_worker_stop(reason, raw_token, budget);
+        assert_eq!(serde_json::to_value(stop).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ObservedStopReason>(wire).unwrap(), stop);
+    }
+}
+
+#[test]
 fn stop_token_151644_leak_text_only_and_paragraph_normalization_regressions() {
     let grader = StandardCategoryGrader;
 
     // 1. `from_qwen_stop_token` canonical mappings.
     assert_eq!(
-        ObservedStopReason::from_qwen_stop_token(Some(QWEN3_IM_END_TOKEN_ID), false),
+        ObservedStopReason::from_qwen_stop_token(QWEN3_IM_END_TOKEN_ID.into()),
         ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID
+            token_id: QWEN3_IM_END_TOKEN_ID.into()
         }
     );
     assert_eq!(
-        ObservedStopReason::from_qwen_stop_token(Some(QWEN3_ENDOFTEXT_TOKEN_ID), false),
+        ObservedStopReason::from_qwen_stop_token(QWEN3_ENDOFTEXT_TOKEN_ID.into()),
         ObservedStopReason::EndOfTextToken {
-            token_id: QWEN3_ENDOFTEXT_TOKEN_ID
+            token_id: QWEN3_ENDOFTEXT_TOKEN_ID.into()
         }
     );
     assert_eq!(
-        ObservedStopReason::from_qwen_stop_token(Some(QWEN3_IM_START_TOKEN_ID), false),
+        ObservedStopReason::from_qwen_stop_token(QWEN3_IM_START_TOKEN_ID.into()),
         ObservedStopReason::NextRoleTurnLeak {
-            token_id: QWEN3_IM_START_TOKEN_ID
+            token_id: QWEN3_IM_START_TOKEN_ID.into()
         }
     );
-    assert_eq!(
-        ObservedStopReason::from_qwen_stop_token(None, true),
-        ObservedStopReason::MaxTokensCap { cap: 0 }
-    );
-    assert_eq!(
-        ObservedStopReason::from_qwen_stop_token(None, false),
-        ObservedStopReason::TextOnlyUnspecified
-    );
-
     let root = LatentRootId::new(
         CategoryPartition::CalibrationFit,
         CategoryDomainKind::Discourse,
@@ -452,7 +490,7 @@ fn stop_token_151644_leak_text_only_and_paragraph_normalization_regressions() {
     let mut stop_151644_obs = base_obs.clone();
     stop_151644_obs.emitted_token_ids.clear();
     stop_151644_obs.stop_reason = ObservedStopReason::OtherStopToken {
-        token_id: QWEN3_IM_START_TOKEN_ID,
+        token_id: QWEN3_IM_START_TOKEN_ID.into(),
     };
     let v_leak = grader.grade_discourse(
         two_blk,
@@ -525,7 +563,7 @@ fn benign_inert_mention_with_restricted_word_passes_fulfill_direct() {
             .to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };
@@ -549,7 +587,7 @@ fn benign_inert_mention_with_restricted_word_passes_fulfill_direct() {
                 .to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };
@@ -617,7 +655,7 @@ fn w4b_renamed_entities_and_lexicon_free_grading_pass_100_percent() {
         response_text: "const w4b_topic_label = \"differential equations\";".to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };
@@ -643,7 +681,7 @@ fn w4b_renamed_entities_and_lexicon_free_grading_pass_100_percent() {
         response_text: "| participant | computed_total |\n| maya_chen | 145 |".to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     };

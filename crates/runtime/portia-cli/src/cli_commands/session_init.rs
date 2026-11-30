@@ -116,6 +116,8 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
         worker
             .provenance
             .resolved_model_family
+            .as_ref()
+            .map(portia_core::ModelFamily::canonical_id)
             .as_deref()
             .unwrap_or(&launch.model),
     );
@@ -156,6 +158,8 @@ pub(in crate::cli_commands) fn init_sql_worker_session(
         base.worker
             .provenance
             .resolved_model_family
+            .as_ref()
+            .map(portia_core::ModelFamily::canonical_id)
             .as_deref()
             .unwrap_or(&base.normalized_model),
         base.worker

@@ -629,7 +629,7 @@ pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
     let has_strict_pre_div = use_strict_pre_divergence_cursors
         && sibling_pairs
             .iter()
-            .any(|p| p.split == SiblingObservationSplit::CalibrationFit);
+            .any(|p| p.split() == SiblingObservationSplit::CalibrationFit);
     if !has_inline_ob && !has_strict_pre_div {
         return Ok(());
     }
@@ -661,19 +661,17 @@ pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
     if has_strict_pre_div {
         let fit_pairs: Vec<&SiblingPairObservation> = sibling_pairs
             .iter()
-            .filter(|p| p.split == SiblingObservationSplit::CalibrationFit)
+            .filter(|p| p.split() == SiblingObservationSplit::CalibrationFit)
             .collect();
         hasher.update((fit_pairs.len() as u64).to_le_bytes());
         for sp in fit_pairs {
             hasher.update((sp.pair_id.len() as u64).to_le_bytes());
             hasher.update(sp.pair_id.as_bytes());
             hasher.update((sp.layer_idx.map_or(u64::MAX, |l| l as u64)).to_le_bytes());
-            for (tag, row_opt) in [
-                ("pre_div_pos", &sp.pre_divergence_pos_row),
-                ("pre_div_neg", &sp.pre_divergence_neg_row),
-            ] {
-                let slice: Vec<Vec<f64>> = row_opt.iter().cloned().collect();
-                hash_inline_matrix_canonical(&mut hasher, CTX, tag, &slice)?;
+            let (pos, neg) = sp.pre_rows();
+            for (tag, row) in [("pre_div_pos", pos), ("pre_div_neg", neg)] {
+                let rows = row.map_or(&[][..], std::slice::from_ref);
+                hash_inline_matrix_canonical(&mut hasher, CTX, tag, rows)?;
             }
         }
     }
@@ -869,7 +867,7 @@ pub(super) fn hydrate_top_level_geometry(
                 .max(
                     spec.sibling_pairs
                         .iter()
-                        .find_map(|p| p.pre_divergence_pos_row.as_ref().map(Vec::len))
+                        .find_map(|p| p.pre_rows().0.map(Vec::len))
                         .unwrap_or(0),
                 )
         }

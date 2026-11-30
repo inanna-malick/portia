@@ -342,6 +342,59 @@ pub enum RelationKind {
     View,
 }
 
+/// Provenance of a relation's cardinality at catalog inspection time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TableRowCount {
+    #[default]
+    Unknown,
+    Exact(u64),
+    AtLeast(u64),
+    Estimate(u64),
+}
+
+impl fmt::Display for TableRowCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("?"),
+            Self::Exact(n) => write!(f, "{n}"),
+            Self::AtLeast(n) => write!(f, ">={n}"),
+            Self::Estimate(n) => write!(f, "~{n}"),
+        }
+    }
+}
+
+impl TableRowCount {
+    /// Parse the canonical spelling to reconstruct an observation, independently
+    /// of the count (or the precision) available in today's catalog.
+    pub(crate) fn from_wire_token(token: &str) -> Option<Self> {
+        let count = if token == "?" {
+            Self::Unknown
+        } else if let Some(digits) = token.strip_prefix(">=") {
+            Self::AtLeast(digits.parse().ok()?)
+        } else if let Some(digits) = token.strip_prefix('~') {
+            Self::Estimate(digits.parse().ok()?)
+        } else {
+            Self::Exact(token.parse().ok()?)
+        };
+        (count.to_string() == token).then_some(count)
+    }
+}
+
+fn deserialize_catalog_row_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TableRowCount, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredCount {
+        Qualified(TableRowCount),
+        Legacy(u64),
+    }
+    Ok(match StoredCount::deserialize(deserializer)? {
+        StoredCount::Qualified(count) => count,
+        // Old catalogs used the same number for measured, capped, estimated and missing counts.
+        StoredCount::Legacy(_old_count) => TableRowCount::Unknown,
+    })
+}
+
 /// Catalog descriptor for a readable relation across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
@@ -349,8 +402,8 @@ pub struct TableSchema {
     pub relation_kind: RelationKind,
     pub table_name: String,
     pub columns: Vec<ColumnSchema>,
-    #[serde(default)]
-    pub row_count: usize,
+    #[serde(default, deserialize_with = "deserialize_catalog_row_count")]
+    pub row_count: TableRowCount,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -372,7 +425,7 @@ impl TableSchema {
             relation_kind: RelationKind::BaseTable,
             table_name: table_name.into(),
             columns,
-            row_count: 0,
+            row_count: TableRowCount::Unknown,
             foreign_keys: Vec::new(),
             referenced_by: Vec::new(),
             check_constraints: Vec::new(),
@@ -389,7 +442,7 @@ impl TableSchema {
     }
 
     #[must_use]
-    pub fn with_row_count(mut self, row_count: usize) -> Self {
+    pub fn with_row_count(mut self, row_count: TableRowCount) -> Self {
         self.row_count = row_count;
         self
     }

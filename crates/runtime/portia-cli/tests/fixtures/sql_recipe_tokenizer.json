@@ -1,0 +1,43 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": null,
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "[UNK]": 0,
+      "I": 40,
+      "\n": 198,
+      "\n\n": 271,
+      " I": 353,
+      " The": 561,
+      " \n": 695,
+      "The": 760,
+      "Set": 1591,
+      " Set": 2488,
+      " Return": 3301,
+      " Check": 4109,
+      " empty": 4147,
+      "Update": 4149,
+      "SELECT": 4703,
+      "Please": 5328,
+      " Update": 5376,
+      " rows": 6761,
+      "UPDATE": 8966,
+      " Ins": 9437,
+      "INSERT": 12334,
+      "DELETE": 14011,
+      " Verify": 24624,
+      " Confirm": 32451,
+      " Proceed": 39424,
+      " Abst": 216473,
+      "Abst": 238998
+    },
+    "unk_token": "[UNK]"
+  }
+}

@@ -62,7 +62,8 @@ pub fn export_zero_widen_checkpoint_with_family(
         requested_model: checkpoint_dir.display().to_string(),
         resolved_model_family: source_compatibility
             .as_ref()
-            .map(|k| k.canonical_model_family().to_string()),
+            .map(|k| portia_core::ModelFamily::parse_flexible(k.canonical_model_family()))
+            .transpose()?,
         ..Default::default()
     };
     let physical_targets = collect_physical_targets(&plan);

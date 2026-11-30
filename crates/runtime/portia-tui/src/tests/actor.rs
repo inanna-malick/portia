@@ -5,7 +5,7 @@ use crate::{
 };
 use portia_runtime::StdioQwenWorkerClient;
 use portia_sql::backend::SqlQueryBudget;
-use portia_sql::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
+use portia_sql::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend, TableRowCount};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -133,7 +133,7 @@ for line in sys.stdin:
     )
     .unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
-    assert_eq!(initial_schema[0].row_count, 1);
+    assert_eq!(initial_schema[0].row_count, TableRowCount::Exact(1));
 
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
@@ -148,8 +148,8 @@ for line in sys.stdin:
         .cmd_tx
         .send(UiToWorkerMsg::SubmitInput("Add step_one".to_string()))
         .unwrap();
-    let after_step1 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == 2);
-    assert_eq!(after_step1.tables[0].row_count, 2);
+    let after_step1 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == TableRowCount::Exact(2));
+    assert_eq!(after_step1.tables[0].row_count, TableRowCount::Exact(2));
 
     {
         let mid_labels: Vec<String> =
@@ -172,8 +172,8 @@ for line in sys.stdin:
         .cmd_tx
         .send(UiToWorkerMsg::SubmitInput("Add step_two".to_string()))
         .unwrap();
-    let after_step2 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == 3);
-    assert_eq!(after_step2.tables[0].row_count, 3);
+    let after_step2 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == TableRowCount::Exact(3));
+    assert_eq!(after_step2.tables[0].row_count, TableRowCount::Exact(3));
 
     actor.shutdown();
 
@@ -914,7 +914,7 @@ for line in sys.stdin:
         } else {
             1
         };
-        assert_eq!(snapshot.tables[0].row_count, expected_row_count);
+        assert_eq!(snapshot.tables[0].row_count, TableRowCount::Exact(expected_row_count));
         actor.shutdown();
     }
 }

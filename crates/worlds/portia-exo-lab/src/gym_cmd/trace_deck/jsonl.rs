@@ -10,7 +10,8 @@ pub fn load_turn_records_from_jsonl_file(
     let file = std::fs::File::open(jsonl_path)?;
     let reader = std::io::BufReader::new(file);
     let mut out = Vec::new();
-    let mut matched_episodes = std::collections::BTreeSet::new();
+    let mut matched_attempts = std::collections::BTreeSet::new();
+    let mut matched_tasks = std::collections::BTreeSet::new();
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -18,87 +19,42 @@ pub fn load_turn_records_from_jsonl_file(
             continue;
         }
         let val: serde_json::Value = serde_json::from_str(trimmed)?;
-        // Shape A: `GymEpisodeLedgerRecord` (`{"status": "completed", "task_id": ..., "episode": {...}}`)
-        if let Some(ep_obj) = val.get("episode").filter(|v| v.is_object()) {
-            let tid = ep_obj
-                .get("task_id")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| val.get("task_id").and_then(serde_json::Value::as_str))
-                .unwrap_or("");
-            let eid = ep_obj
-                .get("episode_id")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| val.get("episode_id").and_then(serde_json::Value::as_str))
-                .unwrap_or("");
-            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == eid || f == tid) {
-                let attempt_key = if eid.is_empty() { tid } else { eid };
-                if !attempt_key.is_empty() {
-                    matched_episodes.insert(attempt_key.to_owned());
-                }
-                if let Some(arr) = ep_obj
-                    .get("actor_turn_records")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for item in arr {
-                        out.push(serde_json::from_value(item.clone())?);
-                    }
-                }
-            }
+        if !val.is_object() {
             continue;
         }
-        // Shape B: `GymEpisodeForensicPacket` (`failures.jsonl`)
-        if let Some(arr) = val
-            .get("actor_turn_records")
-            .and_then(serde_json::Value::as_array)
-        {
-            let tid = val
-                .get("task_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let eid = val
-                .get("episode_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == eid || f == tid) {
-                let attempt_key = if eid.is_empty() { tid } else { eid };
-                if !attempt_key.is_empty() {
-                    matched_episodes.insert(attempt_key.to_owned());
-                }
-                for item in arr {
-                    out.push(serde_json::from_value(item.clone())?);
-                }
+        let (task, attempt) = crate::gym_cmd::forensics::trace_row_identity(&val)?;
+        if let Some(filter) = episode_or_task_filter.filter(|f| !f.is_empty()) {
+            if Some(filter) != task && Some(filter) != attempt.as_deref() {
+                continue;
             }
-            continue;
         }
-        // Shape C: `JsonlEnvelope` (`turns_stream.jsonl`)
-        let eid = val
-            .get("episode_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let tid = val
-            .get("task_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == eid || f == tid) {
-            let attempt_key = if eid.is_empty() {
-                tid.to_owned()
-            } else {
-                eid.to_owned()
+
+        // Wrapped ledger packets can be partial, while failures.jsonl contains bare packets.
+        let packet = val.get("episode").filter(|v| v.is_object());
+        let records = packet.unwrap_or(&val)["actor_turn_records"].as_array();
+        if let Some(records) = records {
+            for item in records {
+                out.push(serde_json::from_value(item.clone())?);
+            }
+        } else if packet.is_none() {
+            let Ok(rec) = ActorTurnStreamRecord::deserialize(&val) else {
+                continue;
             };
-            if let Ok(rec) = serde_json::from_value::<ActorTurnStreamRecord>(val) {
-                if !attempt_key.is_empty() {
-                    matched_episodes.insert(attempt_key);
-                }
-                out.push(rec);
-            }
+            out.push(rec);
+        }
+
+        if let Some(id) = attempt.as_deref().or(task) {
+            matched_attempts.insert(id.to_owned());
+        }
+        if let Some(id) = task {
+            matched_tasks.insert(id.to_owned());
         }
     }
-    if matched_episodes.len() > 1 {
+    if matched_attempts.len() > 1 || matched_tasks.len() > 1 {
         return Err(GymError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "ambiguous JSONL episode filter {:?} matched multiple attempts {:?}",
-                episode_or_task_filter, matched_episodes
+                "ambiguous JSONL episode filter {episode_or_task_filter:?} matched tasks {matched_tasks:?} and attempts {matched_attempts:?}"
             ),
         )));
     }

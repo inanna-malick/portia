@@ -308,9 +308,9 @@ impl ModelScaleSpec {
         }
         let resolved_family = ModelSourceSpec::parse_wire_strict(trimmed)
             .ok()
-            .and_then(|ms| ms.family().map(ModelFamily::canonical_id))
+            .and_then(|ms| ms.family().cloned())
             .or_else(|| resolve_model_family(trimmed, None).ok().flatten());
-        let normalized = resolved_family.unwrap_or_else(|| normalize_model_identifier(trimmed));
+        let normalized = resolved_family.map(String::from).unwrap_or_else(|| normalize_model_identifier(trimmed));
         if ModelFamily::parse_flexible(&normalized).is_ok_and(|family| family.is_inkling()) {
             return Self::inkling_2_mini();
         }

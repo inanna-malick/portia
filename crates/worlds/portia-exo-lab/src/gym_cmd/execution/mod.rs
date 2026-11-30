@@ -6,6 +6,7 @@ pub use static_tools::{
     stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary,
 };
 mod episode;
+pub(crate) use episode::read_gym_tokenizer;
 pub(super) use episode::is_evicted_subagent_slot_error;
 pub use episode::{
     cleanup_episode_kv_slots, is_turn_kv_slot_live_for_mining,
@@ -17,3 +18,4 @@ mod task;
 pub use task::run_single_gym_task_with_worker;
 mod sweep;
 pub use sweep::run_gym_command;
+pub(crate) use sweep::run_gym_command_with_binding;

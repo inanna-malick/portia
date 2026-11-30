@@ -1,8 +1,7 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 use crate::compile::{
-    check_plan_destination, compile_cartridge_for_target, compile_model_source,
-    emit_plan_for_model, TargetReadoutPolicy,
+    compile_cartridge_for_target, compile_model_source, plan_for_model, TargetReadoutPolicy,
 };
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
@@ -124,7 +123,7 @@ pub struct CompileArgs {
     /// Model ID, scale alias, or local snapshot for a standalone SQL plan.
     #[arg(long, conflicts_with = "input_json", requires = "emit_circuit_plan")]
     pub model: Option<String>,
-    /// Optional local tokenizer.json for starter diagnostics (ID decoding unavailable in this build).
+    /// Verify recipe token IDs and starter text against this tokenizer.json.
     #[arg(long, value_name = "PATH", requires = "emit_circuit_plan")]
     pub tokenizer: Option<PathBuf>,
     #[arg(long, value_name = "DB_TARGET")]
@@ -152,40 +151,47 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     );
     if args.emit_circuit_plan {
         let source = model.map(compile_model_source).transpose()?;
-        let tokenizer = args.tokenizer.clone().or_else(|| {
-            let path = source
-                .as_ref()?
-                .local_checkpoint_dir()?
-                .as_path()
-                .join("tokenizer.json");
-            path.is_file().then_some(path)
-        });
-        if let Some(path) = &tokenizer {
-            anyhow::ensure!(
-                path.is_file(),
-                "tokenizer file not found: {}",
-                path.display()
-            );
-            eprintln!(
-                "{}: skipping starter strings (no token-ID decoder linked)",
-                path.display()
-            );
-        }
-        let plan = match input {
-            Some(path) => {
-                if tokenizer.is_some() {
-                    check_plan_destination(out_json, None, tokenizer.as_deref())?;
+        let tokenizer = match (
+            &args.tokenizer,
+            source.as_ref().and_then(|s| s.local_checkpoint_dir()),
+        ) {
+            (Some(path), _) => Some(path.clone()),
+            (None, Some(snapshot)) => {
+                let path = snapshot.as_path().join("tokenizer.json");
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => Some(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("checking {}", path.display()))
+                    }
                 }
-                portia_sql::recipes::emit_sql_circuit_plan_from_capture_json(path, out_json)?
             }
-            None => emit_plan_for_model(
-                source
-                    .as_ref()
-                    .context("--model is required without --input-json")?,
-                out_json,
-                tokenizer.as_deref(),
-            )?,
+            (None, None) => None,
         };
+        let (plan, plan_source) = match input {
+            Some(path) => (
+                portia_sql::recipes::sql_circuit_plan_from_capture_json(path)?,
+                portia_sql::recipes::SqlPlanSource::Capture(path),
+            ),
+            None => {
+                let model = source
+                    .as_ref()
+                    .context("--model is required without --input-json")?;
+                (
+                    plan_for_model(model)?,
+                    portia_sql::recipes::SqlPlanSource::Model(model),
+                )
+            }
+        };
+        portia_sql::recipes::publish_sql_circuit_plan(
+            &plan,
+            out_json,
+            plan_source,
+            tokenizer.as_deref(),
+        )?;
+        if let Some(path) = tokenizer {
+            eprintln!("Verified SQL recipe token IDs with {}", path.display());
+        }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
             "{}",
@@ -378,7 +384,8 @@ fn inspect_manifest_directly(
 
     match WireCartridgeManifestJson::from_json_str(raw_str) {
         Ok(manifest) => {
-            provenance.cartridge_model_family = manifest.model_family()?.map(str::to_string);
+            provenance.cartridge_model_family =
+                crate::model_identity::parse_recorded_model_family(manifest.model_family()?)?;
             provenance.checkpoint_revision = manifest
                 .header
                 .as_ref()
@@ -390,7 +397,8 @@ fn inspect_manifest_directly(
         }
         Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
             Ok(manifest) => {
-                provenance.cartridge_model_family = manifest.model_family()?.map(str::to_string);
+                provenance.cartridge_model_family =
+                    crate::model_identity::parse_recorded_model_family(manifest.model_family()?)?;
                 provenance.checkpoint_revision = manifest
                     .header
                     .as_ref()

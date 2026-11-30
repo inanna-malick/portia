@@ -20,7 +20,9 @@ use portia_compiler::cartridge_compile::category_v2::{
     CategoryCompileOptions, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 use portia_compiler::cartridge_compile::MountTarget;
-use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
+use portia_compiler::discovery::sibling_cov::{
+    PostDivergenceMeanPair, SiblingCapture, SiblingPairObservation, StrictPreDecisionPair,
+};
 use portia_compiler::ir::lowered_plan::{
     bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
     LoweredCircuitPlan, StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
@@ -39,7 +41,7 @@ use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
     generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
-    DiscourseTwinRecipe, LatentRootId, ModelObservation, ObservedStopReason,
+    DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ModelObservation, ObservedStopReason,
     PrimaryCategoryRenderer, ReductionTwinRecipe, Scoreability, StandardCategoryGrader,
     ToolCreditPolicy, TwinPair, TwinTargetSide, WordShellMagnitudeProfile, WordShellTwinRecipe,
     WorldRenderer, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
@@ -217,13 +219,8 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
                 .to_str()
                 .and_then(|s| resolve_model_family(s, model_family).ok().flatten())
         })
-        .or_else(|| {
-            worker
-                .provenance
-                .resolved_model_family
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| worker.provenance.resolved_model_family.clone())
+        .map(String::from)
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "Qwen/Qwen3-0.6B-Base".to_string());
     let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
@@ -361,9 +358,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
     };
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
-    let has_post_midpoints = sibling_pairs
-        .iter()
-        .any(|p| p.post_divergence_pos_mean.is_some() && p.post_divergence_neg_mean.is_some());
+    let has_post_midpoints = sibling_pairs.iter().any(|p| p.post_means.is_some());
     let mut domain_meta = BTreeMap::new();
     domain_meta.insert("total_roots".to_string(), roots.to_string());
     domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
@@ -454,16 +449,13 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
 
     let all_pre_distinct = !sibling_pairs.is_empty()
         && sibling_pairs.iter().all(|p| {
-            match (&p.pre_divergence_pos_row, &p.pre_divergence_neg_row) {
-                (Some(a), Some(b)) => {
-                    if exact_bf16_zero {
-                        rows_bf16_separable(a, b)
-                    } else {
-                        rows_l2_distinct(a, b)
-                    }
+            p.pre_decision().is_some_and(|rows| {
+                if exact_bf16_zero {
+                    rows_bf16_separable(&rows.positive, &rows.negative)
+                } else {
+                    rows_l2_distinct(&rows.positive, &rows.negative)
                 }
-                _ => false,
-            }
+            })
         });
 
     let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;

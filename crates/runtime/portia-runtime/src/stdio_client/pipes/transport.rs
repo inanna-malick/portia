@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::RuntimeError;
 
 impl WorkerTransport for SharedStdioWorkerHandle {
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
@@ -28,7 +29,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -106,8 +107,10 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         let mut dropped = guard.drop_kv_slots_prefix(trimmed)?;
         if dropped.is_empty() {
             for s in matching_owned {
-                if guard.drop_kv_slot(&s).unwrap_or(false) {
-                    dropped.push(s);
+                match guard.drop_kv_slot(&s) {
+                    Ok(true) => dropped.push(s),
+                    Err(err @ RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })) => return Err(err),
+                    Ok(false) | Err(_) => {}
                 }
             }
         }

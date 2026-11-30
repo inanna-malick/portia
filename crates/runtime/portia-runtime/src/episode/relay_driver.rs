@@ -97,7 +97,7 @@ where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
-    let family = worker.provenance().model_family();
+    let family = worker.provenance().protocol_family();
     let thinking_tokens = QwenThinkingTokens::for_family(family.as_ref());
     let mut relay = RelayMachine::for_qwen_turn(
         worker.bank_resolution_policy(),

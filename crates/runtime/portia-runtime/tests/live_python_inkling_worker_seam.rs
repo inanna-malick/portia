@@ -694,8 +694,8 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     assert!(worker.provenance.actual_model_loaded);
     assert!(worker.provenance.cartridge_mounted);
     assert_eq!(
-        worker.provenance.resolved_model_family.as_deref(),
-        Some("thinkingmachines/Inkling-2-Mini")
+        worker.provenance.resolved_model_family,
+        Some(portia_core::ModelFamily::Inkling2Mini)
     );
     assert_eq!(worker.provenance.device.as_deref(), Some("cpu"));
     assert!(worker.has_manifest_bank(CartridgeBank::OrientTrunk));

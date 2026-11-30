@@ -89,10 +89,10 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
     )
     .unwrap();
 
-    // Metadata inspection runs 0 SELECT COUNT(*) queries (row_count == 0):
+    // Metadata inspection has no observed cardinality.
     let meta = driver.inspect_schema_metadata().unwrap();
     assert_eq!(meta.len(), 2);
-    assert_eq!(meta[0].row_count, 0);
+    assert_eq!(meta[0].row_count, crate::TableRowCount::Unknown);
 
     let union_subquery_sql = "
         SELECT id, holder FROM accounts WHERE EXISTS (SELECT 1 FROM audit_flags WHERE audit_flags.account_id = accounts.id)

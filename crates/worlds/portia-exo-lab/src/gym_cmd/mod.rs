@@ -38,7 +38,7 @@ pub use trace_deck::{
     mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
     persist_deflation_basis_safetensors, read_deflation_basis_safetensors, visit41_site_coord,
     write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
-    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
+    MinedSiblingRollout, RecordedVcsCoordinate, SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -154,6 +154,13 @@ pub struct GymRunConfig {
 }
 
 impl GymRunConfig {
+    pub(crate) fn scheduler_config(&self) -> ActorSchedulerConfig {
+        ActorSchedulerConfig {
+            max_total_turns: u32::try_from(self.max_turns.max(1)).unwrap_or(u32::MAX),
+            ..ActorSchedulerConfig::default()
+        }
+    }
+
     #[must_use]
     pub fn cartridge_request_spec(&self) -> CartridgeRequestSpec {
         CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref())
@@ -270,6 +277,7 @@ impl SweepLeaseId {
 }
 
 mod execution;
+pub(crate) use execution::{read_gym_tokenizer, run_gym_command_with_binding};
 pub use execution::{
     cleanup_episode_kv_slots, is_turn_kv_slot_live_for_mining,
     is_verified_nonempty_diff_sibling_outcome, resolve_and_verify_exo_static_bins_dir,

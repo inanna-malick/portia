@@ -278,6 +278,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 model_family: resolve_model_family(&model, launch_options.model_family.as_deref())
                     .ok()
                     .flatten()
+                    .map(String::from)
                     .unwrap_or_else(|| model.clone()),
                 cartridge: cartridge.clone(),
                 checkpoint_dir: std::path::Path::new(&model)

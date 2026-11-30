@@ -1,7 +1,7 @@
 //! Cartridge mounting and measured worker identity.
 
 use super::HttpInklingWorkerClient;
-use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
+use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use crate::stdio_client::mount_state::{
     is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
@@ -31,8 +31,8 @@ impl HttpInklingWorkerClient {
     }
 
     #[must_use]
-    pub const fn is_executable_ready(&self) -> bool {
-        self.executable_ready
+    pub fn is_executable_ready(&self) -> bool {
+        self.executable_ready && self.core.poisoned_reason.get().is_none()
     }
 
     fn verify_measured_hello_if_present(
@@ -144,6 +144,7 @@ impl HttpInklingWorkerClient {
                 )?;
                 Ok(true)
             }
+            Err(err @ RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. })) => Err(err),
             Ok(_) | Err(_) => Ok(false),
         }
     }
@@ -196,7 +197,7 @@ impl HttpInklingWorkerClient {
                 self.provenance.cartridge_sha256
             ))
             .into()),
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             other => Err(WorkerLaunchError::HandshakeProtocolMismatch {

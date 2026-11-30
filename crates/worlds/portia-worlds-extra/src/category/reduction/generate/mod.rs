@@ -508,7 +508,7 @@ pub fn synthesize_reference_reduction_observation(spec: &ReductionWorldSpec) -> 
     ModelObservation {
         response_text: text,
         emitted_token_ids: vec![151_645],
-        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645 },
+        stop_reason: ObservedStopReason::MessageEndToken { token_id: 151_645.into() },
         observed_tool_calls: 0,
     }
 }

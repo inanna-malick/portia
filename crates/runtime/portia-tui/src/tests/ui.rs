@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::WriteConfirmState;
-use portia_sql::{AskInteractionMode, DriverObservation, ObservationOperation, TableSchemaInfo};
+use portia_sql::{AskInteractionMode, DriverObservation, ObservationOperation, TableRowCount, TableSchemaInfo};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -52,7 +52,7 @@ fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
             ColumnConstraint::PrimaryKey,
         )],
     )
-    .with_row_count(5)];
+    .with_row_count(TableRowCount::Exact(5))];
     let initial = TwoPaneTuiState::new(
         "/srv/data/campaigns.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",

@@ -1,4 +1,6 @@
 use super::*;
+use crate::flight_cmd::PatchEvalArmBinding;
+use crate::gym_cmd::manifest::load_gym_manifest_with_digest;
 
 fn parse_cuda_visible_devices_shards() -> Vec<String> {
     let Ok(raw) = std::env::var("CUDA_VISIBLE_DEVICES") else {
@@ -13,6 +15,13 @@ fn parse_cuda_visible_devices_shards() -> Vec<String> {
 
 /// Execute `portia-lab gym` (`--import-from-deepswe` offline manifest export or containerized task sweep).
 pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
+    run_gym_command_with_binding(cfg, None)
+}
+
+pub(crate) fn run_gym_command_with_binding(
+    cfg: &GymRunConfig,
+    arm: Option<&PatchEvalArmBinding>,
+) -> Result<GymSweepReport, GymError> {
     if let Some(ref deepswe_root) = cfg.import_from_deepswe {
         let manifest = import_deepswe_manifest(deepswe_root, cfg.deepswe_split_json.as_deref())?;
         if let Some(ref manifest_out) = cfg.manifest_json {
@@ -46,10 +55,33 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             ),
         })?;
 
-    let manifest = load_gym_manifest_json(manifest_path)?;
+    let (manifest, manifest_sha256) = load_gym_manifest_with_digest(manifest_path)?;
     let all_tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
     let ordered_task_ids: Vec<String> = all_tasks.iter().map(|t| t.task_id.clone()).collect();
 
+    let binding = if cfg.out_json.is_some() || arm.is_some() {
+        let binding = PatchEvalArmBinding::from_manifest_digest(
+            cfg,
+            arm.and_then(|b| b.arm_name.as_deref()),
+            manifest_sha256,
+        )?;
+        if arm.is_some_and(|expected| expected != &binding) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the task manifest or cartridge changed after A/B run preparation",
+            )
+            .into());
+        }
+        Some(binding)
+    } else {
+        None
+    };
+    let _report_lease = cfg
+        .out_json
+        .as_deref()
+        .zip(binding.as_ref())
+        .map(|(out, binding)| binding.reserve(out, cfg.resume))
+        .transpose()?;
     let completed_by_id = if cfg.resume {
         match cfg.out_json.as_deref() {
             Some(out_p) => {
@@ -61,6 +93,12 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     } else {
         std::collections::BTreeMap::new()
     };
+    if let Some(task_id) = completed_by_id.keys().find(|id| !ordered_task_ids.contains(id)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("completed ledger task {task_id:?} is outside the bound suite"),
+        ).into());
+    }
 
     let tasks: Vec<DeepSweTaskSpec> = all_tasks
         .into_iter()
@@ -89,9 +127,14 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         )));
     }
 
-    if cfg.tokenizer_json.is_some() {
-        let _ = resolve_plain_bpe_encoder(&cfg.model, cfg.tokenizer_json.as_deref())?;
-    }
+    let load_tokenizer = || {
+        super::episode::resolve_bound_plain_bpe_encoder(
+            &cfg.model,
+            cfg.tokenizer_json.as_deref(),
+            binding.as_ref(),
+        )
+    };
+    let explicit_tokenizer = cfg.tokenizer_json.is_some().then(load_tokenizer).transpose()?;
 
     // Episode-0 fail-closed preflight BEFORE spawning/connecting any GPU worker!
     run_on_lab_runtime(async {
@@ -105,8 +148,10 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     })?;
 
     let verified_bins_dir = resolve_and_verify_exo_static_bins_dir()?;
-    let (bpe_encoder, tok_harness, _tok_path) =
-        resolve_plain_bpe_encoder(&cfg.model, cfg.tokenizer_json.as_deref())?;
+    let (bpe_encoder, tok_harness, _tok_path) = match explicit_tokenizer {
+        Some(tokenizer) => tokenizer,
+        None => load_tokenizer()?,
+    };
     let tok_harness_arc = Arc::new(tok_harness);
     let raw_eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
 
@@ -291,6 +336,19 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             })
             .await?
         };
+
+        if let Some(binding) = &binding {
+            for (_, worker) in &workers {
+                let provenance = worker.provenance();
+                if provenance.cartridge_sha256 != binding.cartridge_sha256
+                    || binding.checkpoint_revision.as_ref().is_some_and(|revision| {
+                        provenance.checkpoint_revision.as_ref() != Some(revision)
+                    })
+                {
+                    anyhow::bail!("worker cartridge or checkpoint revision disagrees with the gym run binding");
+                }
+            }
+        }
 
         let cfg_work = Arc::clone(&cfg_arc);
         let bpe_work = Arc::clone(&bpe_encoder);

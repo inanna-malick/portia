@@ -273,6 +273,19 @@ pub(super) fn shared_gqa_habit_unblend_plan(scale_tier: ModelScaleTier) -> GqaHa
     }
 }
 
+pub(super) fn default_exit_speaker_boost_rules() -> Vec<EpistemicRuleTag> {
+    vec![
+        Rule::R0ChitchatAsk,
+        Rule::R2bProbeOnJoinFollowup,
+        Rule::R3aReadAfterPragma,
+        Rule::R4ResultReadonlyAnswer,
+        Rule::R5AbstainZeroRows,
+        Rule::R6AskAmbiguousCandidates,
+        Rule::R7aAbstainFkRestrict,
+        Rule::R10ResultAfterVerify,
+    ]
+}
+
 pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
     let pairs: &[(EpistemicRuleTag, EpistemicRuleTag)] = &[
         (Rule::R8aWriteTargetRow, Rule::R4ResultReadonlyAnswer),
@@ -392,6 +405,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         protected_contrast_pairs: pairs.iter().map(|&(a, b)| [a, b]).collect(),
         mode_readout_mixes,
         mode_prior_betas,
+        exit_speaker_boost_rules: default_exit_speaker_boost_rules(),
         sharp_boundary_rules: vec![
             Rule::R2cProbeSecondTableColdJoin,
             Rule::R8bWriteAfterOperatorRevise,
@@ -422,12 +436,8 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
 
 pub fn shared_sentence_period_diode_plan() -> SentencePeriodDiodePlan {
     SentencePeriodDiodePlan {
-        promote_token_id: TokenId::new(198),
-        newline_family_token_ids: portia_core::bpe::PLAN_NEWLINE_FAMILY
-            .iter()
-            .copied()
-            .map(TokenId::new)
-            .collect(),
+        promote_token_id: starter_tokens::NEWLINES[0].id,
+        newline_family_token_ids: starter_tokens::NEWLINES.map(|p| p.id).to_vec(),
         manager_subtract_scale: 0.92,
         base_amp: 3.40,
     }

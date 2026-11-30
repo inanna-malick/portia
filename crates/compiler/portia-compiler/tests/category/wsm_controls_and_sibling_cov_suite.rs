@@ -17,9 +17,9 @@ use portia_compiler::concolic::sham_c1::{
 };
 use portia_compiler::discovery::sibling_cov::{
     extract_strict_pre_divergence_cursors, fit_weighted_sibling_midpoint_covariance,
-    SiblingMidpointCovarianceReceipt, SiblingObservationSplit, SiblingPairObservation,
+    strict_pre_decision_pairs, PostDivergenceMeanPair, SiblingCapture,
+    SiblingMidpointCovarianceReceipt, SiblingPairObservation, StrictPreDecisionPair,
 };
-use portia_compiler::error::V2CompilerError;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, SplitMix64, StateMatrix};
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
@@ -41,10 +41,10 @@ fn oracle_g_pair(
     let midpoints: Vec<Vec<f64>> = pairs
         .iter()
         .map(|p| {
-            let pos = p.post_divergence_pos_mean.as_ref().expect("pos mean");
-            let neg = p.post_divergence_neg_mean.as_ref().expect("neg mean");
-            pos.iter()
-                .zip(neg.iter())
+            let rows = p.post_means.as_ref().expect("paired means");
+            rows.positive
+                .iter()
+                .zip(&rows.negative)
                 .map(|(&a, &b)| 0.5 * (a + b))
                 .collect()
         })
@@ -109,15 +109,18 @@ fn arb_pairs(
                 let weight = 0.1 + 4.9 * rng.next_f64();
                 SiblingPairObservation {
                     pair_id: format!("pair_{i}"),
-                    split: SiblingObservationSplit::CalibrationFit,
                     world_weight: weight,
-                    k_div: Some(i % 5),
                     layer_idx: None,
                     hook_point: None,
-                    pre_divergence_pos_row: Some(rng.randn_vec(hidden_dim)),
-                    pre_divergence_neg_row: Some(rng.randn_vec(hidden_dim)),
-                    post_divergence_pos_mean: Some(rng.randn_vec(hidden_dim)),
-                    post_divergence_neg_mean: Some(rng.randn_vec(hidden_dim)),
+                    capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                        offset: i % 5,
+                        positive: rng.randn_vec(hidden_dim),
+                        negative: rng.randn_vec(hidden_dim),
+                    }),
+                    post_means: Some(PostDivergenceMeanPair {
+                        positive: rng.randn_vec(hidden_dim),
+                        negative: rng.randn_vec(hidden_dim),
+                    }),
                 }
             })
             .collect()
@@ -375,15 +378,18 @@ fn g_pair_ignores_massive_intent_spike_and_rejects_dev_guard_or_bad_inputs() {
             neg[3] = 1.0 * b; // midpoint[3] = 2.0 * b
             SiblingPairObservation {
                 pair_id: format!("planted_{i}"),
-                split: SiblingObservationSplit::CalibrationFit,
                 world_weight: 1.0,
-                k_div: Some(2),
                 layer_idx: None,
                 hook_point: None,
-                pre_divergence_pos_row: Some(vec![0.5; d]),
-                pre_divergence_neg_row: Some(vec![-0.5; d]),
-                post_divergence_pos_mean: Some(pos),
-                post_divergence_neg_mean: Some(neg),
+                capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                    offset: 2,
+                    positive: vec![0.5; d],
+                    negative: vec![-0.5; d],
+                }),
+                post_means: Some(PostDivergenceMeanPair {
+                    positive: pos,
+                    negative: neg,
+                }),
             }
         })
         .collect();
@@ -402,7 +408,9 @@ fn g_pair_ignores_massive_intent_spike_and_rejects_dev_guard_or_bad_inputs() {
 
     // [witness 1]: Contaminating CalibrationFit with a single DevGuard row MUST fail closed.
     let mut with_dev_guard = fit_pairs.clone();
-    with_dev_guard[1].split = SiblingObservationSplit::DevGuard;
+    let mut guard = serde_json::to_value(&with_dev_guard[1]).unwrap();
+    guard["split"] = "dev_guard".into();
+    with_dev_guard[1] = serde_json::from_value(guard).unwrap();
     assert!(
         fit_weighted_sibling_midpoint_covariance(&with_dev_guard, d, Some(&q_intent), 2).is_err(),
         "DevGuard pair in G_pair fit input must be rejected"
@@ -419,7 +427,7 @@ fn g_pair_ignores_massive_intent_spike_and_rejects_dev_guard_or_bad_inputs() {
         .iter()
         .cloned()
         .map(|mut p| {
-            p.post_divergence_pos_mean = None;
+            p.post_means = None;
             p
         })
         .collect();
@@ -434,70 +442,64 @@ fn strict_pre_divergence_cursor_forbids_post_divergence_fallback_and_accepts_k_d
     let valid_pairs = vec![
         SiblingPairObservation {
             pair_id: "root_k0".to_string(),
-            split: SiblingObservationSplit::CalibrationFit,
             world_weight: 1.0,
-            k_div: Some(0),
             layer_idx: None,
             hook_point: None,
-            pre_divergence_pos_row: Some(vec![1.0; d]),
-            pre_divergence_neg_row: Some(vec![-1.0; d]),
-            post_divergence_pos_mean: None,
-            post_divergence_neg_mean: None,
+            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                offset: 0,
+                positive: vec![1.0; d],
+                negative: vec![-1.0; d],
+            }),
+            post_means: None,
         },
         SiblingPairObservation {
             pair_id: "mid_k4".to_string(),
-            split: SiblingObservationSplit::CalibrationFit,
             world_weight: 2.0,
-            k_div: Some(4),
             layer_idx: None,
             hook_point: None,
-            pre_divergence_pos_row: Some(vec![2.5; d]),
-            pre_divergence_neg_row: Some(vec![-2.5; d]),
-            post_divergence_pos_mean: Some(vec![99.0; d]),
-            post_divergence_neg_mean: Some(vec![-99.0; d]),
+            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                offset: 4,
+                positive: vec![2.5; d],
+                negative: vec![-2.5; d],
+            }),
+            post_means: Some(PostDivergenceMeanPair {
+                positive: vec![99.0; d],
+                negative: vec![-99.0; d],
+            }),
         },
     ];
     let (pos_pre, neg_pre) =
-        extract_strict_pre_divergence_cursors(&valid_pairs, d).expect("valid pre cursors");
+        extract_strict_pre_divergence_cursors(&strict_pre_decision_pairs(&valid_pairs).unwrap(), d)
+            .expect("valid pre cursors");
     assert_eq!((pos_pre.nrows(), pos_pre.hidden_dim()), (2, d));
     assert_eq!((neg_pre.nrows(), neg_pre.hidden_dim()), (2, d));
     assert_eq!(pos_pre.row(0), vec![1.0; d].as_slice());
     assert_eq!(neg_pre.row(1), vec![-2.5; d].as_slice());
 
-    // [witness 1]: Missing pre_divergence_pos_row even when post_divergence_* means ARE present!
-    let mut missing_pos = valid_pairs.clone();
-    missing_pos[1].pre_divergence_pos_row = None;
-    let err_pos = extract_strict_pre_divergence_cursors(&missing_pos, d).unwrap_err();
-    assert!(
-        matches!(
-            &err_pos,
-            V2CompilerError::MissingPreDivergenceCursor { pair_id, k_div: Some(4) }
-            if pair_id == "mid_k4"
-        ),
-        "expected MissingPreDivergenceCursor on mid_k4, got {err_pos:?}"
-    );
-
-    // [witness 2]: Missing pre_divergence_neg_row even when post_divergence_* means ARE present!
-    let mut missing_neg = valid_pairs.clone();
-    missing_neg[0].pre_divergence_neg_row = None;
-    missing_neg[0].post_divergence_pos_mean = Some(vec![7.0; d]);
-    missing_neg[0].post_divergence_neg_mean = Some(vec![-7.0; d]);
-    let err_neg = extract_strict_pre_divergence_cursors(&missing_neg, d).unwrap_err();
-    assert!(
-        matches!(
-            &err_neg,
-            V2CompilerError::MissingPreDivergenceCursor { pair_id, k_div: Some(0) }
-            if pair_id == "root_k0"
-        ),
-        "expected MissingPreDivergenceCursor on root_k0, got {err_neg:?}"
-    );
+    // A partial fit cursor cannot enter the typed representation, even when post means exist.
+    for (index, field) in [(1, "pre_divergence_pos_row"), (0, "pre_divergence_neg_row")] {
+        let mut wire = serde_json::to_value(&valid_pairs[index]).unwrap();
+        wire[field] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SiblingPairObservation>(wire).is_err());
+    }
 
     // [witness 3]: Empty slice, dimension mismatch, and NaN rejection.
     assert!(extract_strict_pre_divergence_cursors(&[], d).is_err());
-    assert!(extract_strict_pre_divergence_cursors(&valid_pairs, d + 2).is_err());
+    assert!(extract_strict_pre_divergence_cursors(
+        &strict_pre_decision_pairs(&valid_pairs).unwrap(),
+        d + 2
+    )
+    .is_err());
     let mut nan_pairs = valid_pairs;
-    nan_pairs[0].pre_divergence_pos_row.as_mut().unwrap()[3] = f64::NAN;
-    assert!(extract_strict_pre_divergence_cursors(&nan_pairs, d).is_err());
+    let SiblingCapture::PreDecision(rows) = &mut nan_pairs[0].capture else {
+        unreachable!()
+    };
+    rows.positive[3] = f64::NAN;
+    assert!(extract_strict_pre_divergence_cursors(
+        &strict_pre_decision_pairs(&nan_pairs).unwrap(),
+        d
+    )
+    .is_err());
 }
 
 // ============================================================================

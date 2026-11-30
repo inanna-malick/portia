@@ -3,7 +3,7 @@
 
 mod model_source;
 pub use model_source::{
-    CanonicalRepoId, ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant,
+    CanonicalRepoId, ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant, SqlCartridgeLookup,
 };
 mod attestation;
 pub use attestation::{

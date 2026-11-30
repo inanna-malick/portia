@@ -1,7 +1,7 @@
 //! Local HF snapshot provenance & 3-way compatibility checks (`capture <-> cartridge <-> runtime`).
 
 use super::{
-    is_unpatched_base_cartridge_sentinel, normalize_model_identifier, resolve_model_family,
+    is_unpatched_base_cartridge_sentinel, resolve_model_family,
     ModelIdentityError,
 };
 use crate::qwen_config::{Qwen35CheckpointConfig, QwenCheckpointGeometry, QWEN3_VOCAB_SIZE};
@@ -84,7 +84,7 @@ pub fn inspect_cartridge(
     let compat_res = model_path.is_dir().then(|| {
         compute_snapshot_compatibility_key(
             model_path,
-            family.as_deref(),
+            family.as_ref().map(portia_core::ModelFamily::canonical_id).as_deref(),
             ComputeDtype::Bfloat16,
             None,
         )
@@ -114,7 +114,7 @@ pub fn inspect_cartridge(
     let (parsed_kind, artifact_family, cart_compat, cart_prov_rec, cart_rev_opt) =
         match WireCartridgeManifestJson::from_json_str(raw_str) {
             Ok(manifest) => {
-                let fam = manifest.model_family()?.map(str::to_string);
+                let fam = super::parse_recorded_model_family(manifest.model_family()?)?;
                 let compat = manifest.checkpoint_compatibility.clone();
                 let prov_rec = manifest.provenance_record.clone();
                 let rev = manifest
@@ -131,7 +131,7 @@ pub fn inspect_cartridge(
             }
             Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
                 Ok(site_manifest) => {
-                    let fam = site_manifest.model_family()?.map(str::to_string);
+                    let fam = super::parse_recorded_model_family(site_manifest.model_family()?)?;
                     let compat = site_manifest.checkpoint_compatibility.clone();
                     let prov_rec = site_manifest.provenance_record.clone();
                     let rev = site_manifest
@@ -183,8 +183,8 @@ pub fn inspect_cartridge(
         }
         if artifact_family != family {
             return Err(ModelIdentityError::CartridgeModelMismatch {
-                requested: family,
-                cartridge: artifact_family,
+                requested: family.map(String::from),
+                cartridge: artifact_family.map(String::from),
                 path: cartridge.display().to_string(),
             }
             .into());
@@ -267,27 +267,22 @@ pub fn verify_measured_worker_hello(
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid measured_hello witness: {e}"))?;
 
-    let hello_family_norm = normalize_model_identifier(&hello.canonical_model_family);
-    if !expected.model_mismatch_override {
-        if let Some(ref exp_fam) = expected.resolved_model_family {
-            let exp_norm = normalize_model_identifier(exp_fam);
-            if hello_family_norm != exp_norm {
-                bail!(
-                    "R2-19 measured_hello canonical_model_family {:?} (normalized {:?}) != expected {:?}",
-                    hello.canonical_model_family,
-                    hello_family_norm,
-                    exp_norm
-                );
-            }
-        }
-    }
-
-    let parsed_family = ModelFamily::parse_flexible(&hello_family_norm).map_err(|e| {
+    let parsed_family = ModelFamily::parse_flexible(&hello.canonical_model_family).map_err(|e| {
         anyhow::anyhow!(
             "R2-19 invalid measured_hello canonical_model_family {:?}: {e}",
             hello.canonical_model_family
         )
     })?;
+    if !expected.model_mismatch_override {
+        if let Some(expected_family) = &expected.resolved_model_family {
+            if &parsed_family != expected_family {
+                bail!(
+                    "R2-19 measured_hello canonical_model_family {:?} != expected {expected_family}",
+                    hello.canonical_model_family
+                );
+            }
+        }
+    }
     match &parsed_family {
         ModelFamily::Qwen3 { scale, .. } => {
             if hello.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
@@ -382,7 +377,7 @@ pub fn verify_measured_worker_hello(
                 );
             }
             for mt in &cfg_model_types {
-                verify_config_model_type_compatible_with_family(mt, &hello_family_norm)?;
+                verify_config_model_type_compatible_with_family(mt, &parsed_family)?;
             }
             let is_inkling = parsed_family.is_inkling()
                 || cfg_model_types.iter().any(|mt| is_inkling2_model_type(mt));

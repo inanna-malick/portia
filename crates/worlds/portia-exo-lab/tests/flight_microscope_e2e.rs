@@ -1107,6 +1107,57 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         "turn zoom card must display top-5 competing 13-opcode coda logits: {turn_card}"
     );
 
+    // v1 checkpoints could contain fabricated hex IDs. The corresponding raw
+    // telemetry can still be inspected, even when unusable for a workspace restore.
+    let history_dir = tmp.path().join("historical");
+    std::fs::create_dir(&history_dir).unwrap();
+    let mut historical = serde_json::to_value(&session.state).unwrap();
+    let last = historical["turn_records"].as_array().unwrap().len() - 1;
+    historical["turn_records"][last]["pre_turn_jj_op_id"] = "legacy:bad op".into();
+    historical["turn_records"][last]["jj_op_id"] = serde_json::Value::Null;
+    historical["turn_records"][last]
+        .as_object_mut()
+        .unwrap()
+        .remove("jj_commit_id");
+    historical["turn_checkpoints"][last]["pre_turn_jj_op_id"] = "0".into();
+    historical["turn_checkpoints"][last]["post_turn_jj_op_id"] = serde_json::Value::Null;
+    historical["turn_checkpoints"][last]["post_turn_jj_commit_id"] = "0000000".into();
+    std::fs::write(
+        history_dir.join("flight_state.json"),
+        serde_json::to_vec(&historical).unwrap(),
+    )
+    .unwrap();
+    let mut historical = portia_exo_lab::FlightSessionState::load(&history_dir).unwrap();
+    let checkpoint = serde_json::to_value(&historical.turn_checkpoints[last]).unwrap();
+    assert_eq!(
+        checkpoint["pre_turn_jj_op_id"]["invalid_raw"],
+        "legacy:bad op"
+    );
+    assert!(checkpoint["post_turn_jj_op_id"].is_null());
+    assert_eq!(
+        checkpoint["post_turn_jj_commit_id"]["invalid_raw"],
+        "0000000"
+    );
+    assert!(render_flight_status_card(&historical).contains("[missing]"));
+    assert!(render_flight_turn_zoom_card(&historical, &sel_t1)
+        .unwrap()
+        .contains("[invalid]->[missing]"));
+    let child_dir = history_dir.join("must-not-exist");
+    let error = fork_flight_branch_at_turn::<SurgicalMockWorker>(
+        &mut historical,
+        &sel_t1,
+        Some("invalid"),
+        Some(&child_dir),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, portia_exo_lab::GymError::UnusableRewindCoordinate { raw: Some(raw), .. } if raw == "legacy:bad op")
+    );
+    assert!(historical.branches.is_empty());
+    assert!(!child_dir.exists());
+
     // 3. Render `flight_ekg.png` from live D1 bundle:
     let ekg_png = render_flight_ekg(&session.state, None, None).expect("render flight_ekg.png");
     let ekg_bytes = std::fs::read(&ekg_png).expect("read flight_ekg.png");
@@ -1126,6 +1177,10 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     assert!(
         fork_started.elapsed().as_millis() < 2_000,
         "fork_flight_branch_at_turn must complete rapidly"
+    );
+    assert_eq!(
+        serde_json::to_value(&fork_rec.restored_jj_op_id).unwrap(),
+        session.state.turn_records[1].pre_turn_jj_op_id.as_str()
     );
     assert_eq!(fork_rec.forked_at_turn, GlobalStep::new(1));
     assert!(fork_rec.branch_run_dir.join("flight_state.json").is_file());
@@ -1359,6 +1414,25 @@ assert all(v is None for v in v_tbl.column("h0_pass").to_pylist()), v_tbl.column
     );
 }
 
+const INKLING_RESUME_CARTRIDGE: &str =
+    r#"{"model_id":"thinkingmachines/Inkling-2-Mini","base_intermediate_size":128,"widened_slots":1,"banks":{}}"#;
+
+fn bind_completed_gym_arms(base: &GymRunConfig, spec: &GymPatchEvalSpec) {
+    for arm in &spec.arms {
+        let cfg = portia_exo_lab::derive_patch_eval_arm_config(
+            base,
+            arm,
+            spec.model.as_deref().unwrap_or(&base.model),
+            spec.suite.as_ref().unwrap_or(&base.suite),
+            spec.manifest_json.as_deref().or(base.manifest_json.as_deref()),
+        )
+        .unwrap();
+        let binding = portia_exo_lab::PatchEvalArmBinding::from_config(&cfg, Some(&arm.name)).unwrap();
+        let path = cfg.out_json.unwrap().with_file_name(portia_exo_lab::PATCH_EVAL_ARM_BINDING_FILENAME);
+        std::fs::write(path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     let parsed_flight = LabCli::try_parse_from([
@@ -1472,15 +1546,20 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
             GymPatchEvalArmSpec {
                 name: "sham-custom-stem".to_string(),
                 arm: D1ExperimentArm::Sham,
-                cartridge: Some(PathBuf::from("arbitrary_cartridge_filename.json")),
+                cartridge: Some(tmp.path().join("arbitrary_cartridge_filename.json")),
             },
             GymPatchEvalArmSpec {
                 name: "patch-custom-stem".to_string(),
                 arm: D1ExperimentArm::Patch,
-                cartridge: Some(PathBuf::from("another_arbitrary_stem.json")),
+                cartridge: Some(tmp.path().join("another_arbitrary_stem.json")),
             },
         ],
     };
+    for arm in &spec.arms {
+        if let Some(path) = &arm.cartridge {
+            std::fs::write(path, INKLING_RESUME_CARTRIDGE).unwrap();
+        }
+    }
     let spec_path = tmp.path().join("ab_spec.json");
     std::fs::write(
         &spec_path,
@@ -1555,6 +1634,11 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
         patch_eval_spec: Some(spec_path.clone()),
         ..GymRunConfig::default()
     };
+    let unbound = run_gym_patch_eval_spec(&spec_path, &base_cfg);
+    assert!(unbound.is_err(), "nonempty arm ledger requires an existing binding");
+    assert!(!tmp.path().join("arms/stock/arm_run_binding.json").exists());
+    assert!(!out_cmp.exists());
+    bind_completed_gym_arms(&base_cfg, &spec);
     let cmp_val = run_gym_patch_eval_spec(&spec_path, &base_cfg).expect("run_gym_patch_eval_spec");
     assert_eq!(cmp_val["arms"].as_array().map(Vec::len), Some(3));
     assert_eq!(cmp_val["arms"][0]["arm"], "stock");
@@ -1565,7 +1649,10 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     assert_eq!(cmp_val["arms"][2]["canonical_bundle_arm"], "patch");
     assert_eq!(cmp_val["arms"][2]["pass_rate"], 1.0);
     assert_eq!(cmp_val["arms"][2]["delta_vs_stock"], 1.0);
-    assert!(out_cmp.is_file());
+    let original_comparison = std::fs::read(&out_cmp).unwrap();
+    let changed_seed = GymRunConfig { seed: base_cfg.seed + 1, ..base_cfg.clone() };
+    assert!(run_gym_patch_eval_spec(&spec_path, &changed_seed).is_err());
+    assert_eq!(original_comparison, std::fs::read(&out_cmp).unwrap());
 
     // Verify every arm's `report.json`, `model.patch`, `vcs_replay.jj.tar.gz`, and optional
     // trace/bundle paths remain distinct and un-clobbered across arms (`P1-4`):
@@ -3461,8 +3548,8 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         "B9: patch-eval-spec without a unique stock reference arm must fail closed"
     );
 
-    // Preload completed ledgers for `stock` + `patch`, run once to write `arm_run_binding.json`,
-    // then mutate `dummy_cart` bytes and verify `--resume` fails closed on cartridge digest drift!
+    // Resume the existing stock and patched ledgers using their original run identities.
+    std::fs::write(&dummy_cart, INKLING_RESUME_CARTRIDGE).unwrap();
     for arm_name in ["stock", "patch"] {
         let arm_dir = tmp.path().join("ab_out/arms").join(arm_name);
         std::fs::create_dir_all(&arm_dir).unwrap();
@@ -3527,6 +3614,9 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         .unwrap(),
     )
     .unwrap();
+    let valid_spec: GymPatchEvalSpec =
+        serde_json::from_slice(&std::fs::read(&valid_spec_p).unwrap()).unwrap();
+    bind_completed_gym_arms(&base_gym_cfg, &valid_spec);
     let first_cmp =
         run_gym_patch_eval_spec(&valid_spec_p, &base_gym_cfg).expect("initial patch-eval run");
     assert!(
@@ -3538,11 +3628,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     assert!(first_cmp["arms"][1]["cartridge_sha256"].is_string());
 
     // Mutate `dummy_cart` bytes in place and re-run with `resume: true`: MUST fail closed!
-    std::fs::write(
-        &dummy_cart,
-        "{\"schema_version\":\"test-v1\",\"slots\":[\"changed\"]}\n",
-    )
-    .unwrap();
+    std::fs::write(&dummy_cart, format!("{INKLING_RESUME_CARTRIDGE}\n")).unwrap();
     let drift_err = run_gym_patch_eval_spec(&valid_spec_p, &base_gym_cfg)
         .expect_err("B9: `--resume` after cartridge SHA-256 change must fail closed");
     assert!(

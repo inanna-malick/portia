@@ -103,7 +103,7 @@ impl HttpInklingWorkerClient {
                 }
                 Ok(outcomes)
             }
-            WorkerResponse::Error { message } => {
+            WorkerResponse::Error { message, .. } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
             WorkerResponse::UnknownOp { op } => Err(WorkerFatalError::UnknownOp { op }.into()),

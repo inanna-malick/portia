@@ -523,9 +523,9 @@ impl GymTraceDeck {
             })?;
             let spans_raw: String = row.get("bank_spans_json");
             let bank_spans: Vec<PenSpanWindow> = serde_json::from_str(&spans_raw)?;
-            let pre_turn_jj_op_id: String = row.get("pre_turn_jj_op_id");
-            let jj_op_id: String = row.get("jj_op_id");
-            let jj_commit_id: String = row.get("jj_commit_id");
+            let pre_turn_jj_op_id = row.try_get::<Option<String>, _>("pre_turn_jj_op_id")?.unwrap_or_default();
+            let jj_op_id = row.try_get::<Option<String>, _>("jj_op_id")?.unwrap_or_default();
+            let jj_commit_id = row.try_get::<Option<String>, _>("jj_commit_id")?.unwrap_or_default();
             let rng_seed_str: String = row.get("rng_seed");
             let rng_seed: u64 = rng_seed_str.parse().unwrap_or(0);
             let posture_raw: String = row.get("posture_after");
@@ -582,7 +582,7 @@ mod loci;
 pub use loci::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     bisect_jj_milestones, compute_k_div_first_diff, detect_turn_first_unforced_locus,
-    extract_jj_milestones_from_turns, JjBisectOutcome, JjMilestoneNode, Visit41WhiteningSpec,
+    extract_jj_milestones_from_turns, JjBisectOutcome, JjMilestoneNode, RecordedVcsCoordinate, Visit41WhiteningSpec,
 };
 mod receipts;
 use receipts::grade_completed_sibling_turn;

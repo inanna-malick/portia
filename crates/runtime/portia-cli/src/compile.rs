@@ -47,11 +47,7 @@ pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
         .with_context(|| format!("invalid compile --model {raw:?}; {COMPILE_MODEL_HELP}"))
 }
 
-pub(crate) fn emit_plan_for_model(
-    source: &ModelSourceSpec,
-    out_json: &Path,
-    tokenizer: Option<&Path>,
-) -> Result<LoweredSqlCircuitPlan> {
+pub(crate) fn plan_for_model(source: &ModelSourceSpec) -> Result<LoweredSqlCircuitPlan> {
     use crate::model_identity::{resolve_model_family, ModelIdentityError};
 
     let family = match source {
@@ -76,7 +72,7 @@ pub(crate) fn emit_plan_for_model(
             let snapshot = path
                 .to_str()
                 .context("--model snapshot path is not UTF-8")?;
-            let id = resolve_model_family(snapshot, None)
+            resolve_model_family(snapshot, None)
                 .map_err(|err| {
                     if let Some(ModelIdentityError::ModelFamilyConflict {
                         declared,
@@ -89,8 +85,7 @@ pub(crate) fn emit_plan_for_model(
                     }
                 })
                 .with_context(hint)?
-                .with_context(hint)?;
-            ModelFamily::parse_flexible(&id).with_context(hint)?
+                .with_context(hint)?
         }
     };
     let id = family.canonical_id();
@@ -141,71 +136,8 @@ pub(crate) fn emit_plan_for_model(
         ensure!(geometry == (layers, hidden_dim, intermediate),
             "snapshot geometry (layers, hidden_size, intermediate_size) {geometry:?} does not match {id}: expected ({layers}, {hidden_dim}, {intermediate}); {COMPILE_MODEL_HELP}");
     }
-    let plan = elaborate_sql_scale_circuit_plan(Some(&id), hidden_dim, None, router_layer, None)?;
-    check_plan_destination(
-        out_json,
-        source.local_checkpoint_dir().map(|dir| dir.as_path()),
-        tokenizer,
-    )?;
-    crate::write_json_bytes_atomic(out_json, &serde_json::to_vec_pretty(&plan)?)
-        .with_context(|| format!("writing circuit plan {}", out_json.display()))?;
-    Ok(plan)
-}
-
-pub(crate) fn check_plan_destination(
-    out: &Path,
-    snapshot: Option<&Path>,
-    tokenizer: Option<&Path>,
-) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    const INPUTS: [&str; 3] = [
-        "config.json",
-        "portia_model_provenance.json",
-        "tokenizer.json",
-    ];
-    let name = out.file_name().context("choose a file for --out-json")?;
-    let parent = out
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    if let Some(snapshot) = snapshot.filter(|_| INPUTS.iter().any(|input| name == *input)) {
-        ensure!(
-            parent.canonicalize()? != snapshot,
-            "{} is reserved for snapshot metadata; choose a different --out-json",
-            out.display()
-        );
-    }
-    let dest = match fs::metadata(out) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("checking --out-json {}", out.display()))
-        }
-    };
-    ensure!(
-        dest.is_file(),
-        "{} is not a regular file; choose a different --out-json",
-        out.display()
-    );
-    let inputs = snapshot
-        .into_iter()
-        .flat_map(|dir| INPUTS.map(|name| dir.join(name)));
-    for input in inputs.chain(tokenizer.map(Path::to_owned)) {
-        match fs::metadata(&input) {
-            Ok(meta) => ensure!(
-                (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),
-                "{} aliases input {}; choose a different --out-json",
-                out.display(),
-                input.display()
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => (),
-            Err(err) => {
-                return Err(err).with_context(|| format!("checking input {}", input.display()))
-            }
-        }
-    }
-    Ok(())
+    elaborate_sql_scale_circuit_plan(Some(&id), hidden_dim, None, router_layer, None)
+        .map_err(Into::into)
 }
 
 fn validate_target_database(db: Option<&Path>) -> Result<()> {

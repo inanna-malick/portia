@@ -25,7 +25,7 @@ fn obs_clean(text: impl Into<String>) -> ModelObservation {
         response_text: text.into(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
         stop_reason: ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_END_TOKEN_ID,
+            token_id: QWEN3_IM_END_TOKEN_ID.into(),
         },
         observed_tool_calls: 0,
     }

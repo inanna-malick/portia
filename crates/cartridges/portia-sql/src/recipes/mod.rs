@@ -23,8 +23,13 @@ mod adapter;
 #[cfg(test)]
 mod adapter_tests;
 mod export;
+mod starter_tokens;
+pub use starter_tokens::verify_sql_plan_tokenizer;
 pub use adapter::SqlPlanDomain;
-pub use export::{emit_sql_circuit_plan_from_capture_json, read_sql_capture, validate_sql_plan};
+pub use export::{
+    emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
+    sql_circuit_plan_from_capture_json, validate_sql_plan, SqlPlanSource,
+};
 
 use portia_compiler::error::V2CompilerError;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ, TriggerHandle, WireLeaf};
@@ -202,6 +207,8 @@ pub struct ModeWideRouterPlan {
     pub protected_contrast_pairs: Vec<[EpistemicRuleTag; 2]>,
     pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
     pub mode_prior_betas: BTreeMap<Mode, f64>,
+    #[serde(default = "readouts::default_exit_speaker_boost_rules")]
+    pub exit_speaker_boost_rules: Vec<EpistemicRuleTag>,
     pub sharp_boundary_rules: Vec<EpistemicRuleTag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub r2c_extra_neg_modes: Vec<Mode>,
@@ -299,11 +306,8 @@ fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
         name: "plan_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePlan(Mode::Abstain),
         preceding_bank: CartridgeBank::OrientTrunk,
-        promote_token_id: TokenId::new(216_473), // `' Abst'`
-        suppress_token_ids: [353, 561, 39424, 2488, 5376, 32451]
-            .into_iter()
-            .map(TokenId::new)
-            .collect(), // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
+        promote_token_id: starter_tokens::PLAN_ABSTAIN.promote.id,
+        suppress_token_ids: starter_tokens::PLAN_ABSTAIN.suppress_ids(),
         suppress_weight: 0.90,
         base_amp: 2.65,
     }

@@ -64,6 +64,32 @@ fn write_sample_inkling_cartridge(path: &Path) -> String {
     hash_local_file_sha256(path).unwrap().0
 }
 
+#[test]
+fn auto_lookup_uses_installed_cartridge_names_for_unbundled_models() {
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = root.path().join("artifacts");
+    std::fs::create_dir(&artifacts).unwrap();
+    let roots = [root.path().to_owned()];
+    for (alias, filename) in [
+        ("9b-base", "portia_v3_unified_cartridge_9b_base.json"),
+        ("4b", "portia_v3_unified_cartridge_4b.json"),
+    ] {
+        let lookup = || {
+            resolve_worker_cartridge_path_from_spec(
+                &roots,
+                alias,
+                &CartridgeRequestSpec::AutoDefaultForModel,
+                &WorkerLaunchOptions::default(),
+            )
+        };
+        let missing = lookup().unwrap_err().to_string();
+        assert!(missing.contains(filename), "{missing}");
+        let installed = artifacts.join(filename);
+        std::fs::write(&installed, "{}").unwrap();
+        assert_eq!(lookup().unwrap(), installed);
+    }
+}
+
 struct MockHttpWorkerHandle {
     url: String,
     reloads: Arc<Mutex<Vec<Option<String>>>>,

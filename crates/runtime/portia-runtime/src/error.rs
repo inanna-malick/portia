@@ -27,6 +27,8 @@ pub enum WorkerFatalError {
     InvalidWireJson { raw: String, detail: String },
     #[error("stdio worker error: {message}")]
     RemoteWorkerError { message: String },
+    #[error("worker poisoned: {message}")]
+    WorkerPoisoned { message: String },
     #[error("stdio worker reported unknown op: {op:?}")]
     UnknownOp { op: String },
     #[error("{0}")]

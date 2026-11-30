@@ -19,7 +19,11 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GymEpisodeForensicPacket {
     pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        flatten,
+        serialize_with = "serialize_episode_id",
+        deserialize_with = "deserialize_attempt_id"
+    )]
     pub episode_id: Option<String>,
     pub turns_executed: u32,
     pub final_epistemic_state: ExoEpistemicState,
@@ -35,6 +39,111 @@ pub struct GymEpisodeForensicPacket {
     pub actor_turn_records: Vec<ActorTurnStreamRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sibling_mining: Option<SiblingMiningReceipt>,
+}
+
+/// Older trace and ledger writers used all three names for the same attempt.
+/// Accept multiple copies only when their nonempty values agree.
+pub(crate) fn consistent_attempt_id<'a>(
+    ids: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Option<&'a str>, String> {
+    let mut values = ids
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let first = values.next();
+    if let Some(first) = first {
+        if let Some(other) = values.find(|&id| id != first) {
+            return Err(format!("conflicting attempt IDs {first:?} and {other:?}"));
+        }
+    }
+    Ok(first)
+}
+
+pub(crate) fn deserialize_attempt_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct AttemptIds {
+        episode_id: Option<String>,
+        attempt_id: Option<String>,
+        run_id: Option<String>,
+    }
+    let ids = AttemptIds::deserialize(deserializer)?;
+    consistent_attempt_id([
+        ids.episode_id.as_deref(),
+        ids.attempt_id.as_deref(),
+        ids.run_id.as_deref(),
+    ])
+    .map(|id| id.map(str::to_owned))
+    .map_err(serde::de::Error::custom)
+}
+
+fn serialize_episode_id<S: serde::Serializer>(
+    id: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(None)?;
+    if let Some(id) = id {
+        map.serialize_entry("episode_id", id)?;
+    }
+    map.end()
+}
+
+fn validate_packet_task_ids(
+    packet_id: &str,
+    envelope_id: Option<&str>,
+    patch_id: Option<&str>,
+    verifier_id: Option<&str>,
+) -> Result<(), String> {
+    if packet_id.trim().is_empty() {
+        return Err("empty packet task_id".into());
+    }
+    for (source, id) in [
+        ("envelope", envelope_id),
+        ("patch receipt", patch_id),
+        ("verifier receipt", verifier_id),
+    ] {
+        if let Some(id) = id {
+            if id != packet_id {
+                return Err(format!(
+                    "{source} task_id {id:?} disagrees with packet task_id {packet_id:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve identity for ledger rows, partial forensic packets, and streamed turns.
+pub(crate) fn trace_row_identity(
+    envelope: &serde_json::Value,
+) -> Result<(Option<&str>, Option<String>), serde_json::Error> {
+    use serde::de::Error;
+    let packet = envelope.get("episode").filter(|v| v.is_object());
+    fn task_id(v: &serde_json::Value) -> Result<Option<&str>, serde_json::Error> {
+        Option::<&str>::deserialize(&v["task_id"])
+    }
+    let outer_task = task_id(envelope)?;
+    let inner_task = packet.map(task_id).transpose()?.flatten();
+    let task = inner_task.or(outer_task);
+    if let Some(task) = task {
+        let payload = packet.unwrap_or(envelope);
+        validate_packet_task_ids(
+            task,
+            outer_task,
+            task_id(&payload["patch_receipt"])?,
+            task_id(&payload["verifier_receipt"])?,
+        )
+        .map_err(serde_json::Error::custom)?;
+    }
+    let inner_attempt = packet.map(deserialize_attempt_id).transpose()?.flatten();
+    let outer_attempt = deserialize_attempt_id(envelope)?;
+    let attempt = consistent_attempt_id([inner_attempt.as_deref(), outer_attempt.as_deref()])
+        .map_err(serde_json::Error::custom)?
+        .map(str::to_owned);
+    Ok((task, attempt))
 }
 
 // Older packets stored the root tape separately, sometimes under both names.
@@ -76,6 +185,15 @@ mod replay_tapes {
 }
 
 impl GymEpisodeForensicPacket {
+    pub(crate) fn validate_task_id(&self, expected: Option<&str>) -> Result<(), String> {
+        validate_packet_task_ids(
+            &self.task_id,
+            expected,
+            Some(&self.patch_receipt.task_id),
+            self.verifier_receipt.as_ref().map(|r| r.task_id.as_str()),
+        )
+    }
+
     pub fn root_tape(&self) -> Option<&EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>> {
         self.episode_replay_tapes.get(&ActorId::root())
     }

@@ -252,17 +252,13 @@ impl HarvestCapture<'_> {
             for lane in &reply.qwen_siblings {
                 let cot_body = lane.text.split("####").next().unwrap_or(&lane.text);
                 lane_has_eq.push(cot_body.contains('='));
-                let stop_tag = serde_json::to_value(lane.stop_reason)?
-                    .as_str()
-                    .unwrap_or("other_stop_token")
-                    .to_string();
                 let obs = ModelObservation {
                     response_text: lane.text.clone(),
                     emitted_token_ids: lane.emitted_token_ids.clone(),
                     stop_reason: ObservedStopReason::from_qwen_worker_stop(
-                        &stop_tag,
-                        lane.raw_stop_token_id,
-                        max_new_tokens as u32,
+                        lane.stop_reason,
+                        lane.raw_stop_token_id.map(portia_core::TokenId::new),
+                        GenerationTokenBudget(max_new_tokens),
                     ),
                     observed_tool_calls: 0,
                 };
@@ -418,31 +414,25 @@ impl HarvestCapture<'_> {
                     } else {
                         (pre_b, pre_a)
                     };
-                    let (post_pos, post_neg) = match (post_a, post_b) {
-                        (Some(pa), Some(pb)) => {
-                            if a_is_pass {
-                                (Some(pa), Some(pb))
-                            } else {
-                                (Some(pb), Some(pa))
-                            }
-                        }
-                        _ => (None, None),
-                    };
+                    let post_means = post_a.zip(post_b).map(|(a, b)| {
+                        let (positive, negative) = if a_is_pass { (a, b) } else { (b, a) };
+                        PostDivergenceMeanPair { positive, negative }
+                    });
 
                     let (pos_idx, neg_idx) = if a_is_pass { (a_i, b_i) } else { (b_i, a_i) };
                     world_pairs.push(SiblingPairObservation {
                         pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
-                        split: SiblingObservationSplit::CalibrationFit,
                         layer_idx: Some(inspect_layer),
                         hook_point: Some(
                             portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
                         ),
                         world_weight: 1.0,
-                        k_div: Some(k_div),
-                        pre_divergence_pos_row: Some(pre_pos),
-                        pre_divergence_neg_row: Some(pre_neg),
-                        post_divergence_pos_mean: post_pos,
-                        post_divergence_neg_mean: post_neg,
+                        capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                            offset: k_div,
+                            positive: pre_pos,
+                            negative: pre_neg,
+                        }),
+                        post_means,
                     });
                 }
             } else if !skip_root_pos {
@@ -484,17 +474,17 @@ impl HarvestCapture<'_> {
                         };
                         world_pairs.push(SiblingPairObservation {
                             pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
-                            split: SiblingObservationSplit::CalibrationFit,
                             layer_idx: Some(inspect_layer),
                             hook_point: Some(
                                 portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
                             ),
                             world_weight: 1.0,
-                            k_div: Some(k_div),
-                            pre_divergence_pos_row: Some(pre_pos),
-                            pre_divergence_neg_row: Some(pre_neg),
-                            post_divergence_pos_mean: None,
-                            post_divergence_neg_mean: None,
+                            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                                offset: k_div,
+                                positive: pre_pos,
+                                negative: pre_neg,
+                            }),
+                            post_means: None,
                         });
                     }
                 }
@@ -505,23 +495,15 @@ impl HarvestCapture<'_> {
                 let w_inv = 1.0 / (n_wp as f64);
                 for mut wp in world_pairs {
                     wp.world_weight = w_inv;
-                    let pre_distinct =
-                        match (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row) {
-                            (Some(a), Some(b)) => {
-                                if exact_bf16_zero {
-                                    rows_bf16_separable(a, b)
-                                } else {
-                                    rows_l2_distinct(a, b)
-                                }
-                            }
-                            _ => false,
+                    if let Some(rows) = wp.pre_decision() {
+                        let distinct = if exact_bf16_zero {
+                            rows_bf16_separable(&rows.positive, &rows.negative)
+                        } else {
+                            rows_l2_distinct(&rows.positive, &rows.negative)
                         };
-                    if pre_distinct {
-                        if let (Some(ref pr), Some(ref nr)) =
-                            (&wp.pre_divergence_pos_row, &wp.pre_divergence_neg_row)
-                        {
-                            pos_rows.push(pr.clone());
-                            neg_rows.push(nr.clone());
+                        if distinct {
+                            pos_rows.push(rows.positive.clone());
+                            neg_rows.push(rows.negative.clone());
                         }
                     }
                     sibling_pairs.push(wp);

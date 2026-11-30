@@ -3,8 +3,12 @@
 
 use super::wire_spec::is_user_prompt_envelope;
 use crate::{Mode, RouteTag};
+use sqlparser::ast::{Expr, SelectItem};
 use sqlparser::dialect::Dialect;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use std::ops::Range;
 
 #[derive(Debug)]
 struct AnsiPolyglotSqlDialect;
@@ -21,6 +25,81 @@ impl Dialect for AnsiPolyglotSqlDialect {
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         matches!(ch, '"' | '`')
     }
+}
+
+/// Byte coordinates in the original SQL, including the spelling and quotes of the first
+/// projection name. A qualified name covers every component through its last identifier or `*`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectProjectionHead {
+    pub keyword_end: usize,
+    pub starter_bytes: Range<usize>,
+    pub is_direct_column: bool,
+}
+
+/// Locate the first projection of a statement beginning with SELECT. Parse just that item
+/// so dialect-specific clauses later in the query do not determine its classification.
+pub fn select_projection_head(sql: &str) -> Option<SelectProjectionHead> {
+    let dialect = AnsiPolyglotSqlDialect;
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let mut significant = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+    let (select, keyword) = significant.next()?;
+    if !matches!(&keyword.token, Token::Word(w) if w.keyword == Keyword::SELECT) {
+        return None;
+    }
+    let (first, starter) = significant.next()?;
+    let mut last = first;
+    if matches!(starter.token, Token::Word(_)) {
+        while let (Some((_, dot)), Some((next, part))) = (significant.next(), significant.next()) {
+            if dot.token != Token::Period || !matches!(part.token, Token::Word(_) | Token::Mul) {
+                break;
+            }
+            last = next;
+        }
+    }
+
+    let source_offset = |index: usize| {
+        let Some(t) = tokens.get(index) else {
+            return sql.len();
+        };
+        let mut loc = Location { line: 1, column: 1 };
+        for (byte, ch) in sql.char_indices() {
+            if loc == t.location {
+                return byte;
+            }
+            if ch == '\n' {
+                loc.line += 1;
+                loc.column = 1;
+            } else {
+                loc.column += 1;
+            }
+        }
+        sql.len()
+    };
+    let keyword_end = source_offset(select + 1);
+    let starter_bytes = source_offset(first)..source_offset(last + 1);
+    let modifier = matches!(&starter.token, Token::Word(w)
+        if matches!(w.keyword, Keyword::ALL | Keyword::DISTINCT | Keyword::TOP));
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    parser.next_token(); // SELECT
+    let is_direct_column = !modifier
+        && matches!(
+            parser.parse_select_item(),
+            Ok(SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                | SelectItem::ExprWithAlias {
+                    expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                    ..
+                })
+        );
+    Some(SelectProjectionHead {
+        keyword_end,
+        starter_bytes,
+        is_direct_column,
+    })
 }
 
 /// True if `s` ends inside an unclosed SQL quoted literal (`'...'`, `"..."`, `` `...` ``,
@@ -185,6 +264,22 @@ pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<(), crate::C
 #[cfg(test)]
 mod wire_fragment_tests {
     use super::*;
+
+    #[test]
+    fn select_projection_head_preserves_source_byte_offsets_and_sql_roles() {
+        let sql = "/*é*/\nselect\t`table`.\"a\"\"b\" AS x FROM t";
+        let head = select_projection_head(sql).unwrap();
+        assert_eq!(&sql[..head.keyword_end], "/*é*/\nselect");
+        assert_eq!(&sql[head.starter_bytes], "`table`.\"a\"\"b\"");
+        assert!(head.is_direct_column);
+        for sql in ["SELECT count FROM t", "select \"DISTINCT\" from t"] {
+            assert!(select_projection_head(sql).unwrap().is_direct_column);
+        }
+        for sql in ["SELECT count /* actual function */ (*)", "SELECT t.*", "SELECT a || b"] {
+            assert!(!select_projection_head(sql).unwrap().is_direct_column);
+        }
+        assert!(select_projection_head("SELECTED item").is_none());
+    }
 
     #[test]
     fn rejects_trailing_json_wire_fragments_while_allowing_normal_prose() {

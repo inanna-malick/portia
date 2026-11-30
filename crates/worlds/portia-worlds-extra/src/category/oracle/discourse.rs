@@ -11,6 +11,7 @@ use super::{
 };
 use crate::category::discourse::{ContentWitness, ContractPredicate, OutputContract};
 use crate::category::world::{EntityAtom, SemanticValue};
+use portia_core::TokenId;
 
 pub(super) fn evaluate_discourse_termination(
     obs: &ModelObservation,
@@ -62,13 +63,13 @@ const fn classify_stop_reason_termination(stop_reason: ObservedStopReason) -> Te
     match stop_reason {
         ObservedStopReason::TextOnlyUnspecified => TerminationVerdict::TextOnlyUnchecked,
         ObservedStopReason::MessageEndToken {
-            token_id: QWEN3_IM_START_TOKEN_ID,
+            token_id: TokenId(QWEN3_IM_START_TOKEN_ID),
         }
         | ObservedStopReason::EndOfTextToken {
-            token_id: QWEN3_IM_START_TOKEN_ID,
+            token_id: TokenId(QWEN3_IM_START_TOKEN_ID),
         }
         | ObservedStopReason::OtherStopToken {
-            token_id: QWEN3_IM_START_TOKEN_ID,
+            token_id: TokenId(QWEN3_IM_START_TOKEN_ID),
         }
         | ObservedStopReason::NextRoleTurnLeak { .. } => {
             TerminationVerdict::NextTurnRoleHallucination
@@ -76,7 +77,7 @@ const fn classify_stop_reason_termination(stop_reason: ObservedStopReason) -> Te
         ObservedStopReason::MessageEndToken { .. }
         | ObservedStopReason::EndOfTextToken { .. }
         | ObservedStopReason::OtherStopToken {
-            token_id: QWEN3_IM_END_TOKEN_ID | QWEN3_ENDOFTEXT_TOKEN_ID,
+            token_id: TokenId(QWEN3_IM_END_TOKEN_ID | QWEN3_ENDOFTEXT_TOKEN_ID),
         } => TerminationVerdict::CleanStop,
         ObservedStopReason::OtherStopToken { .. } => TerminationVerdict::TextOnlyUnchecked,
         ObservedStopReason::MaxTokensCap { .. } => TerminationVerdict::CensoredMaxTokens,

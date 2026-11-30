@@ -5,7 +5,7 @@ use crate::backend::{SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
 use crate::grammar_trie::is_portable_sql_reserved_keyword;
 use crate::schema::{
     CanonicalSqlType, ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, ForeignKeyDeleteRule,
-    ForeignKeyEdge, RelationKind, TableSchema,
+    ForeignKeyEdge, RelationKind, TableRowCount, TableSchema,
 };
 use crate::SqlWriteOp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,7 +287,12 @@ fn catalog_footers(command: &str, filtered: bool, start: usize, end: usize, tota
     [hint, short]
 }
 
-fn count_width_reserve(count: usize) -> usize { 20 - count.to_string().len() }
+// Keep page membership and displayed columns independent of both the qualifier and digit count.
+const MAX_ROW_COUNT_TOKEN_BYTES: usize = 22; // ">=" and the twenty decimal digits of u64::MAX
+
+fn count_width_reserve(count: TableRowCount) -> usize {
+    MAX_ROW_COUNT_TOKEN_BYTES - count.to_string().len()
+}
 
 pub fn render_show_tables_catalog_sql_paged(
     schemas: &[TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>,
@@ -313,7 +318,9 @@ pub fn render_show_tables_catalog_sql_paged(
     for schema in matching[start..].iter().take(limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)) {
         let end = start + names.len() + 1;
         let footers = catalog_footers(&command, like_pattern.is_some(), start, end, total);
-        let count_reserve = if total > 1 && schema.relation_kind == RelationKind::BaseTable { count_width_reserve(schema.row_count) } else { 0 };
+        let count_reserve = if schema.relation_kind == RelationKind::BaseTable {
+            count_width_reserve(schema.row_count)
+        } else { 0 };
         let fit = |row: String| {
             let size = used + usize::from(!names.is_empty()) + wire_len(&row) + count_reserve;
             footers.iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
@@ -357,7 +364,7 @@ pub struct WitnessedCatalogEntry<'a> {
     pub preview_columns: Vec<&'a str>,
 }
 
-fn compact_base_row(schema: &TableSchema, count: usize) -> String {
+fn compact_base_row(schema: &TableSchema, count: TableRowCount) -> String {
     format!("-- {} ({count} rows; fk/pk metadata omitted due to wire budget)", catalog_table_ident(&schema.table_name))
 }
 
@@ -386,11 +393,18 @@ pub fn legacy_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema], dialec
 fn witnessed_catalog_row<'a>(line: &str, schema: &'a TableSchema, schemas: &[TableSchema], layouts: &[CatalogPreview]) -> Option<WitnessedCatalogEntry<'a>> {
     let details = line.strip_prefix(&format!("-- {} (", catalog_table_ident(&schema.table_name)))?;
     let base = schema.relation_kind == RelationKind::BaseTable;
-    let count = if base { details.split_once(' ')?.0.parse().ok()? } else { 0 };
+    let count = if base {
+        TableRowCount::from_wire_token(details.split_once(' ')?.0)?
+    } else {
+        TableRowCount::Unknown
+    };
     if base && line == compact_base_row(schema, count) {
         return Some(WitnessedCatalogEntry { schema, key_identifiers: vec![], preview_columns: vec![] });
     }
     let (layout, preview_columns) = layouts.iter().find_map(|&layout| {
+        if base && layout != CatalogPreview::Stable && !matches!(count, TableRowCount::Exact(_)) {
+            return None; // Historical layouts emitted bare decimal counts only.
+        }
         catalog_row_options(schema, count, layout).into_iter().find(|(row, _)| row == line)
             .map(|(_, columns)| (layout, columns))
     })?;
@@ -448,10 +462,11 @@ fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
 const CATALOG_LINE_BUDGET: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CatalogPreview { Stable, OriginalV53(SqlDialectKind), FirstReservedWidth, BeforeEscapedKeys }
+enum CatalogPreview { Stable, DecimalCounts, OriginalV53(SqlDialectKind), FirstReservedWidth, BeforeEscapedKeys }
 
-fn recorded_previews(dialect: SqlDialectKind) -> [CatalogPreview; 4] {
-    [CatalogPreview::OriginalV53(dialect), CatalogPreview::Stable, CatalogPreview::BeforeEscapedKeys, CatalogPreview::FirstReservedWidth]
+fn recorded_previews(dialect: SqlDialectKind) -> [CatalogPreview; 5] {
+    [CatalogPreview::OriginalV53(dialect), CatalogPreview::Stable, CatalogPreview::DecimalCounts,
+        CatalogPreview::BeforeEscapedKeys, CatalogPreview::FirstReservedWidth]
 }
 
 fn catalog_key_ident(name: &str) -> String {
@@ -468,12 +483,12 @@ fn preview_spelling_survives_framing(name: &str) -> bool {
 }
 
 /// Most informative first. Both replay and pagination use the same finite set of row shapes.
-fn catalog_row_options(sc: &TableSchema, count: usize, layout: CatalogPreview) -> Vec<(String, Vec<&str>)> {
+fn catalog_row_options(sc: &TableSchema, count: TableRowCount, layout: CatalogPreview) -> Vec<(String, Vec<&str>)> {
     let tname = catalog_table_ident(&sc.table_name);
     let view = sc.relation_kind == RelationKind::View;
     let prefix = if view { format!("-- {tname} (view") } else {
         let key_ident = match layout {
-            CatalogPreview::Stable => catalog_key_ident,
+            CatalogPreview::Stable | CatalogPreview::DecimalCounts => catalog_key_ident,
             CatalogPreview::OriginalV53(_) => legacy_key_ident,
             CatalogPreview::FirstReservedWidth | CatalogPreview::BeforeEscapedKeys => catalog_table_ident,
         };
@@ -504,7 +519,11 @@ fn catalog_row_options(sc: &TableSchema, count: usize, layout: CatalogPreview) -
     };
     let mut options = Vec::with_capacity(2);
     let original = matches!(layout, CatalogPreview::OriginalV53(_));
-    let reserve = if !view && !original { count_width_reserve(count) } else { 0 };
+    let reserve = if view || original { 0 } else if layout == CatalogPreview::Stable {
+        count_width_reserve(count)
+    } else {
+        20 - count.to_string().len()
+    };
     if prefix.len() + reserve < CATALOG_LINE_BUDGET {
         let fk_columns: BTreeSet<_> = sc.foreign_keys.iter().map(|fk| fk.child_fk_column.as_str()).collect();
         let mut columns: Vec<_> = sc.columns.iter().filter(|col| view || (!col.is_primary_key() && !fk_columns.contains(col.name.as_str())))
@@ -537,7 +556,7 @@ fn catalog_row_options(sc: &TableSchema, count: usize, layout: CatalogPreview) -
 fn sample_table_for_sketch(
     backend: &SqlxMultiDbBackend,
     schema: &TableSchema,
-) -> (usize, Vec<Vec<serde_json::Value>>) {
+) -> (TableRowCount, Vec<Vec<serde_json::Value>>) {
     if schema.relation_kind != RelationKind::BaseTable || schema.columns.is_empty() {
         return (schema.row_count, Vec::new());
     }
@@ -561,11 +580,9 @@ fn sample_table_for_sketch(
     let Ok(outcome) = backend.query_readonly(&sample_sql, budget, None) else {
         return (schema.row_count, Vec::new());
     };
-    let sampled_len = outcome.rows.len();
-    let exact_total = if sampled_len < SKETCH_SAMPLE_ROW_LIMIT && outcome.limit_hit.is_none() {
-        sampled_len
-    } else if schema.row_count >= sampled_len {
-        schema.row_count
+    let sampled = outcome.rows.len() as u64;
+    let total = if outcome.rows.len() < SKETCH_SAMPLE_ROW_LIMIT && outcome.limit_hit.is_none() {
+        TableRowCount::Exact(sampled)
     } else {
         let count_sql = format!(
             "SELECT COUNT(*) FROM {}",
@@ -574,10 +591,31 @@ fn sample_table_for_sketch(
         backend
             .query_readonly(&count_sql, budget, None)
             .ok()
-            .and_then(|c_out| c_out.rows.first()?.first()?.as_u64())
-            .map_or(sampled_len, |n| n as usize)
+            .filter(|count| count.limit_hit.is_none())
+            .and_then(|count| count.rows.first()?.first()?.as_u64())
+            .map(TableRowCount::Exact)
+            .unwrap_or_else(|| partial_sample_count(schema.row_count, sampled))
     };
-    (exact_total, outcome.rows)
+    (total, outcome.rows)
+}
+
+fn partial_sample_count(catalog: TableRowCount, sampled: u64) -> TableRowCount {
+    let lower_bound = match catalog {
+        TableRowCount::Exact(n) | TableRowCount::AtLeast(n) => sampled.max(n),
+        TableRowCount::Unknown | TableRowCount::Estimate(_) => sampled,
+    };
+    TableRowCount::AtLeast(lower_bound)
+}
+
+#[test]
+fn partial_sample_count_only_carries_proven_lower_bounds() {
+    use TableRowCount::{AtLeast, Estimate, Exact, Unknown};
+    assert_eq!(partial_sample_count(Estimate(50), 4), AtLeast(4));
+    assert_eq!(partial_sample_count(Unknown, 4), AtLeast(4));
+    assert_eq!(partial_sample_count(AtLeast(12), 4), AtLeast(12));
+    assert_eq!(partial_sample_count(Exact(3), 4), AtLeast(4));
+    assert_eq!(partial_sample_count(Estimate(50), 0), AtLeast(0));
+    assert_eq!(partial_sample_count(AtLeast(7), 0), AtLeast(7));
 }
 
 /// Render `DESCRIBE <table>;` as canonical `CREATE TABLE` / `CREATE VIEW` DDL spliced with
@@ -774,7 +812,7 @@ fn consume_describe_block<'a>(body: &'a str, schema: &TableSchema) -> Option<&'a
     }
     let name = format_ddl_ident(&schema.table_name);
     let (count, ddl) = body.strip_prefix(&format!("-- table: {name} ("))?.split_once(" rows)\n")?;
-    if count.parse::<usize>().ok()?.to_string() != count { return None; }
+    TableRowCount::from_wire_token(count)?;
     let mut rest = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n"))?;
     let items = describe_items(schema, &[]);
     if items.is_empty() { rest = rest.strip_prefix('\n')?; }
