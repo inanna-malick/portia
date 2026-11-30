@@ -113,6 +113,12 @@ mod tests {
                 projections.push(DbProjectionOp::Workspace { open_invoice: axis, staging_failure: other });
             }
         }
+        let mut cases: Vec<_> = projections.into_iter().map(|op| (op, 77)).collect();
+        // Same hub, feed and eventual closing event. Only the answer to the
+        // grounded scope question changes from a covered-slice report to a hold.
+        cases.push((DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::IngestLagging, observed_miss: false,
+        }, 180_077));
         let checkpoint = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
             .map(|path| TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path)))
             .transpose()?;
@@ -121,11 +127,11 @@ mod tests {
             WorldPartition::HeldOutEval,
             WorldPartition::CalibrationTrain,
         ] {
-            for &projection in &projections {
+            for &(projection, seed) in &cases {
                 if partition == WorldPartition::HeldOutEval && matches!(projection, DbProjectionOp::WorkspaceDirectory { .. }) { continue; }
                 let world = ProceduralSqlWorld::try_from_causal(
                     partition,
-                    77,
+                    seed,
                     CausalWorldState {
                         disturbances: Default::default(),
                         projection,
@@ -144,7 +150,7 @@ mod tests {
                         |driver, index, step| {
                             if let Err(err) = verifier.check(driver, step) {
                                 failures.push(format!(
-                                    "{partition:?} {projection:?} beat {} step {index}: {err:#}",
+                                    "{partition:?} {projection:?} seed {seed} beat {} step {index}: {err:#}",
                                     node.node_id()
                                 ));
                             }
