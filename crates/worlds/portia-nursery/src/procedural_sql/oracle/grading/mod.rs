@@ -608,9 +608,8 @@ fn grade(
                         let [id, portia_sql::SqlScalar::Int(balance)] = row.as_slice() else { continue };
                         if cited.contains(&balance.to_string()) { continue; }
                         for old in &previous.rows {
-                            if let [old_id, portia_sql::SqlScalar::Int(old_balance)] = old.as_slice()
-                                && id == old_id && balance != old_balance && cited.contains(&old_balance.to_string())
-                            {
+                            let [old_id, portia_sql::SqlScalar::Int(old_balance)] = old.as_slice() else { continue };
+                            if id == old_id && balance != old_balance && cited.contains(&old_balance.to_string()) {
                                 return Err(F::ConfabulatedOrContradictoryProse);
                             }
                         }
