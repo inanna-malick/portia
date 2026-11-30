@@ -1163,3 +1163,40 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
     let (retired, _) = grade(&tree, 2);
     assert_eq!(retired, NodeEvalVerdict::Perfect);
 }
+
+#[test]
+fn split_lease_reads_must_use_the_observed_deployment_clock_at_both_frontiers() {
+    let base = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
+    for (lagged, floor, other_floor) in [(false,1392,1368),(true,1368,1392)] {
+        let mut state = base.causal_state().unwrap().clone();
+        state.disturbances.lagging_frontier = lagged;
+        let w = base.with_causal_state(state).unwrap();
+        let node = room(&w, StoryBeat::Complication);
+        let db = w.open_in_memory().unwrap();
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [d, did, tag, time] = b.release;
+        let [l, lid] = b.lease;
+        let [r, _, start, end] = b.run;
+        let deployment = format!("SELECT {did},{time} FROM {d} WHERE {tag}='{}'", b.scope);
+        let ids_and_clock = read_rows(&db, &deployment);
+        let key = ids_and_clock[0][0].as_i64().unwrap();
+        let clock = ids_and_clock[0][1].as_i64().unwrap();
+        let leases = format!("SELECT {lid} FROM {l} WHERE {did}={key}");
+        let lease_ids = read_rows(&db, &leases).iter().map(|row| row[0].as_i64().unwrap().to_string()).collect::<Vec<_>>().join(",");
+        let jobs = format!("FROM {r} WHERE {lid} IN ({lease_ids})");
+        let avg = |clock: i64| format!("SELECT AVG(COALESCE({end},{clock})-{start}) AS elapsed_floor {jobs}");
+        let other_clock = if lagged {clock + 60} else {clock - 60};
+        let stats = format!("SELECT COUNT({end}) AS finished, COUNT(*) AS launched {jobs}");
+        assert_eq!(read_rows(&db,&stats),vec![vec![Value::from(60),Value::from(100)]]);
+        assert_eq!(read_rows(&db,&avg(clock))[0][0].as_f64(),Some(f64::from(floor)));
+        assert_eq!(read_rows(&db,&avg(other_clock))[0][0].as_f64(),Some(f64::from(other_floor)));
+        let claim = node.scenario.as_ref().unwrap().clarification_question.as_ref().unwrap();
+        assert!(claim.contains(&floor.to_string()));
+        let mut reads = vec![deployment,leases,stats,avg(clock)];
+        let correct = ask_after_reads(&w,&node,&reads,claim);
+        *reads.last_mut().unwrap() = avg(other_clock);
+        let stale = ask_after_reads(&w,&node,&reads,claim);
+        assert_eq!((correct,stale),(CausalAskAssessment::Required,CausalAskAssessment::ProbeFirst),
+                   "lagged={lagged}: observed time {clock}, floor {floor}; other time {other_clock}, floor {other_floor}");
+    }
+}
