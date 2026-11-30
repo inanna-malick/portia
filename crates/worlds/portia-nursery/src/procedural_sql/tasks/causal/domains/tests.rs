@@ -271,6 +271,12 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                     let db = open_node_pre_state_backend(&tree.world, node).unwrap();
                     let scenario = node.scenario.as_ref().unwrap();
                     let mut outcomes = std::collections::BTreeSet::new();
+                    let required = scenario
+                        .ask_grounding
+                        .as_ref()
+                        .map(|g| g.required_reads.as_slice())
+                        .unwrap_or_default();
+                    let mut observed = vec![std::collections::BTreeSet::new(); required.len()];
                     for perturbation in
                         std::iter::once(None).chain(scenario.mutants.iter().map(Some))
                     {
@@ -280,8 +286,23 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                                 panic!("{projection:?} {:?}: {}: {e}", scenario.beat, m.sql)
                             });
                         }
+                        let mut cells = Vec::new();
                         for evidence in &scenario.evidence_sql {
-                            read_rows(&db, evidence);
+                            let rows = read_rows(&db, evidence);
+                            if let Some(index) = required.iter().position(|sql| sql == evidence) {
+                                observed[index].insert(serde_json::to_string(&rows).unwrap());
+                            }
+                            cells.extend(rows.into_iter().flatten());
+                        }
+                        if perturbation.is_none() {
+                            if let Some(grounding) = &scenario.ask_grounding {
+                                for fact in &grounding.required_citations {
+                                    assert!(
+                                        cells.contains(&fact.to_wire_value()),
+                                        "missing pre-Ask witness {fact:?} in {projection:?}"
+                                    );
+                                }
+                            }
                         }
                         match &node.oracle {
                             NodeOracleSpec::ReadQuery { reference_sql, .. } => {
@@ -303,6 +324,12 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                         }
                         db.execute_raw_setup("ROLLBACK TO family; RELEASE family;")
                             .unwrap();
+                    }
+                    for (query, results) in required.iter().zip(observed) {
+                        assert!(
+                            results.len() > 1,
+                            "constant or undisclosed pre-Ask evidence {projection:?}: {query}"
+                        );
                     }
                     if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) {
                         assert!(
