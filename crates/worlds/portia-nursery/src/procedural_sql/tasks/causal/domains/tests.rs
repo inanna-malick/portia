@@ -561,7 +561,7 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                         }
                         let mut cells = Vec::new();
                         for evidence in &scenario.evidence_sql {
-                            let rows = read_rows(&db, evidence);
+                            let rows = query_sqlite_relation(&db, evidence).unwrap().rows;
                             if let Some(index) = required.iter().position(|sql| sql == evidence) {
                                 observed[index].insert(serde_json::to_string(&rows).unwrap());
                             }
@@ -571,7 +571,7 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                             if let Some(grounding) = &scenario.ask_grounding {
                                 for fact in &grounding.required_citations {
                                     assert!(
-                                        cells.contains(&fact.to_wire_value()),
+                                        cells.iter().any(|cell| cell.key_eq(fact)),
                                         "missing pre-Ask witness {fact:?} in {projection:?}"
                                     );
                                 }
