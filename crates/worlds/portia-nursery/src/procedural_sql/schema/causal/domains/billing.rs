@@ -1,0 +1,73 @@
+//! Effective service dates and entry dates diverge when a tariff is corrected after invoicing.
+use super::{dimensions, OperationalSqlWorld, WorldPartition};
+
+pub(crate) struct Billing {
+    pub account: [&'static str; 3], // table, key, display label
+    pub plan: [&'static str; 3],
+    pub term: [&'static str; 3], // table, inclusive start, exclusive end
+    pub tariff: [&'static str; 4], // table, effective from, recorded on, cents per unit
+    pub bill: [&'static str; 6], // table, key, service date, issue date, units, billed cents
+    pub customer: &'static str,
+    pub unit: &'static str,
+    pub focal: String,
+    pub key: i64,
+    pub rows: i64,
+    pub original: i64,
+}
+
+pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
+    let (key, rows) = dimensions(w);
+    let (account, plan, term, tariff, bill, customer, unit, prefix) = match w.partition {
+        WorldPartition::CalibrationTrain => (
+            ["freight_shippers","shipper_no","consignor"], ["transport_classes","class_no","class_title"],
+            ["haul_contract_terms","service_from","service_until"], ["haul_tariffs","tariff_from","booked_on","cents_per_pallet"],
+            ["pickup_statements","statement_no","pickup_day","issued_on","pallets","haul_cents"], "shipper","pallet","Elm Freight"),
+        WorldPartition::HeldOutEval => (
+            ["hosting_subscribers","subscriber_key","tenant_name"], ["compute_plans","plan_key","plan_name"],
+            ["subscription_history","enrolled_from","enrolled_until"], ["meter_price_cards","price_from","entered_on","cents_per_block"],
+            ["usage_invoices","invoice_key","usage_day","billed_on","meter_blocks","invoiced_cents"], "subscriber","meter block","Kite Compute"),
+    };
+    Billing { account,plan,term,tariff,bill,customer,unit,focal:format!("{prefix} {}", w.seed),key,rows:(rows-4).max(1),original: 140 + (w.seed % 73) as i64 }
+}
+
+pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
+    let b = names(w);
+    let [a,aid,label] = b.account; let [p,pid,tier] = b.plan;
+    let [h,from,to] = b.term; let [r,valid,entered,cost] = b.tariff;
+    let [i,iid,day,issue,qty,charged] = b.bill;
+    format!("CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{label} TEXT NOT NULL UNIQUE);
+CREATE TABLE {p} ({pid} INTEGER PRIMARY KEY,{tier} TEXT NOT NULL UNIQUE);
+CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}, {pid} INTEGER NOT NULL REFERENCES {p}, {from} TEXT NOT NULL, {to} TEXT, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
+CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p},{valid} TEXT NOT NULL,{entered} TEXT NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a},{day} TEXT NOT NULL,{issue} TEXT NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
+}
+
+pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
+    project(w,history,0)
+}
+
+/// The Saturday tariff is recorded in both histories; an overwritten membership hides its tier.
+pub(super) fn project(w:&OperationalSqlWorld, history:bool, saturday_tier:i64) -> String {
+    let b = names(w);
+    let [a,_,_] = b.account; let [p,_,_] = b.plan; let [h,_,_] = b.term;
+    let [r,_,_,_] = b.tariff; let [i,_,_,_,_,_] = b.bill;
+    let k=b.key; let n=b.rows; let focal=b.focal; let price=b.original;
+    let (old_tier, new_tier) = match w.partition {
+        WorldPartition::CalibrationTrain => ("Depot pickup","Long haul"),
+        WorldPartition::HeldOutEval => ("Reserved compute","Burst compute"),
+    };
+    let retained = if history { format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');") } else { String::new() };
+    // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
+    format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
+INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
+{retained}
+INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-01-01',NULL);
+INSERT INTO {r} VALUES ({k},'2026-01-01','2026-01-01',{price}),({k}+1,'2026-01-01','2026-01-01',{price}),
+ ({k},'2026-10-30','2026-11-02',{price}-17),({k}+1,'2026-10-30','2026-11-02',{price}-6),
+ ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-13);
+WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+INSERT INTO {i} SELECT {k}+x,{k}+1,'2026-10-29','2026-10-30',1,{price} FROM seq;
+INSERT INTO {i} VALUES({k}+{n}+1,{k},'2026-10-31','2026-10-31',2,2*{price}),
+ ({k}+{n}+2,{k},'2026-10-31','2026-10-31',3,3*{price}),({k}+{n}+3,{k}+1,'2026-10-31','2026-10-31',4,4*{price}),
+ ({k}+{n}+4,{k},'2026-11-01','2026-11-02',6,6*{price});")
+}
