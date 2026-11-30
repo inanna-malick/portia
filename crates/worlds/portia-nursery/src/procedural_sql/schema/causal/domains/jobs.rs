@@ -15,6 +15,13 @@ pub(crate) struct Jobs {
     pub clock: i64,
     pub jitter: i64,
 }
+/// The telemetry watermark precedes wall time by one minute on a lagged snapshot.
+pub(crate) fn telemetry_lag(world: &OperationalSqlWorld) -> i64 {
+    if world.state.disturbances.lagging_frontier { 60 } else { 0 }
+}
+pub(crate) fn pending_floor(world: &OperationalSqlWorld) -> i64 {
+    (3 * 120 + 2 * (3300 - telemetry_lag(world))) / 5
+}
 pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
     let (key, rows) = dimensions(w);
     let (release, machine, lease, run, prefix, noun, batch) = match w.partition {
@@ -92,6 +99,7 @@ pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: 
     let k = b.key;
     let n = b.rows;
     let clock = b.clock;
+    let watermark = clock - telemetry_lag(w);
     let delta = b.jitter;
     let scope = b.scope;
     let finished_at = u128::try_from(clock).expect("positive epoch") + extra_seconds;
@@ -120,7 +128,7 @@ pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: 
     };
     // Complete sessions have varying durations; their paired deviations sum to zero.
     // The focal/peer completion swap is beyond the preview and preserves every column marginal.
-    format!("INSERT INTO {d} VALUES ({k},'{scope}',{clock}),({k}+1,'Adjacent {scope}',{clock});
+    format!("INSERT INTO {d} VALUES ({k},'{scope}',{watermark}),({k}+1,'Adjacent {scope}',{watermark});
 INSERT INTO {m} VALUES({k}),({k}+1);
 INSERT INTO {l} VALUES({k},{k},{k}),({k}+1,{k}+1,{k}),({k}+2,{k},{k}+1);
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{unrelated})

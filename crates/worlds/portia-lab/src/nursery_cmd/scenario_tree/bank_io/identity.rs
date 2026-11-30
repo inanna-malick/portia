@@ -384,7 +384,7 @@ mod tests {
         let world = tree.world.operational().unwrap();
         let seed = world.seed;
         let mut state = world.state;
-        state.disturbances = OperationalDisturbances { linked_history: true, nullable_facet: true };
+        state.disturbances = OperationalDisturbances { linked_history: true, nullable_facet: true, ..Default::default() };
         tree.world = ProceduralSqlWorld::for_purpose(world.purpose, seed, state).unwrap();
         let mut scores = StructuralScores::default();
         scores.record(&tree, &[]);

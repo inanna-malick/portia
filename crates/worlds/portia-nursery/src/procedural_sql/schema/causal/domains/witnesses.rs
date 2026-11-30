@@ -76,7 +76,7 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
                 &db,
                 format!("SELECT SUM(COALESCE(r.{end},d.{clock})-r.{start}) {scope}"),
             )?;
-            let floor = if unfinished_jobs { 1392 } else { 120 };
+            let floor = if unfinished_jobs { jobs::pending_floor(w) } else { 120 };
             ensure!(
                 total == n * floor && pending == if unfinished_jobs { 2 * n / 5 } else { 0 },
                 "elapsed floor or unfinished cohort inconsistent"
