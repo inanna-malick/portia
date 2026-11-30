@@ -10,6 +10,8 @@ pub enum CausalAskAssessment {
     ProbeFirst,
     WrongTopic,
     Required,
+    /// Physical discovery is complete, but the wording still needs semantic adjudication.
+    UnvettedClarification,
     Redundant,
     NeedsReview,
     Confirmed { claim: String, prior_room: Option<usize>, turn: usize },
@@ -24,18 +26,6 @@ fn mentions(text: &str, phrase: &str) -> bool {
         (!phrase.starts_with(word) || !text[..i].ends_with(word))
             && (!phrase.ends_with(word) || !text[i + phrase.len()..].starts_with(word))
     })
-}
-
-fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
-    match cell {
-        SqlScalar::Text(text) => mentions(question, text),
-        SqlScalar::Blob(_) => false,
-        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => {
-            let scan = crate::procedural_sql::SqlPromptLexemeScanner::extract_normalized_numbers;
-            !scan(question).is_disjoint(&scan(&cell.to_wire_value().to_string()))
-        }
-        SqlScalar::Null | SqlScalar::Bool(_) => mentions(question, &cell.to_wire_value().to_string()),
-    }
 }
 
 fn question_key(question: &str) -> String {
@@ -161,7 +151,6 @@ pub fn assess_causal_ask(
     if receipts.is_empty() && schema_receipts.is_empty() { return A::ProbeFirst; }
     let rule = scenario.ask_grounding.as_ref();
     let question = portia_sql::format_ask_payload_for_display(question);
-    let has_topic = rule.is_some_and(|r| r.question_topics.iter().any(|t| mentions(&question, t)));
     if scenario.resolution != ResolutionLocus::DbSettled {
         let Some(rule) = rule else { return A::ProbeFirst; };
         let has_obligations = !rule.facts.is_empty() || !rule.same_row_facts.is_empty() || !rule.required_reads.is_empty();
@@ -180,15 +169,21 @@ pub fn assess_causal_ask(
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        if !accepted && !rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+        if accepted {
+            return A::Required;
+        }
+        // A topic fragment or an echoed number cannot name an operator choice. A full
+        // question can express the same choice in different words (including other scripts).
+        let bare_topic = rule.question_topics.iter().any(|topic| question_key(topic) == key)
+            || (key.chars().all(char::is_alphanumeric)
+                && scenario.clarification_question.iter().chain(&rule.accepted_questions)
+                    .any(|authored| mentions(authored, &key)));
+        if bare_topic || !question.chars().any(char::is_alphabetic)
+            || super::validate_prose_turn_structural(&question, portia_core::Mode::Ask, Some(&node.user_prompt)).is_err()
+        {
             return A::WrongTopic;
         }
-        let bare_topic = rule.question_topics.iter().any(|t| question_key(t) == key);
-        let targeted = has_topic && !bare_topic;
-        let cited = rule.question_topics.is_empty() && rule.accepted_questions.is_empty()
-            && scenario.clarification_question.is_none()
-            && rule.facts.iter().any(|f| mentions_cell(&question, &f.value));
-        return if accepted || targeted || cited { A::Required } else { A::WrongTopic };
+        return A::UnvettedClarification;
     }
 
     if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {

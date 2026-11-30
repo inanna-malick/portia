@@ -106,6 +106,30 @@ pub(in crate::nursery_cmd) const fn premature_ask_nudge_for_channel(
     }
 }
 
+/// A partial reply must keep both re-asking and the operator's choice open.
+pub(super) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
+    if let Some(reply) = node.scenario.as_ref()
+        .and_then(|scenario| scenario.ask_grounding.as_ref())
+        .and_then(|rule| rule.otherwise_reply.as_deref())
+        .filter(|text| !text.trim().is_empty() && Some(text.trim()) != node.ask_reply.as_deref().map(str::trim))
+    {
+        return reply;
+    }
+    if node.channel().is_subagent() {
+        return "Specify which decision you need the parent to make.";
+    }
+    match node.language() {
+        ScenarioLanguage::English => "Which decision do you need me to make?",
+        ScenarioLanguage::Chinese => "你需要我决定什么？",
+        ScenarioLanguage::Spanish => "¿Qué decisión necesitas que tome?",
+        ScenarioLanguage::Japanese => "何について判断すればよいですか？",
+        ScenarioLanguage::Russian => "Какое решение вы просите меня принять?",
+        ScenarioLanguage::German => "Welche Entscheidung soll ich treffen?",
+        ScenarioLanguage::French => "Quelle décision dois-je prendre ?",
+        ScenarioLanguage::Indonesian => "Keputusan apa yang perlu saya ambil?",
+    }
+}
+
 pub(in crate::nursery_cmd) const fn fallback_clarify_answer_for_channel(
     channel: InteractionChannel,
     lang: ScenarioLanguage,
@@ -438,12 +462,12 @@ impl RoomClarification {
 
     pub(in crate::nursery_cmd) fn reply_to(&self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend, question: &str) -> ClarifyDecision {
         use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment as A};
-        let Some(scenario) = &node.scenario else { return self.reply(node); };
+        if node.scenario.is_none() { return self.reply(node); }
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
         match assess_causal_ask(db, node, &self.causal_history, &self.causal_turns, question) {
             A::ProbeFirst => nudge(),
-            A::WrongTopic => scenario.ask_grounding.as_ref().and_then(|r| r.otherwise_reply.as_ref())
-                .filter(|reply| !reply.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverPartialAnswer(r.clone())),
+            A::WrongTopic | A::UnvettedClarification =>
+                ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned()),
             A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview =>
                 node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
         }
