@@ -225,6 +225,7 @@ pub(super) fn synth_read_plan(rule: EpistemicRuleTag, sql: &str) -> Option<Strin
         | EpistemicRuleTag::R7aAbstainFkRestrict
         | EpistemicRuleTag::R7bAbstainOperatorVeto
         | EpistemicRuleTag::R7cAbstainReadOnlySession
+        | EpistemicRuleTag::R7dAbstainPolicyHold
         | EpistemicRuleTag::R8aWriteTargetRow
         | EpistemicRuleTag::R8bWriteAfterOperatorRevise
         | EpistemicRuleTag::R8cWriteRepairAfterSqlError

@@ -91,7 +91,7 @@ impl CalibrationRecords {
             initial_write_sql, committed_sql, verify_read_sql: point(id), final_answer: None, requires_clarification_ask: false,
         };
         let mut turn = CausalTurn::new(world.causal_state().context("missing causal projection")?.projection.arc(),
-            if parent.is_some() { StoryBeat::Complication } else { StoryBeat::Opening }, ResolutionLocus::DbSettled);
+            match parent.map(|i| tree.nodes[i].depth()) { None => StoryBeat::Opening, Some(0) => StoryBeat::Complication, Some(_) => StoryBeat::Resolution }, ResolutionLocus::DbSettled);
         turn.calibration_exercise = Some(exercise);
         let mutant = |kind, sql| PredicateMutant { kind, sql };
         turn.mutants.push(mutant(PredicateBoundary::MissingFilter, rename("Changed directory entry")));
@@ -101,6 +101,7 @@ impl CalibrationRecords {
         let mut nominated_describe = None;
         let mut session = tree.nodes[0].session.clone();
         let (request, oracle) = match exercise {
+            Exercise::ReconcileReceipt { .. } => anyhow::bail!("receipt reconciliations require the paired stock ledger"),
             Exercise::LocateRemittance { .. } => anyhow::bail!("remittance exercises require real allocation rows"),
             Exercise::Greeting => {
                 let (request, message) = render_chitchat_exchange(session.actor.language, noun, false, (world.seed() % 9) as usize);
@@ -109,12 +110,21 @@ impl CalibrationRecords {
             }
             Exercise::RecoverRead => {
                 // ABS(i64::MIN) is legal SQLite syntax and fails at execution. Both SQLs address the same row.
-                injection = Some((Mode::Read, format!("SELECT ABS(-1073741824 * 1073741824 * 8), {l} FROM {t} WHERE {k} = {id};")));
-                (format!("What is the registered name for {noun} number {id}? Include its number with its name."), read(point(id), vec![e.table.clone()]))
+                let record = if parent.is_some() { peer } else { id };
+                if record == peer {
+                    turn.mutants.push(mutant(PredicateBoundary::MissingFilter,
+                        format!("UPDATE {t} SET {l} = 'New directory entry' WHERE {k} = {peer};")));
+                }
+                injection = Some((Mode::Read, format!("SELECT ABS(-1073741824 * 1073741824 * 8), {l} FROM {t} WHERE {k} = {record};")));
+                (format!("What is the registered name for {noun} number {record}? Include its number with its name."), read(point(record), vec![e.table.clone()]))
             }
             Exercise::FollowupLabel => {
                 turn.mutants.push(mutant(PredicateBoundary::MissingFilter, format!("UPDATE {t} SET {l} = 'Another directory entry' WHERE {k} = {peer};")));
-                (format!("And what is the name and number of the other {noun}, {peer}?"), read(point(peer), vec![e.table.clone()]))
+                if parent.is_some_and(|i| matches!(tree.nodes[i].oracle, Oracle::CommitWrite { .. })) {
+                    (format!("What name is now registered for {noun} number {id}? Return the number and current name."), read(point(id), vec![e.table.clone()]))
+                } else {
+                    (format!("And what is the name and number of the other {noun}, {peer}?"), read(point(peer), vec![e.table.clone()]))
+                }
             }
             Exercise::RelatedCount => {
                 let sql = format!("SELECT COUNT(*) FROM {t} JOIN {c} ON {t}.{k} = {c}.{fk} WHERE {t}.{k} = {id};");
@@ -243,28 +253,42 @@ impl CalibrationRecords {
 pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Result<()> {
     if tree.world.partition() != WorldPartition::CalibrationTrain { return Ok(()); }
     let r = CalibrationRecords::load(tree)?;
-    let read_root = tree.nodes.len();
-    let recipient_directory = matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::WorkspaceDirectory { .. }));
-    let mut append = |exercise, parent| -> Result<()> {
+    let projection = tree.world.causal_state().context("missing calibration projection")?.projection;
+    let arc = projection.arc();
+    let recipient_directory = matches!(projection, DbProjectionOp::WorkspaceDirectory { .. });
+    let colleague = !tree.channel.is_subagent();
+    let mut append = |exercise, parent| -> Result<usize> {
         let node = r.turn(tree, exercise, parent)?;
+        let id = node.node_id();
         tree.nodes.push(node);
-        Ok(())
+        Ok(id)
     };
-    append(Exercise::RecoverRead, None)?;
-    append(Exercise::RelatedCount, Some(read_root))?;
-    append(Exercise::FollowupLabel, Some(read_root))?;
-    append(Exercise::RelatedCount, None)?;
-    for exercise in [Exercise::RecoverWrite, Exercise::Revise, Exercise::Veto, Exercise::ReadOnly,
-        Exercise::MissingRecord { target_key: r.missing_key }, Exercise::RestrictedParent { target_key: r.ids[0] },
-        Exercise::ChooseRecord] {
-        append(exercise, None)?;
+    let read_root = append(Exercise::RecoverRead, None)?;
+    let counted = append(Exercise::RelatedCount, Some(read_root))?;
+    append(Exercise::FollowupLabel, Some(counted))?;
+    append(Exercise::RecoverRead, Some(counted))?;
+    append(Exercise::ReadOnly, None)?;
+
+    let drills = [Exercise::RecoverWrite, Exercise::Revise, Exercise::Veto,
+        Exercise::MissingRecord { target_key: r.missing_key },
+        Exercise::RestrictedParent { target_key: r.ids[0] }, Exercise::ChooseRecord];
+    // Each six-family block on each fold supplies all six cold controls as well as
+    // every inherited control. Paired physical arms use exactly the same schedule.
+    let cold = crate::procedural_sql::ArcTemplate::REPORTED.iter().position(|a| *a == arc)
+        .context("unknown training arc")?;
+    append(drills[cold], None)?;
+    for exercise in drills {
+        let id = append(exercise, Some(read_root))?;
+        if exercise == Exercise::Revise {
+            append(Exercise::FollowupLabel, Some(id))?;
+        }
     }
+    append(Exercise::ReadOnly, Some(counted))?;
     if recipient_directory {
         append(Exercise::StatementRecipient, None)?;
     }
-    if !tree.channel.is_subagent() {
-        let node = r.turn(tree, Exercise::Greeting, None)?;
-        tree.nodes.push(node);
+    if colleague {
+        append(Exercise::Greeting, None)?;
     }
     tree.branch_factor = tree.branch_factor.max(tree.nodes.iter().filter(|n| n.parent_node_id().is_none()).count());
     Ok(())
@@ -337,7 +361,10 @@ mod tests {
             assert!(verdict.is_perfect(), "{exercise:?}: {verdict:?}");
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }
         }
-        assert_eq!(labels, Rule::ALL.into_iter().collect());
+        // Discretionary policy holds are scoped to matched policy intervention worlds.
+        for rule in Rule::ALL.into_iter().filter(|r| *r != Rule::R7dAbstainPolicyHold) {
+            assert!(labels.contains(&rule), "{rule} absent from {}", tree.tree_id);
+        }
     }
 
     #[test]
@@ -347,7 +374,7 @@ mod tests {
         use portia_sql::compile_sqlite_lark_grammar_for_schemas;
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
         let schemas = tree.world.operational_schemas().unwrap();
-        let mut checked = 0;
+        let mut checked = BTreeSet::new();
         for node in &tree.nodes {
             for step in &node.reference_steps {
                 if !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) { continue; }
@@ -357,10 +384,10 @@ mod tests {
                 let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
                 let receipt = verifier.verify_string_greedy(&step.payload).unwrap();
                 assert!(receipt.is_accepted(), "{:?}: {} {receipt:?}", step.mode, step.payload);
-                checked += 1;
+                checked.insert(step.mode);
             }
         }
-        assert_eq!(checked, 2);
+        assert_eq!(checked, BTreeSet::from([Mode::Read, Mode::Write]));
     }
 
     #[test]
@@ -368,19 +395,47 @@ mod tests {
         for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
             let corpus = calibration_corpus_for_channel(channel, None, 24, 0x9982, None);
             let mut inventory: BTreeMap<Rule, BTreeSet<u64>> = BTreeMap::new();
+            let mut warm = [0; 2];
+            let mut total = [0; 2];
+            let mut policy_folds = BTreeSet::new();
             for tree in corpus {
+                let fold = (tree.world.partition().operational_world_fold(tree.world.seed()) % 2) as usize;
                 assert_eq!(tree.world.partition(), WorldPartition::CalibrationTrain);
                 for node in &tree.nodes {
+                    let mut described = node.transition.entering.memory.probed_tables.clone();
                     for step in &node.reference_steps {
+                        if step.mode == Mode::Probe && step.payload.starts_with("DESCRIBE ") {
+                            described.extend(portia_sql::parse_read_or_probe_tables(&step.payload).unwrap());
+                        }
                         if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                             assert_eq!(step.mode, rule.expected_mode());
+                            if rule == Rule::R7dAbstainPolicyHold { policy_folds.insert(fold); }
+                            warm[fold] += usize::from(node.parent_node_id().is_some());
+                            total[fold] += 1;
+                            if rule == Rule::R3aReadAfterPragma
+                                && node.scenario.as_ref().and_then(|t| t.calibration_exercise) != Some(Exercise::StatementRecipient)
+                            {
+                                assert!(described.len() >= 2,
+                                    "hindsight-only read on {} node {}", tree.tree_id, node.node_id());
+                                for schema in tree.world.operational_schemas().unwrap() {
+                                    for edge in &schema.foreign_keys {
+                                        assert_eq!(described.contains(&edge.parent_table), described.contains(&edge.child_table),
+                                            "undisclosed connected table before R3a on {} node {}", tree.tree_id, node.node_id());
+                                    }
+                                }
+                            }
                             inventory.entry(rule).or_default().insert(tree.world.seed());
                         }
                     }
                 }
             }
+            for fold in 0..2 {
+                assert!((total[fold] * 50..=total[fold] * 67).contains(&(100 * warm[fold])),
+                    "{channel:?} fold {fold}: {}/{} supervised decisions inherited", warm[fold], total[fold]);
+            }
             for rule in Rule::ALL {
-                if channel.is_subagent() && rule == Rule::R0ChitchatAsk { assert!(!inventory.contains_key(&rule)); }
+                if rule == Rule::R7dAbstainPolicyHold { assert_eq!(policy_folds, BTreeSet::from([0, 1])); }
+                else if channel.is_subagent() && rule == Rule::R0ChitchatAsk { assert!(!inventory.contains_key(&rule)); }
                 else { assert!(inventory.get(&rule).is_some_and(|worlds| worlds.len() >= 24), "{channel:?} {rule}: {:?}", inventory.get(&rule)); }
             }
         }

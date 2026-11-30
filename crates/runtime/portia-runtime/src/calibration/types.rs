@@ -299,6 +299,8 @@ pub struct CapturedPlanStepRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapturedPayloadBoundaryRow {
+    /// First unmasked candidate from the preceding checkpoint state.
+    pub unmasked_top_token_id: Option<u32>,
     pub boundary: CaptureBoundary,
     pub position: usize,
     pub target_token_id: u32,

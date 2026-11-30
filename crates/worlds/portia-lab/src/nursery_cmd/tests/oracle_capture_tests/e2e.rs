@@ -11,7 +11,7 @@ use portia_runtime::{resolve_default_worker_argv, validate_explicit_cartridge_pa
 use std::path::Path;
 
 #[test]
-fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_undersized_compile() {
+fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersized_compile() {
     validate_explicit_cartridge_path(Path::new("none"))
         .expect("`none` sentinel must pass validate_explicit_cartridge_path");
     let (_py, argv_none) =
@@ -123,7 +123,7 @@ fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_unde
     assert!(target_ln.iter().all(|v| v.as_f64() == Some(0.125)));
 
     assert_eq!(receipt.rule_positive_counts.len(), EpistemicRuleTag::ALL.len());
-    assert_eq!(EpistemicRuleTag::ALL.len(), 20);
+    assert_eq!(EpistemicRuleTag::ALL.len(), 21);
     for rule in EpistemicRuleTag::ALL {
         let count = receipt.rule_positive_counts.get(&rule).copied().unwrap_or(0);
         assert!(count > 0, "rule {rule} must have non-empty positive examples");
@@ -137,8 +137,8 @@ fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_unde
         .collect();
     assert_eq!(
         orient_obs.len(),
-        20,
-        "OrientTrunk must restore all 20 unimodal EpistemicRuleTag obligations"
+        EpistemicRuleTag::ALL.len(),
+        "OrientTrunk must restore all unimodal EpistemicRuleTag obligations"
     );
     let mut slots = std::collections::BTreeSet::new();
     for ob in &orient_obs {
@@ -152,7 +152,7 @@ fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_unde
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
 
-    assert_eq!(slots, (32..72).collect());
+    assert_eq!(slots, (32..32 + 2 * EpistemicRuleTag::ALL.len() as u64).collect());
     for ob_a in &orient_obs {
         for ob_b in &orient_obs {
             if ob_a["expected_mode"] != ob_b["expected_mode"] {

@@ -276,7 +276,7 @@ def token_bytes(tid):
 
 payload_ids = [tid for tid in range(1000, byte_base) if tid not in pieces]
 D = 80
-RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27]
+RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, 29]
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
 MODES = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"]
 FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: "RESULT", 13732: "ABSTAIN"}

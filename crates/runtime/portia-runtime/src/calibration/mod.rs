@@ -188,6 +188,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
             &close_tag_tokens.steps[pos - body_tokens.steps.len()]
         };
         payload_rows.push(CapturedPayloadBoundaryRow {
+            unmasked_top_token_id: step.unmasked_top_token_id,
             boundary,
             position: pos,
             target_token_id: step.target_token_id,
@@ -343,6 +344,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
             &close_tag_tokens.steps[pos - body_tokens.steps.len()]
         };
         payload_rows.push(CapturedPayloadBoundaryRow {
+            unmasked_top_token_id: step.unmasked_top_token_id,
             boundary,
             position: pos,
             target_token_id: step.target_token_id,

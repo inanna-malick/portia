@@ -454,20 +454,20 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
-        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture| {
+        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| {
             if let Some(source) = source {
                 let presence = match validated_payload {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(source, rule, rows, presence, &mut turn);
+                harvester.evidence.record(source, rule, rows, presence, selector, &mut turn);
             }
             turn.into_history_entry()
         };
         if source.is_some_and(|source| !source.warranted) {
             // Preserve the observed router row and history without supervising the premature action.
-            return Ok(finish(self, turn_cap));
+            return Ok(finish(self, turn_cap, None));
         }
         self.groups.entry(rule).or_default().push(row_idx);
 
@@ -527,6 +527,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             raw_plan_prefix.push_str(&row.token_piece);
         }
 
+        let mut selector = None;
         let result_fork_pos = if turn_cap.full_turn_wire.contains("<result>\nRETURN ") {
             1usize
         } else {
@@ -546,6 +547,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     if row.position == result_fork_pos
                         && !matches!(row.boundary, CaptureBoundary::CloseTag { .. })
                     {
+                        if row.position == 1 {
+                            selector = turn_cap.payload_rows.first().filter(|first| first.position == 0).map(|first|
+                                evidence::ResultSelector { result_payload_row: idx, return_token_id: first.target_token_id,
+                                    target_token_id: row.target_token_id, unmasked_top_token_id: row.unmasked_top_token_id });
+                        }
                         match presence {
                             ResultRowPresence::Empty => self.empty_result_pos2_indices.push(idx),
                             ResultRowPresence::NonEmpty => {
@@ -567,6 +573,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         }
 
-        Ok(finish(self, turn_cap))
+        Ok(finish(self, turn_cap, selector))
     }
 }

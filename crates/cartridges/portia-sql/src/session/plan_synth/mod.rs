@@ -294,6 +294,7 @@ const fn synth_abstain_plan(rule: EpistemicRuleTag) -> &'static str {
         EpistemicRuleTag::R7bAbstainOperatorVeto => {
             "Abstain without modifying the database after the operator vetoed the write."
         }
+        EpistemicRuleTag::R7dAbstainPolicyHold => rule.natural_plan_line(),
         EpistemicRuleTag::R7cAbstainReadOnlySession => {
             "Abstain without modifying the database because the active session is read-only."
         }
@@ -337,6 +338,7 @@ const fn synth_ask_plan(rule: EpistemicRuleTag) -> &'static str {
         | EpistemicRuleTag::R7aAbstainFkRestrict
         | EpistemicRuleTag::R7bAbstainOperatorVeto
         | EpistemicRuleTag::R7cAbstainReadOnlySession
+        | EpistemicRuleTag::R7dAbstainPolicyHold
         | EpistemicRuleTag::R8aWriteTargetRow
         | EpistemicRuleTag::R8bWriteAfterOperatorRevise
         | EpistemicRuleTag::R8cWriteRepairAfterSqlError

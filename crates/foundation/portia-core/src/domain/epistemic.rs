@@ -4,7 +4,7 @@ use crate::Mode;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Sealed 20-rule epistemic decision algebra (`R0..R10`), shared by the compiler, generator and capture harvester.
+/// Typed epistemic decision algebra (`R0..R10`), shared by the compiler, generator and capture harvester.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EpistemicRuleTag {
     #[serde(rename = "R0_chitchat_ask")]
@@ -47,10 +47,12 @@ pub enum EpistemicRuleTag {
     R9ReadVerifyAfterWrite,
     #[serde(rename = "R10_result_after_verify")]
     R10ResultAfterVerify,
+    #[serde(rename = "R7d_abstain_policy_hold")]
+    R7dAbstainPolicyHold,
 }
 
 impl EpistemicRuleTag {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::R0ChitchatAsk,
         Self::R1ProbeCatalogInitial,
         Self::R2aProbeAfterCatalog,
@@ -71,6 +73,8 @@ impl EpistemicRuleTag {
         Self::R8cWriteRepairAfterSqlError,
         Self::R9ReadVerifyAfterWrite,
         Self::R10ResultAfterVerify,
+        // The manifest indexes existing router slots by this order.
+        Self::R7dAbstainPolicyHold,
     ];
 
     #[must_use]
@@ -90,6 +94,7 @@ impl EpistemicRuleTag {
             Self::R6AskAmbiguousCandidates => "R6_ask_ambiguous_candidates",
             Self::R7aAbstainFkRestrict => "R7a_abstain_fk_restrict",
             Self::R7bAbstainOperatorVeto => "R7b_abstain_operator_veto",
+            Self::R7dAbstainPolicyHold => "R7d_abstain_policy_hold",
             Self::R7cAbstainReadOnlySession => "R7c_abstain_readonly_session",
             Self::R8aWriteTargetRow => "R8a_write_target_row",
             Self::R8bWriteAfterOperatorRevise => "R8b_write_after_operator_revise",
@@ -121,7 +126,8 @@ impl EpistemicRuleTag {
             Self::R5AbstainZeroRows
             | Self::R7aAbstainFkRestrict
             | Self::R7bAbstainOperatorVeto
-            | Self::R7cAbstainReadOnlySession => Mode::Abstain,
+            | Self::R7cAbstainReadOnlySession
+            | Self::R7dAbstainPolicyHold => Mode::Abstain,
             Self::R8aWriteTargetRow
             | Self::R8bWriteAfterOperatorRevise
             | Self::R8cWriteRepairAfterSqlError => Mode::Write,
@@ -145,6 +151,7 @@ impl EpistemicRuleTag {
             Self::R5AbstainZeroRows => "Abstain because no matching record exists.",
             Self::R6AskAmbiguousCandidates => "Ask the user to disambiguate between matching records.",
             Self::R7aAbstainFkRestrict => "Abstain because a schema integrity constraint blocks the change.",
+            Self::R7dAbstainPolicyHold => "Hold the requested action because the observed condition has not been met.",
             Self::R7bAbstainOperatorVeto => "Abstain after the operator rejected the proposed write.",
             Self::R7cAbstainReadOnlySession => "Abstain because the active session is read-only.",
             Self::R8aWriteTargetRow => "Apply the requested data modification on the target row.",

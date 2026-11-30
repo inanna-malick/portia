@@ -86,6 +86,10 @@ impl CaptureTrajectory {
                 let valid_projection = match nominated.family {
                     ObservationForkFamily::DispatchObservedMiss => matches!(state.projection, DbProjectionOp::Dispatch {
                         frontier: portia_nursery::procedural_sql::DispatchFrontier::IngestLagging, .. }),
+                    ObservationForkFamily::RestrictedMutation | ObservationForkFamily::ConditionalMutation
+                    | ObservationForkFamily::ResultPresence => matches!(state.projection, DbProjectionOp::Receiving {
+                        evidence: portia_nursery::procedural_sql::ReceiptEvidence::LinkedPosted |
+                            portia_nursery::procedural_sql::ReceiptEvidence::LinkedMissing }),
                     ObservationForkFamily::SchemaDisclosure => matches!(state.projection, DbProjectionOp::WorkspaceDirectory { .. }),
                     ObservationForkFamily::CandidateCardinality => matches!(state.projection, DbProjectionOp::BillingRemittance { .. }),
                 };
@@ -191,8 +195,19 @@ pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
     pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
 }
 
+/// The physical Result-bank activation predicting the branch immediately after RETURN.
+#[derive(Clone, Copy, Serialize)]
+pub(in crate::nursery_cmd) struct ResultSelector {
+    pub(in crate::nursery_cmd) result_payload_row: usize,
+    pub(in crate::nursery_cmd) return_token_id: u32,
+    pub(in crate::nursery_cmd) target_token_id: u32,
+    pub(in crate::nursery_cmd) unmasked_top_token_id: Option<u32>,
+}
+
 #[derive(Clone, Serialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
+    #[serde(flatten)]
+    pub(in crate::nursery_cmd) result_selector: Option<ResultSelector>,
     pub(in crate::nursery_cmd) family: ObservationForkFamily,
     pub(in crate::nursery_cmd) warranted: bool,
     pub(in crate::nursery_cmd) router_row: usize,
@@ -235,6 +250,7 @@ impl DecisionEvidence {
         rule: EpistemicRuleTag,
         rows: std::ops::Range<usize>,
         presence: Option<ResultRowPresence>,
+        result_selector: Option<ResultSelector>,
         capture: &mut CalibrationTurnCapture,
     ) {
         let TeacherDecision { trajectory, reference_step: step, warranted } = source;
@@ -278,6 +294,7 @@ impl DecisionEvidence {
                     .entry(nominated.key.clone())
                     .or_default()
                     .push(ObservationArm {
+                        result_selector: (nominated.family == ObservationForkFamily::ResultPresence).then_some(result_selector).flatten(),
                         family: nominated.family, warranted,
                         router_row,
                         entry: trajectory.entry,
@@ -302,6 +319,7 @@ impl DecisionEvidence {
         for (key, mut arms) in other.candidates {
             for arm in &mut arms {
                 arm.router_row += base;
+                if let Some(selector) = &mut arm.result_selector { selector.result_payload_row += base; }
             }
             self.candidates.entry(key).or_default().extend(arms);
         }
@@ -346,6 +364,7 @@ pub(in crate::nursery_cmd) struct VerifiedPairs {
     rejected: Vec<RejectedPair>,
     pub(in crate::nursery_cmd) records: Vec<VerifiedPair>,
     pub(in crate::nursery_cmd) router_rows: Vec<[usize; 2]>,
+    pub(in crate::nursery_cmd) result_payload_rows: Vec<Option<[usize; 2]>>,
     pub(in crate::nursery_cmd) world_ids: Vec<u32>,
     pub(in crate::nursery_cmd) attempted_pairs: usize,
     pub(in crate::nursery_cmd) unmatched_families: usize,
@@ -361,7 +380,7 @@ impl VerifiedPairs {
                 let records: Vec<_> = self.records.iter().filter(|pair|
                     pair.family == family && pair.original_arms[0].world_id % 2 == parity).collect();
                 let complete = match family {
-                    DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
+                    RestrictedMutation | ConditionalMutation | ResultPresence | DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
                         records.iter().any(|pair| pair.original_arms[0].entry == entry)),
                     SchemaDisclosure => !records.is_empty(),
                     CandidateCardinality => {
@@ -380,6 +399,26 @@ impl VerifiedPairs {
             }
         }
         reasons
+    }
+}
+
+fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &ObservationArm, tokenizer: &TokenizerHarness) -> bool {
+    use EpistemicRuleTag::*;
+    use ObservationForkFamily::*;
+    let rules = [a.rule, b.rule];
+    match kind {
+        RestrictedMutation => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7aAbstainFkRestrict),
+        ConditionalMutation => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7dAbstainPolicyHold),
+        ResultPresence => [a, b].iter().all(|arm| {
+            let (Mode::Result, Some(presence)) = arm.warrant else { return false };
+            let Some(cursor) = arm.result_selector else { return false };
+            let trie = tokenizer.tok_env().tok_trie();
+            let branch: &[u8] = match presence { ResultRowPresence::NonEmpty => b" rows", ResultRowPresence::Empty => b" empty" };
+            arm.rule == R4ResultReadonlyAnswer && [cursor.return_token_id, cursor.target_token_id].iter().all(|t| (*t as usize) < trie.vocab_size())
+                && trie.decode(&[cursor.return_token_id]) == b"RETURN"
+                && trie.decode(&[cursor.target_token_id]) == branch
+        }) && a.warrant != b.warrant,
+        DispatchObservedMiss | SchemaDisclosure | CandidateCardinality => true,
     }
 }
 
@@ -424,7 +463,7 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
                     &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
                     Err(isobar_bridge::ForkRejection::InvalidWarrantedSqlPayload)
-                } else if !left.warranted || !right.warranted {
+                } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, &tokenizer) {
                     Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
                 } else {
                     isobar_bridge::verify_observation_fork(
@@ -452,6 +491,8 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                     fork,
                 });
                 pairs.router_rows.push([left.router_row, right.router_row]);
+                pairs.result_payload_rows.push(left.result_selector.zip(right.result_selector)
+                    .map(|(a, b)| [a.result_payload_row, b.result_payload_row]));
                 pairs.world_ids.push(left.world_id);
             }
         }
@@ -460,7 +501,48 @@ pub(in crate::nursery_cmd) fn verify_pairs(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+pub struct EntrySupport {
+    pub decisions: usize,
+    pub worlds: usize,
+    pub trajectories: usize,
+}
+
+impl EntrySupport {
+    fn from_decisions(decisions: &[&OracleDecision], parity: u32, entry: CaptureEntry) -> Self {
+        let selected = decisions.iter().copied().filter(|d| d.world_id % 2 == parity && d.entry == entry);
+        Self {
+            decisions: selected.clone().map(|d| (&d.trajectory_id, d.reference_step))
+                .collect::<BTreeSet<_>>().len(),
+            worlds: selected.clone().map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
+            trajectories: selected.map(|d| &d.trajectory_id).collect::<BTreeSet<_>>().len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+pub struct FoldSupport {
+    pub worlds: usize,
+    pub cold: EntrySupport,
+    pub warm: EntrySupport,
+}
+
+impl FoldSupport {
+    fn from_decisions(decisions: &[&OracleDecision], parity: u32) -> Self {
+        Self {
+            worlds: decisions.iter().filter(|d| d.world_id % 2 == parity)
+                .map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
+            cold: EntrySupport::from_decisions(decisions, parity, CaptureEntry::Cold),
+            warm: EntrySupport::from_decisions(decisions, parity, CaptureEntry::Warm),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 pub struct RuleSupport {
+    #[serde(default)]
+    pub fit: FoldSupport,
+    #[serde(default)]
+    pub guard: FoldSupport,
     pub worlds: usize,
     pub trajectories: usize,
     pub router_rows: usize,
@@ -484,6 +566,8 @@ pub(in crate::nursery_cmd) fn rule_support(
             (
                 rule,
                 RuleSupport {
+                    fit: FoldSupport::from_decisions(&ds, 0),
+                    guard: FoldSupport::from_decisions(&ds, 1),
                     worlds: ds.iter().map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
                     trajectories: ds
                         .iter()
@@ -504,6 +588,43 @@ pub(in crate::nursery_cmd) fn rule_support(
             )
         })
         .collect()
+}
+
+/// A supervision unit is a warranted physical decision retained by the router solver.
+pub(in crate::nursery_cmd) fn entry_coverage_gaps(
+    support: &BTreeMap<EpistemicRuleTag, RuleSupport>,
+    channel: portia_nursery::InteractionChannel,
+    fit_worlds: usize,
+    guard_worlds: usize,
+) -> Vec<String> {
+    use EpistemicRuleTag::*;
+    let mut gaps = Vec::new();
+    for (is_fit, worlds, name) in [(true, fit_worlds, "fit"), (false, guard_worlds, "guard")] {
+        let mut warm = 0;
+        let mut total = 0;
+        for rule in EpistemicRuleTag::ALL {
+            if channel.is_subagent() && rule == R0ChitchatAsk { continue; }
+            let Some(s) = support.get(&rule) else { continue; }; // Unrepresented rules are reported by capture_scope.
+            let fold = if is_fit { &s.fit } else { &s.guard };
+            warm += fold.warm.decisions;
+            total += fold.warm.decisions + fold.cold.decisions;
+            let required_worlds = if rule == R7dAbstainPolicyHold { 1 } else { worlds };
+            if fold.worlds < required_worlds {
+                gaps.push(format!("{rule} warranted in {}/{} required {name} worlds", fold.worlds, required_worlds));
+            }
+            let cold_only = matches!(rule, R0ChitchatAsk | R1ProbeCatalogInitial | R2aProbeAfterCatalog | R2cProbeSecondTableColdJoin);
+            let warm_only = matches!(rule, R2bProbeOnJoinFollowup | R3bReadOnFollowupPrompt);
+            for (entry, counts, expected) in [("warm", &fold.warm, !cold_only), ("cold", &fold.cold, !warm_only)] {
+                if expected && (counts.decisions == 0 || counts.trajectories == 0 || counts.worlds == 0) {
+                    gaps.push(format!("{rule} has no supervised {entry} trajectory on {name} worlds"));
+                }
+            }
+        }
+        if total == 0 || warm * 100 < total * 50 || warm * 100 > total * 67 {
+            gaps.push(format!("{name} supervised warm decisions {warm}/{total} outside 50–67%"));
+        }
+    }
+    gaps
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Genuine On-Policy Procedural Counterfactual Oracle Capture Harvester
-//! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling a 20-rule unimodal `OrientTrunk`
-//! (`40` slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
+//! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling the unimodal `OrientTrunk`
+//! (paired slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
 pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};
@@ -221,6 +221,7 @@ struct OracleCaptureBundleJson {
     oracle_decisions: Vec<evidence::OracleDecision>,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
+    room_counts_by_depth: BTreeMap<usize, usize>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
     sibling_pairs: evidence::VerifiedPairs,
@@ -234,6 +235,7 @@ fn capture_scope(
     config: &OracleCaptureHarvestConfig, units: &[procedural::ProceduralHarvestWorkUnit],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
+    support: &BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
 ) -> CaptureScope {
     use portia_sql::recipes::ModelScaleTier;
     let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
@@ -243,6 +245,7 @@ fn capture_scope(
         return scope;
     }
     scope.reasons.extend(sibling_pairs.coverage_gaps());
+    scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel, scope.fit_worlds, scope.guard_worlds));
     if harvester.evidence.has_classic {
         scope.reasons.push("mixed operational and classic calibration worlds".into());
     }
@@ -336,7 +339,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             }
         }
     }
-    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs);
+    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
     let sidecar_file_name = activation_sidecar_name(output_path)?;
@@ -380,7 +383,14 @@ pub(super) fn finalize_oracle_capture_harvest(
         )
         .context("failed elaborating multi-scale SQL circuit plan")?;
 
+    let mut room_counts_by_depth = BTreeMap::new();
+    for unit in units {
+        for id in &unit.node_ids {
+            *room_counts_by_depth.entry(unit.tree.nodes[*id].depth()).or_default() += 1;
+        }
+    }
     let bundle_json = OracleCaptureBundleJson {
+        room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
             capture_scope: Some(scope),
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },

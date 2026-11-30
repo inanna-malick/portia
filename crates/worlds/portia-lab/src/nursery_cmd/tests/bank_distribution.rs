@@ -50,6 +50,12 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
     for rule in EpistemicRuleTag::ALL {
         if evaluation.channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk {
             assert!(!rules.contains_key(&rule));
+        } else if rule == EpistemicRuleTag::R7dAbstainPolicyHold {
+            let eligible = &rules[&rule];
+            assert!(eligible.is_subset(&worlds));
+            for parity in [0, 1] {
+                assert!(eligible.iter().any(|&seed| portia_nursery::WorldPartition::CalibrationTrain.operational_world_fold(seed) % 2 == parity));
+            }
         } else {
             assert_eq!(rules.get(&rule), Some(&worlds), "independent support for {rule:?}");
         }
