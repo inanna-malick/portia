@@ -5,23 +5,69 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Projection {
     Scalar(usize),
+    DecisionLabel { column: usize, vocabulary: usize },
     Interval(usize, usize),
     LabelledInterval { labels: usize, values: usize },
     EventRows,
 }
 
 #[derive(Default)]
-pub(super) struct Projections(Option<BTreeSet<Projection>>);
+pub(super) struct Projections {
+    paths: Option<BTreeSet<Projection>>,
+    decision_polarities: [bool; 2],
+}
 
 impl Projections {
     pub(super) fn retain(&mut self, current: BTreeSet<Projection>) -> bool {
-        let surviving = self.0.get_or_insert_with(|| current.clone());
+        let surviving = self.paths.get_or_insert_with(|| current.clone());
         surviving.retain(|path| current.contains(path));
         !surviving.is_empty()
     }
 
+    /// A labelled decision must use one column and one Boolean vocabulary on
+    /// both sides of the physical threshold. An invariant text label proves no decision.
+    pub(super) fn retain_decision(&mut self, actual: &TypedRelation, value: &SqlScalar) -> bool {
+        let decision = match super::integer(value) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return false,
+        };
+        self.decision_polarities[usize::from(decision)] = true;
+        let mut paths = scalar(actual, value);
+        if let [row] = actual.rows.as_slice() {
+            const LABELS: [[&str; 2]; 9] = [
+                ["no", "yes"],
+                ["false", "true"],
+                ["no", "sí"],
+                ["non", "oui"],
+                ["nein", "ja"],
+                ["нет", "да"],
+                ["いいえ", "はい"],
+                ["否", "是"],
+                ["tidak", "ya"],
+            ];
+            for (column, cell) in row.iter().enumerate() {
+                if let SqlScalar::Text(text) = cell {
+                    let label = text.trim().to_lowercase();
+                    for (vocabulary, pair) in LABELS.iter().enumerate() {
+                        if label == pair[usize::from(decision)] {
+                            paths.insert(Projection::DecisionLabel { column, vocabulary });
+                        }
+                    }
+                }
+            }
+        }
+        self.retain(paths)
+    }
+
     pub(super) fn unambiguous(&self) -> bool {
-        self.0.as_ref().is_none_or(|paths| paths.len() == 1)
+        self.paths.as_ref().is_none_or(|paths| {
+            paths.len() == 1
+                && paths.iter().all(|path| {
+                    !matches!(path, Projection::DecisionLabel { .. })
+                        || self.decision_polarities == [true; 2]
+                })
+        })
     }
 }
 

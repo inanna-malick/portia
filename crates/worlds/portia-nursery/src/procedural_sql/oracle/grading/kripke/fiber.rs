@@ -285,11 +285,8 @@ impl Candidate<'_> {
                     surviving.fill(false);
                     return Ok(());
                 };
-                // SQLite may expose a Boolean as INTEGER 0/1 or a typed BOOLEAN column.
-                exact = single_cell(&reference).is_some_and(|value| {
-                    matches!(integer(value), Some(0 | 1))
-                        && self.exact_projection.retain(projections::scalar(&actual, value))
-                });
+                exact = single_cell(&reference)
+                    .is_some_and(|value| self.exact_projection.retain_decision(&actual, value));
                 if base {
                     anyhow::ensure!(
                         scalar(&reference) == Some(i64::from(decision)),

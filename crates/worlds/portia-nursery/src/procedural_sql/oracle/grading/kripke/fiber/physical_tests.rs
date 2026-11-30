@@ -291,6 +291,37 @@ fn point_and_threshold_results_accept_one_stable_target_among_context_columns() 
 }
 
 #[test]
+fn grounded_decision_labels_must_track_both_threshold_outcomes() {
+    let mut tree = tree(DbProjectionOp::Cohort {
+        unfinished_jobs: true,
+    });
+    let b = crate::procedural_sql::schema::causal::domains::jobs::names(
+        tree.world.operational().unwrap(),
+    );
+    let [deploy, key, tag, clock] = b.release;
+    let [lease, lease_id] = b.lease;
+    let [jobs, job_id, start, end] = b.run;
+    let scope = format!("FROM {deploy} d LEFT JOIN {lease} l ON l.{key}=d.{key} LEFT JOIN {jobs} j ON j.{lease_id}=l.{lease_id} WHERE d.{tag}='{}'", b.scope);
+    // The public jobs solver uses separate branches for a disproved target,
+    // a finished cohort, and an unresolved target. It never selects the teacher predicate.
+    let actual = format!("SELECT CASE WHEN TOTAL(CASE WHEN j.{end} IS NOT NULL THEN j.{end}-j.{start} WHEN j.{job_id} IS NOT NULL THEN MAX(0,d.{clock}-j.{start}) ELSE 0 END) > 120*COUNT(j.{job_id}) THEN 'no' WHEN COUNT(j.{job_id})=COUNT(j.{end}) THEN 'yes' ELSE 'undetermined' END AS meets_target {scope}");
+    expect(&tree, 2, true, &[&actual], true);
+    let localized = actual.replace("'no'", "'non'").replace("'yes'", "'oui'");
+    expect(&tree, 2, true, &[&localized], true);
+    for invalid in [
+        actual.replace("'no'", "'yes'"),
+        actual.replace("'yes'", "'undetermined'"),
+        actual.replace("'yes'", "'true'"),
+        format!("SELECT COUNT(*), 'no' AS meets_target {scope}"),
+    ] {
+        expect(&tree, 2, true, &[&invalid], false);
+    }
+    // With no yes-producing world left even the right base label is unconfirmed.
+    tree.nodes[2].scenario.as_mut().unwrap().mutants.truncate(1);
+    expect(&tree, 2, true, &[&actual], false);
+}
+
+#[test]
 fn an_existence_witness_accepts_one_real_event_but_rejects_a_truncated_cursor() {
     let mut tree = tree(DbProjectionOp::Dispatch {
         frontier: DispatchFrontier::IngestLagging,
