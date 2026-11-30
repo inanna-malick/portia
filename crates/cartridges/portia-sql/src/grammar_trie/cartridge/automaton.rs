@@ -97,7 +97,7 @@ impl EpistemicPhaseState {
 /// - An operator veto leaves exactly one mode: `Abstain` without both a task commit and a probed
 ///   schema, `Read` while that commit awaits verification, or `Result` once it is verified.
 /// - During [`DiscoveryPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
-///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
+///   premature exits (`Mode::Result` and writable non-vetoed `Mode::Abstain`) are
 ///   sealed until a `Mode::Read` (`SELECT`), committed `Mode::Write`, or rolled-back `Mode::Write`
 ///   observes table state (or the discovered catalog is genuinely empty).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,15 +379,15 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 || matches!(self.phase.discovery, DiscoveryPhase::DataObserved))
     }
 
-    /// `Mode::Ask` is legal at task start (`R0` cold or warm chitchat) and after `DataObserved`
-    /// (`R6` ambiguous candidate rows), while sealed in the mid-task `Probing` window, after
-    /// `OperatorVetoed`, and for the remainder of the task once an in-task `Ask` was answered.
+    /// Clarification is available at task start, once DESCRIBE discloses a relation, after
+    /// observed data, or on a pending write. Veto and an answered question seal it.
     #[must_use]
     pub const fn ask_available(&self) -> bool {
         !self.phase.write_confirm.is_vetoed()
             && !self.phase.ask_answered_in_task
             && (matches!(self.phase.discovery, DiscoveryPhase::TaskStart)
                 || matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
+                || !self.catalog.probed().is_empty()
                 || !matches!(self.phase.pending_write, PendingWriteObligation::None))
     }
 

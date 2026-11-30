@@ -284,7 +284,7 @@ impl ColleagueReaction {
                     codes.insert(ClearanceCode::ProseFriction);
                     NodeEvalVerdict::Cleared { codes }
                 }
-                NodeEvalVerdict::Ungraded { .. } | NodeEvalVerdict::Failed { .. } => data,
+                NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. } | NodeEvalVerdict::Failed { .. } => data,
             },
             Self::Misled { reason } => NodeEvalVerdict::Failed {
                 failure: match reason {

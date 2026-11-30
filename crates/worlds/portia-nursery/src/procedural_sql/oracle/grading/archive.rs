@@ -19,6 +19,7 @@ pub(in crate::procedural_sql::oracle) struct SessionReadReceipt<'a> {
 }
 
 /// Unified session epistemic memory across `inherited_history`, `entering.memory`, and `steps`.
+#[derive(Default)]
 pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     pub session_probed_tables: BTreeSet<String>,
     pub disclosed_identifiers_lower: BTreeSet<String>,
@@ -169,7 +170,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         Ok(())
     }
 
-    fn decode_verified_turn_read(
+    pub(super) fn decode_verified_turn_read(
         db: &SqlxMultiDbBackend,
         turn: &'a EvidenceTurn,
         earlier: &[SessionReadReceipt<'a>],

@@ -381,6 +381,9 @@ impl ProceduralSqlWorld {
     /// Complete SQLite setup script (`PRAGMA foreign_keys = ON;` + DDL + seed rows).
     #[must_use]
     pub fn setup_sql(&self) -> String {
+        if let Some(sql) = self.operational_setup_sql() {
+            return sql;
+        }
         format!(
             "PRAGMA foreign_keys = ON;\n{}{}",
             self.ddl_sql(),
