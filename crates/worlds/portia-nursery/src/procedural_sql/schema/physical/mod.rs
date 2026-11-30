@@ -161,7 +161,7 @@ impl OperationalSqlWorld {
     /// episode slots and question wording are deliberately absent from this witness.
     pub fn calibration_baseline_sql(&self) -> (String, String) {
         let mut baseline = self.clone();
-        baseline.state.projection = self.state.projection.fold_baseline();
+        baseline.state = self.state.calibration_baseline();
         let (ddl, seeds, _) = baseline.projection_sql();
         (ddl, seeds)
     }
