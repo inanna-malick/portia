@@ -38,8 +38,11 @@ fn same_span_role(left: &EpisodeWireSpan, right: &EpisodeWireSpan) -> bool {
         ) => a == b && p == q,
         (a, b) => a == b,
     };
-    same_kind
-        && left.pen == right.pen
+    same_kind && same_pen_and_banks(left, right)
+}
+
+fn same_pen_and_banks(left: &EpisodeWireSpan, right: &EpisodeWireSpan) -> bool {
+    left.pen == right.pen
         && left.requested_bank == right.requested_bank
         && left.resolved_bank == right.resolved_bank
         && left.producer_bank == right.producer_bank

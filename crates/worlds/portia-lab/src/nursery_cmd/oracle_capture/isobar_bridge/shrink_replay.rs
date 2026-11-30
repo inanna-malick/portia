@@ -8,7 +8,7 @@ use super::super::{
     HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
-use super::{same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
+use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
@@ -99,10 +99,15 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
                 .zip(&regenerated.history_spans)
                 .all(|(a, b)| span_matches(a, b));
     }
+    // Removing a physically absent table's DESCRIBE shifts later prompts' absolute
+    // turn indexes. Preserve every prompt segment, mount, token and byte in order.
     prompts(&original.history_spans).count() == prompts(&regenerated.history_spans).count()
-        && prompts(&original.history_spans)
-            .zip(prompts(&regenerated.history_spans))
-            .all(|(a, b)| span_matches(a, b))
+        && prompts(&original.history_spans).zip(prompts(&regenerated.history_spans)).all(|(a, b)| {
+            matches!((&a.kind, &b.kind),
+                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
+                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after }) if left == right && after <= before)
+                && same_pen_and_banks(a, b) && a.text == b.text && a.token_ids == b.token_ids
+        })
 }
 
 fn model_failure(arm: &ObservationArm) -> bool {
