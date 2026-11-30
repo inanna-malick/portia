@@ -171,7 +171,10 @@ pub(super) fn observed(
             if let Some(mutation) = mutation {
                 sqlx::raw_sql(&mutation.sql).execute(&mut *sp).await?;
             }
-            let expected = target.rows(&mut sp).await?;
+            let Ok(expected) = target.rows(&mut sp).await else {
+                // A bounded original page may expand beyond the physical replay budget.
+                return Ok(false);
+            };
             let original = &expected_worlds[world];
             if !physically_equal(&project(&expected, &visible), original, false) {
                 return Ok(false);
@@ -264,5 +267,23 @@ mod tests {
             query_sqlite_relation(&db, endpoints).unwrap().rows
         );
         assert!(!prove(&peer_env, hooks));
+
+        // Both workspaces now expose the same environment bag on every mutant. The
+        // visible attributes have identical values and origins but different row keys.
+        let environments = endpoints.replace(
+            "e.endpoint_key, e.environment, e.enabled, e.failure_streak",
+            "e.environment",
+        );
+        let peer_environments =
+            environments.replace("Goldcombe Research", "Peer Goldcombe Research");
+        let requested = "SELECT environment FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldcombe Research')";
+        assert_eq!(
+            query_sqlite_relation(&db, &environments).unwrap().rows,
+            query_sqlite_relation(&db, &peer_environments).unwrap().rows
+        );
+        assert!(prove(&environments, requested));
+        assert!(!prove(&peer_environments, requested));
+        let only_prod = format!("{requested} AND environment='production'");
+        assert!(!prove(&format!("{environments} LIMIT 1"), &only_prod));
     }
 }
