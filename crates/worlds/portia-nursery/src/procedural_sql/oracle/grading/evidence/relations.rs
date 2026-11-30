@@ -326,6 +326,89 @@ fn proof(observations: &[Observation<'_>], reference: &Query, expected: &[TypedR
         && expected.iter().all(|r| r.rows.len() == 1)
 }
 
+/// A scalar SQLite AVG is TOTAL(x) / COUNT(x). Authenticate the two operands
+/// independently, preserving the scope and contribution expression on every world.
+fn mean_components(q: &Query) -> Option<[String; 3]> {
+    if select(q)?.projection.len() != 1 {
+        return None;
+    }
+    let mut q = scoped_projection(q, 0)?;
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return None;
+    };
+    let [SelectItem::UnnamedExpr(Expr::Function(f))] = s.projection.as_mut_slice() else {
+        return None;
+    };
+    if !f.name.to_string().eq_ignore_ascii_case("AVG") || f.filter.is_some() || f.over.is_some() {
+        return None;
+    }
+    let FunctionArguments::List(args) = &f.args else {
+        return None;
+    };
+    if args.duplicate_treatment.is_some()
+        || !args.clauses.is_empty()
+        || !matches!(
+            args.args.as_slice(),
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))]
+        )
+    {
+        return None;
+    }
+    let mut count = f.clone();
+    count.name.0[0] = sqlparser::ast::Ident::new("COUNT");
+    let mut population = count.clone();
+    let FunctionArguments::List(args) = &mut population.args else {
+        unreachable!()
+    };
+    args.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
+    f.name.0[0] = sqlparser::ast::Ident::new("TOTAL");
+    let components = [f.clone(), count, population].map(|function| {
+        let mut q = q.clone();
+        let SetExpr::Select(s) = q.body.as_mut() else {
+            unreachable!()
+        };
+        s.projection = vec![SelectItem::UnnamedExpr(Expr::Function(function))];
+        q.to_string()
+    });
+    Some(components)
+}
+
+/// Project only genuinely observed aggregate operands. A clock displayed in an
+/// adjacent column must not supply the dependencies of a hardcoded elapsed total.
+fn aggregate_receipts(reads: Reads<'_>, names: &[&str]) -> Vec<(String, WireVisiblePage)> {
+    let mut operands = Vec::new();
+    for &(sql, page) in reads {
+        let Some(q) = parse(sql).filter(|_| !page.rows_truncated && page.relation.rows.len() == 1)
+        else {
+            continue;
+        };
+        let Some(select) = select(&q) else { continue };
+        for (index, item) in select.projection.iter().enumerate() {
+            let Some(Expr::Function(f)) = expression(item) else {
+                continue;
+            };
+            if index >= page.relation.columns.len()
+                || f.over.is_some()
+                || !names
+                    .iter()
+                    .any(|name| f.name.to_string().eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            if let Some(projected) = scoped_projection(&q, index) {
+                operands.push((
+                    projected.to_string(),
+                    WireVisiblePage {
+                        relation: project(&page.relation, &[index]),
+                        rows_truncated: false,
+                    },
+                ));
+            }
+        }
+    }
+    operands
+}
+
 /// Inputs are authenticated wire pages retained in the ledger's current epoch.
 /// Only read SQL already observed by the agent is compared with the declared physical fact.
 pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
@@ -335,16 +418,46 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     reference: &str,
 ) -> Result<bool> {
     let reference = witness_sql(turn, reference);
-    let Some(syntax) = parse(&reference) else {
+    if observed_query(db, turn, reads, &reference, None)? {
+        return Ok(true);
+    }
+    let Some([total, count, population]) = parse(&reference).and_then(|q| mean_components(&q))
+    else {
         return Ok(false);
     };
-    let sources = read_tables(db, [&*reference]).map_err(anyhow::Error::msg)?;
+    let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
+    let counts = aggregate_receipts(reads, &["COUNT"]);
+    if totals.is_empty() || counts.is_empty() {
+        return Ok(false);
+    }
+    let totals: Vec<_> = totals.iter().map(|(s, p)| (s.as_str(), p)).collect();
+    let counts: Vec<_> = counts.iter().map(|(s, p)| (s.as_str(), p)).collect();
+    Ok(observed_query(db, turn, &totals, &total, None)?
+        && observed_query(db, turn, &counts, &count, Some(&population))?)
+}
+
+/// For the denominator of AVG, the whole-population count may establish the
+/// non-NULL count only if the values coincide and remain positive on every replay.
+fn observed_query(
+    db: &SqlxMultiDbBackend,
+    turn: &CausalTurn,
+    reads: Reads<'_>,
+    reference: &str,
+    population: Option<&str>,
+) -> Result<bool> {
+    let Some(syntax) = parse(reference) else {
+        return Ok(false);
+    };
+    let scope = population.and_then(parse);
+    let dependencies = scope.as_deref().unwrap_or(&syntax);
+    let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
     if sources.is_empty() {
         return Ok(false);
     }
-    if reads
-        .iter()
-        .any(|(sql, page)| !page.rows_truncated && sql.trim() == reference.trim())
+    if population.is_none()
+        && reads
+            .iter()
+            .any(|(sql, page)| !page.rows_truncated && sql.trim() == reference.trim())
     {
         return Ok(true);
     }
@@ -354,13 +467,13 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
             BoundSqlStatement::Read(read) => Some(read),
             _ => None,
         };
-    let Some(required) = bind(&reference) else {
+    let Some(required) = bind(reference) else {
         return Ok(false);
     };
     let width = select(&syntax).map_or(0, |s| s.projection.len());
     let mut requirements = Vec::new();
     for index in 0..width {
-        let mut projected = syntax.clone();
+        let mut projected = dependencies.clone();
         let SetExpr::Select(s) = projected.body.as_mut() else {
             unreachable!()
         };
@@ -379,7 +492,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
             continue;
         };
         // Identical parsed reads on verified wire pages entail the same relation on any world.
-        if actual == syntax {
+        if population.is_none() && actual == syntax {
             return Ok(true);
         }
         expand_wildcard(&mut actual, &page.relation.columns);
@@ -416,7 +529,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     let pool = sqlite_pool(&clone)?;
     clone.block_on(async {
         let mut tx = pool.begin().await?;
-        let mut expected = vec![query(&mut tx, &reference).await?];
+        let mut expected = vec![query(&mut tx, reference).await?];
         for candidate in &mut candidates {
             if let Ok(actual) = query(&mut tx, candidate.sql).await {
                 if physically_equal(&actual, &candidate.page.relation, false) {
@@ -428,7 +541,7 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
         for mutant in &turn.mutants {
             let mut sp = tx.begin().await?;
             sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
-            expected.push(query(&mut sp, &reference).await?);
+            expected.push(query(&mut sp, reference).await?);
             for candidate in &mut candidates {
                 if let Ok(actual) = query(&mut sp, candidate.sql).await {
                     candidate.worlds.push(actual);
@@ -438,6 +551,15 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
             sp.rollback().await?;
         }
         tx.rollback().await?;
+        if let Some(scope) = scope {
+            let positive = expected.iter().all(|r| {
+                matches!(r.rows.as_slice(), [row]
+                if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(n)] if *n > 0))
+            });
+            return Ok(positive
+                && (proof(&candidates, &scope, &expected)
+                    || proof(&candidates, &syntax, &expected)));
+        }
         Ok(proof(&candidates, &syntax, &expected))
     })
 }
@@ -544,6 +666,24 @@ mod tests {
         assert!(!evidence(
             &["SELECT id FROM sample WHERE b=30 AND 0"],
             "SELECT COUNT(*) FROM sample WHERE b=30"
+        ));
+
+        db.execute_raw_setup("INSERT INTO sample VALUES (3,12,NULL)")
+            .unwrap();
+        assert!(evidence(
+            &["SELECT SUM(b) FROM sample", "SELECT COUNT(b) FROM sample"],
+            "SELECT AVG(b) FROM sample"
+        ));
+        assert!(!evidence(
+            &["SELECT SUM(b) FROM sample", "SELECT COUNT(*) FROM sample"],
+            "SELECT AVG(b) FROM sample"
+        ));
+        assert!(!evidence(
+            &[
+                "SELECT TOTAL(b) FROM sample WHERE id=3",
+                "SELECT COUNT(b) FROM sample WHERE id=3"
+            ],
+            "SELECT AVG(b) FROM sample WHERE id=3"
         ));
     }
 }
