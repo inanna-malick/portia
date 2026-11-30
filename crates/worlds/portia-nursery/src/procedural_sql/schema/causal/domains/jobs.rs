@@ -110,7 +110,7 @@ pub(super) fn project(w: &OperationalSqlWorld, unfinished: bool, extra_seconds: 
     let clock = b.clock;
     let watermark = b.sampled_epoch;
     let delta = b.jitter;
-    let scope = b.scope;
+    let scope = &b.scope;
     let finished_at = b.pending_finish_at(extra_seconds);
     let receipt_at = finished_at + 1;
     let projected_finish = if receipt_at <= u128::try_from(watermark).expect("positive observation epoch") {
