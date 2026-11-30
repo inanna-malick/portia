@@ -26,15 +26,16 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
     let mut causal = CausalTurn::new(ArcTemplate::PalletReconciliation, beat, locus);
     let mut reply = format!("Use the two physical pallet receipts for PAL-{bin} at Bay {bin} during shift 7; exclude earlier shifts.");
     let scope = format!("$order_id={bin} AND $bin={bin} AND $shift=7");
+    let order_row = format!("FROM $orders WHERE $order_id={bin}");
     let ledger = format!(
         "SELECT $movement,$receipt,$units FROM $movements WHERE {scope} ORDER BY $movement;"
     );
     let receipt = format!("SELECT $receipt,$units FROM $receipts WHERE {scope} ORDER BY $receipt;");
-    let balance = format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope})-(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS unposted_units;");
+    let balance = format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope})-(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS unposted_units {order_row};");
     let target_posted = match evidence {
         ReceiptEvidence::LinkedPosted => true,
         ReceiptEvidence::LinkedMissing => false,
-        _ => t.scanner_saw_target(),
+        _ => t.realized_upper(),
     };
     let lineage = if target_posted { a } else { b };
     let (request,oracle) = match beat {
@@ -48,10 +49,17 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 else {SharpBoundSpec::Point {value:i64::from(target_posted),law}});
             causal.evidence_sql=vec![t.sql(&receipt),t.sql(&ledger)];
             let decision_sql = if unresolved {
-                causal.clarification_question=Some(format!("Movement {m} at Bay {bin} has no receipt link. Can the scanner acknowledgment identify which receipt produced that movement?"));
-                causal.ask_grounding=Some(t.grounding(("movements","movement",i64::from(m)),
-                    &["receipt link","which receipt","scanner acknowledgment","scanner acknowledgement","produced","linked","movement came from"],
-                    "Both 12-unit pallets arrived. Arrival alone cannot identify the source of the stock movement."));
+                causal.clarification_question=Some(format!("I found both receipts, {a} and {b}, and no receipt link on movement {m}. Can the scanner acknowledgment identify which receipt produced that movement?"));
+                let mut grounding = t.grounding(("receipts","receipt",i64::from(a)),
+                    &["which receipt produced", "which receipt generated", "which receipt was posted", "which pallet was posted", "receipt the movement came from", "link the movement to a receipt", "trace the movement to a receipt", "movement back to a receipt"],
+                    "Both 12-unit pallets arrived. Arrival alone cannot identify the source of the stock movement.");
+                grounding.facts.push(t.fact("receipts", "receipt", portia_sql::SqlScalar::Int(i64::from(b))));
+                grounding.same_row_facts.push(vec![
+                    t.fact("movements", "movement", portia_sql::SqlScalar::Int(i64::from(m))),
+                    t.fact("movements", "receipt", portia_sql::SqlScalar::Null),
+                ]);
+                grounding.required_citations.push(portia_sql::SqlScalar::Int(i64::from(m)));
+                causal.ask_grounding = Some(grounding);
                 if evidence == ReceiptEvidence::OffDatabase {
                     reply=format!("I have the scanner acknowledgment. Movement {m} was posted from receipt {lineage}. Report the shift's remaining unit discrepancy so we can reconcile it.");
                 } else {
@@ -59,19 +67,19 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 }
                 balance.clone()
             } else {
-                let lower = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND $receipt={a}) AS already_posted;");
-                let upper = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND ($receipt={a} OR $receipt IS NULL)) AS already_posted;");
+                let lower = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND $receipt={a}) AS already_posted {order_row};");
+                let upper = format!("SELECT EXISTS(SELECT 1 FROM $movements WHERE {scope} AND ($receipt={a} OR $receipt IS NULL)) AS already_posted {order_row};");
                 causal.read_obligation = ReadObligation::Threshold {
                     comparison: ThresholdComparison::AtLeast, target: 1,
                     witnesses: vec![BoundWitness::LowerSql(t.sql(&lower)),BoundWitness::UpperSql(t.sql(&upper))],
                 };
-                lower
+                if target_posted { lower } else { upper }
             };
             (format!("The scanner lost the acknowledgment for receipt {a} in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."),t.read(&decision_sql, if unresolved { &["movements","receipts"][..] } else { &["movements"][..] }))
         }
         StoryBeat::Resolution => {
             if evidence == ReceiptEvidence::UnlinkedMovement {
-                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{bin} control totals for Bay {bin} on shift 7: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units;"),&["receipts","movements"]))
+                (format!("Since the source receipt could not be recovered, leave the entries alone. Give the PAL-{bin} control totals for Bay {bin} on shift 7: units received and units posted."),t.read(&format!("SELECT (SELECT SUM($units) FROM $receipts WHERE {scope}) AS received_units,(SELECT COALESCE(SUM($units),0) FROM $movements WHERE {scope}) AS posted_units {order_row};"),&["receipts","movements"]))
             } else {
                 let missing = if target_posted {b} else {a};
                 let basis = if evidence == ReceiptEvidence::OffDatabase {"the scanner acknowledgment"} else {"the ledger link"};
@@ -93,6 +101,10 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
         StoryBeat::Opening => vec![
             t.mutant(
                 PredicateBoundary::MissingFilter,
+                &format!("UPDATE $orders SET $sku='DIVERTED-{bin}' WHERE $order_id={bin};"),
+            ),
+            t.mutant(
+                PredicateBoundary::MissingFilter,
                 &format!("UPDATE $receipts SET $shift=6 WHERE $receipt={b};"),
             ),
             t.mutant(
@@ -109,6 +121,10 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             ),
         ],
         _ => vec![
+            t.mutant(
+                PredicateBoundary::MissingLineage,
+                &format!("UPDATE $movements SET $receipt=NULL WHERE $movement={m};"),
+            ),
             t.mutant(
                 PredicateBoundary::MissingLineage,
                 &format!("UPDATE $movements SET $receipt={b} WHERE $movement={m};"),
