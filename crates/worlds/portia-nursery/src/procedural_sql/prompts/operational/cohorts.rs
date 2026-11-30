@@ -122,7 +122,7 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc:
             Some(match beat {
                 StoryBeat::Opening if ipc => format!("For {batch} {scope}, report the completed {noun} count and their mean runtime in seconds."),
                 StoryBeat::Complication if ipc => format!("Determine eventual mean runtime in seconds over every launch in the {batch}, including unfinished launches."),
-                StoryBeat::Resolution if ipc => format!("Evaluate the entire {batch} against the 120-second mean runtime target."),
+                StoryBeat::Resolution if ipc => format!("Assess whether the entire {batch} meets the mean runtime target of 120 seconds."),
                 StoryBeat::Opening => format!("Looking at {batch} {scope}, how many {noun}s are finished? I'd like the mean runtime in seconds for those finished ones."),
                 StoryBeat::Complication => format!("And if we include every launch in the {batch}, even the ones still in progress, what does the eventual average runtime come to in seconds?"),
                 StoryBeat::Resolution => format!("Our target is a mean of 120 seconds. Does the entire {batch} come in at or below that?"),
