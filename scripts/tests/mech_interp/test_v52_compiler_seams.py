@@ -521,6 +521,35 @@ class CompilerSeams(unittest.TestCase):
                 with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
                     _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
 
+    def test_perturbing_only_guard_world_changes_margins_and_preserves_every_fitted_bank(self):
+        from tests.mech_interp.test_postthink_and_9b_compiler import _build_postthink_9b_capture_bundle
+
+        meta, tensors = _build_postthink_9b_capture_bundle()
+        guard = torch.tensor(meta["row_trajectory_ids"]) == 1
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.json"
+            sidecar = capture.with_suffix(".safetensors")
+
+            def compile_fold(rows):
+                save_file(rows, sidecar)
+                digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+                meta["sidecar_bytes_sha256"] = digest
+                meta["lowered_circuit_plan"]["activations_safetensors_sha256"] = digest
+                meta["activations_safetensors"] = sidecar.name
+                capture.write_text(json.dumps(meta))
+                return compile_fisher_cartridge_from_captures(capture, fit_trajs={0}, guard_trajs={1})
+
+            original = compile_fold(tensors)
+            altered = {key: value.clone() for key, value in tensors.items()}
+            for key, value in altered.items():
+                if key.startswith(("activations.", "residuals.")):
+                    value[guard] *= -2
+            perturbed = compile_fold(altered)
+        self.assertIn("ModePayload:Result", original["manifest"]["banks"])
+        self.assertIn("23", original["manifest"]["banks"]["OrientTrunk"])
+        self.assertEqual(original["manifest"]["banks"], perturbed["manifest"]["banks"])
+        self.assertNotEqual(original["diagnostics"], perturbed["diagnostics"])
+
     def test_auxiliary_whitening_uses_only_eligible_fit_pairs_at_its_layer(self):
         from mech_interp.fisher_compiler.ribbon import _auxiliary_pair_gram
 
