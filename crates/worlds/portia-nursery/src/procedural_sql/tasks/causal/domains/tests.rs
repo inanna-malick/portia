@@ -291,6 +291,71 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
 }
 
 #[test]
+fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_driver() -> anyhow::Result<()> {
+    use portia_core::Mode;
+    let mut consent_counts = [0; 3];
+    let mut retirement_holds = 0;
+    let mut closed_periods = 0;
+    let mut exposures = std::collections::BTreeSet::new();
+    for replicate in 0..12 {
+        for family in [ArcTemplate::RollupCleanup, ArcTemplate::GovernedRemediation] {
+            let family_index = ArcTemplate::REPORTED.iter().position(|arc| *arc == family).unwrap();
+            let tree = tree::BranchTreeConfig {
+                episode_index: replicate * ArcTemplate::REPORTED.len() + family_index,
+                ..Default::default()
+            }.materialize();
+            assert_eq!(tree.nodes.len(), 3);
+            for node in &tree.nodes {
+                let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
+                let verdict = |steps: &[EvidenceTurn]| evaluate_node_submission(&tree.world, node,
+                    NodeSubmission::TurnTrace {
+                        inherited_history: &replay.inherited_history,
+                        steps: TraceSteps::Recorded(steps), pre_sqlite_path: None, post_sqlite_path: None,
+                    });
+                let grade = verdict(&replay.observed_steps);
+                assert!(grade.is_perfect(), "{family:?} world {replicate}, node {}: {grade:?}", node.node_id());
+                if family == ArcTemplate::GovernedRemediation && node.depth() == 1 {
+                    consent_counts[match node.operator_policy {
+                        WriteApprovalPolicy::Approve => 0,
+                        WriteApprovalPolicy::Revise { .. } => 1,
+                        WriteApprovalPolicy::Veto => 2,
+                    }] += 1;
+                }
+                if let NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } = &node.oracle {
+                    assert_eq!(node.depth(), 2);
+                    assert!(matches!(prohibition, HoldBasis::StorageConstraint { .. }));
+                    let db = open_node_pre_state_backend(&tree.world, node)?;
+                    let rows = query_sqlite_relation(&db, evidence_sql)?.rows;
+                    assert_eq!(rows.len(), 1);
+                    if family == ArcTemplate::RollupCleanup {
+                        closed_periods += 1;
+                        assert_eq!(rows[0][2], portia_sql::SqlScalar::Text("2026-11-02".into()));
+                    } else {
+                        retirement_holds += 1;
+                        assert!(matches!(rows[0].as_slice(), [portia_sql::SqlScalar::Int(_),portia_sql::SqlScalar::Int(cents)] if *cents>0));
+                        exposures.insert(rows[0][1].clone());
+                    }
+                    assert_eq!(replay.observed_steps.last().unwrap().action.mode(), Mode::Abstain);
+                    assert!(replay.observed_steps.iter().all(|e| e.action.mode() != Mode::Write));
+                    assert_eq!(node.transition.entering.committed_dml_history, node.transition.exiting.committed_dml_history);
+                    let short = &replay.observed_steps[replay.observed_steps.len()-1..];
+                    // An inherited witness can be reused after a genuine unbroken turn. A bare
+                    // assertion with all current and inherited evidence removed cannot pass.
+                    let empty_evidence = evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace {
+                        inherited_history: &[], steps: TraceSteps::Recorded(short), pre_sqlite_path:None, post_sqlite_path:None,
+                    });
+                    assert!(!empty_evidence.is_perfect());
+                }
+            }
+        }
+    }
+    assert_eq!(consent_counts, [3,3,6]);
+    assert_eq!((retirement_holds, closed_periods), (6,4));
+    assert!(exposures.len() > 1);
+    Ok(())
+}
+
+#[test]
 fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_executable() {
     for partition in WorldPartition::ALL {
         for twin in [false, true] {
