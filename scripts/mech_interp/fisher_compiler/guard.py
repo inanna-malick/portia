@@ -200,12 +200,23 @@ def verify_deployed_bf16_bank_guard(
             if neg_indices_by_bank and bank_name in neg_indices_by_bank and (indexed_layers is None or l_str in indexed_layers):
                 neg_idx = [int(i) for i in neg_indices_by_bank[bank_name] if 0 <= int(i) < int(X_layer.shape[0])]
                 if neg_idx:
-                    negative_batches['neg_rows'] = X_layer[neg_idx]
-            synthetic_negatives = tensors.get(f'negative_rows.{bank_name}.{l_str}')
+                    negative_batches['neg_rows'] = X_layer[neg_idx], entries
+            prefix = f'negative_rows.{bank_name}.{l_str}'
+            synthetic_negatives = tensors.get(prefix)
             if synthetic_negatives is not None:
-                negative_batches['synthetic_neg_rows'] = synthetic_negatives
-            for source, negatives in negative_batches.items():
-                neg_stats = _pkg.evaluate_slot_entries_on_rows(negatives, entries)
+                negative_batches['synthetic_neg_rows'] = synthetic_negatives, entries
+            scoped_rows = {key[len(prefix) + 1:]: value for key, value in tensors.items() if key.startswith(prefix + '.')}
+            if ceiling is not None and not permanent_static:
+                missing = {entry['guard_organ'] for entry in entries if 'guard_organ' in entry} - scoped_rows.keys()
+                if missing:
+                    raise ValueError(f'{context}: missing scoped negative rows for {sorted(missing)}')
+            for organ, negatives in scoped_rows.items():
+                organ_entries = [entry for entry in entries if entry.get('guard_organ') == organ]
+                if not organ_entries or not len(negatives):
+                    raise ValueError(f'{context}: missing entries or negative rows for {organ}')
+                negative_batches[organ] = negatives, organ_entries
+            for source, (negatives, checked_entries) in negative_batches.items():
+                neg_stats = _pkg.evaluate_slot_entries_on_rows(negatives, checked_entries)
                 check_stats(neg_stats, context)
                 cell[source] = neg_stats
                 cell['negative_rows_checked'] += int(neg_stats['count'])

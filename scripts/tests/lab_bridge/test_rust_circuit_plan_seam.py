@@ -208,7 +208,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 bank_name="ModePayload:Result", obligation_id="payload_result_field_198"
             )
             path.write_text(json.dumps(bundle))
-            with self.assertRaisesRegex(ValueError, "cannot contain weight slots"):
+            with self.assertRaisesRegex(ValueError, "payload_result_field_198.*cannot contain weight slots.*recapture"):
                 compile_fisher_cartridge_from_captures(path)
 
     def test_guard_capture_mutation_cannot_change_fitted_banks(self):

@@ -13,7 +13,6 @@ verified `CalibrationTrain` `.safetensors` capture bundle, executing all four v6
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 from pathlib import Path
@@ -348,49 +347,32 @@ def fuse_v6_manifest_two_tier(
     width_scale = max(1.0, (float(first_act.shape[1]) / 1024.0) ** 0.5)
     leak_tol = 0.04 * width_scale
     bisim_tol = 0.10 * width_scale
-    cap_manifest = copy.deepcopy(manifest)
-    supp_banks: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for b_name, l_map in list(cap_manifest.get("banks", {}).items()):
-        keep_l, extra_l = {}, {}
-        for l_str, ents in l_map.items():
-            (keep_l if l_str in cap_layers else extra_l)[l_str] = ents
-        if keep_l:
-            cap_manifest["banks"][b_name] = keep_l
-        else:
-            del cap_manifest["banks"][b_name]
-        if extra_l:
-            supp_banks[b_name] = extra_l
-
-    main_rec = fuse_banks_into_static_manifest(
-        cap_manifest, tensors, row_banks, bisimulation_tol_bf16=bisim_tol, max_cross_bank_leak_f32=leak_tol
-    )
-    static_manifest = copy.deepcopy(main_rec.static_manifest)
-    max_slots = int(main_rec.total_static_slots)
-    total_cols = int(main_rec.total_static_columns)
-    max_leak = float(main_rec.max_cross_bank_leak_l2_f32)
-    max_bisim = float(main_rec.max_bisimulation_error_l2_bf16)
-
+    permanent = manifest.get('permanent_static') or {}
+    slot_layers = set(permanent).union(*(layers.keys() for layers in manifest['banks'].values()))
+    tiers = [(slot_layers & cap_layers, tensors, row_banks)] if slot_layers & cap_layers else []
     guard_tensors = dict(tensors)
-    if supp_banks:
-        supp_layers = sorted({l_s for lm in supp_banks.values() for l_s in lm}, key=int)
-        for l_s in supp_layers:
-            if not extra_layer_rows or l_s not in extra_layer_rows:
-                raise ValueError(f'Missing supplemental fusion rows for layer {l_s}')
-            l_banks, l_act = extra_layer_rows[l_s]
-            guard_tensors[f'activations.{l_s}'] = l_act
-            sub_m = {
-                "base_intermediate_size": manifest["base_intermediate_size"],
-                "banks": {b: {l_s: lm[l_s]} for b, lm in supp_banks.items() if l_s in lm},
-            }
-            sub_rec = fuse_banks_into_static_manifest(
-                sub_m, {f"activations.{l_s}": l_act}, l_banks,
-                bisimulation_tol_bf16=bisim_tol, max_cross_bank_leak_f32=leak_tol,
-            )
-            static_manifest["permanent_static"][l_s] = sub_rec.static_manifest["permanent_static"][l_s]
-            max_slots = max(max_slots, int(sub_rec.total_static_slots))
-            total_cols += int(sub_rec.total_static_columns)
-            max_leak = max(max_leak, float(sub_rec.max_cross_bank_leak_l2_f32))
-            max_bisim = max(max_bisim, float(sub_rec.max_bisimulation_error_l2_bf16))
+    for layer in sorted(slot_layers - cap_layers, key=int):
+        if not extra_layer_rows or layer not in extra_layer_rows:
+            raise ValueError(f'Missing supplemental fusion rows for layer {layer}')
+        labels, activations = extra_layer_rows[layer]
+        layer_tensors = {f'activations.{layer}': activations}
+        tiers.append(({layer}, layer_tensors, labels))
+        guard_tensors.update(layer_tensors)
+    if not tiers:
+        raise ValueError('Static fusion requires at least one layer with slots')
+    receipts = []
+    for layers, tier_tensors, labels in tiers:
+        banks = {name: {key: entries for key, entries in layer_map.items() if key in layers}
+                 for name, layer_map in manifest['banks'].items() if layers.intersection(layer_map)}
+        tier = dict(manifest, banks=banks, permanent_static={key: permanent[key] for key in layers if key in permanent})
+        receipts.append(fuse_banks_into_static_manifest(tier, tier_tensors, labels, bisimulation_tol_bf16=bisim_tol,
+                                                        max_cross_bank_leak_f32=leak_tol))
+    static_manifest = dict(receipts[0].static_manifest, permanent_static={key: slots for receipt in receipts
+                           for key, slots in receipt.static_manifest['permanent_static'].items()})
+    total_cols = sum(receipt.total_static_columns for receipt in receipts)
+    max_slots = max(receipt.total_static_slots for receipt in receipts)
+    max_leak = max(receipt.max_cross_bank_leak_l2_f32 for receipt in receipts)
+    max_bisim = max(receipt.max_bisimulation_error_l2_bf16 for receipt in receipts)
 
     static_manifest["widened_slots"] = max_slots
     validate_mlp_bundle_tensors(static_manifest, base_m=manifest['base_intermediate_size'], d_model=first_act.shape[1],
@@ -452,7 +434,7 @@ def _capture_supplemental_bank_rows(
                         if span.role != 'cursor':
                             continue
                     elif span.role != 'tool_obs' and not (span.start >= last_obs and (
-                        span.role in ('think', 'orient', 'payload') or span.role == 'plan' and span.bank in manifest['banks']
+                        span.role in ('think', 'orient', 'payload', 'close') or span.role == 'plan' and span.bank in manifest['banks']
                     )):
                         continue
                     for li in supp_layers:
@@ -616,7 +598,8 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     if not args.skip_static_fusion:
         try:
             cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
-            all_manifest_layers = sorted({int(l_s) for lm in pruned_manifest["banks"].values() for l_s in lm})
+            maps = [*pruned_manifest['banks'].values(), pruned_manifest.get('permanent_static') or {}]
+            all_manifest_layers = sorted({int(layer) for layer_map in maps for layer in layer_map})
             supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
             extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers, **style_kw)
             if torch.cuda.is_available():

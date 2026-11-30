@@ -689,15 +689,21 @@ class GateTests(unittest.TestCase):
                         positive_prompt_indices=list(indices), background_prompt_indices=[16])
                         for mode, indices in [('Result', range(8)), ('Read', range(8, 16))]])
                     tensors = {'activations.1': torch.cat([samples(axis) for axis in (8, 9, 10)])}
-                    with patch.object(machine1, '_capture_machine1_rows', return_value=rows), \
+                    def capture(*args, eye_rows=None, **kwargs):
+                        for group in (eye_rows or {}).values():
+                            group.append(samples(9)[0])
+                        return rows
+                    guard_rows = {}
+                    with patch.object(machine1, '_capture_machine1_rows', side_effect=capture), \
                             patch.object(machine1, '_extract_top_vocab_basis', return_value=basis[92:93]):
                         manifest = {'banks': {'OrientTrunk': {'1': [dict(w_gate=basis[65:66].tolist())]}}}
                         _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
-                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows={})
+                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows)
                     deployed = torch.tensor(recv[0]['w_down'])[:, 0]
                     self.assertLess(abs(deployed[65].item()), 1e-7)
                     self.assertTrue((z_rows[:3] @ deployed > 0).all())
                     self.assertEqual((len(obs), len(recv), len(eyelid)), (4, 1, 1))
+                    self.assertEqual(guard_rows[f"negative_rows.OrientTrunk.1.{eyelid[0]['guard_organ']}"].shape[0], 8 + 3)
                     self.assertNotIn('off_target_boundary_grazing_count', metrics)
 
     def test_receiver_opens_near_opposed_rows_after_projection(self):

@@ -54,7 +54,8 @@ class _SolveGeometry:
 
         for obligation in self.meta["obligations"]:
             if obligation["bank_name"] == "ModePayload:Result":
-                raise ValueError("ModePayload:Result is grammar-owned and cannot contain weight slots")
+                raise ValueError(f"{obligation['obligation_id']}: ModePayload:Result capture obligations cannot contain weight slots; "
+                                 "recapture without this obligation and audit the dedicated Result fork diode")
 
         self.layer = int(self.plan.get("target_layer") or self.meta["obligations"][0]["layer"])
         self.aux_layer = int(self.plan["aux_layer"]) if self.plan.get("aux_layer") is not None else -1

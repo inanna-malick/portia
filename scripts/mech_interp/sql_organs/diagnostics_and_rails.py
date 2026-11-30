@@ -119,16 +119,21 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
     rows = [row for row in diag['rows'] if row['bank'] != bank]
     plan = plan or {}
     required = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']
-                if ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id']}
+                if ob['bank_name'] == bank or (ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id'])}
     required.update((ledge['bank_name'], ledge['name']) for ledge in plan.get('shared_induction_ledges', ())
                     if ledge['bank_name'].startswith('ModePayload:'))
-    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled'}
+    reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled'
+                and row.get('cursor_offset') in (None, 0)}
     known_ids = {oid for _, oid in required}
-    documented_banks = {ob['obligation_id']: ob['bank_name'] for ob in guard_meta['obligations']
-                        if ob['bank_name'].startswith('ModePayload:')}
     for oid in plan.get('required_payload_opener_ids', ()):
         if oid not in known_ids:
-            required.add((documented_banks.get(oid, 'ModePayload:*'), oid))
+            declared = {ob['bank_name'] for ob in guard_meta['obligations'] if ob['obligation_id'] == oid
+                        and ob['bank_name'].startswith('ModePayload:')}
+            candidates = declared or {name for name, audited in reported if audited == oid and name.startswith('ModePayload:')}
+            if len(candidates) > 1:
+                rows.append(dict(bank='ModePayload:*', id=oid, status='ambiguous_opener', banks=sorted(candidates)))
+            else:
+                required.add((next(iter(candidates), 'ModePayload:*'), oid))
     for name, oid in sorted(required - reported):
         rows.append(dict(bank=name, id=oid, status='uncompiled_gap'))
     obligation_support = {(ob['bank_name'], ob['obligation_id']): len(ob.get('negative_prompt_indices', []))
@@ -146,8 +151,9 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
                 raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
     layer = str(meta['obligations'][0]['layer'])
     entries = result_layers.get(layer)
-    if not entries or any(ob['bank_name'] == bank for ob in meta['obligations']):
-        raise ValueError('expected a dedicated Result fork diode, without Result closer obligations')
+    if not entries:
+        rows.append(dict(bank=bank, id=f"{bank}[fork={fork['fork_token_offset']}]", status='uncompiled_gap'))
+        return dict(diag, rows=rows)
     classes, interior = fork_rows
     positives, empty = ([i for i in sorted(classes[token]) if world_ids[i] in guard]
                         for token in [fork['promote_token_id'], fork['suppress_token_ids'][0]])
@@ -192,10 +198,15 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
         + tool_response(psql_rows((pk, num), [(10, 42)]))
         + res_cursor
     )
+    def probe_ids(wire, bank):
+        if eff_style == POST_THINK_WIRE_STYLE:
+            from .machine1_deltanet_eyelid import _token_schedule
+            return _token_schedule(tokenizer, wire, fixture='v5 shadow', cursor_bank=bank)[0]
+        return tokenizer.encode(wire, add_special_tokens=False)
     def margin(wire):
-        ids = tokenizer.encode(wire, add_special_tokens=False)
+        ids = probe_ids(wire, 'ModePayload:Result')
         for suffix, tid in [(' rows', fork['promote_token_id']), (' empty', fork['suppress_token_ids'][0])]:
-            if tokenizer.encode(wire + suffix, add_special_tokens=False) != ids + [tid]:
+            if probe_ids(wire + suffix, 'ModePayload:Result') != ids + [tid]:
                 raise ValueError(f'straddled decision cursor: {suffix}')
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
         return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
@@ -206,7 +217,7 @@ def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
         else '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
     )
     def abstain_margin():
-        ids = tokenizer.encode(abstain_wire, add_special_tokens=False)
+        ids = probe_ids(abstain_wire, 'ModePayload:Abstain')
         logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
         _check_abstain_ids(abstain, logits.shape[-1])
         return (logits[abstain['promote_token_id']] - logits[abstain['suppress_token_ids']].max()).item()

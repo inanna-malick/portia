@@ -239,6 +239,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         tokenizer,
         full_res["manifest"],
         target_layer=layer,
+        capture_meta=meta,
     )
     repeated_dn_gqa = run_repeated_turn_deltanet_and_gqa_xray(
         model,

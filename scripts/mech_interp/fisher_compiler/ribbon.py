@@ -369,15 +369,20 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     # prompt-grounded `@pos: ' abst'` ear!) separate cleanly with zero collateral muffling!
     empirical_head_habit_dla: Dict[Tuple[int, int], float] = {}
     if tokenizer is not None:
+        from ..sql_organs.machine1_deltanet_eyelid import Machine1ReplayError, _token_schedule
         try:
             from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
             from functools import partial
-            from ..sql_organs.wire_templates import assistant_turn, resolve_qwen_wire_style, router_turn_open_prefill
+            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, router_turn_open_prefill
 
             style = resolve_qwen_wire_style(meta=meta)
             _turn = partial(assistant_turn, wire_style=style)
             cur_open = router_turn_open_prefill(style)
+            def cursor_ids(chat):
+                if style == POST_THINK_WIRE_STYLE:
+                    return _token_schedule(tokenizer, chat, fixture='ribbon habit', cursor_bank='OrientTrunk')[0]
+                return tokenizer.encode(chat, add_special_tokens=False)
 
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"
@@ -394,10 +399,10 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
             ana_h = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
             read_tid_p = ana_h._resolve_single_token_id(" READ")
             res_tid_p = ana_h._resolve_single_token_id(" RESULT")
-            t_last_p = max(0, len(tokenizer.encode(probe_wire, add_special_tokens=False)) - 1)
+            ids = cursor_ids(probe_wire)
             rep_p = ana_h.compute_full_head_and_source_attribution(
                 probe_wire,
-                token_pos=t_last_p,
+                token_pos=len(ids) - 1, input_ids_override=ids,
                 cand_a_id=read_tid_p,
                 cand_b_id=res_tid_p,
                 target_neuron_layer=max(0, dst_layer),
@@ -416,10 +421,10 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 + cur_open
             )
             abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")
-            t_last_a = max(0, len(tokenizer.encode(abstain_wire, add_special_tokens=False)) - 1)
+            ids = cursor_ids(abstain_wire)
             rep_a = ana_h.compute_full_head_and_source_attribution(
                 abstain_wire,
-                token_pos=t_last_a,
+                token_pos=len(ids) - 1, input_ids_override=ids,
                 cand_a_id=abs_tid_p,
                 cand_b_id=res_tid_p,
                 target_neuron_layer=max(0, dst_layer),
@@ -430,6 +435,8 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
                 empirical_head_habit_dla[key_ha] = empirical_head_habit_dla.get(key_ha, 0.0) + 0.45 * max(
                     0.0, float(gh_abs.head_dla)
                 )
+        except Machine1ReplayError:
+            raise
         except Exception:
             empirical_head_habit_dla = {}
 

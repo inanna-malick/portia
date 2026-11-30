@@ -372,24 +372,23 @@ def compile_toolobs_decay_scrub(
     h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
     try:
         with torch.no_grad():
-            post_think = _pkg._is_post_think_capture(meta)
+            from ..sql_organs.machine1_deltanet_eyelid import _token_schedule
+            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, tool_response
+            style = resolve_qwen_wire_style(meta=meta)
             for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
                 for idx_o, body in enumerate(obs_list):
                     sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
                     mode_lbl = "READ" if is_sel else "PROBE"
-                    asst_head = (
-                        f"<|im_start|>assistant\n<think>\n\n</think>\n[MODE: {mode_lbl}]\n"
-                        if post_think
-                        else f"<|im_start|>assistant\n<think>\n[MODE: {mode_lbl}]\nPlan: Inspect data.\n</think>\n"
-                    )
-                    chat = (
-                        f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
-                        f"{asst_head}<sql>\n{sql}\n</sql><|im_end|>\n"
-                        f"<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
-                    )
-                    full_ids = tokenizer.encode(chat, add_special_tokens=False)
-                    obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
-                    close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
+                    chat = (f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
+                            + assistant_turn(mode_lbl, 'Inspect data.', 'sql', sql, wire_style=style, cold=True)
+                            + tool_response(body))
+                    if style == POST_THINK_WIRE_STYLE:
+                        full_ids, spans = _token_schedule(tokenizer, chat, fixture='ToolObs scrub')
+                        obs_lo, close_lo = spans[-1].start, spans[-1].marker
+                    else:
+                        full_ids = tokenizer.encode(chat, add_special_tokens=False)
+                        obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
+                        close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
                     captured.clear()
                     model(input_ids=torch.tensor([full_ids], dtype=torch.long, device=dev), use_cache=False)
                     seq_act = captured[0][0]

@@ -81,8 +81,8 @@ def _parse_and_validate(
     n_rows = len(row_banks)
 
     banks = manifest.get("banks")
-    if not isinstance(banks, dict) or not banks:
-        raise ValueError("manifest['banks'] must be a non-empty dict")
+    if not isinstance(banks, dict):
+        raise ValueError("manifest['banks'] must be a dict")
     perm_raw = manifest.get("permanent_static")
     if perm_raw is not None and not isinstance(perm_raw, dict):
         raise ValueError("manifest['permanent_static'] must be a dict when present")

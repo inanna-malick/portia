@@ -64,6 +64,11 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
                 actual = bound(query, query, query, **params)
                 for tensor, reference in zip(actual, expected, strict=True):
                     torch.testing.assert_close(tensor, reference)
+                values = query.clone()
+                values[:, 1] = 0
+                for packed in (dict(cu_seqlens=torch.tensor([0, 1, 2])), dict(seq_idx=torch.tensor([[0, 1]]))):
+                    with self.assertRaisesRegex(ValueError, 'packed sequences'):
+                        bound(query, query, values, **params, **packed)
                 fast.assert_not_called()
                 self.assertIs(bound(SimpleNamespace(is_cuda=True)), fast.return_value)
             for dtype in (torch.bfloat16, torch.float16):

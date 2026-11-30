@@ -87,7 +87,8 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         manifest = {
             "base_intermediate_size": base_m,
             'header': {'model_family': 'fixture'},
-            "widened_slots": 2,
+            "widened_slots": 4,
+            "permanent_static": {"18": [_make_diode_entry(base_m + 2, d, 0)]},
             "banks": {
                 "OrientTrunk": {"15": [e_orient_15], "22": [e_orient_22]},
                 "Prefill:ToolObs": {"18": [e_obs_18]},
@@ -99,12 +100,12 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         stat = fused["static_manifest"]
         self.assertEqual(stat["banks"], {})
         self.assertEqual(sorted(stat["permanent_static"], key=int), ["15", "18", "22"])
-        self.assertEqual(stat['header']['bf16_guard_receipt']['total_columns_checked'], 10)
+        self.assertEqual(stat['header']['bf16_guard_receipt']['total_columns_checked'], 12)
         self.assertFalse(stat['header']['bf16_guard_receipt']['unhooked_forward_verified'])
         for absent_header in ({}, {'header': None}):
             source = {key: value for key, value in manifest.items() if key != 'header'} | absent_header
             result = fuse_v6_manifest_two_tier(source, tensors, row_banks, {'18': (supp_banks, x_supp_18)})
-            self.assertEqual(result['bf16_guard_receipt']['total_columns_checked'], 10)
+            self.assertEqual(result['bf16_guard_receipt']['total_columns_checked'], 12)
             self.assertEqual('header' in result['static_manifest'], bool(absent_header))
             self.assertIsNone(result['static_manifest'].get('header'))
         with self.assertRaisesRegex(ValueError, 'supplemental.*18'):
@@ -113,7 +114,9 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertLessEqual(fused["max_bisimulation_error_l2_bf16"], 0.08)
         # Verify disjoint slot packing on layer 18 and layer 22
         l18 = stat["permanent_static"]["18"]
-        self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in l18], [(16, 18), (18, 20)])
+        self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in l18], [(16, 18), (18, 20), (20, 22)])
+        only_permanent = fuse_v6_manifest_two_tier(dict(manifest, banks={}), tensors, row_banks, {'18': (supp_banks, x_supp_18)})
+        self.assertEqual(only_permanent['bf16_guard_receipt']['total_columns_checked'], 2)
 
     def test_v6_9b_scale_config_and_postthink_supplemental_capture_without_modeplan(self) -> None:
         self.assertIn("9b", _SCALE_CONFIGS)
@@ -216,6 +219,9 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             expected_prefix.extend([(len(observations), 3 * len(encode('\n[MODE: PROBE]')) + len(encode('\n[MODE: READ]')))] * len(read_ids))
         self.assertEqual(captured_ids('Prefill:ToolObs'), expected_obs)
         self.assertEqual(captured_ids('ModePayload:Read'), expected_reads)
+        close = encode('\n</sql>')[-1:] + encode('<|im_end|>\n')
+        base = captured_ids('Base')
+        self.assertEqual(sum(base[index:index + len(close)] == close for index in range(len(base))), 3)
         cursor = encode('\n[MODE:')
         self.assertEqual(len(cursor), 1)
         self.assertEqual(captured_ids('OrientTrunk'), (cursor + [18104, 60]) * 3 + cursor * 4)

@@ -364,6 +364,42 @@ def _build_postthink_9b_capture_bundle(
 
 
 class PostThinkScheduleAndCompilerTests(unittest.TestCase):
+    def test_explicit_payload_id_must_resolve_to_one_audited_bank_and_not_the_result_fork(self):
+        read, write, result = ('ModePayload:' + name for name in ('Read', 'Write', 'Result'))
+        oid, result_oid = 'exported_step_zero', 'payload_result_opener_missing'
+        entry = dict(slot_lo=2, slot_hi=3, obligation_id=oid, cursor_offset=0, w_gate=[[0.]], w_up=[[1.]], w_down=[[1.]])
+        meta = dict(obligations=[dict(bank_name=result, layer=0, obligation_id=result_oid)],
+                    capture_row_banks=[read, read, write, write, result, result, result])
+        banks = {result: {'0': [dict(entry, obligation_id='fork')]}}
+        for name, offset, expected in [(read, 2, 'uncompiled_gap'), (read, 0, None), (write, 0, 'ambiguous_opener')]:
+            banks[name] = {'0': [dict(entry, cursor_offset=offset)]}
+            silence = rails.v5_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
+                        dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [4], 2: [5]}, [6]),
+                        plan=dict(required_payload_opener_ids=[oid]))
+            gaps = {row['id']: row['status'] for row in silence['rows'] if row['status'] != 'compiled'}
+            self.assertEqual(gaps.get(oid), expected)
+            self.assertIn(result_oid, gaps)
+            self.assertTrue(any(row['bank'] == result and row['status'] == 'compiled' for row in silence['rows']))
+            guard = dict(dtype='bfloat16', total_columns_checked=len(banks), banks=banks,
+                         unhooked_forward_verified=True, recursive_hook_count_after=0)
+            failures = rails.assess_rails(dict(banks=banks), guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
+            self.assertTrue(any(result_oid in failure and 'recapture' in failure for failure in failures))
+
+    def test_refreshed_guard_checks_live_final_negatives_for_eyelid_only(self):
+        router = dict(slot_lo=4, slot_hi=5, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        eye = dict(router, guard_organ='machine1_final_eyelid', slot_lo=5, slot_hi=6, w_down=[[0.]])
+        manifest = dict(base_intermediate_size=4, header={}, banks={'OrientTrunk': {'1': [router, eye]}})
+        tensors = {'activations.1': torch.zeros(1, 1), 'negative_rows.OrientTrunk.1.machine1_final_eyelid': torch.ones(1, 1)}
+        inputs = dict(neg_indices_by_bank={'OrientTrunk': [0]}, max_neg_bf16_write_l2=.02,
+                      auxiliary_projection=('0', '1', torch.ones(1), 1e-6))
+        guard = rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+        cell = guard['banks']['OrientTrunk']['1']
+        self.assertEqual(cell['machine1_final_eyelid']['num_columns_checked'], 1)
+        self.assertEqual(cell['negative_rows_checked'], 2)
+        eye['w_down'] = [[1.]]
+        with self.assertRaisesRegex(ValueError, 'machine1_final_eyelid.*bf16_write_l2_max'):
+            rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
+
     def test_gate_reports_required_opener_identities_not_weight_group_positions(self):
         write, result, abstain = 'ModePayload:Write', 'ModePayload:Result', 'ModePayload:Abstain'
         first, second, absent = ('payload_write_opener_' + verb for verb in ('insert', 'update', 'delete'))
@@ -397,6 +433,60 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             cold, *warm = [ids[span.start:span.stop] for span in schedule if span.role == 'think']
             self.assertEqual(cold[-3:], [248068, 271, 248069])
             self.assertTrue(all(tokens[-3:] != cold[-3:] for tokens in warm))
+        user = '<|im_start|>user\nQuote <tool_response> literally.<|im_end|>\n'
+        cold = wire.sql_turn('READ', '', 'SELECT 1', wire_style=style, cold=True)
+        with self.assertRaisesRegex(ValueError, 'cold thought'):
+            machine1._token_schedule(tokenizer, user + wire.router_turn_open_prefill(style), fixture='cold mismatch')
+        with self.assertRaisesRegex(ValueError, 'warm thought'):
+            machine1._token_schedule(tokenizer, user + cold + wire.tool_response('1') + wire.router_turn_open_prefill(style, cold=True),
+                                     fixture='warm mismatch')
+        for thought in ('', '\n', '  '):
+            with self.assertRaisesRegex(ValueError, 'short_thought'):
+                wire.sql_turn('READ', thought, 'SELECT 1', wire_style=style)
+
+    def test_shadow_and_scrub_forward_exact_postthink_ids(self):
+        from mech_interp.fisher_compiler import compile_toolobs_decay_scrub
+        from mech_interp.workbench.payload import probe_result_and_abstain_cursor_shadowing
+
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
+        tokenizer.add_tokens([']\n', ';\n'])
+        class RecordingModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = nn.Parameter(torch.ones(1))
+                self.inputs = []
+                self.layers = [SimpleNamespace(mlp=nn.Identity()), SimpleNamespace(input_layernorm=None, linear_attn=
+                    SimpleNamespace(in_proj_a=None, in_proj_b=None, A_log=None, dt_bias=None, out_proj=None))]
+
+            def forward(self, input_ids, use_cache):
+                self.inputs.append(input_ids[0].tolist())
+                self.layers[0].mlp(input_ids.unsqueeze(-1).float())
+                return SimpleNamespace(logits=torch.zeros(1, 1, 9))
+
+        model = RecordingModel()
+        meta = dict(wire_style=wire.POST_THINK_WIRE_STYLE)
+        legacy = probe_result_and_abstain_cursor_shadowing(model, tokenizer, {}, capture_meta=meta)
+        self.assertIn('skipped', legacy)
+        self.assertFalse(model.inputs)
+        with patch.object(rails, 'CartridgeBankMounter'):
+            rails.v5_shadow(model, tokenizer, {'header': meta}, dict(fork_token_offset=1, promote_token_id=2, suppress_token_ids=[3]),
+                            dict(promote_token_id=7, suppress_token_ids=[6]))
+        self.assertEqual(len(model.inputs), 5)
+        with patch('mech_interp.fisher_compiler._get_norm_multiplier', side_effect=RuntimeError('end of probe capture')):
+            with self.assertRaisesRegex(RuntimeError, 'end of probe capture'):
+                compile_toolobs_decay_scrub(meta, {'activations.0': torch.ones(4, 1)}, model=model, tokenizer=tokenizer,
+                                            aux_layer=0, base_m=2, eff_scale=1.)
+        self.assertEqual(len(model.inputs), 12)
+        for ids in model.inputs:
+            text = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+            cursor = 'ModePayload:Abstain' if text.endswith('<to_user>\n') else 'ModePayload:Result'
+            expected, spans = machine1._token_schedule(tokenizer, text, fixture='probe', cursor_bank=cursor)
+            self.assertEqual(ids, expected)
+            self.assertIn([248068, 271, 248069], [ids[pos:pos + 3] for pos in range(len(ids))])
+            self.assertEqual(ids.count(60), text.count('[MODE:'))
+            for span in spans:
+                if span.role == 'payload':
+                    self.assertNotIn(tokenizer.convert_tokens_to_ids(';\n'), ids[span.start:span.stop])
 
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
         self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B-Base"), "pre_think_with_plan")
@@ -726,6 +816,9 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 "keep_open": ["R1_probe_catalog_initial"],
             },
         }
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
+        tokenizer.add_tokens([']\n', ';\n'])
+        analyzer = self.enterContext(patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer')).return_value
         eye_entries, eye_metrics = compile_submerged_gqa_habit_eyelid_from_captures(
             meta_9b,
             tensors_9b,
@@ -734,12 +827,24 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             [["R4_result_readonly_answer", "R10_result_after_verify"]],
             2.0,
             model=mock_9b,
+            tokenizer=tokenizer,
             src_layer=23,
             dst_layer=30,
             slot_lo=12288,
             max_slot_hi=12352,
         )
         self.assertTrue(eye_entries)
+        calls = analyzer.compute_full_head_and_source_attribution.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            chat, = call.args
+            ids = call.kwargs['input_ids_override']
+            expected, spans = machine1._token_schedule(tokenizer, chat, fixture='ribbon', cursor_bank='OrientTrunk')
+            self.assertEqual(ids, expected)
+            self.assertEqual(call.kwargs['token_pos'], len(ids) - 1)
+            thinks = [ids[span.start:span.stop] for span in spans if span.role == 'think']
+            self.assertEqual(thinks[0][-3:], [248068, 271, 248069])
+            self.assertNotIn(tokenizer.convert_tokens_to_ids(']\n'), ids)
         self.assertEqual(eye_metrics["gqa_layer"], 27)
         self.assertLess(eye_metrics["bg_max_act"], 0.02)
 

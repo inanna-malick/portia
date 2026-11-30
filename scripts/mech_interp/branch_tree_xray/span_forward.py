@@ -20,8 +20,8 @@ _TURN_BLOCK_RE = re.compile(
     r"(?P<close></(?:sql|result|to_user)><\|im_end\|>\n)?"
     r"|<\|im_start\|>assistant\n<think>\n(?P<pt_think>.*?)</think>"
     r"\n\[MODE:\s*(?P<pt_mode>[A-Z]+)\]"
-    r"(?P<pt_payload>\n<(?P<pt_tag>sql|result|to_user)>\n.*?\n)?"
-    r"(?P<pt_close></(?:sql|result|to_user)><\|im_end\|>\n)?",
+    r"(?:(?P<pt_payload>\n<(?P<pt_tag>sql|result|to_user)>\n(?:(?!<\|im_end\|>).)*?\n)"
+    r"(?P<pt_close></(?P=pt_tag)><\|im_end\|>\n))?",
     re.DOTALL,
 )
 

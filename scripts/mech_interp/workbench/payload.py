@@ -89,6 +89,7 @@ def compute_payload_and_plan_cursor_silence(
         for e in ents:
             w_dir = _pkg.F.normalize(_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32).sum(dim=1), dim=0)
             if (not grouped or e.get('obligation_id') != grouped[-1][0].get('obligation_id')
+                    or e.get('cursor_offset') != grouped[-1][0].get('cursor_offset')
                     or float(_pkg.torch.dot(w_dir, group_dirs[-1]).item()) < 0.9999):
                 grouped.append([e])
                 group_dirs.append(w_dir)
@@ -203,6 +204,7 @@ def compute_payload_and_plan_cursor_silence(
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 audit_rows.append({
                     "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
+                    'cursor_offset': grp_ents[0].get('cursor_offset'),
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,
@@ -247,6 +249,7 @@ def probe_result_and_abstain_cursor_shadowing(
     cartridge_dict: Optional[Dict[str, Any]],
     *,
     target_layer: Optional[int] = None,
+    capture_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Live Gate-1 induction-shadowing & refusal-opener probe (`4` short prefills):
@@ -256,6 +259,10 @@ def probe_result_and_abstain_cursor_shadowing(
       - `<to_user>\\n` (`ModePayload:Abstain`, `pos = 0`): compares `Base` vs `ModePayload:Abstain`
         on an action-promising `Plan:` (`Cannot`/`Abst` vs `I`/` I`).
     """
+    from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, resolve_qwen_wire_style
+    manifest = cartridge_dict or {}
+    if resolve_qwen_wire_style(meta=capture_meta or manifest.get('header'), model_id=manifest.get('model_id')) == POST_THINK_WIRE_STYLE:
+        return {'skipped': 'Legacy pre-think JSON control is not applicable to PostThinkDirect.'}
     device = next(model.parameters()).device
     w_u_m, _ = _pkg._get_unembedding_and_final_norm(model)
     vocab_sz = int(w_u_m.shape[0])
@@ -408,6 +415,13 @@ def render_payload_cursor_shadowing_and_silence_card(
         fontweight="bold",
     )
 
+    if (shadowing_data or {}).get('skipped'):
+        ax_r.set_axis_off()
+        ax_r.text(.5, .5, shadowing_data['skipped'], ha='center', va='center', transform=ax_r.transAxes)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_png, dpi=160)
+        _pkg.plt.close(fig)
+        return out_png
     res_m = (shadowing_data or {}).get("result_pos2_margins") or {}
     abs_m = (shadowing_data or {}).get("abstain_pos0_margins") or {}
     gqa_c = ((shadowing_data or {}).get("warm_gqa_source_competition") or {})
