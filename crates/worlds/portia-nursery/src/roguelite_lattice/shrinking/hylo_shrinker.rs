@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::{CausalWorldState, ModifierCard};
+use crate::procedural_sql::{CausalWorldState, ModifierCard, OperationalDisturbances};
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -177,15 +177,15 @@ fn visit_coordinates<S: Clone + Ord, B>(
     None
 }
 
-/// Shrink both projections at the same coordinate, accepting only a pair
-/// whose replay returns a witness. Row count is the materialized stress axis
-/// in `CausalWorldState`; each arm retains its exact projection.
+/// Search the shared row budget and disturbance powerset, retaining each arm's
+/// intervention. Breadth-first traversal visits every strictly smaller point
+/// before a point it dominates. Reproduction need not be monotone.
 pub fn smallest_reproducing_causal_pair<W, E>(
     arms: [CausalWorldState; 2],
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
-    let count = arms[0].operational_rows;
-    if count != arms[1].operational_rows
+    let upper = (arms[0].operational_rows, arms[0].disturbances);
+    if arms[0].calibration_baseline() != arms[1].calibration_baseline()
         || !arms[0].projection.differs_on_one_axis(arms[1].projection)
     {
         return Ok(None);
@@ -193,17 +193,29 @@ pub fn smallest_reproducing_causal_pair<W, E>(
     let Some(original) = replay(arms)? else {
         return Ok(None);
     };
-    let smaller = visit_coordinates(NonZeroU16::MIN, |&rows, queue| {
-        if rows < count {
-            let candidate = arms.map(|arm| CausalWorldState {
-                operational_rows: rows,
-                ..arm
-            });
-            match replay(candidate) {
-                Ok(Some(witness)) => return ControlFlow::Break(Ok((candidate, witness))),
-                Err(error) => return ControlFlow::Break(Err(error)),
-                Ok(None) => queue.extend(rows.checked_add(1)),
-            }
+    let floor = (NonZeroU16::MIN, OperationalDisturbances::default());
+    let smaller = visit_coordinates(floor, |&(rows, disturbances), queue| {
+        if (rows, disturbances) == upper {
+            return ControlFlow::Continue(());
+        }
+        let candidate = arms.map(|arm| CausalWorldState {
+            operational_rows: rows,
+            disturbances,
+            ..arm
+        });
+        match replay(candidate) {
+            Ok(Some(witness)) => return ControlFlow::Break(Ok((candidate, witness))),
+            Err(error) => return ControlFlow::Break(Err(error)),
+            Ok(None) => {}
+        }
+        if rows < upper.0 {
+            queue.extend(rows.checked_add(1).map(|next| (next, disturbances)));
+        }
+        if !disturbances.nullable_facet && upper.1.nullable_facet {
+            queue.push_back((rows, OperationalDisturbances { nullable_facet: true, ..disturbances }));
+        }
+        if !disturbances.linked_history && upper.1.linked_history {
+            queue.push_back((rows, OperationalDisturbances { linked_history: true, ..disturbances }));
         }
         ControlFlow::Continue(())
     });
