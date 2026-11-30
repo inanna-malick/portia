@@ -143,7 +143,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let bank = if let Some(twin_path) = save_subagent_twin_json.as_deref() {
                 let seed = seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED);
-                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema), seed,
+                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema)?, seed,
                     rewriter.as_ref(), luna_concurrency, &save_bank_json, twin_path)?
             } else if build_calibration_bank {
                 build_calibration_scenario_bank_for_channel(
@@ -430,7 +430,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             let mut active_eval_bank = loaded_bank;
             if let (Some(save_path), Some(twin_path)) = (&save_bank_json, &save_subagent_twin_json) {
-                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema), eval_seed,
+                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema)?, eval_seed,
                     rewriter.as_ref(), luna_concurrency, save_path, twin_path)?);
             } else if let Some(ref save_path) = save_bank_json {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {

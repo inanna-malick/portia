@@ -132,7 +132,7 @@ impl NurseryScenarioBankJson {
                 .filter(|n| !n.is_blind_schema())
                 .map(|n| n.node_id())
                 .collect();
-            tree.regenerate_sessions_as_blind(&roots);
+            tree.regenerate_sessions_as_blind(&roots)?;
             for nid in originally_named {
                 if tree.nodes[nid].is_blind_schema() {
                     canonical.remove(&nid);

@@ -110,7 +110,7 @@ mod tests {
             ..Default::default()
         }
         .materialize();
-        let twin = tree.project_subagent_twin();
+        let twin = tree.project_subagent_twin().unwrap();
         tree.nodes[0].scenario = Some(CausalTurn::new(
             ArcTemplate::DispatchWatermark,
             StoryBeat::Opening,
