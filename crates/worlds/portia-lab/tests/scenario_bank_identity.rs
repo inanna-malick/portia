@@ -90,9 +90,16 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     let typed: portia_lab::NurseryScenarioBankJson = serde_json::from_value(bank.clone()).unwrap();
     assert_eq!(serde_json::to_value(&typed).unwrap(), bank);
     let ambiguous = serde_json::to_string(&bank).unwrap().replacen(
-        r#""seed":463"#, r#""seed":9,"seed":463"#, 1);
-    assert!(serde_json::from_str::<portia_lab::NurseryScenarioBankJson>(&ambiguous)
-        .unwrap_err().to_string().contains("duplicate JSON object key"));
+        r#""seed":463"#,
+        r#""seed":9,"seed":463"#,
+        1,
+    );
+    assert!(
+        serde_json::from_str::<portia_lab::NurseryScenarioBankJson>(&ambiguous)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate JSON object key")
+    );
     let mut altered = bank.clone();
     altered["trees"][1]["nodes"][0]["user_prompt"] =
         "Different instruction on an unselected tree.".into();
@@ -192,4 +199,85 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     );
     rejected(dir, &regrade, "read-only");
     assert_eq!(fs::read(dir.join("out.json")).unwrap(), good_output);
+}
+
+#[test]
+fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
+    use portia_lab::{
+        load_scenario_bank_json, save_verified_scenario_bank_json, NurseryScenarioBankJson,
+        NURSERY_SCENARIO_BANK_SCHEMA_V4,
+    };
+    use portia_nursery::procedural_sql::{
+        tree::try_operational_tree, CausalWorldState, DbProjectionOp, DispatchFrontier,
+        InteractionChannel, ProceduralSqlWorld, WorldPartition,
+    };
+    use sha2::{Digest, Sha256};
+    let seed = 72;
+    let partition = WorldPartition::HeldOutEval;
+    let channel = InteractionChannel::HumanColleague;
+    let world = ProceduralSqlWorld::try_from_causal(
+        partition,
+        seed,
+        CausalWorldState {
+            projection: DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::ShiftComplete,
+                observed_miss: true,
+            },
+            operational_rows: 152u16.try_into().unwrap(),
+        },
+    )
+    .unwrap();
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(world.ddl_sql(), world.seed_sql())).unwrap())
+    );
+    let tree = try_operational_tree(world, channel, 0).unwrap();
+    let tree_id = tree.tree_id.clone();
+    let bank = NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+        partition,
+        channel,
+        seed,
+        rewriter_model: None,
+        trees: vec![tree],
+        canonical_intents_by_tree: Default::default(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("bank.json");
+    save_verified_scenario_bank_json(&bank, &path).unwrap();
+    let wire = read(dir, "bank.json");
+    assert_eq!(wire["materialized_sql_sha256_by_tree"][&tree_id], expected);
+    assert_eq!(
+        wire["bank_inventory"][&tree_id]["domain_index"],
+        Value::Null
+    );
+    assert_eq!(load_scenario_bank_json(&path).unwrap(), bank);
+    pass(
+        dir,
+        &[
+            "--load-bank-json",
+            "bank.json",
+            "--self-check",
+            "--only-node",
+            "0",
+            "--out-json",
+            "report.json",
+        ],
+    );
+    pass(
+        dir,
+        &[
+            "--load-bank-json",
+            "bank.json",
+            "--from-report-json",
+            "report.json",
+            "--out-json",
+            "replay.json",
+        ],
+    );
+    assert_eq!(
+        read(dir, "replay.json")["bank_content_sha256"],
+        wire["bank_content_sha256"]
+    );
 }
