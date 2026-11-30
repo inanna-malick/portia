@@ -1,4 +1,4 @@
-//! Completion-driven telemetry. The sweep sends ordered wave boundaries but never waits for I/O between waves.
+//! Completion-driven telemetry tracks each depth independently while trees advance concurrently.
 
 use portia_nursery::procedural_sql::NodeEvalVerdict;
 use serde::Serialize;
@@ -23,7 +23,7 @@ impl From<Option<&NodeEvalVerdict>> for ProgressOutcome {
             None => Self::NoVerdict,
             Some(NodeEvalVerdict::Perfect | NodeEvalVerdict::Cleared { .. }) => Self::Passed,
             Some(NodeEvalVerdict::Failed { .. }) => Self::Failed,
-            Some(NodeEvalVerdict::Ungraded { .. }) => Self::Ungraded,
+            Some(NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. }) => Self::Ungraded,
         }
     }
 }
@@ -43,12 +43,12 @@ enum Event {
 }
 
 enum Message {
-    Begin {
+    Scheduled {
         depth: usize,
-        total: usize,
+        count: usize,
         at: Instant,
     },
-    Slot(Event),
+    Slot(usize, Event),
     Line(String),
     Stop,
 }
@@ -61,39 +61,52 @@ impl SweepProgress {
     }
 
     pub(super) fn wave(&self, depth: usize, total: usize) -> SlotEvents {
-        SlotEvents((total > 1).then(|| {
-            let _ = self.0.send(Message::Begin {
-                depth,
-                total,
-                at: Instant::now(),
-            });
-            self.0.clone()
-        }))
+        let slots = SlotEvents {
+            depth,
+            tx: self.0.clone(),
+        };
+        slots.add(total);
+        slots
     }
 }
 
-pub(super) struct SlotEvents(Option<Sender<Message>>);
+pub(super) struct SlotEvents {
+    depth: usize,
+    tx: Sender<Message>,
+}
 
 impl SlotEvents {
+    pub(super) fn add(&self, count: usize) {
+        if count > 0 {
+            let _ = self.tx.send(Message::Scheduled {
+                depth: self.depth,
+                count,
+                at: Instant::now(),
+            });
+        }
+    }
+
     pub(super) fn started(&self, slot: usize, episode: usize, node: usize) {
-        if let Some(tx) = &self.0 {
-            let _ = tx.send(Message::Slot(Event::Started {
+        let _ = self.tx.send(Message::Slot(
+            self.depth,
+            Event::Started {
                 slot,
                 episode,
                 node,
                 at: Instant::now(),
-            }));
-        }
+            },
+        ));
     }
 
     pub(super) fn finished(&self, slot: usize, verdict: Option<&NodeEvalVerdict>) {
-        if let Some(tx) = &self.0 {
-            let _ = tx.send(Message::Slot(Event::Finished {
+        let _ = self.tx.send(Message::Slot(
+            self.depth,
+            Event::Finished {
                 slot,
                 outcome: verdict.into(),
                 at: Instant::now(),
-            }));
-        }
+            },
+        ));
     }
 }
 
@@ -239,15 +252,16 @@ fn with_sinks<T>(
         });
         let (send, messages) = mpsc::channel();
         scope.spawn(move || {
-            let mut current = None;
+            let mut waves = BTreeMap::new();
             for message in messages {
                 match message {
-                    Message::Begin { depth, total, at } => {
-                        current = Some((depth, total, Wave::new(at)))
+                    Message::Scheduled { depth, count, at } => {
+                        let (total, _) = waves.entry(depth).or_insert_with(|| (0, Wave::new(at)));
+                        *total += count;
                     }
-                    Message::Slot(event) => {
-                        if let Some((depth, total, wave)) = &mut current {
-                            if let Some(tick) = wave.record(*depth, *total, event) {
+                    Message::Slot(depth, event) => {
+                        if let Some((total, wave)) = waves.get_mut(&depth) {
+                            if let Some(tick) = wave.record(depth, *total, event) {
                                 let _ = stderr.send(tick.line());
                                 if let Some(send) = &writer {
                                     let _ = send.send(tick);
@@ -414,6 +428,35 @@ mod tests {
         assert_eq!(finish(1, 119).unwrap().elapsed_s, 120);
         assert!(finish(0, 179).is_none());
         assert_eq!(finish(1, 180).unwrap().elapsed_s, 180);
+    }
+
+    #[test]
+    fn interleaved_depths_keep_separate_totals_and_running_slots() {
+        let mut ticks = Vec::new();
+        with_sinks(
+            |_| Ok(()),
+            Some(|tick: Tick| {
+                ticks.push((tick.depth, tick.done, tick.total_in_depth, tick.active));
+                Ok(())
+            }),
+            |sweep| {
+                let roots = sweep.wave(0, 11);
+                roots.started(0, 3, 0);
+                let children = sweep.wave(1, 5);
+                children.add(5);
+                for _ in 0..10 {
+                    children.finished(1, Some(&NodeEvalVerdict::Perfect));
+                    roots.finished(1, Some(&NodeEvalVerdict::Perfect));
+                }
+            },
+        );
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(
+            (ticks[0].0, ticks[0].1, ticks[0].2, ticks[0].3.as_str()),
+            (1, 10, 10, "-")
+        );
+        assert_eq!((ticks[1].0, ticks[1].1, ticks[1].2), (0, 10, 11));
+        assert!(ticks[1].3.contains("ep3.n0"));
     }
 
     #[test]

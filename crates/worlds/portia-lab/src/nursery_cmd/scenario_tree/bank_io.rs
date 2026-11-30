@@ -2,6 +2,9 @@
 //! construction (`--act`), and `H = 0` live-SQLite verification (`replay_lineage_on_live_driver` +
 //! `evaluate_node_submission`) for `--save-bank-json` / `--load-bank-json`.
 
+mod identity;
+pub use identity::{BankTreeInventory, ScenarioBankIdentity};
+
 use super::luna_rewriter::{
     rewrite_scenario_branch_tree, validate_disclosure, validate_rewritten_utterance, SharedRewriteTransport,
 };
@@ -19,12 +22,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Canonical schema tag written into [`NurseryScenarioBankJson::schema_version`].
+/// Historical bank format without a published content digest.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V3: &str = "portia-nursery-bank-v3";
+/// Current published bank format, including the bound partition and coordinate inventory.
+pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank
 /// saved via `--save-bank-json` and replayed via `--load-bank-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct NurseryScenarioBankJson {
     pub schema_version: String,
     pub partition: WorldPartition,
@@ -227,7 +233,7 @@ pub fn build_act_trees_for_filter_and_channel(
                 tree.tree_id = format!(
                     "eval_{}_{ep_idx:03}_{}",
                     tree.act.slug(),
-                    tree.world.domain_slug
+                    tree.world.domain_slug()
                 );
                 out.push(tree);
             }
@@ -242,11 +248,16 @@ pub fn build_act_trees_for_filter_and_channel(
 /// Verify every node in `bank` at `H = 0` via `replay_lineage_on_live_driver` and shadow-SQLite
 /// `evaluate_node_submission` (plus `validate_rewritten_utterance` on rewritten prompts).
 pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<()> {
+    verify_scenario_bank_sqlite_h0_with_worlds(bank, &mut BTreeSet::new())
+}
+
+pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
+    bank: &NurseryScenarioBankJson, checked: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
     ensure!(
-        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3,
-        "unsupported NurseryScenarioBankJson schema_version {:?} (expected {:?})",
-        bank.schema_version,
-        NURSERY_SCENARIO_BANK_SCHEMA_V3
+        matches!(bank.schema_version.as_str(), NURSERY_SCENARIO_BANK_SCHEMA_V3 | NURSERY_SCENARIO_BANK_SCHEMA_V4),
+        "unsupported NurseryScenarioBankJson schema_version {:?}",
+        bank.schema_version
     );
     ensure!(
         !bank.trees.is_empty(),
@@ -262,13 +273,14 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
         );
     }
 
+    bank.inventory()?;
+    bank.verify_distinct_worlds(checked)?;
     for tree in &bank.trees {
-        tree.validate_topology().with_context(|| format!("invalid topology for tree {}", tree.tree_id))?;
         ensure!(
-            tree.world.spec.partition == bank.partition,
+            tree.world.partition() == bank.partition,
             "tree {} partition {:?} does not match bank partition {:?}",
             tree.tree_id,
-            tree.world.spec.partition,
+            tree.world.partition(),
             bank.partition
         );
         ensure!(
@@ -384,7 +396,7 @@ pub fn save_verified_scenario_bank_json(
     path: &Path,
 ) -> Result<()> {
     verify_scenario_bank_sqlite_h0(bank)?;
-    crate::write_json_atomic_persist(path, bank)
+    crate::write_json_atomic_persist(path, &bank.published_document()?)
 }
 
 /// Load a [`NurseryScenarioBankJson`] from `path` and verify its schema version and partition tags.
@@ -398,48 +410,12 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
     let header: BankHeader<'_> = serde_json::from_str(&raw)
         .with_context(|| format!("invalid scenario bank header in {path:?}"))?;
     ensure!(
-        header.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3,
+        matches!(header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3 | NURSERY_SCENARIO_BANK_SCHEMA_V4),
         "unsupported scenario bank version {:?} in {path:?}; regenerate the bank using {}",
-        header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3,
+        header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     );
     let bank: NurseryScenarioBankJson = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid NurseryScenarioBankJson at {path:?}"))?;
-    ensure!(
-        !bank.trees.is_empty(),
-        "loaded NurseryScenarioBankJson at {path:?} contains zero trees"
-    );
-    for tree in &bank.trees {
-        ensure!(
-            tree.world.spec.partition == bank.partition,
-            "tree {} in {path:?} has partition {:?}, expected {:?}",
-            tree.tree_id,
-            tree.world.spec.partition,
-            bank.partition
-        );
-        ensure!(
-            tree.channel == bank.channel,
-            "tree {} in {path:?} has channel {:?}, expected {:?}",
-            tree.tree_id,
-            tree.channel,
-            bank.channel
-        );
-        for node in &tree.nodes {
-            ensure!(
-                node.session.channel == bank.channel,
-                "tree {} node {} in {path:?} has session channel {:?}, expected {:?}",
-                tree.tree_id,
-                node.node_id(),
-                node.session.channel,
-                bank.channel
-            );
-            use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
-            if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) {
-                ensure!(node.transition.entering.focused_primary().is_some(),
-                    "tree {} anaphoric node {} in {path:?} requires a live primary referent",
-                    tree.tree_id, node.node_id());
-            }
-        }
-    }
+        .map_err(|err| anyhow::anyhow!("invalid NurseryScenarioBankJson at {path:?}: {err}"))?;
     Ok(bank)
 }
 
@@ -483,7 +459,7 @@ pub(super) fn rewrite_trees_into_bank(
         trees = base_trees;
     }
     Ok(NurseryScenarioBankJson {
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
         partition,
         channel,
         seed,
@@ -603,11 +579,11 @@ pub fn select_stratified_canary_trees(
     let cap = k.min(matching.len());
     let single_tbl: Vec<&ScenarioBranchTree> = matching
         .iter()
-        .filter(|t| t.world.spec.table_count <= 1)
+        .filter(|t| t.world.table_count() <= 1)
         .collect();
     let multi_tbl: Vec<&ScenarioBranchTree> = matching
         .iter()
-        .filter(|t| t.world.spec.table_count > 1)
+        .filter(|t| t.world.table_count() > 1)
         .collect();
     if !single_tbl.is_empty() && !multi_tbl.is_empty() && cap >= 2 {
         let want_single = (cap / 2).min(single_tbl.len());
@@ -726,7 +702,7 @@ pub fn build_eval_scenario_bank_for_channel(
         let canary_nodes: usize = selected_canary.iter().map(|t| t.nodes.len()).sum();
         let exclude_domains: BTreeSet<String> = selected_canary
             .iter()
-            .map(|t| t.world.domain_slug.clone())
+            .map(|t| t.world.domain_slug().to_owned())
             .collect();
         let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
 
@@ -792,7 +768,7 @@ pub fn build_eval_scenario_bank_for_channel(
                     }
                     .materialize();
                     ep_cursor += 1;
-                    if !exclude_domains.contains(&cand.world.domain_slug) || ep_cursor > 64 {
+                    if !exclude_domains.contains(cand.world.domain_slug()) || ep_cursor > 64 {
                         let mut reindexed = cand;
                         reindexed.episode_index = out.len();
                         out.push(reindexed);
@@ -820,7 +796,7 @@ pub fn build_eval_scenario_bank_for_channel(
             let new_tree_id = format!(
                 "eval_{}_canary_{new_ep:03}_{}",
                 c_tree.act.slug(),
-                c_tree.world.domain_slug
+                c_tree.world.domain_slug()
             );
             if let Some(canon_map) = canary_spec
                 .canary_bank

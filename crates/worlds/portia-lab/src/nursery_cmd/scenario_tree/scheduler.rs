@@ -1,26 +1,24 @@
-//! BFS frontier-level `--jobs` worker-pool scheduler for [`super::ProceduralTreeRunConfig`].
+//! Dependency-ready `--jobs` worker-pool scheduler for [`super::ProceduralTreeRunConfig`].
 
 use super::bank_io::build_act_trees_for_filter_and_channel;
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
-use super::node_runner::{execute_single_scenario_node, NodeParentFrontier};
+use super::node_runner::{execute_single_scenario_node, ExecutedNodeOutcome, NodeParentFrontier};
 use super::{
     ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt,
     ScenarioNodeReceipt,
 };
 use crate::worker_pool::{
-    prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
+    prewarm_workers, run_on_lab_runtime, run_with_ready_workers, worker_slot_trace_jsonl,
 };
 use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_nursery::procedural_sql::{
-    BranchTreeConfig, ScenarioBranchTree, WorldPartition,
-};
+use portia_nursery::procedural_sql::{BranchTreeConfig, ScenarioBranchTree, WorldPartition};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
     ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +28,143 @@ struct ScheduledTreeEntry {
     tree: Arc<ScenarioBranchTree>,
     allowed_nodes: Option<BTreeSet<usize>>,
     canonical_intents: Arc<BTreeMap<usize, String>>,
+}
+
+/// Children are indexed once by parent. A positive beam ranks all parents at a depth
+/// within this tree. Unpruned sweeps can release a parent's children immediately.
+struct TreeFrontier {
+    children: BTreeMap<Option<usize>, Vec<usize>>,
+    beam_width: Option<usize>,
+    remaining_in_beam: usize,
+    candidates: Vec<(bool, usize, NodeParentFrontier)>,
+}
+
+struct ReadyNode {
+    tree_index: usize,
+    node_id: usize,
+    parent: Arc<NodeParentFrontier>,
+}
+
+impl TreeFrontier {
+    fn new(entry: &ScheduledTreeEntry, beam_width: Option<usize>) -> Self {
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for node in &entry.tree.nodes {
+            if entry
+                .allowed_nodes
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&node.node_id()))
+            {
+                children
+                    .entry(node.parent_node_id())
+                    .or_default()
+                    .push(node.node_id());
+            }
+        }
+        Self {
+            children,
+            beam_width: beam_width.filter(|&width| width > 0),
+            remaining_in_beam: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn release(
+        &mut self,
+        tree_index: usize,
+        parent_id: Option<usize>,
+        parent: NodeParentFrontier,
+    ) -> Vec<ReadyNode> {
+        let ids = self.children.remove(&parent_id).unwrap_or_default();
+        let parent = Arc::new(parent);
+        ids.into_iter()
+            .map(|node_id| ReadyNode {
+                tree_index,
+                node_id,
+                parent: Arc::clone(&parent),
+            })
+            .collect()
+    }
+
+    fn roots(&mut self, tree_index: usize) -> Vec<ReadyNode> {
+        let roots = self.release(tree_index, None, NodeParentFrontier::root());
+        self.remaining_in_beam = roots.len();
+        roots
+    }
+
+    fn completed(
+        &mut self,
+        tree_index: usize,
+        node_id: usize,
+        passed: bool,
+        state: NodeParentFrontier,
+    ) -> Vec<ReadyNode> {
+        let Some(width) = self.beam_width else {
+            return self.release(tree_index, Some(node_id), state);
+        };
+        self.candidates.push((passed, node_id, state));
+        self.remaining_in_beam -= 1;
+        if self.remaining_in_beam > 0 {
+            return Vec::new();
+        }
+        let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.sort_unstable_by_key(|(passed, id, _)| (!passed, *id));
+        let mut next = Vec::new();
+        for (_, id, state) in candidates.into_iter().take(width) {
+            next.extend(self.release(tree_index, Some(id), state));
+        }
+        self.remaining_in_beam = next.len();
+        next
+    }
+}
+
+#[derive(Default)]
+struct DepthResults {
+    outstanding: usize,
+    observed: usize,
+    scored: usize,
+    passed: usize,
+    happy: usize,
+    ungraded: usize,
+    failures: BTreeMap<(usize, usize), ForensicFailurePacket>,
+}
+
+/// Only this tree's beam may hold a completed parent's descendants. The shared pool can
+/// dispatch any other ready node as soon as a slot returns.
+async fn run_ready_trees<W: Send + 'static>(
+    workers: Vec<(usize, W)>,
+    mut frontiers: Vec<TreeFrontier>,
+    roots: VecDeque<ReadyNode>,
+    execute: impl Fn(&mut W, usize, ReadyNode) -> Result<ExecutedNodeOutcome> + Send + Sync + 'static,
+    mut record: impl FnMut(
+        usize,
+        ScenarioNodeReceipt,
+        Option<ForensicFailurePacket>,
+        usize,
+    ) -> Result<()>,
+) -> Result<()> {
+    run_with_ready_workers(
+        workers,
+        roots,
+        move |worker, slot, work| {
+            let tree = work.tree_index;
+            execute(worker, slot, work).map(|outcome| (tree, outcome))
+        },
+        |_, result, ready| {
+            let (tree, outcome) = result?;
+            let receipt = outcome.receipt;
+            let children = frontiers[tree].completed(
+                tree,
+                receipt.node_id,
+                receipt.verdict.is_pass(),
+                outcome.next_frontier,
+            );
+            record(tree, receipt, outcome.failure_packet, children.len())?;
+            ready.extend(children);
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn spawn_tree_worker_slot(
@@ -131,9 +266,22 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
     Ok(out)
 }
 
-fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledTreeEntry>> {
+fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity)> {
+    let candidates = candidate_trees(cfg)?;
+    // A filtered sweep still binds the complete input. Run-time rewrites and the
+    // actual words received by the worker are retained separately in each receipt.
+    let (bank_identity, candidates) = if let Some(bank) = &cfg.loaded_bank {
+        (bank.content_identity()?, candidates)
+    } else {
+        let bank = super::NurseryScenarioBankJson {
+            schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: cfg.seed,
+            rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
+        };
+        (bank.content_identity()?, bank.trees)
+    };
     let mut scheduled = Vec::new();
-    for base_tree in candidate_trees(cfg)? {
+    for base_tree in candidates {
         if let Some(id) = cfg.only_node {
             ensure!(id < base_tree.nodes.len(),
                 "--only-node {id} does not exist in episode {} ({}, {} nodes)",
@@ -161,7 +309,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             tree: Arc::new(tree), allowed_nodes, canonical_intents: Arc::new(canonical),
         });
     }
-    Ok(scheduled)
+    Ok((scheduled, bank_identity))
 }
 
 fn is_selected(cfg: &ProceduralTreeRunConfig, id: usize, tier: portia_nursery::EvalDifficultyTier) -> bool {
@@ -180,7 +328,7 @@ pub fn run_procedural_nursery_tree_sweep(
         config.self_check,
         config.structural_only,
     )?;
-    let scheduled_trees = build_scheduled_trees(config)?;
+    let (scheduled_trees, bank_identity) = build_scheduled_trees(config)?;
     let max_depth = scheduled_trees
         .iter()
         .map(|e| e.tree.max_depth)
@@ -188,12 +336,6 @@ pub fn run_procedural_nursery_tree_sweep(
         .unwrap_or(1);
     let total_upper_bound: usize = scheduled_trees.iter().map(|e| e.tree.nodes.len()).sum();
     let jobs = config.jobs.max(1).min(total_upper_bound.max(1));
-
-    let temp_dir = tempfile::Builder::new()
-        .prefix("portia_nursery_tree_")
-        .tempdir()
-        .context("failed allocating temporary directory for scenario-tree SQLite snapshots")?;
-    let snapshot_root = temp_dir.path().to_path_buf();
 
     let resolved_cartridge = if config.self_check || scheduled_trees.is_empty() {
         None
@@ -214,12 +356,14 @@ pub fn run_procedural_nursery_tree_sweep(
 
     let spawn_cfg = config.clone();
     let spawn_resolved = resolved_cartridge.clone();
-    let exec_cfg = Arc::new(config.clone());
+    let mut execution_config = config.clone();
+    execution_config.review_bank_sha256 = Some(bank_identity.bank_content_sha256.clone());
+    let exec_cfg = Arc::new(execution_config);
     let async_trees = scheduled_trees.clone();
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
-            let mut workers = prewarm_workers(jobs, move |slot, total| {
+            let workers = prewarm_workers(jobs, move |slot, total| {
                 spawn_tree_worker_slot(&spawn_cfg, spawn_resolved.as_deref(), slot, total)
             })
             .await?;
@@ -236,129 +380,116 @@ pub fn run_procedural_nursery_tree_sweep(
                 })
                 .unwrap_or((None, None));
 
-            let tree_count = async_trees.len();
-            let mut active_frontiers: Vec<BTreeMap<Option<usize>, NodeParentFrontier>> = (0
-                ..tree_count)
-                .map(|_| BTreeMap::from([(None, NodeParentFrontier::root())]))
+            let mut frontiers: Vec<_> = async_trees
+                .iter()
+                .map(|entry| TreeFrontier::new(entry, exec_cfg.beam_width))
                 .collect();
+            let roots: VecDeque<_> = frontiers
+                .iter_mut()
+                .enumerate()
+                .flat_map(|(index, frontier)| frontier.roots(index))
+                .collect();
+            let depth_count = max_depth.clamp(1, total_upper_bound.max(1));
+            let mut depths: Vec<_> = (0..depth_count).map(|_| DepthResults::default()).collect();
+            depths[0].outstanding = roots.len();
+            let slots = Arc::new(
+                depths
+                    .iter()
+                    .enumerate()
+                    .map(|(depth, level)| progress.wave(depth, level.outstanding))
+                    .collect::<Vec<_>>(),
+            );
+            let worker_slots = Arc::clone(&slots);
+            let worker_cfg = Arc::clone(&exec_cfg);
             let mut node_receipts_by_tree: Vec<Vec<ScenarioNodeReceipt>> =
-                vec![Vec::new(); tree_count];
-            let mut all_failures: Vec<ForensicFailurePacket> = Vec::new();
+                vec![Vec::new(); async_trees.len()];
+            let mut all_failures = Vec::new();
+            let mut next_summary = 0;
+            let happy_key = if exec_cfg.channel.is_subagent() {
+                "fully_happy_parent_agent"
+            } else {
+                "fully_happy_colleague"
+            };
+            // Keep the directory alive until the last running worker returns, including on
+            // fail-fast exits. Bank arms can reuse episode and node IDs across trees.
+            let snapshot_dirs = (0..async_trees.len())
+                .map(|_| {
+                    tempfile::Builder::new()
+                        .prefix("portia_nursery_tree_")
+                        .tempdir()
+                        .context("failed creating tree snapshot directory")
+                })
+                .collect::<Result<Vec<_>>>()?;
 
-            for depth in 0..max_depth {
-                let mut depth_work = Vec::new();
-                for (t_pos, entry) in async_trees.iter().enumerate() {
-                    let parent_map = &active_frontiers[t_pos];
-                    if parent_map.is_empty() {
-                        continue;
-                    }
-                    for node in entry.tree.nodes.iter().filter(|n| n.depth() == depth) {
-                        let nid = node.node_id();
-                        if let Some(ref allowed) = entry.allowed_nodes {
-                            if !allowed.contains(&nid) {
-                                continue;
-                            }
-                        }
-                        if let Some(parent_state) = parent_map.get(&node.parent_node_id()) {
-                            let canonical = entry.canonical_intents.get(&nid).cloned();
-                            depth_work.push((
-                                t_pos,
-                                Arc::clone(&entry.tree),
-                                node.clone(),
-                                canonical,
-                                parent_state.clone(),
-                            ));
-                        }
-                    }
-                }
-                if depth_work.is_empty() {
-                    break;
-                }
-
-                let snap_dir = snapshot_root.clone();
-                let cfg_ref = Arc::clone(&exec_cfg);
-                let slots = progress.wave(depth, depth_work.len());
-                let (level_outcomes, returned_workers) = run_with_prewarmed_workers(
-                    workers,
-                    depth_work,
-                    move |worker_opt, slot, (t_pos, tree, node, canonical, parent_state)| {
-                        slots.started(slot, tree.episode_index, node.node_id());
-                        let out = execute_single_scenario_node(
-                            &tree,
-                            &node,
-                            canonical,
-                            &parent_state,
-                            &snap_dir,
-                            &cfg_ref,
-                            worker_opt.as_mut(),
-                            slot,
-                        );
-                        slots.finished(slot, out.as_ref().ok().map(|out| &out.receipt.verdict));
-                        out.map(|out| (t_pos, out))
-                    },
-                ).await?;
-                workers = returned_workers;
-
-                let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =
-                    vec![Vec::new(); tree_count];
-                let mut depth_pass = 0usize;
-                let mut depth_happy = 0usize;
-                let mut depth_total = 0usize;
-                let mut depth_ungraded = 0usize;
-                for (t_pos, outcome) in level_outcomes {
-                    let nid = outcome.receipt.node_id;
-                    let ok = outcome.receipt.verdict.is_pass();
-                    let happy = outcome.receipt.is_colleague_satisfied();
-                    let scored = exec_cfg.difficulty_tiers.is_empty()
-                        || is_selected(&exec_cfg, nid, outcome.receipt.difficulty_tier);
-                    if scored {
-                        depth_total += 1;
-                        depth_pass += usize::from(ok);
-                        depth_happy += usize::from(happy);
-                        depth_ungraded += usize::from(outcome.receipt.verdict.is_ungraded());
-                        if let Some(pkt) = outcome.failure_packet {
-                            all_failures.push(pkt);
+            run_ready_trees(
+                workers,
+                frontiers,
+                roots,
+                move |worker, slot, work| {
+                    let entry = &async_trees[work.tree_index];
+                    let node = &entry.tree.nodes[work.node_id];
+                    let events = &worker_slots[node.depth()];
+                    events.started(slot, entry.tree.episode_index, work.node_id);
+                    let outcome = execute_single_scenario_node(
+                        &entry.tree,
+                        node,
+                        entry.canonical_intents.get(&work.node_id).cloned(),
+                        &work.parent,
+                        snapshot_dirs[work.tree_index].path(),
+                        &worker_cfg,
+                        worker.as_mut(),
+                        slot,
+                    );
+                    events.finished(slot, outcome.as_ref().ok().map(|out| &out.receipt.verdict));
+                    outcome
+                },
+                |tree_index, receipt, failure_packet, child_count| {
+                    let depth = receipt.depth;
+                    let node = receipt.node_id;
+                    let passed = receipt.verdict.is_pass();
+                    let level = &mut depths[depth];
+                    level.outstanding -= 1;
+                    level.observed += 1;
+                    if exec_cfg.difficulty_tiers.is_empty()
+                        || is_selected(&exec_cfg, node, receipt.difficulty_tier)
+                    {
+                        level.scored += 1;
+                        level.passed += usize::from(passed);
+                        level.happy += usize::from(receipt.is_colleague_satisfied());
+                        level.ungraded += usize::from(receipt.verdict.is_ungraded());
+                        if let Some(packet) = failure_packet {
+                            level.failures.insert((tree_index, node), packet);
                         }
                     }
-                    node_receipts_by_tree[t_pos].push(outcome.receipt);
-                    next_by_tree[t_pos].push((ok, nid, outcome.next_frontier));
-                }
-                if let Some(ref jsonl_path) = exec_cfg.failures_jsonl {
-                    write_failures_jsonl(jsonl_path, &all_failures)?;
-                }
-                let happy_key = if exec_cfg.channel.is_subagent() {
-                    "fully_happy_parent_agent"
-                } else {
-                    "fully_happy_colleague"
-                };
-                progress.line(format!(
-                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} {happy_key}={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
-                    depth_total.saturating_sub(depth_pass + depth_ungraded),
-                    all_failures.len()
-                ));
+                    node_receipts_by_tree[tree_index].push(receipt);
+                    if child_count > 0 {
+                        depths[depth + 1].outstanding += child_count;
+                        slots[depth + 1].add(child_count);
+                    }
 
-                for (t_pos, candidates) in next_by_tree.into_iter().enumerate() {
-                    let kept = if let Some(cap_k) = exec_cfg.beam_width.filter(|&k| k > 0) {
-                        let mut passing = Vec::new();
-                        let mut failing = Vec::new();
-                        for item in candidates {
-                            if item.0 {
-                                passing.push(item);
-                            } else {
-                                failing.push(item);
-                            }
+                    // Publish closed depths in order without gating work on unrelated trees.
+                    while next_summary < depths.len()
+                        && depths[next_summary].observed > 0
+                        && depths[next_summary].outstanding == 0
+                    {
+                        let level = &mut depths[next_summary];
+                        all_failures.extend(std::mem::take(&mut level.failures).into_values());
+                        if let Some(path) = &exec_cfg.failures_jsonl {
+                            write_failures_jsonl(path, &all_failures)?;
                         }
-                        passing.extend(failing);
-                        passing.truncate(cap_k);
-                        passing
-                    } else {
-                        candidates
-                    };
-                    active_frontiers[t_pos] = kept
-                        .into_iter()
-                        .map(|(_, nid, st)| (Some(nid), st))
-                        .collect();
-                }
+                        progress.line(format!(
+                            "[nursery] depth={} nodes={} passed={} {happy_key}={} failed={} ungraded={} cumulative_failures={}",
+                            next_summary, level.scored, level.passed, level.happy,
+                            level.scored - level.passed - level.ungraded, level.ungraded, all_failures.len(),
+                        ));
+                        next_summary += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            for receipts in &mut node_receipts_by_tree {
+                receipts.sort_unstable_by_key(|receipt| receipt.node_id);
             }
 
             Ok((node_receipts_by_tree, all_failures, provenance))
@@ -456,6 +587,7 @@ pub fn run_procedural_nursery_tree_sweep(
 
     Ok(ProceduralTreeSweepReport {
         schema_version: super::ReportSchemaVersion::V3,
+        bank_identity: Some(bank_identity),
         channel: config.channel,
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: report_cartridge_path.or(worker_cart_path),
@@ -485,4 +617,136 @@ pub fn run_procedural_nursery_tree_sweep(
         retained_failures,
         coroner_diagnoses,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn frontier(parents: &[Option<usize>], width: Option<usize>) -> TreeFrontier {
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for (node, parent) in parents.iter().enumerate() {
+            children.entry(*parent).or_default().push(node);
+        }
+        TreeFrontier {
+            children,
+            beam_width: width,
+            remaining_in_beam: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fast_tree_passes_its_frontier_to_grandchild_while_slow_root_is_blocked() {
+        for width in [None, Some(1)] {
+            let config = ProceduralTreeRunConfig {
+                self_check: true,
+                episodes: 2,
+                max_depth: 3,
+                branch_factor: 1,
+                beam_width: width,
+                ..Default::default()
+            };
+            let entries = build_scheduled_trees(&config).unwrap();
+            let mut frontiers: Vec<_> = entries
+                .iter()
+                .map(|entry| TreeFrontier::new(entry, width))
+                .collect();
+            let roots = frontiers
+                .iter_mut()
+                .enumerate()
+                .flat_map(|(i, f)| f.roots(i))
+                .collect();
+            let (release, gate) = mpsc::channel();
+            let gate = std::sync::Mutex::new(gate);
+            let snapshots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let mut completed = Vec::new();
+
+            run_on_lab_runtime(run_ready_trees(
+                vec![(0, ()), (1, ())],
+                frontiers,
+                roots,
+                move |_, slot, work| {
+                    if work.tree_index == 0 && work.node_id == 0 {
+                        gate.lock().unwrap().recv_timeout(Duration::from_secs(10))?;
+                    }
+                    let tree = &entries[work.tree_index].tree;
+                    let node = &tree.nodes[work.node_id];
+                    let outcome = execute_single_scenario_node(
+                        tree,
+                        node,
+                        None,
+                        &work.parent,
+                        snapshots[work.tree_index].path(),
+                        &config,
+                        None,
+                        slot,
+                    )?;
+                    if work.tree_index == 1 && node.depth() == 2 {
+                        assert!(outcome.receipt.lineage.unbroken());
+                        assert_eq!(outcome.receipt.inherited_history.len(), 2);
+                        release.send(())?;
+                    }
+                    Ok(outcome)
+                },
+                |tree, receipt, _, _| {
+                    completed.push((tree, receipt.depth));
+                    Ok(())
+                },
+            ))
+            .unwrap();
+            completed.sort_unstable();
+            assert_eq!(completed, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]);
+        }
+    }
+
+    #[test]
+    fn beam_selects_passes_then_node_ids_independent_of_completion_order() {
+        let parents = [None, None, None, None, Some(0), Some(1), Some(2), Some(3)];
+        for (width, expected) in [(1, vec![5]), (2, vec![5, 7]), (3, vec![5, 7, 4])] {
+            let mut frontier = frontier(&parents, Some(width));
+            assert_eq!(frontier.roots(0).len(), 4);
+            let mut released = Vec::new();
+            for id in [3, 2, 1, 0] {
+                assert!(released.is_empty());
+                released =
+                    frontier.completed(0, id, id == 1 || id == 3, NodeParentFrontier::root());
+            }
+            assert_eq!(
+                released.iter().map(|node| node.node_id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn serial_and_parallel_sweeps_report_the_same_ordered_lineages() {
+        let config = ProceduralTreeRunConfig {
+            self_check: true,
+            episodes: 3,
+            max_depth: 3,
+            branch_factor: 2,
+            beam_width: Some(1),
+            jobs: 1,
+            ..Default::default()
+        };
+        let serial = run_procedural_nursery_tree_sweep(&config).unwrap();
+        let parallel =
+            run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig { jobs: 3, ..config })
+                .unwrap();
+        assert_eq!(parallel.episodes.len(), serial.episodes.len());
+        for (left, right) in serial.episodes.iter().zip(&parallel.episodes) {
+            assert_eq!(left.tree_id, right.tree_id);
+            assert_eq!(left.nodes.len(), right.nodes.len());
+            assert!(right.nodes.windows(2).all(|w| w[0].node_id < w[1].node_id));
+            for (a, b) in left.nodes.iter().zip(&right.nodes) {
+                assert_eq!(
+                    (a.node_id, a.lineage, &a.verdict, &a.inherited_history),
+                    (b.node_id, b.lineage, &b.verdict, &b.inherited_history)
+                );
+            }
+        }
+    }
 }

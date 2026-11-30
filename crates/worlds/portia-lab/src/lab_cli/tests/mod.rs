@@ -465,7 +465,7 @@ fn archived_v2_report_renders_and_roundtrips_without_regrading() {
 fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end() {
     use crate::{
         load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter, NurseryActTier,
-        ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V3,
+        ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     };
     use portia_nursery::procedural_sql::{WorldPartition, XHardFlavor};
 
@@ -503,7 +503,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     crate::execute_lab_command(save_eval_cli.command).expect("save verified 220-node eval bank");
 
     let eval_bank = load_scenario_bank_json(&eval_bank_path).expect("load eval bank");
-    assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3);
+    assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4);
     assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
     assert_eq!(eval_bank.trees.len(), 36);
     let total_eval_nodes: usize = eval_bank.trees.iter().map(|t| t.nodes.len()).sum();
