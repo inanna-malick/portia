@@ -129,8 +129,7 @@ mod tests {
             operational_rows: rows.try_into().unwrap(),
             disturbances: OperationalDisturbances {
                 nullable_facet,
-                linked_history,
-            },
+                linked_history, ..Default::default() },
         })
     }
 
@@ -180,8 +179,7 @@ mod tests {
                     operational_rows: 1u16.try_into()?,
                     disturbances: OperationalDisturbances {
                         nullable_facet: facet,
-                        linked_history: history,
-                    },
+                        linked_history: history, ..Default::default() },
                     ..original
                 };
                 let reduced = size(candidate)?;

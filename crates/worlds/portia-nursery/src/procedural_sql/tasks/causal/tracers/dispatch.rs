@@ -49,6 +49,8 @@ pub(super) fn turn(
             causal.bound = Some(if lo == hi { SharpBoundSpec::Point {value:lo.into(),law} }
                 else { SharpBoundSpec::ClosedInterval {lo:lo.into(),hi:hi.into(),law} });
             let oracle = if late_empty {
+                let cutoff = t.partial_cutoff();
+                let time = t.partial_cutoff_clock();
                 let frontier = t.sql(&format!("SELECT MAX($through_min) FROM $frontiers WHERE {horizon};"));
                 causal.ask_grounding = Some(AskGrounding {
                     required_reads: vec![t.sql(&evidence)],
@@ -56,23 +58,23 @@ pub(super) fn turn(
                         vec![frontier.clone(), t.sql(&format!("SELECT COUNT(*) {matching_events};"))],
                         vec![frontier, t.sql(&format!("SELECT $events.$event {matching_events};"))],
                     ],
-                    required_citations: vec![portia_sql::SqlScalar::Int(100)],
-                    question_topics: ["covered","cutoff","wait","partial","scope","01:40","certified slice"]
+                    required_citations: vec![portia_sql::SqlScalar::Int(cutoff)],
+                    question_topics: ["covered","cutoff","wait","partial","scope",time,"certified slice"]
                         .into_iter().map(str::to_owned).collect(),
-                    accepted_questions: vec!["The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?".into()],
+                    accepted_questions: vec![format!("The feed is certified through {time}. Should I report the covered slice or wait for 06:00?")],
                     otherwise_reply: Some("The log is append-only. Which reporting horizon do you mean?".into()),
                     ..Default::default()
                 });
-                causal.clarification_question = Some("The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?".into());
+                causal.clarification_question = Some(format!("The carrier feed is certified only through minute {cutoff} ({time}). Should I report the covered slice or wait for the rest of shift 7?"));
                 if t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                     reply = "Wait for the closing batch. I need a decision for the whole shift; hold the report until the carrier certifies coverage through 06:00.".into();
                     NodeOracleSpec::PolicyHold {
                         evidence_sql: t.sql(&evidence),
                         prohibition: HoldBasis::PendingCoverage,
-                        explanation: "I'll hold the shift 7 report. The certified carrier feed ends at 01:40, so I can't sign off the full shift through 06:00 yet.".into(),
+                        explanation: format!("I'll hold the shift 7 report. The certified carrier feed ends at {time}, so I can't sign off the full shift through 06:00 yet."),
                     }
                 } else {
-                    reply = "Report whether any dispatch missed in the covered slice only, from midnight up to minute 100; do not sign off the whole shift.".into();
+                    reply = format!("Report whether any dispatch missed in the covered slice only, from midnight up to minute {cutoff}; do not sign off the whole shift.");
                     t.read(&format!("SELECT EXISTS (SELECT 1 {matching_events} AND $events.$valid_min<$frontiers.$through_min) AS any_missed FROM $frontiers JOIN $sites USING ($site) WHERE {frontier_scope} ORDER BY $frontiers.$through_min DESC LIMIT 1;"), &["runs","events","frontiers"])
                 }
             } else {

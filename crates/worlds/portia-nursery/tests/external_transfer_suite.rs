@@ -21,8 +21,8 @@ fn external_source_versions_and_partition_are_enforced() {
         assert!(ProceduralSqlWorld::for_purpose(purpose, fixture.seed(), state).is_err());
     }
     for disturbances in [
-        OperationalDisturbances { nullable_facet: true, linked_history: false },
-        OperationalDisturbances { nullable_facet: false, linked_history: true },
+        OperationalDisturbances { nullable_facet: true, linked_history: false, ..Default::default() },
+        OperationalDisturbances { nullable_facet: false, linked_history: true, ..Default::default() },
     ] {
         assert!(ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Transfer, fixture.seed(),
             CausalWorldState { disturbances, ..state }).is_err());

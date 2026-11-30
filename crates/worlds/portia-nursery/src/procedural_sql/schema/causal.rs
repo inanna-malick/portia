@@ -100,11 +100,21 @@ impl DbProjectionOp {
 pub struct OperationalDisturbances {
     pub nullable_facet: bool,
     pub linked_history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub three_valued_null_exclusion: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join_fanout: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lagging_frontier: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub between_turn_drift: bool,
 }
 
 impl OperationalDisturbances {
     pub(crate) const fn from_stratum(stratum: u64) -> Self {
-        Self { nullable_facet: stratum & 1 != 0, linked_history: stratum & 2 != 0 }
+        Self { nullable_facet: stratum & 1 != 0, linked_history: stratum & 2 != 0,
+            three_valued_null_exclusion: stratum & 4 != 0, join_fanout: stratum & 8 != 0,
+            lagging_frontier: stratum & 16 != 0, between_turn_drift: stratum & 32 != 0 }
     }
 
     pub(crate) const fn from_physical_seed(seed: u64) -> Self {
@@ -113,7 +123,7 @@ impl OperationalDisturbances {
     }
 
     pub const fn is_empty(&self) -> bool {
-        !self.nullable_facet && !self.linked_history
+        !self.nullable_facet && !self.linked_history && !self.three_valued_null_exclusion && !self.join_fanout && !self.lagging_frontier && !self.between_turn_drift
     }
 }
 

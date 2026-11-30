@@ -127,6 +127,12 @@ impl Tracer {
 
     /// Admissible completions of the Boolean target. A complete append-only frontier excludes
     /// every unobserved miss in the shift; a visible miss establishes existence immediately.
+    pub(crate) fn partial_cutoff(&self) -> i64 {
+        if self.disturbances.lagging_frontier { 80 } else { 100 }
+    }
+    pub(crate) fn partial_cutoff_clock(&self) -> &'static str {
+        if self.disturbances.lagging_frontier { "01:20" } else { "01:40" }
+    }
     pub fn dispatch_completion(&self, upper: bool) -> DispatchHistory {
         let DbProjectionOp::Dispatch {
             frontier,

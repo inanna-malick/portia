@@ -20,7 +20,7 @@ pub(super) fn seed(t: &Tracer, history: DispatchHistory) -> String {
     let cutoff = if frontier == DispatchFrontier::ShiftComplete {
         360
     } else {
-        100
+        t.partial_cutoff()
     };
     writeln!(
         sql,

@@ -10,6 +10,7 @@ pub(super) fn node(
     entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     let b = names(w);
+    let pending_floor = crate::procedural_sql::schema::causal::domains::jobs::pending_floor(w);
     let [d, did, tag, clock] = b.release;
     let [l, lid] = b.lease;
     let [r, rid, start, end] = b.run;
@@ -32,7 +33,7 @@ pub(super) fn node(
     );
     let bound = if unfinished {
         SharpBoundSpec::LowerBoundedRay {
-            lo: 1392.into(),
+            lo: pending_floor.into(),
             law: AlgebraicBoundLaw::NonNegativeElapsedFloor,
         }
     } else {
@@ -69,11 +70,11 @@ pub(super) fn node(
                 turn.ask_grounding = Some(AskGrounding {
                     required_reads: vec![observed.clone()],
                     alternative_reads: vec![by_deployment, by_lease],
-                    required_citations: vec![portia_sql::SqlScalar::Int(pending),portia_sql::SqlScalar::Int(1392)],
+                    required_citations: vec![portia_sql::SqlScalar::Int(pending),portia_sql::SqlScalar::Int(pending_floor)],
                     ..Default::default()
                 });
                 turn.evidence_sql.push(observed);
-                turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"));
+                turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least {pending_floor} seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
                 sql(&format!("{floor} AS mean_floor_seconds"))
             }else{sql(&format!("AVG({r}.{end}-{r}.{start}) AS mean_seconds"))};

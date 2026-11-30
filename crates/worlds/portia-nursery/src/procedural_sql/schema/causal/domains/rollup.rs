@@ -150,6 +150,16 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool, period_closed: bool) 
     // Both logs contain the same number and kinds of receipts. Only the receipt's owner differs.
     // Two background deliveries have no receipt, balancing the two repeated scan entries.
     let repeated_item = if retries { 6 } else { 7 };
+    let mut extra = String::new();
+    let [_, _, _, _, status, _, _] = b.item;
+    if w.state.disturbances.three_valued_null_exclusion {
+        // This delivery's cancellation was withdrawn. The absence of an exception is SQL NULL.
+        extra.push_str(&format!("UPDATE {i} SET {status}=NULL WHERE {iid}={k}+{n}+4;"));
+    }
+    if w.state.disturbances.join_fanout {
+        // An initially unconfirmed delivery now has two independent successful attempts.
+        extra.push_str(&format!("INSERT INTO {a} VALUES({k}+{n}+32,{k}+{n}+8,'{good}'),({k}+{n}+33,{k}+{n}+8,'{good}');"));
+    }
     let retry = format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+{repeated_item},'{good}'),({k}+{n}+31,{k}+{n}+{repeated_item},'{unsuccessful}');");
     format!("INSERT INTO {g} VALUES({slow_group},'{}'),({peer_group},'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
 WITH RECURSIVE history(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM history WHERE x<{n})
@@ -166,5 +176,5 @@ INSERT INTO {i} VALUES
  ({k}+{n}+6,{peer_group},{k},'2026-10-20T00:00:00Z',10500,NULL,NULL,0),
  ({k}+{n}+7,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9850,NULL,NULL,1),
  ({k}+{n}+8,{slow_group},{k}+1,'2026-10-20T00:00:00Z',9950,NULL,NULL,0);
-INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i} WHERE {iid}>{k}+2 OR {iid}>{k}+{n};{retry}",b.slow,b.peer,b.production,b.test)
+INSERT INTO {a} SELECT {iid},{iid},CASE WHEN {iid}={k}+{n}+8 THEN '{unsuccessful}' ELSE '{good}' END FROM {i} WHERE {iid}>{k}+2 OR {iid}>{k}+{n};{retry}{extra}",b.slow,b.peer,b.production,b.test)
 }
