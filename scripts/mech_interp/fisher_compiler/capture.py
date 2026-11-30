@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -328,6 +329,136 @@ def resolve_lowered_circuit_plan(
 _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 
+def require_compilable_capture(meta):
+    if meta.get("status") == "diagnostic_activations":
+        raise ValueError("diagnostic_activations have partial rule coverage and cannot compile a production cartridge")
+
+
+@dataclass(frozen=True)
+class OracleFitPolicy:
+    """Opt-in admission of supervised OrientTrunk decisions in the fit worlds."""
+    exclude_warranted_disagreements: bool = False
+    min_fit_worlds_per_rule: int = 0
+    min_fit_trajectories_per_rule: int = 0
+
+    def __post_init__(self):
+        for name in ("min_fit_worlds_per_rule", "min_fit_trajectories_per_rule"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if type(self.exclude_warranted_disagreements) is not bool:
+            raise ValueError("exclude_warranted_disagreements must be a boolean")
+
+    @staticmethod
+    def add_arguments(parser):
+        parser.add_argument("--exclude-warranted-disagreements", action="store_true",
+                            help="Withhold fit router labels contradicted by the observed unmasked mode and their isobar pairs.")
+        parser.add_argument("--min-fit-worlds-per-rule", type=int, default=0,
+                            help="Require each router rule to have positives in this many distinct fit worlds.")
+        parser.add_argument("--min-fit-trajectories-per-rule", type=int, default=0,
+                            help="Require this many distinct retained fit trajectories per router rule.")
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(getattr(args, "exclude_warranted_disagreements", False),
+                   getattr(args, "min_fit_worlds_per_rule", 0),
+                   getattr(args, "min_fit_trajectories_per_rule", 0))
+
+    def select(self, meta, tensors, world_ids, fit_worlds):
+        if self == OracleFitPolicy():
+            return meta, set(), None
+        if not world_ids or row_trajectory_ids(meta) != world_ids:
+            raise ValueError("Oracle fit policy requires explicit row_trajectory_ids aligned to capture rows")
+        root = Field(meta)
+        banks = meta.get("capture_row_banks")
+        if banks is not None and len(banks) != len(world_ids):
+            raise ValueError("capture_row_banks must align with oracle decision rows")
+        positives = {
+            ob["obligation_id"]: set(ob["positive_prompt_indices"])
+            for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"
+        }
+        if not positives:
+            raise ValueError("Oracle fit policy requires OrientTrunk obligations")
+        supports = {rule: (set(), set(), set()) for rule in positives}
+        accounted = {rule: set() for rule in positives}
+        raw_worlds, trajectory_worlds = {}, {}
+        unwarranted = set()
+        withheld = set()
+        for decision in root.get("oracle_decisions").items():
+            row = decision.get("router_row").uint(len(world_ids) - 1)
+            world = decision.get("world_id").uint(2**32 - 1)
+            if world != world_ids[row] or row in raw_worlds:
+                decision.fail("conflicting or duplicate router row/world")
+            if banks is not None and banks[row] != "OrientTrunk":
+                decision.fail("router row belongs to a different bank")
+            raw_worlds[row] = world
+            trajectory = decision.get("trajectory_id").text()
+            if len(trajectory) != 64 or not _is_valid_sha256_hex(trajectory):
+                decision.fail("invalid trajectory_id digest")
+            if trajectory_worlds.setdefault(trajectory.lower(), world) != world:
+                decision.fail("trajectory_id spans multiple worlds")
+            rule = decision.get("rule").text()
+            warranted = decision.get("warranted").boolean()
+            if not warranted:
+                unwarranted.add(row)
+            agrees = decision.get("model_agrees")
+            disagrees = agrees.value is not None and not agrees.boolean()
+            in_fit = fit_worlds is None or world in fit_worlds
+            exclude = in_fit and self.exclude_warranted_disagreements and warranted and disagrees
+            if exclude:
+                withheld.add(row)
+            canonical = decision.get("positive_router_row")
+            if canonical.value is None:
+                continue
+            positive = canonical.uint(len(world_ids) - 1)
+            if not warranted or world_ids[positive] != world or positive not in positives.get(rule, ()):
+                canonical.fail("positive_router_row conflicts with the warranted rule or world")
+            if banks is not None and banks[positive] != "OrientTrunk":
+                canonical.fail("supervised router row belongs to a different bank")
+            accounted[rule].add(positive)
+            if in_fit and not exclude:
+                rows, worlds, trajectories = supports[rule]
+                rows.add(positive)
+                worlds.add(world)
+                trajectories.add(trajectory.lower())
+
+        report = {}
+        obligations = []
+        for ob in meta["obligations"]:
+            rule = ob["obligation_id"]
+            if ob["bank_name"] == "OrientTrunk":
+                if accounted[rule] != positives[rule]:
+                    raise ValueError(f"{rule}: oracle_decisions do not account for every supervised router row")
+                rows, worlds, trajectories = supports[rule]
+                report[rule] = dict(fit_positive_rows=len(rows), fit_worlds=len(worlds),
+                                    fit_trajectories=len(trajectories))
+                if len(worlds) < self.min_fit_worlds_per_rule or len(trajectories) < self.min_fit_trajectories_per_rule:
+                    raise ValueError(f"{rule}: insufficient fit support ({len(worlds)} worlds, {len(trajectories)} trajectories)")
+                if self.exclude_warranted_disagreements:
+                    kept = [i for i in ob["positive_prompt_indices"]
+                            if i in rows or (fit_worlds is not None and world_ids[i] not in fit_worlds)]
+                    ob = dict(ob, positive_prompt_indices=kept)
+            obligations.append(ob)
+
+        excluded_pairs = set()
+        if self.exclude_warranted_disagreements and any(k.startswith("sibling_pairs.post_") for k in tensors):
+            pair_worlds = _pair_world_ids(meta, tensors)
+            endpoint_fields = list(root.get("sibling_pairs").get("router_rows").items())
+            if pair_worlds is None or len(endpoint_fields) != len(pair_worlds):
+                raise ValueError("Sibling-pair router rows require aligned world IDs")
+            for i, endpoints in enumerate(endpoint_fields):
+                pair = [field.uint(len(world_ids) - 1) for field in endpoints.items()]
+                if len(set(pair)) != 2 or len(pair) != 2 or any(
+                        row in unwarranted or row not in raw_worlds or raw_worlds[row] != pair_worlds[i] for row in pair):
+                    endpoints.fail("pair endpoints must be distinct warranted decisions from its world")
+                if withheld.intersection(pair):
+                    excluded_pairs.add(i)
+        return dict(meta, obligations=obligations), excluded_pairs, dict(
+            exclude_warranted_disagreements=self.exclude_warranted_disagreements,
+            min_fit_worlds_per_rule=self.min_fit_worlds_per_rule,
+            min_fit_trajectories_per_rule=self.min_fit_trajectories_per_rule,
+            withheld_fit_decisions=len(withheld), withheld_fit_pairs=len(excluded_pairs), rules=report)
+
+
 def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
     if ids := row_trajectory_ids(meta):
         if len(ids) != n_rows:
@@ -407,7 +538,7 @@ def _pair_world_ids(meta, tensors, header_metadata=None):
     return ids
 
 
-def _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics):
+def _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics, excluded_pairs=()):
     """Resolve per-pair provenance before indexing midpoints *or* their centering weights."""
     keep = slice(None)
     status, used = "full_corpus", n_pairs
@@ -417,6 +548,10 @@ def _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics):
     if fit_trajs is not None:
         keep = [idx for idx, world in enumerate(ids or ()) if world is not None and world in fit_trajs]
         status = "omitted_unpartitioned" if ids is None else "fit_only"
+        used = len(keep)
+    if excluded_pairs:
+        candidates = range(n_pairs) if fit_trajs is None else keep
+        keep = [index for index in candidates if index not in excluded_pairs]
         used = len(keep)
     if diagnostics is not None:
         diagnostics.update(status=status, total_pairs=n_pairs, used_pairs=used)

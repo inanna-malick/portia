@@ -434,7 +434,7 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     .expect("checkpoint lineage");
     let checkpoint_wire: String = frontier.wire_history.iter().map(|s| s.text.as_str()).collect();
     let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style(
-        &tree, deep_node.node_id(), &BankResolutionPolicy::default(), portia_core::QwenTurnWireStyle::PostThinkDirect,
+        &tree, deep_node.node_id(), &BankResolutionPolicy::default(), portia_core::QwenTurnWireStyle::PostThinkDirect, None,
     ).unwrap();
     let openers: Vec<_> = post.wire_history.iter().filter(|span| matches!(
         span.kind, portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. }
@@ -562,12 +562,14 @@ for line in sys.stdin:
         &prefix,
         EpistemicRuleTag::R10ResultAfterVerify,
         r#"{"rows":[],"summary":"Updated 1 record."}"#,
+        None,
     )
     .expect("capture empty-rows R10");
     h.capture_rule_turn(
         &prefix,
         EpistemicRuleTag::R4ResultReadonlyAnswer,
         r#"{"rows":[{"id":7}],"summary":"Returned 1 matching row."}"#,
+        None,
     )
     .expect("capture nonempty-rows R4");
 

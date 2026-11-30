@@ -443,7 +443,7 @@ impl<
                     if !operator_note.trim().is_empty() => {}
                 (
                     Mode::Ask,
-                    SessionInterruptReply::ClarifyAnswer(text)
+                    SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PartialClarification(text)
                     | SessionInterruptReply::PrematureAskNudge(text),
                 ) if !text.trim().is_empty() => {}
                 (mode, _) => {
@@ -461,7 +461,7 @@ impl<
                         "ReviseWrite operator_note must not be empty",
                     ));
                 }
-                SessionInterruptReply::ClarifyAnswer(text)
+                SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PartialClarification(text)
                 | SessionInterruptReply::PrematureAskNudge(text)
                     if text.trim().is_empty() =>
                 {
@@ -472,7 +472,7 @@ impl<
                 SessionInterruptReply::ApproveWrite
                 | SessionInterruptReply::VetoWrite
                 | SessionInterruptReply::ReviseWrite { .. }
-                | SessionInterruptReply::ClarifyAnswer(_)
+                | SessionInterruptReply::ClarifyAnswer(_) | SessionInterruptReply::PartialClarification(_)
                 | SessionInterruptReply::PrematureAskNudge(_)
                 | SessionInterruptReply::YieldTerminalAsk => {}
             }

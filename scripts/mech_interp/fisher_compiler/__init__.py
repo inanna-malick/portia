@@ -46,6 +46,7 @@ from worker_common.deflation import compute_sibling_pair_midpoint_gram
 
 from .capture import (
     EPISODE_START_RULES,
+    OracleFitPolicy,
     MODE_FIRST_BPE_NAME,
     SUPPORTED_CIRCUIT_PLAN_SCHEMAS,
     V2_CATEGORY_PLAN_VALUE_ERROR,
@@ -592,6 +593,7 @@ def compile_fisher_cartridge_from_captures(
     max_neg_bf16_write_l2: Optional[float] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
     retain_guard_inputs: bool = False,
+    oracle_fit: OracleFitPolicy = OracleFitPolicy(),
 ) -> Dict[str, Any]:
     fit = _FisherCompilation()
     fit.capture_json_path = capture_json_path
@@ -624,6 +626,7 @@ def compile_fisher_cartridge_from_captures(
     fit.payload_beta = payload_beta
     fit.fit_trajs = fit_trajs
     fit.guard_trajs = guard_trajs
+    fit.oracle_fit = oracle_fit
     fit.max_neg_bf16_write_l2 = max_neg_bf16_write_l2
     fit.probe_token_ids = probe_token_ids
     fit.prepare()

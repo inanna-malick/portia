@@ -14,6 +14,7 @@ def fit_sibling_pair_g_pair_whitener(
     layer: int,
     d: int,
     *, fit_trajs: set[int] | None = None, meta: dict | None = None, diagnostics: dict | None = None,
+    excluded_pairs: Sequence[int] | set[int] = (),
 ) -> Tuple[Optional[torch.Tensor], int]:
     """Compute `G_pair = sum_p w_p d_p d_p^T` from `sibling_pairs.post_pos_mean.<L>` & `post_neg_mean.<L>` sidecar keys."""
     pos_k, neg_k = f"sibling_pairs.post_pos_mean.{layer}", f"sibling_pairs.post_neg_mean.{layer}"
@@ -27,7 +28,7 @@ def fit_sibling_pair_g_pair_whitener(
             f"Malformed sibling_pairs midpoint tensors for layer {layer}: pos={tuple(pos_m.shape)}, neg={tuple(neg_m.shape)}, d={d}"
         )
     n_pairs = int(pos_m.shape[0])
-    keep, used = _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics)
+    keep, used = _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics, excluded_pairs)
     if not used:
         return (_pkg.torch.zeros((d, d)) if fit_trajs is None else None), 0
     w_t = tensors.get("sibling_pairs.world_weights")

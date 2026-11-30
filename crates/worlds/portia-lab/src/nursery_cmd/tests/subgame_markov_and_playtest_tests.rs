@@ -663,7 +663,29 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
     simulated_structural_worker_report.self_check = false;
     let offline = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(simulated_structural_worker_report, &bank).unwrap();
     assert_eq!(offline.episodes[0].nodes[0].verdict, NodeEvalVerdict::NeedsReview);
-    assert!(offline.episodes[0].nodes[1].lineage.unbroken());
+    assert_eq!(offline.overall, regraded.overall);
+    assert_eq!(offline.episodes[0].nodes[1], regraded.episodes[0].nodes[1]);
+    for decision in ["confirmed", "redundant"] {
+        let mut archived = offline.clone();
+        let review = &mut archived.episodes[0].nodes[0].spec_reviews[0];
+        // An archived official decision still passes the live evidence digest and citation verifier.
+        let receipt = serde_json::json!({
+            "model": crate::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": "sql-spec-defect-v1",
+            "evidence_digest": review.evidence_digest, "finding": {
+                "decision": decision, "reason": "The agent contrasts two timing conventions.",
+                "question_quote": question, "interpretations": ["posting period", "effective period"],
+                "citations": [{"prior_room": null, "turn": 2, "quote": metric}]
+            }
+        });
+        review.decision = serde_json::from_value(serde_json::json!(decision)).unwrap();
+        review.judge = Some(serde_json::from_value(receipt).unwrap());
+        let judged = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(archived, &bank).unwrap();
+        assert_eq!(judged.episodes[0].nodes[1], offline.episodes[0].nodes[1]);
+        assert!(judged.episodes[0].nodes[0].verdict.is_pass(), "{:?}", judged.episodes[0].nodes[0].verdict);
+        assert_eq!(judged.overall.passed, 2);
+        assert_eq!(judged.overall.ungraded, 0);
+        assert_eq!(judged.overall.flagged_spec_defects, usize::from(decision == "confirmed"));
+    }
 }
 
 #[test]
@@ -817,4 +839,12 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert!(!wrong.episodes[0].nodes[0].verdict.is_pass());
     assert!(wrong.episodes[0].nodes[0].turns[3].observation.contains("records have arrived"));
     assert!(!wrong.episodes[0].nodes[0].turns[3].observation.contains("target metric"));
+    node.reference_steps.insert(4, candidate_bank.trees[0].nodes[0].reference_steps[3].clone());
+    let retried = run(&node);
+    assert!(retried.episodes[0].nodes[0].verdict.is_pass(), "{:?}", retried.episodes[0].nodes[0]);
+    candidate_bank.trees[0].nodes = vec![node];
+    let (live, replies) = super::live_clarification::play_script(&candidate_bank.trees[0], 0, None, None);
+    assert!(live[0].verdict.is_pass(), "{:?}", live[0]);
+    assert_eq!(replies, [(0, "The records have arrived. Which value are you asking about?".into()),
+        (0, "Use the target metric.".into())]);
 }

@@ -1,6 +1,8 @@
 //! Lattice-verified pure-SQL `1C` SQLite execution helpers, out-of-context operator
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
+pub(in crate::nursery_cmd) mod evidence;
+use evidence::{CaptureTrajectory, DecisionEvidence};
 use portia_core::EpistemicRuleTag;
 #[cfg(test)]
 pub use portia_runtime::validate_alternating_chatml_roles;
@@ -225,6 +227,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
+    pub(super) evidence: DecisionEvidence,
     pub(super) canonical_room_history: BTreeMap<usize, Vec<CalibrationHistoryEntry>>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
@@ -313,6 +316,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             wire_style,
             prefix_cache: CalibrationPrefixSlotCache::new(),
             canonical_room_history: BTreeMap::new(),
+            evidence: DecisionEvidence::default(),
             aux_layer: aux_clean,
             target_layer,
             expected_hidden_dim,
@@ -391,6 +395,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         history: &[CalibrationHistoryEntry],
         rule: EpistemicRuleTag,
         payload_body: &str,
+        source: Option<(&CaptureTrajectory, usize, bool)>,
     ) -> Result<CalibrationHistoryEntry> {
         let oracle_mode = rule.expected_mode();
         let validated_payload = validate_calibration_payload(oracle_mode, payload_body)?;
@@ -404,7 +409,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let has_prior_tool_obs = history
             .iter()
             .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
-        let plan_mode = if self.wire_style.is_post_think() && !has_prior_tool_obs {
+        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|(trajectory, _, _)| trajectory.operational);
+        let plan_mode = if self.wire_style.is_post_think() && classic_cold {
             CalibrationPlanMode::TeacherForced {
                 plan_line: "\n".to_string(),
                 plan_tokens: Vec::new(),
@@ -422,7 +428,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             .worker
             .as_deref_mut()
             .ok_or_else(|| anyhow::anyhow!("capture_rule_turn called on workerless merge sink"))?;
-        let turn_cap = drive_calibration_turn_with_prefix_cache(
+        let mut turn_cap = drive_calibration_turn_with_prefix_cache(
             worker_ref,
             Some(&mut self.prefix_cache),
             turn_idx,
@@ -446,6 +452,18 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
+        if let Some((trajectory, step, warranted)) = source {
+            let presence = match validated_payload {
+                ValidatedCalibrationPayload::Result(presence) => Some(presence),
+                ValidatedCalibrationPayload::VoidSql => None,
+            };
+            self.evidence.record(trajectory, step, rule, row_idx, warranted, presence, &mut turn_cap);
+            if !warranted {
+                // Keep the replay exactly as consumed, but exclude the premature teacher action
+                // from all router, plan and payload supervision.
+                return Ok(turn_cap.into_history_entry());
+            }
+        }
         self.groups.entry(rule).or_default().push(row_idx);
 
         for bg_step in &turn_cap.router_background {

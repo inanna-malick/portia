@@ -27,12 +27,14 @@ if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
 from mech_interp.fisher_compiler import (
+    OracleFitPolicy,
     compile_fisher_cartridge_from_captures,
     evaluate_existing_cartridge_on_split,
     load_capture_bundle,
     render_fisher_vs_conic_diagnostics_figure,
 )
 from mech_interp.model_hooks import load_qwen_for_mech_interp
+from mech_interp.fisher_compiler.capture import require_compilable_capture
 from mech_interp.workbench.attribution import run_repeated_turn_deltanet_and_gqa_xray
 from mech_interp.workbench.ribbon import (
     compute_ribbon_crossfire_and_tail_margins,
@@ -191,6 +193,7 @@ def _reserve_tag(root, tag):
 
 def main() -> None:
     ap = argparse.ArgumentParser(description='Compile SQL v5 against the harvest Rust plan and CalibrationTrain sidecar.')
+    OracleFitPolicy.add_arguments(ap)
     ap.add_argument('--captures', required=True, type=Path)
     ap.add_argument('--plan-source', choices=('embedded', 'fresh'), default='embedded',
                     help='embedded: exact harvest recipe (default, no CLI); fresh: require parity with harvest')
@@ -216,6 +219,7 @@ def main() -> None:
 
 
 def _compile_rungs(args, rungs):
+    oracle_fit = OracleFitPolicy.from_args(args)
     _, model_id = resolve_scale_config(args.tag, args.model)
     cart_suffix = f'{args.tag}_base' if model_id.lower().endswith('-base') else args.tag
     for rung in rungs:
@@ -223,6 +227,7 @@ def _compile_rungs(args, rungs):
         if existing.exists():
             raise FileExistsError(f'refusing mixed outputs; choose a fresh --out-root ({existing})')
     meta, tensors = load_capture_bundle(args.captures)
+    require_compilable_capture(meta)
     if meta['model_family'] != model_id or not meta.get('_opened_sidecar_bytes_sha256'):
         raise ValueError(f'expected {model_id} capture with verified safetensors')
     wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
@@ -281,6 +286,7 @@ def _compile_rungs(args, rungs):
         path = args.out_root / f'cartridges_{rung}' / f'portia_{rung}_unified_cartridge_{cart_suffix}.json'
         if stage < 2:
             options = dict(preloaded_bundle=(meta, tensors), extra_widened_slots=4 if stage else 0,
+                           oracle_fit=oracle_fit,
                            model=model, tokenizer=tokenizer, circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
                            enable_unblending_clutches=bool(stage), enable_toolobs_decay_scrub=bool(stage), probe_token_ids=ids)
             core_cv = compile_fisher_cartridge_from_captures(args.captures, fit_trajs=fit, guard_trajs=guard, **options)
@@ -326,6 +332,8 @@ def _compile_rungs(args, rungs):
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
                        sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening'],
                                                    full_corpus=full['sibling_pair_whitening']),
+                       **({'oracle_fit_support': {'cv': core_cv['oracle_fit_support'], 'full': full['oracle_fit_support']}}
+                          if 'oracle_fit_support' in core_cv else {}),
                        supplemental_guard_layers=sorted(set(synthetic) - set(tensors)),
                        diagnostics_scope=dict(silence='odd worlds, published full-fit weights (not CV)',
                                               crossfire='odd worlds, full-fit fused weights (not CV)' if stage else 'odd worlds, even-fit core'),

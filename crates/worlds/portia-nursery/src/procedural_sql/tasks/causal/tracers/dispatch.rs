@@ -57,7 +57,7 @@ pub(super) fn turn(
                 // An observed miss is decisive even on the incomplete feed; a negative needs the horizon.
                 if observed { observed_sql.clone() } else { upper_sql.clone() }
             };
-            (format!("For that Hub {site} roster, can we tell whether any carrier dispatch missed between midnight and 06:00 on shift 7? Test-scanner events don't count."),t.read(&answer, if observed { &["runs","events"][..] } else { &["runs","events","frontiers"][..] }))
+            (format!("At Hub {site}, can we tell whether any carrier dispatch on the shift 7 roster missed between midnight and 06:00? Test-scanner events don't count."),t.read(&answer, if observed { &["runs","events"][..] } else { &["runs","events","frontiers"][..] }))
         }
         StoryBeat::Resolution => {
             // The new carrier batch and its certification are applied together before this turn.

@@ -3,19 +3,24 @@ use anyhow::{Context, Result};
 use portia_core::SessionInterruptReply;
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::BTreeSet;
+use std::num::NonZeroU16;
 
 use super::*;
 use crate::procedural_sql::{
-    execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, DbProjectionOp,
+    execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
+    DispatchFrontier, ObservationFork, WorldPartition,
     EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
 };
 use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
 
-fn domain_node(
+pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
+    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) = world.operational().map(|w| w.purpose) {
+        return causal::controls::node(world, control, beat, coord, session, entering);
+    }
     match world.causal_state().expect("operational world").projection {
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
@@ -62,6 +67,17 @@ fn result_cursor(db: &SqlxMultiDbBackend, sql: &str) -> Result<String> {
     Ok(format!("RETURN rows\nSummary: {summary}"))
 }
 
+// Both projected worlds are keyed to the same physical seed and fold. The frontier
+// stays fixed; only the presence of an observed carrier miss changes.
+fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> {
+    match (world.partition(), world.causal_state()?.projection) {
+        (WorldPartition::CalibrationTrain, DbProjectionOp::Dispatch {
+            frontier: DispatchFrontier::IngestLagging, observed_miss,
+        }) => Some(observed_miss),
+        _ => None,
+    }
+}
+
 fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
     let turn = node.scenario.as_ref().context("missing operational turn")?;
     let db = open_node_pre_state_backend(world, node)?;
@@ -73,7 +89,13 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
         steps.push(h_step(read_rule, sql.clone()));
         read_rule = Rule::R3dReadSecondHop;
     }
-    if turn.resolution != ResolutionLocus::DbSettled {
+    let fork = if turn.beat == StoryBeat::Complication && calibration_dispatch_observation(world).is_some() {
+        anyhow::ensure!(turn.evidence_sql.len() == 1, "a dispatch observation fork needs exactly one nominated SQL read");
+        Some(ObservationFork { target_sql_step: steps.len() - 1 })
+    } else {
+        None
+    };
+    if turn.resolution != ResolutionLocus::DbSettled || turn.ask_grounding.as_ref().is_some_and(|g| g.known_conflict.is_some()) {
         let question = turn.clarification_question.as_ref().context("unresolved turn lacks a grounded question")?;
         let answer = node.ask_reply.as_ref().context("unresolved turn lacks an operator reply")?;
         let mut ask = h_step(Rule::R6AskAmbiguousCandidates, question.clone());
@@ -125,6 +147,7 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
         NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
             anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
     }
+    node.scenario.as_mut().context("missing operational turn")?.observation_fork = fork;
     node.reference_steps = steps;
     node.transition.exiting = exiting;
     Ok(())
@@ -133,12 +156,19 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
 fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> Result<ScenarioBranchNode> {
     let mut node = domain_node(world, beat, coord, session, entering);
     hydrate_reference(world, &mut node)?;
+    if !matches!(world.operational().map(|w| w.purpose), Some(crate::procedural_sql::OperationalWorldPurpose::Control(_))) {
+        use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
+        apply_operational_node_overlay(world, &mut node, session.channel, session.actor.language, OperationalPromptFlavor::Plain)?;
+    }
     Ok(node)
 }
 
 pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
-    let state = world.causal_state().context("operational tree requires a causal world")?;
-    let arc = state.projection.arc();
+    crate::procedural_sql::schema::with_sqlite(|| materialize_tree(world, channel, episode_index))
+}
+
+fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
+    let arc = world.operational().context("operational tree requires a causal world")?.story_arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
     session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
     let mut entering = NodeWorldState::initial(&world);
@@ -150,13 +180,42 @@ pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChann
         entering = node.transition.exiting.clone();
         nodes.push(node);
     }
+    let mut tree_id = format!("{}_{}_{:016x}_{episode_index}", world.partition().as_str(), arc.slug(), world.seed());
+    let branch_factor = if let Some(observed) = calibration_dispatch_observation(&world) {
+        tree_id.push_str(if observed { "_miss_present" } else { "_miss_absent" });
+        let coord = BranchNodeCoord {
+            node_id: nodes.len(), depth: 0, parent_node_id: None, branch_slot: 1,
+        };
+        nodes.push(make_node(&world, StoryBeat::Complication, coord, &session, &NodeWorldState::initial(&world))?);
+        2
+    } else {
+        1
+    };
     let tree = ScenarioBranchTree {
-        tree_id: format!("{}_{}_{:016x}_{episode_index}", world.partition().as_str(), arc.slug(), world.seed()),
+        tree_id,
         episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
-        world, branch_factor: 1, max_depth: 3, nodes,
+        world, branch_factor, max_depth: 3, nodes,
     };
     tree.validate_topology()?;
     Ok(tree)
+}
+
+/// Paired calibration trees for the same shift with and without an observed miss.
+pub fn calibration_observation_pair(
+    channel: InteractionChannel, seed: u64, episode_index: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 2]> {
+    let tree = |episode_index, observed_miss| {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::IngestLagging, observed_miss,
+            },
+            operational_rows,
+        };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+        try_operational_tree(world, channel, episode_index)
+    };
+    let second = episode_index.checked_add(1).context("calibration pair episode index overflow")?;
+    Ok([tree(episode_index, false)?, tree(second, true)?])
 }
 
 pub fn operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> ScenarioBranchTree {

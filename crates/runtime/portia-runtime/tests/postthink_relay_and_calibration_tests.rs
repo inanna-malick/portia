@@ -524,6 +524,9 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     .expect("PostThinkDirect calibration turn 1 with verbose think truncation");
 
     assert!(cap1.plan_rows.is_empty());
+    let emitted = cap1.post_think.as_ref().unwrap().model_emission.as_ref().unwrap();
+    assert_eq!(emitted.text, "Verbose multi-table analysis without closing tag");
+    assert_eq!(emitted.token_ids, vec![501; 8]);
     assert_eq!(
         cap1.generated_plan_line,
         "Verbose multi-table analysis without closing tag\n"
