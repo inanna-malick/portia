@@ -830,7 +830,7 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
             .0,
         NodeEvalVerdict::NeedsReview
     );
-    let neutral = prepare(&BoundedAnswerEvidence::neutral_caption(1));
+    let neutral = prepare(&BoundedAnswerEvidence::neutral_caption(1, portia_nursery::ScenarioLanguage::English));
     assert!(!neutral.independent_bound_review);
     assert!(finalize_prepared_rubric(neutral, GradingMode::Structural)
         .unwrap()
