@@ -141,6 +141,12 @@ pub struct CausalTurn {
     pub resolution: ResolutionLocus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
+    /// Queries the canonical trajectory performs before its decision or clarification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_sql: Vec<String>,
+    /// The question justified by the disclosed evidence on the canonical trajectory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_grounding: Option<AskGrounding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +159,6 @@ pub struct CausalTurn {
 
 impl CausalTurn {
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, before_turn_sql: Vec::new(), ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
+        Self { arc, beat, resolution, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
     }
 }
