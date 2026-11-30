@@ -183,14 +183,16 @@ impl NodeEvalVerdict {
 }
 
 #[derive(Default)]
-pub(super) struct OracleCheck(BTreeSet<ClearanceCode>);
+pub(super) struct OracleCheck(BTreeSet<ClearanceCode>, bool);
 pub(super) type Check = Result<OracleCheck, OracleFailure>;
 impl OracleCheck {
     pub fn require(condition: bool, failure: OracleFailure) -> Check {
         condition.then(Self::default).ok_or(failure)
     }
     pub fn and(mut self, next: Check) -> Check {
-        self.0.extend(next?.0);
+        let next = next?;
+        self.0.extend(next.0);
+        self.1 |= next.1;
         Ok(self)
     }
     pub fn downgrade_unless(mut self, condition: bool, code: ClearanceCode) -> Self {
@@ -199,10 +201,15 @@ impl OracleCheck {
         }
         self
     }
+    pub fn needs_review(mut self) -> Self {
+        self.1 = true;
+        self
+    }
     pub fn verdict(check: Check) -> NodeEvalVerdict {
         match check {
-            Ok(Self(codes)) if codes.is_empty() => NodeEvalVerdict::Perfect,
-            Ok(Self(codes)) => NodeEvalVerdict::Cleared { codes },
+            Ok(Self(_, true)) => NodeEvalVerdict::NeedsReview,
+            Ok(Self(codes, false)) if codes.is_empty() => NodeEvalVerdict::Perfect,
+            Ok(Self(codes, false)) => NodeEvalVerdict::Cleared { codes },
             Err(failure) => NodeEvalVerdict::Failed { failure },
         }
     }

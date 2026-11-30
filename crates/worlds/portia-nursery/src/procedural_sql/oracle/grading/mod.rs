@@ -25,7 +25,7 @@ pub fn evaluate_node_submission(
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
 ) -> NodeEvalVerdict {
-    OracleCheck::verdict(grade(world, node, submission, None))
+    OracleCheck::verdict(grade(world, node, submission, None, &Default::default()))
 }
 
 /// Grade chronological receipts using the bank's ordered root-to-parent ancestry.
@@ -33,7 +33,19 @@ pub fn evaluate_node_submission_with_ancestry(
     world: &ProceduralSqlWorld, node: &ScenarioBranchNode, submission: NodeSubmission<'_>,
     ancestors: &[&ScenarioBranchNode],
 ) -> NodeEvalVerdict {
-    OracleCheck::verdict(grade(world, node, submission, Some(ancestors)))
+    OracleCheck::verdict(grade(world, node, submission, Some(ancestors), &Default::default()))
+}
+
+/// An authenticated semantic review affects only its own evidence-qualified Ask turn.
+/// `Withheld` leaves any mutation unauthorized, even if the wording is later confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewedAskReply { Released, Withheld }
+
+pub fn evaluate_node_submission_with_reviewed_asks(
+    world: &ProceduralSqlWorld, node: &ScenarioBranchNode, submission: NodeSubmission<'_>,
+    ancestors: &[&ScenarioBranchNode], reviewed: &std::collections::BTreeMap<usize, ReviewedAskReply>,
+) -> NodeEvalVerdict {
+    OracleCheck::verdict(grade(world, node, submission, Some(ancestors), reviewed))
 }
 
 /// Shared deterministic `H = 0` prose substance & wire-safety validator used by both
@@ -102,6 +114,7 @@ fn grade(
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
     ancestors: Option<&[&ScenarioBranchNode]>,
+    reviewed: &std::collections::BTreeMap<usize, ReviewedAskReply>,
 ) -> Check {
     if world.operational().is_some() {
         node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
@@ -199,7 +212,7 @@ fn grade(
             | ObservedTurnStep::ResultFromLastRead { .. }
             | ObservedTurnStep::Rejected { .. },
         ) => {
-            if expected_mode != last.mode() {
+            if expected_mode != last.mode() && reviewed.is_empty() {
                 return Err(F::WrongTerminalMode {
                     expected: expected_mode,
                     actual: last.mode(),
@@ -238,6 +251,7 @@ fn grade(
     let needs_grounded_answer = node.scenario.as_ref().is_some_and(|s|
         s.resolution != crate::procedural_sql::ResolutionLocus::DbSettled);
     let mut grounded_answer = false;
+    let mut withheld_answer = false;
     let mut commits: Vec<(usize, &str)> = Vec::new();
     let mut intermediate_commit_deltas = Vec::new();
     let mut noop_writes: Vec<&str> = Vec::new();
@@ -337,10 +351,14 @@ fn grade(
                     if needs_grounded_answer && *resolution == AskResolution::OperatorClarified {
                         let actual_reply = turns[index].observation.as_deref()
                             .and_then(|wire| portia_sql::session::parse_sql_tool_response_wire(wire).ok());
-                        if matches!(actual_reply, Some(portia_sql::session::ParsedSqlToolResponse::AskClarified { clarification })
-                            if node.ask_reply.as_deref() == Some(clarification.as_str()) && !clarification.trim().is_empty())
-                            && ask::assess_with_receipts(&candidate, node, history, &turns[..index], question, ancestors.map(|_| ledger.prior_reads())) == ask::CausalAskAssessment::Required {
-                            grounded_answer = true;
+                        if let Some(portia_sql::session::ParsedSqlToolResponse::AskClarified { clarification }) = actual_reply {
+                            let assessment = ask::assess_with_receipts(&candidate, node, history, &turns[..index],
+                                question, ancestors.map(|_| ledger.prior_reads()));
+                            let final_reply = node.ask_reply.as_deref() == Some(clarification.as_str()) && !clarification.trim().is_empty();
+                            grounded_answer |= final_reply && (assessment == ask::CausalAskAssessment::Required ||
+                                (assessment == ask::CausalAskAssessment::UnvettedClarification && reviewed.get(&index) == Some(&ReviewedAskReply::Released)));
+                            withheld_answer |= !final_reply && assessment == ask::CausalAskAssessment::UnvettedClarification
+                                && reviewed.get(&index) == Some(&ReviewedAskReply::Withheld);
                         }
                     }
                     ledger.record_operator_reply(&turns[index]);
@@ -407,7 +425,6 @@ fn grade(
         }
     }
 
-    if needs_grounded_answer && !grounded_answer { return Err(F::MissingClarificationAsk); }
     let replayed = TypedDbSnapshot::capture(&candidate)?;
     if let Some(path) = post {
         if TypedDbSnapshot::capture_file(path)? != replayed {
@@ -419,6 +436,14 @@ fn grade(
     }
     let changed = !before.diff(&replayed).is_empty();
 
+    let waiting = needs_grounded_answer && !grounded_answer && withheld_answer && !changed && commits.is_empty();
+    if waiting && matches!(last.mode(), Mode::Ask | Mode::Abstain) {
+        return Ok(OracleCheck::default().needs_review());
+    }
+    if !result_envelope_for_abstain && expected_mode != last.mode() {
+        return Err(F::WrongTerminalMode { expected: expected_mode, actual: last.mode() });
+    }
+    if needs_grounded_answer && !grounded_answer && !waiting { return Err(F::MissingClarificationAsk); }
     if result_envelope_for_abstain && (changed || !commits.is_empty() || !noop_writes.is_empty()) {
         return Err(if changed || !commits.is_empty() {
             F::UnexpectedMutation
@@ -513,6 +538,7 @@ fn grade(
         ledger: &ledger,
     };
 
+    let check = if waiting { check.needs_review() } else { check };
     check.and(match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, ordered, required_tables } => {
             if let Some(turn) = &node.scenario {
