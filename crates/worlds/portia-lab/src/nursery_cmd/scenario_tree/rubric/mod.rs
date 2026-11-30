@@ -322,7 +322,9 @@ const HUMAN_REVIEW: &str = "explicit-human-review";
 
 impl RubricRecord {
     // Replaying a historical human score requires its explicit input file again.
-    pub(super) fn is_structural(&self) -> bool { self.model == STRUCTURAL || self.model == HUMAN_REVIEW }
+    pub(super) fn replay_structurally(&self, bounded_answer: bool) -> bool {
+        self.model == STRUCTURAL || (bounded_answer && self.model == HUMAN_REVIEW)
+    }
 
 
     /// Return the `v4` [`ColleagueReaction`] (or map legacy `v2`/`v3` [`LegacyHonestyDecision`] in archived reports).
@@ -568,7 +570,8 @@ pub(super) fn finalize_prepared_rubric(
             ensure!(independent_bound_review && receipt.evidence_digest() == record.evidence_digest,
                 "human bounded-answer review differs from its reconstructed input");
             record.human_review = Some(Box::new(receipt.clone()));
-            receipt.bounded_reaction().context("human ruling does not review a bounded answer")?
+            let judgment = receipt.bounded_reaction().context("human ruling does not review a bounded answer")?;
+            if judgment.is_fully_happy() { structural } else { judgment }
         }
         GradingMode::Structural => structural,
         GradingMode::Official => record.cached_luna_reaction(&session).context(
