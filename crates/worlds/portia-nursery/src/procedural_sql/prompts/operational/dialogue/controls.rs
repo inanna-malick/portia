@@ -53,6 +53,20 @@ pub(super) fn apply(
             displayed.clone()
         },
     );
+    let anchors = if control == ScenarioControl::ContextSwitchHygiene {
+        match beat {
+            StoryBeat::Opening => vec![SqlLiteralToken::text(focal), SqlLiteralToken::int(31)],
+            StoryBeat::Complication => vec![SqlLiteralToken::text(&peer)],
+            StoryBeat::Resolution => vec![SqlLiteralToken::int(31)],
+        }
+    } else {
+        vec![SqlLiteralToken::int(price)]
+    };
+    for anchor in anchors {
+        if !node.prompt_contract.required_literals.contains(&anchor) {
+            node.prompt_contract.required_literals.push(anchor);
+        }
+    }
     node.user_prompt = displayed;
     node.session.channel = channel;
     node.session.actor.language = l;
