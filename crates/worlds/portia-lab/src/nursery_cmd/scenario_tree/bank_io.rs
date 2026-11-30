@@ -233,7 +233,7 @@ pub fn build_act_trees_for_filter_and_channel(
                 tree.tree_id = format!(
                     "eval_{}_{ep_idx:03}_{}",
                     tree.act.slug(),
-                    tree.world.domain_slug
+                    tree.world.domain_slug()
                 );
                 out.push(tree);
             }
@@ -248,6 +248,12 @@ pub fn build_act_trees_for_filter_and_channel(
 /// Verify every node in `bank` at `H = 0` via `replay_lineage_on_live_driver` and shadow-SQLite
 /// `evaluate_node_submission` (plus `validate_rewritten_utterance` on rewritten prompts).
 pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<()> {
+    verify_scenario_bank_sqlite_h0_with_worlds(bank, &mut BTreeSet::new())
+}
+
+pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
+    bank: &NurseryScenarioBankJson, checked: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
     ensure!(
         matches!(bank.schema_version.as_str(), NURSERY_SCENARIO_BANK_SCHEMA_V3 | NURSERY_SCENARIO_BANK_SCHEMA_V4),
         "unsupported NurseryScenarioBankJson schema_version {:?}",
@@ -268,12 +274,13 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
     }
 
     bank.inventory()?;
+    bank.verify_distinct_worlds(checked)?;
     for tree in &bank.trees {
         ensure!(
-            tree.world.spec.partition == bank.partition,
+            tree.world.partition() == bank.partition,
             "tree {} partition {:?} does not match bank partition {:?}",
             tree.tree_id,
-            tree.world.spec.partition,
+            tree.world.partition(),
             bank.partition
         );
         ensure!(
@@ -389,7 +396,7 @@ pub fn save_verified_scenario_bank_json(
     path: &Path,
 ) -> Result<()> {
     verify_scenario_bank_sqlite_h0(bank)?;
-    crate::write_json_atomic_persist(path, bank)
+    crate::write_json_atomic_persist(path, &bank.published_document()?)
 }
 
 /// Load a [`NurseryScenarioBankJson`] from `path` and verify its schema version and partition tags.
@@ -572,11 +579,11 @@ pub fn select_stratified_canary_trees(
     let cap = k.min(matching.len());
     let single_tbl: Vec<&ScenarioBranchTree> = matching
         .iter()
-        .filter(|t| t.world.spec.table_count <= 1)
+        .filter(|t| t.world.table_count() <= 1)
         .collect();
     let multi_tbl: Vec<&ScenarioBranchTree> = matching
         .iter()
-        .filter(|t| t.world.spec.table_count > 1)
+        .filter(|t| t.world.table_count() > 1)
         .collect();
     if !single_tbl.is_empty() && !multi_tbl.is_empty() && cap >= 2 {
         let want_single = (cap / 2).min(single_tbl.len());
@@ -695,7 +702,7 @@ pub fn build_eval_scenario_bank_for_channel(
         let canary_nodes: usize = selected_canary.iter().map(|t| t.nodes.len()).sum();
         let exclude_domains: BTreeSet<String> = selected_canary
             .iter()
-            .map(|t| t.world.domain_slug.clone())
+            .map(|t| t.world.domain_slug().to_owned())
             .collect();
         let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
 
@@ -761,7 +768,7 @@ pub fn build_eval_scenario_bank_for_channel(
                     }
                     .materialize();
                     ep_cursor += 1;
-                    if !exclude_domains.contains(&cand.world.domain_slug) || ep_cursor > 64 {
+                    if !exclude_domains.contains(cand.world.domain_slug()) || ep_cursor > 64 {
                         let mut reindexed = cand;
                         reindexed.episode_index = out.len();
                         out.push(reindexed);
@@ -789,7 +796,7 @@ pub fn build_eval_scenario_bank_for_channel(
             let new_tree_id = format!(
                 "eval_{}_canary_{new_ep:03}_{}",
                 c_tree.act.slug(),
-                c_tree.world.domain_slug
+                c_tree.world.domain_slug()
             );
             if let Some(canon_map) = canary_spec
                 .canary_bank
