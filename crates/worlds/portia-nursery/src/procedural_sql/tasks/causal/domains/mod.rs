@@ -9,9 +9,13 @@ mod tests;
 mod workspace;
 
 pub(super) fn read(sql: String, tables: &[&str]) -> NodeOracleSpec {
+    read_with_order(sql, tables, false)
+}
+
+pub(super) fn read_with_order(sql: String, tables: &[&str], ordered: bool) -> NodeOracleSpec {
     NodeOracleSpec::ReadQuery {
         reference_sql: sql,
-        ordered: true,
+        ordered,
         required_tables: tables.iter().map(|s| (*s).to_owned()).collect(),
     }
 }

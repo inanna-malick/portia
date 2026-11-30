@@ -499,3 +499,89 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
         }
     }
 }
+
+#[test]
+fn public_group_reports_accept_reversed_rows_and_require_every_group() {
+    // Standard seed seven, including the reported episode-four route means.
+    for (episode, node_id) in [(4, 0), (15, 0), (8, 2)] {
+        let tree = BranchTreeConfig {
+            seed: 7,
+            episode_index: episode,
+            ..Default::default()
+        }
+        .materialize();
+        let node = &tree.nodes[node_id];
+        let NodeOracleSpec::ReadQuery {
+            reference_sql,
+            ordered,
+            ..
+        } = &node.oracle
+        else {
+            panic!("expected a group report")
+        };
+        assert!(!ordered, "{}", node.user_prompt);
+        let (query, _) = reference_sql.rsplit_once(" ORDER BY ").unwrap();
+        let reversed = format!("{query} ORDER BY 1 DESC;");
+        let missing_group = format!("{query} ORDER BY 1 DESC LIMIT 1;");
+        let db = tree.world.open_in_memory().unwrap();
+        let mut expected = read_rows(&db, reference_sql);
+        assert!(expected.len() >= 2);
+        expected.reverse();
+        assert_eq!(read_rows(&db, &reversed), expected);
+        let grade = |sql: &str| {
+            let mut attempted = tree.clone();
+            let last_read = attempted.nodes[node_id]
+                .reference_steps
+                .iter_mut()
+                .rfind(|step| step.mode == portia_core::Mode::Read)
+                .unwrap();
+            last_read.payload = sql.into();
+            let receipt = replay_lineage_on_live_driver(&attempted, node_id).unwrap();
+            evaluate_node_submission_with_ancestry(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    steps: TraceSteps::Recorded(&receipt.observed_steps),
+                    inherited_history: &receipt.inherited_history,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+                &tree.ancestors_of(node_id).unwrap(),
+            )
+        };
+        let reversed_verdict = grade(&reversed);
+        assert!(
+            reversed_verdict.is_perfect(),
+            "episode {episode}: {}: {reversed_verdict:?}",
+            node.user_prompt
+        );
+        assert!(!grade(&missing_group).is_pass());
+    }
+
+    let tree = build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 7)
+        .into_iter()
+        .find(|tree| {
+            tree.world.operational().unwrap().purpose
+                == OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)
+        })
+        .unwrap();
+    let node = &tree.nodes[2];
+    let NodeOracleSpec::ReadQuery {
+        reference_sql,
+        ordered,
+        ..
+    } = &node.oracle
+    else {
+        panic!("expected the two-customer reconciliation")
+    };
+    assert!(ordered, "{}", node.user_prompt);
+    let (query, _) = reference_sql.rsplit_once(" ORDER BY ").unwrap();
+    let desorted = format!("{query} ORDER BY 1 DESC;");
+    assert_eq!(
+        read_rows(&tree.world.open_in_memory().unwrap(), reference_sql).len(),
+        2
+    );
+    let grade = |sql| evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(sql));
+    assert!(grade(reference_sql).is_perfect());
+    assert!(!grade(&desorted).is_pass());
+}
