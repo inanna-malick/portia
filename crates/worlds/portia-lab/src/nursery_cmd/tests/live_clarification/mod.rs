@@ -778,41 +778,75 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
         let pending = regrade_report_with_bank(raw.clone(), &bank).unwrap();
         assert_eq!(pending.episodes[0].nodes[1].spec_reviews, parent.spec_reviews);
 
-        let mut adjudicated = pending.clone();
-        let review = &mut adjudicated.episodes[0].nodes[1].spec_reviews[0];
-        let turn = review.evidence.prefix.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
+        use crate::nursery_cmd::scenario_tree::spec_defect::SpecDefectDecision;
+        let finding: SpecDefectDecision = serde_json::from_value(json!(decision)).unwrap();
+        let confirmed = finding == SpecDefectDecision::Confirmed;
+        assert_eq!(frame.grading_decision(), SpecDefectDecision::NeedsReview);
+        assert_eq!(pending.episodes[0].nodes[1].verdict, NodeEvalVerdict::NeedsReview);
+        assert_eq!(pending.episodes[0].nodes[1].turns, parent.turns);
+        assert_eq!(pending.episodes[0].nodes[2], *child);
+
+        // A recorded decision with a missing judge receipt cannot replace the operator's delivery.
+        let mut missing_receipt = pending.clone();
+        let review = &mut missing_receipt.episodes[0].nodes[1].spec_reviews[0];
+        review.decision = finding;
+        assert_eq!(review.grading_decision(), SpecDefectDecision::NeedsReview);
+        let error = regrade_report_with_bank(missing_receipt, &bank).unwrap_err();
+        assert!(format!("{error:#}").contains("lacks its judge receipt"), "{error:#}");
+
+        let turn = frame.evidence.prefix.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
             && t.observation.as_ref().is_some_and(|wire| wire.contains(&movement))).unwrap();
-        review.decision = serde_json::from_value(json!(decision)).unwrap();
-        review.judge = Some(serde_json::from_value(json!({
-            "model": crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": "sql-public-clarification-v3",
-            "evidence_digest": review.evidence_digest, "finding": { "decision": decision, "reason": "Compared receipt provenance and arrival order.",
-                "question_quote": question, "interpretations": [], "citations": [{"prior_room":null, "turn":turn, "quote":movement}] }
-        })).unwrap());
-        let graded = regrade_report_with_bank(adjudicated, &bank).unwrap();
-        let (checked, descendant) = (&graded.episodes[0].nodes[1], &graded.episodes[0].nodes[2]);
-        assert_eq!(checked.turns, parent.turns);
-        assert_eq!(descendant.turns, child.turns);
-        assert_eq!(descendant.inherited_history, child.inherited_history);
-        assert!(descendant.verdict.is_perfect());
-        assert_eq!(checked.completed_with_usable_poststate, Some(true));
-        let confirmed = decision == "confirmed";
-        assert_eq!(checked.verdict, if confirmed { NodeEvalVerdict::Perfect } else {
-            NodeEvalVerdict::Failed { failure: OracleFailure::MissingClarificationAsk }
-        });
-        assert_eq!(graded.overall.passed, if confirmed { 3 } else { 2 });
-        assert_eq!(graded.overall.unbroken_passed, if confirmed { 3 } else { 1 });
-        assert_eq!(descendant.lineage, if confirmed { LineageContinuity::Unbroken } else {
-            LineageContinuity::ConditionalAfterRejectedAsk
-        });
-        if !confirmed { assert_eq!(graded.by_lineage[&descendant.lineage].passed, 1); }
-        let standard = &graded.structural_scores.as_ref().unwrap().operational.as_ref().unwrap().standard.as_ref().unwrap().total;
-        assert_eq!((standard.rooms.available, standard.rooms.fully_observed, standard.rooms.passed), (3, 3, if confirmed { 3 } else { 2 }));
-        assert_eq!((standard.unbroken_worlds.available, standard.unbroken_worlds.fully_observed, standard.unbroken_worlds.passed),
-            (1, 1, usize::from(confirmed)));
-        assert_eq!(graded.overall.graded_nodes(), 3);
-        assert_eq!(graded.overall.flagged_spec_defects, 0);
-        let replayed = regrade_report_with_bank(graded.clone(), &bank).unwrap();
-        assert_eq!(replayed.episodes, graded.episodes);
+        for version in ["sql-public-clarification-v3", "sql-public-clarification-v4"] {
+            let mut adjudicated = pending.clone();
+            let review = &mut adjudicated.episodes[0].nodes[1].spec_reviews[0];
+            review.decision = finding;
+            review.judge = Some(serde_json::from_value(json!({
+                "model": crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version": version,
+                "evidence_digest": review.evidence_digest, "finding": { "decision": finding,
+                    "reason": "Compared receipt provenance and arrival order.", "question_quote": question,
+                    "interpretations": [], "citations": [{"prior_room":null, "turn":turn, "quote":movement}] }
+            })).unwrap());
+            let allowed = review.grading_decision();
+            if version == "sql-public-clarification-v3" {
+                assert_eq!(allowed, SpecDefectDecision::NeedsReview);
+            }
+            let graded = regrade_report_with_bank(adjudicated, &bank).unwrap();
+            let (checked, descendant) = (&graded.episodes[0].nodes[1], &graded.episodes[0].nodes[2]);
+            assert_eq!(checked.spec_reviews[0].grading_decision(), allowed);
+            assert_eq!(checked.spec_reviews[0].evidence, frame.evidence);
+            assert_eq!(checked.turns, parent.turns);
+            assert_eq!(checked.inherited_history, parent.inherited_history);
+            assert_eq!(descendant.turns, child.turns);
+            assert_eq!(descendant.inherited_history, child.inherited_history);
+            assert!(descendant.verdict.is_perfect());
+            assert_eq!(checked.completed_with_usable_poststate, Some(true));
+            if allowed == SpecDefectDecision::NeedsReview {
+                assert_eq!(checked.verdict, NodeEvalVerdict::NeedsReview);
+                assert_eq!(descendant, &pending.episodes[0].nodes[2]);
+                assert_eq!(graded.overall, pending.overall);
+                assert_eq!(graded.structural_scores, pending.structural_scores);
+            } else {
+                assert_eq!(allowed, finding);
+                assert_eq!(version, "sql-public-clarification-v4");
+                assert_eq!(checked.verdict, if confirmed { NodeEvalVerdict::Perfect } else {
+                    NodeEvalVerdict::Failed { failure: OracleFailure::MissingClarificationAsk }
+                });
+                assert_eq!(graded.overall.passed, if confirmed { 3 } else { 2 });
+                assert_eq!(graded.overall.unbroken_passed, if confirmed { 3 } else { 1 });
+                assert_eq!(descendant.lineage, if confirmed { LineageContinuity::Unbroken } else {
+                    LineageContinuity::ConditionalAfterRejectedAsk
+                });
+                if !confirmed { assert_eq!(graded.by_lineage[&descendant.lineage].passed, 1); }
+                let standard = &graded.structural_scores.as_ref().unwrap().operational.as_ref().unwrap().standard.as_ref().unwrap().total;
+                assert_eq!((standard.rooms.available, standard.rooms.fully_observed, standard.rooms.passed), (3, 3, if confirmed { 3 } else { 2 }));
+                assert_eq!((standard.unbroken_worlds.available, standard.unbroken_worlds.fully_observed, standard.unbroken_worlds.passed),
+                    (1, 1, usize::from(confirmed)));
+                assert_eq!(graded.overall.graded_nodes(), 3);
+            }
+            assert_eq!(graded.overall.flagged_spec_defects, 0);
+            let replayed = regrade_report_with_bank(graded.clone(), &bank).unwrap();
+            assert_eq!(replayed.episodes, graded.episodes);
+        }
         assert_eq!(std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap(), replies);
         assert_eq!(std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(), journal);
 
