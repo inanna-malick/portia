@@ -254,7 +254,9 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
 
 #[test]
 fn ledger_detective_can_earn_perfect_with_two_reads() {
-    let floors = build_act_eval_suite(NurseryAct::MainGame, 80, 42, None);
+    let spec = ProceduralWorldSpec::new(WorldPartition::CalibrationTrain, 0, 3, 8, 0,
+        PkStorageKind::SingleIntegerPk, QuotingStyle::CleanSnakeCase, false, RelationalTopology::ThreeTableHierarchy, 42).with_act(NurseryAct::MainGame);
+    let floors = [build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec),0,42,"ledger",None)];
     let (world, room) = floors
         .iter()
         .find_map(|tree| {

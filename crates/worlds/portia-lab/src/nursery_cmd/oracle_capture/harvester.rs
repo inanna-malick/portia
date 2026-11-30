@@ -16,7 +16,7 @@ use portia_core::{
 };
 use portia_runtime::{
     drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
-    CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureBoundary,
+    CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CalibrationTurnCapture, CaptureBoundary,
     CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
 };
 use portia_sql::session::{
@@ -428,7 +428,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             .worker
             .as_deref_mut()
             .ok_or_else(|| anyhow::anyhow!("capture_rule_turn called on workerless merge sink"))?;
-        let mut turn_cap = drive_calibration_turn_with_prefix_cache(
+        let turn_cap = drive_calibration_turn_with_prefix_cache(
             worker_ref,
             Some(&mut self.prefix_cache),
             turn_idx,
@@ -452,17 +452,20 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
-        if let Some((trajectory, step, warranted)) = source {
-            let presence = match validated_payload {
-                ValidatedCalibrationPayload::Result(presence) => Some(presence),
-                ValidatedCalibrationPayload::VoidSql => None,
-            };
-            self.evidence.record(trajectory, step, rule, row_idx, warranted, presence, &mut turn_cap);
-            if !warranted {
-                // Keep the replay exactly as consumed, but exclude the premature teacher action
-                // from all router, plan and payload supervision.
-                return Ok(turn_cap.into_history_entry());
+        let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture| {
+            if let Some((trajectory, step, warranted)) = source {
+                let presence = match validated_payload {
+                    ValidatedCalibrationPayload::Result(presence) => Some(presence),
+                    ValidatedCalibrationPayload::VoidSql => None,
+                };
+                let rows = row_idx..harvester.pre_rows.len();
+                harvester.evidence.record(trajectory, step, rule, rows, warranted, presence, &mut turn);
             }
+            turn.into_history_entry()
+        };
+        if source.is_some_and(|(_, _, warranted)| !warranted) {
+            // Preserve the observed router row and history without supervising the premature action.
+            return Ok(finish(self, turn_cap));
         }
         self.groups.entry(rule).or_default().push(row_idx);
 
@@ -562,6 +565,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         }
 
-        Ok(turn_cap.into_history_entry())
+        Ok(finish(self, turn_cap))
     }
 }

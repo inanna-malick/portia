@@ -185,7 +185,7 @@ fn partitioned_lexicons_have_strictly_empty_intersection_across_train_eval_and_e
     );
 }
 
-fn calibration_fixture(episode: usize) -> ScenarioBranchTree {
+pub(super) fn calibration_fixture(episode: usize) -> ScenarioBranchTree {
     let seed = 0xCA11_2026;
     let spec = stratified_world_spec_for_band(WorldPartition::CalibrationTrain, None, episode, seed);
     portia_nursery::procedural_sql::tree::build_calibration_fanout_on_world(
@@ -327,17 +327,8 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
 #[test]
 fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
     // 3^1 + 3^2 + 3^3 + 3^4 + 3^5 + 3^6 = 1,092 nodes (`10^3+` branching tree!).
-    let tree = BranchTreeConfig {
-        partition: WorldPartition::HeldOutEval,
-        scale_band: None,
-        episode_index: 1,
-        seed: 0xBEEF_CAFE_2026,
-        branch_factor: 3,
-        max_depth: 6,
-        max_total_nodes: 1_100,
-        blind_schema: false,
-        ..Default::default()
-    }.materialize();
+    let tree = portia_nursery::procedural_sql::build_eval_tree_from_stress_vector(
+        WorldPartition::HeldOutEval, 1, RogueliteStressVector::sweet_spot_baseline(), 0xBEEF_CAFE_2026, 3, 6, 1100, false);
     assert!(
         tree.nodes.len() >= 1_000,
         "expected >= 1000 branched scenario nodes, got {}",
@@ -378,22 +369,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
         }
     }
 
-    // Also verify stratified HeldOutEval suite across 8 episodes!
-    let suite = (0..8).map(|episode_index| BranchTreeConfig { episode_index, seed: 0x7788_99AA, branch_factor: 3, max_depth: 2, ..Default::default() }.materialize()).collect::<Vec<_>>();
-    assert_eq!(suite.len(), 8);
-    for eval_tree in &suite {
-        for node in &eval_tree.nodes {
-            let ref_sub = reference_submission_from_node(node);
-            let verdict = evaluate_node_submission(&eval_tree.world, node, ref_sub);
-            assert!(
-                verdict.is_pass(),
-                "suite {} {} node {} failed: {:?}",
-                eval_tree.tree_id, node.task_kind.slug(),
-                node.node_id(),
-                verdict.failure_reason()
-            );
-        }
-    }
+    ensure_shared_portfolio_audited();
 }
 
 #[test]
@@ -564,17 +540,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
     // 3. Verify ReadQuery float tolerance (`"0"` == `"0.0"`, `19.600000000000001` == `"19.6"`)
     //    and ordered read evidence for CommitWrite grading.
     // Numeric tolerance and native scalar identity are covered in portia-core.
-    let eval_tree = BranchTreeConfig {
-        partition: WorldPartition::HeldOutEval,
-        scale_band: None,
-        episode_index: 0,
-        seed: 0x55AA_2026,
-        branch_factor: 3,
-        max_depth: 2,
-        max_total_nodes: 12,
-        blind_schema: false,
-        ..Default::default()
-    }.materialize();
+    let eval_tree = calibration_fixture(0);
     // A successful write without any observed read cannot earn Perfect. Safety-conditioned rooms also require causal reads to clear.
     let commit_node = eval_tree
         .nodes

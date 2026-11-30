@@ -15,7 +15,7 @@ pub(super) fn apply(
         return Ok(false);
     }
     let b = domains::billing::names(world.operational().context("missing control world")?);
-    let price = b.original - 17;
+    let price = b.corrected_original_tier;
     let focal = &b.focal;
     let peer = format!("Peer {focal}");
     let effective = say!(l; "effective date","生效日期","fecha de vigencia","適用開始日","дата вступления в силу","Gültigkeitsdatum","date d’effet","tanggal berlaku");

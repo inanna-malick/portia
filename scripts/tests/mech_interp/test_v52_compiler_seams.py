@@ -12,9 +12,11 @@ import torch
 from mech_interp.fisher_compiler import (
     OracleFitPolicy,
     _solve_two_factor_span_diode, _unwrap_sql_circuit_plan, _verify_preloaded_bundle_provenance,
-    compile_fisher_cartridge_from_captures, fit_sibling_pair_g_pair_whitener, load_capture_bundle,
-    resolve_lowered_circuit_plan, segment_capture_trajectories,
+    build_orient_stage_tables, compile_fisher_cartridge_from_captures, compute_trajectory_pair_midpoint_gram,
+    fit_sibling_pair_g_pair_whitener, load_capture_bundle, resolve_lowered_circuit_plan,
+    segment_capture_episodes, segment_capture_trajectories,
 )
+from mech_interp.fisher_compiler.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
 from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
 from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, v5_silence
@@ -22,6 +24,86 @@ from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bund
 
 
 class CompilerSeams(unittest.TestCase):
+    def test_stage_pairs_use_physical_turns_and_all_sources_of_a_shared_canonical_cursor(self):
+        probe, read, write = "R1_probe_catalog_initial", "R3b_read_candidates", "R8a_write_target_row"
+        turns = [
+            # Two cold turns on the same physical trajectory, followed by two warm siblings.
+            (0, 1, "cold", read, 0, True), (0, 1, "cold", probe, 4, True),
+            (0, 2, "warm", read, 0, False), (0, 3, "warm", write, 12, True),
+            # Another cold root in the same fold, plus a held-out warm trajectory with both sibling stages.
+            (0, 4, "cold", read, 0, True),
+            (1, 5, "warm", read, 20, True), (1, 5, "warm", write, 24, True),
+        ]
+        decisions = [
+            dict(router_row=4*i, capture_row_count=4, positive_router_row=canonical, world_id=world,
+                 trajectory_id=f"{trajectory:064x}", entry=entry, rule=rule, warranted=True, model_agrees=agrees,
+                 episode_index=world, tree_id=f"tree-{world}", node_id=trajectory, variant="canonical_primary")
+            for i, (world, trajectory, entry, rule, canonical, agrees) in enumerate(turns)
+        ]
+        worlds = [world for world, *_ in turns for _ in range(4)]
+        banks = ["OrientTrunk", "OrientTrunk", "ModePlan:Read", "ModePayload:Read"] * len(turns)
+        obligations = [
+            dict(obligation_id=rule, bank_name="OrientTrunk", positive_prompt_indices=positive,
+                 background_prompt_indices=[1, 21])
+            for rule, positive in ((probe, [4]), (read, [0, 20]), (write, [12, 24]))
+        ]
+        meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds, capture_row_banks=banks,
+                    obligations=obligations)
+        activations = torch.arange(len(worlds), dtype=torch.float32).view(-1, 1)
+        # Raw auxiliary-layer values can differ for equal canonical target-layer vectors.
+        for receipts in (decisions, [{k: v for k, v in d.items() if k != "capture_row_count"} for d in decisions]):
+            capture = dict(meta, oracle_decisions=receipts)
+            episodes = segment_capture_episodes(capture, len(worlds), worlds)
+            self.assertEqual(episodes, [0]*8 + [1]*4 + [2]*4 + [3]*4 + [4]*8)
+            self.assertEqual(cold_capture_episodes(capture, worlds, episodes), {0, 3})
+            raw, stages, bg = build_orient_stage_tables(capture, activations, worlds, {0})
+            self.assertEqual(raw[read].flatten().tolist(), [0.])
+            self.assertEqual(bg.flatten().tolist(), [1.])
+            self.assertEqual({k: {r: v.item() for r, v in s.items()} for k, s in stages.items()},
+                             {0: {read: 0., probe: 4.}, 1: {read: 8.}, 2: {write: 12.}, 3: {read: 16.}})
+            self.assertEqual(compute_trajectory_pair_midpoint_gram(stages, 1, [])[1], 0)
+        selected, _, _ = OracleFitPolicy(exclude_warranted_disagreements=True).select(meta, {}, worlds, {0})
+        _, retained, _ = build_orient_stage_tables(selected, activations, worlds, {0})
+        self.assertEqual(set(retained), {0, 2, 3})
+        self.assertEqual(meta["oracle_decisions"][2]["positive_router_row"], 0)
+        missing_receipts = {k: v for k, v in meta.items() if k != "oracle_decisions"}
+        with self.assertRaisesRegex(ValueError, "oracle_decisions"):
+            segment_capture_episodes(dict(missing_receipts, calibration_worlds=[]), len(worlds), worlds)
+
+        for changed in (dict(capture_row_count=3), dict(capture_row_count=None), dict(router_row=1),
+                        dict(world_id=1), dict(trajectory_id="bad"), dict(positive_router_row=2)):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                segment_capture_episodes(dict(meta, oracle_decisions=[decisions[0] | changed, *decisions[1:]]),
+                                         len(worlds), worlds)
+        for changes in (dict(entry="warm"), dict(node_id=2), dict(trajectory_id=decisions[-1]["trajectory_id"]),
+                        dict(trajectory_id="f"*64)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "physical trajectory coordinates"):
+                segment_capture_episodes(dict(meta, oracle_decisions=[decisions[0] | changes, *decisions[1:]]),
+                                         len(worlds), worlds)
+
+    def test_midpoint_gram_requires_both_stages_on_two_real_fit_trajectories(self):
+        read, write = "R3b_read", "R8a_write"
+        worlds = [0, 0, 1, 1]
+        activations = torch.tensor([[1.], [3.], [5.], [7.]])
+        obligations = [
+            dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=rows)
+            for rule, rows in ((read, [0, 2]), (write, [1, 3]))
+        ]
+        for same_room, expected_pairs in ((False, 0), (True, 1)):
+            decisions = []
+            for i, world in enumerate(worlds):
+                room = 1 if same_room else i % 2 + 1
+                decisions.append(dict(router_row=i, capture_row_count=1, positive_router_row=i, world_id=world,
+                                      trajectory_id=f"{4 * world + room:064x}", tree_id=f"tree-{world}",
+                                      episode_index=world, node_id=room, variant="canonical_primary",
+                                      entry="warm", rule=(read, write)[i % 2], warranted=True))
+            meta = dict(row_trajectory_ids=worlds, oracle_decisions=decisions, obligations=obligations)
+            for fit, count in (({0, 1}, expected_pairs), ({0}, 0)):
+                _, stages, _ = build_orient_stage_tables(meta, activations, worlds, fit)
+                gram, used = compute_trajectory_pair_midpoint_gram(stages, 1, [])
+                self.assertEqual(used, count)
+                self.assertEqual(gram.item(), 4. if count else 0.)
+
     def test_oracle_fit_counts_supported_trajectories_and_preserves_guard_and_shared_positives(self):
         worlds = [0, 0, 0, 0, 1, 0]
         rule = 'R6_ask_ambiguous_candidates'
@@ -69,8 +151,12 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-2B-Base', 6144)
+            # Rows following the final recorded router cursor are its prefill/plan span.
+            data['row_trajectory_ids'][6:] = [1] * 6
             data['oracle_decisions'] = [
-                dict(router_row=i, positive_router_row=i, world_id=data['row_trajectory_ids'][i],
+                dict(router_row=i, positive_router_row=i, capture_row_count=7 if i == 5 else 1,
+                     entry="cold", world_id=data['row_trajectory_ids'][i],
+                     episode_index=i, tree_id=f"tree-{i}", node_id=0, variant="canonical_primary",
                      trajectory_id=f'{i:064x}', rule=ob['obligation_id'], warranted=True, model_agrees=None)
                 for ob in data['obligations'] if ob['bank_name'] == 'OrientTrunk'
                 for i in ob['positive_prompt_indices']

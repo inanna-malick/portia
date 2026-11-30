@@ -247,6 +247,23 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
     let dir = tmp.path();
     let path = dir.join("bank.json");
     save_verified_scenario_bank_json(&bank, &path).unwrap();
+    let mut disallowed = bank.clone();
+    let opening = &mut disallowed.trees[0].nodes[0];
+    let read_step = opening
+        .reference_steps
+        .iter_mut()
+        .find(|s| s.mode == portia_core::Mode::Read)
+        .unwrap();
+    // The same harmless SQLite comment is still outside the model's mounted SQL grammar.
+    read_step.payload.push_str(" -- operator note");
+    let node_id = opening.node_id();
+    portia_nursery::procedural_sql::replay_lineage_on_live_driver(&disallowed.trees[0], node_id)
+        .unwrap();
+    let err = save_verified_scenario_bank_json(&disallowed, &path).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("disallows the reference"),
+        "{err:#}"
+    );
     let wire = read(dir, "bank.json");
     assert_eq!(wire["materialized_sql_sha256_by_tree"][&tree_id], expected);
     assert_eq!(

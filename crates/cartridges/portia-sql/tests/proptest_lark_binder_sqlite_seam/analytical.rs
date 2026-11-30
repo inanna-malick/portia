@@ -186,6 +186,9 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT ev_id FROM events WHERE EXISTS (SELECT ev_id, acct_id FROM events);",
             "SELECT ev_id FROM events WHERE EXISTS (SELECT * FROM events);",
             "SELECT ev_id FROM events WHERE ev_id IN (SELECT MAX(ev_id) FROM events);",
+            "SELECT CASE WHEN SUM(delta) < (SELECT COUNT(*) FROM accounts) THEN SUM(delta) ELSE (SELECT COUNT(*) FROM accounts) END FROM events;",
+            "SELECT SUM(events.delta * (SELECT accounts.acct_id FROM accounts WHERE accounts.acct_id = events.acct_id ORDER BY accounts.acct_id DESC LIMIT 1)) FROM events;",
+            "SELECT ev_id FROM events WHERE ev_id > 0 AND ev_id < 10 AND delta IS NOT NULL AND delta <> 8 AND delta < 30 AND acct_id IS NOT NULL AND acct_id > 0;",
         ] {
             assert!(accepts(sql), "{tier:?}: {sql}");
             assert!(matches!(bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
@@ -196,6 +199,10 @@ fn analytical_read_projections_bind_and_execute() {
             "SELECT ev_id FROM events WHERE ev_id IN (SELECT * FROM events);",
             "SELECT ev_id FROM events WHERE ev_id NOT IN (SELECT events.* FROM events);",
             "SELECT ev_id FROM events WHERE ev_id IN (SELECT ev_id, acct_id FROM events);",
+            "SELECT CASE WHEN SUM(delta) < (SELECT * FROM accounts) THEN SUM(delta) END FROM events;",
+            "SELECT SUM(events.delta * (SELECT accounts.acct_id, accounts.label FROM accounts)) FROM events;",
+            "SELECT (SELECT x.delta FROM events x ORDER BY x.invented LIMIT 1) FROM accounts;",
+            "SELECT (SELECT x.delta FROM undiscovered x LIMIT 1) FROM accounts;",
             "SELECT RANK() OVER (PARTITION BY acct_id) FROM events;",
             "SELECT delta FROM events WHERE RANK() OVER (ORDER BY ev_id) = 1;",
             "SELECT delta FROM events GROUP BY RANK() OVER (ORDER BY ev_id);",
@@ -589,6 +596,13 @@ fn analytical_correlated_subqueries_and_using_return_expected_rows() {
         ("SELECT p.id FROM parent p GROUP BY p.id HAVING COUNT(*) NOT IN (SELECT j.pid FROM junction j WHERE j.pid = p.id);", 2),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j JOIN parent q USING (id, kind) JOIN parent r ON r.id = q.id WHERE j.pid = p.id);", 1),
         ("SELECT a.id FROM parent a JOIN junction b USING (id);", 2),
+        ("SELECT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id) FROM parent p WHERE p.id = 1;", 1),
+        ("SELECT EXISTS (SELECT 1 FROM junction JOIN parent ON junction.pid = parent.id WHERE (parent.id = 1 AND parent.kind = 4) AND (junction.kind = 5 OR junction.id = 9)) FROM parent WHERE id = 1;", 1),
+        ("SELECT (SELECT j.pid FROM junction j WHERE j.id = p.id ORDER BY j.pid DESC, j.id LIMIT 1) FROM parent p WHERE p.id = 2;", 1),
+        ("SELECT (SELECT j.kind FROM junction j GROUP BY j.kind ORDER BY AVG(j.id) DESC, j.kind LIMIT 1) FROM parent p WHERE p.id = 1;", 5),
+        ("SELECT SUM(p.kind - (SELECT j.kind FROM junction j WHERE j.pid = p.id ORDER BY j.id DESC LIMIT 1)) FROM parent p;", -1),
+        ("SELECT CASE WHEN COUNT(*) < (SELECT COUNT(*) FROM junction j) THEN COUNT(*) ELSE (SELECT COUNT(*) FROM junction j) END FROM parent p;", 1),
+        ("SELECT p.id FROM parent p WHERE p.id > 0 AND p.id IN (1,2) AND p.kind IS NOT NULL AND p.kind <> 2 AND p.kind < 10 AND p.id < 3 AND p.kind >= 4 AND p.id = 1;", 1),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap();
         assert!(verdict.is_accepted(), "{sql}: {verdict:?}");

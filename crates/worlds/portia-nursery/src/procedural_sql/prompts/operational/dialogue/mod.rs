@@ -27,6 +27,14 @@ pub fn apply_operational_node_overlay(
     lang: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
 ) -> Result<()> {
+    if node
+        .scenario
+        .as_ref()
+        .is_some_and(|turn| turn.calibration_exercise.is_some())
+    {
+        // The compiler authored this surface for a distinct training rule.
+        return Ok(());
+    }
     let lang = if channel.is_subagent() {
         ScenarioLanguage::English
     } else {

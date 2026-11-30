@@ -9,8 +9,9 @@ from portia_schemas._json import Field, read_json_object
 from portia_schemas.capture_and_plan import capture_sidecar_path
 
 from .. import fisher_compiler as _pkg
-from .capture import require_compilable_capture
+from .capture import cold_capture_episodes, require_compilable_capture
 from .ribbon import _guarded_carry_gate, _stage_carry_deltas
+from .subcones import physical_orient_fit_rows
 
 
 @torch.no_grad()
@@ -256,12 +257,7 @@ class _SolveRouter:
         V_carry = _pkg.torch.zeros((0, self.d), dtype=_pkg.torch.float64)
         post_mut_delta: Optional[torch.Tensor] = None
         if orth_rank > 0 and self.d >= 128:
-            first_ep_by_traj: Dict[int, int] = {}
-            for idx_e, (t_id, e_id) in enumerate(zip(self.traj_ids, self.ep_ids)):
-                if self.fit_trajs is not None and t_id not in self.fit_trajs:
-                    continue
-                if t_id not in first_ep_by_traj or e_id < first_ep_by_traj[t_id]:
-                    first_ep_by_traj[t_id] = e_id
+            cold_episodes = cold_capture_episodes(self.meta, self.traj_ids, self.ep_ids)
             carry_deltas: List[torch.Tensor] = []
             mut_shifts: List[torch.Tensor] = []
             for stages in self.traj_means_eff_fit.values():
@@ -269,15 +265,9 @@ class _SolveRouter:
                     carry_deltas.append(delta)
                     if stage == "R10_result_after_verify":
                         mut_shifts.append(delta)
-            for ob_c in self.meta["obligations"]:
-                if ob_c.get("bank_name") != "OrientTrunk":
-                    continue
-                pos_c = [
-                    i for i in ob_c["positive_prompt_indices"]
-                    if (self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs) and self.traj_ids[i] in first_ep_by_traj
-                ]
-                cold_c = [i for i in pos_c if self.ep_ids[i] == first_ep_by_traj[self.traj_ids[i]]]
-                warm_c = [i for i in pos_c if self.ep_ids[i] > first_ep_by_traj[self.traj_ids[i]]]
+            for pos_c in physical_orient_fit_rows(self.meta, self.traj_ids, self.fit_trajs).values():
+                cold_c = [i for i in pos_c if self.ep_ids[i] in cold_episodes]
+                warm_c = [i for i in pos_c if self.ep_ids[i] not in cold_episodes]
                 if cold_c and warm_c:
                     mu_cold_c = self.X_all_eff[cold_c].float().mean(dim=0)
                     for wi in warm_c[:: max(1, len(warm_c) // 16)][:16]:
