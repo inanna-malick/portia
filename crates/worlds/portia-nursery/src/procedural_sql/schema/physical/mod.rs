@@ -66,6 +66,10 @@ impl<'de> Deserialize<'de> for ProceduralSqlWorld {
     }
 }
 
+fn setup_sql(ddl: &str, seeds: &str) -> String {
+    format!("PRAGMA foreign_keys = ON;\nBEGIN;\n{ddl}\n{seeds}\nCOMMIT;\n")
+}
+
 impl ProceduralSqlWorld {
     pub(super) fn from_classic(world: ClassicSqlWorld) -> Self {
         Self(WorldStorage::Classic(Box::new(world)))
@@ -108,7 +112,7 @@ impl ProceduralSqlWorld {
             ),
         };
         let db = SqlxMultiDbBackend::open_in_memory()?;
-        db.execute_raw_setup(&format!("PRAGMA foreign_keys = ON;\n{ddl}\n{seeds}"))
+        db.execute_raw_setup(&setup_sql(&ddl, &seeds))
             .with_context(|| format!("materialize operational SQL world {domain_slug}"))?;
         ensure!(
             query_sqlite_relation(&db, "PRAGMA foreign_key_check")?
@@ -196,6 +200,9 @@ impl ProceduralSqlWorld {
     }
     pub(super) fn operational_inventory(&self) -> Option<&WorldIdentifierInventory> {
         self.physical_catalog().map(|catalog| &catalog.inventory)
+    }
+    pub(super) fn operational_setup_sql(&self) -> Option<String> {
+        self.physical_catalog().map(|catalog| setup_sql(&catalog.ddl, &catalog.seeds))
     }
     pub(super) fn operational_ddl(&self) -> Option<&str> {
         self.physical_catalog().map(|catalog| catalog.ddl.as_str())
