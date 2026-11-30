@@ -263,7 +263,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
             // Select both independent disturbances explicitly so this test remains stable
             // as the ordinary training portfolio changes its sampled mix.
             let mut state = *tree.world.causal_state().unwrap();
-            state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true };
+            state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true, ..Default::default() };
             let world = ProceduralSqlWorld::try_from_causal(tree.world.partition(), seed, state).unwrap();
             *tree = try_operational_tree(world, channel, tree.episode_index).unwrap();
             tree.nodes.retain(|node| node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()));

@@ -178,7 +178,9 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     // Swapping the two low replicate bits keeps the schema schedule distinct from the act schedule.
     let offset = mix64(seed, (episode % families.len()) as u64);
     let stratum = replicate / 4 + 2 * (replicate % 2) + (replicate % 4) / 2;
-    let disturbances = OperationalDisturbances::from_stratum(offset.wrapping_add(stratum as u64));
+    let schema_shape = offset.wrapping_add(stratum as u64) & 3;
+    let answer_shape = (offset >> 8).wrapping_add(replicate as u64) & 15;
+    let disturbances = OperationalDisturbances::from_stratum(schema_shape | (answer_shape << 2));
     let seed = sampled_seed(purpose, seed, episode);
     let state = CausalWorldState {
         disturbances,
