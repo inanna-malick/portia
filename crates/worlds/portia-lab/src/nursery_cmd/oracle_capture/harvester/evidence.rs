@@ -51,10 +51,7 @@ pub(in crate::nursery_cmd) fn world_fold(tree: &ScenarioBranchTree) -> anyhow::R
     if tree.world.causal_state().is_none() {
         return Ok(u32::try_from(tree.episode_index)?);
     }
-    let key = serde_json::to_vec(&(tree.world.partition(), tree.world.seed()))?;
-    let digest = Sha256::digest(key);
-    let low = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    Ok(low | (1 << 31))
+    Ok(tree.world.partition().operational_world_fold(tree.world.seed()))
 }
 
 impl CaptureTrajectory {

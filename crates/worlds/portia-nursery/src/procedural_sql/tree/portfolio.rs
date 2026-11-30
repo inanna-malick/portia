@@ -70,7 +70,18 @@ fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> 
         OperationalWorldPurpose::Development => 2,
         OperationalWorldPurpose::Control(_) => 3,
     };
-    (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2))
+    let initial = (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2));
+    if purpose != OperationalWorldPurpose::Calibration { return initial; }
+
+    // Alternate each arc's independent replicate across fit/guard before running a model.
+    // Keep standard, development, control and already-sealed world fold identities stable.
+    let families = ArcTemplate::REPORTED.len();
+    let parity = ((episode / families + episode % families) % 2) as u32;
+    let mut candidate = initial;
+    while WorldPartition::CalibrationTrain.operational_world_fold(candidate) % 2 != parity {
+        candidate = candidate.wrapping_add(1) & (u64::MAX >> 2);
+    }
+    candidate
 }
 
 fn operational_rows(seed: u64, band: Option<BiasedScaleBand>) -> NonZeroU16 {
