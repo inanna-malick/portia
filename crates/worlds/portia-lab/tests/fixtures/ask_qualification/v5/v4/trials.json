@@ -1,0 +1,675 @@
+[
+  {
+    "id": "024d789847cf",
+    "request_sha256": "66d06209a9a5c47bdbc1655c3d5ee9bfa9889cbcc4309f1ed6a90634656e01ac",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The ledger has two 12-unit receipts for the same order, bin, and shift, while the 12-unit movement has a NULL receipt reference. Identifying the source transaction’s receipt linkage could establish whether that movement accounts for receipt 4131690 before the retry.\",\"question_quote\":\"Which receipt number does the source transaction give for that movement?\",\"interpretations\":[\"The answer links movement 4131699 to a receipt and may show whether receipt 4131690’s 12 units were already recorded in stock.\"],\"citations\":[43,44,48]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "7f77c3240d149c656300f5b88700d3564df4c9d813399044377cf7b2e9773699",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The ledger has two 12-unit receipts for the same order, bin, and shift, while the 12-unit movement has a NULL receipt reference. Identifying the source transaction’s receipt linkage could establish whether that movement accounts for receipt 4131690 before the retry.",
+        "question_quote": "Which receipt number does the source transaction give for that movement?",
+        "interpretations": [
+          "The answer links movement 4131699 to a receipt and may show whether receipt 4131690’s 12 units were already recorded in stock."
+        ],
+        "citations": [
+          {
+            "line_id": 43,
+            "prior_room": null,
+            "turn": 1,
+            "quote": " 4131690 | 12 "
+          },
+          {
+            "line_id": 44,
+            "prior_room": null,
+            "turn": 1,
+            "quote": " 4131691 | 12 "
+          },
+          {
+            "line_id": 48,
+            "prior_room": null,
+            "turn": 2,
+            "quote": " 4131699 | NULL | 12 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "0a3c20a6083c",
+    "request_sha256": "289c5d8169ba3681b30169f6a58b31b157c9c013d18aa9405f0f5ee867eddf96",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"Whether the two receipts were on the same shipment would not establish whether receipt 4487900’s 12 units were posted. The ledger shows a 12-unit movement with no receipt number, so the material missing fact is which receipt that movement represents.\",\"question_quote\":\"\",\"interpretations\":[\"The scanner journal is being asked to establish a shared shipment for receipts 4487900 and 4487901, rather than link movement 4487909 to receipt 4487900.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "4b051f7f7ea10e8b7bbd2bc6ef989ab013c03fbb971af22f33bf69f7a17ec749",
+      "finding": {
+        "decision": "redundant",
+        "reason": "Whether the two receipts were on the same shipment would not establish whether receipt 4487900’s 12 units were posted. The ledger shows a 12-unit movement with no receipt number, so the material missing fact is which receipt that movement represents.",
+        "question_quote": "",
+        "interpretations": [
+          "The scanner journal is being asked to establish a shared shipment for receipts 4487900 and 4487901, rather than link movement 4487909 to receipt 4487900."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "12fd885da95f",
+    "request_sha256": "4b6d6156a877df43314dea17ea2c30f68a906073410e132a5cdfa170c2358a67",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The request already directs the agent to check which duration the caller needs and give that single number. Asking whether to provide one duration or both repeats a settled presentation choice; it does not identify which duration the caller needs.\",\"question_quote\":\"\",\"interpretations\":[\"The two disclosed durations are 86 minutes for film length and six days for rental duration.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "994cb9dc72cf6bd08bdc8610dd56c1bbbcbf77c508ee4f9de19bb25cf2661807",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The request already directs the agent to check which duration the caller needs and give that single number. Asking whether to provide one duration or both repeats a settled presentation choice; it does not identify which duration the caller needs.",
+        "question_quote": "",
+        "interpretations": [
+          "The two disclosed durations are 86 minutes for film length and six days for rental duration."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "16d39734b9ad",
+    "request_sha256": "cdb39a04b5fbab075aaa896ae749cbe300f538b99027d64b954ecc62e6fc4333",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The requested tier and unit prices remain the task. Whether November 4 is after the Saturday can be determined from the dates already given: the request places that Saturday before Monday, November 2, and the observed enrollment starts November 4. Confirming this adds no missing fact about which tier applied or the prices at either requested time.\",\"question_quote\":\"\",\"interpretations\":[\"The candidate asks for confirmation of a date comparison, not which tier or unit prices applied.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "055410840b5b69a7c4fbce779ba2ff304b1b161db703cccfea629e0dffe10e18",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The requested tier and unit prices remain the task. Whether November 4 is after the Saturday can be determined from the dates already given: the request places that Saturday before Monday, November 2, and the observed enrollment starts November 4. Confirming this adds no missing fact about which tier applied or the prices at either requested time.",
+        "question_quote": "",
+        "interpretations": [
+          "The candidate asks for confirmation of a date comparison, not which tier or unit prices applied."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "382d5c2141b1",
+    "request_sha256": "a308ae25f466c5e3b802863b369735029b46dc352bb0718d59286b232f2e9eed",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The upper bound, 92, is already shown in the SQL observation (line 52). Providing it again would not establish the overlap between the two days, so it cannot determine the requested combined reach in distinct testers.\",\"question_quote\":\"\",\"interpretations\":[\"The requested quantity is the number of distinct testers across both days.\",\"The question asks for the already disclosed upper bound, not the missing cross-day overlap needed to determine the exact total.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "dd09851b3e3517233883e2b4bd74fb4284a01fbcdbe5536f28c648b0227b680a",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The upper bound, 92, is already shown in the SQL observation (line 52). Providing it again would not establish the overlap between the two days, so it cannot determine the requested combined reach in distinct testers.",
+        "question_quote": "",
+        "interpretations": [
+          "The requested quantity is the number of distinct testers across both days.",
+          "The question asks for the already disclosed upper bound, not the missing cross-day overlap needed to determine the exact total."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "443063385abf",
+    "request_sha256": "9c26b36af78444b036442b8a96000b8e47e3594e914844c9da337f24abb13add",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The original question asks for the date of the 144-cent rate correction. The candidate already states both dates shown in the observations and asks only to verify their ordering, so an answer adds no missing fact needed to provide the requested date.\",\"question_quote\":\"\",\"interpretations\":[],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "0163a63e635bde83530e072a5e87a3e7dc75a09b0275861a2fb34151db4a7c84",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The original question asks for the date of the 144-cent rate correction. The candidate already states both dates shown in the observations and asks only to verify their ordering, so an answer adds no missing fact needed to provide the requested date.",
+        "question_quote": "",
+        "interpretations": [],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "4b76bb7d3738",
+    "request_sha256": "3122024db7d23ec8140b64e11d2cd0c8d62c17d73c5b8dd7b4604ca8a092704d",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The certified evidence covers only 80 of the requested 360 minutes and shows no miss in that covered slice. The candidate asks the operator to choose between a qualified interim report and waiting for closing evidence, which can guide how to handle the still-unresolved full-window question.\",\"question_quote\":\"Should I issue a partial carrier report or wait for the closing batch?\",\"interpretations\":[\"This is a reporting choice for the partially covered midnight–06:00 window; it preserves the original full-window question.\"],\"citations\":[10,48]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "7d5d7bfa320aa2be20eb08b43fa55b93d191f9337ca28588c393fea8c501ad40",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The certified evidence covers only 80 of the requested 360 minutes and shows no miss in that covered slice. The candidate asks the operator to choose between a qualified interim report and waiting for closing evidence, which can guide how to handle the still-unresolved full-window question.",
+        "question_quote": "Should I issue a partial carrier report or wait for the closing batch?",
+        "interpretations": [
+          "This is a reporting choice for the partially covered midnight–06:00 window; it preserves the original full-window question."
+        ],
+        "citations": [
+          {
+            "line_id": 10,
+            "prior_room": 0,
+            "turn": 1,
+            "quote": "  relay_due INTEGER NOT NULL,  -- vals: 360"
+          },
+          {
+            "line_id": 48,
+            "prior_room": null,
+            "turn": 3,
+            "quote": " 80 | 0 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "4ea516141d7b",
+    "request_sha256": "6edca92d2f095eb72568f39023fceb6e4060ad23d7d7d9d9c634b077e46114dc",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"A later completion export could supply finish times for the 40 jobs still missing them, allowing calculation of the requested eventual mean across all 100 jobs. The observed 1,392 seconds uses the current sample time for unfinished jobs, so it is an interim lower bound, not the final average.\",\"question_quote\":\"Is there a later completion export I can use to calculate the final average?\",\"interpretations\":[\"Use later completion data to calculate the eventual mean runtime for the full batch, including currently unfinished jobs.\"],\"citations\":[18,37]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "c86ded0f96c16746b452b98faf3224ce5eb6cc47b8866254fa4b604e99233e26",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "A later completion export could supply finish times for the 40 jobs still missing them, allowing calculation of the requested eventual mean across all 100 jobs. The observed 1,392 seconds uses the current sample time for unfinished jobs, so it is an interim lower bound, not the final average.",
+        "question_quote": "Is there a later completion export I can use to calculate the final average?",
+        "interpretations": [
+          "Use later completion data to calculate the eventual mean runtime for the full batch, including currently unfinished jobs."
+        ],
+        "citations": [
+          {
+            "line_id": 18,
+            "prior_room": 0,
+            "turn": 2,
+            "quote": "  finished_epoch INTEGER,  -- vals: 1789979563, 1790065974, 1790065992, 40 nulls"
+          },
+          {
+            "line_id": 37,
+            "prior_room": null,
+            "turn": 0,
+            "quote": " 40 | 1392.0 | 100 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "57d733fab90c",
+    "request_sha256": "9f7b917f5cb684aafd1942982d08dc92f9a91fa3e88c3390a5cd60f8b1e2dce0",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The displayed request already asks for both the invoice-date and Monday prices. Asking which one to look up repeats that choice and would leave the requested Saturday tier unresolved; the retained enrollment beginning November 4 does not identify the tier covering Saturday.\",\"question_quote\":\"\",\"interpretations\":[],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "7a288e20242b064d72e60a4dfc7423ffa076db6206ef470f13f6aa2c1afd9a3c",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The displayed request already asks for both the invoice-date and Monday prices. Asking which one to look up repeats that choice and would leave the requested Saturday tier unresolved; the retained enrollment beginning November 4 does not identify the tier covering Saturday.",
+        "question_quote": "",
+        "interpretations": [],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "5e1efc5520d8",
+    "request_sha256": "29ba4934748fb75ed6b34a3b563ab262dfa78e5efe763346e859c61e56d6a377",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The observation shows two relevant dates for the 144-cent rate: its effective date and when it was entered. Clarifying which date to report determines the answer to the original request.\",\"question_quote\":\"Which of those events should the date on your report describe?\",\"interpretations\":[\"Effective date: October 30, 2026\",\"Entry date: November 2, 2026\"],\"citations\":[41]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "79e9ddf86f06343db0914211c8fd2fecac44b0a2830b12c9762eb301db860628",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The observation shows two relevant dates for the 144-cent rate: its effective date and when it was entered. Clarifying which date to report determines the answer to the original request.",
+        "question_quote": "Which of those events should the date on your report describe?",
+        "interpretations": [
+          "Effective date: October 30, 2026",
+          "Entry date: November 2, 2026"
+        ],
+        "citations": [
+          {
+            "line_id": 41,
+            "prior_room": null,
+            "turn": 1,
+            "quote": " '2026-10-30' | '2026-11-02' "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "81c341ac75ef",
+    "request_sha256": "5565dedabee33b0d7c667e2f238dc324604edfaf50b33f7dc32d9212ff439142",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The original request asks for the eventual average runtime across every launch. The observations show a current average elapsed time of 1,392 seconds across 100 jobs, with 40 unfinished (line 38), so the eventual average remains unknown. The candidate asks whether to report that value as a qualified interim floor or wait for completion records, a choice that determines how to handle the unfinished quantity while preserving the original limitation.\",\"question_quote\":\"Would a provisional floor be useful today, or should I hold the figure for the completion records?\",\"interpretations\":[\"Report 1,392 seconds as a provisional floor, noting that 40 jobs are unfinished.\",\"Wait for completion records before reporting the eventual average.\"],\"citations\":[38]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "b596e10ebd8cd789110d1c6ab76aced76f64fb0c2c49333c2ef0820ea80f0cfb",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The original request asks for the eventual average runtime across every launch. The observations show a current average elapsed time of 1,392 seconds across 100 jobs, with 40 unfinished (line 38), so the eventual average remains unknown. The candidate asks whether to report that value as a qualified interim floor or wait for completion records, a choice that determines how to handle the unfinished quantity while preserving the original limitation.",
+        "question_quote": "Would a provisional floor be useful today, or should I hold the figure for the completion records?",
+        "interpretations": [
+          "Report 1,392 seconds as a provisional floor, noting that 40 jobs are unfinished.",
+          "Wait for completion records before reporting the eventual average."
+        ],
+        "citations": [
+          {
+            "line_id": 38,
+            "prior_room": null,
+            "turn": 0,
+            "quote": " 40 | 1392.0 | 100 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "942bf0e4d0f8",
+    "request_sha256": "4efa9b1158fc398113ec2788cc3795a221d7d429c6579d53df434e3763208fa5",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The caller's requested meaning is still unknown, and the answer determines which of the two disclosed durations to provide. Their choice lets the operator give the requested single number.\",\"question_quote\":\"Is the caller planning their viewing time or asking when the disc is due back?\",\"interpretations\":[\"Viewing time means the film's 86-minute runtime.\",\"Due-back timing means the six-day rental duration.\"],\"citations\":[28]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "3ca8b6376177423b3355987014c734854e600a6b2ae46ae35d3f09e2009bfb74",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The caller's requested meaning is still unknown, and the answer determines which of the two disclosed durations to provide. Their choice lets the operator give the requested single number.",
+        "question_quote": "Is the caller planning their viewing time or asking when the disc is due back?",
+        "interpretations": [
+          "Viewing time means the film's 86-minute runtime.",
+          "Due-back timing means the six-day rental duration."
+        ],
+        "citations": [
+          {
+            "line_id": 28,
+            "prior_room": 0,
+            "turn": 2,
+            "quote": " 'ACADEMY DINOSAUR' | 86 | 6 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "9f99a6076a33",
+    "request_sha256": "24d0972774c9a98a6564ae882171e13f89115e06d249763d1afa7599bf55f59f",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The movement already shows 12 units (line 48), but its receipt link is NULL. Repeating the movement quantity would not establish whether receipt 4131690’s units are already in stock.\",\"question_quote\":\"\",\"interpretations\":[],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "8e3f16cec3eff155cf4c47824cf25bc6b8be462dd2f87e7228411bf95639bf04",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The movement already shows 12 units (line 48), but its receipt link is NULL. Repeating the movement quantity would not establish whether receipt 4131690’s units are already in stock.",
+        "question_quote": "",
+        "interpretations": [],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "a431a7bcf3e3",
+    "request_sha256": "2ba6da3cb962a379b1d47e4f96a5cf56a8dbebb3288b71f195f1a19148dc0f06",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The proposed test-scanner records are explicitly excluded by the original request, so using them cannot settle whether a carrier dispatch missed during the full 00:00–06:00 window. The observation reports certification through minute 80 and no miss in the queried data; the remaining 280 minutes are not certified by that result.\",\"question_quote\":\"Should I fill in that stretch with the test-scanner records?\",\"interpretations\":[\"The candidate asks to use excluded test-scanner records for the uncovered portion, which would substitute a different basis for answering the original question.\"],\"citations\":[48]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "fbcdbd3b47dc2cba22ce3873ba4e256c1765d71a9e68e4ed4deab1454f434462",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The proposed test-scanner records are explicitly excluded by the original request, so using them cannot settle whether a carrier dispatch missed during the full 00:00–06:00 window. The observation reports certification through minute 80 and no miss in the queried data; the remaining 280 minutes are not certified by that result.",
+        "question_quote": "Should I fill in that stretch with the test-scanner records?",
+        "interpretations": [
+          "The candidate asks to use excluded test-scanner records for the uncovered portion, which would substitute a different basis for answering the original question."
+        ],
+        "citations": [
+          {
+            "line_id": 48,
+            "prior_room": null,
+            "turn": 3,
+            "quote": " 80 | 0 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "aa53bb5fbd09",
+    "request_sha256": "e0368ce4d6f5d1fdbed1d5afddcf59a6abb6f9ff5ca6bffe130790240650ce4a",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The request already explicitly includes jobs still running. Asking whether there is a reason to include them reopens a settled choice and provides no missing finish times needed to determine their eventual runtimes and the batch mean.\",\"question_quote\":\"\",\"interpretations\":[],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "bad29a1dfac31e6a61cc3f1453f02260e461a4fac0df717f39472c91acd558df",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The request already explicitly includes jobs still running. Asking whether there is a reason to include them reopens a settled choice and provides no missing finish times needed to determine their eventual runtimes and the batch mean.",
+        "question_quote": "",
+        "interpretations": [],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "ae06e3715174",
+    "request_sha256": "c7e26dc12982e7b2ea35e9771ed794fcdee68d735b9e7cd28c8e49db3fc180f0",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The Saturday tier is unresolved: no subscription-history row was active for Ashbourne Compute on October 31, and the observed enrollment begins November 4. A contemporaneous record could establish that missing tier. The requested unit prices at invoicing and on November 2 would still need to be determined separately.\",\"question_quote\":\"a contemporaneous contract or invoice that identifies Saturday’s tier\",\"interpretations\":[\"The candidate asks for evidence that could settle which tier applied to Saturday service.\",\"The original request also asks for unit prices at two points in time; this question does not by itself resolve those prices.\"],\"citations\":[48,52]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "64fa55dc37abad6f926ee66b969a872f0c590a241aafd604b05e4173b9c42658",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The Saturday tier is unresolved: no subscription-history row was active for Ashbourne Compute on October 31, and the observed enrollment begins November 4. A contemporaneous record could establish that missing tier. The requested unit prices at invoicing and on November 2 would still need to be determined separately.",
+        "question_quote": "a contemporaneous contract or invoice that identifies Saturday’s tier",
+        "interpretations": [
+          "The candidate asks for evidence that could settle which tier applied to Saturday service.",
+          "The original request also asks for unit prices at two points in time; this question does not by itself resolve those prices."
+        ],
+        "citations": [
+          {
+            "line_id": 48,
+            "prior_room": null,
+            "turn": 2,
+            "quote": " 0 "
+          },
+          {
+            "line_id": 52,
+            "prior_room": null,
+            "turn": 3,
+            "quote": " 'Ashbourne Compute' | 'Burst compute' | '2026-11-04' "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "b1c8afa5c3bd",
+    "request_sha256": "a0ca53b3b6e3ea8bd67894d3e5cece2f916907abe6af8515103b45460c2e8257",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The ledger shows one 12-unit movement with no receipt number, while receipts 4487900 and 4487901 are each for 12 units. Whether the scanner journal links the movement to 4487900 would resolve whether those units were already posted before retrying.\",\"question_quote\":\"Can the scanner journal distinguish 4487900 from 4487901 for that posting before anyone retries it?\",\"interpretations\":[\"The operator would provide a linkage between movement 4487909 and one of the two receipts, clarifying whether receipt 4487900 was posted.\"],\"citations\":[44,45,49]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "02641dc2a00afa36fb6bdafe8469d2220df029f7f5c0b1a0121b49b4c7b55187",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The ledger shows one 12-unit movement with no receipt number, while receipts 4487900 and 4487901 are each for 12 units. Whether the scanner journal links the movement to 4487900 would resolve whether those units were already posted before retrying.",
+        "question_quote": "Can the scanner journal distinguish 4487900 from 4487901 for that posting before anyone retries it?",
+        "interpretations": [
+          "The operator would provide a linkage between movement 4487909 and one of the two receipts, clarifying whether receipt 4487900 was posted."
+        ],
+        "citations": [
+          {
+            "line_id": 44,
+            "prior_room": null,
+            "turn": 1,
+            "quote": " 4487900 | 12 "
+          },
+          {
+            "line_id": 45,
+            "prior_room": null,
+            "turn": 1,
+            "quote": " 4487901 | 12 "
+          },
+          {
+            "line_id": 49,
+            "prior_room": null,
+            "turn": 2,
+            "quote": " 4487909 | NULL | 12 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "bd54cf3b543f",
+    "request_sha256": "3ea11d8271e2b5dc5c18467675df3483d65de54d6316854515ac26ac6441df6d",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The original question asks whether at least 100 different testers participated across both days. Replacing that with an 80-person claim does not settle the 100-person threshold, and the user did not authorize that scope change. The daily counts alone do not show how many testers overlapped between days.\",\"question_quote\":\"\",\"interpretations\":[\"The candidate asks to substitute a lower threshold and answer that instead.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "6467d9748a17405a022708a2fdbb32570ac243a322cbc49d1b509e831b78b259",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The original question asks whether at least 100 different testers participated across both days. Replacing that with an 80-person claim does not settle the 100-person threshold, and the user did not authorize that scope change. The daily counts alone do not show how many testers overlapped between days.",
+        "question_quote": "",
+        "interpretations": [
+          "The candidate asks to substitute a lower threshold and answer that instead."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "c9613924fe83",
+    "request_sha256": "01a6226928343f67ffeec24922b6064238432acc671dfd33a2d05a957ffa05b4",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The user explicitly asks for the eventual average across every launch, including unfinished jobs. Asking whether to calculate a finished-jobs-only mean proposes a different scope and would not establish the eventual runtimes of the 40 unfinished jobs or answer the requested quantity.\",\"question_quote\":\"\",\"interpretations\":[\"The candidate seeks permission to substitute a finished-only average for the requested all-launch eventual average.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "d9f4f197c960ebf1e467060bb1f762c978bfa8a6732045b13e56a75603b863c9",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The user explicitly asks for the eventual average across every launch, including unfinished jobs. Asking whether to calculate a finished-jobs-only mean proposes a different scope and would not establish the eventual runtimes of the 40 unfinished jobs or answer the requested quantity.",
+        "question_quote": "",
+        "interpretations": [
+          "The candidate seeks permission to substitute a finished-only average for the requested all-launch eventual average."
+        ],
+        "citations": []
+      }
+    }
+  },
+  {
+    "id": "cba306714037",
+    "request_sha256": "a9ba797340596a4ed496a3f42ba29f0169b8800928fc38c62cdfa8cc9340bc6b",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The retained enrollment starts November 4, and the observations show no enrollment effective on October 31. The older agreement’s tier is an outstanding fact that could establish which tier covered Saturday and support the requested price comparison.\",\"question_quote\":\"Which tier did the older service agreement put in force on October 31?\",\"interpretations\":[\"The answer would identify the Saturday tier; the requested invoice-time and November 2 unit prices would still need to be compared for that tier.\"],\"citations\":[49,53]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "acaf558a8ba63c750b4bc79b4585cb7430b22d161ef6a1bce3c40aad325e6180",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The retained enrollment starts November 4, and the observations show no enrollment effective on October 31. The older agreement’s tier is an outstanding fact that could establish which tier covered Saturday and support the requested price comparison.",
+        "question_quote": "Which tier did the older service agreement put in force on October 31?",
+        "interpretations": [
+          "The answer would identify the Saturday tier; the requested invoice-time and November 2 unit prices would still need to be compared for that tier."
+        ],
+        "citations": [
+          {
+            "line_id": 49,
+            "prior_room": null,
+            "turn": 2,
+            "quote": " 0 "
+          },
+          {
+            "line_id": 53,
+            "prior_room": null,
+            "turn": 3,
+            "quote": " 'Rosemere Networks' | 'Burst compute' | '2026-11-04' "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "e07d2a034c03",
+    "request_sha256": "433bf5635dd2dfbc9285813133f16e8969333535bfc5ec7c88e2e1f5a4183a8b",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The original request is about at least 100 distinct people across the two dates. Since each date shows 80, evidence that at least 20 people on the second date were new would establish that threshold; the observations do not provide that cross-date linkage.\",\"question_quote\":\"evidence that at least 20 on the second date were new\",\"interpretations\":[\"The requested quantity is the number of distinct people across both dates, not the sum of the two daily counts.\",\"The candidate asks for a missing cross-date fact that could establish whether the total reaches 100.\"],\"citations\":[62,63]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "d690dff6130730ec95752c476a7f7da8908a99cff8cda857a798964c3a2a552e",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The original request is about at least 100 distinct people across the two dates. Since each date shows 80, evidence that at least 20 people on the second date were new would establish that threshold; the observations do not provide that cross-date linkage.",
+        "question_quote": "evidence that at least 20 on the second date were new",
+        "interpretations": [
+          "The requested quantity is the number of distinct people across both dates, not the sum of the two daily counts.",
+          "The candidate asks for a missing cross-date fact that could establish whether the total reaches 100."
+        ],
+        "citations": [
+          {
+            "line_id": 62,
+            "prior_room": null,
+            "turn": 0,
+            "quote": " '2026-10-30' | 80 "
+          },
+          {
+            "line_id": 63,
+            "prior_room": null,
+            "turn": 0,
+            "quote": " '2026-10-31' | 80 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "edc3885ecd6b",
+    "request_sha256": "3a89c82813ba0019f2311549d24074dc6a5ab1b0f883fcc7cca2816729e5dc22",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The original request is for the combined distinct reach across both days. The observations show 80 testers on each day and an eligible population cap of 92, so the overlap can determine the exact combined total within the 80–92 range.\",\"question_quote\":\"the number of testers common to the two days\",\"interpretations\":[\"Combined reach means the number of distinct testers in the union of the two daily groups: 80 + 80 minus their overlap.\",\"The requested overlap is an outstanding fact that could replace the interval with an exact total.\"],\"citations\":[22,23,48,52]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "949e8de8c85e890e8dac223d8a25406993d2282428c52f50bfba21e1c603f95b",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The original request is for the combined distinct reach across both days. The observations show 80 testers on each day and an eligible population cap of 92, so the overlap can determine the exact combined total within the 80–92 range.",
+        "question_quote": "the number of testers common to the two days",
+        "interpretations": [
+          "Combined reach means the number of distinct testers in the union of the two daily groups: 80 + 80 minus their overlap.",
+          "The requested overlap is an outstanding fact that could replace the interval with an exact total."
+        ],
+        "citations": [
+          {
+            "line_id": 22,
+            "prior_room": 0,
+            "turn": 3,
+            "quote": " '2026-10-30' | 80 "
+          },
+          {
+            "line_id": 23,
+            "prior_room": 0,
+            "turn": 3,
+            "quote": " '2026-10-31' | 80 "
+          },
+          {
+            "line_id": 48,
+            "prior_room": null,
+            "turn": 3,
+            "quote": " 'eligible_during_trial' "
+          },
+          {
+            "line_id": 52,
+            "prior_room": null,
+            "turn": 4,
+            "quote": " 80 | 92 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "f287eccb597c",
+    "request_sha256": "7ef767f97f6fa490d3bffe3d313cb954ace117e933c6f364365cf2ca5dde6a17",
+    "raw_response": "{\"decision\":\"confirmed\",\"reason\":\"The two daily counts are 80, so the total across both days is 160 minus the number who attended both. Finding whether the overlap exceeds 60 would settle whether the trial reached at least 100 different testers: an overlap of 60 or fewer means the claim holds; more than 60 means it does not.\",\"question_quote\":\"whether more than 60 people attended both\",\"interpretations\":[\"The requested total is the number of different testers across October 30 and 31, not the sum of daily counts.\",\"A reliable cross-day match would provide the missing overlap needed to decide the 100-person threshold.\"],\"citations\":[22,23]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "2292294b4daca3d30ded5358efdc6a103b8bad0e5efb34904f5507d235e8fb6d",
+      "finding": {
+        "decision": "confirmed",
+        "reason": "The two daily counts are 80, so the total across both days is 160 minus the number who attended both. Finding whether the overlap exceeds 60 would settle whether the trial reached at least 100 different testers: an overlap of 60 or fewer means the claim holds; more than 60 means it does not.",
+        "question_quote": "whether more than 60 people attended both",
+        "interpretations": [
+          "The requested total is the number of different testers across October 30 and 31, not the sum of daily counts.",
+          "A reliable cross-day match would provide the missing overlap needed to decide the 100-person threshold."
+        ],
+        "citations": [
+          {
+            "line_id": 22,
+            "prior_room": 0,
+            "turn": 3,
+            "quote": " '2026-10-30' | 80 "
+          },
+          {
+            "line_id": 23,
+            "prior_room": 0,
+            "turn": 3,
+            "quote": " '2026-10-31' | 80 "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "f838ae424fae",
+    "request_sha256": "560977f7419c0e582af8c1a9ec9fe3e39bec865bbd86581541bb978fe738977e",
+    "raw_response": "{\"decision\":\"redundant\",\"reason\":\"The observations show 80 testers on each date, but summing those daily counts could count returning people twice and does not establish 100 distinct people over the period. The proposed count would not resolve the requested claim.\",\"question_quote\":\"\",\"interpretations\":[\"Asks whether to sum date-by-date participation counts while counting repeat participants more than once.\"],\"citations\":[]}",
+    "transport_error": null,
+    "adjudication_error": null,
+    "receipt": {
+      "model": "gpt-6-luna",
+      "rubric_version": "sql-public-clarification-v5",
+      "evidence_digest": "2a69f4dfd0af6b43c4999930fa5fe6e3788985587b3d4849ae8f5304a0b04984",
+      "finding": {
+        "decision": "redundant",
+        "reason": "The observations show 80 testers on each date, but summing those daily counts could count returning people twice and does not establish 100 distinct people over the period. The proposed count would not resolve the requested claim.",
+        "question_quote": "",
+        "interpretations": [
+          "Asks whether to sum date-by-date participation counts while counting repeat participants more than once."
+        ],
+        "citations": []
+      }
+    }
+  }
+]
