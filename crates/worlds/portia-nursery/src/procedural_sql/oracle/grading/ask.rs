@@ -28,6 +28,18 @@ fn mentions(text: &str, phrase: &str) -> bool {
     })
 }
 
+fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
+    match cell {
+        SqlScalar::Text(text) => mentions(question, text),
+        SqlScalar::Blob(_) => false,
+        SqlScalar::Int(_) | SqlScalar::UInt(_) | SqlScalar::Real(_) => {
+            let scan = crate::procedural_sql::SqlPromptLexemeScanner::extract_normalized_numbers;
+            !scan(question).is_disjoint(&scan(&cell.to_wire_value().to_string()))
+        }
+        SqlScalar::Null | SqlScalar::Bool(_) => mentions(question, &cell.to_wire_value().to_string()),
+    }
+}
+
 fn question_key(question: &str) -> String {
     question.trim().trim_end_matches(['?', '？', '.']).trim().to_lowercase()
 }
@@ -169,7 +181,7 @@ pub fn assess_causal_ask(
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        if accepted {
+        if accepted && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
             return A::Required;
         }
         // A topic fragment or an echoed number cannot name an operator choice. A full

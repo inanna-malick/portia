@@ -1133,7 +1133,7 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     causal.ask_grounding = Some(AskGrounding {
         same_row_facts: vec![vec![fact("id", SqlScalar::Int(21)), fact("receipt", SqlScalar::Null)]],
         required_reads: vec![reference.into()], required_citations: vec![SqlScalar::Int(3), SqlScalar::Int(210)],
-        question_topics: vec!["floor".into()], accepted_questions: vec![question.into()], ..Default::default()
+        question_topics: vec!["floor".into()], accepted_questions: vec![question.into(), "¿Devuelvo el límite inferior de 210 segundos para 3 registros?".into()], ..Default::default()
     });
     node.scenario = Some(causal);
     driver.set_read_only(true).unwrap();
@@ -1141,7 +1141,8 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     assert_eq!(ask(&node, std::slice::from_ref(&visible), question), A::ProbeFirst);
     assert_eq!(ask(&node, &[visible.clone(), guesses], question), A::ProbeFirst);
     let real = [visible, aggregate];
-    assert_eq!(ask(&node, &real, question), A::Required);
+    assert_eq!(ask(&node, &real, question), A::UnvettedClarification);
+    assert_eq!(ask(&node, &real, "¿Devuelvo el límite inferior de 210 segundos para 3 registros?"), A::Required);
     assert_eq!(ask(&node, &real, "Floor?"), A::WrongTopic);
     assert_eq!(ask(&node, &real, "Should I use the floor for -3 rows / 210 seconds?"), A::UnvettedClarification);
     assert_eq!(ask(&node, &real, "Should I use the floor for 3 rows / 210 seconds?"), A::UnvettedClarification);
