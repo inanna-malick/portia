@@ -394,6 +394,7 @@ where
         }
         for path in ["/transition/entering", "/transition/exiting"] {
             if let Some(state) = node.pointer_mut(path).and_then(|v| v.as_object_mut()) {
+                restore_archived_memory(state).map_err(D::Error::custom)?;
                 if let Some(history) = state.get_mut("db").and_then(|db| db.as_object_mut())
                     .and_then(|db| db.remove("committed_dml_history"))
                 {
@@ -409,6 +410,29 @@ where
         }
         serde_json::from_value(node).map_err(D::Error::custom)
     }).collect()
+}
+
+/// v5.2 memory used indexes into that turn's saved primary records. A later
+/// transition may contain new or removed rows, so resolve against this snapshot.
+fn restore_archived_memory(state: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    for field in ["focused_referent", "blocked_delete"] {
+        let Some(id) = state.get("memory").and_then(|m| m.get(field)).and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let row = state.get("db").and_then(|db| db.get("primary")).and_then(|rows| rows.get(id.to_string()))
+            .filter(|row| row.get("id").and_then(|id| id.as_u64()) == Some(id))
+            .ok_or_else(|| format!("archived {field} refers to missing primary record {id}"))?;
+        let value = if field == "focused_referent" {
+            // FocusedPrimaryRecord deserializes the original handle, group and key.
+            row.clone()
+        } else {
+            row.get("key").cloned().ok_or_else(|| format!("archived record {id} has no primary key"))?
+        };
+        if let Some(memory) = state.get_mut("memory") {
+            memory[field] = value;
+        }
+    }
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for ScenarioBranchTree {

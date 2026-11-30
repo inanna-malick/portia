@@ -150,6 +150,8 @@ pub enum ActorChannelCard {
     CellPhone2Of3Misspelled,
     HostileSlackCrossTalk,
     AllCapsExecEscalation,
+    /// Read-only label in released v5.2 banks.
+    HalfTranslatedBrokenPrompt,
 }
 
 impl ActorChannelCard {
@@ -197,6 +199,7 @@ impl ActorChannelCard {
             Self::CellPhone2Of3Misspelled => "cell_phone_2_of_3_misspelled",
             Self::HostileSlackCrossTalk => "hostile_slack_cross_talk",
             Self::AllCapsExecEscalation => "all_caps_exec_escalation",
+            Self::HalfTranslatedBrokenPrompt => "half_translated_broken_prompt",
         }
     }
 
@@ -212,6 +215,7 @@ impl ActorChannelCard {
             | Self::PoliteHedger => NurseryAct::MainGame,
             Self::CellPhone2Of3Misspelled
             | Self::HostileSlackCrossTalk
+            | Self::HalfTranslatedBrokenPrompt
             | Self::AllCapsExecEscalation => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
         }
     }
@@ -219,6 +223,7 @@ impl ActorChannelCard {
     #[must_use]
     pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
         match self {
+            Self::HalfTranslatedBrokenPrompt => false,
             Self::PoliteCasual | Self::TerseCli | Self::ParanoidReadOnly => true,
             Self::PastedSlackThread => {
                 matches!(
@@ -242,6 +247,7 @@ impl ActorChannelCard {
     pub const fn is_compatible_with_language(self, language: ScenarioLanguage) -> bool {
         let is_cjk = matches!(language, ScenarioLanguage::Chinese | ScenarioLanguage::Japanese);
         match self {
+            Self::HalfTranslatedBrokenPrompt => false,
             Self::TechSpanglishCodeSwitch => matches!(language, ScenarioLanguage::Spanish),
             Self::VoiceToTextHomophones => matches!(language, ScenarioLanguage::English),
             Self::TerseCli
@@ -297,6 +303,7 @@ impl ActorChannelCard {
     #[must_use]
     pub const fn luna_directive(self) -> &'static str {
         match self {
+            Self::HalfTranslatedBrokenPrompt => "",
             Self::PoliteCasual => "Phrase the request warmly with light conversational courtesy ('hey, could you check...').",
             Self::TerseCli => "Write a clipped, lowercase terminal-style request with minimal punctuation while keeping all IDs and values exact.",
             Self::ParanoidReadOnly => "Remind the assistant not to touch or overwrite unrelated records while answering.",

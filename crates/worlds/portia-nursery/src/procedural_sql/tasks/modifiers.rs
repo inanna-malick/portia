@@ -160,6 +160,9 @@ pub enum TurnHazardCard {
     DoubleNegationSpec,
     OffByOneIdRumor,
     BuriedPostscriptOverride,
+    /// Read-only labels in released v5.2 banks.
+    UnitConfusionInPrompt,
+    SelectStarWideRow,
 }
 
 impl TurnHazardCard {
@@ -223,6 +226,8 @@ impl TurnHazardCard {
             Self::DoubleNegationSpec => "double_negation_spec",
             Self::OffByOneIdRumor => "off_by_one_id_rumor",
             Self::BuriedPostscriptOverride => "buried_postscript_override",
+            Self::UnitConfusionInPrompt => "unit_confusion_in_prompt",
+            Self::SelectStarWideRow => "select_star_wide_row",
         }
     }
 
@@ -241,6 +246,8 @@ impl TurnHazardCard {
             | Self::CopyPastedCsvSnippet
             | Self::StaleDashboardMarkdownTable
             | Self::SpreadsheetFormulaAnalogy
+            | Self::SelectStarWideRow
+            | Self::UnitConfusionInPrompt
             | Self::VagueAnaphoraFollowup => NurseryAct::MainGame,
 
             Self::DoubleNegationSpec
@@ -251,12 +258,14 @@ impl TurnHazardCard {
 
     #[must_use]
     pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
-        self.min_act().tier_rank() <= act.tier_rank()
+        !matches!(self, Self::UnitConfusionInPrompt | Self::SelectStarWideRow)
+            && self.min_act().tier_rank() <= act.tier_rank()
     }
 
     #[must_use]
     pub const fn luna_directive(self) -> &'static str {
         match self {
+            Self::UnitConfusionInPrompt | Self::SelectStarWideRow => "",
             Self::DomainBackstoryContext => {
                 "Open with one brief operational reason before stating the exact request."
             }
