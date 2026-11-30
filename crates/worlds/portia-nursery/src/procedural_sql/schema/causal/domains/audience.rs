@@ -61,7 +61,7 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [c, cid, basis] = b.register;
     let [r, person] = b.roster;
     format!("CREATE TABLE {e} ({eid} INTEGER PRIMARY KEY,{tag} TEXT UNIQUE NOT NULL);
-CREATE TABLE {d} ({eid} INTEGER NOT NULL REFERENCES {e}({eid}),{day} TEXT NOT NULL,{count} INTEGER NOT NULL CHECK({count}>=0),PRIMARY KEY({eid},{day}));
+CREATE TABLE {d} ({eid} INTEGER NOT NULL REFERENCES {e}({eid}),{day} DATE NOT NULL,{count} INTEGER NOT NULL CHECK({count}>=0),PRIMARY KEY({eid},{day}));
 CREATE TABLE {c} ({cid} INTEGER PRIMARY KEY,{eid} INTEGER NOT NULL UNIQUE REFERENCES {e}({eid}),{basis} TEXT NOT NULL);
 CREATE TABLE {r} ({cid} INTEGER NOT NULL REFERENCES {c}({cid}),{person} INTEGER NOT NULL,PRIMARY KEY({cid},{person}));")
 }

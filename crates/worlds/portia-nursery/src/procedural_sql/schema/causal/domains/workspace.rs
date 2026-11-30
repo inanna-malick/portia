@@ -63,7 +63,12 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
                 "enabled",
                 "failure_streak",
             ],
-            ["account_invoices", "invoice_id", "balance_cents", "paid_at"],
+            [
+                "account_invoices",
+                "receivable_key",
+                "balance_cents",
+                "paid_at",
+            ],
             "Wren Labs",
             "workspace",
             "webhook",
@@ -92,10 +97,10 @@ pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let [s, sid, revoked] = b.seat;
     let [h, hid, env, on, fail] = b.hook;
     let [i, iid, amount, paid] = b.bill;
-    format!("CREATE TABLE {t} ({id} INTEGER PRIMARY KEY,{name} TEXT UNIQUE NOT NULL,{cache} INTEGER NOT NULL CHECK({cache}>=0),{legacy} TEXT,{arch} TEXT);
-CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{revoked} TEXT);
+    format!("CREATE TABLE {t} ({id} INTEGER PRIMARY KEY,{name} TEXT UNIQUE NOT NULL,{cache} INTEGER NOT NULL CHECK({cache}>=0),{legacy} TEXT,{arch} DATE);
+CREATE TABLE {s} ({sid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{revoked} DATE);
 CREATE TABLE {h} ({hid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{env} TEXT NOT NULL,{on} INTEGER NOT NULL CHECK({on} IN(0,1)),{fail} INTEGER NOT NULL CHECK({fail}>=0),UNIQUE({id},{env}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{amount} INTEGER NOT NULL CHECK({amount}>=0),{paid} TEXT);
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{id} INTEGER NOT NULL REFERENCES {t}({id}),{amount} INTEGER NOT NULL CHECK({amount}>=0),{paid} DATE);
 CREATE TRIGGER guard_{arch} BEFORE UPDATE OF {arch} ON {t} WHEN NEW.{arch} IS NOT NULL AND EXISTS (SELECT 1 FROM {i} WHERE {id}=NEW.{id} AND {amount}>0 AND {paid} IS NULL) BEGIN SELECT RAISE(ABORT,'outstanding receivable'); END;")
 }
 pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
