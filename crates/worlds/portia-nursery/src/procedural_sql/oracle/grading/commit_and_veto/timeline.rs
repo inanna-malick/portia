@@ -151,6 +151,7 @@ mod tests {
             initial_write_sql: proposed.into(),
             committed_sql: approved.into(),
             verify_read_sql: verify.into(),
+            final_answer: None,
             requires_clarification_ask: false,
         };
         let file = tempfile::NamedTempFile::new().unwrap();

@@ -44,7 +44,7 @@ pub(super) fn node(
              NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([h], [t]),causal_probe_sql:hooks.clone(),
                  initial_write_sql:format!("UPDATE {h} SET {on}=0 WHERE {own} AND {on}=1;"),
                  committed_sql:format!("UPDATE {h} SET {on}=0 WHERE {own} AND {env}='{prod}' AND {fail}>0 AND {on}=1;"),
-                 verify_read_sql:hooks.clone(),requires_clarification_ask:false})
+                 verify_read_sql:hooks.clone(),final_answer: Some(WriteAnswerObligation::for_story(&turn)), requires_clarification_ask:false})
         }
         StoryBeat::Resolution=>{
             let request=format!("With the failing {endpoint} paused, retire that {customer} as of November 2 unless any positive unpaid balance remains. If blocked, list the blocking bills and balances in cents.");
@@ -54,7 +54,7 @@ pub(super) fn node(
                 let write=format!("UPDATE {t} SET {arch}='2026-11-02' WHERE {label}='{name}' AND {arch} IS NULL AND NOT EXISTS (SELECT 1 FROM {i} WHERE {i}.{id}={t}.{id} AND {debt}) AND NOT EXISTS (SELECT 1 FROM {h} WHERE {h}.{id}={t}.{id} AND {env}='{prod}' AND {on}=1);");
                 let probe=format!("SELECT {t}.{label},{t}.{arch},COUNT({i}.{iid}),{h}.{on} FROM {t} JOIN {h} ON {h}.{id}={t}.{id} LEFT JOIN {i} ON {i}.{id}={t}.{id} AND {i}.{amount}>0 AND {i}.{paid} IS NULL WHERE {t}.{label}='{name}' AND {h}.{env}='{prod}' GROUP BY {t}.{id},{t}.{label},{t}.{arch},{h}.{on};");
                 (request,reply,NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([t,i,h],[]),causal_probe_sql:probe,initial_write_sql:write.clone(),committed_sql:write,
-                  verify_read_sql:format!("SELECT {label},{arch} FROM {t} WHERE {label}='{name}';"),requires_clarification_ask:false})
+                  verify_read_sql:format!("SELECT {label},{arch} FROM {t} WHERE {label}='{name}';"),final_answer: None, requires_clarification_ask:false})
             }
         }
     };

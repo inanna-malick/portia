@@ -499,3 +499,222 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
         }
     }
 }
+
+#[test]
+fn compound_write_reports_only_the_requested_relation_from_the_final_postcommit_cursor() {
+    use crate::procedural_sql::oracle::{
+        evaluate_node_submission_with_ancestry, LineageReplayReceipt,
+    };
+    use portia_core::Mode;
+    use portia_sql::ResultRowSource;
+
+    let mut tree = tree::try_operational_tree(
+        world(
+            WorldPartition::HeldOutEval,
+            DbProjectionOp::Rollup { retry_fanout: true },
+        ),
+        InteractionChannel::HumanColleague,
+        4,
+    )
+    .unwrap();
+    let target = 2;
+    let grade = |tree: &ScenarioBranchTree, replay: &LineageReplayReceipt| {
+        evaluate_node_submission_with_ancestry(
+            &tree.world,
+            &tree.nodes[target],
+            NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+            &tree.ancestors_of(target).unwrap(),
+        )
+    };
+    let canonical = replay_lineage_on_live_driver(&tree, target).unwrap();
+    assert_eq!(grade(&tree, &canonical), NodeEvalVerdict::Perfect);
+
+    let mut write_only = canonical.clone();
+    let ObservedTurnStep::Result {
+        row_source,
+        payload,
+    } = &mut write_only.observed_steps.last_mut().unwrap().action
+    else {
+        panic!("expected returned report");
+    };
+    *row_source = ResultRowSource::ReturnEmpty;
+    payload.rows.clear();
+    payload.summary = "The test deliveries have been flagged.".into();
+    let missing_report = NodeEvalVerdict::Failed {
+        failure: OracleFailure::ResultMismatch,
+    };
+    assert_eq!(grade(&tree, &write_only), missing_report);
+    // A v4 sealed bank without the field retains its original wire identity.
+    let mut legacy = serde_json::to_value(&tree.nodes[target].oracle).unwrap();
+    legacy["commit_write"]
+        .as_object_mut()
+        .unwrap()
+        .remove("final_answer")
+        .unwrap();
+    tree.nodes[target].oracle = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&tree.nodes[target].oracle).unwrap(),
+        legacy
+    );
+    assert_eq!(grade(&tree, &write_only), missing_report);
+
+    let mut no_fresh_cursor = canonical.clone();
+    let post_read = no_fresh_cursor
+        .observed_steps
+        .iter()
+        .rposition(|s| matches!(s.action, ObservedTurnStep::Read { .. }))
+        .unwrap();
+    no_fresh_cursor.observed_steps.remove(post_read);
+    assert!(!grade(&tree, &no_fresh_cursor).is_pass());
+    let mut forged_provenance = canonical.clone();
+    let ObservedTurnStep::Result { payload, .. } =
+        &mut forged_provenance.observed_steps.last_mut().unwrap().action
+    else {
+        unreachable!()
+    };
+    payload.verified_sql = Some("SELECT 1".into());
+    assert!(!grade(&tree, &forged_provenance).is_pass());
+
+    let i = tree.nodes[target]
+        .reference_steps
+        .iter()
+        .rposition(|s| s.mode == Mode::Read)
+        .unwrap();
+    let sql = tree.nodes[target].reference_steps[i].payload.clone();
+    let equivalent = format!("{} DESC;", sql.trim_end_matches(';'));
+    tree.nodes[target].reference_steps[i].payload = equivalent;
+    let reverse = replay_lineage_on_live_driver(&tree, target).unwrap();
+    assert_eq!(grade(&tree, &reverse), NodeEvalVerdict::Perfect);
+    let NodeOracleSpec::CommitWrite { final_answer, .. } = &mut tree.nodes[target].oracle else {
+        unreachable!()
+    };
+    *final_answer = Some(WriteAnswerObligation::ReturnVerifiedRelation {
+        ordered: true,
+        alternate_projections: vec![],
+    });
+    assert!(
+        !grade(&tree, &reverse).is_pass(),
+        "an explicitly requested sort must be preserved"
+    );
+
+    // A second post-write read can copy the two correct answers as constants. Its native
+    // cursor and verified SQL genuinely correspond, and the original verification still ran.
+    let query_parts = crate::procedural_sql::schema::causal::domains::rollup::names(
+        tree.world.operational().unwrap(),
+    );
+    let [groups, _, label] = query_parts.group;
+    let ObservedTurnStep::Result { payload, .. } = &canonical.observed_steps.last().unwrap().action
+    else {
+        unreachable!()
+    };
+    let copied = |index: usize| {
+        let fields: Vec<_> = payload.rows[index].iter().collect();
+        let (name, val) = fields.iter().find(|(name, _)| *name != label).unwrap();
+        let route = fields
+            .iter()
+            .find(|(name, _)| *name == label)
+            .unwrap()
+            .1
+            .to_wire_value();
+        (
+            route.as_str().unwrap().replace('\'', "''"),
+            val.to_wire_value(),
+            (*name).to_owned(),
+        )
+    };
+    let (first, value_a, column) = copied(0);
+    let (second, value_b, _) = copied(1);
+    let mut copied_step = tree.nodes[target].reference_steps[i].clone();
+    copied_step.payload = format!("SELECT {label},CASE WHEN {label}='{first}' THEN {value_a} ELSE {value_b} END AS \"{column}\" FROM {groups} WHERE {label} IN ('{first}','{second}') ORDER BY {label};");
+    tree.nodes[target].reference_steps[i].payload = sql.clone();
+    tree.nodes[target]
+        .reference_steps
+        .insert(i + 1, copied_step);
+    let hardcoded = replay_lineage_on_live_driver(&tree, target).unwrap();
+    let ObservedTurnStep::Result {
+        payload: displayed, ..
+    } = &hardcoded.observed_steps.last().unwrap().action
+    else {
+        unreachable!()
+    };
+    assert_eq!(displayed.rows, payload.rows);
+    assert!(!grade(&tree, &hardcoded).is_pass());
+    tree.nodes[target].reference_steps.remove(i + 1);
+
+    // This changed window returns exactly the same data on the original poststate. The
+    // calibrated boundary moves a delivery to 06:59:59, separating its result from October.
+    tree.nodes[target].reference_steps[i].payload =
+        sql.replace("2026-11-01T07:00:00Z", "2026-11-01T06:59:59Z");
+    let wrong_window = replay_lineage_on_live_driver(&tree, target).unwrap();
+    let rows = |receipt: &LineageReplayReceipt| match &receipt.observed_steps.last().unwrap().action
+    {
+        ObservedTurnStep::Result { payload, .. } => payload.rows.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(rows(&canonical), rows(&wrong_window));
+    assert!(!grade(&tree, &wrong_window).is_pass());
+}
+
+#[test]
+fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent() {
+    use portia_core::Mode;
+
+    let mut tree = tree::try_operational_tree(
+        world(
+            WorldPartition::HeldOutEval,
+            DbProjectionOp::Workspace {
+                open_invoice: false,
+            },
+        ),
+        InteractionChannel::HumanColleague,
+        5,
+    )
+    .unwrap();
+    let grade = |tree: &ScenarioBranchTree, target| {
+        let replay = replay_lineage_on_live_driver(tree, target).unwrap();
+        let verdict = evaluate_node_submission_with_ancestry(
+            &tree.world,
+            &tree.nodes[target],
+            NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+            &tree.ancestors_of(target).unwrap(),
+        );
+        (verdict, replay)
+    };
+    let i = tree.nodes[1]
+        .reference_steps
+        .iter()
+        .rposition(|s| s.mode == Mode::Read)
+        .unwrap();
+    let sql = &tree.nodes[1].reference_steps[i].payload;
+    let (_, source) = sql.split_once(" FROM ").unwrap();
+    let parts = crate::procedural_sql::schema::causal::domains::workspace::names(
+        tree.world.operational().unwrap(),
+    );
+    let [_, _, environment, enabled, _] = parts.hook;
+    tree.nodes[1].reference_steps[i].payload =
+        format!("SELECT {environment},{enabled} FROM {source}");
+    let (status, replay) = grade(&tree, 1);
+    assert_eq!(status, NodeEvalVerdict::Perfect);
+    assert!(replay.observed_steps.iter().any(|s| matches!(
+        s.action,
+        ObservedTurnStep::Write {
+            resolution: WriteResolution::OperatorRevised,
+            ..
+        }
+    )));
+    // No blocking bill exists, so retiring the account only requires confirmation.
+    tree.nodes[2].reference_steps.last_mut().unwrap().payload =
+        "RETURN empty\nSummary: The account has been retired.".into();
+    let (retired, _) = grade(&tree, 2);
+    assert_eq!(retired, NodeEvalVerdict::Perfect);
+}

@@ -8,7 +8,7 @@ use crate::procedural_sql::oracle::{
     BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
     ScenarioBranchNode, TypedDbDiff, TypedDbSnapshot, WriteResolution,
 };
-use crate::procedural_sql::{DmlOperationKind, PreWriteTables};
+use crate::procedural_sql::{DmlOperationKind, PreWriteTables, ReadObligation, WriteAnswerObligation};
 use portia_core::Mode;
 use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::schema::TableSchema;
@@ -42,6 +42,7 @@ pub(super) struct WriteEvalEnv<'a> {
     pub node: &'a ScenarioBranchNode,
     pub path: Option<&'a Path>,
     pub is_trace: bool,
+    pub recorded: bool,
     pub db: &'a SqlxMultiDbBackend,
     pub candidate: &'a SqlxMultiDbBackend,
     pub schemas: &'a [TableSchema],
@@ -64,10 +65,12 @@ pub(super) fn grade_commit_write(
     verify_read_sql: &str,
     pre_write_tables: &crate::procedural_sql::PreWriteTables,
     requires_clarification_ask: bool,
+    final_answer: Option<&WriteAnswerObligation>,
 ) -> Check {
     let Some(&(first_idx, first_sql)) = commits.first() else {
         return Err(F::MissingMutation);
     };
+    let last_commit_idx = commits.last().expect("the first commit exists").0;
     let mut result = OracleCheck::require(env.changed, F::MissingMutation)?;
 
     let (expected_db, _exp_guard) =
@@ -160,7 +163,6 @@ pub(super) fn grade_commit_write(
             pre_write_tables,
             false,
         ))?;
-        let last_commit_idx = commits.last().unwrap().0;
         let delta = env.before.diff(env.replayed);
         let post_reads = env.ledger.post_commit_reads(last_commit_idx);
         let verified_post_write = super::kripke::witness_post_write_verification(
@@ -178,9 +180,48 @@ pub(super) fn grade_commit_write(
         }
     }
 
-    let ObservedTurnStep::Result { payload, .. } = env.last else {
+    let ObservedTurnStep::Result {
+        payload,
+        row_source,
+    } = env.last
+    else {
         return Err(F::InvalidCompletion);
     };
+    // Older sealed banks did not serialize the final-answer field. Their typed story
+    // coordinates distinguish compound requests from acknowledgement-only writes.
+    let obligation = final_answer.cloned().or_else(|| {
+        env.node
+            .scenario
+            .as_ref()
+            .map(WriteAnswerObligation::for_story)
+    });
+    if let Some(WriteAnswerObligation::ReturnVerifiedRelation {
+        ordered,
+        alternate_projections,
+    }) = obligation
+    {
+        let cursor = env.ledger.current_cursor().ok_or(F::MissingTableRead)?;
+        if !cursor.step_idx.is_some_and(|read| read > last_commit_idx) {
+            return Err(F::MissingTableRead);
+        }
+        let turn = env.node.scenario.as_ref().ok_or_else(|| {
+            F::Evaluation("compound answer lacks calibrated poststate witnesses".into())
+        })?;
+        if turn.read_obligation != ReadObligation::ExactRelation {
+            return Err(F::Evaluation(
+                "compound write answer requires an exact relation".into(),
+            ));
+        }
+        return result.and(super::kripke::fiber::check(
+            env.candidate,
+            turn,
+            env.ledger,
+            (payload, *row_source),
+            env.recorded,
+            verify_read_sql,
+            (ordered, &alternate_projections),
+        ));
+    }
     if !payload.rows.is_empty() {
         let mut sources = Vec::new();
         let mut seen_sql_rel: Vec<(String, TypedRelation)> = Vec::new();

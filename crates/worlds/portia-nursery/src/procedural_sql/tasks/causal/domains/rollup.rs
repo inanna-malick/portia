@@ -65,7 +65,7 @@ pub(super) fn node(
             let policy=PreWriteTables::new([i,s], [g,a]);
             (format!("Flag just those test-source deliveries from the slowest {group}, then give me the corrected October mean latency by {group}."),
             "Change only the test flag on the identified deliveries and rerun the original report.".into(),
-            NodeOracleSpec::CommitWrite{pre_write_tables:policy,causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+            NodeOracleSpec::CommitWrite{pre_write_tables:policy,causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,final_answer: Some(WriteAnswerObligation::for_story(&turn)), requires_clarification_ask:false})
         }
     };
     let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);

@@ -178,6 +178,7 @@ struct Candidate<'a> {
     prior_candidates: Vec<Vec<usize>>,
     subset_projections: Vec<Option<String>>,
     ordered: bool,
+    alternate_projections: &'a [Vec<usize>],
 }
 
 impl Candidate<'_> {
@@ -195,6 +196,28 @@ impl Candidate<'_> {
             ReadObligation::ExactRelation => {
                 if base {
                     exact &= !self.visible.rows_truncated;
+                }
+                for (eligible, columns) in surviving[1..].iter_mut().zip(self.alternate_projections) {
+                    if !*eligible {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        !columns.is_empty() && columns.iter().all(|&i| i < reference.columns.len()),
+                        "write answer projection is outside the verification relation"
+                    );
+                    let selected = TypedRelation {
+                        columns: columns
+                            .iter()
+                            .map(|&i| reference.columns[i].clone())
+                            .collect(),
+                        rows: reference
+                            .rows
+                            .iter()
+                            .map(|row| columns.iter().map(|&i| row[i].clone()).collect())
+                            .collect(),
+                    };
+                    *eligible = (!base || !self.visible.rows_truncated)
+                        && physically_equal(&actual, &selected, self.ordered);
                 }
             }
             ReadObligation::SharpBound => {
@@ -417,8 +440,9 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     result: (&ResultPayload, ResultRowSource),
     recorded: bool,
     reference: &str,
-    ordered: bool,
+    output_shape: (bool, &[Vec<usize>]),
 ) -> Check {
+    let (ordered, alternate_projections) = output_shape;
     let receipt = ledger.current_cursor().ok_or(F::MissingTableRead)?;
     let (payload, source) = result;
     if recorded
@@ -486,6 +510,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         sql: receipt.sql,
         visible: &receipt.page,
         ordered,
+        alternate_projections,
         subset_projections: witnesses
             .iter()
             .map(|w| match w {
@@ -504,7 +529,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
             .collect(),
         prior,
     };
-    let alternatives = witnesses.len() + 1;
+    let alternatives = witnesses.len() + alternate_projections.len() + 1;
     let mut surviving = vec![true; alternatives];
     let pool = sqlite_pool(db)?;
     db.block_on(async {
