@@ -90,15 +90,22 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     assert!(raw_cap["sibling_pairs"]["records"].as_array().unwrap().is_empty());
     let labels = raw_cap["oracle_decisions"].as_array().unwrap();
     let worlds = raw_cap["row_trajectory_ids"].as_array().unwrap();
+    let mut next_row = 0;
     for label in labels {
         let row = label["router_row"].as_u64().unwrap() as usize;
-        assert_eq!(worlds[row], label["world_id"]);
+        let count = label["capture_row_count"].as_u64().unwrap() as usize;
+        assert_eq!(row, next_row);
+        assert!(count > 0);
+        next_row += count;
+        assert!(worlds[row..next_row].iter().all(|world| world == &label["world_id"]));
+        assert_eq!(raw_cap["capture_row_banks"][row], "OrientTrunk");
         assert_eq!(label["trajectory_id"].as_str().unwrap().len(), 64);
         if let Some(index) = label["positive_router_row"].as_u64() {
             assert_eq!(worlds[index as usize], label["world_id"]);
             assert_eq!(label["warranted"], true);
         }
     }
+    assert_eq!(next_row, receipt.total_captured_states);
     assert!(receipt.rule_support.values().all(|r| r.worlds > 0 && r.trajectories >= r.worlds));
     assert!(raw_cap["empty_result_pos2_indices"].is_array());
     assert!(raw_cap["nonempty_result_pos2_indices"].is_array());

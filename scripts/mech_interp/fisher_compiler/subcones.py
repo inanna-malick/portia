@@ -108,8 +108,22 @@ def _orient_fit_indices(meta, traj_ids, fit_trajs):
             i for i in ob["positive_prompt_indices"]
             if fit_trajs is None or traj_ids[i] in fit_trajs
         ]
-        for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"
+        for ob in meta.get("obligations", []) if ob["bank_name"] == "OrientTrunk"
     }
+
+
+def physical_orient_fit_rows(meta, world_ids, fit_worlds):
+    """Expand retained canonical cursors to the observed rows on each source trajectory."""
+    canonical = _orient_fit_indices(meta, world_ids, fit_worlds)
+    if "oracle_decisions" not in meta:
+        return canonical
+    allowed = {rule: set(rows) for rule, rows in canonical.items()}
+    physical = {rule: [] for rule in canonical}
+    for decision in meta["oracle_decisions"]:
+        rule = decision["rule"]
+        if decision["positive_router_row"] in allowed.get(rule, ()):
+            physical[rule].append(decision["router_row"])
+    return physical
 
 
 def _residual_scales(width_scale, r_med, r_aux_med):
@@ -129,7 +143,11 @@ def build_orient_stage_tables(
     allowed_trajs: Optional[set[int]] = None,
     episode_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[int, Dict[str, torch.Tensor]], torch.Tensor]:
-    ep_ids = episode_ids if episode_ids is not None else traj_ids
+    ep_ids = episode_ids
+    if ep_ids is None:
+        ep_ids = (_pkg.segment_capture_episodes(meta, len(traj_ids), traj_ids)
+                  if "oracle_decisions" in meta else traj_ids)
+    physical = physical_orient_fit_rows(meta, traj_ids, allowed_trajs)
     by_rule_rows: Dict[str, List[torch.Tensor]] = {}
     by_traj_stages: Dict[int, Dict[str, List[torch.Tensor]]] = {}
     bg_indices: set[int] = set()
@@ -143,10 +161,9 @@ def build_orient_stage_tables(
             t_id = traj_ids[idx]
             if allowed_trajs is not None and t_id not in allowed_trajs:
                 continue
-            e_id = ep_ids[idx]
-            row = X_all[idx]
-            by_rule_rows[rid].append(row)
-            by_traj_stages.setdefault(e_id, {}).setdefault(rid, []).append(row)
+            by_rule_rows[rid].append(X_all[idx])
+        for row in physical[rid]:
+            by_traj_stages.setdefault(ep_ids[row], {}).setdefault(rid, []).append(X_all[row])
         for b_idx in ob.get("background_prompt_indices", []):
             t_id = traj_ids[b_idx]
             if allowed_trajs is None or t_id in allowed_trajs:
