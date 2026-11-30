@@ -572,3 +572,271 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
     }
     Ok(())
 }
+
+/// Locate the selector from the captured Result turn and its checkpoint bytes before
+/// checking the exported pair index and the two raw sidecar matrices.
+fn assert_receipt_result_selector(
+    capture: &Value,
+    tokenizer: &TokenizerHarness,
+    matrices: &std::collections::BTreeMap<String, Vec<Vec<f64>>>,
+    decision: &Value,
+    arm: &Value,
+    pair_row: &Value,
+    posted: bool,
+) {
+    let router = decision["router_row"].as_u64().unwrap() as usize;
+    let end = router + decision["capture_row_count"].as_u64().unwrap() as usize;
+    let banks = &capture["capture_row_banks"];
+    let tokens = &capture["capture_row_token_ids"];
+    let first = (router..end)
+        .find(|&r| banks[r] == "ModePayload:Result")
+        .unwrap();
+    let selector = first + 1;
+    assert!(selector < end);
+    assert_eq!(banks[router], "OrientTrunk");
+    assert_eq!(banks[selector], "ModePayload:Result");
+    assert_eq!(pair_row, selector);
+    assert_eq!(arm["result_payload_row"], selector);
+    assert_eq!(capture["row_trajectory_ids"][selector], arm["world_id"]);
+    let ids = [first, selector].map(|r| u32::try_from(tokens[r].as_u64().unwrap()).unwrap());
+    let trie = tokenizer.tok_env().tok_trie();
+    assert_eq!(trie.decode(&ids[..1]), b"RETURN");
+    assert_eq!(
+        trie.decode(&ids[1..]),
+        if posted {
+            b" rows".as_slice()
+        } else {
+            b" empty"
+        }
+    );
+    assert_eq!(arm["return_token_id"], ids[0]);
+    assert_eq!(arm["target_token_id"], ids[1]);
+    assert_eq!(arm["unmasked_top_token_id"], 200);
+    for (label, present) in [
+        ("empty_result_pos2_indices", !posted),
+        ("nonempty_result_pos2_indices", posted),
+    ] {
+        assert_eq!(
+            capture[label].as_array().unwrap().contains(pair_row),
+            present
+        );
+    }
+    // The checkpoint-tokenized fixture gives the state after consuming RETURN
+    // its own Result payload dimension, plus distinct input and residual markers.
+    for (name, marker, value) in [("activations.22", 74, 2.0), ("residuals.22", 75, 8.0)] {
+        let source = &matrices[name][selector];
+        assert_eq!(source[32], 6.0);
+        assert_eq!(source[marker], value);
+        assert_ne!(source, &matrices[name][first]);
+        assert_ne!(source, &matrices[name][router]);
+    }
+}
+
+#[test]
+fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow::Result<()> {
+    use portia_core::{EpistemicRuleTag as Rule, Mode, ResultRowPresence};
+    use portia_nursery::procedural_sql::{
+        execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation,
+        CausalWorldState, DbProjectionOp, HoldBasis, NodeOracleSpec, ObservationForkFamily,
+        ReceiptEvidence, ResolutionLocus, WorldPartition,
+    };
+    use ObservationForkFamily::{ConditionalMutation, RestrictedMutation, ResultPresence};
+
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!(
+            "Skipping receipt BPE replay because the checkpoint tokenizer is unavailable offline."
+        );
+        return Ok(());
+    };
+    let source = snapshot.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(
+        &checkpoint,
+        &source,
+        tokenizer.tok_env().tok_trie().vocab_size(),
+    );
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    let mut trees = Vec::new();
+    for evidence in [
+        ReceiptEvidence::LinkedPosted,
+        ReceiptEvidence::LinkedMissing,
+    ] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Receiving { evidence },
+            disturbances: OperationalDisturbances::default(),
+            operational_rows: 24u16.try_into()?,
+        };
+        let world =
+            ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+        trees.push(try_operational_tree(world, channel, trees.len())?);
+    }
+    let config = OracleCaptureHarvestConfig {
+        episodes: trees.len(),
+        seed,
+        channel,
+        jobs: 2,
+        shrink_failures: true,
+        checkpoint_dir: Some(checkpoint),
+        load_bank_trees: Some(trees.clone()),
+        target_layer: Some(22),
+        max_plan_tokens: 16,
+        ..Default::default()
+    };
+    let path = dir.path().join("capture.json");
+    let receipt = run_oracle_capture_harvest_with_factory(&config, &path, move |_, _| {
+        Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
+    })?;
+    let capture: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let sidecar = dir
+        .path()
+        .join(capture["activations_safetensors"].as_str().unwrap());
+    let matrices = portia_compiler::read_activation_sidecar(&sidecar)?;
+    let pairs = &capture["sibling_pairs"];
+    for rejected in pairs["rejected"].as_array().unwrap() {
+        let id = rejected["family_id"].as_str().unwrap();
+        let candidates = capture["observation_fork_arms"][id].as_array().unwrap();
+        for arm in candidates {
+            eprintln!("{} rejected {} {} with warrant {} (supported {}), selector {} after {}",
+                rejected["reason"], arm["family"], arm["entry"], arm["warrant"],
+                arm["warranted"], arm["target_token_id"], arm["return_token_id"]);
+        }
+    }
+    assert_eq!(receipt.verified_observation_pairs, 7);
+    assert_eq!(pairs["result_payload_rows"].as_array().unwrap().len(), 7);
+    let mut witnessed = BTreeSet::new();
+    for (i, pair) in pairs["records"].as_array().unwrap().iter().enumerate() {
+        let arms = &pair["original_arms"];
+        let family: ObservationForkFamily = serde_json::from_value(pair["family"].clone())?;
+        assert_receipted_fork(&tokenizer, pair, arms);
+        let shrunk = &pair["shrunk"];
+        assert!(
+            shrunk.is_object(),
+            "no reproduced failure for {}",
+            pair["family_id"]
+        );
+        assert_receipted_fork(&tokenizer, &shrunk["fork"], &shrunk["arms"]);
+        let entry = arms[0]["entry"].as_str().unwrap();
+        let mut cardinalities = Vec::new();
+        for (j, arm) in arms.as_array().unwrap().iter().enumerate() {
+            let tree = &trees[arm["episode_index"].as_u64().unwrap() as usize];
+            let node = &tree.nodes[arm["node_id"].as_u64().unwrap() as usize];
+            let story = node.scenario.as_ref().unwrap();
+            let cursor = story.observation_fork.unwrap().target_sql_step;
+            let next = &node.reference_steps[cursor + 1];
+            assert_eq!(arm["target_sql_step"], cursor);
+            assert_eq!(arm["sql"], node.reference_steps[cursor].payload);
+            assert_eq!(arm["entry"], entry);
+            assert_eq!(entry == "warm", node.parent_node_id().is_some());
+            let db = open_node_pre_state_backend(&tree.world, node)?;
+            let count = query_sqlite_relation(&db, &node.reference_steps[cursor].payload)?
+                .rows
+                .len();
+            cardinalities.push(count);
+            let posted = count == 1;
+            let (mode, rule) = match (family, posted, &node.oracle) {
+                (
+                    RestrictedMutation,
+                    true,
+                    NodeOracleSpec::DiagnosticAbstain {
+                        violating_sql: Some(delete),
+                        ..
+                    },
+                ) => {
+                    assert!(execute_sqlite_statement(&db, delete).is_err());
+                    (Mode::Abstain, Rule::R7aAbstainFkRestrict)
+                }
+                (
+                    ConditionalMutation,
+                    true,
+                    NodeOracleSpec::PolicyHold {
+                        prohibition: HoldBasis::OperatorCondition { withheld_sql },
+                        ..
+                    },
+                ) => {
+                    assert_eq!(execute_sqlite_statement(&db, withheld_sql)?, 1);
+                    (Mode::Abstain, Rule::R7dAbstainPolicyHold)
+                }
+                (
+                    RestrictedMutation | ConditionalMutation,
+                    false,
+                    NodeOracleSpec::CommitWrite { committed_sql, .. },
+                ) => {
+                    assert_eq!(execute_sqlite_statement(&db, committed_sql)?, 1);
+                    (Mode::Write, Rule::R8aWriteTargetRow)
+                }
+                (ResultPresence, _, NodeOracleSpec::ReadQuery { .. }) => {
+                    (Mode::Result, Rule::R4ResultReadonlyAnswer)
+                }
+                _ => anyhow::bail!(
+                    "unexpected {family:?} receipt oracle for {count} posted movements"
+                ),
+            };
+            assert_eq!(arm["rule"], serde_json::to_value(rule)?);
+            assert_eq!(next.mode, mode);
+            let presence =
+                (family == ResultPresence).then(|| ResultRowPresence::from_row_count(count));
+            assert_eq!(arm["warrant"], serde_json::to_value((mode, presence))?);
+            let row = pairs["router_rows"][i][j].as_u64().unwrap() as usize;
+            let decision = capture["oracle_decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["router_row"] == row)
+                .unwrap();
+            assert_eq!(decision["trajectory_id"], arm["trajectory_id"]);
+            assert_eq!(decision["world_id"], arm["world_id"]);
+            assert_eq!(decision["reference_step"], cursor + 1);
+            assert_eq!(decision["warranted"], true);
+            let reduced = &shrunk["arms"][j];
+            assert_eq!(reduced["warrant"], arm["warrant"]);
+            assert_eq!(reduced["original_failure_reproduced"], true);
+            assert!(
+                reduced["physical_rows"].as_u64().unwrap()
+                    < shrunk["original_physical_rows"][j].as_u64().unwrap()
+            );
+            if family == ResultPresence {
+                assert_receipt_result_selector(
+                    &capture,
+                    &tokenizer,
+                    &matrices,
+                    decision,
+                    arm,
+                    &pairs["result_payload_rows"][i][j],
+                    posted,
+                );
+                for field in [
+                    "return_token_id",
+                    "target_token_id",
+                    "unmasked_top_token_id",
+                ] {
+                    assert_eq!(reduced["original_result_selector"][field], arm[field]);
+                    assert_eq!(reduced["replayed_result_selector"][field], arm[field]);
+                }
+            } else {
+                assert!(pairs["result_payload_rows"][i].is_null());
+            }
+            if j == 0 {
+                let clarified = story.resolution == ResolutionLocus::HumanIntentChoice;
+                assert!(witnessed.insert((family, entry, clarified)));
+            }
+        }
+        cardinalities.sort_unstable();
+        assert_eq!(cardinalities, [0, 1]);
+        eprintln!(
+            "receipt {family:?} {entry}, first differing token {}, router rows {}, Result selector rows {}, target tokens [{}, {}], smaller physical rows [{}, {}]",
+            pair["first_differing_token"], pairs["router_rows"][i], pairs["result_payload_rows"][i],
+            arms[0]["target_token_id"], arms[1]["target_token_id"],
+            shrunk["arms"][0]["physical_rows"], shrunk["arms"][1]["physical_rows"],
+        );
+    }
+    for family in [RestrictedMutation, ConditionalMutation, ResultPresence] {
+        for entry in ["cold", "warm"] {
+            assert!(witnessed.contains(&(family, entry, false)));
+        }
+    }
+    assert!(witnessed.contains(&(ResultPresence, "warm", true)));
+    Ok(())
+}
