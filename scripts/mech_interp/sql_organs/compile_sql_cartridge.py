@@ -327,7 +327,8 @@ def _compile_rungs(args, rungs):
             dn = run_repeated_turn_deltanet_and_gqa_xray(model, tokenizer, manifest, legacy, target_layer=layer)
             render_ribbon_crossfire_and_post_router_gqa_card(cf, dn, legacy / 'fig5_ribbon_crossfire_and_post_router_gqa.png')
         coaxial = full['coaxial_l15_metrics']
-        rails = assess_rails(manifest, deployed_guard, coaxial, sil, machines)
+        rails = assess_rails(manifest, deployed_guard, coaxial, sil, machines, plan=plan,
+                             obligations=meta['obligations'], core_cv=cv_diags[-1])
         receipt = dict(rails=rails, **machines, provenance=provenance, crossfire=cf, silence=sil, shadowing=shd,
                        core_cv_diagnostics=cv_diags[-1], coaxial=coaxial, bf16_guard=deployed_guard,
                        sibling_pair_whitening=dict(core_cv=core_cv['sibling_pair_whitening'],
