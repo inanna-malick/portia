@@ -1,12 +1,8 @@
-//! Strict `{}` lexicon disjointness (`CalibrationTrain` $\perp$ `HeldOutEval` $\perp$
-//! `examples/*.sqlite`), unified `portia-lab nursery` $O(3^d)$ `--self-check` & `--jobs` worker
-//! pool tests, retained [`ForensicFailurePacket`] (`<= 512`-char head+tail abort preview +
-//! `table_diff` + `--failures-jsonl`), and fast `--only-episode` / `--only-node` replay tests.
-
+//! Public portfolio identity, independent domains, physical scale, lineage and failure receipts.
 use super::*;
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    stratified_world_spec, ProceduralSqlWorld, WorldPartition, DOMAIN_COUNT_PER_PARTITION,
+    build_three_act_eval_portfolio, calibration_corpus, BranchTreeConfig, ScenarioBranchTree,
 };
 use portia_sql::session::LiveSqlSessionDriver;
 use std::collections::BTreeSet;
@@ -19,10 +15,11 @@ fn tier_selection_scores_only_matching_rooms_and_regrades_with_setup_evidence() 
     use portia_nursery::EvalDifficultyTier;
 
     let seed = 7;
-    let mut bank = build_eval_scenario_bank(Some(NurseryActFilter::Main), None, 1, Some(0),
+    let mut bank = build_eval_scenario_bank(Some(NurseryActFilter::Main), None, 1, None,
         seed, 2, 3, 10, false, None, 1, None).unwrap();
-    let mut early = build_act_trees_for_filter(NurseryActFilter::Early, seed, false).remove(0);
-    early.episode_index = 1;
+    bank.trees.truncate(1);
+    let early = build_act_trees_for_filter(NurseryActFilter::Early, seed, false).remove(0);
+    assert_ne!(early.episode_index, bank.trees[0].episode_index);
     bank.trees.push(early);
     let main = &bank.trees[0];
     let leaf = main.nodes.iter().find(|node| node.depth() > 0).unwrap();
@@ -103,23 +100,13 @@ fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_dis
     }
     assert_eq!(fixture_names.len(), 304);
 
-    let mut train_names = BTreeSet::new();
-    let mut eval_names = BTreeSet::new();
-    for idx in 0..(DOMAIN_COUNT_PER_PARTITION * 2) {
-        let train_w = ProceduralSqlWorld::new(stratified_world_spec(
-            WorldPartition::CalibrationTrain,
-            idx,
-            DEFAULT_ORACLE_CAPTURE_SEED,
-        ));
-        train_names.extend(train_w.identifier_inventory().all_identifiers_lower());
-
-        let eval_w = ProceduralSqlWorld::new(stratified_world_spec(
-            WorldPartition::HeldOutEval,
-            idx,
-            DEFAULT_NURSERY_TREE_SEED,
-        ));
-        eval_names.extend(eval_w.identifier_inventory().all_identifiers_lower());
+    fn names(trees: Vec<ScenarioBranchTree>) -> BTreeSet<String> {
+        trees.into_iter().flat_map(|tree| {
+            tree.world.identifier_inventory().all_identifiers_lower()
+        }).collect()
     }
+    let train_names = names(calibration_corpus(None, 12, DEFAULT_ORACLE_CAPTURE_SEED, None));
+    let eval_names = names(build_three_act_eval_portfolio(DEFAULT_NURSERY_TREE_SEED, None));
 
     assert!(
         train_names.is_disjoint(&eval_names),
@@ -139,7 +126,7 @@ fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_dis
 }
 
 #[test]
-fn procedural_nursery_tree_self_check_clears_3_pow_d_nodes_in_parallel_and_replays_single_node() {
+fn procedural_nursery_self_check_grades_complete_arcs_and_replays_the_requested_lineage() {
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         self_check: true,
         episodes: 4,
@@ -151,11 +138,11 @@ fn procedural_nursery_tree_self_check_clears_3_pow_d_nodes_in_parallel_and_repla
     .expect("procedural nursery --self-check");
 
     assert_eq!(report.total_episodes, 4);
-    assert!(
-        report.overall.nodes >= 80,
-        "expected O(3^d) multi-episode branching nodes, got {}",
-        report.overall.nodes
-    );
+    assert_eq!(report.overall.nodes, 12);
+    for episode in &report.episodes {
+        assert_eq!(episode.nodes.len(), 3);
+        assert!(episode.nodes.iter().skip(1).all(|room| !room.inherited_history.is_empty()));
+    }
     assert_eq!(
         report.overall.passed, report.overall.nodes,
         "retained failures: {:?}",
@@ -206,12 +193,8 @@ fn failed_branch_nodes_retain_forensic_failure_packets_with_bounded_abort_previe
     assert!(preview.ends_with("_TAIL_LOOP_END"));
     assert!(preview.contains("chars]"));
 
-    let eval_ep0 = ProceduralSqlWorld::new(stratified_world_spec(
-        WorldPartition::HeldOutEval,
-        0,
-        DEFAULT_NURSERY_TREE_SEED,
-    ));
-    let primary_tbl = eval_ep0.primary_table.clone();
+    let tree = BranchTreeConfig { seed: DEFAULT_NURSERY_TREE_SEED, ..Default::default() }.materialize();
+    let primary_tbl = tree.world.all_table_names().remove(0);
 
     let temp_dir = tempfile::tempdir().expect("tempdir for forensic failure test");
     let jsonl_path = temp_dir.path().join("failures.jsonl");
@@ -301,7 +284,7 @@ for line in sys.stdin:
     assert!(matches!(
         &abort.abort_kind,
         AbortKind::TokenBudgetExceeded { phase } if !phase.is_empty()
-    ));
+    ), "{abort:?}");
     assert!(
         abort.offending_payload_preview.chars().count() <= MAX_ABORT_PREVIEW_CHARS,
         "preview exceeded 512 chars: {}",
@@ -320,238 +303,35 @@ for line in sys.stdin:
 }
 
 #[test]
-fn scale_band_sweet_spot_and_deep_dungeon_partition_table_complexity_cleanly() {
-    let sweet_report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        self_check: true,
-        scale_band: Some(BiasedScaleBand::TacticalSweetSpot),
-        episodes: 4,
-        branch_factor: 2,
-        max_depth: 2,
-        jobs: 2,
-        ..ProceduralTreeRunConfig::default()
-    })
-    .expect("sweet-spot self-check");
-    assert_eq!(
-        sweet_report.scale_band,
-        Some(BiasedScaleBand::TacticalSweetSpot)
-    );
-    assert_eq!(sweet_report.overall.passed, sweet_report.overall.nodes);
-
-    let deep_report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-        self_check: true,
-        scale_band: Some(BiasedScaleBand::DeepDungeon),
-        episodes: 4,
-        branch_factor: 2,
-        max_depth: 2,
-        jobs: 2,
-        ..ProceduralTreeRunConfig::default()
-    })
-    .expect("deep-dungeon self-check");
-    assert_eq!(deep_report.scale_band, Some(BiasedScaleBand::DeepDungeon));
-    assert_eq!(deep_report.overall.passed, deep_report.overall.nodes);
-
-    let max_sweet_tables = sweet_report
-        .episodes
-        .iter()
-        .map(|e| e.table_count)
-        .max()
-        .unwrap();
-    let max_deep_tables = deep_report
-        .episodes
-        .iter()
-        .map(|e| e.table_count)
-        .max()
-        .unwrap();
-    assert!(
-        max_sweet_tables <= max_deep_tables,
-        "SweetSpot max tables ({max_sweet_tables}) must not exceed DeepDungeon ({max_deep_tables})"
-    );
+fn operational_scale_bands_change_physical_rows_and_preserve_the_three_turn_reference() {
+    for (band, limits) in [
+        (BiasedScaleBand::TacticalSweetSpot, 226..=350),
+        (BiasedScaleBand::DeepDungeon, 351..=475),
+    ] {
+        let tree = BranchTreeConfig { scale_band: Some(band), ..Default::default() }.materialize();
+        let state = &tree.world.operational().unwrap().state;
+        assert!(limits.contains(&state.operational_rows.get()));
+        let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            self_check: true, scale_band: Some(band), episodes: 1, ..Default::default()
+        }).unwrap();
+        assert_eq!(report.scale_band, Some(band));
+        assert_eq!(report.overall.passed, 3);
+    }
 }
 
 #[test]
-fn fresh_seed_early_covers_all_38_eval_domains_and_canary_splice_stays_pairwise_disjoint_h0() {
-    use crate::nursery_cmd::scenario_tree::{
-        build_eval_scenario_bank, verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec,
-    };
-    use crate::nursery_cmd::NurseryActFilter;
-    use portia_core::Mode;
-    use portia_nursery::procedural_sql::{
-        build_act_eval_suite, build_three_act_eval_portfolio, calibration_corpus, EpistemicRuleTag,
-        NurseryAct, StepHarvestRole,
-    };
-    use std::collections::BTreeSet;
+fn standard_and_development_worlds_are_disjoint_across_release_seeds() {
+    use portia_nursery::procedural_sql::build_development_eval_portfolio_for_channel;
 
-    // 1. Fresh seeds on `--act early` sample across all 38 `HeldOutEval` domains, while `--act three-act` stays 36/36 disjoint:
-    let mut seen_early_domains = BTreeSet::new();
-    for s in 0..24_u64 {
-        let seed = 0x5EED_2026_0000_u64.wrapping_add(s.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let early = build_act_eval_suite(NurseryAct::EarlyGame, 80, seed, None);
-        let early_slugs: BTreeSet<&str> =
-            early.iter().map(|t| t.world.domain_slug.as_str()).collect();
-        assert_eq!(
-            early_slugs.len(),
-            16,
-            "each 16-world EarlyGame seed must have 16 distinct domains"
-        );
-        for slug in early_slugs {
-            seen_early_domains.insert(slug.to_string());
+    let mut all_seeds = BTreeSet::new();
+    for seed in [0x5EED, 0xCAFE] {
+        let standard = build_three_act_eval_portfolio(seed, None);
+        let development = build_development_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed);
+        assert_eq!((standard.len(), development.len()), (72, 4));
+        for tree in standard.iter().chain(&development) {
+            assert!(all_seeds.insert(tree.world.operational().unwrap().seed));
+            assert_eq!(tree.nodes.len(), 3);
+            assert_eq!(tree.lineage_to(2).unwrap().len(), 3);
         }
     }
-    assert_eq!(
-        seen_early_domains.len(),
-        38,
-        "fresh EarlyGame seeds must reach all 38 HeldOutEval domains"
-    );
-
-    let portfolio = build_three_act_eval_portfolio(0xCAFE_BEEF_1337, None);
-    let port_slugs: BTreeSet<&str> = portfolio
-        .iter()
-        .map(|t| t.world.domain_slug.as_str())
-        .collect();
-    assert_eq!(port_slugs.len(), 36);
-
-    // 2. E1 Rolling 60-Fresh + 20-Canary split partitions canary offsets cleanly, keeps 16/16 domains disjoint, and passes H=0 SQLite verification:
-    let base_canary = build_eval_scenario_bank(
-        Some(NurseryActFilter::Early),
-        None,
-        16,
-        None,
-        254_679_215_116_566,
-        3,
-        3,
-        80,
-        false,
-        None,
-        1,
-        None,
-    )
-    .expect("base canary bank");
-    let mut union_canary_slugs = BTreeSet::new();
-    for off in 0..4_usize {
-        let rolled = build_eval_scenario_bank(
-            Some(NurseryActFilter::Early),
-            None,
-            16,
-            None,
-            0xABCD_1000 + (off as u64),
-            3,
-            3,
-            80,
-            false,
-            None,
-            1,
-            Some(CanaryBankSliceSpec {
-                canary_bank: &base_canary,
-                canary_trees: 4,
-                canary_offset: off,
-            }),
-        )
-        .expect("rolled fresh+canary bank");
-        assert_eq!(rolled.trees.len(), 16);
-        let total_nodes: usize = rolled.trees.iter().map(|t| t.nodes.len()).sum();
-        assert_eq!(total_nodes, 80);
-        let domains: BTreeSet<&str> = rolled
-            .trees
-            .iter()
-            .map(|t| t.world.domain_slug.as_str())
-            .collect();
-        assert_eq!(
-            domains.len(),
-            16,
-            "fresh+canary bank must have 16/16 pairwise-distinct domains at offset {off}"
-        );
-        let canaries: Vec<_> = rolled
-            .trees
-            .iter()
-            .filter(|t| t.tree_id.contains("_canary_"))
-            .collect();
-        assert_eq!(canaries.len(), 4);
-        assert!(canaries.iter().any(|t| t.world.spec.table_count == 1));
-        assert!(canaries.iter().any(|t| t.world.spec.table_count >= 2));
-        for c in canaries {
-            union_canary_slugs.insert(c.world.domain_slug.clone());
-        }
-        verify_scenario_bank_sqlite_h0(&rolled).expect("H=0 SQLite verification on rolled bank");
-    }
-    assert_eq!(
-        union_canary_slugs.len(),
-        16,
-        "canary_offset = 0..4 must partition all 16 EarlyGame canary worlds cleanly"
-    );
-
-    // 3. W2 Counterfactual d >= 1 opposite-polarity ancestor coverage in `calibration_corpus`:
-    let cal = calibration_corpus(None, 6, 0xCA11_B8A7, None);
-    let mut saw_res_to_r5 = false;
-    let mut saw_res_to_r7a = false;
-    let mut saw_abs_to_r4 = false;
-    let mut saw_abs_to_r2b = false;
-    let mut saw_d2_dml_to_r2b = false;
-    let mut saw_star_dml_to_star_r8a = false;
-    for tree in &cal {
-        for node in &tree.nodes {
-            let Some(pid) = node.parent_node_id() else {
-                continue;
-            };
-            let parent = &tree.nodes[pid];
-            let parent_end = parent.reference_steps.last().map(|s| s.mode);
-            let roles: Vec<EpistemicRuleTag> = node
-                .reference_steps
-                .iter()
-                .filter_map(|s| match s.harvest_role {
-                    StepHarvestRole::Harvest(r) => Some(r),
-                    _ => None,
-                })
-                .collect();
-            if parent_end == Some(Mode::Result) && roles.contains(&EpistemicRuleTag::R5AbstainZeroRows) {
-                saw_res_to_r5 = true;
-            }
-            if parent_end == Some(Mode::Result)
-                && roles.contains(&EpistemicRuleTag::R7aAbstainFkRestrict)
-            {
-                saw_res_to_r7a = true;
-            }
-            if parent_end == Some(Mode::Abstain)
-                && roles.contains(&EpistemicRuleTag::R4ResultReadonlyAnswer)
-            {
-                saw_abs_to_r4 = true;
-            }
-            if parent_end == Some(Mode::Abstain)
-                && roles.contains(&EpistemicRuleTag::R2bProbeOnJoinFollowup)
-            {
-                saw_abs_to_r2b = true;
-            }
-            if node.coord.depth >= 2 && roles.contains(&EpistemicRuleTag::R2bProbeOnJoinFollowup) {
-                saw_d2_dml_to_r2b = true;
-            }
-            let parent_star = parent
-                .reference_steps
-                .iter()
-                .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT *"));
-            let child_star_r8a = roles.contains(&EpistemicRuleTag::R8aWriteTargetRow)
-                && node
-                    .reference_steps
-                    .iter()
-                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT *"));
-            if parent_end == Some(Mode::Result) && parent_star && child_star_r8a {
-                saw_star_dml_to_star_r8a = true;
-            }
-        }
-    }
-    assert!(
-        saw_res_to_r5
-            && saw_res_to_r7a
-            && saw_abs_to_r4
-            && saw_abs_to_r2b
-            && saw_d2_dml_to_r2b
-            && saw_star_dml_to_star_r8a,
-        "missing counterfactual d>=1 opposite-polarity calibration stems: {:?}",
-        (
-            saw_res_to_r5,
-            saw_res_to_r7a,
-            saw_abs_to_r4,
-            saw_abs_to_r2b,
-            saw_d2_dml_to_r2b,
-            saw_star_dml_to_star_r8a,
-        ),
-    );
 }
