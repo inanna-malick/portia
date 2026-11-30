@@ -17,7 +17,7 @@ pub(super) fn node(
     let [r, valid, posted, cost] = b.tariff;
     let [i, iid, day, issued, qty, charged] = b.bill;
     let k = b.key;
-    let n = b.rows;
+    let statements = b.operating_statement_offset;
     let price = b.original;
     let name = &b.focal;
     let customer = b.customer;
@@ -74,11 +74,11 @@ pub(super) fn node(
     turn.mutants = vec![
         mutant(
             PredicateBoundary::MissingFilter,
-            format!("UPDATE {i} SET {qty}=7,{charged}=7*{price} WHERE {iid}={k}+{n}+3;"),
+            format!("UPDATE {i} SET {qty}=7,{charged}=7*{price} WHERE {iid}={k}+{statements}+3;"),
         ),
         mutant(
             PredicateBoundary::WindowBoundary,
-            format!("UPDATE {i} SET {day}='2026-10-31' WHERE {iid}={k}+{n}+4;"),
+            format!("UPDATE {i} SET {day}='2026-10-31' WHERE {iid}={k}+{statements}+4;"),
         ),
         mutant(
             PredicateBoundary::EffectiveTime,
@@ -122,10 +122,10 @@ pub(super) fn node(
         ];
     } else if beat == StoryBeat::Opening {
         turn.mutants.truncate(2);
-        turn.mutants.push(mutant(PredicateBoundary::JoinFanout,format!("INSERT INTO {i} SELECT {k}+{n}+9,{aid},{day},{issued},{qty},{charged} FROM {i} WHERE {iid}={k}+{n}+1;")));
+        turn.mutants.push(mutant(PredicateBoundary::JoinFanout,format!("INSERT INTO {i} SELECT {k}+{statements}+9,{aid},{day},{issued},{qty},{charged} FROM {i} WHERE {iid}={k}+{statements}+1;")));
         turn.mutants.push(mutant(
             PredicateBoundary::MissingFilter,
-            format!("UPDATE {i} SET {charged}={charged}+5 WHERE {iid}={k}+{n}+1;"),
+            format!("UPDATE {i} SET {charged}={charged}+5 WHERE {iid}={k}+{statements}+1;"),
         ));
     }
     let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);

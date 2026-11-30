@@ -13,6 +13,7 @@ pub(crate) struct Billing {
     pub focal: String,
     pub key: i64,
     pub rows: i64,
+    pub operating_statement_offset: i64,
     pub original: i64,
     pub corrected_original_tier: i64,
 }
@@ -66,6 +67,11 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
         ),
     };
     let original = 140 + (w.seed % 73) as i64;
+    let remittance = matches!(w.state.projection, crate::procedural_sql::DbProjectionOp::BillingRemittance { .. });
+    let rows = (rows - 4).max(if remittance { 2 } else { 1 });
+    // Peer background keys are key+1 through key+rows. An allocation names a real
+    // business document, whose ID must survive any nuisance-size shrink, including u16::MAX.
+    let operating_statement_offset = if remittance { i64::from(u16::MAX) } else { rows };
     Billing {
         account,
         plan,
@@ -76,7 +82,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
         unit,
         focal: format!("{prefix} {}", w.seed),
         key,
-        rows: (rows - 4).max(if matches!(w.state.projection, crate::procedural_sql::DbProjectionOp::BillingRemittance { .. }) {2} else {1}),
+        rows,
+        operating_statement_offset,
         original,
         corrected_original_tier: original - 10 - (w.seed % 10) as i64,
     }
@@ -110,6 +117,7 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     let [i, _, _, _, _, _] = b.bill;
     let k = b.key;
     let n = b.rows;
+    let invoices = b.operating_statement_offset;
     let focal = b.focal;
     let price = b.original;
     let corrected = b.corrected_original_tier;
@@ -137,7 +145,7 @@ INSERT INTO {r} VALUES ({k},'2026-01-01','2026-01-01',{price}),({k}+1,'2026-01-0
  ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-27);
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+1,'2026-10-29','2026-10-30',1,{price} FROM seq;
-INSERT INTO {i} VALUES({k}+{n}+1,{k},'2026-10-31','2026-10-31',2,2*{price}),
- ({k}+{n}+2,{k},'2026-10-31','2026-10-31',3,3*{price}),({k}+{n}+3,{k}+1,'2026-10-31','2026-10-31',4,4*{price}),
- ({k}+{n}+4,{k},'2026-11-01','2026-11-02',6,6*{price});")
+INSERT INTO {i} VALUES({k}+{invoices}+1,{k},'2026-10-31','2026-10-31',2,2*{price}),
+ ({k}+{invoices}+2,{k},'2026-10-31','2026-10-31',3,3*{price}),({k}+{invoices}+3,{k}+1,'2026-10-31','2026-10-31',4,4*{price}),
+ ({k}+{invoices}+4,{k},'2026-11-01','2026-11-02',6,6*{price});")
 }
