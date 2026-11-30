@@ -521,6 +521,27 @@ class CompilerSeams(unittest.TestCase):
                 with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
                     _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
 
+    def test_auxiliary_whitening_uses_only_eligible_fit_pairs_at_its_layer(self):
+        from mech_interp.fisher_compiler.ribbon import _auxiliary_pair_gram
+
+        rows = torch.tensor([[1., 0.], [0., 1.], [2., 3.], [4., 2.]])
+        tensors = {
+            "sibling_pairs.post_pos_mean.15": rows.clone(),
+            "sibling_pairs.post_neg_mean.15": torch.zeros_like(rows),
+            "sibling_pairs.world_ids": torch.tensor([0, 2, 4, 1]),
+        }
+
+        def measure():
+            return _auxiliary_pair_gram({}, tensors, 15, 2, {}, [], {0, 2, 4}, {2})
+
+        baseline, stages, diagnostics = measure()
+        self.assertEqual(stages, 0)
+        self.assertEqual(diagnostics["used_pairs"], 2)
+        tensors["sibling_pairs.post_pos_mean.15"][2:] += 100
+        self.assertTrue(torch.equal(measure()[0], baseline))
+        tensors["sibling_pairs.post_pos_mean.15"][0] = torch.tensor([20., -7.])
+        self.assertFalse(torch.equal(measure()[0], baseline))
+
     def test_result_plan_and_payload_use_independent_physical_labels(self):
         from mech_interp.fisher_compiler.induction import _SolveInduction
 

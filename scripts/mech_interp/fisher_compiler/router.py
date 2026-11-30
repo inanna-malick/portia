@@ -157,6 +157,7 @@ class _SolveGeometry:
                 dst_layer=self.layer,
                 slot_lo=self.base_m,
                 fit_trajs=self.fit_trajs,
+                excluded_pairs=excluded_pairs,
                 gamma_dst=self.gamma_l22_cpu,
                 model=self.model,
             )
@@ -178,6 +179,7 @@ class _SolveGeometry:
                     slot_lo=self.base_m + 2 * len(self.l15_entries),
                     max_slot_hi=self.base_m + self.widened_cap,
                     b_dark=b_dark_mat,
+                    excluded_pairs=excluded_pairs,
                     fit_trajs=self.fit_trajs,
                 )
                 if eyelid_entries:

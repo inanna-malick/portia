@@ -66,6 +66,18 @@ def _extract_top_vocab_basis(
     return _pkg.torch.zeros((0, d), dtype=_pkg.torch.float32)
 
 
+def _auxiliary_pair_gram(meta, tensors, layer, width, stages, contrasts, fit_worlds, excluded_pairs):
+    gram, stage_pairs = _pkg.compute_trajectory_pair_midpoint_gram(stages, width, contrasts)
+    diagnostics = {}
+    sibling_gram, _ = _pkg.fit_sibling_pair_g_pair_whitener(
+        tensors, layer, width, fit_trajs=fit_worlds, meta=meta,
+        diagnostics=diagnostics, excluded_pairs=excluded_pairs,
+    )
+    if sibling_gram is not None:
+        gram = gram + sibling_gram
+    return gram, stage_pairs, diagnostics
+
+
 @torch.no_grad()
 def compile_l15_to_l22_ribbon_from_captures(
     meta: Dict[str, Any],
@@ -79,6 +91,7 @@ def compile_l15_to_l22_ribbon_from_captures(
     dst_layer: int,
     slot_lo: int,
     fit_trajs: Optional[set[int]] = None,
+    excluded_pairs: Sequence[int] | set[int] = (),
     gamma_dst: Optional[torch.Tensor] = None,
     model: Optional[nn.Module] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -107,12 +120,18 @@ def compile_l15_to_l22_ribbon_from_captures(
     raw_15, traj_means_15, X_bg15 = _pkg.build_orient_stage_tables(
         meta, X_15, traj_ids, fit_trajs, episode_ids=ep_ids_15
     )
-    G_pair_15, n_pairs_15 = _pkg.compute_trajectory_pair_midpoint_gram(traj_means_15, d, protected_contrast_pairs)
+    G_pair_15, n_pairs_15, sibling_diagnostics = _auxiliary_pair_gram(
+        meta, tensors, src_layer, d, traj_means_15, protected_contrast_pairs, fit_trajs, excluded_pairs,
+    )
 
     all_orient_rules = sorted(raw_15.keys())
     l15_entries: List[Dict[str, Any]] = []
     carrier_by_rule: Dict[str, torch.Tensor] = {}
-    metrics: Dict[str, Any] = {"n_stage_pairs_l15": n_pairs_15, "carrier_by_rule": carrier_by_rule}
+    metrics: Dict[str, Any] = {
+        "n_stage_pairs_l15": n_pairs_15,
+        "sibling_pair_whitening": sibling_diagnostics,
+        "carrier_by_rule": carrier_by_rule,
+    }
     target_act_15 = float(_pkg.F.silu(_pkg.torch.tensor(4.3, dtype=_pkg.torch.float64)).item())
     carrier_amp = (float(ribbon_plan.get("base_carrier_amp", 9.2)) * 3.93 / target_act_15) * width_scale
 
@@ -272,6 +291,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     slot_lo: int,
     max_slot_hi: int,
     b_dark: Optional[torch.Tensor] = None,
+    excluded_pairs: Sequence[int] | set[int] = (),
     fit_trajs: Optional[set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -566,7 +586,9 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         s1 = _pkg.torch.sigmoid(W_gate_h @ x_shifted).mean().item()
         delta_sig_list.append(float(s1 - s0))
 
-    G_pair_src, _ = _pkg.compute_trajectory_pair_midpoint_gram(traj_means_src, d, protected_contrast_pairs)
+    G_pair_src, _, sibling_diagnostics = _auxiliary_pair_gram(
+        meta, tensors, src_layer, d, traj_means_src, protected_contrast_pairs, fit_trajs, excluded_pairs,
+    )
     within_src = [raw_src[k] for k in sorted(raw_src) if raw_src[k].shape[0] > 1]
     subs_eyelid = _pkg.split_into_spherical_subcones(Xp_cat, min_internal_cos=0.89, max_subcones=3)
     while len(subs_eyelid) > 1 and slot_lo + 2 * len(subs_eyelid) > max_slot_hi:
@@ -638,6 +660,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     bg_max = float(sum(bg_acts).abs().max().item()) if bg_acts else 0.0
 
     eyelid_metrics = {
+        "sibling_pair_whitening": sibling_diagnostics,
         "gqa_layer": int(gqa_layer),
         "habit_heads": [int(h) for h in habit_heads],
         "habit_head_scores": [(int(h), round(float(s), 3)) for h, s in head_habit_scores[:4]],
