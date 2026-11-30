@@ -275,6 +275,68 @@ def compile_l15_to_l22_ribbon_from_captures(
     return l15_entries, metrics
 
 
+def _operational_habit_head_dla(meta, tokenizer, model, fit_worlds, fit_rows, dst_layer):
+    """Measure stock-checkpoint head attribution at actual warm Result decisions."""
+    from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
+    from ..sql_organs.operational_replay import load_operational_tapes
+
+    if "operational_tape" not in meta:
+        return {}, {"source": "analytic_geometry", "reason": "archive_without_operational_tape"}
+    if tokenizer is None:
+        raise ValueError("operational habit attribution requires the checkpoint tokenizer")
+
+    # Each contrast uses one fit trajectory. Choose by length and stable identity
+    # before running any model attribution. Preserve missing arms in the receipt.
+    arms = {}
+    terminal_modes = ("ModePayload:Result", "ModePayload:Abstain")
+    for tape in load_operational_tapes(meta, tokenizer):
+        decision = tape.decision
+        if (decision["entry"] != "warm" or decision["expected_mode"] != "Result"
+                or decision["positive_router_row"] not in fit_rows
+                or (fit_worlds is not None and tape.world_id not in fit_worlds)):
+            continue
+        history = tape.spans[:tape.history_size]
+        terminal = next((i for i in reversed(range(len(history))) if history[i].bank in terminal_modes), None)
+        if terminal is None or not any(i > terminal for i in tape.observations):
+            continue
+        mode = history[terminal].bank
+        rank = (tape.cursor("router"), tape.fixture)
+        if mode not in arms or rank < arms[mode][0]:
+            arms[mode] = (rank, tape)
+
+    missing = [bank for bank in terminal_modes if bank not in arms]
+    if not arms:
+        return {}, {"source": "analytic_geometry", "reason": "no_warm_fit_result_with_prior_terminal",
+                    "missing_prior_banks": missing}
+    analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
+    result_id = analyzer._resolve_single_token_id(" RESULT")
+    scores, samples = {}, []
+    for bank in terminal_modes:
+        if bank not in arms:
+            continue
+        _, tape = arms[bank]
+        stop = tape.cursor("router") + 1
+        ids = list(tape.ids[:stop])
+        text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        candidate = " READ" if bank == "ModePayload:Result" else " ABSTAIN"
+        report = analyzer.compute_full_head_and_source_attribution(
+            text, token_pos=stop - 1, input_ids_override=ids,
+            cand_a_id=analyzer._resolve_single_token_id(candidate), cand_b_id=result_id,
+            target_neuron_layer=dst_layer, target_neuron_col=0,
+        )
+        if not report["gqa_heads"]:
+            raise ValueError(f"{tape.fixture}: operational replay returned no GQA head attribution")
+        for head in report["gqa_heads"]:
+            key = (int(head.layer), int(head.head_idx))
+            value = float(head.head_dla)
+            if not _pkg.np.isfinite(value):
+                raise ValueError(f"{tape.fixture}: non-finite DLA for head {key}")
+            scores[key] = scores.get(key, 0.0) + (value if candidate == " READ" else 0.45 * max(0.0, value))
+        samples.append({"fixture": tape.fixture, "world_id": tape.world_id, "prior_bank": bank,
+                        "router_token_position": stop - 1, "candidate": candidate.strip()})
+    return scores, {"source": "recorded_fit_tapes", "samples": samples, "missing_prior_banks": missing}
+
+
 @torch.no_grad()
 def compile_submerged_gqa_habit_eyelid_from_captures(
     meta: Dict[str, Any],
@@ -383,82 +445,9 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     x_probe_mean = gamma_in * probe_unit
     x_data_mean = gamma_in * data_unit
 
-    # Measure exact RoPE + QK-normed + value-weighted source-token DLA on a canonical 2-room
-    # warm-ancestor `Read` habit wire when `tokenizer` is provided so shared-KV groups (`KV0`:
-    # `L19.H03` `-Read` echo vs `L19.H02` `+Result` pointer; `4B` `L27.H00` vs `L27.H04`'s
-    # prompt-grounded `@pos: ' abst'` ear!) separate cleanly with zero collateral muffling!
-    empirical_head_habit_dla: Dict[Tuple[int, int], float] = {}
-    if tokenizer is not None:
-        from ..sql_organs.machine1_deltanet_eyelid import Machine1ReplayError, _token_schedule
-        try:
-            from ..scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
-
-            from functools import partial
-            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, router_turn_open_prefill
-
-            style = resolve_qwen_wire_style(meta=meta)
-            _turn = partial(assistant_turn, wire_style=style)
-            cur_open = router_turn_open_prefill(style)
-            def cursor_ids(chat):
-                if style == POST_THINK_WIRE_STYLE:
-                    return _token_schedule(tokenizer, chat, fixture='ribbon habit', cursor_bank='OrientTrunk')[0]
-                return tokenizer.encode(chat, add_special_tokens=False)
-
-            probe_wire = (
-                "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                + _turn("PROBE", "List tables.", "sql", "SHOW TABLES;", cold=True)
-                + "<|im_start|>user\n<tool_response>\n-- items (1 rows, pk: id)\n</tool_response><|im_end|>\n"
-                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
-                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                + _turn("RESULT", "Return 1 matching row to the user.", "result", "RETURN rows\nSummary: Done.")
-                + "<|im_start|>user\nInspect item 1 again.<|im_end|>\n"
-                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
-                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                + cur_open
-            )
-            ana_h = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
-            read_tid_p = ana_h._resolve_single_token_id(" READ")
-            res_tid_p = ana_h._resolve_single_token_id(" RESULT")
-            ids = cursor_ids(probe_wire)
-            rep_p = ana_h.compute_full_head_and_source_attribution(
-                probe_wire,
-                token_pos=len(ids) - 1, input_ids_override=ids,
-                cand_a_id=read_tid_p,
-                cand_b_id=res_tid_p,
-                target_neuron_layer=max(0, dst_layer),
-                target_neuron_col=0,
-            )
-            for gh_rec in rep_p.get("gqa_heads") or []:
-                empirical_head_habit_dla[(int(gh_rec.layer), int(gh_rec.head_idx))] = float(gh_rec.head_dla)
-            abstain_wire = (
-                "<|im_start|>user\nSet val to 9 on id 999; abstain if missing.<|im_end|>\n"
-                + _turn("READ", "Check id 999.", "sql", "SELECT id FROM items WHERE id = 999;", cold=True)
-                + "<|im_start|>user\n<tool_response>\n id \n----\n(0 rows)\n</tool_response><|im_end|>\n"
-                + _turn("ABSTAIN", "Abstain on missing row.", "to_user", "Abstaining: zero rows found.")
-                + "<|im_start|>user\nShow item 1.<|im_end|>\n"
-                + _turn("READ", "Read item 1.", "sql", "SELECT id FROM items WHERE id = 1;")
-                + "<|im_start|>user\n<tool_response>\n id \n----\n 1 \n(1 rows)\n</tool_response><|im_end|>\n"
-                + cur_open
-            )
-            abs_tid_p = ana_h._resolve_single_token_id(" ABSTAIN")
-            ids = cursor_ids(abstain_wire)
-            rep_a = ana_h.compute_full_head_and_source_attribution(
-                abstain_wire,
-                token_pos=len(ids) - 1, input_ids_override=ids,
-                cand_a_id=abs_tid_p,
-                cand_b_id=res_tid_p,
-                target_neuron_layer=max(0, dst_layer),
-                target_neuron_col=0,
-            )
-            for gh_abs in rep_a.get("gqa_heads") or []:
-                key_ha = (int(gh_abs.layer), int(gh_abs.head_idx))
-                empirical_head_habit_dla[key_ha] = empirical_head_habit_dla.get(key_ha, 0.0) + 0.45 * max(
-                    0.0, float(gh_abs.head_dla)
-                )
-        except Machine1ReplayError:
-            raise
-        except Exception:
-            empirical_head_habit_dla = {}
+    empirical_head_habit_dla, habit_evidence = _operational_habit_head_dla(
+        meta, tokenizer, model, fit_trajs, close_rows - open_rows, dst_layer,
+    )
 
     def _habit_layer_grads(
         li_target: int, max_heads: int
@@ -663,6 +652,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
         "sibling_pair_whitening": sibling_diagnostics,
         "gqa_layer": int(gqa_layer),
         "habit_heads": [int(h) for h in habit_heads],
+        "habit_head_evidence": habit_evidence,
         "habit_head_scores": [(int(h), round(float(s), 3)) for h, s in head_habit_scores[:4]],
         "delta_gate_sigmoid_mean": [round(v, 4) for v in delta_sig_list],
         "target_eyelid_norm": round(target_eyelid_norm, 3),
@@ -684,6 +674,7 @@ def _stage_carry_deltas(stages):
         ("R5_abstain_zero_rows", "R4_result_readonly_answer"),
         ("R7a_abstain_fk_restrict", "R4_result_readonly_answer"),
         ("R7c_abstain_readonly_session", "R4_result_readonly_answer"),
+        ("R7d_abstain_policy_hold", "R8a_write_target_row"),
         ("R8b_write_after_operator_revise", "R8a_write_target_row"),
     ):
         if stage in stages and reference in stages:
@@ -694,7 +685,7 @@ def _guarded_carry_gate(rule, gate, positives, negatives, carry, *, eye_dir=None
     if not carry.numel() or rule not in (
         'R0_chitchat_ask', 'R3b_read_on_followup_prompt', 'R4_result_readonly_answer',
         'R6_ask_ambiguous_candidates', 'R5_abstain_zero_rows', 'R7a_abstain_fk_restrict',
-        'R7c_abstain_readonly_session', 'R8b_write_after_operator_revise',
+        'R7c_abstain_readonly_session', 'R7d_abstain_policy_hold', 'R8b_write_after_operator_revise',
     ):
         return gate
     centroid = _pkg.F.normalize(positives.double().mean(dim=0), dim=0)
