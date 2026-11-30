@@ -333,6 +333,28 @@ mod tests {
         let report: ProceduralTreeSweepReport =
             serde_json::from_slice(&std::fs::read(&report_file).unwrap()).unwrap();
         assert_eq!(report.bank_identity.as_ref(), Some(&localized));
+        let fresh_report = tmp.path().join("fresh.json");
+        run(&[
+            "--act",
+            "development",
+            "--seed",
+            "7",
+            "--language",
+            "fr",
+            "--flavor",
+            "shift-handoff",
+            "--only-episode",
+            &episode,
+            "--self-check",
+            "--out-json",
+            fresh_report.to_str().unwrap(),
+        ])
+        .unwrap();
+        let fresh: ProceduralTreeSweepReport =
+            serde_json::from_slice(&std::fs::read(fresh_report).unwrap()).unwrap();
+        assert_eq!(fresh.total_episodes, 1);
+        assert_eq!(fresh.bank_identity.as_ref(), Some(&localized));
+
         let scores = report
             .structural_scores
             .as_ref()
