@@ -210,7 +210,7 @@ fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -
         // for an old run. The fresh report binds the upgraded material.
         ensure!(
             metadata.iter().all(|key| !object.contains_key(*key))
-                && !object.contains_key("materialized_sql_sha256_by_tree"),
+                && !object.contains_key("materialized_sql_sha256_by_tree") && !object.contains_key("bank_surface"),
             "bank identity metadata requires the current publication format"
         );
         bank.inventory()?;

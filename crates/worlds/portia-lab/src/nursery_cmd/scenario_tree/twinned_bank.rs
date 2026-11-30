@@ -3,9 +3,7 @@
 use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0_with_worlds};
 use super::{NurseryScenarioBankJson, ScenarioPromptSurface, SharedRewriteTransport};
 use anyhow::{ensure, Result};
-use portia_nursery::{
-    BranchTaskKind, InteractionChannel, ScenarioBranchTree, WriteApprovalPolicy,
-};
+use portia_nursery::{BranchTaskKind, InteractionChannel, ScenarioBranchTree, WriteApprovalPolicy};
 use std::path::Path;
 
 pub(in crate::nursery_cmd) fn same_twin_task(human: &BranchTaskKind, ipc: &BranchTaskKind) -> bool {
@@ -37,8 +35,13 @@ pub(in crate::nursery_cmd) fn same_twin_task(human: &BranchTaskKind, ipc: &Branc
 /// Compare every authored causal property except the public clarification spellings
 /// replaced by the language/channel overlay. Witness rows, SQL and required replies
 /// to be grounded remain part of equality.
-fn same_twin_scenario(left: &Option<portia_nursery::procedural_sql::CausalTurn>, right: &Option<portia_nursery::procedural_sql::CausalTurn>) -> bool {
-    fn semantic(mut turn: portia_nursery::procedural_sql::CausalTurn) -> portia_nursery::procedural_sql::CausalTurn {
+fn same_twin_scenario(
+    left: &Option<portia_nursery::procedural_sql::CausalTurn>,
+    right: &Option<portia_nursery::procedural_sql::CausalTurn>,
+) -> bool {
+    fn semantic(
+        mut turn: portia_nursery::procedural_sql::CausalTurn,
+    ) -> portia_nursery::procedural_sql::CausalTurn {
         if let Some(grounding) = turn.ask_grounding.as_mut() {
             grounding.accepted_questions.clear();
             grounding.otherwise_reply = None;
@@ -48,41 +51,55 @@ fn same_twin_scenario(left: &Option<portia_nursery::procedural_sql::CausalTurn>,
     left.clone().map(semantic) == right.clone().map(semantic)
 }
 
-fn verify_twins(human: &[ScenarioBranchTree], ipc: &[ScenarioBranchTree], channel: InteractionChannel) -> Result<()> {
+fn verify_twins(
+    human: &[ScenarioBranchTree],
+    ipc: &[ScenarioBranchTree],
+    channel: InteractionChannel,
+) -> Result<()> {
+    ensure!(
+        human.len() == ipc.len(),
+        "twinned portfolios differ in tree count"
+    );
+    for (tree, twin) in human.iter().zip(ipc) {
         ensure!(
-            human.len() == ipc.len(),
-            "twinned portfolios differ in tree count"
+            tree.channel == InteractionChannel::HumanColleague
+                && twin.channel == channel
+                && tree.world == twin.world
+                && tree.tree_id == twin.tree_id
+                && tree.episode_index == twin.episode_index
+                && tree.nodes.len() == twin.nodes.len(),
+            "mismatched twinned tree {}",
+            tree.tree_id
         );
-        for (tree, twin) in human.iter().zip(ipc) {
+        for (node, peer) in tree.nodes.iter().zip(&twin.nodes) {
             ensure!(
-                tree.channel == InteractionChannel::HumanColleague
-                    && twin.channel == channel
-                    && tree.world == twin.world
-                    && tree.tree_id == twin.tree_id
-                    && tree.episode_index == twin.episode_index
-                    && tree.nodes.len() == twin.nodes.len(),
-                "mismatched twinned tree {}",
-                tree.tree_id
+                node.coord == peer.coord
+                    && same_twin_scenario(&node.scenario, &peer.scenario)
+                    && same_twin_task(&node.task_kind, &peer.task_kind)
+                    && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
+                "mismatched twin in tree {} at node {}",
+                tree.tree_id,
+                node.node_id()
             );
-            for (node, peer) in tree.nodes.iter().zip(&twin.nodes) {
-                ensure!(
-                    node.coord == peer.coord
-                        && same_twin_scenario(&node.scenario, &peer.scenario)
-                        && same_twin_task(&node.task_kind, &peer.task_kind)
-                        && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
-                    "mismatched twin in tree {} at node {}",
-                    tree.tree_id,
-                    node.node_id()
-                );
-            }
         }
-        Ok(())
     }
+    Ok(())
+}
 
-fn render_bank(mut bank: NurseryScenarioBankJson, surface: Option<ScenarioPromptSurface>, rewriter: Option<&SharedRewriteTransport>, concurrency: usize) -> Result<NurseryScenarioBankJson> {
+fn render_bank(
+    mut bank: NurseryScenarioBankJson,
+    surface: Option<ScenarioPromptSurface>,
+    rewriter: Option<&SharedRewriteTransport>,
+    concurrency: usize,
+) -> Result<NurseryScenarioBankJson> {
     if let Some(surface) = surface {
         for tree in &mut bank.trees {
-            portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(tree, bank.channel, surface.language, surface.flavor)?;
+            portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
+                tree,
+                bank.channel,
+                surface.language,
+                surface.flavor,
+            )?;
         }
         bank.surface = Some(surface);
         bank.rewriter_model = None;
@@ -90,7 +107,14 @@ fn render_bank(mut bank: NurseryScenarioBankJson, surface: Option<ScenarioPrompt
     }
     if rewriter.is_some() && bank.rewriter_model.is_none() {
         let saved_surface = bank.surface;
-        bank = rewrite_trees_into_bank(bank.partition, bank.channel, bank.seed, bank.trees, rewriter, concurrency)?;
+        bank = rewrite_trees_into_bank(
+            bank.partition,
+            bank.channel,
+            bank.seed,
+            bank.trees,
+            rewriter,
+            concurrency,
+        )?;
         bank.surface = saved_surface;
     }
     Ok(bank)
@@ -99,28 +123,56 @@ fn render_bank(mut bank: NurseryScenarioBankJson, surface: Option<ScenarioPrompt
 /// Materialize every requested arm from one source, validate the entire group,
 /// then publish each destination atomically. All arms share the world witness checks.
 pub(crate) fn finish_eval_bank(
-    bank: NurseryScenarioBankJson, surface: Option<ScenarioPromptSurface>,
-    primary: Option<&Path>, ipc: Option<(Vec<ScenarioBranchTree>, &Path)>, surface_twin: Option<&Path>,
-    rewriter: Option<&SharedRewriteTransport>, concurrency: usize,
+    bank: NurseryScenarioBankJson,
+    surface: Option<ScenarioPromptSurface>,
+    primary: Option<&Path>,
+    ipc: Option<(Vec<ScenarioBranchTree>, &Path)>,
+    surface_twin: Option<&Path>,
+    rewriter: Option<&SharedRewriteTransport>,
+    concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     let mut twins = Vec::new();
     if let Some((trees, path)) = ipc {
         verify_twins(&bank.trees, &trees, InteractionChannel::SubagentIpc)?;
-        let peer = rewrite_trees_into_bank(bank.partition, InteractionChannel::SubagentIpc, bank.seed, trees, rewriter, concurrency)?;
+        let peer = rewrite_trees_into_bank(
+            bank.partition,
+            InteractionChannel::SubagentIpc,
+            bank.seed,
+            trees,
+            rewriter,
+            concurrency,
+        )?;
         twins.push((peer, path));
     }
     if let Some(path) = surface_twin {
         let peer = render_bank(bank.clone(), surface, rewriter, concurrency)?;
         twins.push((peer, path));
     }
-    let bank = render_bank(bank, if surface_twin.is_some() { Some(ScenarioPromptSurface::default()) } else { surface }, rewriter, concurrency)?;
-    for (peer, _) in &twins { verify_twins(&bank.trees, &peer.trees, peer.channel)?; }
+    let bank = render_bank(
+        bank,
+        if surface_twin.is_some() {
+            Some(ScenarioPromptSurface::default())
+        } else {
+            surface
+        },
+        rewriter,
+        concurrency,
+    )?;
+    for (peer, _) in &twins {
+        verify_twins(&bank.trees, &peer.trees, peer.channel)?;
+    }
     if let Some(path) = primary {
         let mut checked = std::collections::BTreeSet::new();
-        let documents = std::iter::once((&bank, path)).chain(twins.iter().map(|(b, p)| (b, *p)))
-            .map(|(b, p)| { verify_scenario_bank_sqlite_h0_with_worlds(b, &mut checked)?; Ok((b.published_document()?, p)) })
+        let documents = std::iter::once((&bank, path))
+            .chain(twins.iter().map(|(b, p)| (b, *p)))
+            .map(|(b, p)| {
+                verify_scenario_bank_sqlite_h0_with_worlds(b, &mut checked)?;
+                Ok((b.published_document()?, p))
+            })
             .collect::<Result<Vec<_>>>()?;
-        for (document, path) in documents { crate::write_json_atomic_persist(path, &document)?; }
+        for (document, path) in documents {
+            crate::write_json_atomic_persist(path, &document)?;
+        }
     }
     Ok(bank)
 }
@@ -128,15 +180,178 @@ pub(crate) fn finish_eval_bank(
 #[cfg(test)]
 pub(crate) fn save_twinned_eval_banks(
     (human, ipc): (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>),
-    seed: u64, rewriter: Option<&SharedRewriteTransport>, concurrency: usize, human_path: &Path, ipc_path: &Path,
+    seed: u64,
+    rewriter: Option<&SharedRewriteTransport>,
+    concurrency: usize,
+    human_path: &Path,
+    ipc_path: &Path,
 ) -> Result<NurseryScenarioBankJson> {
-    let source = rewrite_trees_into_bank(portia_nursery::WorldPartition::HeldOutEval, InteractionChannel::HumanColleague, seed, human, None, concurrency)?;
-    finish_eval_bank(source, None, Some(human_path), Some((ipc, ipc_path)), None, rewriter, concurrency)
+    let source = rewrite_trees_into_bank(
+        portia_nursery::WorldPartition::HeldOutEval,
+        InteractionChannel::HumanColleague,
+        seed,
+        human,
+        None,
+        concurrency,
+    )?;
+    finish_eval_bank(
+        source,
+        None,
+        Some(human_path),
+        Some((ipc, ipc_path)),
+        None,
+        rewriter,
+        concurrency,
+    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use portia_nursery::procedural_sql::{DmlOperationKind, ReadSelectShape};
+
+    #[test]
+    fn development_cli_publishes_paired_surfaces_and_replays_one_complete_world() {
+        use crate::nursery_cmd::{
+            load_scenario_bank_json, NurseryActFilter, ProceduralTreeSweepReport,
+        };
+        use crate::{execute_lab_command, LabCli};
+        use clap::Parser;
+        use portia_nursery::procedural_sql::{
+            NodeEvalVerdict, OperationalWorldPurpose, ScenarioLanguage,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("english.json");
+        let french = tmp.path().join("french.json");
+        let ipc = tmp.path().join("ipc.json");
+        let report_file = tmp.path().join("report.json");
+        let run = |args: &[&str]| {
+            let cli = LabCli::try_parse_from(
+                ["portia-lab", "nursery"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            execute_lab_command(cli.command)
+        };
+        run(&[
+            "--act",
+            "development",
+            "--seed",
+            "7",
+            "--bank-only",
+            "--language",
+            "fr",
+            "--flavor",
+            "shift-handoff",
+            "--save-bank-json",
+            primary.to_str().unwrap(),
+            "--save-surface-twin-json",
+            french.to_str().unwrap(),
+            "--save-subagent-twin-json",
+            ipc.to_str().unwrap(),
+        ])
+        .unwrap();
+        let clean = load_scenario_bank_json(&primary).unwrap();
+        let variant = load_scenario_bank_json(&french).unwrap();
+        let subagent = load_scenario_bank_json(&ipc).unwrap();
+        assert_eq!(clean.trees.len(), 4);
+        assert_eq!(clean.surface.unwrap(), ScenarioPromptSurface::default());
+        assert_eq!(variant.surface.unwrap().language, ScenarioLanguage::French);
+        assert_eq!(subagent.channel, InteractionChannel::SubagentIpc);
+        let identity = clean.content_identity().unwrap();
+        let localized = variant.content_identity().unwrap();
+        assert_eq!(identity.bank_inventory, localized.bank_inventory);
+        assert_ne!(identity.bank_content_sha256, localized.bank_content_sha256);
+        assert_eq!(
+            identity.bank_inventory,
+            subagent.content_identity().unwrap().bank_inventory
+        );
+        assert!(variant.trees.iter().all(|tree| tree.nodes.len() == 3
+            && tree
+                .nodes
+                .iter()
+                .all(|n| n.session.actor.language == ScenarioLanguage::French)));
+        let selected = &variant.trees[0];
+        assert!(NurseryActFilter::Development.matches_tree(selected));
+        assert!(!NurseryActFilter::ThreeAct.matches_tree(selected));
+        let episode = selected.episode_index.to_string();
+        run(&[
+            "--load-bank-json",
+            french.to_str().unwrap(),
+            "--only-episode",
+            &episode,
+            "--self-check",
+            "--out-json",
+            report_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let report: ProceduralTreeSweepReport =
+            serde_json::from_slice(&std::fs::read(&report_file).unwrap()).unwrap();
+        assert_eq!(report.bank_identity.as_ref(), Some(&localized));
+        let scores = report
+            .structural_scores
+            .as_ref()
+            .unwrap()
+            .operational
+            .as_ref()
+            .unwrap();
+        assert!(scores.standard.is_none() && scores.controls.is_empty());
+        let dev = scores.development.as_ref().unwrap();
+        assert_eq!(
+            (dev.total.rooms.passed, dev.total.rooms.fully_observed),
+            (3, 3)
+        );
+        assert_eq!(
+            (
+                dev.total.unbroken_worlds.passed,
+                dev.total.unbroken_worlds.fully_observed
+            ),
+            (1, 1)
+        );
+        assert!(report
+            .render_markdown_appendix()
+            .contains("| Development | All | 3 / 3 | 1 / 1 |"));
+        let mut pending = report.episodes[0].nodes.clone();
+        pending[1].verdict = NodeEvalVerdict::NeedsReview;
+        let mut partial = super::super::StructuralScores::default();
+        partial.record(selected, &pending);
+        let partial = partial.operational.unwrap().development.unwrap();
+        assert_eq!(
+            (
+                partial.total.rooms.passed,
+                partial.total.rooms.fully_observed,
+                partial.total.needs_review
+            ),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            (
+                partial.total.unbroken_worlds.fully_observed,
+                partial.total.unbroken_worlds.available
+            ),
+            (0, 1)
+        );
+        let pair = portia_nursery::procedural_sql::calibration_corpus(None, 1, 99, None);
+        assert_eq!(pair.len(), 2);
+        let mut clustered = super::super::StructuralScores::default();
+        for arm in &pair {
+            assert_eq!(
+                arm.world.operational().unwrap().purpose,
+                OperationalWorldPurpose::Calibration
+            );
+            clustered.record(arm, &report.episodes[0].nodes);
+        }
+        let clustered = clustered.operational.unwrap().calibration.unwrap();
+        assert_eq!(
+            (
+                clustered.total.rooms.fully_observed,
+                clustered.total.unbroken_worlds.fully_observed,
+                clustered.by_world_seed.len()
+            ),
+            (6, 1, 1)
+        );
+    }
 
     #[test]
     fn twin_publication_rejects_different_causal_contracts_before_replacing_files() {

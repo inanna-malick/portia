@@ -1,8 +1,8 @@
 //! Unbroken structural outcomes and coverage for the scheduled worlds.
 use super::ScenarioNodeReceipt;
 use portia_nursery::procedural_sql::{
-    ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalWorldPurpose, ScenarioBranchNode,
-    ScenarioBranchTree, ScenarioControl, WarmFollowupKind, WorldPartition,
+    ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalWorldPurpose,
+    ScenarioBranchNode, ScenarioBranchTree, ScenarioControl, WarmFollowupKind, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -47,7 +47,8 @@ impl OperationalCounts {
         self.rooms.passed += world.rooms.passed;
         self.needs_review += world.needs_review;
         let complete = world.rooms.fully_observed == world.rooms.available;
-        self.unbroken_worlds.record(complete.then_some(world.unbroken_passed_rooms == world.rooms.available));
+        self.unbroken_worlds
+            .record(complete.then_some(world.unbroken_passed_rooms == world.rooms.available));
     }
 }
 
@@ -62,16 +63,29 @@ pub struct PortfolioScores {
 impl PortfolioScores {
     fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
         let model = tree.world.operational().expect("operational portfolio");
-        let world = self.by_world_seed.entry(model.seed).or_insert_with(|| ClusteredWorld {
-            partition: model.partition, family: model.story_arc(), rooms: CompletionScore::default(),
-            needs_review: 0, unbroken_passed_rooms: 0,
-        });
-        world.rooms.available += tree.nodes.len();
+        let world = self
+            .by_world_seed
+            .entry(model.seed)
+            .or_insert_with(|| ClusteredWorld {
+                partition: model.partition,
+                family: model.story_arc(),
+                rooms: CompletionScore::default(),
+                needs_review: 0,
+                unbroken_passed_rooms: 0,
+            });
+        // A configured depth or node limit can truncate the stored tree. Its
+        // observed prefix cannot contribute a successful complete three-beat arc.
+        world.rooms.available += tree
+            .nodes
+            .len()
+            .max(portia_nursery::procedural_sql::StoryBeat::ALL.len());
         for receipt in receipts {
             world.rooms.fully_observed += usize::from(!receipt.verdict.is_ungraded());
             world.rooms.passed += usize::from(receipt.verdict.is_pass());
-            world.needs_review += usize::from(matches!(receipt.verdict, NodeEvalVerdict::NeedsReview));
-            world.unbroken_passed_rooms += usize::from(receipt.verdict.is_pass() && receipt.lineage.unbroken());
+            world.needs_review +=
+                usize::from(matches!(receipt.verdict, NodeEvalVerdict::NeedsReview));
+            world.unbroken_passed_rooms +=
+                usize::from(receipt.verdict.is_pass() && receipt.lineage.unbroken());
         }
         // Matched calibration arms reuse a physical seed. Recompute from the
         // distinct worlds so a later arm can turn a complete pass into a fail.
@@ -79,7 +93,10 @@ impl PortfolioScores {
         self.by_family.clear();
         for world in self.by_world_seed.values() {
             self.total.add_world(world);
-            self.by_family.entry(world.family).or_default().add_world(world);
+            self.by_family
+                .entry(world.family)
+                .or_default()
+                .add_world(world);
         }
     }
 }
@@ -100,8 +117,12 @@ impl OperationalScores {
     fn portfolio(&mut self, purpose: OperationalWorldPurpose) -> &mut PortfolioScores {
         match purpose {
             OperationalWorldPurpose::Standard => self.standard.get_or_insert_with(Default::default),
-            OperationalWorldPurpose::Development => self.development.get_or_insert_with(Default::default),
-            OperationalWorldPurpose::Calibration => self.calibration.get_or_insert_with(Default::default),
+            OperationalWorldPurpose::Development => {
+                self.development.get_or_insert_with(Default::default)
+            }
+            OperationalWorldPurpose::Calibration => {
+                self.calibration.get_or_insert_with(Default::default)
+            }
             OperationalWorldPurpose::Control(control) => self.controls.entry(control).or_default(),
         }
     }
@@ -126,9 +147,16 @@ pub(super) fn opposite_cluster_arms(a: &ScenarioBranchNode, b: &ScenarioBranchNo
 }
 
 impl StructuralScores {
-    pub(in crate::nursery_cmd) fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
+    pub(in crate::nursery_cmd) fn record(
+        &mut self,
+        tree: &ScenarioBranchTree,
+        receipts: &[ScenarioNodeReceipt],
+    ) {
         if let Some(world) = tree.world.operational() {
-            self.operational.get_or_insert_with(Default::default).portfolio(world.purpose).record(tree, receipts);
+            self.operational
+                .get_or_insert_with(Default::default)
+                .portfolio(world.purpose)
+                .record(tree, receipts);
         }
         let ungraded: std::collections::BTreeSet<_> = receipts
             .iter()
@@ -193,7 +221,7 @@ mod tests {
             .unwrap();
         let bank = NurseryScenarioBankJson {
             surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
             partition: WorldPartition::HeldOutEval,
             channel: portia_nursery::InteractionChannel::HumanColleague,
             seed,

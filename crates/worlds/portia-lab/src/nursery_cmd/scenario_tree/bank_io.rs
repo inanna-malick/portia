@@ -12,9 +12,9 @@ use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
+    build_act_eval_suite_excluding_domains_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
-    evaluate_node_submission, mix64, replay_lineage_on_live_driver, BranchTreeConfig,
+    evaluate_node_submission, replay_lineage_on_live_driver, BranchTreeConfig,
     InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -190,66 +190,18 @@ pub fn build_act_trees_for_filter_and_channel(
     seed: u64,
     blind_schema: bool,
 ) -> Vec<ScenarioBranchTree> {
-    let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
+    use portia_nursery::procedural_sql::tree::{
+        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+    };
     match act_filter {
-        NurseryActFilter::Early => {
-            build_act_eval_suite_for_channel(channel, NurseryAct::EarlyGame, 80, seed, visibility)
-        }
-        NurseryActFilter::Main => {
-            build_act_eval_suite_for_channel(channel, NurseryAct::MainGame, 80, seed, visibility)
-        }
-        NurseryActFilter::XHardEnterprise => build_act_eval_suite_for_channel(
-            channel,
-            NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-            30,
-            seed,
-            visibility,
-        ),
-        NurseryActFilter::XHardDungeon => build_act_eval_suite_for_channel(
-            channel,
-            NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-            30,
-            seed,
-            visibility,
-        ),
-        NurseryActFilter::XHard => {
-            let empty_exclusions = BTreeSet::new();
-            let mut out = build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-                30,
-                seed,
-                mix64(seed, 0xCE99_0003),
-                visibility,
-                &empty_exclusions,
-            );
-            let base = out.len();
-            let dungeon = build_act_eval_suite_excluding_domains_for_channel(
-                channel,
-                NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-                30,
-                seed,
-                mix64(seed, 0xAD99_0004),
-                visibility,
-                &empty_exclusions,
-            );
-            for (offset, mut tree) in dungeon.into_iter().enumerate() {
-                let ep_idx = base + offset;
-                tree.episode_index = ep_idx;
-                tree.tree_id = format!(
-                    "eval_{}_{ep_idx:03}_{}",
-                    tree.act.slug(),
-                    tree.world.domain_slug()
-                );
-                out.push(tree);
-            }
-            out
-        }
-        NurseryActFilter::ThreeAct => {
+        NurseryActFilter::Development => build_development_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Controls => build_control_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Early | NurseryActFilter::Main | NurseryActFilter::XHard
+        | NurseryActFilter::XHardEnterprise | NurseryActFilter::XHardDungeon | NurseryActFilter::ThreeAct => {
+            let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
             build_three_act_eval_portfolio_for_channel(channel, seed, visibility)
+                .into_iter().filter(|tree| act_filter.matches_tree(tree)).collect()
         }
-        NurseryActFilter::Development => portia_nursery::procedural_sql::tree::build_development_eval_portfolio_for_channel(channel, seed),
-        NurseryActFilter::Controls => portia_nursery::procedural_sql::tree::build_control_eval_portfolio_for_channel(channel, seed),
     }
 }
 
