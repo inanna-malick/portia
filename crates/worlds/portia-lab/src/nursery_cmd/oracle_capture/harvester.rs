@@ -287,6 +287,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self.distinct_suppression_rows(indices, &BTreeSet::new())
     }
 
+    #[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
     pub(super) fn distinct_suppression_rows(
         &self,
         indices: impl Iterator<Item = usize>,

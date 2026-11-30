@@ -44,6 +44,7 @@ pub(in crate::nursery_cmd) fn negative_router_indices<K>(
     cursors.values().filter_map(|(row, modes)| (!modes.contains(&mode)).then_some(*row)).collect()
 }
 
+#[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
 pub(super) fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     channel: InteractionChannel,
@@ -287,6 +288,7 @@ pub(in crate::nursery_cmd) fn resolve_starter_contrast(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
 fn append_mode_plan_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     resolved_layer: usize,
