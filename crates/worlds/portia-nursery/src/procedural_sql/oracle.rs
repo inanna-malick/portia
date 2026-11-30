@@ -40,6 +40,38 @@ use snapshot::WireVisiblePage;
 pub use snapshot::{
     execute_sqlite_statement, query_sqlite_relation, query_wire_relation, TableDiff, TypedDbDiff, TypedDbSnapshot,
 };
+
+/// Apply the operator-independent events at the start of a beat atomically.
+fn commit_turn_events(conn: &SqlxMultiDbBackend, node: &ScenarioBranchNode) -> Result<bool> {
+    let Some(turn) = node.scenario.as_ref().filter(|turn| !turn.before_turn_sql.is_empty()) else {
+        return Ok(false);
+    };
+    let pool = snapshot::sqlite_pool(conn)?;
+    conn.block_on(async {
+        let mut tx = pool.begin().await?;
+        for statement in &turn.before_turn_sql {
+            sqlx::raw_sql(statement).execute(&mut *tx).await
+                .with_context(|| format!("external update before node {}: {statement}", node.node_id()))?;
+        }
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(true)
+}
+
+pub fn apply_turn_world_events(driver: &mut portia_sql::session::LiveSqlSessionDriver, node: &ScenarioBranchNode) -> Result<()> {
+    if commit_turn_events(driver.backend(), node)? {
+        driver.observe_external_commit();
+    }
+    Ok(())
+}
+
+pub fn apply_turn_world_events_to_snapshot(path: &Path, node: &ScenarioBranchNode) -> Result<()> {
+    if node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty()) {
+        commit_turn_events(&SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.into()))?, node)?;
+    }
+    Ok(())
+}
 /// Open an isolated in-memory `SqlxMultiDbBackend` at `node`'s exact pre-turn state.
 pub fn open_node_pre_state_backend(
     world: &ProceduralSqlWorld,
@@ -49,6 +81,7 @@ pub fn open_node_pre_state_backend(
     for stmt in node.transition.entering.committed_dml_history() {
         execute_sqlite_statement(&conn, stmt)?;
     }
+    commit_turn_events(&conn, node)?;
     Ok(conn)
 }
 
@@ -92,7 +125,7 @@ pub fn write_node_pre_state_sqlite_file(
             execute_sqlite_statement(&conn, stmt)?;
         }
     }
-    Ok(())
+    apply_turn_world_events_to_snapshot(path, node)
 }
 
 /// Synthetic actions request shadow execution; recorded turns never reconstruct absent wire evidence.
@@ -358,6 +391,7 @@ pub fn replay_lineage_on_live_driver(
         if wave_idx > 0 {
             driver.begin_new_task();
         }
+        apply_turn_world_events(&mut driver, node)?;
         driver.set_read_only(node.is_read_only())?;
         wire.push_str(&portia_runtime::format_user_prompt_envelope(
             &node.user_prompt,
