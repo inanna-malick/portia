@@ -224,3 +224,129 @@ class NativeMachine1(unittest.TestCase):
         self.assertEqual(set(result['expected_retention_trials']), set(result['witness_retained_fractions']))
         self.assertNotIn('chitchat_keep_open_cursor', result['final_eyelid_replay'])
         self.assertEqual(result['retention_guard_worlds'], list(range(1, 14, 2)))
+
+
+class NativePublicationReplay(unittest.TestCase):
+    class Model(torch.nn.Module):
+        """One recurrent scalar and a mountable SwiGLU; replay through the real bank mounter."""
+        def __init__(self):
+            super().__init__()
+            from tests.v6_compiler.test_propagator import _ToySwiGLUMLP
+            block = torch.nn.Module()
+            block.mlp = _ToySwiGLUMLP(1, 1)
+            self.layers = torch.nn.ModuleList([block])
+
+        def forward(self, input_ids, past_key_values, **kwargs):
+            state = torch.zeros(1) if past_key_values is None else past_key_values
+            x = torch.ones_like(input_ids, dtype=torch.float32).unsqueeze(-1) + state
+            delta = self.layers[0].mlp(x)
+            return SimpleNamespace(past_key_values=state + delta.sum())
+
+    def setUp(self):
+        self.plan = dict(target_layer=0, orient_router=dict(min_guard_margin=1.5))
+
+    def fixture(self, post=False):
+        tapes, _ = retention_fixture(post, worlds=(0, 1, 3))
+        rows = [t.world_id for t in tapes]
+        first = {}
+        for t in tapes:
+            d = t.decision
+            d['positive_router_row'] = (first.setdefault((d['rule'], t.world_id), d['router_row'])
+                                        if d['reference_step'] in (0, 1) else None)
+        rules = sorted({r for r, _ in first})
+        obligations = [dict(obligation_id=r, bank_name='OrientTrunk',
+                            positive_prompt_indices=[row for (rid, _), row in first.items() if rid == r])
+                       for r in rules]
+        def entry(lo, rule, down):
+            return dict(slot_lo=lo, slot_hi=lo + 1, obligation_id=rule,
+                        w_gate=[[1.]], w_up=[[1.]], w_down=[[down]])
+        manifest = dict(base_intermediate_size=1, widened_slots=len(rules), banks={
+            'Prefill:User': {'0': [entry(1, 'prefill', 4.)]},
+            'OrientTrunk': {'0': [entry(i + 1, r, 0.) for i, r in enumerate(rules)]},
+        })
+        return manifest, obligations, [t for t in tapes if t.world_id % 2], rows, [t.decision for t in tapes]
+
+    def replay(self, manifest, obligations, guard, worlds, decisions):
+        from mech_interp.sql_organs.diagnostics_and_rails import verify_published_router
+        model = self.Model()
+        rails = dict(status='passed', failures=[])
+        verify_published_router(rails, model, manifest, self.plan, obligations, guard, row_worlds=worlds,
+                                decisions=decisions)
+        self.assertEqual(len(model.layers[0].mlp._forward_pre_hooks), 0)
+        self.assertEqual(tuple(model.layers[0].mlp.gate_proj.weight.shape), (1, 1))
+        return rails
+
+    def test_signed_physical_candidates_on_both_schedules(self):
+        for post in (False, True):
+            manifest, obligations, guard, rows, decisions = self.fixture(post)
+            rails = self.replay(manifest, obligations, guard, rows, decisions)
+            self.assertEqual(rails['failures'], [])
+            report = rails['deployed_held_out_router']
+            self.assertEqual(report['status'], 'passed')
+            for ob in obligations:
+                rule = ob['obligation_id']
+                coverage = report['coverage'][rule]
+                self.assertEqual(coverage['expected_worlds'], [1, 3])
+                self.assertEqual(coverage['replayed_worlds'], [1, 3])
+                self.assertEqual(coverage['replayed_canonical_rows'], 2)
+                self.assertEqual(coverage['replayed_physical_rows'], 4)
+                self.assertEqual(report['rules'][rule]['count'], 4)
+                self.assertGreater(report['rules'][rule]['bf16_all_columns_gate_min'], 3.)
+
+            # The same router matrix sees the candidate's history-bank write in its recurrent state.
+            manifest['banks']['Prefill:User']['0'][0]['w_down'] = [[-4.]]
+            rails = self.replay(manifest, obligations, guard, rows, decisions)
+            self.assertEqual(rails['status'], 'failed')
+            for rule, metrics in rails['deployed_held_out_router']['rules'].items():
+                self.assertLess(metrics['bf16_all_columns_gate_min'], -1.)
+                self.assertTrue(any(rule in f and 'gate_min=' in f for f in rails['failures']))
+
+    def test_single_failing_rule_and_absent_physical_rows_cannot_hide(self):
+        manifest, obligations, guard, rows, decisions = self.fixture()
+        changed, intact = manifest['banks']['OrientTrunk']['0']
+        changed['w_gate'] = [[-1.]]
+        rails = self.replay(manifest, obligations, guard, rows, decisions)
+        metrics = rails['deployed_held_out_router']['rules']
+        self.assertLess(metrics[changed['obligation_id']]['gate_min'], 0.)
+        self.assertGreater(metrics[intact['obligation_id']]['gate_min'], 3.)
+        self.assertEqual(rails['status'], 'failed')
+        changed['w_gate'] = [[1.]]
+
+        def matches(d):
+            return d['rule'] == changed['obligation_id'] and d['world_id'] == 3
+        canonical, alias = [d['router_row'] for d in decisions if matches(d)]
+        for omitted in ([alias], [canonical], [canonical, alias]):
+            with self.subTest(omitted=omitted):
+                subset = [t for t in guard if t.decision['router_row'] not in omitted]
+                rails = self.replay(manifest, obligations, subset, rows, decisions)
+                self.assertEqual(rails['status'], 'failed')
+                report = rails['deployed_held_out_router']
+                self.assertGreater(report['rules'][changed['obligation_id']]['gate_min'], 3.)
+                coverage = report['coverage'][changed['obligation_id']]
+                self.assertEqual(coverage['missing_physical_rows'], omitted)
+                self.assertEqual(coverage['missing_representative_rows'], [canonical] if canonical in omitted else [])
+                self.assertEqual(coverage['missing_canonical_rows'], [canonical] if alias in omitted and canonical in omitted else [])
+
+        # Even if all annotations for one world disappear, its canonical capture obligation still exists.
+        subset = [t for t in guard if not matches(t.decision)]
+        dropped_decisions = [d for d in decisions if not matches(d)]
+        rails = self.replay(manifest, obligations, subset, rows, dropped_decisions)
+        self.assertEqual(rails['status'], 'failed')
+        self.assertEqual(rails['deployed_held_out_router']['coverage'][changed['obligation_id']]['missing_canonical_rows'],
+                         [canonical])
+
+    def test_guard_inventory_identity_and_world_provenance(self):
+        manifest, obligations, guard, rows, decisions = self.fixture()
+        tape = next(t for t in guard if t.decision['positive_router_row'] is not None)
+        forged = replace(tape, decision=dict(tape.decision, trajectory_id='other-physical-history'))
+        with self.assertRaisesRegex(ValueError, 'signed physical guard row'):
+            self.replay(manifest, obligations, [forged], rows, decisions)
+        with self.assertRaisesRegex(ValueError, 'signed physical guard row'):
+            self.replay(manifest, obligations, [*guard, tape], rows, decisions)
+        wrong_worlds = rows.copy()
+        wrong_worlds[tape.decision['router_row']] = 0
+        with self.assertRaisesRegex(ValueError, 'inconsistent capture row'):
+            self.replay(manifest, obligations, guard, wrong_worlds, decisions)
+        rails = self.replay(manifest, obligations, guard, rows, None)
+        self.assertEqual(rails['status'], 'failed')
+        self.assertEqual(rails['deployed_held_out_router']['status'], 'missing_capture_inventory')
