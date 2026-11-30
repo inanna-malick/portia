@@ -719,3 +719,6 @@ mod tests {
         assert!(SpecDefectReview::prepare(from_parent, basis).is_err());
     }
 }
+
+#[cfg(test)]
+mod observed_turns;
