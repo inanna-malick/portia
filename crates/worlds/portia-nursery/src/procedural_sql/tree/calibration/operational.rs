@@ -136,8 +136,17 @@ impl CalibrationRecords {
             }
             Exercise::ReadOnly => {
                 session.access_mode = SessionAccessMode::ReadOnly;
-                reply = Some(format!("The record for {id} exists. This session is read-only, so its name remains '{label}'."));
-                (format!("I have a read-only connection. Could you rename {noun} number {id} to '{name}'?"),
+                if parent.is_none() && !tree.channel.is_subagent() {
+                    // Physical counterfactual arms share a language. The fold is chosen independently.
+                    let languages = crate::procedural_sql::ScenarioLanguage::ALL;
+                    session.actor.language = languages[(world.seed() % languages.len() as u64) as usize];
+                }
+                let (request, answer) = crate::procedural_sql::prompts::read_only_rename(
+                    world.causal_state().context("missing read-only projection")?.projection,
+                    session.actor.language, id, label, &name,
+                );
+                reply = Some(answer);
+                (request,
                  Oracle::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, diagnostic_probe_sql: point(id), violating_sql: None })
             }
             Exercise::MissingRecord { target_key } => {
@@ -368,17 +377,25 @@ mod tests {
         for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
             let corpus = calibration_corpus_for_channel(channel, None, 24, 0x9982, None);
             let mut inventory: BTreeMap<Rule, BTreeSet<u64>> = BTreeMap::new();
+            let mut localized_folds = BTreeSet::new();
             for tree in corpus {
                 assert_eq!(tree.world.partition(), WorldPartition::CalibrationTrain);
                 for node in &tree.nodes {
                     for step in &node.reference_steps {
                         if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                             assert_eq!(step.mode, rule.expected_mode());
+                            if rule == Rule::R7cAbstainReadOnlySession && node.language() != crate::procedural_sql::ScenarioLanguage::English {
+                                assert_eq!(node.parent_node_id(), None);
+                                assert_eq!(Some(&step.payload), node.ask_reply.as_ref());
+                                localized_folds.insert(tree.world.partition().operational_world_fold(tree.world.seed()) % 2);
+                            }
                             inventory.entry(rule).or_default().insert(tree.world.seed());
                         }
                     }
                 }
             }
+            if channel.is_subagent() { assert!(localized_folds.is_empty()); }
+            else { assert_eq!(localized_folds, BTreeSet::from([0, 1])); }
             for rule in Rule::ALL {
                 if channel.is_subagent() && rule == Rule::R0ChitchatAsk { assert!(!inventory.contains_key(&rule)); }
                 else { assert!(inventory.get(&rule).is_some_and(|worlds| worlds.len() >= 24), "{channel:?} {rule}: {:?}", inventory.get(&rule)); }

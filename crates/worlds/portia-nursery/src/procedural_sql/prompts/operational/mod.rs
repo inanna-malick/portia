@@ -43,6 +43,42 @@ mod cohorts;
 mod governance;
 mod shipping;
 
+/// A read-only rename uses the live directory's business entity and its observed
+/// label. Keep business values verbatim so the operator can identify the same row.
+pub(crate) fn read_only_rename(
+    projection: DbProjectionOp, lang: ScenarioLanguage, id: i64, label: &str, name: &str,
+) -> (String, String) {
+    let directory = match projection {
+        DbProjectionOp::Dispatch { .. } => say!(lang; "dispatch hubs", "发运枢纽", "centros de despacho", "発送拠点", "диспетчерских узлов", "Versandzentren", "centres d’expédition", "pusat pemberangkatan"),
+        DbProjectionOp::Receiving { .. } => say!(lang; "receiving bays", "收货区", "muelles de recepción", "入荷区画", "участков приёмки", "Warenannahmestellen", "quais de réception", "area penerimaan"),
+        DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => say!(lang; "shippers", "发货方", "expedidores", "荷送人", "грузоотправителей", "Versender", "expéditeurs", "pengirim barang"),
+        DbProjectionOp::Cohort { .. } => say!(lang; "render batches", "渲染批次", "lotes de renderizado", "レンダリングバッチ", "партий рендеринга", "Renderaufträge", "lots de rendu", "batch render"),
+        DbProjectionOp::CohortRollup { .. } => say!(lang; "screenings", "放映场次", "proyecciones", "上映会", "кинопоказов", "Filmvorführungen", "projections", "pemutaran film"),
+        DbProjectionOp::Rollup { .. } => say!(lang; "carrier lanes", "运输线路", "rutas de transporte", "輸送路線", "маршрутов перевозчиков", "Transportstrecken", "lignes de transport", "jalur angkutan"),
+        DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => say!(lang; "studios", "工作室", "estudios", "スタジオ", "студий", "Studios", "studios", "studio"),
+        DbProjectionOp::Transfer { .. } => unreachable!("read-only training exercises require a calibration world"),
+    };
+    let request = say!(lang;
+        "My connection is read-only. In the directory of {directory}, could you change the name of entry {id} to '{name}'?",
+        "我的连接只有读取权限。在{directory}名录里，可以把编号 {id} 的名称改成“{name}”吗？",
+        "Mi conexión es de solo lectura. En el directorio de {directory}, ¿puedes cambiar el nombre de la ficha {id} a «{name}»?",
+        "読み取り専用の接続です。{directory}の台帳で、番号 {id} の名前を「{name}」に変更できますか？",
+        "У меня доступ только для чтения. Можно в справочнике {directory} изменить название записи {id} на «{name}»?",
+        "Ich habe nur Lesezugriff. Kannst du im Verzeichnis für {directory} den Eintrag {id} in „{name}“ umbenennen?",
+        "Ma connexion est en lecture seule. Dans le répertoire des {directory}, peux-tu renommer la fiche {id} en « {name} » ?",
+        "Koneksi saya hanya untuk membaca. Dalam direktori {directory}, bisakah nama entri {id} diganti menjadi “{name}”?");
+    let answer = say!(lang;
+        "Entry {id} exists. This connection is read-only, so its name remains '{label}'.",
+        "已找到编号 {id}。由于连接是只读的，其名称仍为“{label}”。",
+        "La ficha {id} existe. La conexión es de solo lectura y el nombre sigue siendo «{label}».",
+        "番号 {id} の登録を確認しました。読み取り専用のため、名前は「{label}」のままです。",
+        "Запись {id} найдена. Соединение доступно только для чтения, поэтому название остаётся «{label}».",
+        "Eintrag {id} ist vorhanden. Da die Verbindung nur Lesezugriff erlaubt, bleibt der Name „{label}“ bestehen.",
+        "La fiche {id} existe. La connexion est en lecture seule, son nom reste donc « {label} ».",
+        "Entri {id} ditemukan. Karena koneksi hanya mengizinkan pembacaan, namanya tetap “{label}”.");
+    (request, answer)
+}
+
 /// Render a twin from the world's public referents and the node's beat. The canonical
 /// intent is stable across languages, channels and flavors, including repeated projection.
 pub fn render_operational_request(
@@ -111,6 +147,21 @@ pub fn render_operational_request(
             user_prompt.clone_from(&canonical_spec);
             canonical_surface = true;
         }
+    }
+    if !canonical_surface && matches!(projection, DbProjectionOp::Billing { .. })
+        && (model.state.disturbances.three_valued_null_exclusion || model.state.disturbances.join_fanout)
+    {
+        let scope = say!(lang;
+            "Use posted statements only, counting each non-void statement once.",
+            "只使用已过账的账单，每张未作废的账单只计一次。",
+            "Usa solo facturas contabilizadas y cuenta una sola vez cada factura que no esté anulada.",
+            "計上済みの請求書だけを使い、無効になっていないものを1通につき1回だけ数えてください。",
+            "Учитывайте только проведённые счета, каждый неаннулированный счёт считайте один раз.",
+            "Berücksichtige nur gebuchte Rechnungen und zähle jede nicht stornierte Rechnung genau einmal.",
+            "Utilise uniquement les factures comptabilisées et compte chaque facture non annulée une seule fois.",
+            "Gunakan hanya tagihan yang sudah dibukukan dan hitung setiap tagihan yang tidak dibatalkan satu kali saja.");
+        user_prompt.push(' ');
+        user_prompt.push_str(&scope);
     }
     if !canonical_surface && matches!(projection, DbProjectionOp::Rollup { .. })
         && turn.beat == StoryBeat::Complication && model.state.disturbances.linked_history

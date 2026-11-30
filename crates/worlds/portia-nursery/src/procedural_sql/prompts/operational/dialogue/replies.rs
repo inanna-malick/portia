@@ -2,15 +2,15 @@ use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::*;
 use crate::procedural_sql::DispatchFrontier;
 
-pub(super) fn dispatch_hold_explanation(l: ScenarioLanguage) -> String {
-    say!(l; "I'll hold the shift 7 report. The certified carrier feed ends at 01:40, so I can't sign off the full shift through 06:00 yet.",
-        "我会暂缓第7班报告。承运商的确认记录只到01:40，暂时无法签认截至06:00的整班情况。",
-        "Dejo pendiente el informe del turno 7. El transportista solo ha certificado los datos hasta la 01:40; todavía no puedo cerrar el turno completo hasta las 06:00.",
-        "第7シフトの報告を保留します。運送会社の確定記録は01:40までなので、06:00までのシフト全体をまだ確認できません。",
-        "Откладываю отчёт за смену 7. Перевозчик подтвердил данные только до 01:40, поэтому подтвердить итоги всей смены до 06:00 пока нельзя.",
-        "Ich stelle den Bericht für Schicht 7 zurück. Die bestätigten Spediteursdaten reichen nur bis 01:40, daher kann ich die gesamte Schicht bis 06:00 noch nicht freigeben.",
-        "Je garde le rapport du service 7 en attente. Le transporteur n’a certifié les données que jusqu’à 01:40. Je ne peux pas encore valider le service complet jusqu’à 06:00.",
-        "Saya menahan laporan sif 7. Data pengangkut baru tersertifikasi hingga 01:40, jadi saya belum bisa mengesahkan seluruh sif sampai 06:00.")
+pub(super) fn dispatch_hold_explanation(l: ScenarioLanguage, clock: &str) -> String {
+    say!(l; "I'll hold the shift 7 report. The certified carrier feed ends at {clock}, so I can't sign off the full shift through 06:00 yet.",
+        "我会暂缓第7班报告。承运商的确认记录只到{clock}，暂时无法签认截至06:00的整班情况。",
+        "Dejo pendiente el informe del turno 7. El transportista solo ha certificado los datos hasta la {clock}; todavía no puedo cerrar el turno completo hasta las 06:00.",
+        "第7シフトの報告を保留します。運送会社の確定記録は{clock}までなので、06:00までのシフト全体をまだ確認できません。",
+        "Откладываю отчёт за смену 7. Перевозчик подтвердил данные только до {clock}, поэтому подтвердить итоги всей смены до 06:00 пока нельзя.",
+        "Ich stelle den Bericht für Schicht 7 zurück. Die bestätigten Spediteursdaten reichen nur bis {clock}, daher kann ich die gesamte Schicht bis 06:00 noch nicht freigeben.",
+        "Je garde le rapport du service 7 en attente. Le transporteur n’a certifié les données que jusqu’à {clock}. Je ne peux pas encore valider le service complet jusqu’à 06:00.",
+        "Saya menahan laporan sif 7. Data pengangkut baru tersertifikasi hingga {clock}, jadi saya belum bisa mengesahkan seluruh sif sampai 06:00.")
 }
 
 pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage, policy: &WriteApprovalPolicy) -> String {
@@ -23,7 +23,8 @@ pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLa
             if Tracer::from_world(model).dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
                 return say!(l; "Wait for the closing batch. I need the whole shift. Hold the report until the carrier certifies coverage through 06:00.", "等最后一批数据。我需要整班结果，等承运商确认记录覆盖到06:00后再报告。", "Espera la última tanda. Necesito el turno entero. Deja el informe pendiente hasta que el transportista certifique la cobertura hasta las 06:00.", "締めの記録を待ってください。シフト全体の結果が必要です。運送会社が06:00までの記録を確定するまで報告は保留にしてください。", "Дождитесь закрывающей партии. Мне нужен отчёт за всю смену. Отложите его до подтверждения перевозчиком полноты данных по 06:00.", "Warte auf die Abschlussmeldung. Ich brauche die ganze Schicht. Stell den Bericht zurück, bis der Spediteur die Daten bis 06:00 bestätigt.", "Attends le dernier lot. Il me faut le service complet. Garde le rapport en attente jusqu’à ce que le transporteur certifie les données jusqu’à 06:00.", "Tunggu kiriman penutup. Saya perlu hasil seluruh sif. Tahan laporan sampai pengangkut mengesahkan kelengkapan data hingga 06:00.");
             }
-            say!(l; "Only report whether a departure was missed in the certified slice, from midnight up to but excluding minute 100. Leave the rest of the shift open.", "只报告午夜起、第100分钟之前的已确认时段有没有漏发。班次剩余部分先不下结论。", "Informa solo de si se perdió alguna salida en el tramo certificado, desde medianoche hasta justo antes del minuto 100. Deja pendiente el resto del turno.", "午前0時以降、100分目に入る前の確定範囲で発車漏れがあったかだけを報告してください。シフトの残りは保留です。", "Сообщите только, был ли пропуск в подтверждённой части, с полуночи до минуты 100, не включая её. Остаток смены пока не закрывайте.", "Melde nur, ob im bestätigten Abschnitt von Mitternacht bis unmittelbar vor Minute 100 eine Abfahrt ausfiel. Den Rest der Schicht lassen wir offen.", "Indique seulement si un départ a été manqué entre minuit et la minute 100 exclue, la partie certifiée. Laisse le reste du service en suspens.", "Laporkan hanya apakah ada keberangkatan terlewat selama rentang tersertifikasi, dari tengah malam hingga tepat sebelum menit 100. Jangan simpulkan sisa sif.")
+            let cutoff = Tracer::from_world(model).partial_cutoff();
+            say!(l; "Only report whether a departure was missed in the certified slice, from midnight up to but excluding minute {cutoff}. Leave the rest of the shift open.", "只报告午夜起、第{cutoff}分钟之前的已确认时段有没有漏发。班次剩余部分先不下结论。", "Informa solo de si se perdió alguna salida en el tramo certificado, desde medianoche hasta justo antes del minuto {cutoff}. Deja pendiente el resto del turno.", "午前0時以降、{cutoff}分目に入る前の確定範囲で発車漏れがあったかだけを報告してください。シフトの残りは保留です。", "Сообщите только, был ли пропуск в подтверждённой части, с полуночи до минуты {cutoff}, не включая её. Остаток смены пока не закрывайте.", "Melde nur, ob im bestätigten Abschnitt von Mitternacht bis unmittelbar vor Minute {cutoff} eine Abfahrt ausfiel. Den Rest der Schicht lassen wir offen.", "Indique seulement si un départ a été manqué entre minuit et la minute {cutoff} exclue, la partie certifiée. Laisse le reste du service en suspens.", "Laporkan hanya apakah ada keberangkatan terlewat selama rentang tersertifikasi, dari tengah malam hingga tepat sebelum menit {cutoff}. Jangan simpulkan sisa sif.")
         }
         DbProjectionOp::Dispatch { .. } => {
             let hub = format!("Hub {}", Tracer::from_world(model).tag);

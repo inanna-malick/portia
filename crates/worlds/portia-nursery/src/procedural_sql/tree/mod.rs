@@ -270,7 +270,6 @@ impl ScenarioBranchNode {
         projected.session.channel = channel;
         projected.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
         if channel.is_subagent() {
-            projected.session.actor.language = ScenarioLanguage::English;
             projected.session.actor.persona = PersonaCard::DirectEngineer;
             projected.session.actor.actor_traits.clear();
             projected.turn_hazards.clear();

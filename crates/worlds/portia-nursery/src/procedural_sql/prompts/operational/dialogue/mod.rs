@@ -8,6 +8,7 @@ use crate::procedural_sql::{
 };
 use anyhow::{ensure, Context, Result};
 use portia_core::{Mode, SessionInterruptReply};
+mod abstention;
 mod clarification;
 mod controls;
 mod replies;
@@ -115,16 +116,19 @@ pub fn apply_operational_node_overlay(
             );
         }
     }
+    let result = if node.language() != lang && node.reference_steps.iter().any(|s| s.mode == Mode::Result) {
+        Some(crate::procedural_sql::tree::operational::localized_result_cursor(world, node, lang)?)
+    } else { None };
     set_surface_channel(node, channel, lang);
     node.user_prompt = prompt.user_prompt;
     node.canonical_spec = Some(prompt.canonical_spec);
     node.prompt_contract = prompt.prompt_contract;
-    let pending_coverage = matches!(node.oracle, crate::procedural_sql::NodeOracleSpec::PolicyHold {
-        prohibition: crate::procedural_sql::HoldBasis::PendingCoverage, ..
-    });
     for step in &mut node.reference_steps {
-        if pending_coverage && step.mode == Mode::Abstain {
-            step.payload = replies::dispatch_hold_explanation(lang);
+        if let Some(result) = result.as_ref().filter(|_| step.mode == Mode::Result) {
+            step.payload.clone_from(result);
+        }
+        if step.mode == Mode::Abstain {
+            step.payload = abstention::explanation(model, &node.oracle, lang)?;
         }
         match &mut step.driver_effect {
             StepDriverEffect::Execute {
