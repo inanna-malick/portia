@@ -23,8 +23,14 @@ def decide(s):
             tag = supplied
     if not tag:
         for room in reversed(history):
-            tag = tag_in(room.get("prompt", ""))
-            if tag:
+            selected = tag_in(room.get("prompt", ""))
+            for t in room.get("turns", []):
+                if t.get("mode") == "Ask":
+                    supplied = tag_in(str(t.get("observation", "")))
+                    if supplied:
+                        selected = supplied
+            if selected:
+                tag = selected
                 break
     if not tag:
         return ("Ask", "Which experiment tag identifies the trial?")
@@ -103,13 +109,46 @@ def decide(s):
                 return int(m.group(1).replace(",", ""))
         return None
 
+    def deliverable_in(text):
+        text = text.lower()
+        bounds_text = re.sub(
+            r"\bminimum\s+of\s+\d[\d,]*", "", text)
+        bounds_requested = bool(re.search(
+            r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
+            r"\blower\b|\bupper\b", bounds_text))
+        daily_mentioned = bool(re.search(
+            r"\beach\s+day\b|\bseparately\b|\bdaily\b|\bper[- ]day\b|"
+            r"\bon\s+each\s+day\b", text))
+        daily_requested = daily_mentioned and bool(re.search(
+            r"\b(?:show|list|display|return|report|give|provide|get)\b"
+            r"[^.;?!]*\b(?:daily|per[- ]day|each\s+day|separately)\b|"
+            r"\bcount\b[^.;?!]*\b(?:each\s+day|separately)\b|"
+            r"\bhow\s+many\b[^.;?!]*\beach\s+day\b|"
+            r"\bdaily\s+reach\b", text))
+        if bounds_requested:
+            if daily_requested:
+                return "daily", text
+            return "bounds", bounds_text
+        if daily_requested:
+            return "daily", text
+        if re.search(
+                r"\bcombined\b|\baltogether\b|\bboth\s+days\s+together\b|"
+                r"\btwo[- ]day\s+(?:total|reach)\b", text):
+            return "combined", text
+        return None, text
+
     threshold = threshold_in(prompt)
     request = prompt
+    deliverable, deliverable_request = deliverable_in(prompt)
     for reply in replies:
         supplied = threshold_in(reply)
         if supplied is not None:
             threshold = supplied
         request += " " + reply
+        revised, revised_request = deliverable_in(reply)
+        if revised is not None:
+            deliverable = revised
+            deliverable_request = revised_request
 
     claim = bool(re.search(
         r"\bclaim\b|\bassert\b|\bassertion\b|\bjustified\b|\bsubstantiate\b|"
@@ -118,12 +157,8 @@ def decide(s):
         r"\b(?:evidence|data|records)\b.*\bsupport\b|"
         r"\bsafe\s+to\s+(?:say|state|report)\b",
         request, re.I))
-    explicit_bounds = bool(re.search(
-        r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
-        r"\blower\b|\bupper\b", request, re.I))
-    daily = bool(re.search(
-        r"each day|separately|\bdaily\b|on each day|both daily counts",
-        request, re.I))
+    explicit_bounds = deliverable == "bounds"
+    daily = deliverable == "daily"
     if action == "wait":
         return ("Abstain", "Waiting as requested. Tester-level attendance covering both dates is needed to determine exact combined reach.")
 
@@ -213,7 +248,7 @@ def decide(s):
     bounds = ("WITH bounds AS (SELECT MAX(d.distinct_testers) AS lo,"
               + upper + " AS hi" + period + ") SELECT ")
 
-    if threshold is not None and claim:
+    if threshold is not None and claim and not explicit_bounds:
         selection = "(lo>=" + str(threshold) + ") AS claim_supported"
         if lo >= threshold:
             summary = "The evidence supports claiming at least " + str(threshold) + " distinct testers."
@@ -248,20 +283,23 @@ def decide(s):
     if not settled and action == "other" and not explicit_bounds:
         return ("Abstain", "Exact cross-day overlap is unavailable. Request supported bounds or provide tester-level attendance covering both dates.")
 
-    if threshold_settled:
+    if threshold_settled and not explicit_bounds:
         selection = "(lo>=" + str(threshold) + ") AS reached_at_least_" + str(threshold)
         summary = "The supported bounds settle whether reach was at least " + str(threshold) + "."
-    elif lo == hi:
+    elif lo == hi and not explicit_bounds:
         selection = "lo AS distinct_testers"
         summary = "The supported bounds establish exact combined reach."
     else:
-        requested = request.lower()
+        requested = deliverable_request.lower()
         lower = bool(re.search(r"\blower\b|\bminimum\b", requested))
         upper_only = bool(re.search(r"\bupper\b|\bmaximum\b", requested))
         selection = ("lo AS reach_lower" if lower and not upper_only else
                      "hi AS reach_upper" if upper_only and not lower else
                      "lo AS reach_lower, hi AS reach_upper")
-        summary = ("The bounds do not settle whether reach was at least " + str(threshold) + "."
-                   if threshold is not None
-                   else "Tight supported combined reach bounds; cross-day overlap is unavailable.")
+        if lo == hi:
+            summary = "The tight bounds establish exact combined reach."
+        elif threshold is not None and not threshold_settled:
+            summary = "The bounds do not settle whether reach was at least " + str(threshold) + "."
+        else:
+            summary = "Tight supported combined reach bounds; cross-day overlap is unavailable."
     return finish(bounds + selection + " FROM bounds", summary)
