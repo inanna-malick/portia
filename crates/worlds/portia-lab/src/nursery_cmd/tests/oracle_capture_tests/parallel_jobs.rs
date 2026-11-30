@@ -22,6 +22,7 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
 
     let cmd = write_procedural_oracle_mock_worker_cmd(
         &temp_dir.path().join("mock_w"),
+        &ckpt_dir,
         3,
         DEFAULT_ORACLE_CAPTURE_SEED,
     );

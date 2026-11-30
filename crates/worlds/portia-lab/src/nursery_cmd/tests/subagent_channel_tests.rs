@@ -510,6 +510,7 @@ fn subagent_ipc_oracle_capture_harvest_records_19_warranted_rules_and_ask_payloa
     let cmd = write_procedural_oracle_mock_worker_cmd_for_channel(
         InteractionChannel::SubagentIpc,
         &temp_dir.path().join("mock_subagent_w"),
+        &ckpt_dir,
         2,
         DEFAULT_ORACLE_CAPTURE_SEED,
     );
