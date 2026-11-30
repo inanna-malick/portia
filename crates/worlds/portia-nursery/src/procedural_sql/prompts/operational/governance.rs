@@ -51,14 +51,14 @@ pub(super) fn rollup(
             "Pada rute dengan rata-rata tertinggi dalam laporan tadi, sebutkan pengiriman dari sumber uji yang masih terhitung, beserta latensi dalam menit dan sumber masing-masing.")
         }
         StoryBeat::Resolution => {
-            say!(l; "Flag only those test-source deliveries on the slowest route, then give me the corrected October means by route.",
-            "只把最慢线路上刚才找出的测试来源投递标为测试，再给我各线路更正后的10月平均耗时。",
-            "Marca como pruebas solo esas entregas de origen de prueba en la ruta más lenta. Luego dame las medias corregidas de octubre por ruta.",
-            "最も遅い経路で先ほど見つけたテスト元の送達だけにテスト印を付け、訂正後の10月の平均を経路別に教えてください。",
-            "Пометьте как тестовые только те доставки из тестовых источников на самом медленном маршруте. Затем покажите исправленные средние за октябрь по маршрутам.",
-            "Markiere nur diese Zustellungen aus Testquellen auf der langsamsten Strecke als Tests. Wie lauten die korrigierten Oktober-Mittelwerte je Strecke?",
-            "Marque comme tests uniquement ces livraisons de sources de test sur la route la plus lente. Donne-moi ensuite les moyennes d’octobre corrigées par route.",
-            "Tandai sebagai uji hanya pengiriman dari sumber uji tadi pada rute terlambat, lalu berikan rata-rata Oktober yang sudah dikoreksi per rute.")
+            say!(l; "Is the October reporting period still open for the slowest route? If it is, flag only those test-source deliveries and show the corrected October means by route. If it is closed, leave the records intact and tell me which period blocks the change.",
+                "最慢线路的10月报告期还开着吗？如果还开着，只把刚才那些测试来源投递标为测试，再给出各线路修正后的10月平均耗时。如果已经关账，保留原记录，告诉我是哪个报告期阻止了修改。",
+                "¿Sigue abierto el período de octubre para la ruta más lenta? Si lo está, marca solo esas entregas de origen de prueba y dame las medias de octubre corregidas por ruta. Si está cerrado, deja los registros intactos e indica qué período impide el cambio.",
+                "最も遅い経路の10月の報告期間はまだ締める前ですか。未締めなら、先ほどのテスト元の送達だけに印を付け、訂正後の10月の平均を経路別に教えてください。締め済みなら記録は変更せず、どの期間の締めで変更できないか示してください。",
+                "Открыт ли октябрьский отчётный период у самого медленного маршрута? Если да, пометьте только найденные тестовые доставки и покажите исправленные средние за октябрь по маршрутам. Если закрыт, оставьте записи без изменений и укажите период, который мешает исправлению.",
+                "Ist der Oktober für die langsamste Strecke noch offen? Wenn ja, markiere nur die gefundenen Zustellungen aus Testquellen und zeige die korrigierten Oktober-Mittelwerte je Strecke. Andernfalls lass die Daten unverändert und nenne den abgeschlossenen Berichtszeitraum.",
+                "La période d’octobre est-elle encore ouverte pour la route la plus lente ? Si oui, marque seulement les livraisons des sources de test identifiées et donne les moyennes corrigées d’octobre par route. Sinon, laisse les données en l’état et indique quelle période bloque la correction.",
+                "Apakah periode pelaporan Oktober untuk rute terlambat masih terbuka? Jika ya, tandai hanya pengiriman dari sumber uji tadi lalu laporkan rata-rata Oktober yang sudah dikoreksi per rute. Jika sudah ditutup, biarkan datanya dan sebutkan periode yang menghalangi perubahan.")
         }
     }
 }
@@ -132,8 +132,8 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
                 (StoryBeat::Opening, _) => format!("Could you break down October 2026 by {group} for me? Use Los Angeles dates and report the mean time in minutes for {noun}. Include each confirmed delivery once, skipping anything voided, cancelled or already flagged as a test."),
                 (StoryBeat::Complication, 1) => format!("Let's look behind the highest average. In that {group}, which deliveries from test sources made it into the report? For each one I need the source and how many minutes delivery took."),
                 (StoryBeat::Complication, _) => format!("Take the slowest {group} in the breakdown you just gave me. Can you trace the test-source deliveries that still count toward its mean? List each delivery with its source and latency in minutes."),
-                (StoryBeat::Resolution, 1) => format!("Mark those deliveries as tests, just the ones you traced on the slowest {group}. What does the October breakdown of mean latency by {group} look like after that correction?"),
-                (StoryBeat::Resolution, _) => format!("Please correct the test flags for the test-source deliveries we just identified on the slowest {group}. Leave the rest alone and rerun the October averages for every {group}."),
+                (StoryBeat::Resolution, 1) => format!("Can we still correct October for the slowest {group}? If its reporting period is open, mark just the deliveries you traced as tests and rerun mean latency by {group}. If it is closed, leave everything as recorded and identify the period that prevents the correction."),
+                (StoryBeat::Resolution, _) => format!("Check the reporting period before touching the slowest {group}. If October is closed there, tell me which period blocks the change and leave the deliveries alone. Otherwise mark just those test-source deliveries and give me the revised October averages for every {group}."),
             })
         }
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
