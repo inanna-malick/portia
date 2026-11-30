@@ -287,6 +287,17 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         CausalAskAssessment::Required
     );
     let t = Tracer::from_world(tree.world.operational().unwrap());
+    let (a, b, m) = (t.receipt_a(), t.receipt_b(), t.movement());
+    for (question, expected) in [
+        (format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {m}?"), CausalAskAssessment::Required),
+        (format!("Those are both 12-unit pallets. Does the scanner log tell you which one was posted as movement {m}?"), CausalAskAssessment::Required),
+        (format!("Did receipts {a} and {b} both arrive before movement {m}?"), CausalAskAssessment::UnvettedClarification),
+        (format!("Those are both 12-unit pallets. Does the log tell you whether they arrived before movement {m}?"), CausalAskAssessment::UnvettedClarification),
+        (format!("Which of receipts {a} and {} produced movement {m}?", b+77), CausalAskAssessment::UnvettedClarification),
+    ] {
+        assert_eq!(assess_causal_ask(&db, node, &[], &[], &question), CausalAskAssessment::ProbeFirst);
+        assert_eq!(assess_causal_ask(&db, node, &replay.inherited_history, prefix, &question), expected, "{question}");
+    }
     let arrival = format!("Which receipt produced the arrival acknowledgment for movement {}? I only need the delivery date.", t.movement());
     assert_eq!(
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),
