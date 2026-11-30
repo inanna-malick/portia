@@ -87,7 +87,7 @@ pub enum LabCommands {
         synth_user: String,
         #[arg(long, default_value = "stratified")]
         scale_band: String,
-        /// SQL portfolio: standard (216 turns), development (12), controls, or an act filter.
+        /// SQL portfolio: standard (216 turns), development (12), controls, transfer (36 rooms on two pinned databases), or an act filter.
         #[arg(long)]
         act: Option<String>,
         /// Run matching SQL rooms, replaying their ancestors for context only.

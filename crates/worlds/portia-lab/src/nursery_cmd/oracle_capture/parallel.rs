@@ -180,16 +180,6 @@ pub fn run_oracle_capture_harvest_with_factory<F>(
 where
     F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
 {
-    let effective_episodes = config
-        .load_bank_trees
-        .as_deref().map(super::calibration_world_count).transpose()?.unwrap_or(config.episodes);
-    if effective_episodes == 0 || effective_episodes > super::MAX_ORACLE_TRAIN_EPISODES {
-        anyhow::bail!(
-            "--oracle-capture-out requires --episodes in 1..={} (got {})",
-            super::MAX_ORACLE_TRAIN_EPISODES,
-            effective_episodes
-        );
-    }
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
         config.channel,
         config.scale_band,

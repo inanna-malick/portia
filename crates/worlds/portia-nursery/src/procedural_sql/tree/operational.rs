@@ -8,10 +8,10 @@ use std::num::NonZeroU16;
 use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
-    DispatchFrontier, ObservationFork, WorldPartition,
-    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
+    DispatchFrontier, ObservationFork, ObservationForkFamily, WorldPartition,
+    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat,
 };
-use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
+use crate::procedural_sql::tasks::{build_probe_steps, h_step};
 
 pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
@@ -81,7 +81,7 @@ fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> 
     }
 }
 
-pub(super) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
+pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
     let turn = node.scenario.as_ref().context("missing operational turn")?;
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
@@ -94,7 +94,7 @@ pub(super) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
     }
     let fork = if turn.calibration_exercise.is_none() && turn.beat == StoryBeat::Complication && calibration_dispatch_observation(world).is_some() {
         anyhow::ensure!(turn.evidence_sql.len() == 1, "a dispatch observation fork needs exactly one nominated SQL read");
-        Some(ObservationFork { target_sql_step: steps.len() - 1 })
+        Some(ObservationFork { family: ObservationForkFamily::DispatchObservedMiss, target_sql_step: steps.len() - 1 })
     } else {
         None
     };
@@ -202,8 +202,48 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         world, branch_factor, max_depth: 3, nodes,
     };
     super::calibration::append_operational_training_branches(&mut tree)?;
+    if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::BillingRemittance { .. })) {
+        crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
+    }
     tree.validate_topology()?;
     Ok(tree)
+}
+
+/// Materialize each intervention from the same physical seed while retaining distinct episode IDs.
+pub(super) fn calibration_pair_for_projections(
+    channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
+    projections: [DbProjectionOp; 2],
+) -> Result<[ScenarioBranchTree; 2]> {
+    let second = first.checked_add(1).context("calibration pair episode index overflow")?;
+    let tree = |episode, projection| {
+        let state = CausalWorldState { projection, operational_rows };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+        try_operational_tree(world, channel, episode)
+    };
+    Ok([tree(first, projections[0])?, tree(second, projections[1])?])
+}
+
+/// Two forms of the same licensing statement: one records the issued name, the other its directory key.
+pub fn calibration_schema_disclosure_pair(
+    channel: InteractionChannel, seed: u64, episode_index: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 2]> {
+    use crate::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
+    let projections = [OnStatement, InAccountDirectory]
+        .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient });
+    calibration_pair_for_projections(channel, seed, episode_index, operational_rows, projections)
+}
+
+/// Three remittance allocations for the same customer, reference, statements and physical fold.
+pub fn calibration_candidate_cardinality_triplet(
+    channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
+) -> Result<[ScenarioBranchTree; 3]> {
+    use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
+    let tree = |offset: usize, allocation| {
+        let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
+        let state = CausalWorldState { projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
+        try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
+    };
+    Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
 }
 
 /// Paired calibration trees for the same shift with and without an observed miss.
@@ -226,17 +266,4 @@ pub fn calibration_observation_pair(
 
 pub fn operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> ScenarioBranchTree {
     try_operational_tree(world, channel, episode_index).expect("seeded operational story must have a valid SQLite reference")
-}
-
-pub(crate) fn operational_plan(world: &ProceduralSqlWorld, beat: StoryBeat, session: &SessionEnvelope, entering: &NodeWorldState) -> SynthesizedNodePlan {
-    let depth = beat as usize;
-    let coord = BranchNodeCoord { node_id: depth, depth, parent_node_id: depth.checked_sub(1), branch_slot: 0 };
-    let node = make_node(world, beat, coord, session, entering).expect("operational intent must lower to real SQL");
-    SynthesizedNodePlan {
-        task_kind: node.task_kind, english_opening: node.english_opening, subagent_brief_style: node.subagent_brief_style,
-        user_prompt: node.user_prompt, canonical_spec: node.canonical_spec, prompt_contract: node.prompt_contract,
-        colleague_interrupt: node.colleague_interrupt, ask_reply: node.ask_reply, operator_policy: node.operator_policy,
-        oracle: node.oracle, reference_steps: node.reference_steps, flawed_sql_candidates: node.flawed_sql_candidates,
-        post_state: node.transition.exiting,
-    }
 }

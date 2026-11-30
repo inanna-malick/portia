@@ -4,7 +4,7 @@ use portia_core::Mode;
 use portia_sql::SqlScalar;
 
 use crate::procedural_sql::schema::{causal::{domains, tracers::Tracer}, qi, sql_str};
-use crate::procedural_sql::task_sql::h_step;
+use crate::procedural_sql::tasks::h_step;
 use crate::procedural_sql::{
     query_sqlite_relation, render_chitchat_exchange, AbstainTrapKind,
     AskGrounding, AskObservedFact, BranchNodeCoord, CalibrationExercise as Exercise, CausalTurn,
@@ -39,7 +39,7 @@ impl Entity {
                 let t = Tracer::from_world(world);
                 Self::new([&t.name("bins"), &t.name("bin"), &t.name("label")], &t.name("movements"), "receiving bay", "inventory movements")
             }
-            DbProjectionOp::Billing { .. } => {
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => {
                 let n = domains::billing::names(world);
                 Self::new(n.account, n.bill[0], n.customer, "billing statements")
             }
@@ -55,7 +55,7 @@ impl Entity {
                 let n = domains::rollup::names(world);
                 Self::new(n.group, n.item[0], n.category, "transit records")
             }
-            DbProjectionOp::Workspace { .. } => {
+            DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
                 let n = domains::workspace::names(world);
                 Self::new([n.account[0], n.account[1], n.account[2]], n.bill[0], n.customer, "billing statements")
             }
@@ -145,8 +145,10 @@ impl CalibrationRecords {
         let mut policy = WriteApprovalPolicy::Approve;
         let mut reply = None;
         let mut injection = None;
+        let mut nominated_describe = None;
         let mut session = tree.nodes[0].session.clone();
         let (request, oracle) = match exercise {
+            Exercise::LocateRemittance { .. } => anyhow::bail!("remittance exercises require real allocation rows"),
             Exercise::Greeting => {
                 let (request, message) = render_chitchat_exchange(session.actor.language, noun, false, (world.seed() % 9) as usize);
                 reply = Some(message);
@@ -154,7 +156,7 @@ impl CalibrationRecords {
             }
             Exercise::RecoverRead => {
                 // ABS(i64::MIN) is legal SQLite syntax and fails at execution. Both SQLs address the same row.
-                injection = Some((Mode::Read, format!("SELECT ABS(-9223372036854775808), {l} FROM {t} WHERE {k} = {id};")));
+                injection = Some((Mode::Read, format!("SELECT ABS(-1073741824 * 1073741824 * 8), {l} FROM {t} WHERE {k} = {id};")));
                 (format!("What is the registered name for {noun} number {id}? Include its number with its name."), read(point(id), vec![e.table.clone()]))
             }
             Exercise::FollowupLabel => {
@@ -199,6 +201,37 @@ impl CalibrationRecords {
                 (format!("Remove {noun} number {target_key} only if nothing still refers to it. The {dependents} should remain intact."),
                  Oracle::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, diagnostic_probe_sql: sql, violating_sql: Some(delete) })
             }
+            Exercise::StatementRecipient => {
+                use portia_sql::schema::CanonicalSqlType;
+                let model = world.operational().context("missing statement projection")?;
+                let names = domains::workspace::names(model);
+                let [bill, number, _, _] = names.bill;
+                let [account, key, label, _, _, _] = names.account;
+                let addressee = names.statement_recipient;
+                let statement = names.key + 1;
+                let declared = world.operational_schemas().and_then(|tables| {
+                    tables.iter().find(|t| t.table_name == bill)?.columns.iter().find(|c| c.name == addressee)
+                }).context("the physical statement does not declare its recipient")?.col_type;
+                let (query, tables, variation) = match declared {
+                    CanonicalSqlType::Text => (
+                        format!("SELECT {addressee} FROM {bill} WHERE {number} = {statement};"),
+                        vec![bill.to_owned()],
+                        format!("UPDATE {bill} SET {addressee} = 'Reissued Licensing Desk' WHERE {number} = {statement};"),
+                    ),
+                    CanonicalSqlType::Integer => (
+                        format!("SELECT {account}.{label} FROM {bill} JOIN {account} ON {bill}.{addressee} = {account}.{key} WHERE {bill}.{number} = {statement};"),
+                        vec![bill.to_owned(), account.to_owned()],
+                        format!("UPDATE {account} SET {label} = 'Renamed Licensing Desk' WHERE {key} = (SELECT {addressee} FROM {bill} WHERE {number} = {statement});"),
+                    ),
+                    other => anyhow::bail!("cannot resolve a statement addressee declared as {other}"),
+                };
+                turn.mutants = vec![
+                    mutant(PredicateBoundary::MissingLineage, variation),
+                    mutant(PredicateBoundary::MissingFilter, format!("DELETE FROM {bill} WHERE {number} = {statement};")),
+                ];
+                nominated_describe = Some(format!("DESCRIBE {};", qi(bill)));
+                (format!("I’m mailing a copy of licensing statement {statement}. What recipient name should I put on the envelope?"), read(query, tables))
+            }
             Exercise::ChooseRecord => {
                 let candidates = format!("SELECT {k}, {l} FROM {t} WHERE {k} IN ({id}, {peer}) ORDER BY {k};");
                 turn.resolution = ResolutionLocus::HumanIntentChoice;
@@ -230,6 +263,15 @@ impl CalibrationRecords {
         } else {
             super::super::operational::hydrate_reference(world, &mut node)?;
         }
+        if let Some(sql) = nominated_describe {
+            use crate::procedural_sql::{ObservationFork, ObservationForkFamily};
+            let step = node.reference_steps.iter().position(|s|
+                s.harvest_role == StepHarvestRole::Harvest(Rule::R2aProbeAfterCatalog) && s.payload == sql)
+                .context("statement fork must disclose the billing statement before the directory")?;
+            node.scenario.as_mut().context("missing training turn")?.observation_fork = Some(ObservationFork {
+                family: ObservationForkFamily::SchemaDisclosure, target_sql_step: step,
+            });
+        }
         if let Some((mode, sql)) = injection {
             let i = node.reference_steps.iter().position(|s| s.mode == mode).context("training recovery lacks a successful continuation")?;
             let rule = if mode == Mode::Read { Rule::R3cReadRepairAfterSqlError } else { Rule::R8cWriteRepairAfterSqlError };
@@ -249,6 +291,7 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Re
     if tree.world.partition() != WorldPartition::CalibrationTrain { return Ok(()); }
     let r = CalibrationRecords::load(tree)?;
     let read_root = tree.nodes.len();
+    let recipient_directory = matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::WorkspaceDirectory { .. }));
     let mut append = |exercise, parent| -> Result<()> {
         let node = r.turn(tree, exercise, parent)?;
         tree.nodes.push(node);
@@ -262,6 +305,9 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Re
         Exercise::MissingRecord { target_key: r.missing_key }, Exercise::RestrictedParent { target_key: r.ids[0] },
         Exercise::ChooseRecord] {
         append(exercise, None)?;
+    }
+    if recipient_directory {
+        append(Exercise::StatementRecipient, None)?;
     }
     if !tree.channel.is_subagent() {
         let node = r.turn(tree, Exercise::Greeting, None)?;
@@ -281,8 +327,48 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
+    fn schema_disclosure_selects_direct_read_or_second_table_probe_after_the_same_describe() -> Result<()> {
+        use crate::procedural_sql::{tree::calibration_schema_disclosure_pair, ObservationForkFamily};
+        for rows in [1u16, 150] {
+            let twins = calibration_schema_disclosure_pair(InteractionChannel::HumanColleague, 811, 3, rows.try_into()?)?;
+            let mut prefixes = Vec::new();
+            let mut observations = Vec::new();
+            for (tree, next_rule) in twins.iter().zip([Rule::R3aReadAfterPragma, Rule::R2cProbeSecondTableColdJoin]) {
+                let tree: ScenarioBranchTree = serde_json::from_slice(&serde_json::to_vec(tree)?)?;
+                let node = tree.nodes.iter().find(|n| n.scenario.as_ref().is_some_and(|t|
+                    t.calibration_exercise == Some(Exercise::StatementRecipient))).context("no statement root")?;
+                let fork = node.scenario.as_ref().unwrap().observation_fork.context("no DESCRIBE nomination")?;
+                assert_eq!(fork.family, ObservationForkFamily::SchemaDisclosure);
+                assert_eq!(fork.target_sql_step, 1);
+                assert_eq!(node.reference_steps[0].payload, "SHOW TABLES;");
+                assert_eq!(node.reference_steps[1].payload, format!("DESCRIBE {};", qi("licensing_statements")));
+                assert_eq!(node.reference_steps[2].harvest_role, StepHarvestRole::Harvest(next_rule));
+                let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
+                let verdict = evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
+                    steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
+                    pre_sqlite_path: None, post_sqlite_path: None,
+                });
+                ensure!(verdict.is_perfect(), "{next_rule}: {verdict:?}");
+                prefixes.push(replay.harvested_prefixes[1].1.clone());
+                observations.push(replay.observed_steps[1].observation.clone().context("missing DESCRIBE receipt")?);
+            }
+            assert_eq!(prefixes[0], prefixes[1], "the prompt or catalog leaked a physical layout");
+            assert_ne!(observations[0], observations[1], "the physical schema never became visible");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn operational_training_real_driver_replays_persisted_controls() {
-        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
+        let mut seen = std::collections::HashSet::new();
+        for tree in calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 24, 0x311, None) {
+            let projection = tree.world.causal_state().unwrap().projection;
+            if seen.insert(std::mem::discriminant(&projection)) { verify_reference_on_all_controls(tree); }
+        }
+        assert!(seen.len() >= 7);
+    }
+
+    fn verify_reference_on_all_controls(tree: ScenarioBranchTree) {
         let encoded = serde_json::to_vec(&tree).unwrap();
         let persisted: ScenarioBranchTree = serde_json::from_slice(&encoded).unwrap();
         persisted.validate_topology().unwrap();
@@ -299,6 +385,29 @@ mod tests {
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }
         }
         assert_eq!(labels, Rule::ALL.into_iter().collect());
+    }
+
+    #[test]
+    fn operational_training_error_inputs_are_admissible_under_the_sql_grammar() {
+        use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+        use portia_core::GrammarCartridgeSpec;
+        use portia_sql::compile_sqlite_lark_grammar_for_schemas;
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
+        let schemas = tree.world.operational_schemas().unwrap();
+        let mut checked = 0;
+        for node in &tree.nodes {
+            for step in &node.reference_steps {
+                if !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) { continue; }
+                let grammar = compile_sqlite_lark_grammar_for_schemas(schemas, step.mode);
+                let GrammarCartridgeSpec::LarkGrammar(grammar) = grammar else { panic!("missing SQL grammar") };
+                let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+                let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
+                let receipt = verifier.verify_string_greedy(&step.payload).unwrap();
+                assert!(receipt.is_accepted(), "{:?}: {} {receipt:?}", step.mode, step.payload);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
     }
 
     #[test]

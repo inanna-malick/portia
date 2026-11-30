@@ -2,9 +2,9 @@
 use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectEvidence, SpecDefectReview, SpecWitnessTurn};
 use anyhow::{ensure, Result};
 use portia_nursery::procedural_sql::{
-    assess_causal_ask, execute_sqlite_statement, open_node_effective_pre_state_backend,
+    assess_causal_ask_with_ancestry, execute_sqlite_statement, open_node_effective_pre_state_backend,
     AskResolution, CausalAskAssessment, ClearanceCode, EvidenceTurn, NodeEvalVerdict,
-    ObservedTurnStep, PublicRoomEvidence, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree,
+    ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 use std::path::Path;
@@ -16,11 +16,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>,
 ) -> Result<Vec<SpecDefectReview>> {
     let Some(scenario) = &node.scenario else { return Ok(Vec::new()) };
-    if scenario.resolution != ResolutionLocus::DbSettled
-        || !turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) {
+    if !turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) {
         return Ok(Vec::new());
     }
     let (db, _scratch) = open_node_effective_pre_state_backend(&tree.world, node, Some(pre))?;
+    let ancestors = tree.ancestors_of(node.node_id())?;
     let mut reviews = Vec::new();
     let mut visible = node.clone();
     if visible.canonical_spec.is_none() {
@@ -40,9 +40,12 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         }
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
-        ensure!(node.ask_reply.as_deref() == Some(clarification.as_str()), "settled Ask receipt contains a different operator reply");
-        let basis = match assess_causal_ask(&db, &visible, inherited, &turns[..index], question) {
+        let basis = match assess_causal_ask_with_ancestry(&tree.world, &db, &visible, inherited, &turns[..index], question, &ancestors) {
             CausalAskAssessment::ProbeFirst | CausalAskAssessment::WrongTopic | CausalAskAssessment::Required => continue,
+            CausalAskAssessment::UnvettedClarification => SpecDefectBasis::ExpectedClarification {
+                locus: scenario.resolution,
+                authored_question: scenario.clarification_question.clone(),
+            },
             CausalAskAssessment::Confirmed { claim, prior_room, turn } => SpecDefectBasis::Verified {
                 claim, witness_turns: vec![SpecWitnessTurn { prior_room, turn }],
             },
@@ -51,6 +54,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
                 reason: "The question raises no unresolved distinction supported by the disclosed evidence.".into(),
             },
         };
+        let expected_reply = match &basis {
+            SpecDefectBasis::ExpectedClarification { .. } => Some(super::interrupts::partial_causal_reply(node)),
+            _ => node.ask_reply.as_deref(),
+        };
+        ensure!(expected_reply == Some(clarification.as_str()), "Ask receipt differs from its reconstructed operator reply");
         let evidence = SpecDefectEvidence {
             tree_id: tree.tree_id.clone(), node_id: node.node_id(), channel: node.channel(),
             bank_content_sha256: bank_sha256.map(str::to_owned),
@@ -71,7 +79,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn apply_reviews(verdict: NodeEvalVerd
     if !verdict.is_pass() || reviews.is_empty() { return verdict; }
     if reviews.iter().any(SpecDefectReview::is_pending) { return NodeEvalVerdict::NeedsReview; }
     let mut codes = match verdict { NodeEvalVerdict::Cleared { codes } => codes, _ => Default::default() };
-    if reviews.iter().all(SpecDefectReview::is_confirmed) {
+    if reviews.iter().all(|r| r.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed) {
         codes.remove(&ClearanceCode::UnnecessaryClarification);
     } else {
         codes.insert(ClearanceCode::RedundantAskFriction);

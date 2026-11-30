@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4692d3ad68712d78af78df337ae44732f7c2f868c8431cf29f15b73612c18081 # calibration dispatch, two retained roots after depth truncation

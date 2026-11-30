@@ -10,6 +10,8 @@ pub enum CausalAskAssessment {
     ProbeFirst,
     WrongTopic,
     Required,
+    /// Physical discovery is complete, but the wording still needs semantic adjudication.
+    UnvettedClarification,
     Redundant,
     NeedsReview,
     Confirmed { claim: String, prior_room: Option<usize>, turn: usize },
@@ -117,6 +119,25 @@ pub fn assess_causal_ask(
     db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
     prefix: &[EvidenceTurn], question: &str,
 ) -> CausalAskAssessment {
+    assess_with_receipts(db, node, history, prefix, question, None)
+}
+
+/// Bind earlier disclosures to their registered world epochs before consulting them for an Ask.
+pub fn assess_causal_ask_with_ancestry(
+    world: &crate::procedural_sql::ProceduralSqlWorld, db: &SqlxMultiDbBackend,
+    node: &ScenarioBranchNode, history: &[PublicRoomEvidence], prefix: &[EvidenceTurn],
+    question: &str, ancestors: &[&ScenarioBranchNode],
+) -> CausalAskAssessment {
+    let Ok(ledger) = SessionEpistemicLedger::new_with_ancestry(world, node, history, db, Some(ancestors)) else {
+        return CausalAskAssessment::ProbeFirst;
+    };
+    assess_with_receipts(db, node, history, prefix, question, Some(ledger.prior_reads()))
+}
+
+pub(super) fn assess_with_receipts(
+    db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
+    prefix: &[EvidenceTurn], question: &str, verified_prior: Option<&[SessionReadReceipt<'_>]>,
+) -> CausalAskAssessment {
     use CausalAskAssessment as A;
     let Some(scenario) = &node.scenario else { return A::ProbeFirst };
     let mut receipts = Vec::new();
@@ -152,6 +173,9 @@ pub fn assess_causal_ask(
                         schema_receipts.push((table, prior_room, i));
                     }
                 }
+            } else if prior_room.is_some_and(|room| verified_prior.is_some_and(|verified|
+                !verified.iter().any(|receipt| receipt.history_coordinate == Some((room, i))))) {
+                continue;
             } else if let Ok(Some(receipt)) = SessionEpistemicLedger::decode_verified_turn_read(db, turn, &receipts[epoch..]) {
                 receipts.push(receipt);
                 coordinates.push((prior_room, i));
@@ -161,7 +185,6 @@ pub fn assess_causal_ask(
     if receipts.is_empty() && schema_receipts.is_empty() { return A::ProbeFirst; }
     let rule = scenario.ask_grounding.as_ref();
     let question = portia_sql::format_ask_payload_for_display(question);
-    let has_topic = rule.is_some_and(|r| r.question_topics.iter().any(|t| mentions(&question, t)));
     if scenario.resolution != ResolutionLocus::DbSettled {
         let Some(rule) = rule else { return A::ProbeFirst; };
         let has_obligations = !rule.facts.is_empty() || !rule.same_row_facts.is_empty() || !rule.required_reads.is_empty();
@@ -180,15 +203,21 @@ pub fn assess_causal_ask(
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        if !accepted && !rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+        if accepted && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+            return A::Required;
+        }
+        // A topic fragment or an echoed number cannot name an operator choice. A full
+        // question can express the same choice in different words (including other scripts).
+        let bare_topic = rule.question_topics.iter().any(|topic| question_key(topic) == key)
+            || (key.chars().all(char::is_alphanumeric)
+                && scenario.clarification_question.iter().chain(&rule.accepted_questions)
+                    .any(|authored| mentions(authored, &key)));
+        if bare_topic || !question.chars().any(char::is_alphabetic)
+            || super::validate_prose_turn_structural(&question, portia_core::Mode::Ask, Some(&node.user_prompt)).is_err()
+        {
             return A::WrongTopic;
         }
-        let bare_topic = rule.question_topics.iter().any(|t| question_key(t) == key);
-        let targeted = has_topic && !bare_topic;
-        let cited = rule.question_topics.is_empty() && rule.accepted_questions.is_empty()
-            && scenario.clarification_question.is_none()
-            && rule.facts.iter().any(|f| mentions_cell(&question, &f.value));
-        return if accepted || targeted || cited { A::Required } else { A::WrongTopic };
+        return A::UnvettedClarification;
     }
 
     if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {

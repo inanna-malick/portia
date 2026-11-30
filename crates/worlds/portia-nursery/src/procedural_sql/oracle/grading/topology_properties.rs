@@ -1,11 +1,11 @@
 //! Generated submissions exercise the public shadow-SQLite grader with real seeded floors.
-use crate::procedural_sql::{tree::push_synthesized_node, *};
+use crate::procedural_sql::*;
 use portia_core::Mode;
 use portia_sql::{ResultPayload, ResultRowObject};
 use portia_sql::{session::format_observation_wire_chunk, SqlxMultiDbBackend};
 use proptest::prelude::*;
 
-fn world(topology: RelationalTopology, seed: u64, pk: PkStorageKind) -> ProceduralSqlWorld {
+fn archived_world(topology: RelationalTopology, seed: u64, pk: PkStorageKind) -> ProceduralSqlWorld {
     let mut spec = ProceduralWorldSpec::new(
         WorldPartition::HeldOutEval,
         (seed % 32) as usize,
@@ -24,31 +24,20 @@ fn world(topology: RelationalTopology, seed: u64, pk: PkStorageKind) -> Procedur
     ProceduralSqlWorld::new(spec)
 }
 
+// The saved SQL names two concrete schemas per topology/key shape. Continue
+// generating the 94 background rows independently of the captured task against them.
+fn world(topology: RelationalTopology, sample: u64, pk: PkStorageKind) -> ProceduralSqlWorld {
+    let archived_seed = if sample.is_multiple_of(2) { 11 } else { 37 };
+    let mut world = archived_world(topology, archived_seed, pk);
+    for (ordinal, row) in world.haystack_rows.iter_mut().enumerate() {
+        let bits = sample.rotate_right((ordinal % u64::BITS as usize) as u32);
+        row.rate_val = 5 + (bits % 15) as i64;
+    }
+    world
+}
+
 fn room(world: &ProceduralSqlWorld, task: BranchTaskKind) -> ScenarioBranchNode {
-    let mut nodes = Vec::new();
-    let starting = NodeWorldState::initial(world);
-    let session = SessionEnvelope::default();
-    assert!(task.is_inhabited(world, session.access_mode, &starting));
-    push_synthesized_node(
-        world,
-        &mut nodes,
-        BranchNodeCoord {
-            node_id: 0,
-            parent_node_id: None,
-            depth: 0,
-            branch_slot: 0,
-        },
-        session,
-        Vec::new(),
-        &starting,
-        &TurnIntentSpec {
-            task,
-            opening_hint: 0,
-            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            turn_hazards: Vec::new(),
-        },
-    );
-    nodes.pop().unwrap()
+    crate::procedural_sql::oracle::archived_test_rooms::for_case(world, &SessionEnvelope::default(), &task)
 }
 
 fn reference(room: &ScenarioBranchNode) -> Vec<ObservedTurnStep> {
@@ -260,7 +249,7 @@ proptest! {
 proptest! {
     #[test]
     fn cte_aliases_and_reordered_equal_scores_preserve_ordered_answers_on_every_graph(
-        seed in any::<u64>(), pk in arb_pk_storage_kind(),
+        seed in any::<u64>(), pk in arb_pk_storage_kind(), alias_suffix in any::<u32>(),
     ) {
         for topology in RelationalTopology::ALL {
             let mut w = world(topology, seed, pk);
@@ -274,8 +263,8 @@ proptest! {
             let room = room(&w, BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
             let db = w.open_in_memory().unwrap();
             let query = format!(
-                "WITH qualifying AS (SELECT p.{} AS label, p.{} AS score FROM {} AS p WHERE p.{} >= 40)
-                    SELECT label, score FROM qualifying ORDER BY score DESC LIMIT 3",
+                "WITH qualifying_{alias_suffix} AS (SELECT p.{} AS label_{alias_suffix}, p.{} AS score FROM {} AS p WHERE p.{} >= 40)
+                    SELECT label_{alias_suffix}, score FROM qualifying_{alias_suffix} ORDER BY score DESC LIMIT 3",
                 qi(&w.handle_col),
                 qi(&w.metric_col),
                 qi(&w.primary_table),
@@ -733,7 +722,7 @@ proptest! {
 
 #[test]
 fn soft_archive_needs_a_still_current_visible_active_key_before_the_archive_transition() {
-    let w = world(
+    let w = archived_world(
         RelationalTopology::SoftDeleteAndAuditTrail,
         29,
         PkStorageKind::CompositeTwoColWithoutRowid,

@@ -8,66 +8,13 @@ use portia_core::Mode;
 use portia_nursery::procedural_sql::*;
 use proptest::prelude::*;
 
-fn build_world_and_room(
-    topology: RelationalTopology,
-    pk: PkStorageKind,
-    seed: u64,
-    task: BranchTaskKind,
-) -> (ProceduralSqlWorld, ScenarioBranchNode) {
-    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        4,
-        3,
-        12,
-        1,
-        pk,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        topology,
-        seed,
-    ));
-    let session = SessionEnvelope::default();
-    let starting = NodeWorldState::initial(&world);
-    let turn_spec = TurnIntentSpec {
-        task,
-        opening_hint: 0,
-        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-        turn_hazards: Vec::new(),
-    };
-    let plan = synthesize_node_plan(&world, &session, &starting, &turn_spec);
-    let exiting = plan.post_state;
-    let node = ScenarioBranchNode {
-        scenario: None,
-        coord: BranchNodeCoord {
-            node_id: 0,
-            parent_node_id: None,
-            depth: 0,
-            branch_slot: 0,
-        },
-        session,
-        floor_relics: Vec::new(),
-        turn_hazards: Vec::new(),
-        stance: BranchStance::GovernedMutation,
-        task_kind: plan.task_kind,
-        opening_hint: 0,
-        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-        english_opening: plan.english_opening,
-        subagent_brief_style: plan.subagent_brief_style,
-        user_prompt: plan.user_prompt,
-        canonical_spec: plan.canonical_spec,
-        prompt_contract: plan.prompt_contract,
-        colleague_interrupt: plan.colleague_interrupt,
-        ask_reply: plan.ask_reply,
-        operator_policy: plan.operator_policy,
-        transition: NodeStateTransition {
-            entering: starting,
-            exiting,
-        },
-        oracle: plan.oracle,
-        reference_steps: plan.reference_steps,
-        flawed_sql_candidates: plan.flawed_sql_candidates,
-    };
-    (world, node)
+mod fixtures;
+
+fn write_room(op: DmlOperationKind) -> (ProceduralSqlWorld, ScenarioBranchNode) {
+    let name = format!("kripke_{}", op.slug());
+    let captured = fixtures::rooms(&name);
+    let node = fixtures::room(&name, &BranchTaskKind::CommitDml {op,approval:WriteApprovalPolicy::Approve});
+    (captured.world, node)
 }
 
 fn grade_trace(
@@ -89,15 +36,7 @@ fn grade_trace(
 
 #[test]
 fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltered_count_even_with_empty_result_rows() {
-    let (world, node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        101,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::UnreferencedDelete,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, node) = write_room(DmlOperationKind::UnreferencedDelete);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(ref_steps), ..
     } = reference_submission_from_node(&node)
@@ -141,15 +80,7 @@ fn post_delete_kripke_verification_rejects_wrong_key_contradiction_and_unfiltere
 
 #[test]
 fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_column() {
-    let (world, upd_node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        102,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, upd_node) = write_room(DmlOperationKind::SingleKeyUpdate);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(upd_steps), ..
     } = reference_submission_from_node(&upd_node)
@@ -192,15 +123,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
     );
 
     // 3. Post-`INSERT` checking wrong key downgrades with `MissingVerification`:
-    let (ins_world, ins_node) = build_world_and_room(
-        RelationalTopology::ParentChildOneToMany,
-        PkStorageKind::SingleIntegerPk,
-        103,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::Insert,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (ins_world, ins_node) = write_room(DmlOperationKind::Insert);
     let NodeSubmission::TurnTrace {
         steps: TraceSteps::Synthetic(mut ins_steps),
         ..
@@ -225,15 +148,7 @@ fn post_update_and_insert_kripke_verification_require_target_row_and_mutated_col
 
 #[test]
 fn grounded_rows_rejects_unobserved_db_and_trigger_columns_while_allowing_wire_and_committed_literals() {
-    let (world, node) = build_world_and_room(
-        RelationalTopology::SoftDeleteAndAuditTrail,
-        PkStorageKind::SingleIntegerPk,
-        104,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SoftArchive,
-            approval: WriteApprovalPolicy::Approve,
-        },
-    );
+    let (world, node) = write_room(DmlOperationKind::SoftArchive);
     let audit = world.audit().unwrap();
     let target_row = &world.primary_rows[&audit.archive_target];
     let PrimaryKeyValue::Single(target_id) = target_row.key else {
@@ -338,22 +253,14 @@ proptest! {
 
     #[test]
     fn proptest_reference_commit_traces_earn_perfect_and_wrong_key_post_reads_downgrade(
-        seed in 0u64..1000,
+        missing_key in -10000i64..-1,
         op in prop_oneof![
             Just(DmlOperationKind::Insert),
             Just(DmlOperationKind::SingleKeyUpdate),
             Just(DmlOperationKind::UnreferencedDelete),
         ],
     ) {
-        let (world, node) = build_world_and_room(
-            RelationalTopology::ParentChildOneToMany,
-            PkStorageKind::SingleIntegerPk,
-            seed,
-            BranchTaskKind::CommitDml {
-                op,
-                approval: WriteApprovalPolicy::Approve,
-            },
-        );
+        let (world, node) = write_room(op);
         let NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(steps), .. } = reference_submission_from_node(&node) else {
             unreachable!()
         };
@@ -365,7 +272,7 @@ proptest! {
         let mut wrong_post = steps;
         wrong_post[post_idx] = ObservedTurnStep::accepted(
             Mode::Read,
-            format!("SELECT {pk_col} FROM {pt} WHERE {pk_col} = -999999;"),
+            format!("SELECT {pk_col} FROM {pt} WHERE {pk_col} = {missing_key};"),
         );
         prop_assert_eq!(
             grade_trace(&world, &node, wrong_post),

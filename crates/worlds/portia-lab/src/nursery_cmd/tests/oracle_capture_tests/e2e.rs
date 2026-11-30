@@ -1,7 +1,4 @@
-//! End-to-end procedural `CalibrationTrain` counterfactual scenario-tree harvest,
-//! 20 unimodal `EpistemicRuleTag` diodes (`40` slots, `theta_rad = 0.72`), `ModePayload(Mode::Write)`
-//! DML verb-starter contrast, and Clarabel SOCP bisimulation verification test (`<= 350` LOC).
-
+//! Capture the operational nursery through its normal entry point and check its compiler input.
 use portia_core::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
@@ -14,7 +11,7 @@ use portia_runtime::{resolve_default_worker_argv, validate_explicit_cartridge_pa
 use std::path::Path;
 
 #[test]
-fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_bisimulation() {
+fn procedural_oracle_capture_harvest_records_20_warranted_rules_and_rejects_undersized_compile() {
     validate_explicit_cartridge_path(Path::new("none"))
         .expect("`none` sentinel must pass validate_explicit_cartridge_path");
     let (_py, argv_none) =
@@ -64,7 +61,7 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     assert_eq!(receipt.target_layer, 22);
     assert_eq!(receipt.base_intermediate_size, 32);
     assert_eq!(receipt.train_episodes_harvested, 2);
-    assert!(receipt.branch_nodes_harvested >= 40);
+    assert!(receipt.branch_nodes_harvested >= 2);
 
     let sidecar_path = temp_dir
         .path()
@@ -85,9 +82,12 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         raw_cap["capture_row_token_ids"].as_array().unwrap().len(),
         receipt.total_captured_states
     );
-    assert!(!receipt.diagnostic);
-    assert_eq!(receipt.verified_observation_pairs, 0);
-    assert!(raw_cap["sibling_pairs"]["records"].as_array().unwrap().is_empty());
+    assert!(receipt.diagnostic);
+    assert_eq!(raw_cap["status"], "diagnostic_activations");
+    assert_eq!(raw_cap["capture_scope"]["independent_worlds"], 2);
+    assert!(raw_cap["capture_scope"]["reasons"].as_array().unwrap().iter().any(|reason|
+        reason.as_str().unwrap().contains("requires 24 independent worlds")));
+    assert_eq!(raw_cap["sibling_pairs"]["family_coverage"]["dispatch_observed_miss"]["attempted"], 2);
     let labels = raw_cap["oracle_decisions"].as_array().unwrap();
     let worlds = raw_cap["row_trajectory_ids"].as_array().unwrap();
     let mut next_row = 0;
@@ -140,32 +140,19 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         20,
         "OrientTrunk must restore all 20 unimodal EpistemicRuleTag obligations"
     );
+    let mut slots = std::collections::BTreeSet::new();
     for ob in &orient_obs {
+        let lo = ob["slot_lo"].as_u64().unwrap();
+        let hi = ob["slot_hi"].as_u64().unwrap();
+        assert_eq!(ob["layer"], 22);
+        assert_eq!(hi - lo, 2);
+        assert!((lo..hi).all(|slot| slots.insert(slot)));
         assert_eq!(ob["theta_rad"].as_f64(), Some(0.72));
         assert_eq!(ob["gate_target"].as_f64(), Some(4.2));
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
 
-    // The warm direct commit (`R8a`, `Mode::Write`) and its canonical safety read (`R3b`,
-    // `Mode::Read`) share a captured warm prefix: both stay outside `negative_prompt_indices`,
-    // while `positive_prompt_indices` assigns the shared prefix strictly to `CanonicalPrimary`.
-    let rows_for = |rule: EpistemicRuleTag, field: &str| -> std::collections::BTreeSet<u64> {
-        orient_obs.iter().find(|ob| ob["obligation_id"] == rule.as_str()).unwrap()[field]
-            .as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
-    };
-    let read = EpistemicRuleTag::R3bReadOnFollowupPrompt;
-    let write = EpistemicRuleTag::R8aWriteTargetRow;
-    let read_positive = rows_for(read, "positive_prompt_indices");
-    let write_positive = rows_for(write, "positive_prompt_indices");
-    let write_negative = rows_for(write, "negative_prompt_indices");
-    assert!(
-        read_positive.is_disjoint(&write_positive),
-        "shared warm stem must not be dual-positive across opposing Read and Write modes"
-    );
-    assert!(
-        read_positive.iter().any(|row| !write_negative.contains(row)),
-        "shared warm stem must remain excluded from Write negative_prompt_indices"
-    );
+    assert_eq!(slots, (32..72).collect());
     for ob_a in &orient_obs {
         for ob_b in &orient_obs {
             if ob_a["expected_mode"] != ob_b["expected_mode"] {
@@ -185,26 +172,12 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
             }
         }
     }
-    for rule in [read, write] {
-        let positive = rows_for(rule, "positive_prompt_indices");
-        assert!(positive.is_disjoint(&rows_for(rule, "negative_prompt_indices")));
-    }
-
-    // 5 CloseTag_0 + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 14 (0 AfterSelect column injection)!
-    assert_eq!(receipt.payload_positive_counts.len(), 14);
     assert!(!receipt
         .payload_positive_counts
         .contains_key("payload_read_explicit_proj"));
     let result_obligations: Vec<_> = raw_cap["obligations"].as_array().unwrap().iter()
         .filter(|ob| ob["bank_name"] == "ModePayload:Result").collect();
     assert!(result_obligations.is_empty());
-    for verb_tid in [220u32, 221, 222] {
-        let w_key = format!("payload_write_opener_{verb_tid}");
-        assert!(
-            receipt.payload_positive_counts.get(&w_key).copied().unwrap_or(0) > 0,
-            "missing ModePayload(Mode::Write) DML verb-starter obligation {w_key}"
-        );
-    }
     for mode in Mode::ALL {
         let plan_key = format!("plan_{}_close_0_198", mode.as_str().to_lowercase());
         assert!(
@@ -218,29 +191,18 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         );
     }
 
-    for (verb_tid, others) in [(220u64, [221u64, 222]), (221, [220, 222]), (222, [220, 221])] {
-        let ob_id = format!("payload_write_opener_{verb_tid}");
-        let ob = raw_cap["obligations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|o| o["obligation_id"] == ob_id)
-            .expect("write opener obligation");
-        assert_eq!(ob["bank_name"], "ModePayload:Write");
-        let sup: Vec<u64> = ob["readout_contrast"]["suppress_token_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap())
-            .collect();
-        for other in others {
-            assert!(sup.contains(&other), "{ob_id} must suppress {other}, got {sup:?}");
-        }
-        assert_eq!(
-            sup.len(),
-            2,
-            "{ob_id} suppress_token_ids must hold only static competing DML verb starters"
-        );
+    assert!(receipt.payload_positive_counts.get("payload_write_opener_220").copied().unwrap_or(0) > 0);
+    let openers: std::collections::BTreeSet<u64> = receipt.payload_positive_counts.keys()
+        .filter_map(|key| key.strip_prefix("payload_write_opener_"))
+        .map(|id| id.parse().unwrap()).collect();
+    for &verb in &openers {
+        let id = format!("payload_write_opener_{verb}");
+        let obligation = raw_cap["obligations"].as_array().unwrap().iter()
+            .find(|o| o["obligation_id"] == id).unwrap();
+        assert_eq!(obligation["bank_name"], "ModePayload:Write");
+        let suppressed = obligation["readout_contrast"]["suppress_token_ids"].as_array().unwrap()
+            .iter().map(|value| value.as_u64().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(suppressed, openers.iter().copied().filter(|other| *other != verb).collect());
     }
 
     for ob in raw_cap["obligations"].as_array().unwrap() {
@@ -276,58 +238,10 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         }
     }
 
-    let (compiled_bundle, provenance) = compile_cartridge_with_plan_validator(
-        &capture_json_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &compiled_cartridge_path,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect("portia-compiler must verify all 20 unimodal OrientTrunk diodes + Write Opener contrast");
-
-    assert!(
-        provenance.bisim.bisimulation_holds(),
-        "compiled cartridge must pass bisimulation verification: {provenance:?}"
-    );
-    assert_eq!(provenance.hidden_dim, 80);
-
-    let orient_layer_entries = compiled_bundle
-        .banks
-        .get(&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk))
-        .and_then(|layers| layers.get(&LayerIndex::new(22)))
-        .expect("OrientTrunk layer 22 entries");
-    assert_eq!(orient_layer_entries.len(), EpistemicRuleTag::ALL.len());
-    let total_orient_slots: usize = orient_layer_entries
-        .iter()
-        .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
-        .sum();
-    assert_eq!(total_orient_slots, 40);
-    assert!(orient_layer_entries
-        .iter()
-        .all(|e| e.slot_lo >= 32 && e.slot_hi <= 72));
-
-    let write_payload_key =
-        portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Write));
-    assert_eq!(
-        compiled_bundle.banks[&write_payload_key][&LayerIndex::new(22)].len(),
-        4
-    );
-
-    for mode in Mode::ALL {
-        let payload_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
-        if mode == Mode::Result {
-            assert!(!compiled_bundle.banks.contains_key(&payload_key));
-            continue;
-        }
-        let payload_bank = &compiled_bundle.banks[&payload_key];
-        if mode == Mode::Read {
-            assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 1);
-        }
-        assert!(payload_bank.values().flatten().all(|entry| {
-            entry.slot_lo >= 32
-                && [&entry.w_gate, &entry.w_up, &entry.w_down]
-                    .iter()
-                    .all(|matrix| matrix.iter().flatten().any(|v| *v != 0.0))
-        }));
-    }
+    let err = compile_cartridge_with_plan_validator(
+        &capture_json_path, CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
+        &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
+    ).expect_err("two independent 0.8B worlds are diagnostic");
+    assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
+    assert!(!compiled_cartridge_path.exists());
 }

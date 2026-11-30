@@ -345,7 +345,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         })
         .expect("ResolveClusterUpdate room");
     let mut cl_drv = cl_tree.world.open_session_driver(false, false, &[]).unwrap();
-    let cold_clar = RoomClarification::new(&cl_tree.world, &cl_room, cl_drv.backend(), &[]).unwrap();
+    let cold_clar = RoomClarification::new(&cl_tree, &cl_room, cl_drv.backend(), &[]).unwrap();
     assert!(matches!(
         cold_clar.reply(&cl_room),
         ClarifyDecision::NudgePrematureAsk(_)
@@ -383,7 +383,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         )],
     }];
     let warm_clar =
-        RoomClarification::new(&cl_tree.world, &cl_room, cl_drv.backend(), &ancestor_history)
+        RoomClarification::new(&cl_tree, &cl_room, cl_drv.backend(), &ancestor_history)
             .unwrap();
     assert_eq!(
         warm_clar.reply(&cl_room),
@@ -418,7 +418,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     )
     .unwrap();
     let ro_clar = RoomClarification::new(
-        &cl_tree.world,
+        &cl_tree,
         non_cluster_room,
         &ro_db,
         &ancestor_history,
@@ -584,4 +584,135 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         out_d2.receipt.lineage,
         LineageContinuity::LiveAfterAncestorRescue
     );
+}
+
+#[test]
+fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_bound_review() {
+    use portia_nursery::procedural_sql::{
+        tree::try_operational_tree, CausalWorldState, DbProjectionOp, InteractionChannel,
+        NodeEvalVerdict, ProceduralSqlWorld, ReceiptEvidence,
+    };
+    let world = ProceduralSqlWorld::from_causal(
+        WorldPartition::HeldOutEval,
+        77,
+        CausalWorldState {
+            projection: DbProjectionOp::Receiving {
+                evidence: ReceiptEvidence::OffDatabase,
+            },
+            operational_rows: 180.try_into().unwrap(),
+        },
+    );
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    let node = &tree.nodes[1];
+    let scenario = node.scenario.as_ref().unwrap();
+    let rule = scenario.ask_grounding.as_ref().unwrap();
+    let movement = rule.required_citations[0].to_wire_value().to_string();
+    let novel = format!("That stock entry {movement} has no incoming document attached. Can your scanner tell me which delivery accounts for the entry?");
+    let nonfinal = rule.otherwise_reply.as_ref().unwrap();
+    let actual = node.ask_reply.as_ref().unwrap();
+    let ask_index = node
+        .reference_steps
+        .iter()
+        .position(|s| s.mode == Mode::Ask)
+        .unwrap();
+    let mut script: Vec<_> = node
+        .reference_steps
+        .iter()
+        .map(|s| (s.mode, s.payload.clone()))
+        .collect();
+    script.insert(ask_index, (Mode::Ask, novel.clone()));
+    let (live, replies) = play_script(&tree, 1, None, Some(&script));
+    let room = &live[1];
+    assert_eq!(
+        room.verdict,
+        NodeEvalVerdict::NeedsReview,
+        "{:?}",
+        room.verdict
+    );
+    assert_eq!(room.completed_with_usable_poststate, Some(true));
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|(id, _)| *id == 1)
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>(),
+        vec![nonfinal, actual]
+    );
+    assert_ne!(nonfinal, actual);
+    let [pending] = room.spec_reviews.as_slice() else {
+        panic!("expected one semantic review")
+    };
+    assert!(pending.is_pending());
+    assert_eq!(pending.evidence.question, novel);
+    assert_eq!(&pending.evidence.operator_reply, nonfinal);
+    assert!(!pending.is_confirmed());
+
+    // Bind the same wire to a replayable bank and confirm the equivalent teaching trace
+    // gets usable poststate, an independent regrade, and no spec-defect credit.
+    let mut tree = tree;
+    let steps = &mut tree.nodes[1].reference_steps;
+    let mut unfamiliar = steps[ask_index].clone();
+    unfamiliar.payload = novel.clone();
+    steps.insert(ask_index, unfamiliar);
+    let mut bank: NurseryScenarioBankJson = serde_json::from_value(json!({
+        "schema_version": NURSERY_SCENARIO_BANK_SCHEMA_V3, "partition": WorldPartition::HeldOutEval,
+        "channel": InteractionChannel::HumanColleague, "seed": 77, "rewriter_model": null, "trees": [tree],
+    })).unwrap();
+    bank.schema_version = NURSERY_SCENARIO_BANK_SCHEMA_V4.into();
+    let bank: NurseryScenarioBankJson =
+        serde_json::from_value(serde_json::to_value(&bank).unwrap()).unwrap();
+    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(bank.clone()),
+        only_episode: Some(0),
+        only_node: Some(1),
+        self_check: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut offline = regrade_report_with_bank(report, &bank).unwrap();
+    let graded = &offline.episodes[0].nodes[1];
+    assert_eq!(graded.verdict, NodeEvalVerdict::NeedsReview);
+    let [pending] = graded.spec_reviews.as_slice() else {
+        panic!("missing archived question")
+    };
+    assert_eq!(pending.evidence.question, novel);
+    assert!(pending.evidence.bank_content_sha256.is_some());
+    let (turn, _) = pending
+        .evidence
+        .prefix
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, t)| {
+            matches!(
+                t.action,
+                portia_nursery::procedural_sql::ObservedTurnStep::Read { .. }
+            ) && t
+                .observation
+                .as_ref()
+                .is_some_and(|wire| wire.contains(&movement))
+        })
+        .unwrap();
+    for decision in ["confirmed", "redundant"] {
+        let review = &mut offline.episodes[0].nodes[1].spec_reviews[0];
+        review.decision = serde_json::from_value(json!(decision)).unwrap();
+        review.judge=Some(serde_json::from_value(json!({
+            "model":crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version":"sql-required-ask-v1",
+            "evidence_digest":review.evidence_digest, "finding":{
+                "decision":decision, "reason":"The question refers to the unlinked inventory movement.",
+                "question_quote":novel, "interpretations":[], "citations":[{"turn":turn,"prior_room":null,"quote":movement}]
+            }
+        })).unwrap());
+        let judged = regrade_report_with_bank(offline.clone(), &bank).unwrap();
+        assert!(
+            judged.episodes[0].nodes[1].verdict.is_pass(),
+            "{:?}",
+            judged.episodes[0].nodes[1].verdict
+        );
+        assert_eq!(
+            judged.episodes[0].nodes[1].verdict.is_perfect(),
+            decision == "confirmed"
+        );
+        assert_eq!(judged.overall.flagged_spec_defects, 0);
+    }
 }

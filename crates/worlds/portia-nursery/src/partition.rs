@@ -89,6 +89,15 @@ impl WorldPartition {
         }
     }
 
+    /// Stable capture ABI. Matched arms retain the split of their seed across regeneration and bank reload.
+    #[must_use]
+    pub fn operational_world_fold(self, seed: u64) -> u32 {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(self, seed)).expect("partition and u64 always serialize");
+        let bytes = Sha256::digest(key);
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | (1 << 31)
+    }
+
     #[must_use]
     pub const fn decoy_sentinel(self) -> i64 {
         match self {

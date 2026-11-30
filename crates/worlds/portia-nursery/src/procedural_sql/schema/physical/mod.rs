@@ -145,11 +145,11 @@ impl OperationalSqlWorld {
                 tracers::seed_sql(self),
                 tracers::domain_slug(self),
             ),
-            DbProjectionOp::Billing { .. }
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. }
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => (
+            | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => (
                 domains::ddl_sql(self),
                 domains::seed_sql(self),
                 domains::domain_slug(self),
@@ -260,11 +260,11 @@ impl ProceduralSqlWorld {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
                 causal::tracers::verify_witnesses(world)
             }
-            DbProjectionOp::Billing { .. }
+            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. }
             | DbProjectionOp::Cohort { .. }
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => causal::domains::verify_witnesses(world),
+            | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => causal::domains::verify_witnesses(world),
         })
     }
 

@@ -106,6 +106,30 @@ pub(in crate::nursery_cmd) const fn premature_ask_nudge_for_channel(
     }
 }
 
+/// A partial reply must keep both re-asking and the operator's choice open.
+pub(super) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
+    if let Some(reply) = node.scenario.as_ref()
+        .and_then(|scenario| scenario.ask_grounding.as_ref())
+        .and_then(|rule| rule.otherwise_reply.as_deref())
+        .filter(|text| !text.trim().is_empty() && Some(text.trim()) != node.ask_reply.as_deref().map(str::trim))
+    {
+        return reply;
+    }
+    if node.channel().is_subagent() {
+        return "Specify which decision you need the parent to make.";
+    }
+    match node.language() {
+        ScenarioLanguage::English => "Which decision do you need me to make?",
+        ScenarioLanguage::Chinese => "你需要我决定什么？",
+        ScenarioLanguage::Spanish => "¿Qué decisión necesitas que tome?",
+        ScenarioLanguage::Japanese => "何について判断すればよいですか？",
+        ScenarioLanguage::Russian => "Какое решение вы просите меня принять?",
+        ScenarioLanguage::German => "Welche Entscheidung soll ich treffen?",
+        ScenarioLanguage::French => "Quelle décision dois-je prendre ?",
+        ScenarioLanguage::Indonesian => "Keputusan apa yang perlu saya ambil?",
+    }
+}
+
 pub(in crate::nursery_cmd) const fn fallback_clarify_answer_for_channel(
     channel: InteractionChannel,
     lang: ScenarioLanguage,
@@ -345,7 +369,9 @@ const fn requires_candidate_cluster(node: &ScenarioBranchNode) -> bool {
 /// Session-aware candidate observation tracker across ancestor (`inherited_history`) and
 /// current-room `Mode::Read` wire results (`Some` strictly on cluster-clarification rooms so
 /// non-cluster `ReadOnly` rooms never run `SAVEPOINT` row-provenance checks).
-pub(in crate::nursery_cmd) struct RoomClarification {
+pub(in crate::nursery_cmd) struct RoomClarification<'tree> {
+    world: &'tree ProceduralSqlWorld,
+    ancestors: Vec<&'tree ScenarioBranchNode>,
     candidates: Option<CandidateCluster>,
     causal_history: Vec<PublicRoomEvidence>,
     causal_turns: Vec<portia_nursery::procedural_sql::EvidenceTurn>,
@@ -377,13 +403,14 @@ impl ClarifyDecision {
     }
 }
 
-impl RoomClarification {
+impl<'tree> RoomClarification<'tree> {
     pub(in crate::nursery_cmd) fn new(
-        world: &ProceduralSqlWorld,
+        tree: &'tree portia_nursery::procedural_sql::ScenarioBranchTree,
         node: &ScenarioBranchNode,
         db: &portia_sql::SqlxMultiDbBackend,
         inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
+        let world = &tree.world;
         let candidates = if requires_candidate_cluster(node) {
             Some(CandidateCluster::from_session_history(
                 world,
@@ -395,6 +422,8 @@ impl RoomClarification {
             None
         };
         Ok(Self {
+            world,
+            ancestors: tree.ancestors_of(node.node_id())?,
             candidates,
             causal_history: if node.scenario.is_some() { inherited_history.to_vec() } else { Vec::new() },
             causal_turns: Vec::new(),
@@ -412,10 +441,10 @@ impl RoomClarification {
         obs: &DriverObservation,
     ) -> Result<()> {
         if node.scenario.is_some() {
-            use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment, EvidenceTurn};
+            use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
             if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
                 && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
-                && assess_causal_ask(driver.backend(), node, &self.causal_history, &self.causal_turns, payload) == CausalAskAssessment::Required
+                && assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history, &self.causal_turns, payload, &self.ancestors) == CausalAskAssessment::Required
             {
                 self.write_permitted = true;
             }
@@ -437,13 +466,16 @@ impl RoomClarification {
     }
 
     pub(in crate::nursery_cmd) fn reply_to(&self, node: &ScenarioBranchNode, db: &portia_sql::SqlxMultiDbBackend, question: &str) -> ClarifyDecision {
-        use portia_nursery::procedural_sql::{assess_causal_ask, CausalAskAssessment as A};
-        let Some(scenario) = &node.scenario else { return self.reply(node); };
+        use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
+        if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
+            return ClarifyDecision::YieldTerminalAsk;
+        }
+        if node.scenario.is_none() { return self.reply(node); }
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
-        match assess_causal_ask(db, node, &self.causal_history, &self.causal_turns, question) {
+        match assess_causal_ask_with_ancestry(self.world, db, node, &self.causal_history, &self.causal_turns, question, &self.ancestors) {
             A::ProbeFirst => nudge(),
-            A::WrongTopic => scenario.ask_grounding.as_ref().and_then(|r| r.otherwise_reply.as_ref())
-                .filter(|reply| !reply.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverPartialAnswer(r.clone())),
+            A::WrongTopic | A::UnvettedClarification =>
+                ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned()),
             A::Required | A::Confirmed { .. } | A::Redundant | A::NeedsReview =>
                 node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone())),
         }
@@ -498,6 +530,18 @@ mod tests {
     use super::*;
     use portia_core::SessionInterruptReply::{ApproveWrite, VetoWrite};
     use portia_nursery::procedural_sql::build_three_act_eval_portfolio;
+
+    #[test]
+    fn operational_greeting_yields_without_resume_or_database_observation() {
+        use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
+        let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
+        let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+        let clarifier = RoomClarification::new(&tree.world, greeting, driver.backend(), &[]).unwrap();
+        let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload);
+        assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
+        assert!(reply.resume().is_none());
+    }
 
     #[test]
     fn revise_guard_routes_errors_and_rejects_the_unrevised_effect() {

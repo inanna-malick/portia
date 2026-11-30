@@ -1,20 +1,14 @@
-//! Composable `proptest` [`Strategy`] combinators constructing [`ProceduralWorldSpec`]s across
-//! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s with
-//! stratified `PkStorageKind` & `QuotingStyle` decks, strict `1..=2`-table World 1-1 (`0` noise
-//! distractors, `nullable_real = false`), `<= 8`-table `OpaqueGibberish`, and non-clobbering
-//! `FloorRelic` selection (`LegacyDeprecatedColCruft` active on `CursedEnterprise`).
-
-use std::collections::BTreeSet;
+//! Low-level SQLite fixture sampling, used to exercise catalog and legacy storage behavior.
 
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use proptest::prelude::*;
 
-use super::acts::{arb_nursery_act, NurseryAct, XHardFlavor};
-use super::archetypes::{arb_schema_archetype, SchemaArchetype};
-use super::modifiers::{FloorRelic, SchemaVisibility};
-use super::{draw_strategy, seeded_test_runner};
+use crate::procedural_sql::tree::{NurseryAct, XHardFlavor};
+use crate::procedural_sql::tree::SchemaArchetype;
+use crate::procedural_sql::tasks::{FloorRelic, SchemaVisibility};
+use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
-    domain_count, domain_index_for_archetype, domains_for_archetype, mix64, WorldPartition,
+    domain_count, domain_index_for_archetype, mix64, WorldPartition,
 };
 use crate::procedural_sql::schema::{
     PkStorageKind, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
@@ -571,46 +565,187 @@ pub fn world_spec_for_act_with_visibility(
     spec
 }
 
-/// Disjoint per-archetype starting offsets so `build_three_act_eval_portfolio` assigns 36
-/// pairwise-distinct `HeldOutEval` domains across `EarlyGame (16) + MainGame (10) + XHard (5 + 5)`.
+
+/// Build a [`ProceduralWorldSpec`] for `(partition, band, episode_index, seed)` drawn from
+/// [`arb_world_spec_for_band`] (keeping `CalibrationTrain` `episode_index == 0` multi-table +
+/// composite-PK capable for 1-episode 20-rule smoke harvests).
 #[must_use]
-pub const fn eval_archetype_base_offsets(act: NurseryAct) -> [usize; 3] {
-    match act {
-        NurseryAct::EarlyGame => [0, 0, 0],
-        NurseryAct::MainGame => [4, 6, 6],
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => [7, 10, 9],
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => [8, 12, 11],
+pub fn stratified_world_spec_for_band(
+    partition: WorldPartition,
+    band: Option<BiasedScaleBand>,
+    episode_index: usize,
+    seed: u64,
+) -> ProceduralWorldSpec {
+    let ep_seed = mix64(seed, (episode_index as u64).wrapping_add(1));
+    let domain_index = episode_index % domain_count(partition);
+
+    if partition == WorldPartition::CalibrationTrain && band.is_none() && episode_index == 0 {
+        let mut sv = RogueliteStressVector::sweet_spot_baseline();
+        sv.row_haystack_size = 10;
+        sv.ambiguity_cluster_cardinality = 3;
+        sv.identifier_swarm_collision = 5;
+        sv.column_width_arity = 12;
+        sv.deprecated_decoy_columns = 2;
+        sv.schema_graph_topology = 6;
+        sv.fk_chain_depth = 3;
+        return ProceduralWorldSpec::from_stress_vector(
+            partition,
+            0,
+            sv,
+            PkStorageKind::CompositeTwoColWithoutRowid,
+            QuotingStyle::CleanSnakeCase,
+            true,
+            ep_seed,
+        );
     }
+
+    if partition == WorldPartition::CalibrationTrain && band.is_none() {
+        let act_deck = stratified_calibration_act_schedule(8, seed ^ 0xCA11_AC70);
+        let arch_deck = stratified_archetype_schedule(8, seed ^ 0xCA11_A4C8);
+        let slot = episode_index % 8;
+        return world_spec_for_act(
+            partition,
+            act_deck[slot],
+            arch_deck[slot],
+            episode_index,
+            episode_index,
+            seed,
+        );
+    }
+
+    let mut runner = seeded_test_runner(ep_seed);
+    let mut spec = draw_strategy(
+        &mut runner,
+        arb_world_spec_for_band(partition, band, domain_index),
+    );
+    if partition == WorldPartition::CalibrationTrain && episode_index == 0 {
+        spec.stress_vector.ambiguity_cluster_cardinality =
+            spec.stress_vector.ambiguity_cluster_cardinality.max(2);
+        spec = spec.with_topology(RelationalTopology::ThreeTableHierarchy);
+    }
+    spec
 }
 
-/// Deterministically permute `HeldOutEval` archetype domain slots under `domain_perm_seed`.
+/// Build a stratified [`ProceduralWorldSpec`] across the balanced 3-Act schedule (`band = None`).
 #[must_use]
-pub fn permuted_eval_archetype_slot(
-    archetype: SchemaArchetype,
-    cursor: usize,
-    domain_perm_seed: u64,
-    exclude_domains: &BTreeSet<String>,
-) -> usize {
-    let entries = domains_for_archetype(WorldPartition::HeldOutEval, archetype);
-    let n = entries.len();
-    let arch_salt = match archetype {
-        SchemaArchetype::CanonicalApp => 0xCA40_11CA_u64,
-        SchemaArchetype::NicheSoftwareOps => 0x41C8_E095_u64,
-        SchemaArchetype::WildGuildAndPhysical => 0x711D_601D_u64,
-    };
-    let mut runner = seeded_test_runner(mix64(domain_perm_seed, arch_salt));
-    let order = draw_strategy(&mut runner, Just((0..n).collect::<Vec<_>>()).prop_shuffle());
-    if exclude_domains.is_empty() {
-        return order[cursor % n];
+pub fn stratified_world_spec(
+    partition: WorldPartition,
+    episode_index: usize,
+    seed: u64,
+) -> ProceduralWorldSpec {
+    stratified_world_spec_for_band(partition, None, episode_index, seed)
+}
+
+/// `proptest` strategy for [`XHardFlavor`].
+pub fn arb_xhard_flavor() -> impl Strategy<Value = XHardFlavor> {
+    prop_oneof![
+        Just(XHardFlavor::CursedEnterprise),
+        Just(XHardFlavor::MechanicalDungeon),
+    ]
+}
+
+/// Weighted `proptest` strategy (`35% EarlyGame`, `50% MainGame`, `15% XHard`).
+pub fn arb_nursery_act() -> impl Strategy<Value = NurseryAct> {
+    prop_oneof![
+        35 => Just(NurseryAct::EarlyGame),
+        50 => Just(NurseryAct::MainGame),
+        8 => Just(NurseryAct::XHard(XHardFlavor::CursedEnterprise)),
+        7 => Just(NurseryAct::XHard(XHardFlavor::MechanicalDungeon)),
+    ]
+}
+
+/// `proptest` combinator generating a `35% EarlyGame / 50% MainGame / 15% XHard` calibration
+/// act deck (keeping slot 0 on `MainGame` for 1-episode multi-table smoke parity and shuffling
+/// the remainder via `prop_shuffle`).
+fn arb_calibration_act_deck(count: usize) -> BoxedStrategy<Vec<NurseryAct>> {
+    if count == 0 {
+        return Just(Vec::new()).boxed();
     }
-    let filtered: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&slot| !exclude_domains.contains(entries[slot].1.domain_slug))
-        .collect();
-    if filtered.is_empty() {
-        order[cursor % n]
+    if count == 1 {
+        return Just(vec![NurseryAct::MainGame]).boxed();
+    }
+
+    let n_early = (count * 35 + 50) / 100;
+    let n_main = ((count * 50 + 50) / 100).min(count.saturating_sub(n_early));
+    let n_xhard = count.saturating_sub(n_early + n_main);
+    let n_cursed = n_xhard.div_ceil(2);
+    let n_dungeon = n_xhard.saturating_sub(n_cursed);
+
+    let mut tail = Vec::with_capacity(count.saturating_sub(1));
+    tail.extend(std::iter::repeat_n(NurseryAct::EarlyGame, n_early));
+    tail.extend(std::iter::repeat_n(
+        NurseryAct::MainGame,
+        n_main.saturating_sub(1),
+    ));
+    tail.extend(std::iter::repeat_n(
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise),
+        n_cursed,
+    ));
+    tail.extend(std::iter::repeat_n(
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
+        n_dungeon,
+    ));
+
+    let anchor = if n_main > 0 {
+        NurseryAct::MainGame
     } else {
-        filtered[cursor % filtered.len()]
+        tail.pop().unwrap_or(NurseryAct::MainGame)
+    };
+
+    Just(tail)
+        .prop_shuffle()
+        .prop_map(move |mut rest| {
+            rest.insert(0, anchor);
+            rest
+        })
+        .boxed()
+}
+
+/// Deterministic `35% EarlyGame / 50% MainGame / 15% XHard` calibration act schedule drawn
+/// directly from [`arb_calibration_act_deck`].
+#[must_use]
+fn stratified_calibration_act_schedule(count: usize, seed: u64) -> Vec<NurseryAct> {
+    let mut runner = seeded_test_runner(seed ^ 0xAC70_0000);
+    draw_strategy(&mut runner, arb_calibration_act_deck(count))
+}
+
+/// Weighted `proptest` strategy (`25% CanonicalApp`, `40% NicheSoftwareOps`, `35% WildGuildAndPhysical`).
+pub fn arb_schema_archetype() -> impl Strategy<Value = SchemaArchetype> {
+    prop_oneof![
+        25 => Just(SchemaArchetype::CanonicalApp),
+        40 => Just(SchemaArchetype::NicheSoftwareOps),
+        35 => Just(SchemaArchetype::WildGuildAndPhysical),
+    ]
+}
+
+/// `proptest` combinator generating a shuffled `count`-element [`SchemaArchetype`] deck matching
+/// the `25% CanonicalApp / 40% NicheSoftwareOps / 35% WildGuildAndPhysical` curriculum weights.
+fn arb_stratified_archetype_deck(count: usize) -> BoxedStrategy<Vec<SchemaArchetype>> {
+    if count == 0 {
+        return Just(Vec::new()).boxed();
     }
+    if count == 1 {
+        return arb_schema_archetype().prop_map(|a| vec![a]).boxed();
+    }
+
+    let n_canonical = (count * 25 + 50) / 100;
+    let n_niche = ((count * 40 + 50) / 100).min(count.saturating_sub(n_canonical));
+    let n_wild = count.saturating_sub(n_canonical + n_niche);
+
+    let mut raw = Vec::with_capacity(count);
+    raw.extend(std::iter::repeat_n(SchemaArchetype::CanonicalApp, n_canonical));
+    raw.extend(std::iter::repeat_n(SchemaArchetype::NicheSoftwareOps, n_niche));
+    raw.extend(std::iter::repeat_n(
+        SchemaArchetype::WildGuildAndPhysical,
+        n_wild,
+    ));
+
+    Just(raw).prop_shuffle().boxed()
+}
+
+/// Deterministic `count`-world [`SchemaArchetype`] schedule drawn from [`arb_stratified_archetype_deck`].
+#[must_use]
+fn stratified_archetype_schedule(count: usize, seed: u64) -> Vec<SchemaArchetype> {
+    let mut runner = seeded_test_runner(seed ^ 0x51A7_0000);
+    draw_strategy(&mut runner, arb_stratified_archetype_deck(count))
 }

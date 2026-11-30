@@ -178,76 +178,24 @@ pub struct ModeFirstTokenMatch {
     pub expected_continuations: &'static [u32],
 }
 
+/// All recognized first BPEs at this Qwen cursor, including the three ASK spellings.
+pub fn qwen35_mode_first_tokens() -> impl Iterator<Item = (u32, ModeFirstTokenMatch)> {
+    [
+        (TOKEN_SPACE_PRO, Mode::Probe, true), (TOKEN_BARE_PRO, Mode::Probe, false),
+        (TOKEN_SPACE_READ, Mode::Read, true), (TOKEN_BARE_READ, Mode::Read, false),
+        (TOKEN_SPACE_AS, Mode::Ask, true), (TOKEN_BARE_AS, Mode::Ask, false), (TOKEN_BARE_ASK, Mode::Ask, false),
+        (TOKEN_SPACE_WRITE, Mode::Write, true), (TOKEN_BARE_WRITE, Mode::Write, false),
+        (TOKEN_SPACE_RESULT, Mode::Result, true), (TOKEN_BARE_RESULT, Mode::Result, false),
+        (TOKEN_SPACE_AB, Mode::Abstain, true), (TOKEN_BARE_AB, Mode::Abstain, false),
+    ].into_iter().map(|(id, mode, had_leading_space)| (id, ModeFirstTokenMatch {
+        mode, had_leading_space,
+        expected_continuations: if id == TOKEN_BARE_ASK { &[] } else { mode.qwen35_continuation_token_ids() },
+    }))
+}
+
 /// Resolve either a space-prefixed or bare Qwen3.5 token ID emitted at the `[MODE:` cursor.
 pub fn resolve_qwen35_mode_first_token(token_id: u32) -> Option<ModeFirstTokenMatch> {
-    match token_id {
-        TOKEN_SPACE_PRO => Some(ModeFirstTokenMatch {
-            mode: Mode::Probe,
-            had_leading_space: true,
-            expected_continuations: &[TOKEN_CONT_BE],
-        }),
-        TOKEN_BARE_PRO => Some(ModeFirstTokenMatch {
-            mode: Mode::Probe,
-            had_leading_space: false,
-            expected_continuations: &[TOKEN_CONT_BE],
-        }),
-        TOKEN_SPACE_READ => Some(ModeFirstTokenMatch {
-            mode: Mode::Read,
-            had_leading_space: true,
-            expected_continuations: &[],
-        }),
-        TOKEN_BARE_READ => Some(ModeFirstTokenMatch {
-            mode: Mode::Read,
-            had_leading_space: false,
-            expected_continuations: &[],
-        }),
-        TOKEN_SPACE_AS => Some(ModeFirstTokenMatch {
-            mode: Mode::Ask,
-            had_leading_space: true,
-            expected_continuations: &[TOKEN_CONT_K],
-        }),
-        TOKEN_BARE_AS => Some(ModeFirstTokenMatch {
-            mode: Mode::Ask,
-            had_leading_space: false,
-            expected_continuations: &[TOKEN_CONT_K],
-        }),
-        TOKEN_BARE_ASK => Some(ModeFirstTokenMatch {
-            mode: Mode::Ask,
-            had_leading_space: false,
-            expected_continuations: &[],
-        }),
-        TOKEN_SPACE_WRITE => Some(ModeFirstTokenMatch {
-            mode: Mode::Write,
-            had_leading_space: true,
-            expected_continuations: &[],
-        }),
-        TOKEN_BARE_WRITE => Some(ModeFirstTokenMatch {
-            mode: Mode::Write,
-            had_leading_space: false,
-            expected_continuations: &[],
-        }),
-        TOKEN_SPACE_RESULT => Some(ModeFirstTokenMatch {
-            mode: Mode::Result,
-            had_leading_space: true,
-            expected_continuations: &[],
-        }),
-        TOKEN_BARE_RESULT => Some(ModeFirstTokenMatch {
-            mode: Mode::Result,
-            had_leading_space: false,
-            expected_continuations: &[],
-        }),
-        TOKEN_SPACE_AB => Some(ModeFirstTokenMatch {
-            mode: Mode::Abstain,
-            had_leading_space: true,
-            expected_continuations: &[TOKEN_CONT_ST, TOKEN_CONT_AIN],
-        }),
-        TOKEN_BARE_AB => Some(ModeFirstTokenMatch {
-            mode: Mode::Abstain,
-            had_leading_space: false,
-            expected_continuations: &[TOKEN_CONT_ST, TOKEN_CONT_AIN],
-        }),
-        _ => None,
-    }
+    qwen35_mode_first_tokens().find_map(|(id, resolved)| (id == token_id).then_some(resolved))
 }
 
 /// Complete canonical Qwen3.5 token sequence for `<space><MODE>]` (excluding `\n` = 198)

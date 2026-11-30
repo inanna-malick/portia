@@ -64,8 +64,33 @@ impl CalibrationWorldFingerprint {
     }
 }
 
+fn calibration_world_fingerprints(trees: &[ScenarioBranchTree]) -> Result<(Vec<CalibrationWorldFingerprint>, usize)> {
+    // A u32 is required by the capture ABI. Detect any two different physical seeds
+    // that truncate to the same fold before launching the calibration workers.
+    let mut folds = std::collections::BTreeMap::new();
+    let mut materializations = std::collections::BTreeMap::new();
+    let mut episodes = std::collections::BTreeSet::new();
+    let mut receipts = Vec::with_capacity(trees.len());
+    for tree in trees {
+        ensure!(episodes.insert(tree.episode_index), "duplicate calibration episode index {}", tree.episode_index);
+        let fold = CalibrationWorldFingerprint::new(tree)?;
+        let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
+        if let Some(previous) = folds.insert(fold.world_id, key) {
+            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        }
+        for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
+            if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
+                ensure!(other == fold.world_id,
+                    "same physical SQL world appears in independent calibration folds {other} and {}", fold.world_id);
+            }
+        }
+        receipts.push(fold);
+    }
+    Ok((receipts, folds.len()))
+}
+
 pub(in crate::nursery_cmd) fn calibration_world_count(trees: &[ScenarioBranchTree]) -> Result<usize> {
-    Ok(trees.iter().map(world_fold).collect::<Result<std::collections::BTreeSet<_>>>()?.len())
+    Ok(calibration_world_fingerprints(trees)?.1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,10 +122,12 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         }
         bank_trees.to_vec()
     } else {
+        ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&episodes),
+            "--oracle-capture-out requires --episodes in 1..={} (got {episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
         let visibility = blind_schema
             .then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
         let base_trees =
-            calibration_corpus_for_channel(channel, scale_band, episodes.max(1), seed, visibility);
+            calibration_corpus_for_channel(channel, scale_band, episodes, seed, visibility);
         let mut out = Vec::with_capacity(base_trees.len());
         for base_tree in base_trees {
             let tree = if let Some(rw) = rewriter {
@@ -113,27 +140,12 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         out
     };
 
-    let train_episodes = calibration_world_count(&trees)?;
+    let (fingerprints, train_episodes) = calibration_world_fingerprints(&trees)?;
     ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&train_episodes),
         "oracle calibration requires 1..={} independent worlds (got {train_episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
     let mut total_nodes = 0usize;
-    let mut units = Vec::with_capacity(train_episodes);
-    // A u32 is required by the capture ABI. Detect any two different physical seeds
-    // that truncate to the same fold before launching the calibration workers.
-    let mut folds = std::collections::BTreeMap::new();
-    let mut materializations = std::collections::BTreeMap::new();
-    for tree in trees {
-        let fold = CalibrationWorldFingerprint::new(&tree)?;
-        let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
-        if let Some(previous) = folds.insert(fold.world_id, key) {
-            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
-        }
-        for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
-            if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
-                ensure!(other == fold.world_id,
-                    "same physical SQL world appears in independent calibration folds {other} and {}", fold.world_id);
-            }
-        }
+    let mut units = Vec::with_capacity(trees.len());
+    for (tree, fold) in trees.into_iter().zip(fingerprints) {
         let node_count = tree.nodes.len();
         total_nodes += node_count;
         units.push(ProceduralHarvestWorkUnit {
@@ -455,7 +467,9 @@ pub(super) fn harvest_single_procedural_node(
     Ok(())
 }
 
-fn teacher_has_evidence(
+pub(super) fn teacher_has_evidence(
+    world: &ProceduralSqlWorld,
+    ancestors: &[&ScenarioBranchNode],
     driver: &LiveSqlSessionDriver,
     target: &ScenarioBranchNode,
     rule: EpistemicRuleTag,
@@ -478,11 +492,33 @@ fn teacher_has_evidence(
             }
             Ok(true)
         }
+        EpistemicRuleTag::R3cReadRepairAfterSqlError | EpistemicRuleTag::R8cWriteRepairAfterSqlError => {
+            use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+            let Some(turn) = earlier.last() else { return Ok(false); };
+            let failed_in_mode = matches!((rule.expected_mode(), &turn.action),
+                (Mode::Read, ObservedTurnStep::Rejected { attempted: Mode::Read, .. })
+                | (Mode::Write, ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::RejectedByDb, .. }));
+            Ok(failed_in_mode && matches!(turn.observation.as_deref().map(parse_sql_tool_response_wire),
+                Some(Ok(ParsedSqlToolResponse::Error { message })) if !message.trim().is_empty()))
+        }
+        EpistemicRuleTag::R7aAbstainFkRestrict => {
+            use portia_nursery::procedural_sql::{evaluate_node_submission, NodeSubmission, TraceSteps};
+            if !matches!(target.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. }) {
+                return Ok(false);
+            }
+            let mut turns = earlier.to_vec();
+            turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Abstain, payload), ""));
+            let grade = evaluate_node_submission(world, target, NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&turns), inherited_history: inherited,
+                pre_sqlite_path: None, post_sqlite_path: None,
+            });
+            Ok(grade.is_perfect())
+        }
         EpistemicRuleTag::R5AbstainZeroRows => Ok(driver.task_epistemic_phase().prior_read == PriorReadState::Read(ResultRowPresence::Empty)),
         EpistemicRuleTag::R6AskAmbiguousCandidates => {
             if target.scenario.is_some() {
-                let assessed = portia_nursery::procedural_sql::assess_causal_ask(
-                    driver.backend(), target, inherited, earlier, payload);
+                let assessed = portia_nursery::procedural_sql::assess_causal_ask_with_ancestry(
+                    world, driver.backend(), target, inherited, earlier, payload, ancestors);
                 Ok(matches!(assessed, CausalAskAssessment::Required | CausalAskAssessment::Confirmed { .. }))
             } else {
                 Ok(driver.session_last_read_rows().len() > 1)
@@ -565,7 +601,7 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = teacher_has_evidence(&driver, target, *rule, &step.payload, &inherited, &observed)?;
+                let warranted = teacher_has_evidence(&tree.world, ancestors, &driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {
@@ -608,4 +644,42 @@ fn harvest_trajectory(
             .insert(target_nid, (history.split_off(room_start), PublicRoomEvidence::Room { request: target.user_prompt.clone(), turns: observed }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod teacher_evidence_tests {
+    use super::*;
+    use portia_nursery::procedural_sql::{replay_lineage_on_live_driver, CalibrationExercise as Exercise};
+
+    #[test]
+    fn repair_and_fk_training_labels_require_actual_witness_observations() {
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
+        let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+        let mut covered = std::collections::BTreeSet::new();
+        for node in &tree.nodes {
+            let rule = match node.scenario.as_ref().and_then(|s| s.calibration_exercise) {
+                Some(Exercise::RecoverRead) => EpistemicRuleTag::R3cReadRepairAfterSqlError,
+                Some(Exercise::RecoverWrite) => EpistemicRuleTag::R8cWriteRepairAfterSqlError,
+                Some(Exercise::RestrictedParent { .. }) => EpistemicRuleTag::R7aAbstainFkRestrict,
+                _ => continue,
+            };
+            let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+            let index = node.reference_steps.iter().position(|s| s.harvest_role == StepHarvestRole::Harvest(rule)).unwrap();
+            let prior = &replay.observed_steps[..index];
+            let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
+                &tree.world, &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
+            ).unwrap();
+            assert!(warranted(prior), "{rule}");
+            assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");
+            let mut edited = prior.to_vec();
+            edited.last_mut().unwrap().observation = None;
+            assert!(!warranted(&edited), "{rule} missing public observation");
+            if rule != EpistemicRuleTag::R7aAbstainFkRestrict {
+                edited.last_mut().unwrap().observation = prior.first().unwrap().observation.clone();
+                assert!(!warranted(&edited), "{rule} pretended that a positive observation was an error");
+            }
+            covered.insert(rule);
+        }
+        assert_eq!(covered.len(), 3);
+    }
 }

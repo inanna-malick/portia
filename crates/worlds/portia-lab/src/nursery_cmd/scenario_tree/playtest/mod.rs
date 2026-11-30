@@ -13,8 +13,8 @@ use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
-    ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
+    evaluate_node_submission_with_ancestry, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission, TraceSteps,
+    ObservedTurnStep, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
@@ -56,6 +56,8 @@ struct PlaytestSessionState {
     inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
     rubric_judgments: std::collections::BTreeMap<usize, super::RubricRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    ask_reviews: std::collections::BTreeMap<usize, Vec<super::rubric::spec_defect::SpecDefectReview>>,
     #[serde(default)]
     self_check: bool,
     room_turns: Vec<RecordedPlaytestTurn>,
@@ -76,15 +78,16 @@ fn parse_mode_cli(raw: &str) -> Result<Mode> {
     }
 }
 
-fn open_rehydrated_driver_and_cycles(
-    world: &ProceduralSqlWorld,
+fn open_rehydrated_driver_and_cycles<'tree>(
+    tree: &'tree ScenarioBranchTree,
     pre_sqlite_path: &Path,
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
-) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification)> {
+) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification<'tree>)> {
+    let world = &tree.world;
     if pre_sqlite_path.exists() {
         std::fs::copy(pre_sqlite_path, sqlite_path).with_context(|| {
             format!(
@@ -107,7 +110,7 @@ fn open_rehydrated_driver_and_cycles(
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
-        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
@@ -298,13 +301,14 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         ancestor_probes: Vec::new(),
         inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
+        ask_reviews: Default::default(),
         self_check,
         room_turns: Vec::new(),
         completed: false,
     };
     let root_node = find_tree_node(&state.tree, state.path_node_ids[0]).expect("checked");
     let (mut driver, _, _) = open_rehydrated_driver_and_cycles(
-        &state.tree.world,
+        &state.tree,
         &pre_sqlite_path,
         &sqlite_path,
         root_node,
@@ -439,7 +443,7 @@ pub fn step_playtest_session_with_options<'a>(
         .clone();
 
     let (mut driver, mut cycles, clarification) = open_rehydrated_driver_and_cycles(
-        &state.tree.world,
+        &state.tree,
         &pre_sqlite_path,
         &sqlite_path,
         &node,
@@ -554,7 +558,7 @@ pub fn step_playtest_session_with_options<'a>(
 
     drop(driver);
     let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
-    let verdict = evaluate_node_submission(
+    let verdict = evaluate_node_submission_with_ancestry(
         &state.tree.world,
         &node,
         NodeSubmission::TurnTrace {
@@ -563,13 +567,20 @@ pub fn step_playtest_session_with_options<'a>(
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
+        &state.tree.ancestors_of(node.node_id())?,
     );
 
     let effective_self_check = state.self_check || self_check;
     super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
+    let mode = super::rubric::GradingMode::sweep(effective_self_check, false);
+    let reviews = super::node_runner::review::review_asks(
+        &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
+        node.canonical_spec.as_deref(), &[], matches!(mode, super::rubric::GradingMode::Official), None,
+    )?;
+    let data_passed = verdict.is_pass();
     let (verdict, record) = super::rubric::grade(
         verdict,
-        super::rubric::GradingMode::sweep(effective_self_check, false),
+        mode,
         &state.tree.world,
         &node,
         evidence,
@@ -577,6 +588,10 @@ pub fn step_playtest_session_with_options<'a>(
         &state.inherited_history,
     )?
     .into_verdict_and_record();
+    let verdict = super::node_runner::review::apply_reviews(verdict, &reviews);
+    if !reviews.is_empty() {
+        state.ask_reviews.insert(nid, reviews);
+    }
     if let Some(record) = record {
         state.rubric_judgments.insert(nid, record);
     }
@@ -592,7 +607,8 @@ pub fn step_playtest_session_with_options<'a>(
         for note in notes { out.push_str(&format!("\n  • {note}")); }
     }
 
-    if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
+    let usable = data_passed && (verdict.is_pass() || matches!(verdict, portia_nursery::NodeEvalVerdict::NeedsReview));
+    if usable && state.room_cursor + 1 < state.path_node_ids.len() {
         state.inherited_history.push(portia_nursery::procedural_sql::PublicRoomEvidence::Room {
             request: node.user_prompt.clone(),
             turns: state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect(),
@@ -616,7 +632,7 @@ pub fn step_playtest_session_with_options<'a>(
             )
         })?;
         let (mut next_drv, _, _) = open_rehydrated_driver_and_cycles(
-            &state.tree.world,
+            &state.tree,
             &pre_sqlite_path,
             &sqlite_path,
             next_node,

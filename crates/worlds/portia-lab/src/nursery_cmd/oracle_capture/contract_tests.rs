@@ -710,6 +710,34 @@ fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
     let [miss, _] = pair;
     let [_, observed] = other;
     assert_ne!(miss.world.seed_sql(), observed.world.seed_sql());
-    let error = build(&[miss, observed]).err().unwrap();
+    let impostors = [miss, observed];
+    assert!(super::calibration_world_count(&impostors).is_err(), "sealed bank inventory also rejects clones");
+    let error = build(&impostors).err().unwrap();
     assert!(error.to_string().contains("same physical SQL world"), "{error}");
+}
+
+#[test]
+fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question() {
+    use portia_nursery::procedural_sql::{tree::calibration_observation_pair, EvidenceTurn, InteractionChannel, ObservedTurnStep};
+    let [tree, _] = calibration_observation_pair(
+        InteractionChannel::HumanColleague, 77, 0, std::num::NonZeroU16::new(10).unwrap(),
+    ).unwrap();
+    let node = tree.nodes.iter().find(|n| n.parent_node_id().is_none()
+        && n.scenario.as_ref().is_some_and(|s| s.observation_fork.is_some())).unwrap();
+    let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+    let mut prior = Vec::new();
+    for step in &node.reference_steps {
+        if step.mode == Mode::Ask {
+            let admits = |turns: &[EvidenceTurn], question| super::procedural::teacher_has_evidence(
+                &tree.world, &driver, node, EpistemicRuleTag::R6AskAmbiguousCandidates, question, &[], turns).unwrap();
+            assert!(admits(&prior, &step.payload));
+            assert!(!admits(&prior, "What is the invoice currency?"));
+            prior.last_mut().unwrap().observation = None;
+            assert!(!admits(&prior, &step.payload), "teacher SQL alone cannot certify the returned value");
+            return;
+        }
+        let (_, wire) = execute_verified_driver_step(&mut driver, step.mode, &step.payload, None).unwrap();
+        prior.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(step.mode, &step.payload), &wire));
+    }
+    panic!("the incomplete, miss-free dispatch arm must seek clarification");
 }

@@ -1,3 +1,4 @@
+pub(crate) mod remittance;
 use super::*;
 use crate::procedural_sql::schema::causal::domains::billing::names;
 

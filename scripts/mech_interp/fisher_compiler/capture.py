@@ -331,8 +331,45 @@ _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 def require_compilable_capture(meta):
     verify_calibration_worlds(meta)
-    if meta.get("status") == "diagnostic_activations":
-        raise ValueError("diagnostic_activations have partial rule coverage and cannot compile a production cartridge")
+    scope = meta.get("capture_scope") or {}
+    if meta.get("status") == "diagnostic_activations" or scope.get("reasons"):
+        reasons = "; ".join(scope.get("reasons") or ["partial calibration coverage"])
+        raise ValueError(f"diagnostic_activations cannot compile a production cartridge: {reasons}")
+
+
+def _router_token_modes(root):
+    table = root.get("router_mode_first_tokens")
+    modes = {}
+    for key, value in table.obj().items():
+        if not key.isascii() or not key.isdecimal() or str(int(key)) != key or int(key) > 2**32 - 1:
+            table.fail("expected decimal uint32 vocabulary token keys")
+        modes[int(key)] = table.get(key).one_of(MODE_FIRST_BPE_NAME)
+    if set(modes.values()) != set(MODE_FIRST_BPE_NAME):
+        table.fail("router vocabulary must cover every mode")
+    return modes
+
+
+def _observed_disagreement(decision, token_modes, obligation_mode):
+    expected = decision.get("expected_mode").one_of(MODE_FIRST_BPE_NAME)
+    if obligation_mode is not None and expected != obligation_mode:
+        decision.fail("expected_mode disagrees with its OrientTrunk obligation")
+    ranked = [item.uint(2**32 - 1) for item in decision.get("raw_top_token_ids").items()]
+    choice = decision.get("observed_choice")
+    model_mode = token_modes.get(ranked[0]) if ranked else None
+    if not ranked:
+        physical_choice = {"kind": "missing_ranking"}
+        agrees = None
+    elif model_mode is None:
+        physical_choice = {"kind": "other_token", "value": ranked[0]}
+        agrees = False
+    else:
+        physical_choice = {"kind": "mode", "value": model_mode}
+        agrees = model_mode == expected
+    if choice.obj() != physical_choice or (ranked and model_mode is None and type(choice.obj().get("value")) is not int):
+        choice.fail("typed choice differs from the unmasked vocabulary ranking")
+    if decision.get("model_mode").optional_text() != model_mode or decision.get("model_agrees").value is not agrees:
+        decision.fail("stored model mode or agreement differs from the unmasked ranking")
+    return agrees is False
 
 
 @dataclass(frozen=True)
@@ -379,6 +416,9 @@ class OracleFitPolicy:
         }
         if not positives:
             raise ValueError("Oracle fit policy requires OrientTrunk obligations")
+        token_modes = _router_token_modes(root)
+        expected_modes = {ob["obligation_id"]: ob.get("expected_mode")
+                          for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"}
         supports = {rule: (set(), set(), set()) for rule in positives}
         accounted = {rule: set() for rule in positives}
         raw_worlds, trajectory_worlds = {}, {}
@@ -401,8 +441,7 @@ class OracleFitPolicy:
             warranted = decision.get("warranted").boolean()
             if not warranted:
                 unwarranted.add(row)
-            agrees = decision.get("model_agrees")
-            disagrees = agrees.value is not None and not agrees.boolean()
+            disagrees = _observed_disagreement(decision, token_modes, expected_modes.get(rule))
             in_fit = fit_worlds is None or world in fit_worlds
             exclude = in_fit and self.exclude_warranted_disagreements and warranted and disagrees
             if exclude:

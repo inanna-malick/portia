@@ -18,12 +18,14 @@ pub use rubric::{
     ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
 };
+#[cfg(test)]
+mod archived_test_rooms;
 mod grading;
 mod trace;
 mod cluster_evidence;
 mod verdict;
-pub use grading::evaluate_node_submission;
-pub use grading::ask::{assess_causal_ask, CausalAskAssessment};
+pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry};
+pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, CausalAskAssessment};
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
 pub use cluster_evidence::CandidateCluster;
