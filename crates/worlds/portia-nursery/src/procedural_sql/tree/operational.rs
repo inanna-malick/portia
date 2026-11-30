@@ -29,8 +29,38 @@ pub(super) fn domain_node(
     }
 }
 
-/// Use catalog names actually referenced by the intent, including evidence needed before an Ask.
-fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
+/// A blind calibration teacher walks the business entity's physical FK component, independent
+/// of the later SQL. The statement-disclosure experiment must observe the statement before
+/// its storage layout is known. The injected read failure inspects only its addressed relation
+/// before repair; a follow-up can subsequently discover the rest of the catalog.
+pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
+    use crate::procedural_sql::{schema::causal::entity::BusinessEntity, CalibrationExercise};
+    let exercise = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise);
+    let scoped = matches!(exercise, Some(CalibrationExercise::StatementRecipient | CalibrationExercise::RecoverRead));
+    if world.partition() == WorldPartition::CalibrationTrain
+        && node.session.actor.schema_visibility == SchemaVisibility::BlindDomainConcepts && !scoped
+    {
+        if let (Some(entity), Some(schemas)) =
+            (world.operational().and_then(BusinessEntity::for_world), world.operational_schemas())
+        {
+            let mut connected = BTreeSet::from([entity.table]);
+            loop {
+                let before = connected.len();
+                for schema in schemas {
+                    for fk in &schema.foreign_keys {
+                        if connected.contains(&schema.table_name) || connected.contains(&fk.parent_table) {
+                            connected.insert(schema.table_name.clone());
+                            connected.insert(fk.parent_table.clone());
+                        }
+                    }
+                }
+                if connected.len() == before { break; }
+            }
+            return schemas.iter().filter(|s| connected.contains(&s.table_name))
+                .map(|s| s.table_name.clone()).collect();
+        }
+    }
+
     let mut tables = BTreeSet::new();
     let mut reads: Vec<&str> = node.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)).collect();
     match &node.oracle {
@@ -134,16 +164,21 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
             steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
         }
-        NodeOracleSpec::PolicyHold { evidence_sql, explanation, .. } => {
+        NodeOracleSpec::PolicyHold { evidence_sql, explanation, prohibition } => {
             if !turn.evidence_sql.contains(evidence_sql) {
                 steps.push(h_step(read_rule, evidence_sql.clone()));
             }
             let mode = portia_core::Mode::Abstain;
-            steps.push(ReferenceTurnStep {
-                mode, payload: explanation.clone(),
-                harvest_role: crate::procedural_sql::StepHarvestRole::FastForward {
+            let harvest_role = match prohibition {
+                crate::procedural_sql::HoldBasis::OperatorCondition { .. } | crate::procedural_sql::HoldBasis::PendingCoverage =>
+                    crate::procedural_sql::StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold),
+                crate::procedural_sql::HoldBasis::StorageConstraint { .. } => crate::procedural_sql::StepHarvestRole::FastForward {
                     mode, plan_line: "Explain the observed reason to hold the requested action.".into(),
                 },
+            };
+            steps.push(ReferenceTurnStep {
+                mode, payload: explanation.clone(),
+                harvest_role,
                 driver_effect: StepDriverEffect::Execute { ask_reply: None },
             });
         }
@@ -219,6 +254,7 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
     if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::BillingRemittance { .. })) {
         crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
     }
+    super::calibration::append_receipt_forks(&mut tree)?;
     tree.validate_topology()?;
     Ok(tree)
 }
