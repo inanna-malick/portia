@@ -213,6 +213,14 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) episode_index: usize,
 }
 
+/// Teacher decision attached to one reference step of an actual calibration trajectory.
+#[derive(Clone, Copy)]
+pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
+    pub trajectory: &'a CaptureTrajectory,
+    pub reference_step: usize,
+    pub warranted: bool,
+}
+
 #[derive(Default)]
 pub(in crate::nursery_cmd) struct DecisionEvidence {
     pub(in crate::nursery_cmd) decisions: Vec<OracleDecision>,
@@ -223,14 +231,13 @@ pub(in crate::nursery_cmd) struct DecisionEvidence {
 impl DecisionEvidence {
     pub(in crate::nursery_cmd) fn record(
         &mut self,
-        trajectory: &CaptureTrajectory,
-        step: usize,
+        source: TeacherDecision<'_>,
         rule: EpistemicRuleTag,
         rows: std::ops::Range<usize>,
-        warranted: bool,
         presence: Option<ResultRowPresence>,
         capture: &mut CalibrationTurnCapture,
     ) {
+        let TeacherDecision { trajectory, reference_step: step, warranted } = source;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);

@@ -734,7 +734,7 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
     for step in &node.reference_steps {
         if step.mode == Mode::Ask {
             let admits = |turns: &[EvidenceTurn], question| super::procedural::teacher_has_evidence(
-                &tree.world, &tree.ancestors_of(node.node_id()).unwrap(), &driver, node, EpistemicRuleTag::R6AskAmbiguousCandidates, question, &[], turns).unwrap();
+                &tree, &driver, node, EpistemicRuleTag::R6AskAmbiguousCandidates, question, &[], turns).unwrap();
             assert!(admits(&prior, &step.payload));
             assert!(!admits(&prior, "What is the invoice currency?"));
             prior.last_mut().unwrap().observation = None;

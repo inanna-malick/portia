@@ -202,13 +202,8 @@ impl ReplayWorker<'_> {
             return Ok(None);
         };
         if story.arc != state.projection.arc()
-            || !story
-                .observation_fork
-                .is_some_and(|fork| fork.target_sql_step == original.target_sql_step)
-            || !node
-                .reference_steps
-                .get(original.target_sql_step)
-                .is_some_and(|step| step.payload == original.sql)
+            || story.observation_fork.is_none_or(|fork| fork.target_sql_step != original.target_sql_step)
+            || node.reference_steps.get(original.target_sql_step).is_none_or(|step| step.payload != original.sql)
         {
             return Ok(None);
         }
@@ -340,7 +335,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             }
             Ok(Some([left, right]))
         };
-        if let Some((minimal, result)) = shrink_isobar_pair(
+        if let Some(result) = shrink_isobar_pair(
             original,
             replay,
             |[a, b]| {
@@ -357,7 +352,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             },
             |a| a.original_failure_reproduced,
         )? {
-            if minimal == original {
+            if result.worlds == original {
                 continue;
             }
             pair.shrunk = Some(ShrunkPairWitness {

@@ -2,7 +2,7 @@
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
 use super::harvester::{
-    evidence::world_fold, execute_verified_driver_step, validate_calibration_payload,
+    evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
     OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
@@ -468,8 +468,7 @@ pub(super) fn harvest_single_procedural_node(
 }
 
 pub(super) fn teacher_has_evidence(
-    world: &ProceduralSqlWorld,
-    ancestors: &[&ScenarioBranchNode],
+    tree: &ScenarioBranchTree,
     driver: &LiveSqlSessionDriver,
     target: &ScenarioBranchNode,
     rule: EpistemicRuleTag,
@@ -479,6 +478,7 @@ pub(super) fn teacher_has_evidence(
 ) -> Result<bool> {
     use portia_core::{PriorReadState, ResultRowPresence, WriteConfirmState};
     use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
+    let world = &tree.world;
     match rule {
         EpistemicRuleTag::R3aReadAfterPragma => {
             let queries = std::iter::once(payload).chain(target.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)));
@@ -518,7 +518,7 @@ pub(super) fn teacher_has_evidence(
         EpistemicRuleTag::R6AskAmbiguousCandidates => {
             if target.scenario.is_some() {
                 let assessed = portia_nursery::procedural_sql::assess_causal_ask_with_ancestry(
-                    world, driver.backend(), target, inherited, earlier, payload, ancestors);
+                    world, driver.backend(), target, inherited, earlier, payload, &tree.ancestors_of(target.node_id())?);
                 Ok(matches!(assessed, CausalAskAssessment::Required | CausalAskAssessment::Confirmed { .. }))
             } else {
                 Ok(driver.session_last_read_rows().len() > 1)
@@ -601,9 +601,9 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
-                let warranted = teacher_has_evidence(&tree.world, ancestors, &driver, target, *rule, &step.payload, &inherited, &observed)?;
+                let warranted = teacher_has_evidence(tree, &driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let turn = harvester
-                    .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
+                    .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision { trajectory: &trajectory, reference_step: step_index, warranted }))
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",
@@ -667,7 +667,7 @@ mod teacher_evidence_tests {
             let index = node.reference_steps.iter().position(|s| s.harvest_role == StepHarvestRole::Harvest(rule)).unwrap();
             let prior = &replay.observed_steps[..index];
             let warranted = |turns: &[EvidenceTurn]| teacher_has_evidence(
-                &tree.world, &tree.ancestors_of(node.node_id()).unwrap(), &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
+                &tree, &driver, node, rule, &node.reference_steps[index].payload, &[], turns,
             ).unwrap();
             assert!(warranted(prior), "{rule}");
             assert!(!warranted(&prior[..prior.len() - 1]), "{rule} missing preceding receipt");

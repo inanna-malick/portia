@@ -2,7 +2,7 @@
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
 pub(in crate::nursery_cmd) mod evidence;
-use evidence::{CaptureTrajectory, DecisionEvidence};
+use evidence::{DecisionEvidence, TeacherDecision};
 use portia_core::EpistemicRuleTag;
 #[cfg(test)]
 pub use portia_runtime::validate_alternating_chatml_roles;
@@ -395,7 +395,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         history: &[CalibrationHistoryEntry],
         rule: EpistemicRuleTag,
         payload_body: &str,
-        source: Option<(&CaptureTrajectory, usize, bool)>,
+        source: Option<TeacherDecision<'_>>,
     ) -> Result<CalibrationHistoryEntry> {
         let oracle_mode = rule.expected_mode();
         let validated_payload = validate_calibration_payload(oracle_mode, payload_body)?;
@@ -409,7 +409,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let has_prior_tool_obs = history
             .iter()
             .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
-        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|(trajectory, _, _)| trajectory.operational);
+        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|source| source.trajectory.operational);
         let plan_mode = if self.wire_style.is_post_think() && classic_cold {
             CalibrationPlanMode::TeacherForced {
                 plan_line: "\n".to_string(),
@@ -453,17 +453,17 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             &format!("{rule}/router_decision"),
         )?;
         let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture| {
-            if let Some((trajectory, step, warranted)) = source {
+            if let Some(source) = source {
                 let presence = match validated_payload {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(trajectory, step, rule, rows, warranted, presence, &mut turn);
+                harvester.evidence.record(source, rule, rows, presence, &mut turn);
             }
             turn.into_history_entry()
         };
-        if source.is_some_and(|(_, _, warranted)| !warranted) {
+        if source.is_some_and(|source| !source.warranted) {
             // Preserve the observed router row and history without supervising the premature action.
             return Ok(finish(self, turn_cap));
         }

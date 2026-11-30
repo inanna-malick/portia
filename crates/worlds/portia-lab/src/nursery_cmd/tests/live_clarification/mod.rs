@@ -459,7 +459,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     *requires_clarification_ask = true;
     cl_room.ask_reply = Some("Use the first matching buyer.".into());
     let mut cl_drv = cl_tree.world.open_session_driver(false, false, &[]).unwrap();
-    let cold_clar = RoomClarification::new(&cl_tree, &cl_room, cl_drv.backend(), &[]).unwrap();
+    let cold_clar = RoomClarification::new(cl_tree, &cl_room, cl_drv.backend(), &[]).unwrap();
     assert!(matches!(
         cold_clar.reply(&cl_room),
         ClarifyDecision::NudgePrematureAsk(_)
@@ -497,7 +497,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         )],
     }];
     let warm_clar =
-        RoomClarification::new(&cl_tree, &cl_room, cl_drv.backend(), &ancestor_history)
+        RoomClarification::new(cl_tree, &cl_room, cl_drv.backend(), &ancestor_history)
             .unwrap();
     assert_eq!(
         warm_clar.reply(&cl_room),
@@ -532,7 +532,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     )
     .unwrap();
     let ro_clar = RoomClarification::new(
-        &cl_tree,
+        cl_tree,
         non_cluster_room,
         &ro_db,
         &ancestor_history,

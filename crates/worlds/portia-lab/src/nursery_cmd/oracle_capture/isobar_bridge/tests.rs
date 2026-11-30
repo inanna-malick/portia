@@ -124,7 +124,7 @@ fn exercise(tokenizer: &TokenizerHarness) {
         history.drain(1..6);
     }
     assert!(verify_observation_fork(
-        &tokenizer,
+        tokenizer,
         &partial[0],
         &partial[1],
         partial[0].len() - 1,
@@ -222,7 +222,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
         operational_rows: NonZeroU16::new(12).unwrap(),
     });
     let mut visited = Vec::new();
-    let (minimal, _) = shrink_isobar_pair(
+    let minimal = shrink_isobar_pair(
         arms,
         |candidates| -> anyhow::Result<_> {
             let count = candidates[0].operational_rows.get();
@@ -244,7 +244,7 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
     )
     .unwrap()
     .unwrap();
-    assert_eq!(minimal[0].operational_rows.get(), 9);
+    assert_eq!(minimal.worlds[0].operational_rows.get(), 9);
     assert_eq!(visited, [12, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 }
 

@@ -242,6 +242,7 @@ pub(in crate::nursery_cmd) fn verify_observation_fork(
 /// Reexecute both arms at every proposed coordinate, retain the original
 /// ordered warranted actions and require the same failure on at least one arm.
 struct ReplayedFork<R> {
+    worlds: [CausalWorldState; 2],
     fork: VerifiedObservationFork,
     recordings: [R; 2],
 }
@@ -251,9 +252,9 @@ fn shrink_isobar_pair<R, E>(
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<[R; 2]>, E>,
     mut verify: impl FnMut(&[R; 2]) -> Option<VerifiedObservationFork>,
     mut failure_reproduces: impl FnMut(&R) -> bool,
-) -> Result<Option<([CausalWorldState; 2], ReplayedFork<R>)>, E> {
+) -> Result<Option<ReplayedFork<R>>, E> {
     let mut original_warrants = None;
-    smallest_reproducing_causal_pair(arms, |candidate| {
+    let selected = smallest_reproducing_causal_pair(arms, |candidate| {
         let Some(recordings) = replay(candidate)? else {
             return Ok(None);
         };
@@ -265,8 +266,9 @@ fn shrink_isobar_pair<R, E>(
         {
             return Ok(None);
         }
-        Ok(Some(ReplayedFork { fork, recordings }))
-    })
+        Ok(Some((fork, recordings)))
+    })?;
+    Ok(selected.map(|(worlds, (fork, recordings))| ReplayedFork { worlds, fork, recordings }))
 }
 
 #[cfg(test)]

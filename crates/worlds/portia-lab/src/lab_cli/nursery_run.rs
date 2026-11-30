@@ -508,7 +508,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 model: model.clone(),
                 cartridge: cartridge.clone(),
                 worker_cmd: worker_cmd.clone(),
-                launch_options: launch_options.clone(),
+                launch_options: launch_options.as_ref().clone(),
                 seed: eval_seed,
                 channel,
                 scale_band,
