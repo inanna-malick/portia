@@ -25,8 +25,8 @@ pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::CohortRollup { .. } => audience::ddl(world),
         DbProjectionOp::Rollup { .. } => rollup::ddl(world),
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => workspace::ddl(world),
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by the selected physical domain")
         }
     }
 }
@@ -42,8 +42,8 @@ pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::Rollup { retry_fanout } => rollup::seed(world, retry_fanout),
         DbProjectionOp::Workspace { open_invoice } => workspace::seed(world, open_invoice),
         DbProjectionOp::WorkspaceDirectory { .. } => workspace::seed(world, false),
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by the selected physical domain")
         }
     }
 }
@@ -55,8 +55,8 @@ pub(crate) fn domain_slug(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::CohortRollup { .. } => audience::names(world).window[0],
         DbProjectionOp::Rollup { .. } => rollup::names(world).group[0],
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => workspace::names(world).account[0],
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by the selected physical domain")
         }
     };
     let (base, _) = dimensions(world);

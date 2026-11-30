@@ -229,3 +229,5 @@ pub fn key_sql_literals(key: &PrimaryKeyValue) -> Vec<String> {
         PrimaryKeyValue::Composite { k1, k2 } => vec![sql_str(k1), k2.to_string()],
     }
 }
+
+pub use causal::{ExternalTransferCase, ExternalTransferFixture};

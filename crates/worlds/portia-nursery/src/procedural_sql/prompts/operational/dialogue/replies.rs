@@ -3,6 +3,7 @@ use crate::procedural_sql::DispatchFrontier;
 
 pub(super) fn answer(model: &OperationalSqlWorld, beat: StoryBeat, l: ScenarioLanguage) -> String {
     match model.state.projection {
+        DbProjectionOp::Transfer { .. } => unreachable!("the fixed external suite preserves the authored operator"),
         DbProjectionOp::Dispatch {
             frontier: DispatchFrontier::IngestLagging,
             observed_miss: false,

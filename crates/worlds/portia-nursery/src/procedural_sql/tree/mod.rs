@@ -15,7 +15,7 @@ pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel,
     BranchTreeConfig,
 };
@@ -138,7 +138,7 @@ impl ScenarioBranchNode {
             coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
             floor_relics: Vec::new(), turn_hazards: Vec::new(), opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            english_opening: None, subagent_brief_style: None, canonical_spec: Some(request.clone()),
+            english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()),
             user_prompt: request, prompt_contract: PromptContract::default(),
             colleague_interrupt: None, ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
             transition: NodeStateTransition { entering: entering.clone(), exiting: entering.clone() },
@@ -475,6 +475,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
         assert_eq!(peer.canonical_spec, human.canonical_spec);
         assert_eq!(peer.session.actor.language, ScenarioLanguage::English);
         assert_eq!(peer.session.actor.persona, PersonaCard::DirectEngineer);
+        assert_eq!(peer.subagent_brief_style, Some(SubagentBriefStyle::DirectDirective));
         assert!(peer.is_blind_schema());
         assert!(peer.session.actor.actor_traits.is_empty());
         assert_ne!(peer.user_prompt, human.user_prompt);
@@ -601,6 +602,14 @@ impl ScenarioBranchTree {
             .iter()
             .filter(|n| n.coord.parent_node_id == parent_id)
             .collect()
+    }
+
+    /// Registered branch from its root through the immediate parent. These private
+    /// scenario definitions let the verifier reconstruct the epoch of each public receipt.
+    pub fn ancestors_of(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
+        let mut lineage = self.lineage_to(node_id)?;
+        lineage.pop();
+        Ok(lineage)
     }
 
     pub fn lineage_to(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {

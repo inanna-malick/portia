@@ -19,6 +19,8 @@ pub struct BankTreeInventory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_dataset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<OperationalWorldPurpose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<ArcTemplate>,
@@ -82,6 +84,20 @@ impl NurseryScenarioBankJson {
 
     pub(super) fn inventory(&self) -> Result<BTreeMap<String, BankTreeInventory>> {
         ensure!(!self.trees.is_empty(), "scenario bank contains zero trees");
+        if self.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
+            use portia_nursery::procedural_sql::tree::build_transfer_eval_portfolio_for_channel;
+            use portia_nursery::{InteractionChannel, ScenarioBranchTree};
+            use std::sync::OnceLock;
+            static HUMAN: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
+            static IPC: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
+            let expected = match self.channel {
+                InteractionChannel::HumanColleague => &HUMAN,
+                InteractionChannel::SubagentIpc => &IPC,
+            }.get_or_init(|| build_transfer_eval_portfolio_for_channel(self.channel, 0));
+            ensure!(self.partition == WorldPartition::HeldOutEval && self.seed == 0 && self.rewriter_model.is_none()
+                && self.canonical_intents_by_tree.is_empty() && self.surface.is_none_or(|s| s == Default::default())
+                && &self.trees == expected, "external transfer bank must reproduce every pinned dataset, case and authored room");
+        }
         let mut inventory = BTreeMap::new();
         let mut episode_indices = BTreeSet::new();
         for tree in &self.trees {
@@ -131,6 +147,7 @@ impl NurseryScenarioBankJson {
                                 .classic()
                                 .map(|classic| classic.spec.domain_index),
                             world_seed: tree.world.operational().map(|w| w.seed),
+                            transfer_dataset: tree.world.operational().and_then(|w| w.transfer_dataset()).map(|d| d.slug().to_owned()),
                             purpose: tree.world.operational().map(|w| w.purpose),
                             family: tree.world.operational().map(|w| w.story_arc()),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),

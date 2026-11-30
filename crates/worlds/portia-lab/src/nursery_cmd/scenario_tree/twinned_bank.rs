@@ -318,7 +318,15 @@ mod tests {
                 .all(|n| n.session.actor.language == ScenarioLanguage::French)));
         let selected = &variant.trees[0];
         assert!(NurseryActFilter::Development.matches_tree(selected));
-        assert!(!NurseryActFilter::ThreeAct.matches_tree(selected));
+        assert!([
+            NurseryActFilter::ThreeAct,
+            NurseryActFilter::Early,
+            NurseryActFilter::Main,
+            NurseryActFilter::XHard,
+            NurseryActFilter::Controls
+        ]
+        .into_iter()
+        .all(|act| !act.matches_tree(selected)));
         let episode = selected.episode_index.to_string();
         run(&[
             "--load-bank-json",

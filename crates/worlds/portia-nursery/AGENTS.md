@@ -28,6 +28,8 @@ Billing's `schema/causal/domains/billing/remittance.rs` preserves every allocati
 
 The `schema/causal/domains/` modules define partition-specific physical relations, clocks and seed values. Their `tasks/causal/domains/` counterparts lower those same names and values into live read, clarification and governed-write scenarios.
 
+The sealed external transfer corpus uses the existing operational SQLite storage, three-beat node builder, live driver and counterfactual grader. `schema/causal/transfer.rs` pins the independent Chinook and Sakila source manifests in serialized worlds. `fixtures/transfer/` contains the upstream-derived slices, licenses and reproducible importer. `tasks/causal/transfer.rs` supplies the catalog, duration and governed edit commissions; `tree/portfolio.rs` emits the same 36 English rooms on two source databases regardless of campaign seed. This purpose is reserved for held-out evaluation.
+
 Carrier shift and receiving-ledger histories lower in `schema/causal/tracers/`; `certificate.rs` recomputes coverage or stock-conservation bounds against SQLite and compares serialized database images for both endpoint histories. Their three-turn tasks, read obligations, operator replies, and mutations live in `tasks/causal/tracers/`.
 
 SQL scenario sampling, calibration and shadow-database grading live in `src/procedural_sql/`. The same tree is consumed by bank export, live evaluation and compiler capture. Category generation lives in [portia-worlds-extra](../portia-worlds-extra/AGENTS.md).

@@ -44,8 +44,8 @@ pub(crate) fn node(
             workspace::node(world, open_invoice, beat, coord, session, entering)
         }
         DbProjectionOp::WorkspaceDirectory { .. } => workspace::node(world, false, beat, coord, session, entering),
-        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            unreachable!("handled by tracer domains")
+        DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by the selected physical domain")
         }
     }
 }

@@ -9,7 +9,7 @@ pub mod schema;
 pub mod tasks;
 pub mod tree;
 
-pub use schema::{ClassicSqlWorld, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
+pub use schema::{ExternalTransferCase, ExternalTransferFixture, ClassicSqlWorld, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
 pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, BoundWitness, CalibrationExercise, CausalTurn, ObservationFork, ObservationForkFamily, ReadObligation, ThresholdComparison, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
 
 use proptest::prelude::*;
@@ -67,7 +67,7 @@ pub use tree::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel,
     BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
     DEFAULT_CALIBRATION_V2_WORLD_COUNT,

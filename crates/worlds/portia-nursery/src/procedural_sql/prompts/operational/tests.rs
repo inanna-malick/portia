@@ -57,6 +57,7 @@ fn operational_node(world: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBran
     let session = SessionEnvelope::default();
     let entering = NodeWorldState::default();
     match world.operational().unwrap().state.projection {
+        DbProjectionOp::Transfer { .. } => unreachable!("fixed English transfer sources are outside the multilingual synthetic decks"),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
             causal::tracers::node(world, beat, coord, &session, &entering)
         }

@@ -3,12 +3,14 @@
 pub(crate) mod domains;
 pub(crate) mod controls;
 pub(crate) mod tracers;
+pub(crate) mod transfer;
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArcTemplate {
+    ExternalTransfer,
     DispatchWatermark,
     PalletReconciliation,
     BitemporalBilling,
@@ -22,6 +24,7 @@ pub enum ArcTemplate {
 impl ArcTemplate {
     pub const fn slug(self) -> &'static str {
         match self {
+            Self::ExternalTransfer => "external_transfer",
             Self::DispatchWatermark => "dispatch_watermark",
             Self::PalletReconciliation => "pallet_reconciliation",
             Self::BitemporalBilling => "bitemporal_billing",

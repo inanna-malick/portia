@@ -1,6 +1,8 @@
 //! Replayable choices behind the database projection of an operational world.
 
 pub(crate) mod domains;
+mod transfer;
+pub use transfer::{ExternalTransferCase, ExternalTransferFixture};
 
 use std::num::NonZeroU16;
 
@@ -31,6 +33,7 @@ pub enum RemittanceAllocation { PeerOnly, OneCustomerStatement, SeveralCustomerS
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbProjectionOp {
+    Transfer { fixture: ExternalTransferFixture, case: ExternalTransferCase },
     Dispatch { frontier: DispatchFrontier, observed_miss: bool },
     Receiving { evidence: ReceiptEvidence },
     Billing { retained_history: bool },
@@ -46,6 +49,7 @@ impl DbProjectionOp {
     /// A calibration intervention changes exactly one physical input in the same arc.
     pub fn differs_on_one_axis(self, other: Self) -> bool {
         match self {
+            Self::Transfer { .. } => false,
             Self::Dispatch { frontier, observed_miss } => matches!(other,
                 Self::Dispatch { frontier: f, observed_miss: m }
                     if (frontier != f) ^ (observed_miss != m)),
@@ -63,6 +67,7 @@ impl DbProjectionOp {
     /// Pin interventions to one member of each physical projection family for fold identification.
     pub(crate) const fn fold_baseline(self) -> Self {
         match self {
+            Self::Transfer { .. } => self,
             Self::Dispatch { .. } => Self::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
             Self::Receiving { .. } => Self::Receiving { evidence: ReceiptEvidence::LinkedMissing },
             Self::BillingRemittance { .. } => Self::BillingRemittance { allocation: RemittanceAllocation::PeerOnly },
@@ -77,6 +82,7 @@ impl DbProjectionOp {
 
     pub const fn arc(self) -> ArcTemplate {
         match self {
+            Self::Transfer { .. } => ArcTemplate::ExternalTransfer,
             Self::Dispatch { .. } => ArcTemplate::DispatchWatermark,
             Self::Receiving { .. } => ArcTemplate::PalletReconciliation,
             Self::Billing { .. } | Self::BillingRemittance { .. } => ArcTemplate::BitemporalBilling,
