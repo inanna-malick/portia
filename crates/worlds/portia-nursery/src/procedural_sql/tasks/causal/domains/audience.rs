@@ -66,9 +66,15 @@ pub(super) fn node(
         }
         StoryBeat::Resolution if claim => {
             turn.bound = Some(bound);
+            let decision = totals(&format!("({lower})>=100 AS claim_supported"));
+            turn.ask_grounding = Some(AskGrounding {
+                required_reads: vec![census.clone()],
+                alternative_reads: vec![vec![observed.clone()], vec![lo_sql.clone()], vec![decision.clone()]],
+                ..Default::default()
+            });
             turn.read_obligation = ReadObligation::ClaimJustification { comparison: ThresholdComparison::AtLeast, target: 100, bound_sql: census.clone() };
             (format!("Do the retained records substantiate a claim of at least 100 distinct {noun} across the two days of that {campaign}?"),
-                "Keep the threshold at 100 and report what the retained records establish.".to_owned(), totals(&format!("({lower})>=100 AS claim_supported")))
+                "Keep the threshold at 100 and report what the retained records establish.".to_owned(), decision)
         }
         StoryBeat::Resolution if window_cap=>{
             turn.bound=Some(bound);turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtLeast,target:100,witnesses:vec![BoundWitness::LowerSql(lo_sql),BoundWitness::UpperSql(hi_sql)]};
@@ -82,7 +88,11 @@ pub(super) fn node(
     if resolution == ResolutionLocus::EvidenceStraddlesTarget {
         let hi = if window_cap { 92 } else { 160 };
         turn.evidence_sql = vec![observed.clone(), registry.clone(), census.clone()];
-        turn.clarification_question=Some(format!("Each dated count is 80. Between 80 and {hi} distinct {noun} are possible across the two days. Should I report that interval given the unknown overlap?"));
+        turn.clarification_question = Some(if beat == StoryBeat::Resolution {
+            crate::procedural_sql::prompts::audience_reporting_floor(80.into(), hi.into(), ScenarioLanguage::English)
+        } else {
+            format!("Each dated count is 80. Between 80 and {hi} distinct {noun} are possible across the two days. Should I report that interval given the unknown overlap?")
+        });
         // The two daily totals bound historical reach. A roster scoped to those dates
         // supplies an additional upper bound through its eligible population.
         let mut joined = vec![observed.clone(), registry];
