@@ -13,8 +13,8 @@ fn physical_disturbances_are_independent_and_visible_to_the_live_driver() -> Res
         DbProjectionOp::BillingRemittance { allocation: RemittanceAllocation::OneCustomerStatement },
         DbProjectionOp::Cohort { unfinished_jobs: true },
         DbProjectionOp::CohortRollup { window_scoped_cap: false },
-        DbProjectionOp::Rollup { retry_fanout: true },
-        DbProjectionOp::Workspace { open_invoice: true },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
         DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::InAccountDirectory },
     ];
     for partition in [WorldPartition::CalibrationTrain, WorldPartition::HeldOutEval] {
@@ -81,8 +81,8 @@ fn physical_disturbances_preserve_reference_grades_and_calibration_branches() ->
         DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedMissing },
         DbProjectionOp::Billing { retained_history: true },
         DbProjectionOp::CohortRollup { window_scoped_cap: true },
-        DbProjectionOp::Rollup { retry_fanout: true },
-        DbProjectionOp::Workspace { open_invoice: false },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
     ] {
         let state = CausalWorldState { projection, disturbances: OperationalDisturbances::from_stratum(3),
             operational_rows: 160.try_into()? };
@@ -106,7 +106,7 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
     use portia_sql::SqlScalar;
     for partition in WorldPartition::ALL {
         let make = |disturbances| {
-            let state = CausalWorldState { projection: DbProjectionOp::Rollup { retry_fanout: true },
+            let state = CausalWorldState { projection: DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
                 operational_rows: 160.try_into()?, disturbances };
             ProceduralSqlWorld::try_from_causal(partition, 180, state)
         };
@@ -159,7 +159,7 @@ fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
         None => TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?,
     };
     let state = CausalWorldState {
-        projection: DbProjectionOp::Rollup { retry_fanout: true },
+        projection: DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
         operational_rows: 160.try_into()?,
         disturbances: OperationalDisturbances::from_stratum(3),
     };
