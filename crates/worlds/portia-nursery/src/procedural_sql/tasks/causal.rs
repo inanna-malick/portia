@@ -242,6 +242,8 @@ pub enum ReadObligation {
     #[default]
     ExactRelation,
     SharpBound,
+    /// Whether every attendance consistent with the retained records satisfies the target.
+    ClaimJustification { comparison: ThresholdComparison, target: i64 },
     Threshold {
         comparison: ThresholdComparison,
         target: i64,

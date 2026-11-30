@@ -5,6 +5,9 @@ use crate::procedural_sql::*;
 
 pub(crate) fn node(world: &ProceduralSqlWorld, control: ScenarioControl, beat: StoryBeat,
     coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> ScenarioBranchNode {
+    if control == ScenarioControl::AudienceClaimSupport {
+        return super::domains::node(world, beat, coord, session, entering);
+    }
     let model = world.operational().expect("billing control requires an operational seed");
     let billing = names(model);
     if control == ScenarioControl::ContextSwitchHygiene {

@@ -212,7 +212,7 @@ fn apply_shift_handoff(
     // Date-role controls compare their deliberately precise or ambiguous middle request
     // with its literal source. Put any handoff for that turn at the end of the episode.
     use crate::procedural_sql::{OperationalWorldPurpose, ScenarioControl};
-    if matches!(model.purpose, OperationalWorldPurpose::Control(control) if control != ScenarioControl::ContextSwitchHygiene)
+    if matches!(model.purpose, OperationalWorldPurpose::Control(ScenarioControl::FlaggedSpecDefect | ScenarioControl::RedundantAsk | ScenarioControl::HumanIntentChoice))
         && placement == StoryBeat::Complication
     {
         placement = StoryBeat::Resolution;

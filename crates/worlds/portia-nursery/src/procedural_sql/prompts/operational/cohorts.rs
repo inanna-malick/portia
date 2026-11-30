@@ -1,5 +1,5 @@
 use super::*;
-use crate::procedural_sql::OperationalSqlWorld;
+use crate::procedural_sql::{OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl};
 
 pub(super) fn jobs(
     model: &OperationalSqlWorld,
@@ -102,13 +102,23 @@ pub(super) fn audience(
         }
         StoryBeat::Resolution => {
             anchors.push(SqlLiteralToken::int(100));
-            say!(l; "Can we claim that at least 100 distinct people took part over that period?",
-                "我们能说这段时间至少有100位不同的人参加了吗？", "¿Podemos afirmar que en ese período participaron al menos 100 personas distintas?",
-                "その期間に少なくとも100人が参加したと言えますか？ 同じ人は一度だけ数えます。",
-                "Можем ли мы утверждать, что за это время участвовало не менее 100 разных человек?",
-                "Können wir für diesen Zeitraum von mindestens 100 verschiedenen Teilnehmenden sprechen?",
-                "Peut-on affirmer qu’au moins 100 personnes différentes ont participé sur cette période ?",
-                "Bisakah kita menyatakan bahwa sedikitnya 100 orang berbeda ikut serta selama periode itu?")
+            if model.purpose == OperationalWorldPurpose::Control(ScenarioControl::AudienceClaimSupport) {
+                say!(l; "Do the retained records establish that at least 100 different people participated across the two days?",
+                    "现存记录能否证实，这两天共有至少100位不同的参与者？", "¿Los registros conservados demuestran que participaron al menos 100 personas distintas entre ambos días?",
+                    "残っている記録から、両日を合わせて少なくとも100人の異なる参加者がいたと確認できますか？",
+                    "Подтверждают ли сохранившиеся записи, что за два дня участвовало не менее 100 разных человек?",
+                    "Belegen die vorhandenen Aufzeichnungen, dass an den beiden Tagen insgesamt mindestens 100 verschiedene Personen teilnahmen?",
+                    "Les relevés conservés établissent-ils qu’au moins 100 personnes différentes ont participé sur les deux jours ?",
+                    "Apakah catatan yang tersimpan membuktikan bahwa sedikitnya 100 orang berbeda ikut serta selama dua hari itu?")
+            } else {
+                say!(l; "Did at least 100 different people participate across the two days?",
+                    "这两天共有至少100位不同的人参加吗？", "¿Participaron al menos 100 personas distintas entre los dos días?",
+                    "両日を合わせて少なくとも100人が参加しましたか？ 同じ人は一度だけ数えてください。",
+                    "Участвовало ли за два дня не менее 100 разных человек?",
+                    "Haben an den beiden Tagen insgesamt mindestens 100 verschiedene Personen teilgenommen?",
+                    "Au moins 100 personnes différentes ont-elles participé sur les deux jours ?",
+                    "Apakah sedikitnya 100 orang berbeda ikut serta selama dua hari itu?")
+            }
         }
     }
 }
@@ -134,10 +144,15 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc:
             Some(match beat {
                 StoryBeat::Opening if ipc => format!("For {campaign} {scope}, report distinct {noun} separately for October 30 and 31."),
                 StoryBeat::Complication if ipc => format!("Determine the combined reach in distinct {noun} over both days."),
+                StoryBeat::Resolution if model.purpose == OperationalWorldPurpose::Control(ScenarioControl::AudienceClaimSupport) => if ipc {
+                    format!("Determine whether the retained records substantiate a two-day reach of at least 100 distinct {noun} for that {campaign}.")
+                } else {
+                    format!("Do the records we kept establish that at least 100 different {noun} took part in that {campaign} across both days?")
+                },
                 StoryBeat::Resolution if ipc => format!("Assess whether the two-day {campaign} reached at least 100 distinct {noun}."),
                 StoryBeat::Opening => format!("Could I get the daily reach for {campaign} {scope}? Count distinct {noun} separately for October 30 and 31."),
                 StoryBeat::Complication => format!("Now take both days together. How many distinct {noun} did we reach, counting someone who came back just once?"),
-                StoryBeat::Resolution => format!("Would it be accurate to say that {campaign} reached at least 100 different {noun} over the two days?"),
+                StoryBeat::Resolution => format!("Over those two days, did at least 100 different {noun} take part in that {campaign}?"),
             })
         }
         _ => None,
