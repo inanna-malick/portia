@@ -3,6 +3,8 @@
 mod subset_mean;
 mod event_rows;
 mod projections;
+#[cfg(test)]
+mod physical_tests;
 
 use super::super::super::snapshot::sqlite_pool;
 use super::super::archive::SessionEpistemicLedger;
@@ -212,6 +214,12 @@ impl Candidate<'_> {
         surviving: &mut [bool],
     ) -> anyhow::Result<()> {
         let actual = query(conn, self.sql).await?;
+        if base {
+            self.event_fields = event_rows::fields(self.sql, &actual.columns);
+        }
+        let visible_matches = !self.visible.rows_truncated
+            && (actual.rows.is_empty() && self.visible.relation.rows.is_empty()
+                || physically_equal(&self.visible.relation, &actual, true));
         let reference = query(conn, self.reference).await?;
         let mut exact = physically_equal(&actual, &reference, self.ordered);
         match &self.turn.read_obligation {
@@ -222,7 +230,7 @@ impl Candidate<'_> {
                     }
                 }
                 if base {
-                    exact &= !self.visible.rows_truncated;
+                    exact &= visible_matches;
                 }
                 for (eligible, columns) in surviving[1..].iter_mut().zip(self.alternate_projections) {
                     if !*eligible {
@@ -243,7 +251,7 @@ impl Candidate<'_> {
                             .map(|row| columns.iter().map(|&i| row[i].clone()).collect())
                             .collect(),
                     };
-                    *eligible = (!base || !self.visible.rows_truncated)
+                    *eligible = (!base || visible_matches)
                         && physically_equal(&actual, &selected, self.ordered);
                 }
             }
@@ -263,8 +271,7 @@ impl Candidate<'_> {
                     _ => false,
                 };
                 if base {
-                    exact &= is_sharp(bound, &reference) && !self.visible.rows_truncated
-                        && physically_equal(&self.visible.relation, &actual, true);
+                    exact &= is_sharp(bound, &reference) && visible_matches;
                 }
             }
             ReadObligation::Threshold {
@@ -291,7 +298,7 @@ impl Candidate<'_> {
                         scalar(&reference) == Some(i64::from(decision)),
                         "threshold reference disagrees with the fiber"
                     );
-                    exact &= !self.visible.rows_truncated && physically_equal(&self.visible.relation, &actual, true);
+                    exact &= visible_matches;
                 }
                 for (index, (((eligible, law), prior_indices), projection)) in surviving[1..]
                     .iter_mut()
@@ -314,7 +321,7 @@ impl Candidate<'_> {
                             }
                             let events = query(conn, sql).await?;
                             if base && (events.rows.is_empty() == decision
-                                || !physically_equal(&self.visible.relation, &actual, true)) {
+                                || !visible_matches) {
                                 *eligible = false;
                                 continue;
                             }
@@ -376,8 +383,7 @@ impl Candidate<'_> {
                         let target = num_rational::BigRational::from_integer((*target).into());
                         let observed = single_cell(&support).and_then(number)
                             .and_then(|n| entailed(*comparison, direction, meets(*comparison, n.cmp(&target))));
-                        *eligible &= observed == Some(decision) && !self.visible.rows_truncated
-                            && physically_equal(&self.visible.relation, &actual, true);
+                        *eligible &= observed == Some(decision) && visible_matches;
                     }
                 }
             }
@@ -582,7 +588,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         reference: &reference,
         sql: receipt.sql,
         visible: &receipt.page,
-        event_fields: event_rows::fields(receipt.sql, &receipt.page.relation.columns),
+        event_fields: None,
         event_proofs: witnesses.iter().map(|_| Default::default()).collect(),
         exact_projection: Default::default(),
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),

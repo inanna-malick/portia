@@ -1,0 +1,267 @@
+//! Alternative answers exercise the normal SQLite driver, its journal, and the room grader.
+use crate::procedural_sql::schema::causal::tracers::Tracer;
+use crate::procedural_sql::{
+    evaluate_node_submission_with_ancestry, open_node_pre_state_backend, query_sqlite_relation,
+    replay_lineage_on_live_driver, tree::try_operational_tree, CausalWorldState, DbProjectionOp,
+    DispatchFrontier, InteractionChannel, NodeEvalVerdict, NodeOracleSpec, NodeSubmission,
+    ProceduralSqlWorld, ReceiptEvidence, ScenarioBranchTree, TraceSteps, WorldPartition,
+};
+use portia_core::Mode;
+
+fn tree(projection: DbProjectionOp) -> ScenarioBranchTree {
+    let world = ProceduralSqlWorld::try_from_causal(
+        WorldPartition::HeldOutEval,
+        72,
+        CausalWorldState {
+            projection,
+            disturbances: Default::default(),
+            operational_rows: 160u16.try_into().unwrap(),
+        },
+    )
+    .unwrap();
+    try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
+}
+
+fn reference(tree: &ScenarioBranchTree, room: usize) -> &str {
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &tree.nodes[room].oracle else {
+        panic!("expected a read room")
+    };
+    reference_sql.trim_end_matches(';')
+}
+
+fn grade(
+    tree: &ScenarioBranchTree,
+    room: usize,
+    preserve_ask: bool,
+    reads: &[&str],
+) -> NodeEvalVerdict {
+    let mut attempted = tree.clone();
+    let steps = &mut attempted.nodes[room].reference_steps;
+    let last = steps.iter().rposition(|s| s.mode == Mode::Read).unwrap();
+    let template = steps[last].clone();
+    let pos = if preserve_ask {
+        steps.remove(last);
+        last
+    } else {
+        steps.retain(|s| s.mode != Mode::Read && s.mode != Mode::Ask);
+        steps.iter().position(|s| s.mode == Mode::Result).unwrap()
+    };
+    steps.splice(
+        pos..pos,
+        reads.iter().map(|sql| {
+            let mut step = template.clone();
+            step.payload = sql.to_string();
+            step
+        }),
+    );
+    let db = open_node_pre_state_backend(&tree.world, &tree.nodes[room]).unwrap();
+    let visible = query_sqlite_relation(&db, reads.last().unwrap()).unwrap();
+    let selector = if visible.rows.is_empty() {
+        "empty"
+    } else {
+        "rows"
+    };
+    let result = steps
+        .iter_mut()
+        .find(|step| step.mode == Mode::Result)
+        .unwrap();
+    result.payload = format!(
+        "RETURN {selector}\nSummary: These are the verified figures for the requested scope."
+    );
+    let replay = replay_lineage_on_live_driver(&attempted, room).unwrap();
+    evaluate_node_submission_with_ancestry(
+        &tree.world,
+        &tree.nodes[room],
+        NodeSubmission::TurnTrace {
+            steps: TraceSteps::Recorded(&replay.observed_steps),
+            inherited_history: &replay.inherited_history,
+            pre_sqlite_path: None,
+            post_sqlite_path: None,
+        },
+        &tree.ancestors_of(room).unwrap(),
+    )
+}
+
+fn expect(tree: &ScenarioBranchTree, room: usize, keep_ask: bool, reads: &[&str], passes: bool) {
+    let verdict = grade(tree, room, keep_ask, reads);
+    assert_eq!(verdict.is_perfect(), passes, "{reads:?}: {verdict:?}");
+}
+
+fn dispatch_scope(t: &Tracer) -> String {
+    t.sql(&format!("FROM $events e JOIN $runs r ON e.$run=r.$run WHERE r.$site={} AND r.$shift=7 AND e.$source='$carrier' AND e.$kind='$miss' AND e.$valid_min>=0 AND e.$valid_min<360",t.tag))
+}
+
+#[test]
+fn two_misses_admit_an_existence_count_and_actual_event_rows() {
+    let mut tree = tree(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging,
+        observed_miss: true,
+    });
+    let t = Tracer::from_world(tree.world.operational().unwrap());
+    tree.nodes[1]
+        .scenario
+        .as_mut()
+        .unwrap()
+        .before_turn_sql
+        .push(t.sql(&format!(
+            "INSERT INTO $events VALUES ({},{},'$carrier','$miss',81,85);",
+            u32::from(t.rows) + 19,
+            t.rows
+        )));
+    let scope = dispatch_scope(&t);
+    let count = format!("SELECT COUNT(*) {scope}");
+    let db = open_node_pre_state_backend(&tree.world, &tree.nodes[1]).unwrap();
+    assert_eq!(
+        query_sqlite_relation(&db, &count).unwrap().rows,
+        vec![vec![portia_sql::SqlScalar::Int(2)]]
+    );
+    expect(&tree, 1, false, &[reference(&tree, 1)], true);
+    expect(&tree, 1, false, &[&count], true);
+    let rows = format!(
+        "SELECT {} {scope}",
+        t.sql("e.$event AS event_key,r.$run,e.$valid_min")
+    );
+    expect(&tree, 1, false, &[&rows], true);
+    let faked = format!(
+        "SELECT {},{} AS event_key,e.{} {scope}",
+        t.rows,
+        t.rows,
+        t.name("run")
+    );
+    expect(&tree, 1, false, &[&faked], false);
+    expect(&tree, 1, false, &[&format!("SELECT NULL {scope}")], false);
+    let all_sources = count.replace(&t.sql(" AND e.$source='$carrier'"), "");
+    expect(&tree, 1, false, &[&all_sources], false);
+}
+
+#[test]
+fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and_shift() {
+    let complete = tree(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::ShiftComplete,
+        observed_miss: false,
+    });
+    let t = Tracer::from_world(complete.world.operational().unwrap());
+    let count = format!("SELECT COUNT(*) {}", dispatch_scope(&t));
+    let frontier = t.sql(&format!("SELECT $through_min FROM $frontiers WHERE $site={} AND $shift=7 AND $source='$carrier' AND $certified=1",t.tag));
+    expect(&complete, 1, false, &[&count], false);
+    expect(&complete, 1, false, &[&frontier, &count], true);
+    let row = format!("SELECT e.{} {}", t.name("event"), dispatch_scope(&t));
+    expect(&complete, 1, false, &[&frontier, &row], true);
+    let peer_frontier = frontier.replace(&t.tag.to_string(), &t.peer().to_string());
+    expect(&complete, 1, false, &[&peer_frontier, &count], false);
+    let co_returned = format!(
+        "SELECT ({frontier}) AS through_min, ({count}) AS misses FROM {} WHERE {}={}",
+        t.name("sites"),
+        t.name("site"),
+        t.tag
+    );
+    expect(&complete, 1, false, &[&co_returned], true);
+    let partial = tree(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging,
+        observed_miss: false,
+    });
+    // This seed requests a bounded result once the operator narrows the scope.
+    if matches!(partial.nodes[1].oracle, NodeOracleSpec::ReadQuery { .. }) {
+        expect(&partial, 1, false, &[&frontier, &count], false);
+    } else {
+        let verdict = crate::procedural_sql::evaluate_node_submission(
+            &partial.world,
+            &partial.nodes[1],
+            NodeSubmission::SingleSql(&count),
+        );
+        assert!(!verdict.is_perfect(), "{verdict:?}");
+    }
+}
+
+#[test]
+fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
+    let missing = tree(DbProjectionOp::Receiving {
+        evidence: ReceiptEvidence::LinkedMissing,
+    });
+    let t = Tracer::from_world(missing.world.operational().unwrap());
+    let scope = t.sql(&format!(
+        "FROM $movements WHERE $order_id={} AND $bin={} AND $shift=7",
+        t.tag, t.tag
+    ));
+    let receipt = t.name("receipt");
+    let matched = format!(
+        "SELECT {} AS movement_key,{receipt},{} {scope} AND {receipt}={}",
+        t.name("movement"),
+        t.name("units"),
+        t.receipt_a()
+    );
+    let unlinked = format!("SELECT COUNT(*) {scope} AND {receipt} IS NULL");
+    expect(&missing, 1, false, &[&matched], false);
+    expect(&missing, 1, false, &[&unlinked, &matched], true);
+    let possible = format!(
+        "SELECT * {scope} AND ({receipt}={} OR {receipt} IS NULL)",
+        t.receipt_a()
+    );
+    expect(&missing, 1, false, &[&possible], true);
+    let wrong_receipt = possible.replace(&t.receipt_a().to_string(), &t.receipt_b().to_string());
+    expect(&missing, 1, false, &[&wrong_receipt], false);
+    let posted = tree(DbProjectionOp::Receiving {
+        evidence: ReceiptEvidence::LinkedPosted,
+    });
+    expect(&posted, 1, false, &[&matched], true);
+    let fake = format!(
+        "SELECT {} AS movement_key,{receipt},{} {scope} AND {receipt}={}",
+        t.movement(),
+        t.name("units"),
+        t.receipt_a()
+    );
+    expect(&posted, 1, false, &[&fake], false);
+}
+
+#[test]
+fn sharp_intervals_accept_swapped_columns_and_labelled_rows() {
+    let tree = tree(DbProjectionOp::CohortRollup {
+        window_scoped_cap: true,
+    });
+    let refq = reference(&tree, 1);
+    let bounds = format!("WITH bounds(lo,hi) AS ({refq})");
+    let reversed = format!("{bounds} SELECT hi AS upper,lo AS lower FROM bounds");
+    let long = format!("{bounds} SELECT 'upper' AS bound_type, hi AS value FROM bounds UNION ALL SELECT 'lower',lo FROM bounds");
+    expect(&tree, 1, true, &[&reversed], true);
+    expect(&tree, 1, true, &[&long], true);
+    expect(
+        &tree,
+        1,
+        true,
+        &[&format!(
+            "{bounds} SELECT hi AS lower, lo AS upper FROM bounds"
+        )],
+        false,
+    );
+    expect(
+        &tree,
+        1,
+        true,
+        &[&long.replace("'lower',lo", "'lower',hi")],
+        false,
+    );
+    expect(
+        &tree,
+        1,
+        true,
+        &[&format!("{bounds} SELECT lo,lo FROM bounds")],
+        false,
+    );
+}
+
+#[test]
+fn point_and_threshold_results_accept_one_stable_target_among_context_columns() {
+    let tree = tree(DbProjectionOp::Cohort {
+        unfinished_jobs: false,
+    });
+    for room in [1, 2] {
+        let refq = reference(&tree, room);
+        let with_count = refq.replacen("SELECT ", "SELECT COUNT(*) AS population, ", 1);
+        expect(&tree, room, true, &[&with_count], true);
+        let duplicated =
+            format!("WITH observed(v) AS ({refq}) SELECT v AS a, v AS b FROM observed");
+        expect(&tree, room, true, &[&duplicated], false);
+        let wrong = format!("WITH observed(v) AS ({refq}) SELECT v+30 AS spurious FROM observed");
+        expect(&tree, room, true, &[&wrong], false);
+    }
+}
