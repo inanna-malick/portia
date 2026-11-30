@@ -19,44 +19,104 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
     let (key, rows) = dimensions(w);
     let (account, plan, term, tariff, bill, customer, unit, prefix) = match w.partition {
         WorldPartition::CalibrationTrain => (
-            ["freight_shippers","shipper_no","consignor"], ["transport_classes","class_no","class_title"],
-            ["haul_contract_terms","service_from","service_until"], ["haul_tariffs","tariff_from","booked_on","cents_per_pallet"],
-            ["pickup_statements","statement_no","pickup_day","issued_on","pallets","haul_cents"], "shipper","pallet","Elm Freight"),
+            ["freight_shippers", "shipper_no", "consignor"],
+            ["transport_classes", "class_no", "class_title"],
+            ["haul_contract_terms", "service_from", "service_until"],
+            [
+                "haul_tariffs",
+                "tariff_from",
+                "booked_on",
+                "cents_per_pallet",
+            ],
+            [
+                "pickup_statements",
+                "statement_no",
+                "pickup_day",
+                "issued_on",
+                "pallets",
+                "haul_cents",
+            ],
+            "shipper",
+            "pallet",
+            "Elm Freight",
+        ),
         WorldPartition::HeldOutEval => (
-            ["hosting_subscribers","subscriber_key","tenant_name"], ["compute_plans","plan_key","plan_name"],
-            ["subscription_history","enrolled_from","enrolled_until"], ["meter_price_cards","price_from","entered_on","cents_per_block"],
-            ["usage_invoices","invoice_key","usage_day","billed_on","meter_blocks","invoiced_cents"], "subscriber","meter block","Kite Compute"),
+            ["hosting_subscribers", "subscriber_key", "tenant_name"],
+            ["compute_plans", "plan_key", "plan_name"],
+            ["subscription_history", "enrolled_from", "enrolled_until"],
+            [
+                "meter_price_cards",
+                "price_from",
+                "entered_on",
+                "cents_per_block",
+            ],
+            [
+                "usage_invoices",
+                "invoice_key",
+                "usage_day",
+                "billed_on",
+                "meter_blocks",
+                "invoiced_cents",
+            ],
+            "subscriber",
+            "meter block",
+            "Kite Compute",
+        ),
     };
-    Billing { account,plan,term,tariff,bill,customer,unit,focal:format!("{prefix} {}", w.seed),key,rows:(rows-4).max(1),original: 140 + (w.seed % 73) as i64 }
+    Billing {
+        account,
+        plan,
+        term,
+        tariff,
+        bill,
+        customer,
+        unit,
+        focal: format!("{prefix} {}", w.seed),
+        key,
+        rows: (rows - 4).max(1),
+        original: 140 + (w.seed % 73) as i64,
+    }
 }
 
 pub(super) fn ddl(w: &OperationalSqlWorld) -> String {
     let b = names(w);
-    let [a,aid,label] = b.account; let [p,pid,tier] = b.plan;
-    let [h,from,to] = b.term; let [r,valid,entered,cost] = b.tariff;
-    let [i,iid,day,issue,qty,charged] = b.bill;
+    let [a, aid, label] = b.account;
+    let [p, pid, tier] = b.plan;
+    let [h, from, to] = b.term;
+    let [r, valid, entered, cost] = b.tariff;
+    let [i, iid, day, issue, qty, charged] = b.bill;
     format!("CREATE TABLE {a} ({aid} INTEGER PRIMARY KEY,{label} TEXT NOT NULL UNIQUE);
 CREATE TABLE {p} ({pid} INTEGER PRIMARY KEY,{tier} TEXT NOT NULL UNIQUE);
-CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}, {pid} INTEGER NOT NULL REFERENCES {p}, {from} TEXT NOT NULL, {to} TEXT, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
-CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p},{valid} TEXT NOT NULL,{entered} TEXT NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
-CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a},{day} TEXT NOT NULL,{issue} TEXT NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
+CREATE TABLE {h} ({aid} INTEGER NOT NULL REFERENCES {a}({aid}), {pid} INTEGER NOT NULL REFERENCES {p}({pid}), {from} TEXT NOT NULL, {to} TEXT, PRIMARY KEY ({aid},{from}),CHECK ({to} IS NULL OR {to}>{from}));
+CREATE TABLE {r} ({pid} INTEGER NOT NULL REFERENCES {p}({pid}),{valid} TEXT NOT NULL,{entered} TEXT NOT NULL,{cost} INTEGER NOT NULL CHECK({cost}>=0),PRIMARY KEY({pid},{valid},{entered}));
+CREATE TABLE {i} ({iid} INTEGER PRIMARY KEY,{aid} INTEGER NOT NULL REFERENCES {a}({aid}),{day} TEXT NOT NULL,{issue} TEXT NOT NULL,{qty} INTEGER NOT NULL CHECK({qty}>0),{charged} INTEGER NOT NULL CHECK({charged}>=0));")
 }
 
 pub(super) fn seed(w: &OperationalSqlWorld, history: bool) -> String {
-    project(w,history,0)
+    project(w, history, 0)
 }
 
 /// The Saturday tariff is recorded in both histories; an overwritten membership hides its tier.
-pub(super) fn project(w:&OperationalSqlWorld, history:bool, saturday_tier:i64) -> String {
+pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64) -> String {
     let b = names(w);
-    let [a,_,_] = b.account; let [p,_,_] = b.plan; let [h,_,_] = b.term;
-    let [r,_,_,_] = b.tariff; let [i,_,_,_,_,_] = b.bill;
-    let k=b.key; let n=b.rows; let focal=b.focal; let price=b.original;
+    let [a, _, _] = b.account;
+    let [p, _, _] = b.plan;
+    let [h, _, _] = b.term;
+    let [r, _, _, _] = b.tariff;
+    let [i, _, _, _, _, _] = b.bill;
+    let k = b.key;
+    let n = b.rows;
+    let focal = b.focal;
+    let price = b.original;
     let (old_tier, new_tier) = match w.partition {
-        WorldPartition::CalibrationTrain => ("Depot pickup","Long haul"),
-        WorldPartition::HeldOutEval => ("Reserved compute","Burst compute"),
+        WorldPartition::CalibrationTrain => ("Depot pickup", "Long haul"),
+        WorldPartition::HeldOutEval => ("Reserved compute", "Burst compute"),
     };
-    let retained = if history { format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');") } else { String::new() };
+    let retained = if history {
+        format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');")
+    } else {
+        String::new()
+    };
     // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
     format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
 INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
