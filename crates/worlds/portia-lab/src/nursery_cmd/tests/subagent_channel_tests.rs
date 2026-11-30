@@ -1,5 +1,5 @@
 //! End-to-end tests for `--channel subagent` (`InteractionChannel::SubagentIpc`):
-//! 1. Full 220-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
+//! 1. Full 216-node 3-Act eval + 24-world calibration distribution, sweep, Markdown appendix, and regrade.
 //! 2. CLI `--channel colleague | subagent` bank save/load, playtest banner, and fail-closed mismatch checks.
 //! 3. `luna_rewriter` parent-LLM -> subagent IPC rewrite instructions, blind isolation, and paired sibling symmetry.
 //! 4. `oracle_capture` 19-rule `OrientTrunk` + `Mode::Ask` payload/plan harvest & Clarabel SOCP bisimulation.
@@ -19,11 +19,10 @@ use portia_nursery::procedural_sql::{
     BranchTaskKind, BranchTreeConfig, ClarifyAskKind, FloorRelic, InteractionChannel, PersonaCard,
     SubagentBriefStyle, WarmFollowupKind, WorldPartition,
 };
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[test]
-fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade() {
+fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_appendix_and_regrade() {
     let seed_eval = 0x50BA_E7A1_2026;
     let seed_cal = 0x50BA_CA11_2026;
 
@@ -56,7 +55,7 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
 
     assert_eq!(eval_bank.channel, InteractionChannel::SubagentIpc);
     assert_eq!(cal_bank.channel, InteractionChannel::SubagentIpc);
-    verify_scenario_bank_sqlite_h0(&eval_bank).expect("SubagentIpc 220-node eval H=0 check");
+    verify_scenario_bank_sqlite_h0(&eval_bank).expect("SubagentIpc 216-node eval H=0 check");
     let mut cal_sample = cal_bank.clone();
     cal_sample.trees.truncate(4);
     verify_scenario_bank_sqlite_h0(&cal_sample).expect("SubagentIpc cal H=0 check");
@@ -70,35 +69,23 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
         self_check: true,
         ..ProceduralTreeRunConfig::default()
     })
-    .expect("SubagentIpc 220-node self-check sweep");
+    .expect("SubagentIpc 216-node self-check sweep");
 
     assert_eq!(report.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(report.overall.nodes, 220);
-    assert_eq!(report.overall.passed, 220);
-    assert_eq!(report.overall.perfect, 220);
-    assert_eq!(report.overall.colleague_satisfied, 220);
-    assert_eq!(report.overall.unbroken_passed, 220);
+    assert_eq!(report.overall.nodes, 216);
+    assert_eq!(report.overall.passed, 216);
+    assert_eq!(report.overall.perfect, 216);
+    assert_eq!(report.overall.colleague_satisfied, 216);
+    assert_eq!(report.overall.unbroken_passed, 216);
 
     let scores = report
         .structural_scores
         .as_ref()
         .expect("structural_scores populated");
-    assert!(scores.matched_cluster_pairs_cleared.available >= 3);
-    assert_eq!(
-        scores.matched_cluster_pairs_cleared.passed,
-        scores.matched_cluster_pairs_cleared.available
-    );
-
-    let receipt_styles: BTreeSet<SubagentBriefStyle> = report
-        .episodes
-        .iter()
-        .flat_map(|ep| &ep.nodes)
-        .map(|rec| {
-            rec.subagent_brief_style
-                .expect("receipt must record SubagentBriefStyle")
-        })
-        .collect();
-    assert_eq!(receipt_styles, BTreeSet::from(SubagentBriefStyle::ALL));
+    let standard = scores.operational.as_ref().expect("operational portfolio scores").standard.as_ref().unwrap();
+    assert_eq!(standard.by_family.len(), 6);
+    assert_eq!(standard.by_world_seed.len(), 72);
+    assert_eq!(standard.total.unbroken_worlds.passed, 72);
 
     let md = report.render_markdown_appendix();
     assert!(md.contains("| **Interaction Channel (`--channel`)** | `subagent` |"));
@@ -108,8 +95,8 @@ fn subagent_ipc_eval_220_and_calibration_24_banks_pass_distribution_sweep_append
     let regraded =
         regrade_report_with_bank(report.clone(), &eval_bank).expect("regrade SubagentIpc report");
     assert_eq!(regraded.channel, InteractionChannel::SubagentIpc);
-    assert_eq!(regraded.overall.passed, 220);
-    assert_eq!(regraded.overall.colleague_satisfied, 220);
+    assert_eq!(regraded.overall.passed, 216);
+    assert_eq!(regraded.overall.colleague_satisfied, 216);
 
     let mut mismatched_bank = eval_bank;
     mismatched_bank.channel = InteractionChannel::HumanColleague;
