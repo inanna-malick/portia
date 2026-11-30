@@ -3,7 +3,7 @@
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
-use portia_nursery::procedural_sql::{CausalWorldState, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
+use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -86,6 +86,13 @@ impl CaptureTrajectory {
                 Some(state),
                 CalibrationTrajectoryVariant::CanonicalPrimary,
             ) => {
+                let valid_projection = match nominated.family {
+                    ObservationForkFamily::DispatchObservedMiss => matches!(state.projection, DbProjectionOp::Dispatch {
+                        frontier: portia_nursery::procedural_sql::DispatchFrontier::IngestLagging, .. }),
+                    ObservationForkFamily::SchemaDisclosure => matches!(state.projection, DbProjectionOp::WorkspaceDirectory { .. }),
+                    ObservationForkFamily::CandidateCardinality => matches!(state.projection, DbProjectionOp::BillingRemittance { .. }),
+                };
+                anyhow::ensure!(valid_projection, "nominated observation family does not match the physical database projection");
                 let step = nominated.target_sql_step;
                 anyhow::ensure!(node.reference_steps.get(step).is_some_and(|s| matches!(s.mode, Mode::Read | Mode::Probe)),
                     "declared observation fork must target an actual SQL READ or PROBE at step {step}");
@@ -346,18 +353,27 @@ impl VerifiedPairs {
         use ObservationForkFamily::*;
         let mut reasons = Vec::new();
         for family in ObservationForkFamily::ALL {
-            let records: Vec<_> = self.records.iter().filter(|pair| pair.family == family).collect();
-            let complete = match family {
-                DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
-                    records.iter().any(|pair| pair.original_arms[0].entry == entry)),
-                SchemaDisclosure => !records.is_empty(),
-                CandidateCardinality => {
-                    let mut counts = BTreeMap::new();
-                    for pair in records { *counts.entry(&pair.family_id).or_insert(0) += 1; }
-                    counts.values().any(|&n| n >= 3)
-                }
-            };
-            if !complete { reasons.push(format!("incomplete verified observation contrast {family:?}")); }
+            for (parity, split) in [(0, "fit"), (1, "guard")] {
+                let records: Vec<_> = self.records.iter().filter(|pair|
+                    pair.family == family && pair.original_arms[0].world_id % 2 == parity).collect();
+                let complete = match family {
+                    DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
+                        records.iter().any(|pair| pair.original_arms[0].entry == entry)),
+                    SchemaDisclosure => !records.is_empty(),
+                    CandidateCardinality => {
+                        [CaptureEntry::Cold, CaptureEntry::Warm].into_iter().all(|entry| {
+                            let mut counts = BTreeMap::new();
+                            for pair in &records {
+                                if pair.original_arms[0].entry == entry {
+                                    *counts.entry(&pair.family_id).or_insert(0) += 1;
+                                }
+                            }
+                            counts.values().any(|&n| n == 3)
+                        })
+                    }
+                };
+                if !complete { reasons.push(format!("incomplete verified observation contrast {family:?} on {split} worlds")); }
+            }
         }
         reasons
     }

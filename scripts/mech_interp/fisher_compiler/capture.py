@@ -331,8 +331,10 @@ _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 def require_compilable_capture(meta):
     verify_calibration_worlds(meta)
-    if meta.get("status") == "diagnostic_activations":
-        raise ValueError("diagnostic_activations have partial rule coverage and cannot compile a production cartridge")
+    scope = meta.get("capture_scope") or {}
+    if meta.get("status") == "diagnostic_activations" or scope.get("reasons"):
+        reasons = "; ".join(scope.get("reasons") or ["partial calibration coverage"])
+        raise ValueError(f"diagnostic_activations cannot compile a production cartridge: {reasons}")
 
 
 def _router_token_modes(root):

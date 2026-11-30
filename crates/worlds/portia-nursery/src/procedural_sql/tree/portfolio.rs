@@ -575,6 +575,9 @@ pub fn calibration_corpus_for_channel(
             ArcTemplate::DispatchWatermark => corpus.extend(super::calibration_observation_pair(
                 channel, world_seed, episode, rows,
             ).expect("dispatch calibration pair must materialize")),
+            ArcTemplate::BitemporalBilling => corpus.extend(super::calibration_candidate_cardinality_triplet(
+                channel, world_seed, episode, rows,
+            ).expect("remittance calibration triplet must materialize")),
             ArcTemplate::GovernedRemediation => corpus.extend(super::calibration_schema_disclosure_pair(
                 channel, world_seed, episode, rows,
             ).expect("statement recipient calibration pair must materialize")),
