@@ -2,7 +2,7 @@
 use crate::nursery_cmd::scenario_tree::NurseryScenarioBankJson;
 use portia_core::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
-    ArcTemplate, InteractionChannel, OperationalWorldPurpose, StepHarvestRole,
+    ArcTemplate, HoldBasis, InteractionChannel, NodeOracleSpec, OperationalWorldPurpose, StepHarvestRole,
     WorldIdentifierInventory, WorldPartition,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,10 +34,16 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
     let mut train_vocabulary = WorldIdentifierInventory::default();
     let mut rules = BTreeMap::<_,BTreeSet<_>>::new();
     let mut worlds = BTreeSet::new();
+    let mut discretionary_worlds = BTreeSet::new();
     for tree in &calibration.trees {
         let model = tree.world.operational().expect("calibration world");
         assert_eq!(model.purpose, OperationalWorldPurpose::Calibration);
         worlds.insert(model.seed);
+        if tree.nodes.iter().any(|node| matches!(&node.oracle, NodeOracleSpec::PolicyHold {
+            prohibition: HoldBasis::OperatorCondition { .. } | HoldBasis::PendingCoverage, ..
+        })) {
+            discretionary_worlds.insert(model.seed);
+        }
         train_vocabulary.extend_from(&tree.world.identifier_inventory());
         for step in tree.nodes.iter().flat_map(|n| &n.reference_steps) {
             if let StepHarvestRole::Harvest(rule) = &step.harvest_role {
@@ -51,10 +57,9 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
         if evaluation.channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk {
             assert!(!rules.contains_key(&rule));
         } else if rule == EpistemicRuleTag::R7dAbstainPolicyHold {
-            let eligible = &rules[&rule];
-            assert!(eligible.is_subset(&worlds));
+            assert_eq!(rules[&rule], discretionary_worlds);
             for parity in [0, 1] {
-                assert!(eligible.iter().any(|&seed| portia_nursery::WorldPartition::CalibrationTrain.operational_world_fold(seed) % 2 == parity));
+                assert!(discretionary_worlds.iter().any(|&seed| portia_nursery::WorldPartition::CalibrationTrain.operational_world_fold(seed) % 2 == parity));
             }
         } else {
             assert_eq!(rules.get(&rule), Some(&worlds), "independent support for {rule:?}");

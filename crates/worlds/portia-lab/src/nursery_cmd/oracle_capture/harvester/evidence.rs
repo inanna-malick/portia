@@ -1,6 +1,6 @@
 //! Link the observed router decision to its physical world, replay trajectory and oracle label.
 
-use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
+use super::super::{isobar_bridge, procedural::ProceduralHarvestWorkUnit, CalibrationTrajectoryVariant};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
@@ -521,14 +521,18 @@ impl EntrySupport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 pub struct FoldSupport {
+    /// Independent selected worlds in this fold that can physically warrant the rule.
+    #[serde(default)]
+    pub eligible_worlds: usize,
     pub worlds: usize,
     pub cold: EntrySupport,
     pub warm: EntrySupport,
 }
 
 impl FoldSupport {
-    fn from_decisions(decisions: &[&OracleDecision], parity: u32) -> Self {
+    fn from_decisions(decisions: &[&OracleDecision], parity: u32, eligible: &BTreeSet<u32>) -> Self {
         Self {
+            eligible_worlds: eligible.iter().filter(|world| *world % 2 == parity).count(),
             worlds: decisions.iter().filter(|d| d.world_id % 2 == parity)
                 .map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
             cold: EntrySupport::from_decisions(decisions, parity, CaptureEntry::Cold),
@@ -552,22 +556,44 @@ pub struct RuleSupport {
 
 pub(in crate::nursery_cmd) fn rule_support(
     decisions: &[OracleDecision],
-) -> BTreeMap<EpistemicRuleTag, RuleSupport> {
+    units: &[ProceduralHarvestWorkUnit],
+) -> anyhow::Result<BTreeMap<EpistemicRuleTag, RuleSupport>> {
+    use portia_nursery::procedural_sql::{HoldBasis, NodeOracleSpec};
+    let mut worlds = BTreeSet::new();
+    let mut policy_worlds = BTreeSet::new();
     let mut by_rule: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for d in decisions
-        .iter()
-        .filter(|d| d.positive_router_row.is_some() && d.warranted)
-    {
-        by_rule.entry(d.rule).or_default().push(d);
+    for unit in units.iter().filter(|unit| !unit.node_ids.is_empty()) {
+        let world = world_fold(&unit.tree)?;
+        worlds.insert(world);
+        if unit.tree.world.operational().is_some() {
+            // Keep the denominator visible even when no eligible decision survived
+            // supervision, or when the selected rooms have no discretionary holds.
+            by_rule.entry(EpistemicRuleTag::R7dAbstainPolicyHold).or_default();
+            if unit.node_ids.iter().any(|&id| matches!(
+                &unit.tree.nodes[id].oracle,
+                NodeOracleSpec::PolicyHold {
+                    prohibition: HoldBasis::OperatorCondition { .. } | HoldBasis::PendingCoverage, ..
+                }
+            )) {
+                policy_worlds.insert(world);
+            }
+        }
     }
-    by_rule
+    let eligible_for = |rule| if rule == EpistemicRuleTag::R7dAbstainPolicyHold { &policy_worlds } else { &worlds };
+    for d in decisions.iter().filter(|d| d.positive_router_row.is_some() && d.warranted) {
+        if eligible_for(d.rule).contains(&d.world_id) {
+            by_rule.entry(d.rule).or_default().push(d);
+        }
+    }
+    Ok(by_rule
         .into_iter()
         .map(|(rule, ds)| {
+            let eligible = eligible_for(rule);
             (
                 rule,
                 RuleSupport {
-                    fit: FoldSupport::from_decisions(&ds, 0),
-                    guard: FoldSupport::from_decisions(&ds, 1),
+                    fit: FoldSupport::from_decisions(&ds, 0, eligible),
+                    guard: FoldSupport::from_decisions(&ds, 1, eligible),
                     worlds: ds.iter().map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
                     trajectories: ds
                         .iter()
@@ -587,19 +613,17 @@ pub(in crate::nursery_cmd) fn rule_support(
                 },
             )
         })
-        .collect()
+        .collect())
 }
 
 /// A supervision unit is a warranted physical decision retained by the router solver.
 pub(in crate::nursery_cmd) fn entry_coverage_gaps(
     support: &BTreeMap<EpistemicRuleTag, RuleSupport>,
     channel: portia_nursery::InteractionChannel,
-    fit_worlds: usize,
-    guard_worlds: usize,
 ) -> Vec<String> {
     use EpistemicRuleTag::*;
     let mut gaps = Vec::new();
-    for (is_fit, worlds, name) in [(true, fit_worlds, "fit"), (false, guard_worlds, "guard")] {
+    for (is_fit, name) in [(true, "fit"), (false, "guard")] {
         let mut warm = 0;
         let mut total = 0;
         for rule in EpistemicRuleTag::ALL {
@@ -608,7 +632,7 @@ pub(in crate::nursery_cmd) fn entry_coverage_gaps(
             let fold = if is_fit { &s.fit } else { &s.guard };
             warm += fold.warm.decisions;
             total += fold.warm.decisions + fold.cold.decisions;
-            let required_worlds = if rule == R7dAbstainPolicyHold { 1 } else { worlds };
+            let required_worlds = fold.eligible_worlds.max(usize::from(rule == R7dAbstainPolicyHold));
             if fold.worlds < required_worlds {
                 gaps.push(format!("{rule} warranted in {}/{} required {name} worlds", fold.worlds, required_worlds));
             }
@@ -630,6 +654,58 @@ pub(in crate::nursery_cmd) fn entry_coverage_gaps(
 #[cfg(test)]
 mod router_ranking_tests {
     use super::*;
+
+    #[test]
+    fn discretionary_denominator_counts_selected_physical_oracles_without_the_teacher_labels() -> anyhow::Result<()> {
+        use super::super::super::procedural::build_procedural_work_units;
+        use portia_nursery::procedural_sql::{
+            tree::try_operational_tree, CausalWorldState, InteractionChannel, ProceduralSqlWorld,
+            ReceiptEvidence::{LinkedMissing, LinkedPosted}, WorldPartition,
+        };
+        let channel = InteractionChannel::HumanColleague;
+        let partition = WorldPartition::CalibrationTrain;
+        let mut fit_seeds = (713..).filter(|seed| partition.operational_world_fold(*seed) % 2 == 0);
+        let (a, b, c) = (fit_seeds.next().unwrap(), fit_seeds.next().unwrap(), fit_seeds.next().unwrap());
+        let guard = (713..).find(|seed| partition.operational_world_fold(*seed) % 2 == 1).unwrap();
+        let mut trees = Vec::new();
+        for (seed, evidence) in [(a, LinkedPosted), (a, LinkedMissing), (b, LinkedPosted), (c, LinkedMissing), (guard, LinkedPosted)] {
+            let state = CausalWorldState { projection: DbProjectionOp::Receiving { evidence },
+                operational_rows: 4u16.try_into()?, disturbances: Default::default() };
+            let world = ProceduralSqlWorld::try_from_causal(partition, seed, state)?;
+            trees.push(try_operational_tree(world, channel, trees.len())?);
+        }
+        let (mut units, _, _) = build_procedural_work_units(channel, None, 4, a, Some(&trees), None, 1, true)?;
+        let policy = EpistemicRuleTag::R7dAbstainPolicyHold;
+        let broad = EpistemicRuleTag::R8aWriteTargetRow;
+        let supervised = |rule: EpistemicRuleTag, seed| OracleDecision {
+            router_row: 0, capture_row_count: 1, positive_router_row: Some(0),
+            world_id: partition.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
+            trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
+            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true,
+            raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
+            model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
+            generated_plan_line: String::new(), post_think: None,
+        };
+        // A spurious label on c cannot replace missing supervision on b.
+        let decisions = [supervised(policy, a), supervised(policy, c), supervised(broad, c)];
+        let support = rule_support(&decisions, &units)?;
+        assert_eq!((support[&policy].fit.worlds, support[&policy].fit.eligible_worlds), (1, 2));
+        assert_eq!((support[&policy].guard.worlds, support[&policy].guard.eligible_worlds), (0, 1));
+        assert_eq!((support[&broad].fit.eligible_worlds, support[&broad].guard.eligible_worlds), (3, 1));
+        assert!(entry_coverage_gaps(&support, channel).contains(&format!("{policy} warranted in 1/2 required fit worlds")));
+
+        // Removing the genuine policy rooms for b and guard leaves those worlds selected
+        // for broad rules. Twins of a still contribute just one independent policy world.
+        units[2].node_ids = vec![0];
+        units[4].node_ids = vec![0];
+        let reduced = rule_support(&[], &units)?;
+        assert_eq!((reduced[&policy].fit.eligible_worlds, reduced[&policy].guard.eligible_worlds), (1, 0));
+        let gaps = entry_coverage_gaps(&reduced, channel);
+        for fold in ["fit", "guard"] {
+            assert!(gaps.contains(&format!("{policy} warranted in 0/1 required {fold} worlds")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn nonmode_winner_is_a_measured_disagreement_and_an_empty_ranking_is_unobserved() {
