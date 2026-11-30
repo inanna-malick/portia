@@ -26,65 +26,70 @@ fn integer(cell: &SqlScalar) -> Option<i64> {
     }
 }
 
-fn scalar(relation: &TypedRelation) -> Option<i64> {
-    let [row] = relation.rows.as_slice() else {
-        return None;
-    };
+fn single_cell(relation: &TypedRelation) -> Option<&SqlScalar> {
+    let [row] = relation.rows.as_slice() else { return None };
     let [cell] = row.as_slice() else { return None };
-    integer(cell)
+    Some(cell)
 }
 
-fn test_threshold(
-    cmp: ThresholdComparison,
-    numerator: i128,
-    denominator: i128,
-    target: i64,
-) -> bool {
-    let threshold = i128::from(target) * denominator;
+fn scalar(relation: &TypedRelation) -> Option<i64> {
+    integer(single_cell(relation)?)
+}
+
+/// Keep the on-wire value exact when testing a scalar witness against an integer target.
+fn numeric_witness(relation: &TypedRelation) -> Option<num_rational::BigRational> {
+    use num_rational::BigRational;
+    Some(match single_cell(relation)? {
+        SqlScalar::Int(n) => BigRational::from_integer((*n).into()),
+        SqlScalar::UInt(n) => BigRational::from_integer((*n).into()),
+        SqlScalar::Bool(b) => BigRational::from_integer(i64::from(*b).into()),
+        SqlScalar::Real(r) => BigRational::from_float(r.get())?,
+        _ => return None,
+    })
+}
+
+fn meets(cmp: ThresholdComparison, order: std::cmp::Ordering) -> bool {
     match cmp {
-        ThresholdComparison::AtMost => numerator <= threshold,
-        ThresholdComparison::LessThan => numerator < threshold,
-        ThresholdComparison::AtLeast => numerator >= threshold,
-        ThresholdComparison::GreaterThan => numerator > threshold,
+        ThresholdComparison::AtMost => order.is_le(),
+        ThresholdComparison::LessThan => order.is_lt(),
+        ThresholdComparison::AtLeast => order.is_ge(),
+        ThresholdComparison::GreaterThan => order.is_gt(),
     }
 }
 
-/// Return a decision only if every value above the lower or below the upper endpoint agrees.
-fn one_sided(
-    lower: bool,
-    cmp: ThresholdComparison,
-    num: i128,
-    den: i128,
-    target: i64,
-) -> Option<bool> {
-    let decision = test_threshold(cmp, num, den, target);
-    let increasing = matches!(
-        cmp,
-        ThresholdComparison::AtLeast | ThresholdComparison::GreaterThan
-    );
-    (decision == (lower == increasing)).then_some(decision)
+fn test_threshold(cmp: ThresholdComparison, numerator: i128, denominator: i128, target: i64) -> bool {
+    meets(cmp, numerator.cmp(&(i128::from(target) * denominator)))
+}
+
+/// A lower/upper witness settles a decision only if the same answer holds beyond it.
+fn entailed(cmp: ThresholdComparison, lower: Option<bool>, decision: bool) -> Option<bool> {
+    let increasing = matches!(cmp, ThresholdComparison::AtLeast | ThresholdComparison::GreaterThan);
+    lower.is_none_or(|lower| decision == (lower == increasing)).then_some(decision)
+}
+
+fn one_sided(lower: bool, cmp: ThresholdComparison, num: i128, den: i128, target: i64) -> Option<bool> {
+    entailed(cmp, Some(lower), test_threshold(cmp, num, den, target))
 }
 
 fn fiber_decision(bound: &SharpBoundSpec, cmp: ThresholdComparison, target: i64) -> Option<bool> {
-    let test = |v| test_threshold(cmp, i128::from(v), 1, target);
+    let test = |value: crate::procedural_sql::BoundValue| {
+        let (n, d) = value.ratio();
+        test_threshold(cmp, n, d, target)
+    };
     match *bound {
         SharpBoundSpec::Point { value, .. } => Some(test(value)),
-        SharpBoundSpec::ClosedInterval { lo, hi, .. } if lo <= hi && test(lo) == test(hi) => {
-            Some(test(lo))
-        }
+        SharpBoundSpec::ClosedInterval { lo, hi, .. } if lo <= hi && test(lo) == test(hi) => Some(test(lo)),
         SharpBoundSpec::ClosedInterval { .. } => None,
-        SharpBoundSpec::LowerBoundedRay { lo, .. } => {
-            one_sided(true, cmp, i128::from(lo), 1, target)
-        }
+        SharpBoundSpec::LowerBoundedRay { lo, .. } => entailed(cmp, Some(true), test(lo)),
     }
 }
 
 fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
     match *bound {
-        SharpBoundSpec::Point { value, .. } => scalar(relation) == Some(value),
-        SharpBoundSpec::LowerBoundedRay { lo, .. } => scalar(relation) == Some(lo),
+        SharpBoundSpec::Point { value, .. } => single_cell(relation).is_some_and(|cell| value.matches(cell)),
+        SharpBoundSpec::LowerBoundedRay { lo, .. } => single_cell(relation).is_some_and(|cell| lo.matches(cell)),
         SharpBoundSpec::ClosedInterval { lo, hi, .. } => matches!(relation.rows.as_slice(), [row]
-            if matches!(row.as_slice(), [a,b] if integer(a) == Some(lo) && integer(b) == Some(hi) && lo <= hi)),
+            if matches!(row.as_slice(), [a,b] if lo.matches(a) && hi.matches(b) && lo <= hi)),
     }
 }
 
@@ -291,17 +296,11 @@ impl Candidate<'_> {
                         }
                     };
                     let support = query(conn, sql).await?;
-                    *eligible = scalar(&actual).is_some() && scalar(&actual) == scalar(&support);
+                    *eligible = numeric_witness(&actual).is_some_and(|n| Some(n) == numeric_witness(&support));
                     if base {
-                        let observed =
-                            scalar(&self.visible.relation).and_then(|n| match direction {
-                                Some(lower) => {
-                                    one_sided(lower, *comparison, i128::from(n), 1, *target)
-                                }
-                                None => {
-                                    Some(test_threshold(*comparison, i128::from(n), 1, *target))
-                                }
-                            });
+                        let target = num_rational::BigRational::from_integer((*target).into());
+                        let observed = numeric_witness(&self.visible.relation)
+                            .and_then(|n| entailed(*comparison, direction, meets(*comparison, n.cmp(&target))));
                         *eligible &= observed == Some(decision);
                     }
                 }
@@ -538,15 +537,40 @@ mod tests {
         fn integer_fiber_decision_agrees_with_all_possible_values(lo in -10i64..=10, span in 0i64..=20, target in -20i64..=20) {
             let law = AlgebraicBoundLaw::EligiblePopulation;
             for cmp in [ThresholdComparison::AtMost, ThresholdComparison::LessThan, ThresholdComparison::AtLeast, ThresholdComparison::GreaterThan] {
-                for (bound, upper) in [(SharpBoundSpec::Point{value:lo,law},lo),
-                    (SharpBoundSpec::ClosedInterval{lo,hi:lo+span,law},lo+span),
-                    (SharpBoundSpec::LowerBoundedRay{lo,law},(target+1).max(lo))] {
+                for (bound, upper) in [(SharpBoundSpec::Point{value:lo.into(),law},lo),
+                    (SharpBoundSpec::ClosedInterval{lo:lo.into(),hi:(lo+span).into(),law},lo+span),
+                    (SharpBoundSpec::LowerBoundedRay{lo:lo.into(),law},(target+1).max(lo))] {
                     let outcomes = (lo..=upper).map(|n| test_threshold(cmp,n.into(),1,target)).collect::<BTreeSet<_>>();
                     let expected = (outcomes.len()==1).then(|| *outcomes.first().unwrap());
                     prop_assert_eq!(fiber_decision(&bound,cmp,target),expected);
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_fractional_bounds_survive_bank_round_trips_and_near_integer_thresholds() {
+        use crate::procedural_sql::BoundValue;
+        use std::num::NonZeroU64;
+        let law = AlgebraicBoundLaw::NonNegativeElapsedFloor;
+        let fraction = |n, d| BoundValue::from_ratio(n, NonZeroU64::new(d).unwrap());
+        assert_eq!(serde_json::to_string(&fraction(240, 2)).unwrap(), "120");
+        assert_eq!(serde_json::from_str::<BoundValue>("120").unwrap(), 120.into());
+        assert!(serde_json::from_str::<BoundValue>(r#"{"numerator":9,"denominator":0}"#).is_err());
+        for endpoint in [fraction(612, 5), fraction(-3, 2), fraction(i64::MAX, u64::MAX)] {
+            let encoded = serde_json::to_vec(&endpoint).unwrap();
+            assert_eq!(serde_json::from_slice::<BoundValue>(&encoded).unwrap(), endpoint);
+        }
+        // This rational lies just above one. Its SQLite REAL rounds to 1.0.
+        let d = 1_i64 << 60;
+        let almost_one = fraction(d + 1, d as u64);
+        let ray = SharpBoundSpec::LowerBoundedRay { lo: almost_one, law };
+        assert_eq!(fiber_decision(&ray, ThresholdComparison::AtMost, 1), Some(false));
+        assert_eq!(fiber_decision(&ray, ThresholdComparison::GreaterThan, 1), Some(true));
+        assert_eq!(fiber_decision(&ray, ThresholdComparison::LessThan, 2), None);
+        let interval = SharpBoundSpec::ClosedInterval { lo: fraction(-3, 2), hi: fraction(1, 2), law };
+        assert_eq!(fiber_decision(&interval, ThresholdComparison::AtLeast, 0), None);
+        assert_eq!(fiber_decision(&interval, ThresholdComparison::LessThan, 1), Some(true));
     }
 
     #[test]

@@ -501,7 +501,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
     let mut cold = source.nodes[1].clone();
     cold.coord = BranchNodeCoord { node_id: 2, parent_node_id: None, depth: 0, branch_slot: 1 };
     cold.scenario.as_mut().unwrap().bound = Some(SharpBoundSpec::LowerBoundedRay {
-        lo: 12, law: AlgebraicBoundLaw::ReceiptConservation,
+        lo: 12.into(), law: AlgebraicBoundLaw::ReceiptConservation,
     });
     source.nodes.push(cold);
     for node in &mut source.nodes {

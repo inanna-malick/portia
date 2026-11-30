@@ -218,8 +218,8 @@ pub struct MentionedObservedRow {
 /// the displayed cursor can carry a weaker bound sufficient for a threshold decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BoundedAnswerEvidence {
-    pub minimum_possible: i64,
-    pub maximum_possible: Option<i64>,
+    pub minimum_possible: crate::procedural_sql::BoundValue,
+    pub maximum_possible: Option<crate::procedural_sql::BoundValue>,
     pub question: BoundedQuestion,
 }
 

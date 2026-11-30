@@ -50,11 +50,11 @@ pub(super) fn render(
             else {
                 anyhow::bail!("unfinished cohort requires its recorded elapsed-time floor");
             };
-            let question = if let [portia_sql::SqlScalar::Int(running), portia_sql::SqlScalar::Int(recorded)] =
+            let question = if let [portia_sql::SqlScalar::Int(running), recorded] =
                 citations.as_slice()
             {
                 ensure!(
-                    recorded == floor,
+                    floor.matches(recorded),
                     "recorded citation and elapsed-time floor disagree"
                 );
                 say!(l; "{running} tasks are still running. At this snapshot the mean is at least {floor} seconds. Shall I report that floor while the final mean is unknown?",
