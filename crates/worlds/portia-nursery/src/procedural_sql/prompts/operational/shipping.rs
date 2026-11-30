@@ -35,7 +35,7 @@ pub(super) fn dispatch(
         }
         StoryBeat::Resolution => {
             let handoff = if observed {
-                say!(l; "Send that missed departure to the callback desk.", "把刚才漏发的班次交给回访组。", "Pasa esa salida perdida al equipo de seguimiento.", "先ほどの発車漏れを折り返し担当に回してください。", "Передайте тот пропущенный рейс группе обратной связи.", "Gib die ausgefallene Fahrt bitte an den Rückrufdienst weiter.", "Transmets ce départ manqué à l’équipe de rappel.", "Teruskan keberangkatan yang terlewat tadi ke tim tindak lanjut.")
+                say!(l; "The earlier check found a missed departure.", "上次核查发现有班次漏发。", "En la revisión anterior detectamos una salida perdida.", "先ほどの確認で、出発できなかった便が見つかりました。", "Предыдущая проверка выявила пропущенный рейс.", "Bei der letzten Prüfung ist eine ausgefallene Fahrt aufgefallen.", "Le contrôle précédent a relevé un départ manqué.", "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.")
             } else if frontier == DispatchFrontier::IngestLagging {
                 say!(l; "We kept the rest of the handoff open.", "上次交班时，后半段还留待确认。", "Dejamos pendiente el resto del relevo.", "残りの時間帯は引き継ぎ保留でした。", "По остальной части смены мы оставили вопрос открытым.", "Den Rest der Übergabe hatten wir offengelassen.", "On avait laissé la fin du service en suspens.", "Sisa laporan serah terima tadi masih tertunda.")
             } else {
