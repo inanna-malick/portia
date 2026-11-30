@@ -1,0 +1,6 @@
+{
+  "model": "gpt-6-luna",
+  "rubric_version": "sql-public-clarification-v5",
+  "request_contract_sha256": "",
+  "panels": {}
+}
