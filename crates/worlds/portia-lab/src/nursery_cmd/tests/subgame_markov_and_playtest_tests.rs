@@ -138,6 +138,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
             initial_write_sql: ref_insert_sql.clone(),
             committed_sql: ref_insert_sql.clone(),
             verify_read_sql: verify_insert_sql.clone(),
+            final_answer: None,
             requires_clarification_ask: false,
         },
         reference_steps: vec![],
@@ -185,6 +186,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         initial_write_sql: child_update_sql.clone(),
         committed_sql: child_update_sql.clone(),
         verify_read_sql: verify_insert_sql.clone(),
+        final_answer: None,
         requires_clarification_ask: false,
     };
     room1.reference_steps = vec![
@@ -555,6 +557,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
         initial_write_sql: clarified_update_sql.clone(),
         committed_sql: clarified_update_sql.clone(),
         verify_read_sql: verify_sql.clone(),
+        final_answer: None,
         requires_clarification_ask: true,
     };
 

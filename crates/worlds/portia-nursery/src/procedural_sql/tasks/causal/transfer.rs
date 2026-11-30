@@ -87,7 +87,7 @@ fn chinook(case: Case, beat: StoryBeat) -> Commission {
                 StoryBeat::Complication => {
                     let write = format!(r#"UPDATE "Track" SET "Name"='{new_title}' WHERE "TrackId"={id};"#);
                     Commission::edit(format!("I approve the proposed review label for recording {id}. Change only its display title to '{new_title}' and verify the saved title."),
-                        NodeOracleSpec::CommitWrite { pre_write_tables:PreWriteTables::new(["Track"],[]), causal_probe_sql:probe.clone(), initial_write_sql:write.clone(), committed_sql:write, verify_read_sql:probe, requires_clarification_ask:false })
+                        NodeOracleSpec::CommitWrite { pre_write_tables:PreWriteTables::new(["Track"],[]), causal_probe_sql:probe.clone(), initial_write_sql:write.clone(), committed_sql:write, verify_read_sql:probe, final_answer: None, requires_clarification_ask:false })
                 }
                 StoryBeat::Resolution => Commission::read(true, format!("Before I close the correction, show the saved IDs and titles for recordings {id} and {} in ID order so I can compare the adjacent entry.",id+1),
                     format!(r#"SELECT "TrackId","Name" FROM "Track" WHERE "TrackId" IN ({id},{}) ORDER BY "TrackId";"#,id+1), &["Track"], changes),

@@ -83,7 +83,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 (format!("Use {basis} from our last check to post the one missing PAL-{bin} pallet for Bay {bin}, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number {} and verify the shift balances.",m+1),NodeOracleSpec::CommitWrite {
                     pre_write_tables: PreWriteTables::new([rtab.as_str(),mtab.as_str()],[]),
                     causal_probe_sql, initial_write_sql:insert.clone(), committed_sql:insert,
-                    verify_read_sql:t.sql(&balance), requires_clarification_ask:false,
+                    verify_read_sql:t.sql(&balance), final_answer: None, requires_clarification_ask:false,
                 })
             }
         }

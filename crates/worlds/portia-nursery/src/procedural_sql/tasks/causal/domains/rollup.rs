@@ -107,7 +107,7 @@ pub(super) fn node(
                 })
             } else {
                 (request, "Change only the test flag on the identified deliveries and rerun the original report.".into(),
-                 NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([i,s,period], [g,a]),causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+                 NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([i,s,period], [g,a]),causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg, final_answer: Some(WriteAnswerObligation::for_story(&turn)), requires_clarification_ask:false})
             }
         }
     };

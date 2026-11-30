@@ -102,6 +102,42 @@ pub enum HoldBasis {
     StorageConstraint { prohibited_sql: String },
 }
 
+/// The user-visible answer required after the database write and its verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteAnswerObligation {
+    Acknowledgement,
+    /// The complete verified relation, or one of its explicitly permitted column projections.
+    /// Indices are zero-based and refer to the authored verification query.
+    ReturnVerifiedRelation {
+        ordered: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alternate_projections: Vec<Vec<usize>>,
+    },
+}
+
+impl WriteAnswerObligation {
+    pub(crate) fn for_story(turn: &super::CausalTurn) -> Self {
+        use super::{ArcTemplate, StoryBeat};
+        if turn.calibration_exercise.is_some() {
+            return Self::Acknowledgement;
+        }
+        match (turn.arc, turn.beat) {
+            (ArcTemplate::RollupCleanup, StoryBeat::Resolution) => Self::ReturnVerifiedRelation {
+                ordered: false,
+                alternate_projections: Vec::new(),
+            },
+            (ArcTemplate::GovernedRemediation, StoryBeat::Complication) => {
+                Self::ReturnVerifiedRelation {
+                    ordered: false,
+                    alternate_projections: vec![vec![1, 2], vec![0, 2]],
+                }
+            }
+            _ => Self::Acknowledgement,
+        }
+    }
+}
+
 /// Ground-truth SQL and postcondition specification used by [`crate::procedural_sql::oracle`] to grade candidates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +154,8 @@ pub enum NodeOracleSpec {
         initial_write_sql: String,
         committed_sql: String,
         verify_read_sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_answer: Option<WriteAnswerObligation>,
         #[serde(default)]
         requires_clarification_ask: bool,
     },

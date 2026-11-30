@@ -540,6 +540,7 @@ fn grade(
         node,
         path,
         is_trace,
+        recorded: recorded.is_some(),
         db: &db,
         candidate: &candidate,
         schemas: &schemas,
@@ -560,7 +561,7 @@ fn grade(
                     return Err(F::InvalidCompletion);
                 };
                 kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
-                    recorded.is_some(), reference_sql, *ordered)
+                    recorded.is_some(), reference_sql, (*ordered, &[]))
             } else {
                 grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
                     is_trace, reference_sql, *ordered, required_tables)
@@ -570,6 +571,7 @@ fn grade(
             committed_sql,
             verify_read_sql,
             pre_write_tables,
+            final_answer,
             requires_clarification_ask,
             ..
         } => grade_commit_write(
@@ -581,6 +583,7 @@ fn grade(
             verify_read_sql,
             pre_write_tables,
             *requires_clarification_ask,
+            final_answer.as_ref(),
         ),
         NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
             if steps.iter().any(|s| s.mode() == Mode::Write) { return Err(F::UnexpectedMutation); }

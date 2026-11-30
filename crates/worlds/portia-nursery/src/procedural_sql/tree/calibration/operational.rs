@@ -88,7 +88,7 @@ impl CalibrationRecords {
         let read = |reference_sql, required_tables| Oracle::ReadQuery { reference_sql, ordered: false, required_tables };
         let write = |initial_write_sql, committed_sql| Oracle::CommitWrite {
             pre_write_tables: PreWriteTables::new([e.table.as_str()], []), causal_probe_sql: point(id),
-            initial_write_sql, committed_sql, verify_read_sql: point(id), requires_clarification_ask: false,
+            initial_write_sql, committed_sql, verify_read_sql: point(id), final_answer: None, requires_clarification_ask: false,
         };
         let mut turn = CausalTurn::new(world.causal_state().context("missing causal projection")?.projection.arc(),
             if parent.is_some() { StoryBeat::Complication } else { StoryBeat::Opening }, ResolutionLocus::DbSettled);
