@@ -201,7 +201,7 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         world, branch_factor, max_depth: 3, nodes,
     };
     super::calibration::append_operational_training_branches(&mut tree)?;
-    if matches!(tree.world.causal_state().map(|s| s.projection),Some(DbProjectionOp::BillingRemittance { .. })) {
+    if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::BillingRemittance { .. })) {
         crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
     }
     tree.validate_topology()?;
