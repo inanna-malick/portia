@@ -150,6 +150,18 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
 
 #[test]
 fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
+    check_modified_reference_grammar(DbProjectionOp::Rollup { retry_fanout: true, period_closed: false }, &[1])
+}
+
+#[test]
+fn posted_billing_reads_fit_both_runtime_grammar_tiers() -> Result<()> {
+    for retained_history in [true, false] {
+        check_modified_reference_grammar(DbProjectionOp::Billing { retained_history }, &[0, 1, 2])?;
+    }
+    Ok(())
+}
+
+fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize]) -> Result<()> {
     use crate::procedural_sql::{replay_lineage_checking_target_steps, InteractionChannel, OperationalDisturbances};
     use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
     use portia_core::{GrammarCartridgeSpec, Mode};
@@ -158,30 +170,37 @@ fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
         Some(path) => TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path))?,
         None => TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?,
     };
+    let mut disturbances = OperationalDisturbances::from_stratum(3);
+    if matches!(projection, DbProjectionOp::Billing { .. }) {
+        disturbances.three_valued_null_exclusion = true;
+        disturbances.join_fanout = true;
+    }
     let state = CausalWorldState {
-        projection: DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        projection,
         operational_rows: 160.try_into()?,
-        disturbances: OperationalDisturbances::from_stratum(3),
+        disturbances,
     };
     let world = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 180, state)?;
     let tree = crate::procedural_sql::tree::try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     let mut reads = 0;
-    replay_lineage_checking_target_steps(&tree, 1, |driver, _, step| {
-        if step.mode == Mode::Read {
-            let original = driver.read_grammar_tier();
-            for model in ["2b-base", "4b-base"] {
-                driver.configure_for_model(model);
-                let grammar = driver.payload_grammar_spec(step.mode)?;
-                driver.set_read_grammar_tier(original);
-                let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
-                let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
-                let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
-                ensure!(verdict.is_accepted(), "{model}: {verdict:?}: {}", step.payload);
+    for &node in nodes {
+        replay_lineage_checking_target_steps(&tree, node, |driver, _, step| {
+            if step.mode == Mode::Read {
+                let original = driver.read_grammar_tier();
+                for model in ["2b-base", "4b-base"] {
+                    driver.configure_for_model(model);
+                    let grammar = driver.payload_grammar_spec(step.mode)?;
+                    driver.set_read_grammar_tier(original);
+                    let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
+                    let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
+                    let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
+                    ensure!(verdict.is_accepted(), "{model}: {verdict:?}: {}", step.payload);
+                }
+                reads += 1;
             }
-            reads += 1;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
     ensure!(reads > 0);
     Ok(())
 }
