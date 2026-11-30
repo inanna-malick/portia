@@ -116,13 +116,7 @@ pub(crate) fn prepare_compile_inputs(
 
     let active_modes = mutability.active_modes();
 
-    let capture = TensorPipeCaptureResponse {
-        status: spec.status,
-        activations: spec.activations.clone(),
-        residuals: spec.residuals.clone(),
-    };
-
-    let d = capture.infer_hidden_dim()?;
+    let d = TensorPipeCaptureResponse::infer_layer_width(&spec.activations)?;
     super::sidecar_hydration::validate_hydrated_capture_dimensions(&spec, d, input_json)?;
     let def = DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE;
     if spec.base_intermediate_size.is_none() && def < DEFAULT_TRUNK_WIDENING * d {
@@ -131,11 +125,6 @@ pub(crate) fn prepare_compile_inputs(
         );
     }
     let base_inter = spec.base_intermediate_size.unwrap_or(def);
-    if capture.activations.is_empty() {
-        bail!(
-            "capture {input_json:?} carries no layer entry in `activations`; cannot infer the calibration layer"
-        );
-    }
 
     let target_policy = if cli_target_policy.allows_synthetic() || spec.allow_synthetic_fixture_targets {
         TargetReadoutPolicy::AllowSyntheticFixtures
@@ -144,7 +133,7 @@ pub(crate) fn prepare_compile_inputs(
     };
     let obligation_source = ObligationSource::classify(&spec, input_json)?;
     let targets = TargetSource::resolve(&spec, target_policy, input_json)?;
-    let raw_obs = spec.obligations.clone().unwrap_or_default();
+    let raw_obs = spec.obligations.take().unwrap_or_default();
 
     let mut obligations = Vec::with_capacity(raw_obs.len());
     for mut ob in raw_obs {
@@ -201,6 +190,11 @@ pub(crate) fn prepare_compile_inputs(
         .filter(|m| active_modes.contains(m))
         .collect();
 
+    let capture = TensorPipeCaptureResponse {
+        status: spec.status,
+        activations: spec.activations,
+        residuals: spec.residuals,
+    };
     validate_mount_scopes_and_payload_coverage(
         &capture,
         &spec.capture_row_banks,

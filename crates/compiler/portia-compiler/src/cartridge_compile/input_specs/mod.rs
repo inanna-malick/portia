@@ -69,7 +69,11 @@ impl TensorPipeCaptureResponse {
 
     /// Infer hidden dimension $d$ from the first non-empty layer activation table.
     pub fn infer_hidden_dim(&self) -> Result<usize> {
-        for rows in self.activations.values() {
+        Self::infer_layer_width(&self.activations)
+    }
+
+    pub(super) fn infer_layer_width(activations: &LayerMap<Vec<Vec<f64>>>) -> Result<usize> {
+        for rows in activations.values() {
             if let Some(first_row) = rows.first() {
                 if first_row.is_empty() {
                     bail!("empty activation row (ncols = 0) in TensorPipeCaptureResponse");
