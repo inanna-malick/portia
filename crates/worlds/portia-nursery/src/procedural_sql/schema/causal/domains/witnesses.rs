@@ -122,10 +122,22 @@ pub(crate) fn verify_witnesses(w: &OperationalSqlWorld) -> Result<()> {
                 same(audience::project(w, window_scoped_cap, &one, &two))?;
             }
         }
-        DbProjectionOp::Rollup { .. } | DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
-            // All requested delivery and retirement facts are retained in the physical ledger.
-            // Their arithmetic and write footprints are checked by the reference and mutant oracles.
+        DbProjectionOp::Rollup { period_closed, .. } => {
+            let b = rollup::names(w);
+            let [group, key, label] = b.group;
+            let [period, month, _, _, closed] = b.period;
+            let actual = integer(&db, format!("SELECT {period}.{closed} IS NOT NULL FROM {period} JOIN {group} USING ({key}) WHERE {group}.{label}='{}' AND {period}.{month}='2026-10-01'", b.slow))?;
+            ensure!(actual == i64::from(period_closed), "wrong period status for the slowest group");
         }
+        DbProjectionOp::Workspace { open_invoice, .. } => {
+            let b = workspace::names(w);
+            let [account, key, label, ..] = b.account;
+            let [bill, id, amount, paid] = b.bill;
+            let actual = query_sqlite_relation(&db, &format!("SELECT {bill}.{id},{bill}.{amount} FROM {bill} JOIN {account} USING ({key}) WHERE {account}.{label}='{}' AND {bill}.{amount}>0 AND {bill}.{paid} IS NULL", b.name))?;
+            let expected = if open_invoice { vec![vec![SqlScalar::Int(b.blocking_bill()), SqlScalar::Int(b.balance)]] } else { Vec::new() };
+            ensure!(actual.rows == expected, "retirement restriction does not match focal unpaid bills");
+        }
+        DbProjectionOp::WorkspaceDirectory { .. } => {}
         DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
             unreachable!("handled by a separate physical domain")
         }
