@@ -70,14 +70,14 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
     use InteractionChannel::{HumanColleague, SubagentIpc};
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
 
-    for partition in WorldPartition::ALL {
+    for (partition, seed) in WorldPartition::ALL.into_iter().flat_map(|p| [841, 1097, 1353].map(|seed| (p, seed))) {
         let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
                 projection,
                 operational_rows: 25.try_into().unwrap(),
             };
-            let world = ProceduralSqlWorld::from_causal(partition, 841, state);
+            let world = ProceduralSqlWorld::from_causal(partition, seed, state);
             let inventory = world.identifier_inventory().all_identifiers_lower();
             for beat in StoryBeat::ALL {
                 let node = operational_node(&world, beat);
@@ -389,10 +389,10 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
 #[test]
 fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
     use crate::procedural_sql::{build_three_act_eval_portfolio, WriteApprovalPolicy};
-    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     let bank = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
     assert_eq!(bank.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 216);
-    let mut surfaces = BTreeMap::<_, BTreeSet<String>>::new();
+    let mut surfaces = HashMap::<_, BTreeSet<String>>::new();
     let mut revisions = BTreeSet::new();
     for tree in bank {
         let family = match tree.world.operational().unwrap().state.projection {
