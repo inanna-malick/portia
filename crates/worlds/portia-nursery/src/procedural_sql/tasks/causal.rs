@@ -89,6 +89,8 @@ pub struct DisclosedColumnConflict {
     pub role_labels: [String; 2],
     pub canonical_role: usize,
     pub accepted_questions: Vec<String>,
+    /// The two candidate readings of the actual request, evaluated with the same output schema.
+    pub interpretation_sql: [String; 2],
 }
 
 /// Public topics can be localized independently from the spellings in physical rows.

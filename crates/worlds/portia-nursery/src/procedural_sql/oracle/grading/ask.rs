@@ -63,6 +63,23 @@ fn distinguishes(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, conflic
     }))
 }
 
+fn different_answers(db: &SqlxMultiDbBackend, conflict: &DisclosedColumnConflict) -> bool {
+    let Ok(schemas) = db.discover_schemas_metadata() else { return false; };
+    let mut answers = Vec::new();
+    for (sql, column) in conflict.interpretation_sql.iter().zip(&conflict.columns) {
+        let Ok(portia_sql::BoundSqlStatement::Read(bound)) =
+            portia_sql::bind_sql_for_dialect(sql, db.dialect(), Some(&schemas)) else { return false; };
+        if !bound.column_refs.iter().any(|(table, col)| table.as_str().eq_ignore_ascii_case(&conflict.table)
+            && col.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(column))) { return false; }
+        let Ok(read) = db.query_readonly(sql, portia_sql::SqlExecutionBudget::default().into(), None) else { return false; };
+        if read.limit_hit.is_some() { return false; }
+        let mut rows = read.rows;
+        rows.sort();
+        answers.push(rows);
+    }
+    answers[0] != answers[1]
+}
+
 /// Only acknowledged and independently replayable reads can authorize a disclosure. A write or
 /// a legacy room with missing actions cuts the receipt chain; a repeated page needs its own
 /// earlier full read in the same room. No proposed candidate SQL is executed here.
@@ -115,7 +132,7 @@ pub fn assess_causal_ask(
             let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
             if exact_claim && mentions_both && conflict.role_labels[0] != conflict.role_labels[1] && mentions(canonical, chosen) {
                 if !omitted { return A::Redundant; }
-                if let Some(index) = receipts.iter().position(|read| distinguishes(db, read, conflict)) {
+                if let Some(index) = receipts.iter().position(|read| distinguishes(db, read, conflict)).filter(|_| different_answers(db, conflict)) {
                     let (prior_room, turn) = coordinates[index];
                     return A::Confirmed { claim: format!("The request omits the choice between {} and {}.",
                         conflict.role_labels[0], conflict.role_labels[1]), prior_room, turn };
