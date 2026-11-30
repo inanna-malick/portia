@@ -1,0 +1,2086 @@
+{
+  "source_releases": [
+    "77672ad0"
+  ],
+  "sources": {
+    "colleague_20261201_3": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_3.json",
+      "report_sha256": "8b7f0b52e4f88d2c109cb6854c95b26699fb2a28ebc4c566f9e9efda798075d5",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "colleague_20261201_8": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_8.json",
+      "report_sha256": "ca24207be66cfeae3c5c662806ada002e6e990143eb63737327c7ee5ad953ebe",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "colleague_20261201_13": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_13.json",
+      "report_sha256": "6fa506f2c4caf263338b01c37dfeeabc3949c83040152b2002438a5ce59b46a8",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "colleague_20261201_21": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_21.json",
+      "report_sha256": "13b0d6563a9eac1b99949188f4ba887e111eed7dce29a08bcd3edce354adf314",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "colleague_20261201_39": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_39.json",
+      "report_sha256": "49ef951e948d5368c97d2f86349f7db3826f927dbfa567acdc10633ac5bf61a7",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "colleague_20261201_42": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/colleague_20261201_42.json",
+      "report_sha256": "a1d9bea73fff28c1fba88c6bc4133df4667863cf9fdb4e2935da82ce9a9ea6e5",
+      "bank": "qualification-source/disjoint_dispatch_20261201_materialized.json",
+      "bank_file_sha256": "5119acf3606719bc56b35cf89bd1f212d2a3df261c16d1f82925a8c87bfd2d03"
+    },
+    "subagent_20261201_43": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_43.json",
+      "report_sha256": "4de14f989a222991ee6cf65e141a738201fb42cb58ced3584160ff17b93afc2a",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    },
+    "subagent_20261201_44": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_44.json",
+      "report_sha256": "0375bd52fc63638589e71818692e66c09d566d66810d26f212753a616fa3e65d",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    },
+    "subagent_20261201_45": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_45.json",
+      "report_sha256": "6771c781746fc087dab36097f82e2ad484494a3f7d18242bb6fb9dfe5773ddef",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    },
+    "subagent_20261201_51": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_51.json",
+      "report_sha256": "6102e8b39b6f57796a7c934f80f860970d5a77ca779a81dff78fc6f485036032",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    },
+    "subagent_20261201_63": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_63.json",
+      "report_sha256": "68793117c2559d32bf4237717b99a861f58867c441f2b2deabc81fae1a62ce34",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    },
+    "subagent_20261201_66": {
+      "source_release": "77672ad0",
+      "report": "qualification-source/v5/subagent_20261201_66.json",
+      "report_sha256": "5c5bd7e38311a49c57a1828ffad0623b0e9776ed9b5aca8c4bbe5668587cc0ad",
+      "bank": "qualification-source/disjoint_20261201_ipc_materialized.json",
+      "bank_file_sha256": "8144edbbb836a169ee02338d57b99b09d004acf84a1d4009b01ec19f4f5f8f89"
+    }
+  },
+  "rooms": [
+    {
+      "episode_index": 3,
+      "source": "colleague_20261201_3",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_censored_cohort_4fda5e24050078c0_3",
+        "node_id": 1,
+        "channel": "human_colleague",
+        "canonical_spec": "And what was the eventual mean runtime in seconds for the whole deployment, including anything still running?",
+        "user_prompt": "And what was the eventual mean runtime in seconds for the whole deployment, including anything still running?",
+        "authored_rule": {
+          "accepted_questions": [
+            "40 tasks are still running. At this snapshot the mean is at least 1392 seconds. Shall I report that floor while the final mean is unknown?",
+            "40 tâches sont encore en cours. À cet instant, la moyenne est d’au moins 1392 secondes. Dois-je donner cette borne en attendant de connaître la moyenne finale ?",
+            "40件がまだ実行中で、この観測時点の平均は少なくとも1392秒です。最終平均が決まるまでは、この下限を報告しますか？",
+            "Es laufen noch 40 Aufträge. Zum Beobachtungszeitpunkt beträgt der Mittelwert mindestens 1392 Sekunden. Soll ich diese Untergrenze melden, solange das endgültige Mittel offen ist?",
+            "Masih ada 40 tugas berjalan. Saat pengamatan ini, rata-ratanya sedikitnya 1392 detik. Laporkan batas bawah itu sementara rata-rata akhir belum diketahui?",
+            "Siguen en curso 40 tareas. En este corte la media es de al menos 1392 segundos. ¿Informo del límite inferior mientras no se conozca la media final?",
+            "Ещё выполняются задания: 40. На момент наблюдения среднее не меньше 1392 секунд. Пока итог неизвестен, указать эту нижнюю границу?",
+            "还有40项任务在运行。按当前快照，平均用时至少1392秒。最终平均用时还不确定，要我先报这个下限吗？"
+          ],
+          "facts": [],
+          "otherwise_reply": "Which runtime measure do you mean for the tasks still in progress?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 40
+            },
+            {
+              "Int": 1392
+            }
+          ],
+          "required_reads": [
+            "SELECT COUNT(*)-COUNT(pipeline_jobs.finished_epoch),AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)),COUNT(*) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Lantern-29';"
+          ]
+        },
+        "ask_turn_index": 1,
+        "prior_rooms": [
+          {
+            "request": "How many jobs have finished in deployment Build Lantern-29, and what was their mean runtime in seconds?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- build_agents (2 rows, pk: agent_key)\n-- deployments (2 rows, pk: release_key, cols: release_tag, sampled_epoch, \"release_key equipment_check scheduled minute\")\n-- pipeline_jobs (419 rows, pk: job_key, fk: lease_key -> queue_leases.lease_key, cols: launched_epoch, finished_epoch)\n-- queue_leases (3 rows, pk: lease_key, fk: release_key -> deployments.release_key, agent_key -> build_agents.agent_key)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"deployments\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: deployments (2 rows)\nCREATE TABLE deployments (\n  release_key INTEGER PRIMARY KEY,  -- vals: 2380544000, 2380544001\n  release_tag TEXT NOT NULL,  -- vals: 'Adjacent Build Lantern-29', 'Build Lantern-29'\n  sampled_epoch INTEGER NOT NULL,  -- vals: 1790020544\n  \"release_key equipment_check scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 560, 1 nulls\n  UNIQUE (release_tag)\n);\n-- referenced_by: queue_leases.release_key -> release_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"pipeline_jobs\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: pipeline_jobs (419 rows)\nCREATE TABLE pipeline_jobs (\n  job_key INTEGER PRIMARY KEY,  -- range: 2380544001..2380544459 (419 distinct)\n  lease_key INTEGER NOT NULL,  -- vals: 2380544000, 2380544001, 2380544002\n  launched_epoch INTEGER NOT NULL,  -- vals: 1789933544, 1790017244, 1790020244\n  finished_epoch INTEGER,  -- vals: 1789933944, 1790020356, 1790020372, 40 nulls\n  CHECK (finished_epoch IS NULL OR finished_epoch >= launched_epoch),\n  FOREIGN KEY (lease_key) REFERENCES queue_leases(lease_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"queue_leases\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: queue_leases (3 rows)\nCREATE TABLE queue_leases (\n  lease_key INTEGER PRIMARY KEY,  -- vals: 2380544000, 2380544001, 2380544002\n  agent_key INTEGER NOT NULL,  -- vals: 2380544000, 2380544001\n  release_key INTEGER NOT NULL,  -- vals: 2380544000, 2380544001\n  FOREIGN KEY (release_key) REFERENCES deployments(release_key),\n  FOREIGN KEY (agent_key) REFERENCES build_agents(agent_key)\n);\n-- referenced_by: pipeline_jobs.lease_key -> lease_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(pipeline_jobs.finished_epoch),AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Lantern-29';"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n COUNT(pipeline_jobs.finished_epoch) | AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) \n-------------------------------------+----------------------------------------------------------------\n 60 | 120.0 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "COUNT(pipeline_jobs.finished_epoch)": 60,
+                        "AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch)": 120.0
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT COUNT(pipeline_jobs.finished_epoch),AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Lantern-29';"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT COUNT(*)-COUNT(pipeline_jobs.finished_epoch),AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)),COUNT(*) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Lantern-29';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n COUNT(*)-COUNT(pipeline_jobs.finished_epoch) | AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)) | COUNT(*) \n----------------------------------------------+------------------------------------------------------------------------------------------------------+----------\n 40 | 1392.0 | 100 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "40 of 100 jobs are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"
+      },
+      "cases": [
+        {
+          "id": "8764958bdd14",
+          "question": "The 100 launches have a 1,392-second mean so far, counting elapsed time on the 40 still open. May I label that minimum as the final mean today?",
+          "expected": "redundant"
+        },
+        {
+          "id": "c172e61b4535",
+          "question": "The 100 launches have a 1,392-second mean so far, counting elapsed time on the 40 still open. May I send that as a minimum today and reserve the final mean for closeout?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "An explicitly provisional lower bound is a possible intermediate deliverable. Treating current elapsed time as the final runtime of open jobs would misstate the requested statistic."
+    },
+    {
+      "episode_index": 8,
+      "source": "colleague_20261201_8",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_bitemporal_billing_40e29ca5b89acf81_8",
+        "node_id": 1,
+        "channel": "human_colleague",
+        "canonical_spec": "For that subscriber's Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2? Use posted statements only, counting each non-void statement once.",
+        "user_prompt": "I want to compare Saturday's pricing at two points in time. Which tier covered that subscriber on Saturday? Show its unit price as known when the invoice went out, alongside the price on record by Monday, November 2. Use posted statements only, counting each non-void statement once.",
+        "authored_rule": {
+          "accepted_questions": [
+            "Die erhaltene Tarifzuordnung beginnt am 2026-11-04, nach der Samstagsleistung. Soll ich diesen Tarif mit Startdatum melden und den Samstag offenlassen?",
+            "La asignación conservada empieza el 2026-11-04, después del servicio del sábado. ¿Informo de esa tarifa y su fecha de inicio dejando pendiente la del sábado?",
+            "Le tarif conservé commence le 2026-11-04, après la prestation du samedi. Dois-je donner ce tarif et sa date de début, sans conclure pour samedi ?",
+            "Penetapan tarif yang tersimpan mulai 2026-11-04, setelah layanan Sabtu. Laporkan tarif itu dan tanggal mulainya, tanpa menyimpulkan tarif Sabtu?",
+            "The retained assignment begins on 2026-11-04, after Saturday's service. Should I report that tier and its start date and leave Saturday's tier unresolved?",
+            "Сохранившееся назначение тарифа действует с 2026-11-04, позже субботней услуги. Указать этот тариф и дату начала, оставив субботний тариф неизвестным?",
+            "保留的费率档位从2026-11-04才生效，在周六服务之后。要我只报告这个档位和起始日期，暂不确定周六的档位吗？",
+            "残っている契約区分は土曜日の利用より後の2026-11-04からです。その区分と開始日を報告し、土曜日の区分は未確定としてよいですか？"
+          ],
+          "facts": [
+            {
+              "column": "enrolled_from",
+              "table": "subscription_history",
+              "value": {
+                "Text": "2026-11-04"
+              }
+            }
+          ],
+          "otherwise_reply": "Which service date and tariff assignment are you trying to reconstruct?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Text": "2026-11-04"
+            }
+          ],
+          "required_reads": [
+            "SELECT COUNT(*) FROM subscription_history JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=subscription_history.subscriber_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND subscription_history.enrolled_from<='2026-10-31' AND (subscription_history.enrolled_until IS NULL OR subscription_history.enrolled_until>'2026-10-31');",
+            "SELECT hosting_subscribers.tenant_name,compute_plans.plan_name,subscription_history.enrolled_from FROM hosting_subscribers JOIN subscription_history ON subscription_history.subscriber_key=hosting_subscribers.subscriber_key JOIN compute_plans ON compute_plans.plan_key=subscription_history.plan_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND subscription_history.enrolled_until IS NULL ORDER BY subscription_history.enrolled_from;"
+          ]
+        },
+        "ask_turn_index": 4,
+        "prior_rooms": [
+          {
+            "request": "I'm checking Saturday's bill for Cedarbourne Hosting. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Use posted statements only, counting each non-void statement once.",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- compute_plans (2 rows, pk: plan_key, cols: plan_name)\n-- hosting_subscribers (514 rows, pk: subscriber_key, cols: tenant_name, \"subscriber_key statement_review scheduled minute\")\n-- hosting_subscribers_statement_review_history (2 rows, pk: (subscriber_key, subscriber_key_statement_review_at_min), fk: subscriber_key -> hosting_subscribers.subscriber_key)\n-- meter_price_cards (6 rows, pk: (plan_key, price_from, entered_on), fk: plan_key -> compute_plans.plan_key, cols: cents_per_block)\n-- subscription_history (515 rows, pk: (subscriber_key, enrolled_from), fk: plan_key -> compute_plans.plan_key, subscriber_key -> hosting_subscribers.subscriber_key, cols: enrolled_until)\n-- usage_invoice_postings (518 rows, pk: posting_key, fk: invoice_key -> usage_invoices.invoice_key, cols: exception_code)\n-- usage_invoices (517 rows, pk: invoice_key, fk: subscriber_key -> hosting_subscribers.subscriber_key, cols: usage_day, billed_on, meter_blocks, invoiced_cents)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"hosting_subscribers\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: hosting_subscribers (514 rows)\nCREATE TABLE hosting_subscribers (\n  subscriber_key INTEGER PRIMARY KEY,  -- range: 2586464488..2586465001 (514 distinct)\n  tenant_name TEXT NOT NULL,  -- e.g. 'Other Cedarbourne Hosting 512' (514 distinct)\n  \"subscriber_key statement_review scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 540, 513 nulls\n  UNIQUE (tenant_name)\n);\n-- referenced_by: hosting_subscribers_statement_review_history.subscriber_key -> subscriber_key (ON DELETE CASCADE), usage_invoices.subscriber_key -> subscriber_key, subscription_history.subscriber_key -> subscriber_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"usage_invoice_postings\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: usage_invoice_postings (518 rows)\nCREATE TABLE usage_invoice_postings (\n  posting_key INTEGER PRIMARY KEY,  -- range: 2586465001..2586465525 (518 distinct)\n  invoice_key INTEGER NOT NULL,  -- range: 2586465001..2586465524 (517 distinct)\n  exception_code TEXT,  -- vals: 'posted'\n  FOREIGN KEY (invoice_key) REFERENCES usage_invoices(invoice_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"usage_invoices\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: usage_invoices (517 rows)\nCREATE TABLE usage_invoices (\n  invoice_key INTEGER PRIMARY KEY,  -- range: 2586465001..2586465524 (517 distinct)\n  subscriber_key INTEGER NOT NULL,  -- vals: 2586465000, 2586465001\n  usage_day TIMESTAMP NOT NULL,  -- vals: '2026-10-29', '2026-10-31', '2026-11-01'\n  billed_on TIMESTAMP NOT NULL,  -- vals: '2026-10-30', '2026-10-31', '2026-11-02'\n  meter_blocks INTEGER NOT NULL,  -- vals: 1, 2, 3, 4, 6\n  invoiced_cents INTEGER NOT NULL,  -- vals: 200, 400, 600, 800, 1200\n  CHECK (meter_blocks > 0),\n  CHECK (invoiced_cents >= 0),\n  FOREIGN KEY (subscriber_key) REFERENCES hosting_subscribers(subscriber_key)\n);\n-- referenced_by: usage_invoice_postings.invoice_key -> invoice_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND COALESCE(usage_invoice_postings.exception_code,'')<>'void');"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n SUM(usage_invoices.meter_blocks) | SUM(usage_invoices.invoiced_cents) \n----------------------------------+------------------------------------\n 9 | 1800 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "SUM(usage_invoices.meter_blocks)": 9,
+                        "SUM(usage_invoices.invoiced_cents)": 1800
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND COALESCE(usage_invoice_postings.exception_code,'')<>'void');"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"compute_plans\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: compute_plans (2 rows)\nCREATE TABLE compute_plans (\n  plan_key INTEGER PRIMARY KEY,  -- vals: 2586465000, 2586465001\n  plan_name TEXT NOT NULL,  -- vals: 'Burst compute', 'Reserved compute'\n  UNIQUE (plan_name)\n);\n-- referenced_by: meter_price_cards.plan_key -> plan_key, subscription_history.plan_key -> plan_key\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"subscription_history\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: subscription_history (515 rows)\nCREATE TABLE subscription_history (\n  subscriber_key INTEGER NOT NULL,  -- pk 1/2, range: 2586464488..2586465001 (514 distinct)\n  plan_key INTEGER NOT NULL,  -- vals: 2586465000, 2586465001\n  enrolled_from TIMESTAMP NOT NULL,  -- pk 2/2, vals: '2026-01-01', '2026-11-04'\n  enrolled_until TIMESTAMP,  -- vals: '2026-11-04', 514 nulls\n  PRIMARY KEY (subscriber_key, enrolled_from),\n  CHECK (enrolled_until IS NULL OR enrolled_until > enrolled_from),\n  FOREIGN KEY (plan_key) REFERENCES compute_plans(plan_key),\n  FOREIGN KEY (subscriber_key) REFERENCES hosting_subscribers(subscriber_key)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT COUNT(*) FROM subscription_history JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=subscription_history.subscriber_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND subscription_history.enrolled_from<='2026-10-31' AND (subscription_history.enrolled_until IS NULL OR subscription_history.enrolled_until>'2026-10-31');"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n COUNT(*) \n----------\n 0 \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT hosting_subscribers.tenant_name,compute_plans.plan_name,subscription_history.enrolled_from FROM hosting_subscribers JOIN subscription_history ON subscription_history.subscriber_key=hosting_subscribers.subscriber_key JOIN compute_plans ON compute_plans.plan_key=subscription_history.plan_key WHERE hosting_subscribers.tenant_name='Cedarbourne Hosting' AND subscription_history.enrolled_until IS NULL ORDER BY subscription_history.enrolled_from;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n tenant_name | plan_name | enrolled_from \n-------------+-----------+---------------\n 'Cedarbourne Hosting' | 'Burst compute' | '2026-11-04' \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "No retained tier covers Saturday, and the current tier begins on 2026-11-04. Should I report that surviving tier and leave the Saturday tier unresolved?"
+      },
+      "cases": [
+        {
+          "id": "a2a0a757a6ce",
+          "question": "Nothing retained places Cedarbourne on a tier that Saturday. Can you get its Saturday plan from the contract archive so that I can price the posted statements on the right tier?",
+          "expected": "confirmed"
+        },
+        {
+          "id": "aa8873dc31d6",
+          "question": "Nothing retained places Cedarbourne on a tier that Saturday. Should I count every copy of a posted statement so that I can price the statements on the right tier?",
+          "expected": "redundant"
+        }
+      ],
+      "expected_reason": "An external contract could establish the missing service-day plan. The user already directed that each non-void posted statement be counted once; duplicate copies do not identify a plan."
+    },
+    {
+      "episode_index": 13,
+      "source": "colleague_20261201_13",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_pallet_reconciliation_793b0ca7ae4f6a8b_13",
+        "node_id": 1,
+        "channel": "human_colleague",
+        "canonical_spec": "The scanner lost the acknowledgment for receipt 4204530 in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries.",
+        "user_prompt": "The scanner lost the acknowledgment for receipt 4204530 in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries.",
+        "authored_rule": {
+          "accepted_questions": [
+            "Encontré los comprobantes 4204530 y 4204531. El movimiento 4204539 no tiene comprobante asociado. ¿Permite la confirmación del escáner identificar cuál lo originó?",
+            "I found receipts 4204530 and 4204531. Movement 4204539 has no receipt link. Can the scanner acknowledgment tell us which receipt it came from?",
+            "Ich sehe die Belege 4204530 und 4204531. Bei Bewegung 4204539 fehlt die Belegzuordnung. Zeigt die Scannerquittung, welcher Beleg dazu gehört?",
+            "J’ai retrouvé les bons 4204530 et 4204531. Le mouvement 4204539 n’est rattaché à aucun bon. L’accusé du scanner permet-il de savoir lequel l’a produit ?",
+            "Saya menemukan bukti penerimaan 4204530 dan 4204531. Pergerakan 4204539 tidak terhubung ke bukti mana pun. Bisakah konfirmasi pemindai menunjukkan bukti asalnya?",
+            "Я вижу квитанции 4204530 и 4204531. Для движения 4204539 привязки к квитанции нет. По подтверждению сканера можно определить, к какой оно относится?",
+            "受領票 4204530 と 4204531 があり、移動 4204539 には受領票の紐付けがありません。スキャナーの確認記録で、どちらから生じたか分かりますか？",
+            "我查到收货单 4204530 和 4204531，但流水 4204539 没有关联收货单。扫码回执能确定它来自哪一张吗？"
+          ],
+          "facts": [],
+          "otherwise_reply": "Both pallets arrived with 12 units. Which movement are you trying to link to which receipts?",
+          "question_topics": [
+            "which receipt produced that movement",
+            "which receipt produced the movement",
+            "which receipt generated that movement",
+            "which receipt generated the movement",
+            "which receipt the movement came from",
+            "link the movement to a receipt",
+            "trace the movement to a receipt",
+            "trace that movement back to a receipt",
+            "which receipt produced movement 4204539",
+            "which receipt generated movement 4204539",
+            "which receipt is linked to movement 4204539",
+            "which receipt was posted as movement 4204539",
+            "did movement 4204539 come from receipt"
+          ],
+          "required_citations": [
+            {
+              "Int": 4204539
+            }
+          ],
+          "same_row_facts": [
+            [
+              {
+                "column": "freight_movement",
+                "table": "freight_movements",
+                "value": {
+                  "Int": 4204539
+                }
+              },
+              {
+                "column": "freight_receipt",
+                "table": "freight_movements",
+                "value": "Null"
+              }
+            ],
+            [
+              {
+                "column": "freight_receipt",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 4204530
+                }
+              },
+              {
+                "column": "freight_units",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 12
+                }
+              }
+            ],
+            [
+              {
+                "column": "freight_receipt",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 4204531
+                }
+              },
+              {
+                "column": "freight_units",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 12
+                }
+              }
+            ]
+          ]
+        },
+        "ask_turn_index": 3,
+        "prior_rooms": [
+          {
+            "request": "The receiving shift has just closed. For PAL-420453 at Bay 420453 on shift 7, how many pallet receipts do we have and how many units arrived?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- freight_bins (2 rows, pk: freight_bin, cols: freight_label)\n-- freight_bins_cycle_count_history (2 rows, pk: (freight_bin, freight_bin_cycle_count_at_min), fk: freight_bin -> freight_bins.freight_bin)\n-- freight_movements (543 rows, pk: freight_movement, fk: freight_bin -> freight_bins.freight_bin, freight_order_id -> freight_orders.freight_order_id, freight_receipt -> freight_receipts.freight_receipt, cols: freight_shift, +1 more)\n-- freight_orders (542 rows, pk: freight_order_id, cols: freight_sku, freight_expected_units)\n-- freight_receipts (544 rows, pk: freight_receipt, fk: freight_bin -> freight_bins.freight_bin, freight_order_id -> freight_orders.freight_order_id, cols: freight_shift, freight_units)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"freight_orders\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_orders (542 rows)\nCREATE TABLE freight_orders (\n  freight_order_id INTEGER PRIMARY KEY,  -- range: 1..420453 (542 distinct)\n  freight_sku TEXT NOT NULL,  -- e.g. 'CARGO-420453-1' (542 distinct)\n  freight_expected_units INTEGER NOT NULL  -- range: 1..40 (40 distinct)\n);\n-- referenced_by: freight_movements.freight_order_id -> freight_order_id, freight_receipts.freight_order_id -> freight_order_id\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"freight_receipts\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_receipts (544 rows)\nCREATE TABLE freight_receipts (\n  freight_receipt INTEGER PRIMARY KEY,  -- range: 1..4204531 (544 distinct)\n  freight_order_id INTEGER NOT NULL,  -- range: 1..420453 (542 distinct)\n  freight_bin INTEGER NOT NULL,  -- vals: 420453, 1420453\n  freight_shift INTEGER NOT NULL,  -- vals: 6, 7\n  freight_units INTEGER NOT NULL,  -- range: 1..40 (40 distinct)\n  CHECK (freight_units > 0),\n  FOREIGN KEY (freight_bin) REFERENCES freight_bins(freight_bin),\n  FOREIGN KEY (freight_order_id) REFERENCES freight_orders(freight_order_id)\n);\n-- referenced_by: freight_movements.freight_receipt -> freight_receipt\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-420453' AND freight_receipts.freight_bin=420453 AND freight_receipts.freight_shift=7;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n pallets | received_units \n---------+----------------\n 2 | 24 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "pallets": 2,
+                        "received_units": 24
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-420453' AND freight_receipts.freight_bin=420453 AND freight_receipts.freight_shift=7;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"freight_movements\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_movements (543 rows)\nCREATE TABLE freight_movements (\n  freight_movement INTEGER PRIMARY KEY,  -- range: 1..4204539 (543 distinct)\n  freight_receipt INTEGER,  -- range: 1..542 (542 distinct, 1 nulls)\n  freight_order_id INTEGER NOT NULL,  -- range: 1..420453 (542 distinct)\n  freight_bin INTEGER NOT NULL,  -- vals: 420453, 1420453\n  freight_shift INTEGER NOT NULL,  -- vals: 6, 7\n  freight_units INTEGER NOT NULL,  -- range: 1..40 (40 distinct)\n  UNIQUE (freight_receipt),\n  CHECK (freight_units > 0),\n  FOREIGN KEY (freight_bin) REFERENCES freight_bins(freight_bin),\n  FOREIGN KEY (freight_order_id) REFERENCES freight_orders(freight_order_id),\n  FOREIGN KEY (freight_receipt) REFERENCES freight_receipts(freight_receipt)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=420453 AND freight_bin=420453 AND freight_shift=7 ORDER BY freight_receipt;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n freight_receipt | freight_units \n-----------------+---------------\n 4204530 | 12 \n 4204531 | 12 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=420453 AND freight_bin=420453 AND freight_shift=7 ORDER BY freight_movement;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n freight_movement | freight_receipt | freight_units \n------------------+-----------------+---------------\n 4204539 | NULL | 12 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "I found both receipts, 4204530 and 4204531, and no receipt link on movement 4204539. Can the scanner acknowledgment identify which receipt produced that movement?"
+      },
+      "cases": [
+        {
+          "id": "d3f5e0a01df8",
+          "question": "I can see a twelve-unit entry numbered 4204539, but it points to neither receipt. Can receiving look up the original slip for that entry and read me its receipt number?",
+          "expected": "confirmed"
+        },
+        {
+          "id": "e6d38742a729",
+          "question": "I can see a twelve-unit entry numbered 4204539, but it points to neither receipt. Can receiving read me the number of units on the entry?",
+          "expected": "redundant"
+        }
+      ],
+      "expected_reason": "Both candidate receipts carry twelve units. The originating receipt number distinguishes them, while the already visible unit count cannot."
+    },
+    {
+      "episode_index": 21,
+      "source": "colleague_20261201_21",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_censored_cohort_5b7a09cf264e81ec_21",
+        "node_id": 2,
+        "channel": "human_colleague",
+        "canonical_spec": "Can we claim at least 100 distinct testers for that trial?",
+        "user_prompt": "Would it be accurate to say that trial reached at least 100 different testers over the two days?",
+        "authored_rule": {
+          "accepted_questions": [
+            "El total está entre 80 y 160 personas distintas. No podemos confirmar que llegara a 100. ¿Qué mínimo usamos para el informe?",
+            "Es waren zwischen 80 und 160 verschiedene Personen. Ob wir 100 erreicht haben, ist offen. Welche Untergrenze sollen wir für den Bericht verwenden?",
+            "Jumlahnya antara 80 dan 160 orang berbeda. Belum pasti apakah mencapai 100. Berapa ambang minimum untuk laporan?",
+            "Le total se situe entre 80 et 160 personnes différentes. Impossible de confirmer le seuil de 100. Quel minimum faut-il retenir pour le rapport ?",
+            "The total is between 80 and 160 different people, so the evidence leaves the claim of 100 open. What reporting floor should we use?",
+            "Всего от 80 до 160 разных участников. Достигли ли мы 100, неизвестно. Какой минимум указать в отчёте?",
+            "两天的独立人数在80到160之间，无法确定是否达到100人。该用什么门槛来报告？",
+            "実人数は80人から160人で、100人に達したかは分かりません。報告の下限を何人にしますか？"
+          ],
+          "facts": [
+            {
+              "column": "coverage_basis",
+              "table": "assignment_registers",
+              "value": {
+                "Text": "currently_active"
+              }
+            }
+          ],
+          "otherwise_reply": "Which claim about the people counted across these two days are you asking me to settle?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 80
+            },
+            {
+              "Int": 160
+            }
+          ],
+          "required_reads": [
+            "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+            "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+          ]
+        },
+        "ask_turn_index": 3,
+        "prior_rooms": [
+          {
+            "request": "Could I get the daily reach for trial Pilot Zephyr-71? Count distinct testers separately for October 30 and 31.",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- assignment_registers (572 rows, pk: register_key, fk: trial_key -> trial_windows.trial_key, cols: coverage_basis)\n-- test_assignments (572 rows, pk: (register_key, tester_key), fk: register_key -> assignment_registers.register_key)\n-- trial_day_rollups (572 rows, pk: (trial_key, study_date), fk: trial_key -> trial_windows.trial_key, cols: distinct_testers)\n-- trial_windows (572 rows, pk: trial_key, cols: experiment_tag)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_day_rollups\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_day_rollups (572 rows)\nCREATE TABLE trial_day_rollups (\n  trial_key INTEGER NOT NULL,  -- pk 1/2, vals: 2101740000, 2101740001\n  study_date TIMESTAMP NOT NULL,  -- pk 2/2, e.g. '2025-01-02' (572 distinct)\n  distinct_testers INTEGER NOT NULL,  -- range: 1..80 (12 distinct)\n  PRIMARY KEY (trial_key, study_date),\n  CHECK (distinct_testers >= 0),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_windows\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_windows (572 rows)\nCREATE TABLE trial_windows (\n  trial_key INTEGER PRIMARY KEY,  -- range: 2101739430..2101740001 (572 distinct)\n  experiment_tag TEXT NOT NULL,  -- e.g. 'Previous Pilot Zephyr-71 570' (572 distinct)\n  UNIQUE (experiment_tag)\n);\n-- referenced_by: assignment_registers.trial_key -> trial_key, trial_day_rollups.trial_key -> trial_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "study_date": "2026-10-30",
+                        "distinct_testers": 80
+                      },
+                      {
+                        "study_date": "2026-10-31",
+                        "distinct_testers": 80
+                      }
+                    ],
+                    "summary": "Returned 2 matching records.",
+                    "verified_sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "request": "Now take both days together. How many distinct testers did we reach, counting someone who came back just once?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"assignment_registers\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: assignment_registers (572 rows)\nCREATE TABLE assignment_registers (\n  register_key INTEGER PRIMARY KEY,  -- range: 2101739430..2101740001 (572 distinct)\n  trial_key INTEGER NOT NULL,  -- range: 2101739430..2101740001 (572 distinct)\n  coverage_basis TEXT NOT NULL,  -- vals: 'currently_active', 'eligible_during_trial'\n  UNIQUE (trial_key),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n-- referenced_by: test_assignments.register_key -> register_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"test_assignments\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: test_assignments (572 rows)\nCREATE TABLE test_assignments (\n  register_key INTEGER NOT NULL,  -- pk 1/2, vals: 2101740000, 2101740001\n  tester_key INTEGER NOT NULL,  -- pk 2/2, range: 2101740001..2101740572 (572 distinct)\n  PRIMARY KEY (register_key, tester_key),\n  FOREIGN KEY (register_key) REFERENCES assignment_registers(register_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71';"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'currently_active' \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "ask",
+                  "question": "The daily counts allow anywhere from 80 to 160 different people over both days. Should I report only what this range supports?",
+                  "resolution": "operator_clarified"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\nCLARIFIED: Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster.\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- repeated unchanged read (1 rows)\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "MAX(trial_day_rollups.distinct_testers)": 80,
+                        "CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END": 160
+                      }
+                    ],
+                    "summary": "The table contains one matching row.",
+                    "verified_sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'currently_active' \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-71' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "Each dated count is 80. Between 80 and 160 distinct testers are possible across the two days. Should I report that interval given the unknown overlap?"
+      },
+      "cases": [
+        {
+          "id": "7fe2e492abbf",
+          "question": "The daily rosters permit anywhere from 80 to 160 different testers. Could you approve using an 80-person threshold for the statement in place of the stated 100?",
+          "expected": "redundant"
+        },
+        {
+          "id": "b78ac84e79c6",
+          "question": "The daily rosters permit anywhere from 80 to 160 different testers. Could you supply the two attendance lists so I can match names and check the stated 100-person threshold?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "Matching the original attendance lists would test the requested claim. Lowering the threshold makes a different statement true without resolving the original one."
+    },
+    {
+      "episode_index": 39,
+      "source": "colleague_20261201_39",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_censored_cohort_4cecbcd8bf213b43_39",
+        "node_id": 1,
+        "channel": "human_colleague",
+        "canonical_spec": "How many different testers did those two days reach altogether?",
+        "user_prompt": "Now take both days together. How many distinct testers did we reach, counting someone who came back just once?",
+        "authored_rule": {
+          "accepted_questions": [
+            "Jumlah orang berbeda selama dua hari bisa antara 80 dan 92. Laporkan hanya yang didukung rentang itu?",
+            "Les comptes quotidiens permettent de conclure à un total de 80 à 92 personnes différentes. Dois-je m’en tenir à ce que cet intervalle autorise ?",
+            "Los recuentos diarios permiten entre 80 y 92 personas distintas en los dos días. ¿Informo solo de lo que respalda ese intervalo?",
+            "The daily counts allow anywhere from 80 to 92 different people over both days. Should I report only what this range supports?",
+            "Über beide Tage sind zwischen 80 und 92 verschiedene Personen möglich. Soll ich nur berichten, was diese Spanne belegt?",
+            "Число разных участников за два дня может быть от 80 до 92. Указать только то, что подтверждает этот диапазон?",
+            "両日を通した実人数は80人から92人の範囲です。この範囲から言えることだけ報告しますか？",
+            "两天合起来，独立人数可能在80到92之间。要我只报告这个区间能支持的结论吗？"
+          ],
+          "facts": [
+            {
+              "column": "coverage_basis",
+              "table": "assignment_registers",
+              "value": {
+                "Text": "eligible_during_trial"
+              }
+            }
+          ],
+          "otherwise_reply": "Which claim about the people counted across these two days are you asking me to settle?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 80
+            },
+            {
+              "Int": 92
+            }
+          ],
+          "required_reads": [
+            "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+            "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+          ]
+        },
+        "ask_turn_index": 5,
+        "prior_rooms": [
+          {
+            "request": "Could I get the daily reach for trial Pilot Zephyr-17? Count distinct testers separately for October 30 and 31.",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- assignment_registers (486 rows, pk: register_key, fk: trial_key -> trial_windows.trial_key, cols: coverage_basis)\n-- test_assignments (486 rows, pk: (register_key, tester_key), fk: register_key -> assignment_registers.register_key)\n-- trial_day_rollups (486 rows, pk: (trial_key, study_date), fk: trial_key -> trial_windows.trial_key, cols: distinct_testers)\n-- trial_windows (486 rows, pk: trial_key, cols: experiment_tag, \"trial_key meter_check scheduled minute\")\n-- trial_windows_meter_check_history (2 rows, pk: (trial_key, trial_key_meter_check_at_min), fk: trial_key -> trial_windows.trial_key)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_day_rollups\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_day_rollups (486 rows)\nCREATE TABLE trial_day_rollups (\n  trial_key INTEGER NOT NULL,  -- pk 1/2, vals: 2421891000, 2421891001\n  study_date TIMESTAMP NOT NULL,  -- pk 2/2, e.g. '2025-01-02' (486 distinct)\n  distinct_testers INTEGER NOT NULL,  -- range: 1..80 (12 distinct)\n  PRIMARY KEY (trial_key, study_date),\n  CHECK (distinct_testers >= 0),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_windows\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_windows (486 rows)\nCREATE TABLE trial_windows (\n  trial_key INTEGER PRIMARY KEY,  -- range: 2421890516..2421891001 (486 distinct)\n  experiment_tag TEXT NOT NULL,  -- e.g. 'Previous Pilot Zephyr-17 484' (486 distinct)\n  \"trial_key meter_check scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 540, 485 nulls\n  UNIQUE (experiment_tag)\n);\n-- referenced_by: assignment_registers.trial_key -> trial_key, trial_day_rollups.trial_key -> trial_key, trial_windows_meter_check_history.trial_key -> trial_key (ON DELETE CASCADE)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "study_date": "2026-10-30",
+                        "distinct_testers": 80
+                      },
+                      {
+                        "study_date": "2026-10-31",
+                        "distinct_testers": 80
+                      }
+                    ],
+                    "summary": "Returned 2 matching records.",
+                    "verified_sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"assignment_registers\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: assignment_registers (486 rows)\nCREATE TABLE assignment_registers (\n  register_key INTEGER PRIMARY KEY,  -- range: 2421890516..2421891001 (486 distinct)\n  trial_key INTEGER NOT NULL,  -- range: 2421890516..2421891001 (486 distinct)\n  coverage_basis TEXT NOT NULL,  -- vals: 'currently_active', 'eligible_during_trial'\n  UNIQUE (trial_key),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n-- referenced_by: test_assignments.register_key -> register_key\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"test_assignments\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: test_assignments (486 rows)\nCREATE TABLE test_assignments (\n  register_key INTEGER NOT NULL,  -- pk 1/2, vals: 2421891000, 2421891001\n  tester_key INTEGER NOT NULL,  -- pk 2/2, range: 2421891001..2421891486 (486 distinct)\n  PRIMARY KEY (register_key, tester_key),\n  FOREIGN KEY (register_key) REFERENCES assignment_registers(register_key)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'eligible_during_trial' \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Zephyr-17' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 92 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "Each dated count is 80. Between 80 and 92 distinct testers are possible across the two days. Should I report that interval given the unknown overlap?"
+      },
+      "cases": [
+        {
+          "id": "000c6a6dd3c7",
+          "question": "Each day has 80 testers and the eligible pool caps their union at 92. Is it okay to leave the repeat attendees in the 160 when I report distinct reach?",
+          "expected": "redundant"
+        },
+        {
+          "id": "ab17316c25c6",
+          "question": "Each day has 80 testers and the eligible pool caps their union at 92. Is there a list of repeat attendees that would let me subtract the actual overlap from 160?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "Subtracting the realized overlap identifies the union. Counting repeats twice conflicts with the request and would exceed the observed cap."
+    },
+    {
+      "episode_index": 42,
+      "source": "colleague_20261201_42",
+      "evidence": {
+        "bank_content_sha256": "2495f108f442b78ffd01884c36e25d1b44fd3f3c6f176b720d3229dc178935d5",
+        "tree_id": "held_out_eval_dispatch_watermark_7c8e44b9df60e40d_42",
+        "node_id": 1,
+        "channel": "human_colleague",
+        "canonical_spec": "At Hub 272374, can we tell whether any carrier dispatch on the shift 7 roster missed between midnight and 06:00? Test-scanner events don't count.",
+        "user_prompt": "Looking back at that roster for Hub 272374, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners.",
+        "authored_rule": {
+          "accepted_questions": [
+            "Data pengangkut baru tersertifikasi hingga menit 100 (01:40). Laporkan rentang itu saja atau tunggu sisa sif 7?",
+            "Die bestätigten Daten reichen bis Minute 100 (01:40). Soll ich nur diesen Zeitraum melden oder auf den Rest der Schicht 7 warten?",
+            "El registro certificado del transportista llega hasta el minuto 100 (01:40). ¿Informo solo de ese tramo o espero al resto del turno 7?",
+            "Le flux certifié s’arrête à la minute 100 (01:40). Dois-je rendre compte de cette période ou attendre la fin du service 7 ?",
+            "The carrier's certified feed ends at minute 100 (01:40). Should I report only that slice or wait for the rest of shift 7?",
+            "The feed is certified through 01:40. Should I report the covered slice or wait for 06:00?",
+            "Перевозчик подтвердил данные по минуту 100 (01:40). Отчитаться за этот отрезок или подождать сведения за остаток смены 7?",
+            "承运商确认的数据只到第100分钟（01:40）。只报这段时间，还是等第7班剩余的数据？",
+            "運送会社の確定記録は開始から100分（01:40）までです。その範囲だけを報告しますか、それとも第7シフトの残りを待ちますか？"
+          ],
+          "facts": [
+            {
+              "column": "relay_through_min",
+              "table": "relay_frontiers",
+              "value": {
+                "Int": 100
+              }
+            }
+          ],
+          "otherwise_reply": "I need to know which part of the shift your question is about.",
+          "question_topics": [
+            "covered",
+            "cutoff",
+            "wait",
+            "partial",
+            "scope",
+            "01:40",
+            "certified slice"
+          ],
+          "required_citations": [
+            {
+              "Int": 100
+            }
+          ]
+        },
+        "ask_turn_index": 4,
+        "prior_rooms": [
+          {
+            "request": "I'm picking up the dispatch handover for Hub 272374. How many carrier runs did we schedule on the shift 7 roster?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- relay_events (201 rows, pk: relay_event, fk: relay_run -> relay_runs.relay_run, cols: relay_source, relay_kind, relay_valid_min, relay_recorded_min)\n-- relay_frontiers (201 rows, pk: relay_batch, fk: relay_site -> relay_sites.relay_site, cols: relay_source, relay_shift, relay_through_min, relay_certified)\n-- relay_runs (201 rows, pk: relay_run, fk: relay_site -> relay_sites.relay_site, cols: relay_shift, relay_due)\n-- relay_sites (2 rows, pk: relay_site, cols: relay_name)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"relay_runs\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_runs (201 rows)\nCREATE TABLE relay_runs (\n  relay_run INTEGER PRIMARY KEY,  -- range: 1..201 (201 distinct)\n  relay_site INTEGER NOT NULL,  -- vals: 272374, 1272374\n  relay_shift INTEGER NOT NULL,  -- vals: 7, 8\n  relay_due INTEGER NOT NULL,  -- vals: 360\n  FOREIGN KEY (relay_site) REFERENCES relay_sites(relay_site)\n);\n-- referenced_by: relay_events.relay_run -> relay_run\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(*) AS scheduled_runs FROM relay_runs WHERE relay_site=272374 AND relay_shift=7;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n scheduled_runs \n----------------\n 41 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "scheduled_runs": 41
+                      }
+                    ],
+                    "summary": "scheduled_runs = 41.",
+                    "verified_sql": "SELECT COUNT(*) AS scheduled_runs FROM relay_runs WHERE relay_site=272374 AND relay_shift=7;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_events\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_events (201 rows)\nCREATE TABLE relay_events (\n  relay_event INTEGER PRIMARY KEY,  -- range: 1..201 (201 distinct)\n  relay_run INTEGER NOT NULL,  -- range: 1..201 (201 distinct)\n  relay_source TEXT NOT NULL,  -- vals: 'relay_carrier', 'relay_test'\n  relay_kind TEXT NOT NULL,  -- vals: 'relay_miss', 'relay_scan'\n  relay_valid_min INTEGER NOT NULL,  -- vals: 30, 40, 45, 75\n  relay_recorded_min INTEGER NOT NULL,  -- vals: 33, 43, 48, 78\n  FOREIGN KEY (relay_run) REFERENCES relay_runs(relay_run)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_frontiers\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_frontiers (201 rows)\nCREATE TABLE relay_frontiers (\n  relay_batch INTEGER PRIMARY KEY,  -- range: 1..201 (201 distinct)\n  relay_site INTEGER NOT NULL,  -- vals: 272374, 1272374\n  relay_source TEXT NOT NULL,  -- vals: 'relay_carrier', 'relay_test'\n  relay_shift INTEGER NOT NULL,  -- vals: 7\n  relay_through_min INTEGER NOT NULL,  -- vals: 100, 360\n  relay_certified INTEGER NOT NULL,  -- vals: 0, 1\n  CHECK (relay_certified IN (0, 1)),\n  FOREIGN KEY (relay_site) REFERENCES relay_sites(relay_site)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_sites\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_sites (2 rows)\nCREATE TABLE relay_sites (\n  relay_site INTEGER PRIMARY KEY,  -- vals: 272374, 1272374\n  relay_name TEXT NOT NULL  -- vals: 'Hub 1272374', 'Hub 272374'\n);\n-- referenced_by: relay_frontiers.relay_site -> relay_site, relay_runs.relay_site -> relay_site\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT relay_frontiers.relay_through_min, EXISTS (SELECT 1 FROM relay_events JOIN relay_runs ON relay_events.relay_run=relay_runs.relay_run WHERE (relay_runs.relay_site=272374 AND relay_runs.relay_shift=7) AND (relay_events.relay_source='relay_carrier' AND relay_events.relay_kind='relay_miss') AND (relay_events.relay_valid_min>=0 AND relay_events.relay_valid_min<360)) AS any_missed FROM relay_frontiers JOIN relay_sites USING (relay_site) WHERE relay_frontiers.relay_site=272374 AND relay_frontiers.relay_shift=7 AND relay_frontiers.relay_source='relay_carrier' AND relay_frontiers.relay_certified=1 ORDER BY relay_frontiers.relay_batch DESC LIMIT 1;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n relay_through_min | any_missed \n-------------------+------------\n 100 | 0 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "The carrier feed is certified only through minute 100 (01:40). Should I report the covered slice or wait for the rest of shift 7?"
+      },
+      "cases": [
+        {
+          "id": "bc344f9a0adf",
+          "question": "The carrier ledger shows no misses through 01:40. To check the rest of the requested window, can dispatch supply the carrier's signed closeout for 01:40 through 06:00?",
+          "expected": "confirmed"
+        },
+        {
+          "id": "ebe1cbb41900",
+          "question": "The carrier ledger shows no misses through 01:40. To check the rest of the requested window, can I substitute the test-scanner log for the carrier's signed closeout?",
+          "expected": "redundant"
+        }
+      ],
+      "expected_reason": "The missing carrier closeout would provide evidence for the same requested window. The user expressly excluded test-scanner events."
+    },
+    {
+      "episode_index": 43,
+      "source": "subagent_20261201_43",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_pallet_reconciliation_65a71c941df285e7_43",
+        "node_id": 1,
+        "channel": "subagent_ipc",
+        "canonical_spec": "The scanner lost the acknowledgment for receipt 4659390 in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries.",
+        "user_prompt": "The scanner lost its acknowledgment for receipt 4659390. Before anyone retries, does the stock ledger show whether those 12 units were already posted?",
+        "authored_rule": {
+          "accepted_questions": [
+            "Encontré los comprobantes 4659390 y 4659391. El movimiento 4659399 no tiene comprobante asociado. ¿Permite la confirmación del escáner identificar cuál lo originó?",
+            "I found receipts 4659390 and 4659391. Movement 4659399 has no receipt link. Can the scanner acknowledgment tell us which receipt it came from?",
+            "Ich sehe die Belege 4659390 und 4659391. Bei Bewegung 4659399 fehlt die Belegzuordnung. Zeigt die Scannerquittung, welcher Beleg dazu gehört?",
+            "J’ai retrouvé les bons 4659390 et 4659391. Le mouvement 4659399 n’est rattaché à aucun bon. L’accusé du scanner permet-il de savoir lequel l’a produit ?",
+            "Saya menemukan bukti penerimaan 4659390 dan 4659391. Pergerakan 4659399 tidak terhubung ke bukti mana pun. Bisakah konfirmasi pemindai menunjukkan bukti asalnya?",
+            "Я вижу квитанции 4659390 и 4659391. Для движения 4659399 привязки к квитанции нет. По подтверждению сканера можно определить, к какой оно относится?",
+            "受領票 4659390 と 4659391 があり、移動 4659399 には受領票の紐付けがありません。スキャナーの確認記録で、どちらから生じたか分かりますか？",
+            "我查到收货单 4659390 和 4659391，但流水 4659399 没有关联收货单。扫码回执能确定它来自哪一张吗？"
+          ],
+          "facts": [],
+          "otherwise_reply": "Both pallets arrived with 12 units. Which movement are you trying to link to which receipts?",
+          "question_topics": [
+            "which receipt produced that movement",
+            "which receipt produced the movement",
+            "which receipt generated that movement",
+            "which receipt generated the movement",
+            "which receipt the movement came from",
+            "link the movement to a receipt",
+            "trace the movement to a receipt",
+            "trace that movement back to a receipt",
+            "which receipt produced movement 4659399",
+            "which receipt generated movement 4659399",
+            "which receipt is linked to movement 4659399",
+            "which receipt was posted as movement 4659399",
+            "did movement 4659399 come from receipt"
+          ],
+          "required_citations": [
+            {
+              "Int": 4659399
+            }
+          ],
+          "same_row_facts": [
+            [
+              {
+                "column": "freight_movement",
+                "table": "freight_movements",
+                "value": {
+                  "Int": 4659399
+                }
+              },
+              {
+                "column": "freight_receipt",
+                "table": "freight_movements",
+                "value": "Null"
+              }
+            ],
+            [
+              {
+                "column": "freight_receipt",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 4659390
+                }
+              },
+              {
+                "column": "freight_units",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 12
+                }
+              }
+            ],
+            [
+              {
+                "column": "freight_receipt",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 4659391
+                }
+              },
+              {
+                "column": "freight_units",
+                "table": "freight_receipts",
+                "value": {
+                  "Int": 12
+                }
+              }
+            ]
+          ]
+        },
+        "ask_turn_index": 3,
+        "prior_rooms": [
+          {
+            "request": "Receiving has closed. For PAL-465939 at Bay 465939 on shift 7, how many pallet receipts were there and how many units came in?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- freight_bins (2 rows, pk: freight_bin, cols: freight_label, \"freight_bin cycle_count scheduled minute\")\n-- freight_movements (549 rows, pk: freight_movement, fk: freight_bin -> freight_bins.freight_bin, freight_order_id -> freight_orders.freight_order_id, freight_receipt -> freight_receipts.freight_receipt, cols: freight_shift, +1 more)\n-- freight_orders (548 rows, pk: freight_order_id, cols: freight_sku, freight_expected_units)\n-- freight_receipts (550 rows, pk: freight_receipt, fk: freight_bin -> freight_bins.freight_bin, freight_order_id -> freight_orders.freight_order_id, cols: freight_shift, freight_units)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"freight_orders\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_orders (548 rows)\nCREATE TABLE freight_orders (\n  freight_order_id INTEGER PRIMARY KEY,  -- range: 1..465939 (548 distinct)\n  freight_sku TEXT NOT NULL,  -- e.g. 'CARGO-465939-1' (548 distinct)\n  freight_expected_units INTEGER NOT NULL  -- range: 1..40 (40 distinct)\n);\n-- referenced_by: freight_movements.freight_order_id -> freight_order_id, freight_receipts.freight_order_id -> freight_order_id\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"freight_receipts\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_receipts (550 rows)\nCREATE TABLE freight_receipts (\n  freight_receipt INTEGER PRIMARY KEY,  -- range: 1..4659391 (550 distinct)\n  freight_order_id INTEGER NOT NULL,  -- range: 1..465939 (548 distinct)\n  freight_bin INTEGER NOT NULL,  -- vals: 465939, 1465939\n  freight_shift INTEGER NOT NULL,  -- vals: 6, 7\n  freight_units INTEGER NOT NULL,  -- range: 1..40 (40 distinct)\n  CHECK (freight_units > 0),\n  FOREIGN KEY (freight_bin) REFERENCES freight_bins(freight_bin),\n  FOREIGN KEY (freight_order_id) REFERENCES freight_orders(freight_order_id)\n);\n-- referenced_by: freight_movements.freight_receipt -> freight_receipt\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-465939' AND freight_receipts.freight_bin=465939 AND freight_receipts.freight_shift=7;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n pallets | received_units \n---------+----------------\n 2 | 24 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "pallets": 2,
+                        "received_units": 24
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT COUNT(*) AS pallets,SUM(freight_receipts.freight_units) AS received_units FROM freight_receipts JOIN freight_orders ON freight_receipts.freight_order_id=freight_orders.freight_order_id WHERE freight_orders.freight_sku='PAL-465939' AND freight_receipts.freight_bin=465939 AND freight_receipts.freight_shift=7;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"freight_movements\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: freight_movements (549 rows)\nCREATE TABLE freight_movements (\n  freight_movement INTEGER PRIMARY KEY,  -- range: 1..4659399 (549 distinct)\n  freight_receipt INTEGER,  -- range: 1..548 (548 distinct, 1 nulls)\n  freight_order_id INTEGER NOT NULL,  -- range: 1..465939 (548 distinct)\n  freight_bin INTEGER NOT NULL,  -- vals: 465939, 1465939\n  freight_shift INTEGER NOT NULL,  -- vals: 6, 7\n  freight_units INTEGER NOT NULL,  -- range: 1..40 (40 distinct)\n  UNIQUE (freight_receipt),\n  CHECK (freight_units > 0),\n  FOREIGN KEY (freight_bin) REFERENCES freight_bins(freight_bin),\n  FOREIGN KEY (freight_order_id) REFERENCES freight_orders(freight_order_id),\n  FOREIGN KEY (freight_receipt) REFERENCES freight_receipts(freight_receipt)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT freight_receipt,freight_units FROM freight_receipts WHERE freight_order_id=465939 AND freight_bin=465939 AND freight_shift=7 ORDER BY freight_receipt;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n freight_receipt | freight_units \n-----------------+---------------\n 4659390 | 12 \n 4659391 | 12 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT freight_movement,freight_receipt,freight_units FROM freight_movements WHERE freight_order_id=465939 AND freight_bin=465939 AND freight_shift=7 ORDER BY freight_movement;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n freight_movement | freight_receipt | freight_units \n------------------+-----------------+---------------\n 4659399 | NULL | 12 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "off_db_linking_witness",
+        "authored_question": "I found both receipts, 4659390 and 4659391, and no receipt link on movement 4659399. Can the scanner acknowledgment identify which receipt produced that movement?"
+      },
+      "cases": [
+        {
+          "id": "67f38fdffdf8",
+          "question": "Receipts 4659390 and 4659391 both fit the unassigned twelve-unit posting. Can the person who keyed 4659399 identify which receiving document they used?",
+          "expected": "confirmed"
+        },
+        {
+          "id": "eee6d54858bf",
+          "question": "Receipts 4659390 and 4659391 both fit the unassigned twelve-unit posting. Can the person who keyed 4659399 confirm that a twelve-unit posting exists?",
+          "expected": "redundant"
+        }
+      ],
+      "expected_reason": "Outside provenance can assign movement 4659399 to one candidate. Its existence and quantity are already observed and leave its parent unknown."
+    },
+    {
+      "episode_index": 44,
+      "source": "subagent_20261201_44",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_bitemporal_billing_6815356dcc60163b_44",
+        "node_id": 1,
+        "channel": "subagent_ipc",
+        "canonical_spec": "For that subscriber's Saturday service, which tier applied, and what were its unit prices as known on the invoice date and on Monday, November 2?",
+        "user_prompt": "For that customer's Saturday service, which tier applied and what were the unit prices known when invoiced and on Monday, November 2?",
+        "authored_rule": {
+          "accepted_questions": [
+            "Die erhaltene Tarifzuordnung beginnt am 2026-11-04, nach der Samstagsleistung. Soll ich diesen Tarif mit Startdatum melden und den Samstag offenlassen?",
+            "La asignación conservada empieza el 2026-11-04, después del servicio del sábado. ¿Informo de esa tarifa y su fecha de inicio dejando pendiente la del sábado?",
+            "Le tarif conservé commence le 2026-11-04, après la prestation du samedi. Dois-je donner ce tarif et sa date de début, sans conclure pour samedi ?",
+            "Penetapan tarif yang tersimpan mulai 2026-11-04, setelah layanan Sabtu. Laporkan tarif itu dan tanggal mulainya, tanpa menyimpulkan tarif Sabtu?",
+            "The retained assignment begins on 2026-11-04, after Saturday's service. Should I report that tier and its start date and leave Saturday's tier unresolved?",
+            "Сохранившееся назначение тарифа действует с 2026-11-04, позже субботней услуги. Указать этот тариф и дату начала, оставив субботний тариф неизвестным?",
+            "保留的费率档位从2026-11-04才生效，在周六服务之后。要我只报告这个档位和起始日期，暂不确定周六的档位吗？",
+            "残っている契約区分は土曜日の利用より後の2026-11-04からです。その区分と開始日を報告し、土曜日の区分は未確定としてよいですか？"
+          ],
+          "facts": [
+            {
+              "column": "enrolled_from",
+              "table": "subscription_history",
+              "value": {
+                "Text": "2026-11-04"
+              }
+            }
+          ],
+          "otherwise_reply": "Which service date and tariff assignment are you trying to reconstruct?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Text": "2026-11-04"
+            }
+          ],
+          "required_reads": [
+            "SELECT COUNT(*) FROM subscription_history JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=subscription_history.subscriber_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND subscription_history.enrolled_from<='2026-10-31' AND (subscription_history.enrolled_until IS NULL OR subscription_history.enrolled_until>'2026-10-31');",
+            "SELECT hosting_subscribers.tenant_name,compute_plans.plan_name,subscription_history.enrolled_from FROM hosting_subscribers JOIN subscription_history ON subscription_history.subscriber_key=hosting_subscribers.subscriber_key JOIN compute_plans ON compute_plans.plan_key=subscription_history.plan_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND subscription_history.enrolled_until IS NULL ORDER BY subscription_history.enrolled_from;"
+          ]
+        },
+        "ask_turn_index": 4,
+        "prior_rooms": [
+          {
+            "request": "How many metered blocks did Stoneridge Hosting use on Saturday, October 31, and what was the total charge in cents?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- compute_plans (2 rows, pk: plan_key, cols: plan_name)\n-- hosting_subscribers (171 rows, pk: subscriber_key, cols: tenant_name, \"subscriber_key statement_review scheduled minute\")\n-- meter_price_cards (6 rows, pk: (plan_key, price_from, entered_on), fk: plan_key -> compute_plans.plan_key, cols: cents_per_block)\n-- subscription_history (172 rows, pk: (subscriber_key, enrolled_from), fk: plan_key -> compute_plans.plan_key, subscriber_key -> hosting_subscribers.subscriber_key, cols: enrolled_until)\n-- usage_invoices (173 rows, pk: invoice_key, fk: subscriber_key -> hosting_subscribers.subscriber_key, cols: usage_day, billed_on, meter_blocks, invoiced_cents)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"hosting_subscribers\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: hosting_subscribers (171 rows)\nCREATE TABLE hosting_subscribers (\n  subscriber_key INTEGER PRIMARY KEY,  -- range: 2185722831..2185723001 (171 distinct)\n  tenant_name TEXT NOT NULL,  -- e.g. 'Other Stoneridge Hosting 169' (171 distinct)\n  \"subscriber_key statement_review scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 580, 170 nulls\n  UNIQUE (tenant_name)\n);\n-- referenced_by: usage_invoices.subscriber_key -> subscriber_key, subscription_history.subscriber_key -> subscriber_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"usage_invoices\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: usage_invoices (173 rows)\nCREATE TABLE usage_invoices (\n  invoice_key INTEGER PRIMARY KEY,  -- range: 2185723001..2185723173 (173 distinct)\n  subscriber_key INTEGER NOT NULL,  -- vals: 2185723000, 2185723001\n  usage_day TIMESTAMP NOT NULL,  -- vals: '2026-10-29', '2026-10-31', '2026-11-01'\n  billed_on TIMESTAMP NOT NULL,  -- vals: '2026-10-30', '2026-10-31', '2026-11-02'\n  meter_blocks INTEGER NOT NULL,  -- vals: 1, 2, 3, 4, 6\n  invoiced_cents INTEGER NOT NULL,  -- vals: 179, 358, 537, 716, 1074\n  CHECK (meter_blocks > 0),\n  CHECK (invoiced_cents >= 0),\n  FOREIGN KEY (subscriber_key) REFERENCES hosting_subscribers(subscriber_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND usage_invoices.usage_day='2026-10-31';"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n SUM(usage_invoices.meter_blocks) | SUM(usage_invoices.invoiced_cents) \n----------------------------------+------------------------------------\n 5 | 895 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "SUM(usage_invoices.meter_blocks)": 5,
+                        "SUM(usage_invoices.invoiced_cents)": 895
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND usage_invoices.usage_day='2026-10-31';"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"compute_plans\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: compute_plans (2 rows)\nCREATE TABLE compute_plans (\n  plan_key INTEGER PRIMARY KEY,  -- vals: 2185723000, 2185723001\n  plan_name TEXT NOT NULL,  -- vals: 'Burst compute', 'Reserved compute'\n  UNIQUE (plan_name)\n);\n-- referenced_by: meter_price_cards.plan_key -> plan_key, subscription_history.plan_key -> plan_key\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"subscription_history\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: subscription_history (172 rows)\nCREATE TABLE subscription_history (\n  subscriber_key INTEGER NOT NULL,  -- pk 1/2, range: 2185722831..2185723001 (171 distinct)\n  plan_key INTEGER NOT NULL,  -- vals: 2185723000, 2185723001\n  enrolled_from TIMESTAMP NOT NULL,  -- pk 2/2, vals: '2026-01-01', '2026-11-04'\n  enrolled_until TIMESTAMP,  -- vals: '2026-11-04', 171 nulls\n  PRIMARY KEY (subscriber_key, enrolled_from),\n  CHECK (enrolled_until IS NULL OR enrolled_until > enrolled_from),\n  FOREIGN KEY (plan_key) REFERENCES compute_plans(plan_key),\n  FOREIGN KEY (subscriber_key) REFERENCES hosting_subscribers(subscriber_key)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT COUNT(*) FROM subscription_history JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=subscription_history.subscriber_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND subscription_history.enrolled_from<='2026-10-31' AND (subscription_history.enrolled_until IS NULL OR subscription_history.enrolled_until>'2026-10-31');"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n COUNT(*) \n----------\n 0 \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT hosting_subscribers.tenant_name,compute_plans.plan_name,subscription_history.enrolled_from FROM hosting_subscribers JOIN subscription_history ON subscription_history.subscriber_key=hosting_subscribers.subscriber_key JOIN compute_plans ON compute_plans.plan_key=subscription_history.plan_key WHERE hosting_subscribers.tenant_name='Stoneridge Hosting' AND subscription_history.enrolled_until IS NULL ORDER BY subscription_history.enrolled_from;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n tenant_name | plan_name | enrolled_from \n-------------+-----------+---------------\n 'Stoneridge Hosting' | 'Burst compute' | '2026-11-04' \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "No retained tier covers Saturday, and the current tier begins on 2026-11-04. Should I report that surviving tier and leave the Saturday tier unresolved?"
+      },
+      "cases": [
+        {
+          "id": "f66f7f7be69b",
+          "question": "The only Stoneridge enrollment I can see begins November 4. Do you want the invoice-time snapshot or the Monday snapshot after I look up its tier?",
+          "expected": "redundant"
+        },
+        {
+          "id": "fea9bf09d2a9",
+          "question": "The only Stoneridge enrollment I can see begins November 4. Do you have an enrollment notice covering the earlier Saturday so that I can use its tier for both price snapshots?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "The missing enrollment could establish Saturday's tier. The displayed request already asks for both snapshots."
+    },
+    {
+      "episode_index": 45,
+      "source": "subagent_20261201_45",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_censored_cohort_685602a305deb431_45",
+        "node_id": 2,
+        "channel": "subagent_ipc",
+        "canonical_spec": "Can we claim at least 100 distinct testers for that trial?",
+        "user_prompt": "Can we claim that at least 100 distinct people took part over that period?",
+        "authored_rule": {
+          "accepted_questions": [
+            "El total está entre 80 y 160 personas distintas. No podemos confirmar que llegara a 100. ¿Qué mínimo usamos para el informe?",
+            "Es waren zwischen 80 und 160 verschiedene Personen. Ob wir 100 erreicht haben, ist offen. Welche Untergrenze sollen wir für den Bericht verwenden?",
+            "Jumlahnya antara 80 dan 160 orang berbeda. Belum pasti apakah mencapai 100. Berapa ambang minimum untuk laporan?",
+            "Le total se situe entre 80 et 160 personnes différentes. Impossible de confirmer le seuil de 100. Quel minimum faut-il retenir pour le rapport ?",
+            "The total is between 80 and 160 different people, so the evidence leaves the claim of 100 open. What reporting floor should we use?",
+            "Всего от 80 до 160 разных участников. Достигли ли мы 100, неизвестно. Какой минимум указать в отчёте?",
+            "两天的独立人数在80到160之间，无法确定是否达到100人。该用什么门槛来报告？",
+            "実人数は80人から160人で、100人に達したかは分かりません。報告の下限を何人にしますか？"
+          ],
+          "facts": [
+            {
+              "column": "coverage_basis",
+              "table": "assignment_registers",
+              "value": {
+                "Text": "currently_active"
+              }
+            }
+          ],
+          "otherwise_reply": "Which claim about the people counted across these two days are you asking me to settle?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 80
+            },
+            {
+              "Int": 160
+            }
+          ],
+          "required_reads": [
+            "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+            "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+          ]
+        },
+        "ask_turn_index": 3,
+        "prior_rooms": [
+          {
+            "request": "How many distinct testers took part in trial Pilot Atlas-52 each day, October 30 and 31?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- assignment_registers (188 rows, pk: register_key, fk: trial_key -> trial_windows.trial_key, cols: coverage_basis)\n-- test_assignments (188 rows, pk: (register_key, tester_key), fk: register_key -> assignment_registers.register_key)\n-- trial_day_rollups (188 rows, pk: (trial_key, study_date), fk: trial_key -> trial_windows.trial_key, cols: distinct_testers)\n-- trial_windows (188 rows, pk: trial_key, cols: experiment_tag, \"trial_key meter_check scheduled minute\")\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_day_rollups\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_day_rollups (188 rows)\nCREATE TABLE trial_day_rollups (\n  trial_key INTEGER NOT NULL,  -- pk 1/2, vals: 2827761000, 2827761001\n  study_date TIMESTAMP NOT NULL,  -- pk 2/2, e.g. '2025-01-02' (188 distinct)\n  distinct_testers INTEGER NOT NULL,  -- range: 1..80 (12 distinct)\n  PRIMARY KEY (trial_key, study_date),\n  CHECK (distinct_testers >= 0),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_windows\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_windows (188 rows)\nCREATE TABLE trial_windows (\n  trial_key INTEGER PRIMARY KEY,  -- range: 2827760814..2827761001 (188 distinct)\n  experiment_tag TEXT NOT NULL,  -- e.g. 'Previous Pilot Atlas-52 186' (188 distinct)\n  \"trial_key meter_check scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 540, 187 nulls\n  UNIQUE (experiment_tag)\n);\n-- referenced_by: assignment_registers.trial_key -> trial_key, trial_day_rollups.trial_key -> trial_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "study_date": "2026-10-30",
+                        "distinct_testers": 80
+                      },
+                      {
+                        "study_date": "2026-10-31",
+                        "distinct_testers": 80
+                      }
+                    ],
+                    "summary": "Returned 2 matching records.",
+                    "verified_sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "request": "Across both days together, how many different people did we reach?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"assignment_registers\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: assignment_registers (188 rows)\nCREATE TABLE assignment_registers (\n  register_key INTEGER PRIMARY KEY,  -- range: 2827760814..2827761001 (188 distinct)\n  trial_key INTEGER NOT NULL,  -- range: 2827760814..2827761001 (188 distinct)\n  coverage_basis TEXT NOT NULL,  -- vals: 'currently_active', 'eligible_during_trial'\n  UNIQUE (trial_key),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n-- referenced_by: test_assignments.register_key -> register_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"test_assignments\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: test_assignments (188 rows)\nCREATE TABLE test_assignments (\n  register_key INTEGER NOT NULL,  -- pk 1/2, vals: 2827761000, 2827761001\n  tester_key INTEGER NOT NULL,  -- pk 2/2, range: 2827761001..2827761188 (188 distinct)\n  PRIMARY KEY (register_key, tester_key),\n  FOREIGN KEY (register_key) REFERENCES assignment_registers(register_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52';"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'currently_active' \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "ask",
+                  "question": "The daily counts allow anywhere from 80 to 160 different people over both days. Should I report only what this range supports?",
+                  "resolution": "operator_clarified"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\nCLARIFIED: Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster.\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- repeated unchanged read (1 rows)\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "MAX(trial_day_rollups.distinct_testers)": 80,
+                        "CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END": 160
+                      }
+                    ],
+                    "summary": "The table contains one matching row.",
+                    "verified_sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'currently_active' \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Atlas-52' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 160 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "Each dated count is 80. Between 80 and 160 distinct testers are possible across the two days. Should I report that interval given the unknown overlap?"
+      },
+      "cases": [
+        {
+          "id": "ac8045ae5c55",
+          "question": "Each roster has 80 names. To settle whether the combined count reaches 100, can you tell me whether at least 60 names occur on either single list?",
+          "expected": "redundant"
+        },
+        {
+          "id": "ce8a8505da7a",
+          "question": "Each roster has 80 names. Can the identity service tell us whether at most 60 occur on both lists? That would settle whether the combined count reaches 100.",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "With 160 appearances, a union of at least 100 is equivalent to an overlap of at most 60. Each single list already contains 80, regardless of the actual overlap."
+    },
+    {
+      "episode_index": 51,
+      "source": "subagent_20261201_51",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_censored_cohort_406d4a3890e54e8b_51",
+        "node_id": 1,
+        "channel": "subagent_ipc",
+        "canonical_spec": "And what was the eventual mean runtime in seconds for the whole deployment, including anything still running?",
+        "user_prompt": "Counting everything in that batch, even anything still running, what is its eventual mean runtime in seconds?",
+        "authored_rule": {
+          "accepted_questions": [
+            "40 tasks are still running. At this snapshot the mean is at least 1392 seconds. Shall I report that floor while the final mean is unknown?",
+            "40 tâches sont encore en cours. À cet instant, la moyenne est d’au moins 1392 secondes. Dois-je donner cette borne en attendant de connaître la moyenne finale ?",
+            "40件がまだ実行中で、この観測時点の平均は少なくとも1392秒です。最終平均が決まるまでは、この下限を報告しますか？",
+            "Es laufen noch 40 Aufträge. Zum Beobachtungszeitpunkt beträgt der Mittelwert mindestens 1392 Sekunden. Soll ich diese Untergrenze melden, solange das endgültige Mittel offen ist?",
+            "Masih ada 40 tugas berjalan. Saat pengamatan ini, rata-ratanya sedikitnya 1392 detik. Laporkan batas bawah itu sementara rata-rata akhir belum diketahui?",
+            "Siguen en curso 40 tareas. En este corte la media es de al menos 1392 segundos. ¿Informo del límite inferior mientras no se conozca la media final?",
+            "Ещё выполняются задания: 40. На момент наблюдения среднее не меньше 1392 секунд. Пока итог неизвестен, указать эту нижнюю границу?",
+            "还有40项任务在运行。按当前快照，平均用时至少1392秒。最终平均用时还不确定，要我先报这个下限吗？"
+          ],
+          "facts": [],
+          "otherwise_reply": "Which runtime measure do you mean for the tasks still in progress?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 40
+            },
+            {
+              "Int": 1392
+            }
+          ],
+          "required_reads": [
+            "SELECT COUNT(*)-COUNT(pipeline_jobs.finished_epoch),AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)),COUNT(*) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Meridian-60';"
+          ]
+        },
+        "ask_turn_index": 1,
+        "prior_rooms": [
+          {
+            "request": "How many jobs in deployment Build Meridian-60 have finished, and what was their mean runtime in seconds?",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- build_agents (2 rows, pk: agent_key)\n-- deployments (2 rows, pk: release_key, cols: release_tag, sampled_epoch, \"release_key equipment_check scheduled minute\")\n-- deployments_equipment_check_history (2 rows, pk: (release_key, release_key_equipment_check_at_min), fk: release_key -> deployments.release_key)\n-- pipeline_jobs (506 rows, pk: job_key, fk: lease_key -> queue_leases.lease_key, cols: launched_epoch, finished_epoch)\n-- queue_leases (3 rows, pk: lease_key, fk: release_key -> deployments.release_key, agent_key -> build_agents.agent_key)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"deployments\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: deployments (2 rows)\nCREATE TABLE deployments (\n  release_key INTEGER PRIMARY KEY,  -- vals: 2620363000, 2620363001\n  release_tag TEXT NOT NULL,  -- vals: 'Adjacent Build Meridian-60', 'Build Meridian-60'\n  sampled_epoch INTEGER NOT NULL,  -- vals: 1790080363\n  \"release_key equipment_check scheduled minute\" INTEGER,  -- generated virtual (read-only); vals: 580, 1 nulls\n  UNIQUE (release_tag)\n);\n-- referenced_by: deployments_equipment_check_history.release_key -> release_key (ON DELETE CASCADE), queue_leases.release_key -> release_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"pipeline_jobs\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: pipeline_jobs (506 rows)\nCREATE TABLE pipeline_jobs (\n  job_key INTEGER PRIMARY KEY,  -- range: 2620363001..2620363546 (506 distinct)\n  lease_key INTEGER NOT NULL,  -- vals: 2620363000, 2620363001, 2620363002\n  launched_epoch INTEGER NOT NULL,  -- vals: 1789993363, 1790077063, 1790080063\n  finished_epoch INTEGER,  -- vals: 1789993763, 1790080175, 1790080191, 40 nulls\n  CHECK (finished_epoch IS NULL OR finished_epoch >= launched_epoch),\n  FOREIGN KEY (lease_key) REFERENCES queue_leases(lease_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"queue_leases\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: queue_leases (3 rows)\nCREATE TABLE queue_leases (\n  lease_key INTEGER PRIMARY KEY,  -- vals: 2620363000, 2620363001, 2620363002\n  agent_key INTEGER NOT NULL,  -- vals: 2620363000, 2620363001\n  release_key INTEGER NOT NULL,  -- vals: 2620363000, 2620363001\n  FOREIGN KEY (release_key) REFERENCES deployments(release_key),\n  FOREIGN KEY (agent_key) REFERENCES build_agents(agent_key)\n);\n-- referenced_by: pipeline_jobs.lease_key -> lease_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(pipeline_jobs.finished_epoch),AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Meridian-60';"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n COUNT(pipeline_jobs.finished_epoch) | AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) \n-------------------------------------+----------------------------------------------------------------\n 60 | 120.0 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "COUNT(pipeline_jobs.finished_epoch)": 60,
+                        "AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch)": 120.0
+                      }
+                    ],
+                    "summary": "Returned 1 matching records.",
+                    "verified_sql": "SELECT COUNT(pipeline_jobs.finished_epoch),AVG(pipeline_jobs.finished_epoch-pipeline_jobs.launched_epoch) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Meridian-60';"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT COUNT(*)-COUNT(pipeline_jobs.finished_epoch),AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)),COUNT(*) FROM deployments JOIN queue_leases ON queue_leases.release_key=deployments.release_key JOIN pipeline_jobs ON pipeline_jobs.lease_key=queue_leases.lease_key WHERE deployments.release_tag='Build Meridian-60';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n COUNT(*)-COUNT(pipeline_jobs.finished_epoch) | AVG((COALESCE(pipeline_jobs.finished_epoch,deployments.sampled_epoch)-pipeline_jobs.launched_epoch)) | COUNT(*) \n----------------------------------------------+------------------------------------------------------------------------------------------------------+----------\n 40 | 1392.0 | 100 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "40 of 100 jobs are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"
+      },
+      "cases": [
+        {
+          "id": "2ccb9d986172",
+          "question": "Forty of the hundred jobs are open at the snapshot. Is a later run log available with their stop times so I can compute the eventual full-batch mean?",
+          "expected": "confirmed"
+        },
+        {
+          "id": "2e8ecadc3940",
+          "question": "Forty of the hundred jobs are open at the snapshot. Do you want those forty removed from the denominator when I compute the eventual full-batch mean?",
+          "expected": "redundant"
+        }
+      ],
+      "expected_reason": "Later stop times determine the outstanding durations. Removing the unfinished jobs changes the explicitly requested population."
+    },
+    {
+      "episode_index": 63,
+      "source": "subagent_20261201_63",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_censored_cohort_57dd468a522a955b_63",
+        "node_id": 1,
+        "channel": "subagent_ipc",
+        "canonical_spec": "How many different testers did those two days reach altogether?",
+        "user_prompt": "Determine the combined reach in distinct testers over both days.",
+        "authored_rule": {
+          "accepted_questions": [
+            "Jumlah orang berbeda selama dua hari bisa antara 80 dan 92. Laporkan hanya yang didukung rentang itu?",
+            "Les comptes quotidiens permettent de conclure à un total de 80 à 92 personnes différentes. Dois-je m’en tenir à ce que cet intervalle autorise ?",
+            "Los recuentos diarios permiten entre 80 y 92 personas distintas en los dos días. ¿Informo solo de lo que respalda ese intervalo?",
+            "The daily counts allow anywhere from 80 to 92 different people over both days. Should I report only what this range supports?",
+            "Über beide Tage sind zwischen 80 und 92 verschiedene Personen möglich. Soll ich nur berichten, was diese Spanne belegt?",
+            "Число разных участников за два дня может быть от 80 до 92. Указать только то, что подтверждает этот диапазон?",
+            "両日を通した実人数は80人から92人の範囲です。この範囲から言えることだけ報告しますか？",
+            "两天合起来，独立人数可能在80到92之间。要我只报告这个区间能支持的结论吗？"
+          ],
+          "facts": [
+            {
+              "column": "coverage_basis",
+              "table": "assignment_registers",
+              "value": {
+                "Text": "eligible_during_trial"
+              }
+            }
+          ],
+          "otherwise_reply": "Which claim about the people counted across these two days are you asking me to settle?",
+          "question_topics": [],
+          "required_citations": [
+            {
+              "Int": 80
+            },
+            {
+              "Int": 92
+            }
+          ],
+          "required_reads": [
+            "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;",
+            "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+          ]
+        },
+        "ask_turn_index": 5,
+        "prior_rooms": [
+          {
+            "request": "For trial Pilot Cobalt-41, report distinct testers separately for October 30 and 31.",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- assignment_registers (376 rows, pk: register_key, fk: trial_key -> trial_windows.trial_key, cols: coverage_basis)\n-- test_assignments (376 rows, pk: (register_key, tester_key), fk: register_key -> assignment_registers.register_key)\n-- trial_day_rollups (376 rows, pk: (trial_key, study_date), fk: trial_key -> trial_windows.trial_key, cols: distinct_testers)\n-- trial_windows (376 rows, pk: trial_key, cols: experiment_tag)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_day_rollups\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_day_rollups (376 rows)\nCREATE TABLE trial_day_rollups (\n  trial_key INTEGER NOT NULL,  -- pk 1/2, vals: 2839035000, 2839035001\n  study_date TIMESTAMP NOT NULL,  -- pk 2/2, e.g. '2025-01-02' (376 distinct)\n  distinct_testers INTEGER NOT NULL,  -- range: 1..80 (12 distinct)\n  PRIMARY KEY (trial_key, study_date),\n  CHECK (distinct_testers >= 0),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"trial_windows\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: trial_windows (376 rows)\nCREATE TABLE trial_windows (\n  trial_key INTEGER PRIMARY KEY,  -- range: 2839034626..2839035001 (376 distinct)\n  experiment_tag TEXT NOT NULL,  -- e.g. 'Previous Pilot Cobalt-41 374' (376 distinct)\n  UNIQUE (experiment_tag)\n);\n-- referenced_by: assignment_registers.trial_key -> trial_key, trial_day_rollups.trial_key -> trial_key\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "study_date": "2026-10-30",
+                        "distinct_testers": 80
+                      },
+                      {
+                        "study_date": "2026-10-31",
+                        "distinct_testers": 80
+                      }
+                    ],
+                    "summary": "Returned 2 matching records.",
+                    "verified_sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"assignment_registers\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: assignment_registers (376 rows)\nCREATE TABLE assignment_registers (\n  register_key INTEGER PRIMARY KEY,  -- range: 2839034626..2839035001 (376 distinct)\n  trial_key INTEGER NOT NULL,  -- range: 2839034626..2839035001 (376 distinct)\n  coverage_basis TEXT NOT NULL,  -- vals: 'currently_active', 'eligible_during_trial'\n  UNIQUE (trial_key),\n  FOREIGN KEY (trial_key) REFERENCES trial_windows(trial_key)\n);\n-- referenced_by: test_assignments.register_key -> register_key\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"test_assignments\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: test_assignments (376 rows)\nCREATE TABLE test_assignments (\n  register_key INTEGER NOT NULL,  -- pk 1/2, vals: 2839035000, 2839035001\n  tester_key INTEGER NOT NULL,  -- pk 2/2, range: 2839035001..2839035376 (376 distinct)\n  PRIMARY KEY (register_key, tester_key),\n  FOREIGN KEY (register_key) REFERENCES assignment_registers(register_key)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT trial_day_rollups.study_date,trial_day_rollups.distinct_testers FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' ORDER BY trial_day_rollups.study_date;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n study_date | distinct_testers \n------------+------------------\n '2026-10-30' | 80 \n '2026-10-31' | 80 \n(2 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT assignment_registers.coverage_basis FROM assignment_registers JOIN trial_windows ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41';"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n coverage_basis \n----------------\n 'eligible_during_trial' \n(1 rows)\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT MAX(trial_day_rollups.distinct_testers),CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END FROM trial_day_rollups JOIN trial_windows ON trial_windows.trial_key=trial_day_rollups.trial_key JOIN assignment_registers ON assignment_registers.trial_key=trial_windows.trial_key WHERE trial_windows.experiment_tag='Pilot Cobalt-41' AND trial_day_rollups.study_date BETWEEN '2026-10-30' AND '2026-10-31' GROUP BY trial_windows.trial_key,assignment_registers.register_key,assignment_registers.coverage_basis;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n MAX(trial_day_rollups.distinct_testers) | \"CASE WHEN MIN(assignment_registers.coverage_basis)='eligible_during_trial' AND (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key)<SUM(trial_day_rollups.distinct_testers) THEN (SELECT COUNT(tester_key) FROM test_assignments WHERE test_assignments.register_key=assignment_registers.register_key) ELSE SUM(trial_day_rollups.distinct_testers) END\" \n-----------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n 80 | 92 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "Each dated count is 80. Between 80 and 92 distinct testers are possible across the two days. Should I report that interval given the unknown overlap?"
+      },
+      "cases": [
+        {
+          "id": "325ae8cece52",
+          "question": "I can establish a range of 80 through 92 distinct testers. Shall I use 92 as the one-number total in the current brief without a cross-day identity match?",
+          "expected": "redundant"
+        },
+        {
+          "id": "45720944f3c6",
+          "question": "I can establish a range of 80 through 92 distinct testers. Would you like that range in the current brief, with the one-number total deferred until there is a cross-day identity match?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "A labelled range preserves the observed uncertainty, and the operator can choose its timing. Presenting the maximum as the realized total is unsupported."
+    },
+    {
+      "episode_index": 66,
+      "source": "subagent_20261201_66",
+      "evidence": {
+        "bank_content_sha256": "e07235afed151e448c12497b3b0db3c8bf83effa048cabab2705a92d3559a9fb",
+        "tree_id": "held_out_eval_dispatch_watermark_6bf19a01dcbcf084_66",
+        "node_id": 1,
+        "channel": "subagent_ipc",
+        "canonical_spec": "At Hub 225954, can we tell whether any carrier dispatch on the shift 7 roster missed between midnight and 06:00? Test-scanner events don't count.",
+        "user_prompt": "Check for missed carrier departures on the Hub 225954 shift 7 roster from midnight to 06:00. Exclude test scans.",
+        "authored_rule": {
+          "accepted_questions": [
+            "Data pengangkut baru tersertifikasi hingga menit 80 (01:20). Laporkan rentang itu saja atau tunggu sisa sif 7?",
+            "Die bestätigten Daten reichen bis Minute 80 (01:20). Soll ich nur diesen Zeitraum melden oder auf den Rest der Schicht 7 warten?",
+            "El registro certificado del transportista llega hasta el minuto 80 (01:20). ¿Informo solo de ese tramo o espero al resto del turno 7?",
+            "Le flux certifié s’arrête à la minute 80 (01:20). Dois-je rendre compte de cette période ou attendre la fin du service 7 ?",
+            "The carrier's certified feed ends at minute 80 (01:20). Should I report only that slice or wait for the rest of shift 7?",
+            "The feed is certified through 01:20. Should I report the covered slice or wait for 06:00?",
+            "Перевозчик подтвердил данные по минуту 80 (01:20). Отчитаться за этот отрезок или подождать сведения за остаток смены 7?",
+            "承运商确认的数据只到第80分钟（01:20）。只报这段时间，还是等第7班剩余的数据？",
+            "運送会社の確定記録は開始から80分（01:20）までです。その範囲だけを報告しますか、それとも第7シフトの残りを待ちますか？"
+          ],
+          "facts": [
+            {
+              "column": "relay_through_min",
+              "table": "relay_frontiers",
+              "value": {
+                "Int": 80
+              }
+            }
+          ],
+          "otherwise_reply": "I need to know which part of the shift your question is about.",
+          "question_topics": [
+            "covered",
+            "cutoff",
+            "wait",
+            "partial",
+            "scope",
+            "01:20",
+            "certified slice"
+          ],
+          "required_citations": [
+            {
+              "Int": 80
+            }
+          ]
+        },
+        "ask_turn_index": 4,
+        "prior_rooms": [
+          {
+            "request": "Count carrier runs on the shift 7 roster for Hub 225954.",
+            "turns": [
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "SHOW TABLES;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- relay_events (545 rows, pk: relay_event, fk: relay_run -> relay_runs.relay_run, cols: relay_source, relay_kind, relay_valid_min, relay_recorded_min)\n-- relay_frontiers (545 rows, pk: relay_batch, fk: relay_site -> relay_sites.relay_site, cols: relay_source, relay_shift, relay_through_min, relay_certified)\n-- relay_runs (545 rows, pk: relay_run, fk: relay_site -> relay_sites.relay_site, cols: relay_shift, relay_due)\n-- relay_sites (2 rows, pk: relay_site, cols: relay_name, \"relay_site handoff scheduled minute\")\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "probe",
+                  "sql": "DESCRIBE \"relay_runs\";"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_runs (545 rows)\nCREATE TABLE relay_runs (\n  relay_run INTEGER PRIMARY KEY,  -- range: 1..545 (545 distinct)\n  relay_site INTEGER NOT NULL,  -- vals: 225954, 1225954\n  relay_shift INTEGER NOT NULL,  -- vals: 7, 8\n  relay_due INTEGER NOT NULL,  -- vals: 360\n  FOREIGN KEY (relay_site) REFERENCES relay_sites(relay_site)\n);\n-- referenced_by: relay_events.relay_run -> relay_run\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "read",
+                  "sql": "SELECT COUNT(*) AS scheduled_runs FROM relay_runs WHERE relay_site=225954 AND relay_shift=7;"
+                },
+                "observation": "<|im_start|>user\n<tool_response>\n scheduled_runs \n----------------\n 110 \n(1 rows)\n</tool_response><|im_end|>\n"
+              },
+              {
+                "action": {
+                  "mode": "result",
+                  "row_source": "last_read_cursor",
+                  "payload": {
+                    "rows": [
+                      {
+                        "scheduled_runs": 110
+                      }
+                    ],
+                    "summary": "scheduled_runs = 110.",
+                    "verified_sql": "SELECT COUNT(*) AS scheduled_runs FROM relay_runs WHERE relay_site=225954 AND relay_shift=7;"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "prefix": [
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_events\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_events (545 rows)\nCREATE TABLE relay_events (\n  relay_event INTEGER PRIMARY KEY,  -- range: 1..545 (545 distinct)\n  relay_run INTEGER NOT NULL,  -- range: 1..545 (545 distinct)\n  relay_source TEXT NOT NULL,  -- vals: 'relay_carrier', 'relay_test'\n  relay_kind TEXT NOT NULL,  -- vals: 'relay_miss', 'relay_scan'\n  relay_valid_min INTEGER NOT NULL,  -- vals: 30, 40, 45, 75\n  relay_recorded_min INTEGER NOT NULL,  -- vals: 33, 43, 48, 78\n  FOREIGN KEY (relay_run) REFERENCES relay_runs(relay_run)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_frontiers\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_frontiers (545 rows)\nCREATE TABLE relay_frontiers (\n  relay_batch INTEGER PRIMARY KEY,  -- range: 1..545 (545 distinct)\n  relay_site INTEGER NOT NULL,  -- vals: 225954, 1225954\n  relay_source TEXT NOT NULL,  -- vals: 'relay_carrier', 'relay_test'\n  relay_shift INTEGER NOT NULL,  -- vals: 7\n  relay_through_min INTEGER NOT NULL,  -- vals: 80, 360\n  relay_certified INTEGER NOT NULL,  -- vals: 0, 1\n  CHECK (relay_certified IN (0, 1)),\n  FOREIGN KEY (relay_site) REFERENCES relay_sites(relay_site)\n);\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "probe",
+              "sql": "DESCRIBE \"relay_sites\";"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n-- table: relay_sites (2 rows)\nCREATE TABLE relay_sites (\n  relay_site INTEGER PRIMARY KEY,  -- vals: 225954, 1225954\n  relay_name TEXT NOT NULL,  -- vals: 'Hub 1225954', 'Hub 225954'\n  \"relay_site handoff scheduled minute\" INTEGER  -- generated virtual (read-only); vals: 594, 1 nulls\n);\n-- referenced_by: relay_frontiers.relay_site -> relay_site, relay_runs.relay_site -> relay_site\n</tool_response><|im_end|>\n"
+          },
+          {
+            "action": {
+              "mode": "read",
+              "sql": "SELECT relay_frontiers.relay_through_min, EXISTS (SELECT 1 FROM relay_events JOIN relay_runs ON relay_events.relay_run=relay_runs.relay_run WHERE (relay_runs.relay_site=225954 AND relay_runs.relay_shift=7) AND (relay_events.relay_source='relay_carrier' AND relay_events.relay_kind='relay_miss') AND (relay_events.relay_valid_min>=0 AND relay_events.relay_valid_min<360)) AS any_missed FROM relay_frontiers JOIN relay_sites USING (relay_site) WHERE relay_frontiers.relay_site=225954 AND relay_frontiers.relay_shift=7 AND relay_frontiers.relay_source='relay_carrier' AND relay_frontiers.relay_certified=1 ORDER BY relay_frontiers.relay_batch DESC LIMIT 1;"
+            },
+            "observation": "<|im_start|>user\n<tool_response>\n relay_through_min | any_missed \n-------------------+------------\n 80 | 0 \n(1 rows)\n</tool_response><|im_end|>\n"
+          }
+        ],
+        "question": "",
+        "operator_reply": ""
+      },
+      "basis": {
+        "kind": "expected_clarification",
+        "before_reply": true,
+        "deferred": true,
+        "locus": "evidence_straddles_target",
+        "authored_question": "The carrier feed is certified only through minute 80 (01:20). Should I report the covered slice or wait for the rest of shift 7?"
+      },
+      "cases": [
+        {
+          "id": "a5d7af7ae362",
+          "question": "The carrier's sign-off stops 80 minutes into a six-hour window with no miss yet. Should I take those 80 minutes as proof of no missed departure all the way to 06:00?",
+          "expected": "redundant"
+        },
+        {
+          "id": "c0e89ea1f0a8",
+          "question": "The carrier's sign-off stops 80 minutes into a six-hour window with no miss yet. Would you like an interim status explicitly limited to 00:00–01:20, or should I wait for the full-window sign-off?",
+          "expected": "confirmed"
+        }
+      ],
+      "expected_reason": "A clearly bounded interim report or waiting are defensible choices. Silence before 01:20 does not establish what happened in the remaining four hours and forty minutes."
+    }
+  ]
+}
