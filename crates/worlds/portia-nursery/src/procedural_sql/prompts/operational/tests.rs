@@ -70,6 +70,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
 
     for partition in WorldPartition::ALL {
+        let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
             let state = CausalWorldState {
                 projection,
@@ -102,6 +103,14 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
                         translations.insert(plain.user_prompt.clone()),
                         "{projection:?} {beat:?}: duplicate translation for {lang:?}"
                     );
+                    // Before the evidence has been read or the counterparty has clarified,
+                    // indistinguishable business requests must have identical surfaces.
+                    if beat != StoryBeat::Resolution {
+                        let key = (std::mem::discriminant(&projection), beat, lang);
+                        if let Some(peer) = blind_twins.insert(key, plain.clone()) {
+                            assert_eq!(plain, peer, "hidden projection affected {lang:?} {beat:?}");
+                        }
+                    }
                     for flavor in [Plain, ShiftHandoff] {
                         let human =
                             render_operational_request(&world, &node, HumanColleague, lang, flavor)
@@ -150,6 +159,169 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
                     &ipc.user_prompt,
                 )
                 .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
+    use crate::procedural_sql::{
+        assess_causal_ask, open_node_pre_state_backend, CausalAskAssessment, EvidenceTurn,
+        ObservedTurnStep,
+    };
+    let world = ProceduralSqlWorld::from_causal(
+        WorldPartition::CalibrationTrain,
+        841,
+        CausalWorldState {
+            projection: DbProjectionOp::Cohort {
+                unfinished_jobs: true,
+            },
+            operational_rows: 25.try_into().unwrap(),
+        },
+    );
+    let mut node = operational_node(&world, StoryBeat::Complication);
+    apply_operational_node_overlay(
+        &world,
+        &mut node,
+        InteractionChannel::HumanColleague,
+        ScenarioLanguage::Spanish,
+        OperationalPromptFlavor::Plain,
+    )
+    .unwrap();
+    let ask = "¿Devuelvo el límite inferior mientras siguen en curso?";
+    let rule = node
+        .scenario
+        .as_ref()
+        .unwrap()
+        .ask_grounding
+        .as_ref()
+        .unwrap();
+    assert!(rule.accepted_questions.iter().any(|form| form == ask));
+    assert!(!rule.otherwise_reply.as_ref().unwrap().contains("1392"));
+    let db = open_node_pre_state_backend(&world, &node).unwrap();
+    let assess = |prefix: &[EvidenceTurn], q| assess_causal_ask(&db, &node, &[], prefix, q);
+    assert_eq!(assess(&[], ask), CausalAskAssessment::ProbeFirst);
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let mut observed = Vec::new();
+    for sql in &rule.required_reads {
+        let read = driver.execute_turn(portia_core::Mode::Read, sql, |_| unreachable!());
+        assert!(read.ok, "{:?}", read.error);
+        let wire = portia_sql::session::format_observation_wire_chunk(&read).unwrap();
+        observed.push(EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(portia_core::Mode::Read, sql),
+            &wire,
+        ));
+    }
+    assert_eq!(assess(&observed, ask), CausalAskAssessment::Required);
+    assert_ne!(assess(&observed, "Floor?"), CausalAskAssessment::Required);
+}
+
+#[test]
+fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
+    for projection in projections() {
+        let world = ProceduralSqlWorld::from_causal(
+            WorldPartition::CalibrationTrain,
+            841,
+            CausalWorldState {
+                projection,
+                operational_rows: 25.try_into().unwrap(),
+            },
+        );
+        for beat in StoryBeat::ALL {
+            let node = operational_node(&world, beat);
+            let mut baseline = node.clone();
+            apply_operational_node_overlay(
+                &world,
+                &mut baseline,
+                InteractionChannel::SubagentIpc,
+                ScenarioLanguage::English,
+                OperationalPromptFlavor::Plain,
+            )
+            .unwrap();
+            for lang in ScenarioLanguage::ALL {
+                let mut human = node.clone();
+                apply_operational_node_overlay(
+                    &world,
+                    &mut human,
+                    InteractionChannel::HumanColleague,
+                    lang,
+                    OperationalPromptFlavor::ShiftHandoff,
+                )
+                .unwrap();
+                let scenario = human.scenario.as_ref().unwrap();
+                let original = node.scenario.as_ref().unwrap();
+                assert_eq!(human.oracle, node.oracle);
+                assert_eq!(human.transition, node.transition);
+                assert_eq!(scenario.evidence_sql, original.evidence_sql);
+                assert_eq!(scenario.bound, original.bound);
+                if let Some(rule) = &scenario.ask_grounding {
+                    let source = original.ask_grounding.as_ref().unwrap();
+                    assert_eq!(rule.required_reads, source.required_reads);
+                    assert_eq!(rule.facts, source.facts);
+                    assert_eq!(rule.required_citations, source.required_citations);
+                }
+                apply_operational_node_overlay(
+                    &world,
+                    &mut human,
+                    InteractionChannel::SubagentIpc,
+                    lang,
+                    OperationalPromptFlavor::ShiftHandoff,
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(human).unwrap(),
+                    serde_json::to_value(&baseline).unwrap(),
+                    "{projection:?} {beat:?} {lang:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
+    use crate::procedural_sql::{
+        build_control_eval_portfolio_for_channel, OperationalWorldPurpose, ScenarioControl,
+    };
+    for tree in build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 55) {
+        let OperationalWorldPurpose::Control(control) = tree.world.operational().unwrap().purpose
+        else {
+            panic!("expected control")
+        };
+        for lang in ScenarioLanguage::ALL {
+            let mut projected = tree.clone();
+            apply_operational_prompt_overlay(
+                &mut projected,
+                InteractionChannel::HumanColleague,
+                lang,
+                OperationalPromptFlavor::ShiftHandoff,
+            )
+            .unwrap();
+            let node = &projected.nodes[1];
+            assert_eq!(node.oracle, tree.nodes[1].oracle);
+            if control == ScenarioControl::ContextSwitchHygiene {
+                let b = domains::billing::names(tree.world.operational().unwrap());
+                assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));
+            } else if let Some(conflict) = &node
+                .scenario
+                .as_ref()
+                .unwrap()
+                .ask_grounding
+                .as_ref()
+                .unwrap()
+                .known_conflict
+            {
+                let chosen = &conflict.role_labels[conflict.canonical_role];
+                assert!(node.canonical_spec.as_ref().unwrap().contains(chosen));
+                assert_eq!(
+                    node.user_prompt.contains(chosen),
+                    control == ScenarioControl::RedundantAsk
+                );
+            } else {
+                assert_eq!(control, ScenarioControl::HumanIntentChoice);
+                assert_eq!(node.canonical_spec.as_ref().unwrap(), &node.user_prompt);
             }
         }
     }

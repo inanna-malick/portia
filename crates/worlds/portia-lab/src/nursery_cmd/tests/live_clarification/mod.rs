@@ -56,7 +56,7 @@ fn play(
     result
 }
 
-fn play_script(
+pub(super) fn play_script(
     tree: &ScenarioBranchTree,
     leaf: usize,
     early_ask: Option<usize>,
@@ -104,6 +104,7 @@ fn play_script(
     let log = tmp.path().join("replies.jsonl");
     std::fs::write(&log, "").unwrap();
     let bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 7,
@@ -477,7 +478,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     .unwrap();
     assert_eq!(
         execution_error_reply,
-        portia_core::SessionInterruptReply::ApproveWrite
+        portia_core::SessionInterruptReply::VetoWrite
     );
     assert_eq!(
         op_wrong, rev_node.operator_policy,

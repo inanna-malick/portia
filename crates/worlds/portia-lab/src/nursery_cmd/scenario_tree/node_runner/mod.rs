@@ -262,22 +262,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         node.depth() > 0 && (parent_failed || parent.wire_history.is_empty());
     let unbroken_lineage = parent.lineage.unbroken() && !needs_checkpoint_rescue;
 
-    if let Some(ref p_path) = parent
-        .sqlite_path
-        .as_ref()
-        .filter(|_| !parent_failed && !needs_checkpoint_rescue)
-    {
-        std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
-            format!("failed copying parent SQLite snapshot {p_path:?} to {child_sqlite_path:?}")
-        })?;
-        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&child_sqlite_path, node)?;
-    } else {
-        write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
-    }
-    std::fs::copy(&child_sqlite_path, &pre_sqlite_path).with_context(|| {
-        format!("failed snapshotting pre-turn SQLite {child_sqlite_path:?} to {pre_sqlite_path:?}")
-    })?;
-
     let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.table_count());
     let bank_policy = worker
         .as_deref()
@@ -294,10 +278,26 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .unwrap_or(portia_core::QwenTurnWireStyle::PreThinkWithPlan);
 
     let inherited = if needs_checkpoint_rescue {
-        synthesize_checkpoint_lineage_with_style(tree, nid, &bank_policy, wire_style)?
+        synthesize_checkpoint_lineage_with_style(tree, nid, &bank_policy, wire_style, Some(&child_sqlite_path))?
     } else {
         parent.clone()
     };
+
+    if let Some(ref p_path) = parent
+        .sqlite_path
+        .as_ref()
+        .filter(|_| !parent_failed && !needs_checkpoint_rescue)
+    {
+        std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
+            format!("failed copying parent SQLite snapshot {p_path:?} to {child_sqlite_path:?}")
+        })?;
+        portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&child_sqlite_path, node)?;
+    } else if !needs_checkpoint_rescue {
+        write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
+    }
+    std::fs::copy(&child_sqlite_path, &pre_sqlite_path).with_context(|| {
+        format!("failed snapshotting pre-turn SQLite {child_sqlite_path:?} to {pre_sqlite_path:?}")
+    })?;
 
     let effective_parent_wire = inherited.wire_history;
     let effective_parent_probes = inherited.ancestor_probes;
@@ -383,6 +383,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
         canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official), cfg.review_bank_sha256.as_deref())?;
+    let data_passed = data_verdict.is_pass();
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
         grading_mode,
@@ -393,7 +394,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &inherited_history,
     )?
     .into_verdict_and_record();
-    let completed_with_usable_poststate = verdict.is_pass() && abort_diag.is_none();
+    let completed_with_usable_poststate = data_passed && abort_diag.is_none()
+        && (verdict.is_pass() || matches!(verdict, NodeEvalVerdict::NeedsReview));
     let verdict = review::apply_reviews(verdict, &spec_reviews);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let schema_trait = tree.world.schema_trait_slug();

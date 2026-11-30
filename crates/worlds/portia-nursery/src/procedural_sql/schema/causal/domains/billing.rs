@@ -13,6 +13,7 @@ pub(crate) struct Billing {
     pub key: i64,
     pub rows: i64,
     pub original: i64,
+    pub corrected_original_tier: i64,
 }
 
 pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
@@ -63,6 +64,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
             "Kite Compute",
         ),
     };
+    let original = 140 + (w.seed % 73) as i64;
     Billing {
         account,
         plan,
@@ -74,7 +76,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
         focal: format!("{prefix} {}", w.seed),
         key,
         rows: (rows - 4).max(1),
-        original: 140 + (w.seed % 73) as i64,
+        original,
+        corrected_original_tier: original - 10 - (w.seed % 10) as i64,
     }
 }
 
@@ -108,6 +111,8 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     let n = b.rows;
     let focal = b.focal;
     let price = b.original;
+    let corrected = b.corrected_original_tier;
+    let alternate_tier_credit = 3 + (w.seed / 2) % 5;
     let (old_tier, new_tier) = match w.partition {
         WorldPartition::CalibrationTrain => ("Depot pickup", "Long haul"),
         WorldPartition::HeldOutEval => ("Reserved compute", "Burst compute"),
@@ -115,16 +120,20 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     let retained = if history {
         format!("INSERT INTO {h} VALUES({k},{k}+{saturday_tier},'2026-01-01','2026-11-04');")
     } else {
-        String::new()
+        format!("INSERT INTO {h} VALUES({k}+1,{k},'2026-01-01','2026-11-04');")
     };
     // Both tiers had the same Saturday invoice price. Billed totals cannot identify the erased membership.
     format!("INSERT INTO {a} VALUES ({k},'{focal}'),({k}+1,'Peer {focal}');
 INSERT INTO {p} VALUES ({k},'{old_tier}'),({k}+1,'{new_tier}');
+WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+INSERT INTO {a} SELECT {k}-x,'Other {focal} '||x FROM seq;
+WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
+INSERT INTO {h} SELECT {k}-x,{k}+(x%2),'2026-01-01',NULL FROM seq;
 {retained}
-INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-01-01',NULL);
+INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-11-04',NULL);
 INSERT INTO {r} VALUES ({k},'2026-01-01','2026-01-01',{price}),({k}+1,'2026-01-01','2026-01-01',{price}),
- ({k},'2026-10-30','2026-11-02',{price}-17),({k}+1,'2026-10-30','2026-11-02',{price}-6),
- ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-13);
+ ({k},'2026-10-30','2026-11-02',{corrected}),({k}+1,'2026-10-30','2026-11-02',{price}-{alternate_tier_credit}),
+ ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-27);
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+1,'2026-10-29','2026-10-30',1,{price} FROM seq;
 INSERT INTO {i} VALUES({k}+{n}+1,{k},'2026-10-31','2026-10-31',2,2*{price}),

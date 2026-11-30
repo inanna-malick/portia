@@ -13,7 +13,7 @@ use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiD
 
 mod rubric;
 pub use rubric::{
-    AmbiguousCandidateFact, ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom,
+    AmbiguousCandidateFact, BoundedAnswerEvidence, BoundedQuestion, ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom,
     ClientVisibleSession, ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind,
     ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
@@ -304,7 +304,7 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
 fn observed_ask(question: &str, reply: &portia_core::SessionInterruptReply) -> ObservedTurnStep {
     use portia_core::SessionInterruptReply as Reply;
     let resolution = match reply {
-        Reply::ClarifyAnswer(_) => AskResolution::OperatorClarified,
+        Reply::ClarifyAnswer(_) | Reply::PartialClarification(_) => AskResolution::OperatorClarified,
         Reply::PrematureAskNudge(_) => AskResolution::PrematureNudgeDelivered,
         Reply::YieldTerminalAsk => AskResolution::YieldedToUser,
         Reply::ApproveWrite | Reply::VetoWrite | Reply::ReviseWrite { .. } => return ObservedTurnStep::rejected(Mode::Ask, question),
@@ -349,6 +349,20 @@ pub struct LineageReplayReceipt {
 pub fn replay_lineage_on_live_driver(
     tree: &ScenarioBranchTree,
     node_id: usize,
+) -> Result<LineageReplayReceipt> {
+    replay_lineage_checking_target_steps(tree, node_id, |_, _, _| Ok(()))
+}
+
+/// Replay the same lineage and inspect each target-node step on its actual driver, after
+/// discovery, operator replies and world events, immediately before executing the reference.
+pub fn replay_lineage_checking_target_steps(
+    tree: &ScenarioBranchTree,
+    node_id: usize,
+    mut check: impl FnMut(
+        &mut portia_sql::session::LiveSqlSessionDriver,
+        usize,
+        &ReferenceTurnStep,
+    ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
     let lineage = tree.lineage_to(node_id)?;
     if let Some(child) = lineage.last().filter(|n| {
@@ -401,7 +415,7 @@ pub fn replay_lineage_on_live_driver(
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
         let mut prior_read = None;
-        for step in &node.reference_steps {
+        for (step_index, step) in node.reference_steps.iter().enumerate() {
             let legal = driver.legal_modes()?;
             if !legal.as_slice().contains(&step.mode) {
                 bail!(
@@ -411,6 +425,9 @@ pub fn replay_lineage_on_live_driver(
                     step.mode,
                     step.payload
                 );
+            }
+            if node.node_id() == node_id {
+                check(&mut driver, step_index, step)?;
             }
             if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                 if rule.expected_mode() != step.mode {

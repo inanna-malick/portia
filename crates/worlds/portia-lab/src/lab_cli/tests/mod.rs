@@ -5,6 +5,26 @@ use portia_worlds_extra::rust_ast::rust_driver::{parse_domain_flexible, parse_sc
 use std::path::Path;
 
 #[test]
+fn sql_default_and_self_check_select_standard_and_loaded_banks_select_their_stored_role() {
+    use crate::{NurseryActFilter, NurseryCommandMode};
+    let lower = |extra: &[&str]| {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery"].into_iter().chain(extra.iter().copied())).unwrap();
+        NurseryCommandMode::try_from_cli(cli.command).unwrap()
+    };
+    for (args, expect) in [
+        (vec![], Some(NurseryActFilter::ThreeAct)),
+        (vec!["--self-check"], Some(NurseryActFilter::ThreeAct)),
+        (vec!["--self-check", "--act", "development"], Some(NurseryActFilter::Development)),
+        (vec!["--self-check", "--act", "controls"], Some(NurseryActFilter::Controls)),
+        (vec!["--load-bank-json", "dev.json", "--self-check"], None),
+        (vec!["--episodes", "1", "--self-check"], None),
+    ] {
+        let NurseryCommandMode::EvalSweep { act_filter, .. } = lower(&args) else { panic!("expected SQL sweep") };
+        assert_eq!(act_filter, expect, "{args:?}");
+    }
+}
+
+#[test]
 fn flexible_skin_lang_and_scale_band_parsers_resolve_canonical_coordinates() {
     assert_eq!(
         parse_domain_flexible("orbital").unwrap(),
@@ -82,7 +102,7 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     else {
         panic!("expected Nursery command");
     };
-    assert_eq!(episodes, 8);
+    assert_eq!(episodes, Some(8));
     assert_eq!(
         app.parse::<NurseryAppFilter>().unwrap(),
         NurseryAppFilter::Sql

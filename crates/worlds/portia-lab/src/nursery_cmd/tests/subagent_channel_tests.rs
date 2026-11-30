@@ -459,6 +459,7 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
     assert_eq!(anaphoric_arms[0].user_prompt, anaphoric_arms[1].user_prompt);
 
     let rewritten_bank = NurseryScenarioBankJson {
+        surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition: WorldPartition::HeldOutEval,
         channel: InteractionChannel::SubagentIpc,

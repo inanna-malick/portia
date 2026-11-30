@@ -1,32 +1,125 @@
-//! Stratified world builders, 3-Act evaluation portfolios (`80 / 80 / 30 / 30 = 220` nodes),
-//! `BranchTreeConfig::materialize`, and `build_eval_tree_from_stress_vector`.
+//! Seeded SQL portfolios. A scored observation belongs to a three-turn world.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU16;
 
 use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::calibration::{
-    build_calibration_fanout_on_world_for_channel, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
-};
+use super::calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
 use super::{BranchStance, ScenarioBranchTree};
 use crate::procedural_sql::lexicon::{domain_count, mix64, WorldPartition};
 use crate::procedural_sql::prompts::InteractionChannel;
-use crate::procedural_sql::roguelite_deck::act_eval::{
-    build_act_eval_suite_impl, materialize_forest, TraversalOrder,
-};
+use crate::procedural_sql::roguelite_deck::act_eval::{materialize_forest, TraversalOrder};
 use crate::procedural_sql::roguelite_deck::{
     arb_encounter_session_for_channel, arb_world_spec_for_band, draw_strategy, seeded_test_runner,
     stratified_archetype_schedule, stratified_calibration_act_schedule, world_spec_for_act,
-    world_spec_for_act_with_visibility, EncounterSessionSpec, NurseryAct, SchemaArchetype,
+    EncounterSessionSpec, NurseryAct,
     SchemaVisibility, SessionAccessMode, XHardFlavor,
 };
 use crate::procedural_sql::schema::{
     PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
 };
-use crate::procedural_sql::{arb_pk_storage_kind, arb_quoting_style};
+use crate::procedural_sql::{arb_pk_storage_kind, arb_quoting_style, ArcTemplate, CausalWorldState,
+    DbProjectionOp, DispatchFrontier, OperationalWorldPurpose, ReceiptEvidence};
 use crate::roguelite_lattice::RogueliteStressVector;
+
+const WORLDS_PER_FAMILY: usize = 12;
+
+fn projection(arc: ArcTemplate, replicate: usize) -> DbProjectionOp {
+    let on = replicate.is_multiple_of(2);
+    match arc {
+        ArcTemplate::DispatchWatermark => DbProjectionOp::Dispatch {
+            frontier: if (replicate / 2).is_multiple_of(2) {
+                DispatchFrontier::ShiftComplete
+            } else {
+                DispatchFrontier::IngestLagging
+            },
+            observed_miss: on,
+        },
+        ArcTemplate::PalletReconciliation => DbProjectionOp::Receiving {
+            evidence: [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing,
+                ReceiptEvidence::UnlinkedMovement, ReceiptEvidence::OffDatabase][replicate % 4],
+        },
+        ArcTemplate::BitemporalBilling => DbProjectionOp::Billing { retained_history: on },
+        ArcTemplate::CensoredCohort if (replicate / 2).is_multiple_of(2) =>
+            DbProjectionOp::Cohort { unfinished_jobs: on },
+        ArcTemplate::CensoredCohort => DbProjectionOp::CohortRollup { window_scoped_cap: on },
+        ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on },
+        ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on },
+        ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene =>
+            unreachable!("controls are authored against a concrete physical projection"),
+    }
+}
+
+fn act_for_replicate(replicate: usize) -> NurseryAct {
+    // Rotate the treatment independently of the act label within each family.
+    match (replicate + replicate / 4) % 4 {
+        0 => NurseryAct::EarlyGame,
+        1 => NurseryAct::MainGame,
+        2 => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
+        _ => NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
+    }
+}
+
+fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> u64 {
+    let namespace = match purpose {
+        OperationalWorldPurpose::Calibration => 0,
+        OperationalWorldPurpose::Standard => 1,
+        OperationalWorldPurpose::Development => 2,
+        OperationalWorldPurpose::Control(_) => 3,
+    };
+    (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2))
+}
+
+fn operational_rows(seed: u64, band: Option<BiasedScaleBand>) -> NonZeroU16 {
+    use BiasedScaleBand::*;
+    let (min, width) = match band {
+        None => (150, 451),
+        Some(SubSweetSpotFloor) => (150, 76),
+        Some(TacticalSweetSpot) => (226, 125),
+        Some(DeepDungeon) => (351, 125),
+        Some(ExtremeBossFloor) => (476, 125),
+    };
+    NonZeroU16::new(min + (mix64(seed, 0xBEEF) % width) as u16).expect("operational row band is positive")
+}
+
+fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, seed: u64,
+    episode: usize, band: Option<BiasedScaleBand>) -> ScenarioBranchTree {
+    let families = ArcTemplate::REPORTED;
+    let replicate = episode / families.len();
+    let seed = sampled_seed(purpose, seed, episode);
+    let state = CausalWorldState {
+        projection: projection(families[episode % families.len()], replicate),
+        operational_rows: operational_rows(seed, band),
+    };
+    let world = ProceduralSqlWorld::for_purpose(purpose, seed, state)
+        .expect("seeded physical SQL world must materialize");
+    let mut tree = super::operational_tree(world, channel, episode);
+    tree.act = act_for_replicate(replicate);
+    tree
+}
+
+/// Four complete arcs in the reserved development seed namespace.
+pub fn build_development_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
+    [2 * 6, 3 * 6 + 1, 3, 5].into_iter().map(|episode|
+        sampled_tree(channel, OperationalWorldPurpose::Development, seed, episode, None)).collect()
+}
+
+/// The three clarification controls share the same public rates and rows. Only the request
+/// and its intended resolution differ. The topic-switch arc is reported independently.
+pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
+    use crate::procedural_sql::ScenarioControl::*;
+    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice].into_iter()
+        .enumerate().map(|(episode, control)| {
+            let purpose = OperationalWorldPurpose::Control(control);
+            let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
+            let state = CausalWorldState { projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
+            super::operational_tree(world, channel, episode)
+        }).collect()
+}
 
 /// Configuration for [`BranchTreeConfig::materialize`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -201,20 +294,32 @@ pub fn build_act_eval_suite_excluding_domains_for_channel(
     visibility: Option<SchemaVisibility>,
     exclude_domains: &BTreeSet<String>,
 ) -> Vec<ScenarioBranchTree> {
-    build_act_eval_suite_impl(
-        channel,
-        act,
-        target_nodes,
-        0,
-        domain_perm_seed,
-        seed,
-        visibility,
-        exclude_domains,
-    )
+    if target_nodes == 0 {
+        return Vec::new();
+    }
+    let _ = visibility; // Operational requests always introduce public domain concepts.
+    let mut trees = Vec::new();
+    let mut remaining = target_nodes;
+    for episode in 0.. {
+        if act_for_replicate(episode / ArcTemplate::REPORTED.len()) != act {
+            continue;
+        }
+        let mut tree = sampled_tree(channel, OperationalWorldPurpose::Standard,
+            mix64(seed, domain_perm_seed), episode, None);
+        if exclude_domains.contains(tree.world.domain_slug()) {
+            continue;
+        }
+        tree.nodes.truncate(remaining);
+        remaining -= tree.nodes.len();
+        trees.push(tree);
+        if remaining == 0 {
+            break;
+        }
+    }
+    trees
 }
 
-/// Build the full `220`-node (`80 EarlyGame + 80 MainGame + 30 CursedEnterprise + 30 MechanicalDungeon`)
-/// held-out 3-Act evaluation portfolio across `36` unseen, pairwise-disjoint `HeldOutEval` worlds.
+/// Build the full 216-node operational portfolio over 72 independent held-out worlds.
 #[must_use]
 pub fn build_three_act_eval_portfolio(
     seed: u64,
@@ -247,60 +352,31 @@ pub fn build_twinned_eval_portfolio(
     Ok((human, subagent))
 }
 
-/// Build the full `220`-node (`80 + 80 + 30 + 30`) held-out 3-Act evaluation portfolio under `channel`.
+/// Build the full 216-node, six-family held-out evaluation portfolio under `channel`.
 #[must_use]
 pub fn build_three_act_eval_portfolio_for_channel(
     channel: InteractionChannel,
     seed: u64,
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
-    let acts_and_targets = [
-        (NurseryAct::EarlyGame, 80usize, 0xEA11_0001_u64),
-        (NurseryAct::MainGame, 80usize, 0xAA17_0002_u64),
-        (
-            NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-            30usize,
-            0xCE99_0003_u64,
-        ),
-        (
-            NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
-            30usize,
-            0xAD99_0004_u64,
-        ),
-    ];
-
-    let empty_exclusions = BTreeSet::new();
-    let mut portfolio = Vec::with_capacity(36);
-    for (act, target, salt) in acts_and_targets {
-        let ep_base = portfolio.len();
-        let trees = build_act_eval_suite_impl(
-            channel,
-            act,
-            target,
-            ep_base,
-            seed,
-            mix64(seed, salt),
-            visibility,
-            &empty_exclusions,
-        );
-        portfolio.extend(trees);
-    }
-    portfolio
+    let _ = visibility;
+    (0..ArcTemplate::REPORTED.len() * WORLDS_PER_FAMILY)
+        .map(|episode| sampled_tree(channel, OperationalWorldPurpose::Standard, seed, episode, None))
+        .collect()
 }
 
 impl BranchTreeConfig {
     /// Draw the configured world and materialize its turn-intent forest.
     pub fn materialize(self) -> ScenarioBranchTree {
-        let mut spec = stratified_world_spec_for_band(
-            self.partition,
-            self.scale_band,
-            self.episode_index,
-            self.seed,
-        );
-        if self.blind_schema && spec.quoting == QuotingStyle::OpaqueGibberish {
-            spec = spec.with_quoting(QuotingStyle::AnsiQuotedKeywordsAndSpaces);
-        }
-        self.materialize_on_world(ProceduralSqlWorld::new(spec))
+        let purpose = match self.partition {
+            WorldPartition::CalibrationTrain => OperationalWorldPurpose::Calibration,
+            WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
+        };
+        let mut tree = sampled_tree(self.channel, purpose, self.seed, self.episode_index, self.scale_band);
+        tree.nodes.retain(|node| node.depth() < self.max_depth.max(1));
+        tree.nodes.truncate(self.max_total_nodes.max(1));
+        tree.max_depth = tree.nodes.iter().map(|node| node.depth() + 1).max().unwrap_or(1);
+        tree
     }
 
     pub(super) fn materialize_on_world(self, world: ProceduralSqlWorld) -> ScenarioBranchTree {
@@ -478,69 +554,20 @@ pub fn calibration_corpus_for_channel(
     } else {
         world_count
     };
-    let archetypes = stratified_archetype_schedule(count, seed);
-    let acts = stratified_calibration_act_schedule(count, seed ^ 0xA11C_2026);
-    let mut arch_cursors = [0usize; 3];
-    let mut act_cursors = [0usize; 4];
-
-    archetypes
-        .into_iter()
-        .zip(acts)
-        .enumerate()
-        .map(|(episode_index, (archetype, act))| {
-            let arch_idx = match archetype {
-                SchemaArchetype::CanonicalApp => 0,
-                SchemaArchetype::NicheSoftwareOps => 1,
-                SchemaArchetype::WildGuildAndPhysical => 2,
-            };
-            let act_idx = match act {
-                NurseryAct::EarlyGame => 0,
-                NurseryAct::MainGame => 1,
-                NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 2,
-                NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 3,
-            };
-            let arch_slot = arch_cursors[arch_idx];
-            arch_cursors[arch_idx] += 1;
-            let local_act_idx = act_cursors[act_idx];
-            act_cursors[act_idx] += 1;
-
-            let (mut spec, prefix) = match band {
-                Some(b) => (
-                    stratified_world_spec_for_band(
-                        WorldPartition::CalibrationTrain,
-                        Some(b),
-                        episode_index,
-                        seed,
-                    ),
-                    String::from("cal_tree"),
-                ),
-                None => (
-                    world_spec_for_act_with_visibility(
-                        WorldPartition::CalibrationTrain,
-                        act,
-                        archetype,
-                        arch_slot,
-                        local_act_idx,
-                        seed,
-                        visibility,
-                    ),
-                    format!("cal_v2_{}", act.slug()),
-                ),
-            };
-            if visibility == Some(SchemaVisibility::BlindDomainConcepts)
-                && spec.quoting == QuotingStyle::OpaqueGibberish
-            {
-                spec = spec.with_quoting(QuotingStyle::AnsiQuotedKeywordsAndSpaces);
-            }
-            let world = ProceduralSqlWorld::new(spec);
-            build_calibration_fanout_on_world_for_channel(
-                channel,
-                world,
-                episode_index,
-                seed,
-                &prefix,
-                visibility,
-            )
-        })
-        .collect()
+    let _ = visibility;
+    let mut corpus = Vec::with_capacity(count + count.div_ceil(ArcTemplate::REPORTED.len()));
+    for index in 0..count {
+        let episode = 2 * index;
+        if index.is_multiple_of(ArcTemplate::REPORTED.len()) {
+            let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
+            corpus.extend(super::calibration_observation_pair(
+                channel, world_seed, episode, operational_rows(world_seed, band)
+            ).expect("matched calibration worlds must materialize"));
+        } else {
+            let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
+            tree.episode_index = episode;
+            corpus.push(tree);
+        }
+    }
+    corpus
 }

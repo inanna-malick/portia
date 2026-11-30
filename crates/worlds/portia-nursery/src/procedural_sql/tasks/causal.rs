@@ -1,6 +1,7 @@
 //! Contracts carried by live scenario nodes and their recorded reference trajectories.
 
 pub(crate) mod domains;
+pub(crate) mod controls;
 pub(crate) mod tracers;
 
 use serde::{Deserialize, Serialize};
@@ -130,7 +131,7 @@ pub struct AskGrounding {
     /// Complete physical relations required before the operator may disclose the missing fact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_reads: Vec<String>,
-    /// Every scalar must appear in the actual question in addition to any topic or wording check.
+    /// Every scalar must have been disclosed. Uncatalogued wording must cite each value explicitly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_citations: Vec<portia_sql::SqlScalar>,
     /// Complete localized paraphrases which request the authored clarification.
@@ -174,6 +175,23 @@ pub enum BoundWitness {
     NonNegativeMeanRowsSql(String),
 }
 
+/// Counterfactual training turns on the story's actual records and constraints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationExercise {
+    Greeting,
+    RecoverRead,
+    RecoverWrite,
+    MissingRecord { target_key: i64 },
+    RestrictedParent { target_key: i64 },
+    Veto,
+    ReadOnly,
+    Revise,
+    ChooseRecord,
+    RelatedCount,
+    FollowupLabel,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalTurn {
     pub arc: ArcTemplate,
@@ -181,6 +199,8 @@ pub struct CausalTurn {
     pub resolution: ResolutionLocus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_fork: Option<ObservationFork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_exercise: Option<CalibrationExercise>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_turn_sql: Vec<String>,
     /// Queries the canonical trajectory performs before its decision or clarification.
@@ -207,6 +227,6 @@ impl CausalTurn {
     }
 
     pub const fn new(arc: ArcTemplate, beat: StoryBeat, resolution: ResolutionLocus) -> Self {
-        Self { arc, beat, resolution, observation_fork: None, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
+        Self { arc, beat, resolution, observation_fork: None, calibration_exercise: None, before_turn_sql: Vec::new(), evidence_sql: Vec::new(), clarification_question: None, ask_grounding: None, mutants: Vec::new(), bound: None, read_obligation: ReadObligation::ExactRelation }
     }
 }

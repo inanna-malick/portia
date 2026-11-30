@@ -57,6 +57,30 @@ fn observed_fact(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, fact: &
     })
 }
 
+/// Require the values to be disclosed in a single wire row and to coexist under the named
+/// source columns. A self-join cannot manufacture a movement-to-receipt association.
+fn observed_row(
+    db: &SqlxMultiDbBackend, receipts: &[SessionReadReceipt<'_>], facts: &[AskObservedFact],
+) -> bool {
+    let Some(first) = facts.first() else { return false; };
+    if facts.iter().any(|fact| !fact.table.eq_ignore_ascii_case(&first.table)) { return false; }
+    let seen = receipts.iter().any(|receipt| {
+        let columns: Vec<_> = facts.iter().map(|fact|
+            column_indices(db, receipt, &fact.table, &fact.column)).collect();
+        receipt.page.relation.rows.iter().any(|row|
+            columns.iter().zip(facts).all(|(indices, fact)|
+                indices.iter().any(|&i| row.get(i) == Some(&fact.value))))
+    });
+    if !seen { return false; }
+    let predicate = facts.iter().map(|fact| {
+        super::kripke::scalar_sql_literal(&fact.value)
+            .map(|value| format!("{} IS {value}", crate::procedural_sql::qi(&fact.column)))
+    }).collect::<Result<Vec<_>, _>>();
+    let Ok(predicate) = predicate else { return false; };
+    let sql = format!("SELECT 1 FROM {} WHERE {} LIMIT 1", crate::procedural_sql::qi(&first.table), predicate.join(" AND "));
+    super::super::query_sqlite_relation(db, &sql).is_ok_and(|r| !r.rows.is_empty())
+}
+
 fn distinguishes(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, conflict: &DisclosedColumnConflict) -> bool {
     if conflict.columns[0].eq_ignore_ascii_case(&conflict.columns[1]) { return false; }
     let [first, second] = conflict.columns.each_ref().map(|name| column_indices(db, read, &conflict.table, name));
@@ -140,13 +164,31 @@ pub fn assess_causal_ask(
     let has_topic = rule.is_some_and(|r| r.question_topics.iter().any(|t| mentions(&question, t)));
     if scenario.resolution != ResolutionLocus::DbSettled {
         let Some(rule) = rule else { return A::ProbeFirst; };
-        if rule.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f))) {
+        let has_obligations = !rule.facts.is_empty() || !rule.same_row_facts.is_empty() || !rule.required_reads.is_empty();
+        if !has_obligations || rule.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f)))
+            || rule.same_row_facts.iter().any(|group| !observed_row(db, &receipts, group))
+            || rule.required_reads.iter().any(|reference| !receipts.iter().any(|read|
+                super::kripke::fiber::equivalent_witness_read(db, scenario, read.sql, &read.page, reference)
+                    .unwrap_or(false)))
+        {
             return A::ProbeFirst;
         }
-        let cited = if rule.question_topics.is_empty() {
-            rule.facts.iter().any(|f| mentions_cell(&question, &f.value))
-        } else { has_topic };
-        return if !rule.facts.is_empty() && cited { A::Required } else { A::WrongTopic };
+        if !rule.required_citations.iter().all(|cell| receipts.iter().any(|receipt|
+            receipt.page.relation.rows.iter().flatten().any(|seen| seen.key_eq(cell)))) {
+            return A::ProbeFirst;
+        }
+        let key = question_key(&question);
+        let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
+            .any(|authored| question_key(authored) == key);
+        if !accepted && !rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+            return A::WrongTopic;
+        }
+        let bare_topic = rule.question_topics.iter().any(|t| question_key(t) == key);
+        let targeted = has_topic && !bare_topic;
+        let cited = rule.question_topics.is_empty() && rule.accepted_questions.is_empty()
+            && scenario.clarification_question.is_none()
+            && rule.facts.iter().any(|f| mentions_cell(&question, &f.value));
+        return if accepted || targeted || cited { A::Required } else { A::WrongTopic };
     }
 
     if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {

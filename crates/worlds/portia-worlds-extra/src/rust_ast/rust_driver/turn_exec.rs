@@ -51,7 +51,7 @@ impl LiveRustAstDailyDriver {
         let effect = match mode {
             Mode::Ask => match ask_callback(payload.trim()) {
                 Ok(
-                    SessionInterruptReply::ClarifyAnswer(answer)
+                    SessionInterruptReply::ClarifyAnswer(answer) | SessionInterruptReply::PartialClarification(answer)
                     | SessionInterruptReply::PrematureAskNudge(answer),
                 ) => {
                     let is_live = self.workspace_source.is_live_workspace_file();

@@ -1,5 +1,7 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
 //! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
+mod subset_mean;
+
 use super::super::super::snapshot::sqlite_pool;
 use super::super::archive::SessionEpistemicLedger;
 use super::super::{read_tables, Check, OracleCheck, OracleFailure as F, WireVisiblePage};
@@ -174,6 +176,7 @@ struct Candidate<'a> {
     prior: Vec<(&'a str, &'a WireVisiblePage)>,
     /// Each member law retains just the earlier reads certified on every world so far.
     prior_candidates: Vec<Vec<usize>>,
+    subset_projections: Vec<Option<String>>,
     ordered: bool,
 }
 
@@ -228,10 +231,11 @@ impl Candidate<'_> {
                     );
                     exact &= scalar(&self.visible.relation) == Some(i64::from(decision));
                 }
-                for ((eligible, law), prior_indices) in surviving[1..]
+                for (((eligible, law), prior_indices), projection) in surviving[1..]
                     .iter_mut()
                     .zip(witnesses)
                     .zip(&mut self.prior_candidates)
+                    .zip(&self.subset_projections)
                 {
                     if !*eligible {
                         continue;
@@ -242,6 +246,21 @@ impl Candidate<'_> {
                         BoundWitness::PointSql(sql) => (sql, None),
                         BoundWitness::NonNegativeMeanRowsSql(sql) => {
                             let members = query(conn, sql).await?;
+                            if let Some(projection) = projection {
+                                let proof = match query(conn, projection).await {
+                                    Ok(inputs) => {
+                                        subset_mean::lower_bound(&members, &inputs, &actual)
+                                    }
+                                    Err(_) => None,
+                                };
+                                *eligible = proof.is_some_and(|(sum, n)| {
+                                    !base
+                                        || (self.visible.relation.rows == actual.rows
+                                            && one_sided(true, *comparison, sum, n, *target)
+                                                == Some(decision))
+                                });
+                                continue;
+                            }
                             let set: BTreeSet<_> = members.rows.iter().collect();
                             *eligible = actual.columns.len() == 3
                                 && actual.rows.iter().all(|r| set.contains(r));
@@ -336,6 +355,61 @@ fn validate_read(sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compare an actual pre-Ask page with the authored aggregate on an isolated SQLite clone.
+/// The same candidate must agree before and after every independent perturbation.
+pub(in crate::procedural_sql::oracle::grading) fn equivalent_witness_read(
+    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
+) -> anyhow::Result<bool> {
+    if visible.relation.rows.is_empty() { return Ok(false); }
+    equivalent_diagnostic_read(db, turn, sql, visible, reference)
+}
+
+/// Missing targets can be proved by observing the correctly scoped empty relation.
+pub(in crate::procedural_sql::oracle::grading) fn equivalent_diagnostic_read(
+    db: &SqlxMultiDbBackend, turn: &CausalTurn, sql: &str, visible: &WireVisiblePage, reference: &str,
+) -> anyhow::Result<bool> {
+    if visible.rows_truncated { return Ok(false); }
+    let sources = read_tables(db, [reference]).map_err(anyhow::Error::msg)?;
+    if sources.is_empty() || !sources.is_subset(&read_tables(db, [sql]).map_err(anyhow::Error::msg)?) {
+        return Ok(false);
+    }
+    let schemas = db.discover_schemas_metadata()?;
+    let bind = |query| match portia_sql::bind_sql_for_dialect(query, db.dialect(), Some(&schemas))? {
+        portia_sql::BoundSqlStatement::Read(bound) => Ok(bound),
+        _ => anyhow::bail!("Ask evidence requires a read"),
+    };
+    let expected_sources = bind(reference)?;
+    let actual_sources = bind(sql)?;
+    if !expected_sources.column_refs.is_subset(&actual_sources.column_refs) {
+        return Ok(false);
+    }
+    let parse = |query: &str| sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, query);
+    let identical = parse(sql)? == parse(reference)?;
+    // An identical bound expression has the same behavior under all inputs. Alternate expressions
+    // need a witness on which the answer changes, in addition to agreement on every supplied world.
+    if identical { return Ok(true); }
+    for mutant in &turn.mutants { validate_mutant(&mutant.sql)?; }
+    let clone = db.clone_sqlite_isolated()?;
+    let pool = sqlite_pool(&clone)?;
+    clone.block_on(async {
+        let mut tx = pool.begin().await?;
+        let base_reference = query(&mut tx, reference).await?;
+        if !physically_equal(&base_reference, &visible.relation, false) { return Ok(false); }
+        let mut changes = false;
+        for mutant in &turn.mutants {
+            let mut sp = tx.begin().await?;
+            sqlx::raw_sql(&mutant.sql).execute(&mut *sp).await?;
+            let expected = query(&mut sp, reference).await?;
+            let actual = query(&mut sp, sql).await?;
+            sp.rollback().await?;
+            if !physically_equal(&actual, &expected, false) { return Ok(false); }
+            changes |= !physically_equal(&base_reference, &expected, false);
+        }
+        tx.rollback().await?;
+        Ok(changes)
+    })
+}
+
 pub(in crate::procedural_sql::oracle::grading) fn check(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
@@ -412,6 +486,15 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         sql: receipt.sql,
         visible: &receipt.page,
         ordered,
+        subset_projections: witnesses
+            .iter()
+            .map(|w| match w {
+                BoundWitness::NonNegativeMeanRowsSql(sql) => {
+                    subset_mean::inputs_sql(receipt.sql, sql)
+                }
+                _ => None,
+            })
+            .collect(),
         prior_candidates: witnesses
             .iter()
             .map(|w| match w {

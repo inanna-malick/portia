@@ -49,7 +49,7 @@ enum PendingNodeRubric {
         prepared: Box<PreparedRubricCheck>,
         old_rubric: Option<RubricRecord>,
         use_official: bool,
-        structural_spec_replay: bool,
+        structural_replay: bool,
     },
 }
 
@@ -163,8 +163,14 @@ pub fn regrade_report_with_bank(
                     let path = scratch
                         .path()
                         .join(format!("{}_pre.sqlite", node.node_id()));
-                    write_node_pre_state_sqlite_file(&tree.world, node, &path)
-                        .with_context(coordinate)?;
+                    if rescue && node.depth() > 0 {
+                        super::node_runner::synthesize_checkpoint_lineage_with_style(tree, node.node_id(),
+                            &portia_core::relay::BankResolutionPolicy::default(),
+                            portia_core::QwenTurnWireStyle::PreThinkWithPlan, Some(&path))
+                            .with_context(coordinate)?;
+                    } else {
+                        write_node_pre_state_sqlite_file(&tree.world, node, &path).with_context(coordinate)?;
+                    }
                     path
                 }
             };
@@ -226,8 +232,7 @@ pub fn regrade_report_with_bank(
                         prepared: Box::new(prepared),
                         old_rubric: rec.prose_rubric.clone(),
                         use_official: !report.self_check && judge_ungraded && !has_matching_v4,
-                        structural_spec_replay: !judge_ungraded && !rec.spec_reviews.is_empty()
-                            && rec.prose_rubric.as_ref().is_some_and(RubricRecord::is_structural),
+                        structural_replay: !judge_ungraded && rec.prose_rubric.as_ref().is_some_and(RubricRecord::is_structural),
                     }
                 }
             };
@@ -248,10 +253,10 @@ pub fn regrade_report_with_bank(
                             prepared,
                             old_rubric,
                             use_official,
-                            structural_spec_replay,
+                            structural_replay,
                         } => {
                             let (v, rec) = tokio::task::spawn_blocking(move || {
-                                let mode = if self_check || structural_spec_replay {
+                                let mode = if self_check || structural_replay {
                                     GradingMode::Structural
                                 } else if use_official {
                                     GradingMode::Official

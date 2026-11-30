@@ -3,13 +3,37 @@ use portia_sql::SqlxMultiDbBackend;
 use serde_json::Value;
 use std::num::NonZeroU16;
 
+fn projections(twin: bool) -> [DbProjectionOp; 5] {
+    [
+        DbProjectionOp::Billing {
+            retained_history: twin,
+        },
+        DbProjectionOp::Cohort {
+            unfinished_jobs: twin,
+        },
+        DbProjectionOp::CohortRollup {
+            window_scoped_cap: twin,
+        },
+        DbProjectionOp::Rollup { retry_fanout: twin },
+        DbProjectionOp::Workspace { open_invoice: twin },
+    ]
+}
+
 fn world(partition: WorldPartition, projection: DbProjectionOp) -> ProceduralSqlWorld {
+    world_at_scale(partition, projection, 160)
+}
+
+fn world_at_scale(
+    partition: WorldPartition,
+    projection: DbProjectionOp,
+    rows: u16,
+) -> ProceduralSqlWorld {
     ProceduralSqlWorld::from_causal(
         partition,
         77,
         CausalWorldState {
             projection,
-            operational_rows: NonZeroU16::new(160).unwrap(),
+            operational_rows: NonZeroU16::new(rows).unwrap(),
         },
     )
 }
@@ -156,6 +180,14 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             );
             let db = w.open_in_memory().unwrap();
             let before = answers(&db, &room(&w, StoryBeat::Opening));
+            let slow = before
+                .iter()
+                .max_by(|a, b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap()))
+                .unwrap();
+            let layout = crate::procedural_sql::schema::causal::domains::rollup::names(
+                w.operational().unwrap(),
+            );
+            assert_eq!(slow[0], layout.slow);
             let dirty = answers(&db, &room(&w, StoryBeat::Complication));
             assert_eq!(dirty.len(), 2);
             let end = room(&w, StoryBeat::Resolution);
@@ -248,19 +280,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
 fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_executable() {
     for partition in WorldPartition::ALL {
         for twin in [false, true] {
-            for projection in [
-                DbProjectionOp::Billing {
-                    retained_history: twin,
-                },
-                DbProjectionOp::Cohort {
-                    unfinished_jobs: twin,
-                },
-                DbProjectionOp::CohortRollup {
-                    window_scoped_cap: twin,
-                },
-                DbProjectionOp::Rollup { retry_fanout: twin },
-                DbProjectionOp::Workspace { open_invoice: twin },
-            ] {
+            for projection in projections(twin) {
                 let tree = tree::try_operational_tree(
                     world(partition, projection),
                     InteractionChannel::HumanColleague,
@@ -271,6 +291,12 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                     let db = open_node_pre_state_backend(&tree.world, node).unwrap();
                     let scenario = node.scenario.as_ref().unwrap();
                     let mut outcomes = std::collections::BTreeSet::new();
+                    let required = scenario
+                        .ask_grounding
+                        .as_ref()
+                        .map(|g| g.required_reads.as_slice())
+                        .unwrap_or_default();
+                    let mut observed = vec![std::collections::BTreeSet::new(); required.len()];
                     for perturbation in
                         std::iter::once(None).chain(scenario.mutants.iter().map(Some))
                     {
@@ -280,8 +306,23 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                                 panic!("{projection:?} {:?}: {}: {e}", scenario.beat, m.sql)
                             });
                         }
+                        let mut cells = Vec::new();
                         for evidence in &scenario.evidence_sql {
-                            read_rows(&db, evidence);
+                            let rows = read_rows(&db, evidence);
+                            if let Some(index) = required.iter().position(|sql| sql == evidence) {
+                                observed[index].insert(serde_json::to_string(&rows).unwrap());
+                            }
+                            cells.extend(rows.into_iter().flatten());
+                        }
+                        if perturbation.is_none() {
+                            if let Some(grounding) = &scenario.ask_grounding {
+                                for fact in &grounding.required_citations {
+                                    assert!(
+                                        cells.contains(&fact.to_wire_value()),
+                                        "missing pre-Ask witness {fact:?} in {projection:?}"
+                                    );
+                                }
+                            }
                         }
                         match &node.oracle {
                             NodeOracleSpec::ReadQuery { reference_sql, .. } => {
@@ -304,6 +345,12 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                         db.execute_raw_setup("ROLLBACK TO family; RELEASE family;")
                             .unwrap();
                     }
+                    for (query, results) in required.iter().zip(observed) {
+                        assert!(
+                            results.len() > 1,
+                            "constant or undisclosed pre-Ask evidence {projection:?}: {query}"
+                        );
+                    }
                     if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) {
                         assert!(
                             outcomes.len() > 1,
@@ -313,6 +360,142 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn matched_projections_have_identical_catalog_descriptions_and_unfiltered_previews() {
+    use portia_sql::session::{
+        render_describe_table_ddl_sketch, render_show_tables_catalog_sql, MAX_WIRE_OBSERVATION_ROWS,
+    };
+    for partition in WorldPartition::ALL {
+        for (left, right) in projections(false).into_iter().zip(projections(true)) {
+            for rows in [150, 600] {
+                let [a, b] = [left, right]
+                    .map(|p| world_at_scale(partition, p, rows).open_in_memory().unwrap());
+                let [schemas_a, schemas_b] = [&a, &b].map(|db| db.discover_schemas().unwrap());
+                assert_eq!(
+                    render_show_tables_catalog_sql(&schemas_a),
+                    render_show_tables_catalog_sql(&schemas_b),
+                    "{left:?}"
+                );
+                for (sa, sb) in schemas_a.iter().zip(&schemas_b) {
+                    assert_eq!(
+                        render_describe_table_ddl_sketch(Some(&a), sa),
+                        render_describe_table_ddl_sketch(Some(&b), sb),
+                        "DESCRIBE {} in {left:?}",
+                        sa.table_name
+                    );
+                    let sql = format!(
+                        "SELECT * FROM {} LIMIT {MAX_WIRE_OBSERVATION_ROWS}",
+                        qi(&sa.table_name)
+                    );
+                    assert_eq!(
+                        read_rows(&a, &sql),
+                        read_rows(&b, &sql),
+                        "preview {} in {left:?}",
+                        sa.table_name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_expanded_reference_replays_and_scores_on_the_live_three_beat_driver() {
+    for partition in WorldPartition::ALL {
+        for projection in [false, true].into_iter().flat_map(projections) {
+            for channel in InteractionChannel::ALL {
+                let tree =
+                    tree::try_operational_tree(world(partition, projection), channel, 0).unwrap();
+                for node in &tree.nodes {
+                    let replay = replay_lineage_on_live_driver(&tree, node.node_id())
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "{partition:?}/{projection:?}/{channel:?}/{}: {error:#}",
+                                node.node_id()
+                            )
+                        });
+                    let verdict = evaluate_node_submission(
+                        &tree.world,
+                        node,
+                        NodeSubmission::TurnTrace {
+                            inherited_history: &replay.inherited_history,
+                            steps: TraceSteps::Recorded(&replay.observed_steps),
+                            pre_sqlite_path: None,
+                            post_sqlite_path: None,
+                        },
+                    );
+                    assert!(
+                        verdict.is_perfect(),
+                        "{partition:?}/{projection:?}/{channel:?}/{}: {verdict:?}",
+                        node.node_id()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_cursor() {
+    use crate::procedural_sql::{
+        evaluate_node_submission, EvidenceTurn, NodeSubmission, ObservedTurnStep, TraceSteps,
+    };
+    for partition in WorldPartition::ALL {
+        let w = world(
+            partition,
+            DbProjectionOp::Cohort {
+                unfinished_jobs: true,
+            },
+        );
+        let node = room(&w, StoryBeat::Resolution);
+        let b =
+            crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [deploy, did, tag, clock] = b.release;
+        let [lease, lid] = b.lease;
+        let [jobs, id, start, end] = b.run;
+        let source=format!("FROM {deploy} deployment JOIN {lease} permit ON permit.{did}=deployment.{did} JOIN {jobs} j ON j.{lid}=permit.{lid} WHERE deployment.{tag}='{}'", b.scope);
+        let selected = format!("j.{end} IS NULL AND j.{id} % 2 = 0");
+        let numerator =
+            format!("SUM(CASE WHEN {selected} THEN deployment.{clock} - j.{start} ELSE 0 END)");
+        let partial = format!("SELECT {numerator}/COUNT(*) AS floor {source}");
+        let mut driver = w.open_session_driver(false, false, &[]).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let read = driver.execute_turn(portia_core::Mode::Read, &partial, |_| unreachable!());
+        assert!(read.ok, "{:?}", read.error);
+        assert_eq!(read.rows, vec![vec![Value::from(660)]]);
+        let seen = EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(portia_core::Mode::Read, &partial),
+            &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
+        );
+        let reply="RETURN rows\nSummary: The selected running jobs alone put the cohort above 120 seconds.";
+        let terminal = driver.execute_turn(portia_core::Mode::Result, reply, |_| unreachable!());
+        let last = EvidenceTurn::from_recorded(
+            ObservedTurnStep::resolved_result(reply, *terminal.resolved_result.unwrap()),
+            "",
+        );
+        let grade = evaluate_node_submission(
+            &w,
+            &node,
+            NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&[seen, last]),
+                inherited_history: &[],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(grade.is_pass(), "{grade:?}");
+        for wrong in [
+            format!("SELECT 660 {source} LIMIT 1"),
+            format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}"),
+        ] {
+            assert!(
+                !evaluate_node_submission(&w, &node, NodeSubmission::SingleSql(&wrong)).is_pass(),
+                "{wrong}"
+            );
         }
     }
 }

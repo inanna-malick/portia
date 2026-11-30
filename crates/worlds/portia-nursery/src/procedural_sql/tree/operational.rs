@@ -18,6 +18,9 @@ pub(super) fn domain_node(
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
+    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) = world.operational().map(|w| w.purpose) {
+        return causal::controls::node(world, control, beat, coord, session, entering);
+    }
     match world.causal_state().expect("operational world").projection {
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
@@ -51,12 +54,14 @@ fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Ve
     world.all_table_names().into_iter().filter(|name| tables.iter().any(|t| t.eq_ignore_ascii_case(name))).collect()
 }
 
-fn result_cursor(db: &SqlxMultiDbBackend, sql: &str) -> Result<String> {
+fn result_cursor(db: &SqlxMultiDbBackend, sql: &str, bounded: bool) -> Result<String> {
     let relation = query_sqlite_relation(db, sql)?;
     if relation.rows.is_empty() {
         return Ok("RETURN empty\nSummary: The query found no matching records.".into());
     }
-    let summary = if relation.rows.len() == 1 && relation.columns.len() == 1 {
+    let summary = if bounded {
+        crate::procedural_sql::BoundedAnswerEvidence::neutral_caption(relation.rows.len())
+    } else if relation.rows.len() == 1 && relation.columns.len() == 1 {
         format!("{} = {}.", relation.columns[0], relation.rows[0][0].to_wire_value())
     } else {
         format!("Returned {} matching records.", relation.rows.len())
@@ -75,7 +80,7 @@ fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> 
     }
 }
 
-fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
+pub(super) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
     let turn = node.scenario.as_ref().context("missing operational turn")?;
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
@@ -86,13 +91,13 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
         steps.push(h_step(read_rule, sql.clone()));
         read_rule = Rule::R3dReadSecondHop;
     }
-    let fork = if turn.beat == StoryBeat::Complication && calibration_dispatch_observation(world).is_some() {
+    let fork = if turn.calibration_exercise.is_none() && turn.beat == StoryBeat::Complication && calibration_dispatch_observation(world).is_some() {
         anyhow::ensure!(turn.evidence_sql.len() == 1, "a dispatch observation fork needs exactly one nominated SQL read");
         Some(ObservationFork { target_sql_step: steps.len() - 1 })
     } else {
         None
     };
-    if turn.resolution != ResolutionLocus::DbSettled {
+    if turn.resolution != ResolutionLocus::DbSettled || turn.ask_grounding.as_ref().is_some_and(|g| g.known_conflict.is_some()) {
         let question = turn.clarification_question.as_ref().context("unresolved turn lacks a grounded question")?;
         let answer = node.ask_reply.as_ref().context("unresolved turn lacks an operator reply")?;
         let mut ask = h_step(Rule::R6AskAmbiguousCandidates, question.clone());
@@ -104,7 +109,11 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
             if !steps.last().is_some_and(|s| s.mode == portia_core::Mode::Read && s.payload == *reference_sql) {
                 steps.push(h_step(read_rule, reference_sql.clone()));
             }
-            steps.push(h_step(Rule::R4ResultReadonlyAnswer, result_cursor(&db, reference_sql)?));
+            let bounded = crate::procedural_sql::BoundedAnswerEvidence::for_node(node).is_some();
+            steps.push(h_step(
+                Rule::R4ResultReadonlyAnswer,
+                result_cursor(&db, reference_sql, bounded)?,
+            ));
         }
         NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, verify_read_sql, .. } => {
             if !turn.evidence_sql.contains(causal_probe_sql) {
@@ -121,7 +130,7 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
             execute_sqlite_statement(&db, committed_sql)?;
             exiting.committed_dml_history.push(committed_sql.clone());
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
-            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql)?));
+            steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false)?));
         }
         NodeOracleSpec::DiagnosticAbstain { trap, diagnostic_probe_sql, .. } => {
             if !turn.evidence_sql.contains(diagnostic_probe_sql) {
@@ -153,12 +162,17 @@ fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) 
 fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord, session: &SessionEnvelope, entering: &NodeWorldState) -> Result<ScenarioBranchNode> {
     let mut node = domain_node(world, beat, coord, session, entering);
     hydrate_reference(world, &mut node)?;
+    use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
+    apply_operational_node_overlay(world, &mut node, session.channel, session.actor.language, OperationalPromptFlavor::Plain)?;
     Ok(node)
 }
 
 pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
-    let state = world.causal_state().context("operational tree requires a causal world")?;
-    let arc = state.projection.arc();
+    crate::procedural_sql::schema::with_sqlite(|| materialize_tree(world, channel, episode_index))
+}
+
+fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
+    let arc = world.operational().context("operational tree requires a causal world")?.story_arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
     session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
     let mut entering = NodeWorldState::initial(&world);
@@ -181,11 +195,12 @@ pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChann
     } else {
         1
     };
-    let tree = ScenarioBranchTree {
+    let mut tree = ScenarioBranchTree {
         tree_id,
         episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
         world, branch_factor, max_depth: 3, nodes,
     };
+    super::calibration::append_operational_training_branches(&mut tree)?;
     tree.validate_topology()?;
     Ok(tree)
 }

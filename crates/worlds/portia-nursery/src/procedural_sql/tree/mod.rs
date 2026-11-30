@@ -6,7 +6,7 @@
 //!   fanout (`calibration_corpus`) and depth `1..=2` warm follow-up waves.
 //! - `portfolio.rs`: Stratified world builders, 3-Act evaluation portfolios, and `BranchTreeConfig`.
 
-mod calibration;
+pub mod calibration;
 mod calibration_warm;
 mod operational;
 mod portfolio;
@@ -20,7 +20,7 @@ pub use calibration::{
 pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
     build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
     calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
     BranchTreeConfig,
@@ -206,17 +206,31 @@ impl ScenarioBranchNode {
         use super::tasks::AbstainTrapKind;
         let id = self.node_id();
         match (world.causal_state(), &self.scenario, &self.task_kind) {
-            (Some(state), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
-                anyhow::ensure!(*arc == turn.arc && turn.arc == state.projection.arc(),
+            (Some(_), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
+                anyhow::ensure!(*arc == turn.arc && world.operational().is_some_and(|w| turn.arc == w.story_arc()),
                     "node {id} story arc does not match its world and task");
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
                     "node {id} action or stance does not match its operational oracle");
-                anyhow::ensure!(!matches!(self.oracle,
+                use super::tasks::CalibrationExercise as Exercise;
+                if let Some(exercise) = turn.calibration_exercise {
+                    anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
+                        "node {id} training exercise in held-out world");
+                    anyhow::ensure!(match (exercise, &self.oracle) {
+                        (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
+                        (Exercise::MissingRecord { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
+                        | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
+                        | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
+                        | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
+                        | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
+                        (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
+                        _ => false,
+                    }, "node {id} training exercise and physical oracle disagree");
+                } else { anyhow::ensure!(!matches!(self.oracle,
                     NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk
                     | NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows
                         | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation, .. }
-                ), "node {id} oracle requires classic fixture roles unavailable in an operational world");
+                ), "node {id} oracle requires classic fixture roles unavailable in an operational world"); }
                 let schemas = world.operational_schemas().expect("causal state has a physical schema");
                 let has_table = |name: &str| schemas.iter().any(|table| table.table_name.eq_ignore_ascii_case(name));
                 let tables_exist = match &self.oracle {
@@ -229,7 +243,7 @@ impl ScenarioBranchNode {
                     let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
                         schema.table_name.eq_ignore_ascii_case(table)
                         && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
-                    anyhow::ensure!(grounding.facts.iter().all(|f| has_column(&f.table, &f.column)),
+                    anyhow::ensure!(grounding.facts.iter().chain(grounding.same_row_facts.iter().flatten()).all(|f| has_column(&f.table, &f.column)),
                         "node {id} ask grounding names a field absent from its physical world");
                     if let Some(conflict) = &grounding.known_conflict {
                         anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
@@ -249,7 +263,7 @@ impl ScenarioBranchNode {
         world: &ProceduralSqlWorld,
         channel: InteractionChannel,
     ) -> anyhow::Result<Self> {
-        use super::prompts::{render_operational_request, OperationalPromptFlavor};
+        use super::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
         use super::SqlPromptLexemeScanner;
         let mut projected = self.clone();
         let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("missing story in operational node {}", self.node_id()))?;
@@ -275,12 +289,10 @@ impl ScenarioBranchNode {
                 projected.canonical_spec = authored.canonical_spec;
             }
         }
-        let rendered = render_operational_request(
-            world, &projected, channel, projected.session.actor.language, OperationalPromptFlavor::Plain,
-        ).ok_or_else(|| anyhow::anyhow!("cannot render node {} on physical world {}", self.node_id(), world.domain_slug()))?;
-        projected.user_prompt = rendered.user_prompt;
-        projected.canonical_spec = Some(rendered.canonical_spec);
-        projected.prompt_contract = rendered.prompt_contract;
+        let language = projected.session.actor.language;
+        apply_operational_node_overlay(
+            world, &mut projected, channel, language, OperationalPromptFlavor::Plain,
+        )?;
         Ok(projected)
     }
 
@@ -508,6 +520,42 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
         );
         assert!(leaked.is_empty(), "{leaked:?}");
     }
+}
+
+#[test]
+fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
+    use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+        operational_rows: 25.try_into().unwrap(),
+    };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
+    let mut source = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    apply_operational_prompt_overlay(
+        &mut source, InteractionChannel::HumanColleague, ScenarioLanguage::French, OperationalPromptFlavor::Plain,
+    ).unwrap();
+    let loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+    let twin = loaded.project_subagent_twin().unwrap();
+    let (human, peer) = (&loaded.nodes[1], &twin.nodes[1]);
+    assert_eq!(peer.canonical_spec, human.canonical_spec);
+    assert_eq!(peer.oracle, human.oracle);
+    assert_eq!(peer.transition, human.transition);
+    assert_ne!(peer.ask_reply, human.ask_reply);
+    assert_eq!(peer.reference_steps.len(), human.reference_steps.len());
+    let mut localized_asks = 0;
+    for (human_step, peer_step) in human.reference_steps.iter().zip(&peer.reference_steps) {
+        assert_eq!(human_step.mode, peer_step.mode);
+        if human_step.mode == portia_core::Mode::Ask {
+            localized_asks += 1;
+            assert_ne!(peer_step.payload, human_step.payload);
+            assert_ne!(peer_step.driver_effect, human_step.driver_effect);
+        } else {
+            assert_eq!(human_step, peer_step);
+        }
+    }
+    assert_eq!(localized_asks, 1);
+    assert_eq!(twin.project_subagent_twin().unwrap(), twin);
 }
 
 fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {

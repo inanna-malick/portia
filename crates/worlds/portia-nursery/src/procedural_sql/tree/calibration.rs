@@ -2,6 +2,9 @@
 //! `calibration_corpus`) with non-zero `opening_hint` live-SQLite Rendezvous, `0` standalone
 //! `AmbiguousClusterRows` (`ResolveClusterUpdate` harvests `R6`!), and `0` `FastForward` steps.
 
+mod operational;
+pub use operational::append_operational_training_branches;
+
 use proptest::prelude::*;
 
 use super::calibration_warm::{append_calibration_warm_waves, CalibrationWarmRoots};

@@ -220,7 +220,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 Ok(raw_reply) => {
                     use portia_core::SessionInterruptReply;
                     let trimmed = match &raw_reply {
-                        SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text) => text.trim(),
+                        SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PartialClarification(text) | SessionInterruptReply::PrematureAskNudge(text) => text.trim(),
                         SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite
                         | SessionInterruptReply::ReviseWrite { .. } | SessionInterruptReply::YieldTerminalAsk => "",
                     };
@@ -289,7 +289,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             obs.ask_reply = Some(note);
                             return obs;
                         }
-                        portia_core::SessionInterruptReply::ClarifyAnswer(_)
+                        portia_core::SessionInterruptReply::ClarifyAnswer(_) | portia_core::SessionInterruptReply::PartialClarification(_)
                         | portia_core::SessionInterruptReply::PrematureAskNudge(_)
                         | portia_core::SessionInterruptReply::YieldTerminalAsk => panic!("unexpected mock write reply"),
                     }

@@ -294,7 +294,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 if !operator_note.trim().is_empty() => {}
             (
                 Mode::Ask,
-                SessionInterruptReply::ClarifyAnswer(text)
+                SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PartialClarification(text)
                 | SessionInterruptReply::PrematureAskNudge(text),
             ) if !text.trim().is_empty() => {}
             (mode, _) => {

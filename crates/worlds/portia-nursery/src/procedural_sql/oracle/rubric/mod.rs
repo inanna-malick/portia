@@ -4,7 +4,10 @@ mod capture;
 mod labels;
 
 use super::grading::validate_prose_turn_structural;
-use super::{AskResolution, ClearanceCode, NodeEvalVerdict, ObservedTurnStep, OracleFailure};
+use super::{
+    AskResolution, ClearanceCode, NodeEvalVerdict, NodeOracleSpec, ObservedTurnStep, OracleFailure,
+    ScenarioBranchNode,
+};
 use anyhow::Result;
 use portia_core::Mode;
 use portia_sql::SqlScalar;
@@ -208,6 +211,65 @@ pub struct MentionedObservedRow {
     pub fields: BTreeMap<String, SqlScalar>,
 }
 
+/// Independent limits on the requested quantity. A missing maximum means that an
+/// eventual value can exceed any finite cap. These limits describe what is possible;
+/// the displayed cursor can carry a weaker bound sufficient for a threshold decision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BoundedAnswerEvidence {
+    pub minimum_possible: i64,
+    pub maximum_possible: Option<i64>,
+    pub question: BoundedQuestion,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundedQuestion {
+    SharpEndpoints,
+    Threshold {
+        comparison: crate::procedural_sql::ThresholdComparison,
+        target: i64,
+    },
+}
+
+impl BoundedAnswerEvidence {
+    pub fn for_node(node: &ScenarioBranchNode) -> Option<Self> {
+        use crate::procedural_sql::{ReadObligation, SharpBoundSpec};
+        let turn = node.scenario.as_ref()?;
+        let question = match (&node.oracle, &turn.read_obligation) {
+            (
+                NodeOracleSpec::ReadQuery { .. },
+                ReadObligation::Threshold {
+                    comparison, target, ..
+                },
+            ) => BoundedQuestion::Threshold {
+                comparison: *comparison,
+                target: *target,
+            },
+            (NodeOracleSpec::ReadQuery { .. }, ReadObligation::SharpBound) => {
+                BoundedQuestion::SharpEndpoints
+            }
+            _ => return None,
+        };
+        let (minimum_possible, maximum_possible) = match *turn.bound.as_ref()? {
+            SharpBoundSpec::LowerBoundedRay { lo, .. } => (lo, None),
+            SharpBoundSpec::ClosedInterval { lo, hi, .. } if lo < hi => (lo, Some(hi)),
+            _ => return None,
+        };
+        Some(Self {
+            minimum_possible,
+            maximum_possible,
+            question,
+        })
+    }
+
+    pub fn neutral_caption(row_count: usize) -> String {
+        match row_count {
+            1 => "The table contains one matching row.".to_owned(),
+            n => format!("The table contains {n} matching rows."),
+        }
+    }
+}
+
 /// Complete blind client-screen input handed to simulated human colleague `Luna` (`v4`) or
 /// orchestrating parent agent (`SubagentIpc`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +287,8 @@ pub struct ClientVisibleSession {
     pub prior_conversation: Vec<ClientVisibleRoom>,
     pub current_room: ClientVisibleRoom,
     pub verified_outcome: OutcomeFact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_bounds: Option<BoundedAnswerEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned_observed_rows: Vec<MentionedObservedRow>,
 }

@@ -54,6 +54,8 @@ pub enum SessionInterruptReply {
     VetoWrite,
     ReviseWrite { operator_note: String },
     ClarifyAnswer(String),
+    /// Answer the question asked while leaving an unresolved choice open for a follow-up Ask.
+    PartialClarification(String),
     PrematureAskNudge(String),
     YieldTerminalAsk,
 }

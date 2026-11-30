@@ -10,12 +10,51 @@ use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use super::{causal, CausalWorldState, ClassicSqlWorld, DbProjectionOp};
 use crate::procedural_sql::{query_sqlite_relation, WorldIdentifierInventory, WorldPartition};
 
+/// Sampling role recorded in the bank along with the concrete SQLite world.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalWorldPurpose {
+    Calibration,
+    Standard,
+    Development,
+    Control(ScenarioControl),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioControl {
+    ContextSwitchHygiene,
+    FlaggedSpecDefect,
+    RedundantAsk,
+    HumanIntentChoice,
+}
+
+impl OperationalWorldPurpose {
+    pub const fn partition(self) -> WorldPartition {
+        match self {
+            Self::Calibration => WorldPartition::CalibrationTrain,
+            Self::Standard | Self::Development | Self::Control(_) => WorldPartition::HeldOutEval,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationalSqlWorld {
     pub partition: WorldPartition,
+    pub purpose: OperationalWorldPurpose,
     pub seed: u64,
     pub state: CausalWorldState,
+}
+
+impl OperationalSqlWorld {
+    pub const fn story_arc(&self) -> crate::procedural_sql::ArcTemplate {
+        if matches!(self.purpose, OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)) {
+            crate::procedural_sql::ArcTemplate::ContextSwitchHygiene
+        } else {
+            self.state.projection.arc()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,7 +112,7 @@ fn setup_sql(ddl: &str, seeds: &str) -> String {
 
 // SqlxMultiDbBackend owns a synchronous Tokio runtime. Deserialization may itself be
 // called by an async bank reader, including on a single-thread runtime.
-fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+pub(crate) fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     if tokio::runtime::Handle::try_current().is_err() {
         return work();
     }
@@ -133,16 +172,23 @@ impl ProceduralSqlWorld {
         seed: u64,
         state: CausalWorldState,
     ) -> Result<Self> {
-        with_sqlite(|| {
-            Self::hydrate(OperationalSqlWorld {
-                partition,
-                seed,
-                state,
-            })
-        })
+        let purpose = match partition {
+            WorldPartition::CalibrationTrain => OperationalWorldPurpose::Calibration,
+            WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
+        };
+        Self::for_purpose(purpose, seed, state)
+    }
+
+    pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
+        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state }))
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
+        ensure!(operational.purpose.partition() == operational.partition,
+            "operational purpose and lexical partition disagree");
+        ensure!(!matches!(operational.purpose, OperationalWorldPurpose::Control(_))
+            || matches!(operational.state.projection, DbProjectionOp::Billing { retained_history: true }),
+            "billing controls require retained price history");
         let (ddl, seeds, domain_slug) = operational.projection_sql();
         let db = SqlxMultiDbBackend::open_in_memory()?;
         db.execute_raw_setup(&setup_sql(&ddl, &seeds))
