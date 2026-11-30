@@ -2,6 +2,7 @@
 //! construction (`--act`), and `H = 0` live-SQLite verification (`replay_lineage_on_live_driver` +
 //! `evaluate_node_submission`) for `--save-bank-json` / `--load-bank-json`.
 
+mod grammar;
 mod identity;
 pub use identity::{BankTreeInventory, ScenarioBankIdentity};
 
@@ -14,7 +15,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
-    evaluate_node_submission, mix64, replay_lineage_on_live_driver, BranchTreeConfig,
+    evaluate_node_submission, mix64, replay_lineage_checking_target_steps, BranchTreeConfig,
     InteractionChannel, NodeSubmission, TraceSteps, NurseryAct, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -290,6 +291,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
             tree.channel,
             bank.channel
         );
+        let mut grammar = tree.world.operational().map(|_| grammar::ReferenceSqlGrammar::new()).transpose()?;
         let rewritten_map = bank.canonical_intents_by_tree.get(&tree.tree_id);
         for node in &tree.nodes {
             let nid = node.node_id();
@@ -354,7 +356,12 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                     },
                 )?;
             }
-            let replay = replay_lineage_on_live_driver(tree, nid).with_context(|| {
+            let replay = replay_lineage_checking_target_steps(tree, nid, |driver, index, step| {
+                if let Some(grammar) = &mut grammar {
+                    grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
+                }
+                Ok(())
+            }).with_context(|| {
                 format!(
                     "live SQLite lineage replay failed on tree {} node {nid} ({})",
                     tree.tree_id,
