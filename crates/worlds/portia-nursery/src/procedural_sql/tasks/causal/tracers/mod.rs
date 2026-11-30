@@ -23,7 +23,7 @@ impl Tracer {
     fn read(&self, sql: &str, tables: &[&str]) -> NodeOracleSpec {
         NodeOracleSpec::ReadQuery {
             reference_sql: self.sql(sql),
-            ordered: true,
+            ordered: false,
             required_tables: tables.iter().map(|name| self.name(name)).collect(),
         }
     }

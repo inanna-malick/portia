@@ -108,6 +108,7 @@ pub enum HoldBasis {
 pub enum NodeOracleSpec {
     ReadQuery {
         reference_sql: String,
+        /// The request specifies a row sequence. A reference may also sort solely for reproducible display.
         ordered: bool,
         required_tables: Vec<String>,
     },

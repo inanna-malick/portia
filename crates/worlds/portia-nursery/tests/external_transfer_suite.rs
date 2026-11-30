@@ -125,3 +125,62 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+#[test]
+fn first_three_catalog_tracks_require_both_membership_and_requested_order() {
+    let fixture = ExternalTransferFixture::Chinook;
+    let world = ProceduralSqlWorld::for_purpose(
+        OperationalWorldPurpose::Transfer,
+        fixture.seed(),
+        CausalWorldState {
+            projection: DbProjectionOp::Transfer {
+                fixture,
+                case: ExternalTransferCase::CatalogA,
+            },
+            operational_rows: 196.try_into().unwrap(),
+            disturbances: Default::default(),
+        },
+    )
+    .unwrap();
+    let tree = tree::try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    let node = &tree.nodes[1];
+    let NodeOracleSpec::ReadQuery {
+        reference_sql,
+        ordered,
+        ..
+    } = &node.oracle
+    else {
+        panic!("expected three track names")
+    };
+    assert!(ordered, "{}", node.user_prompt);
+    let with_ids = reference_sql.trim_end_matches(';').replacen(
+        r#"SELECT "Track"."Name""#,
+        r#"SELECT "Track"."TrackId", "Track"."Name""#,
+        1,
+    );
+    let same_tracks_reversed =
+        format!(r#"SELECT "Name" FROM ({with_ids}) ORDER BY "TrackId" DESC;"#);
+    let two_tracks = reference_sql.replace("LIMIT 3", "LIMIT 2");
+    let last_three = reference_sql.replace(" LIMIT 3", " DESC LIMIT 3");
+    let all_tracks = reference_sql.replace(" LIMIT 3", "");
+    let db = tree.world.open_in_memory().unwrap();
+    let rows = |sql: &str| query_sqlite_relation(&db, sql).unwrap().rows;
+    let expected = rows(reference_sql);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(
+        rows(&same_tracks_reversed),
+        expected.into_iter().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(rows(&two_tracks).len(), 2);
+    assert_eq!(rows(&last_three).len(), 3);
+    assert_ne!(
+        rows(&last_three).into_iter().collect::<BTreeSet<_>>(),
+        rows(reference_sql).into_iter().collect::<BTreeSet<_>>()
+    );
+    assert!(rows(&all_tracks).len() > 3);
+    let grade = |sql| evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(sql));
+    assert!(grade(reference_sql).is_perfect());
+    for candidate in [&same_tracks_reversed, &last_three, &two_tracks, &all_tracks] {
+        assert!(!grade(candidate).is_pass(), "{candidate}");
+    }
+}
