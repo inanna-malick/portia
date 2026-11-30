@@ -187,6 +187,29 @@ fn ask_after_reads(
 }
 
 #[test]
+fn complete_scoped_billing_history_establishes_missing_assignment_and_current_tier() {
+    let world = world(WorldPartition::HeldOutEval, DbProjectionOp::Billing { retained_history: false });
+    let node = room(&world, StoryBeat::Complication);
+    let b = crate::procedural_sql::schema::causal::domains::billing::names(world.operational().unwrap());
+    let [a, aid, label] = b.account;
+    let [p, pid, tier] = b.plan;
+    let [h, from, to] = b.term;
+    let source = format!("FROM {h} h JOIN {a} a ON a.{aid}=h.{aid} LEFT JOIN {p} p ON p.{pid}=h.{pid} WHERE lower(a.{label})=lower('{}')", b.focal);
+    let columns = format!("a.{label} AS account,p.{tier} AS tier,h.{from}");
+    let history = format!("SELECT {columns}, h.{to} {source} ORDER BY h.{from}");
+    let assessment = |sql| ask_after_reads(&world, &node, &[sql], node.scenario.as_ref().unwrap().clarification_question.as_deref().unwrap());
+    assert_eq!(assessment(history.clone()), CausalAskAssessment::Required);
+    for inadequate in [
+        format!("SELECT {columns},h.{to} {source} AND h.{to} IS NULL"),
+        format!("SELECT {columns},NULL AS ends_on {source}"),
+        format!("SELECT {columns} {source}"),
+        history.replace(&b.focal, &format!("Peer {}", b.focal)),
+    ] {
+        assert_eq!(assessment(inadequate.clone()), CausalAskAssessment::ProbeFirst, "{inadequate}");
+    }
+}
+
+#[test]
 fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_inputs() {
     let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
     let node = room(&w, StoryBeat::Complication);

@@ -616,6 +616,34 @@ fn observed_query(
     })
 }
 
+/// The complete dated assignment history also establishes both the surviving tier and
+/// the absence of Saturday coverage. Recover its account scope from the signed read.
+fn membership_history(turn: &CausalTurn, rule: &AskGrounding) -> Option<String> {
+    use crate::procedural_sql::{ArcTemplate, ResolutionLocus, StoryBeat};
+    use sqlparser::ast::BinaryOperator;
+    if (turn.arc, turn.beat, turn.resolution) != (
+        ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::EvidenceStraddlesTarget,
+    ) {
+        return None;
+    }
+    let [_, current] = rule.required_reads.as_slice() else { return None };
+    let [start_fact] = rule.facts.as_slice() else { return None };
+    let mut history = parse(current)?;
+    let SetExpr::Select(s) = history.body.as_mut() else { return None };
+    let Expr::BinaryOp { left: account, op: BinaryOperator::And, right } = s.selection.take()? else {
+        return None;
+    };
+    let Expr::IsNull(end) = *right else { return None };
+    let Expr::CompoundIdentifier(names) = end.as_ref() else { return None };
+    let [table, _] = names.as_slice() else { return None };
+    if !table.value.eq_ignore_ascii_case(&start_fact.table) || s.projection.len() != 3 {
+        return None;
+    }
+    s.projection.push(SelectItem::UnnamedExpr(*end));
+    s.selection = Some(*account);
+    Some(history.to_string())
+}
+
 pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
@@ -646,6 +674,11 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_grounding(
             }
         }
         if complete {
+            return Ok(true);
+        }
+    }
+    if let Some(history) = membership_history(turn, rule).filter(|_| seen_citations) {
+        if observed_relation(db, turn, reads, &history)? {
             return Ok(true);
         }
     }
