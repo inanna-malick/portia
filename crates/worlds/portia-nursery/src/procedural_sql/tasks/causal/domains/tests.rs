@@ -239,33 +239,61 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
 
 #[test]
 fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_cursor() {
-    use crate::procedural_sql::{evaluate_node_submission, EvidenceTurn, NodeSubmission, ObservedTurnStep, TraceSteps};
+    use crate::procedural_sql::{
+        evaluate_node_submission, EvidenceTurn, NodeSubmission, ObservedTurnStep, TraceSteps,
+    };
     for partition in WorldPartition::ALL {
-        let w = world(partition, DbProjectionOp::Cohort {unfinished_jobs:true});
+        let w = world(
+            partition,
+            DbProjectionOp::Cohort {
+                unfinished_jobs: true,
+            },
+        );
         let node = room(&w, StoryBeat::Resolution);
-        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
-        let [deploy,did,tag,clock] = b.release;
-        let [lease,lid] = b.lease;
-        let [jobs,id,start,end] = b.run;
+        let b =
+            crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [deploy, did, tag, clock] = b.release;
+        let [lease, lid] = b.lease;
+        let [jobs, id, start, end] = b.run;
         let source=format!("FROM {deploy} deployment JOIN {lease} permit ON permit.{did}=deployment.{did} JOIN {jobs} j ON j.{lid}=permit.{lid} WHERE deployment.{tag}='{}'", b.scope);
-        let selected=format!("j.{end} IS NULL AND j.{id} % 2 = 0");
-        let numerator=format!("SUM(CASE WHEN {selected} THEN deployment.{clock} - j.{start} ELSE 0 END)");
-        let partial=format!("SELECT {numerator}/COUNT(*) AS floor {source}");
-        let mut driver=w.open_session_driver(false,false,&[]).unwrap();
+        let selected = format!("j.{end} IS NULL AND j.{id} % 2 = 0");
+        let numerator =
+            format!("SUM(CASE WHEN {selected} THEN deployment.{clock} - j.{start} ELSE 0 END)");
+        let partial = format!("SELECT {numerator}/COUNT(*) AS floor {source}");
+        let mut driver = w.open_session_driver(false, false, &[]).unwrap();
         driver.mark_all_tables_probed().unwrap();
-        let read=driver.execute_turn(portia_core::Mode::Read,&partial, |_| unreachable!());
+        let read = driver.execute_turn(portia_core::Mode::Read, &partial, |_| unreachable!());
         assert!(read.ok, "{:?}", read.error);
-        assert_eq!(read.rows,vec![vec![Value::from(660)]]);
-        let seen=EvidenceTurn::from_recorded(ObservedTurnStep::accepted(portia_core::Mode::Read,&partial),
-            &portia_sql::session::format_observation_wire_chunk(&read).unwrap());
+        assert_eq!(read.rows, vec![vec![Value::from(660)]]);
+        let seen = EvidenceTurn::from_recorded(
+            ObservedTurnStep::accepted(portia_core::Mode::Read, &partial),
+            &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
+        );
         let reply="RETURN rows\nSummary: The selected running jobs alone put the cohort above 120 seconds.";
-        let terminal=driver.execute_turn(portia_core::Mode::Result,reply, |_| unreachable!());
-        let last=EvidenceTurn::from_recorded(ObservedTurnStep::resolved_result(reply,*terminal.resolved_result.unwrap()),"");
-        let grade=evaluate_node_submission(&w,&node,NodeSubmission::TurnTrace{steps:TraceSteps::Recorded(&[seen,last]),inherited_history:&[],pre_sqlite_path:None,post_sqlite_path:None});
-        assert!(grade.is_pass(),"{grade:?}");
-        for wrong in [format!("SELECT 660 {source} LIMIT 1"),
-            format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}")] {
-            assert!(!evaluate_node_submission(&w,&node,NodeSubmission::SingleSql(&wrong)).is_pass(),"{wrong}");
+        let terminal = driver.execute_turn(portia_core::Mode::Result, reply, |_| unreachable!());
+        let last = EvidenceTurn::from_recorded(
+            ObservedTurnStep::resolved_result(reply, *terminal.resolved_result.unwrap()),
+            "",
+        );
+        let grade = evaluate_node_submission(
+            &w,
+            &node,
+            NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&[seen, last]),
+                inherited_history: &[],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(grade.is_pass(), "{grade:?}");
+        for wrong in [
+            format!("SELECT 660 {source} LIMIT 1"),
+            format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}"),
+        ] {
+            assert!(
+                !evaluate_node_submission(&w, &node, NodeSubmission::SingleSql(&wrong)).is_pass(),
+                "{wrong}"
+            );
         }
     }
 }
