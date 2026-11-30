@@ -595,7 +595,11 @@ fn matched_projections_have_identical_catalog_descriptions_and_unfiltered_previe
         render_describe_table_ddl_sketch, render_show_tables_catalog_sql, MAX_WIRE_OBSERVATION_ROWS,
     };
     for partition in WorldPartition::ALL {
-        for (left, right) in projections(false).into_iter().zip(projections(true)) {
+        let rollup = |period_closed| DbProjectionOp::Rollup { retry_fanout: true, period_closed };
+        let workspace = |staging_failure| DbProjectionOp::Workspace { open_invoice: false, staging_failure };
+        let pairs = projections(false).into_iter().zip(projections(true))
+            .chain([(rollup(false), rollup(true)), (workspace(false), workspace(true))]);
+        for (left, right) in pairs {
             for rows in [150, 600] {
                 let [a, b] = [left, right]
                     .map(|p| world_at_scale(partition, p, rows).open_in_memory().unwrap());
