@@ -866,12 +866,14 @@ fn soft_archive_needs_a_still_current_visible_active_key_before_the_archive_tran
         ),
         denied
     );
+    // Restoring the other owner's value preserves the read witness, but the request
+    // never authorized edits to that owner, even transient ones.
     assert_eq!(
         run(
             vec![record(&active)],
             vec![change(&other, 1), change(&other, -1)]
         ),
-        NodeEvalVerdict::Perfect
+        NodeEvalVerdict::Failed { failure: OracleFailure::IncorrectDbDiff }
     );
     let changed_history = |predicate: &str| {
         vec![

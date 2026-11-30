@@ -284,7 +284,7 @@ impl ColleagueReaction {
                     codes.insert(ClearanceCode::ProseFriction);
                     NodeEvalVerdict::Cleared { codes }
                 }
-                NodeEvalVerdict::Ungraded { .. } | NodeEvalVerdict::Failed { .. } => data,
+                NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. } | NodeEvalVerdict::Failed { .. } => data,
             },
             Self::Misled { reason } => NodeEvalVerdict::Failed {
                 failure: match reason {
@@ -530,6 +530,31 @@ mod tests {
         build_calibration_fanout_on_world, qi, stratified_world_spec, ProceduralSqlWorld,
         WorldPartition,
     };
+
+    #[test]
+    fn cited_observation_keeps_zero_signed_one_boolean_and_null_distinct() {
+        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 77);
+        let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 77, "rubric_flags", None);
+        let world = &tree.world;
+        let node = &tree.nodes[0];
+        let db = world.open_in_memory().unwrap();
+        let rows = serde_json::json!({"status":"OK", "rows":[{"n":0},{"n":1},{"n":-1},{"n":true},{"n":false},{"n":null}]});
+        let turns = [EvidenceTurn {
+            action: ObservedTurnStep::Read { sql: format!("SELECT {} FROM {}", qi(&world.metric_col), qi(&world.primary_table)) },
+            observation: Some(portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, &rows.to_string()).into_string()),
+        }];
+        for (citation, value) in [
+            ("observed 0", SqlScalar::Int(0)), ("observed 1", SqlScalar::Int(1)),
+            ("observed -1", SqlScalar::Int(-1)), ("observed TRUE", SqlScalar::Bool(true)),
+            ("observed false", SqlScalar::Bool(false)), ("observed NULL", SqlScalar::Null),
+        ] {
+            let cited = collect_mentioned_observed_rows(world, node, &db, &[], &turns, citation).unwrap();
+            assert_eq!(cited.len(), 1, "{citation}: {cited:?}");
+            assert_eq!(cited[0].fields.values().next(), Some(&value));
+        }
+        let unused = collect_mentioned_observed_rows(world, node, &db, &[], &turns, "nullable, truest, falsehood, 10").unwrap();
+        assert!(unused.is_empty());
+    }
 
     #[test]
     fn short_ascii_codes_require_word_boundaries_in_mentioned_observed_rows() {

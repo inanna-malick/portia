@@ -14,6 +14,7 @@ mod scoreboard;
 pub(crate) mod twinned_bank;
 mod regrade;
 mod rubric;
+pub use rubric::spec_defect;
 pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};
 pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
@@ -24,7 +25,7 @@ pub use self::bank_io::{
     build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
     regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
     verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson,
-    NURSERY_SCENARIO_BANK_SCHEMA_V3,
+    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -76,6 +77,8 @@ pub struct ProceduralTreeRunConfig {
     pub act_filter: Option<NurseryActFilter>,
     pub loaded_bank: Option<NurseryScenarioBankJson>,
     pub load_bank_path: Option<PathBuf>,
+    /// Bound by the scheduler when it resolves the effective bank.
+    pub review_bank_sha256: Option<String>,
     pub episodes: usize,
     pub only_episode: Option<usize>,
     pub only_node: Option<usize>,
@@ -114,6 +117,7 @@ impl Default for ProceduralTreeRunConfig {
             act_filter: None,
             loaded_bank: None,
             load_bank_path: None,
+            review_bank_sha256: None,
             episodes: 8,
             only_episode: None,
             only_node: None,
@@ -196,6 +200,10 @@ pub struct BucketStats {
     pub nodes: usize,
     #[serde(default)]
     pub ungraded: usize,
+    #[serde(default)]
+    pub flagged_spec_defects: usize,
+    #[serde(default)]
+    pub needs_review: usize,
     pub passed: usize,
     #[serde(default)]
     pub colleague_satisfied: usize,
@@ -215,6 +223,12 @@ pub struct BucketStats {
 }
 
 impl BucketStats {
+    fn record_receipt(&mut self, rec: &ScenarioNodeReceipt, happy: bool) {
+        self.record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+        self.flagged_spec_defects += usize::from(rec.spec_reviews.iter().any(spec_defect::SpecDefectReview::is_confirmed));
+        self.needs_review += usize::from(matches!(rec.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::NeedsReview));
+    }
+
     pub fn graded_nodes(&self) -> usize {
         self.nodes.saturating_sub(self.ungraded)
     }
@@ -294,6 +308,11 @@ pub struct ScenarioNodeReceipt {
     pub verdict: portia_nursery::procedural_sql::NodeEvalVerdict,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub prose_rubric: Option<RubricRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_reviews: Vec<spec_defect::SpecDefectReview>,
+    /// The historical continuation decision. Old receipts only recorded the grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_with_usable_poststate: Option<bool>,
     #[serde(default, alias="inherited_observations", skip_serializing_if="Vec::is_empty")]
     pub inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     pub lineage: LineageContinuity,
@@ -382,39 +401,39 @@ impl StratifiedBucketAccumulator {
     pub(super) fn record(&mut self, rec: &ScenarioNodeReceipt) {
         let happy = rec.is_colleague_satisfied();
         self.difficulty.entry(rec.difficulty_tier).or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.overall
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_act
             .entry(NurseryActTier::from(rec.act))
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         if let NurseryAct::XHard(flavor) = rec.act {
             self.by_act_flavor
                 .entry(flavor)
                 .or_default()
-                .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+                .record_receipt(rec, happy);
         }
         self.by_archetype
             .entry(rec.schema_archetype)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_schema_trait
             .entry(rec.schema_trait.clone())
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_task_kind
             .entry(rec.task_kind.slug())
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_language
             .entry(rec.language)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
         self.by_depth
             .entry(rec.depth)
             .or_default()
-            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+            .record_receipt(rec, happy);
     }
 }
 
@@ -423,6 +442,8 @@ impl StratifiedBucketAccumulator {
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
     #[serde(default)]
     pub schema_version: ReportSchemaVersion,
+    #[serde(flatten)]
+    pub bank_identity: Option<ScenarioBankIdentity>,
     #[serde(default)]
     pub channel: InteractionChannel,
     pub model_id: String,

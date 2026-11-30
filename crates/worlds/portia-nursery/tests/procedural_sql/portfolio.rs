@@ -74,7 +74,7 @@ fn twinned_held_out_portfolios_preserve_every_task_tier_and_sql_oracle() {
     use portia_nursery::{build_twinned_eval_portfolio, EvalDifficultyTier};
     use TurnHazardCard as Hazard;
     for (seed, blind_schema) in [(0x2026_1120, false), (0x2026_1120, true), (0, false), (0, true)] {
-        let (human, subagent) = build_twinned_eval_portfolio(seed, blind_schema);
+        let (human, subagent) = build_twinned_eval_portfolio(seed, blind_schema).unwrap();
         assert_eq!(human.len(), subagent.len());
         let mut counts = BTreeMap::new();
         for (human_tree, subagent_tree) in human.iter().zip(&subagent) {
@@ -158,7 +158,7 @@ fn standalone_twin_resynthesizes_ordinary_chitchat_roots() {
         .iter()
         .find(|tree| tree.nodes.iter().any(|node| node.task_kind.is_chitchat()))
         .unwrap();
-    let projected = tree.project_subagent_twin();
+    let projected = tree.project_subagent_twin().unwrap();
     for (source, twin) in tree.nodes.iter().zip(&projected.nodes) {
         if source.task_kind.is_chitchat() {
             assert_eq!(

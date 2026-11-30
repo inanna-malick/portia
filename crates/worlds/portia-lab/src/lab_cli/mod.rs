@@ -124,6 +124,9 @@ pub enum LabCommands {
         blind_schema: bool,
         #[arg(long)]
         failures_jsonl: Option<PathBuf>,
+        /// Export confirmed spec defects from scored SQL rooms, independent of agent failures.
+        #[arg(long)]
+        spec_defects_jsonl: Option<PathBuf>,
         #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]

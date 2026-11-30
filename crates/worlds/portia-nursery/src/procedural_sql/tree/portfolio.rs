@@ -225,11 +225,10 @@ pub fn build_three_act_eval_portfolio(
 
 /// Build a `1:1` twinned `(human_portfolio, subagent_portfolio)` evaluation pair over the exact
 /// same underlying `HeldOutEval` worlds, scenario trees, task kinds, and shadow-SQLite oracles.
-#[must_use]
 pub fn build_twinned_eval_portfolio(
     seed: u64,
     blind_schema: bool,
-) -> (Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>) {
+) -> anyhow::Result<(Vec<ScenarioBranchTree>, Vec<ScenarioBranchTree>)> {
     let vis = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
     let mut human = build_three_act_eval_portfolio_for_channel(
         InteractionChannel::HumanColleague,
@@ -238,14 +237,14 @@ pub fn build_twinned_eval_portfolio(
     );
     for tree in &mut human {
         if tree.nodes.iter().any(|node| node.task_kind.is_chitchat()) {
-            tree.nodes = tree.twin_nodes(InteractionChannel::HumanColleague);
+            tree.nodes = tree.twin_nodes(InteractionChannel::HumanColleague)?;
         }
     }
     let subagent = human
         .iter()
         .map(ScenarioBranchTree::project_subagent_twin)
-        .collect();
-    (human, subagent)
+        .collect::<anyhow::Result<_>>()?;
+    Ok((human, subagent))
 }
 
 /// Build the full `220`-node (`80 + 80 + 30 + 30`) held-out 3-Act evaluation portfolio under `channel`.

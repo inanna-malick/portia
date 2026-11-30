@@ -1,5 +1,6 @@
 //! Kripke possible-worlds counterfactual witnesses executed inside rolled-back SQLite
 //! `SAVEPOINT`s (`PRAGMA defer_foreign_keys = ON`).
+pub(super) mod fiber;
 mod abstain_traps;
 mod post_write_verify;
 mod zero_row_reads;

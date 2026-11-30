@@ -24,6 +24,7 @@ struct PhysicalCatalog {
     schema_trait: String,
     schemas: Vec<TableSchema>,
     inventory: WorldIdentifierInventory,
+    base_rows: usize,
     ddl: String,
     seeds: String,
 }
@@ -53,7 +54,7 @@ impl<'de> Deserialize<'de> for ProceduralSqlWorld {
                 operational: OperationalSqlWorld,
             }
             let seed: Seed = serde_json::from_value(value).map_err(D::Error::custom)?;
-            return Self::hydrate(seed.operational).map_err(D::Error::custom);
+            return with_sqlite(|| Self::hydrate(seed.operational)).map_err(D::Error::custom);
         }
         if value.get("causal").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(
@@ -64,6 +65,25 @@ impl<'de> Deserialize<'de> for ProceduralSqlWorld {
             .map(Self::from_classic)
             .map_err(D::Error::custom)
     }
+}
+
+fn setup_sql(ddl: &str, seeds: &str) -> String {
+    format!("PRAGMA foreign_keys = ON;\nBEGIN;\n{ddl}\n{seeds}\nCOMMIT;\n")
+}
+
+// SqlxMultiDbBackend owns a synchronous Tokio runtime. Deserialization may itself be
+// called by an async bank reader, including on a single-thread runtime.
+fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("portia-world-sqlite".into())
+            .spawn_scoped(scope, work)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("operational SQLite materializer thread panicked"))?
+    })
 }
 
 impl ProceduralSqlWorld {
@@ -82,10 +102,12 @@ impl ProceduralSqlWorld {
         seed: u64,
         state: CausalWorldState,
     ) -> Result<Self> {
-        Self::hydrate(OperationalSqlWorld {
-            partition,
-            seed,
-            state,
+        with_sqlite(|| {
+            Self::hydrate(OperationalSqlWorld {
+                partition,
+                seed,
+                state,
+            })
         })
     }
 
@@ -108,7 +130,7 @@ impl ProceduralSqlWorld {
             ),
         };
         let db = SqlxMultiDbBackend::open_in_memory()?;
-        db.execute_raw_setup(&format!("PRAGMA foreign_keys = ON;\n{ddl}\n{seeds}"))
+        db.execute_raw_setup(&setup_sql(&ddl, &seeds))
             .with_context(|| format!("materialize operational SQL world {domain_slug}"))?;
         ensure!(
             query_sqlite_relation(&db, "PRAGMA foreign_key_check")?
@@ -123,7 +145,7 @@ impl ProceduralSqlWorld {
             "operational SQL world {domain_slug} contains no relations"
         );
         let mut inventory = WorldIdentifierInventory::default();
-        inventory.extend_from_sqlite(&db)?;
+        let base_rows = inventory.extend_from_sqlite(&db)?;
         let family = serde_json::to_value(operational.state.projection.arc())?;
         let family = family
             .as_str()
@@ -139,6 +161,7 @@ impl ProceduralSqlWorld {
             schema_trait,
             schemas,
             inventory,
+            base_rows,
             ddl,
             seeds,
         });
@@ -153,7 +176,7 @@ impl ProceduralSqlWorld {
         let Some(world) = self.operational() else {
             return Ok(());
         };
-        match world.state.projection {
+        with_sqlite(|| match world.state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
                 causal::tracers::verify_witnesses(world)
             }
@@ -162,7 +185,7 @@ impl ProceduralSqlWorld {
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
             | DbProjectionOp::Workspace { .. } => causal::domains::verify_witnesses(world),
-        }
+        })
     }
 
     pub fn operational(&self) -> Option<&OperationalSqlWorld> {
@@ -190,12 +213,21 @@ impl ProceduralSqlWorld {
         }
     }
 
+    /// Exact rows in seeded base tables; several requested sizes may materialize the same world.
+    pub fn operational_physical_rows(&self) -> Option<usize> {
+        self.physical_catalog().map(|catalog| catalog.base_rows)
+    }
+
     pub fn operational_schemas(&self) -> Option<&[TableSchema]> {
         self.physical_catalog()
             .map(|catalog| catalog.schemas.as_slice())
     }
     pub(super) fn operational_inventory(&self) -> Option<&WorldIdentifierInventory> {
         self.physical_catalog().map(|catalog| &catalog.inventory)
+    }
+    pub(super) fn operational_setup_sql(&self) -> Option<String> {
+        self.physical_catalog()
+            .map(|catalog| setup_sql(&catalog.ddl, &catalog.seeds))
     }
     pub(super) fn operational_ddl(&self) -> Option<&str> {
         self.physical_catalog().map(|catalog| catalog.ddl.as_str())

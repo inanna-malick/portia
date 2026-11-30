@@ -24,7 +24,13 @@ pub(super) fn seed(t: &Tracer, history: ReceiptHistory) -> String {
     )
     .unwrap();
     for i in 1..n {
-        let units = 1 + (u32::from(i) + t.tag) % 40;
+        // An unrelated five-unit SKU enters the same bay on the same shift.
+        let other_sku_same_shift = i == n - 2;
+        let units = if other_sku_same_shift {
+            5
+        } else {
+            1 + (u32::from(i) + t.tag) % 40
+        };
         // Same order on a different shift; a retry must not count this movement.
         let order_id = if i == n - 1 {
             target_order
@@ -43,7 +49,11 @@ pub(super) fn seed(t: &Tracer, history: ReceiptHistory) -> String {
         )
         .unwrap();
         let shift = if i == n - 1 { 6 } else { 7 };
-        let dest = if i == n - 1 { bin } else { peer };
+        let dest = if i == n - 1 || other_sku_same_shift {
+            bin
+        } else {
+            peer
+        };
         writeln!(
             sql,
             "INSERT INTO $receipts VALUES ({i},{order_id},{dest},{shift},{units});"

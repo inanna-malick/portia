@@ -169,6 +169,7 @@ proptest! {
         let ask_ok = !vetoed
             && !ask_answered
             && (task_phase == DiscoveryPhase::TaskStart
+                || !probed_view.is_empty()
                 || task_phase == DiscoveryPhase::DataObserved
                 || pending_write != PendingWriteObligation::None);
         let committed_on_probed = has_committed_write && !probed_view.is_empty();

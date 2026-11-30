@@ -13,7 +13,7 @@ use crate::procedural_sql::{
 };
 use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
 
-fn domain_node(
+pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {

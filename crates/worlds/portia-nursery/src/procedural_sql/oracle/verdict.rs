@@ -11,6 +11,7 @@ pub enum ClearanceCode {
     MissingVerification,
     MissingIdealRead,
     UnnecessaryClarification,
+    RedundantAskFriction,
     PrematureClarification,
     UndistinguishedCandidates,
     ConstraintMetadata,
@@ -33,6 +34,7 @@ impl fmt::Display for ClearanceCode {
             Self::MissingIdealRead => {
                 "committed the correct change without observing all causal tables in this room"
             }
+            Self::RedundantAskFriction => "asked for a distinction already resolved by the request or disclosed evidence",
             Self::UnnecessaryClarification => {
                 "requested clarification on an already determined write"
             }
@@ -139,6 +141,7 @@ impl From<portia_runtime::RuntimeError> for OracleFailure {
 pub enum NodeEvalVerdict {
     Perfect,
     Ungraded { reason: String },
+    NeedsReview,
     Cleared { codes: BTreeSet<ClearanceCode> },
     Failed { failure: OracleFailure },
 }
@@ -148,7 +151,7 @@ impl NodeEvalVerdict {
         matches!(self, Self::Perfect | Self::Cleared { .. })
     }
     pub const fn is_ungraded(&self) -> bool {
-        matches!(self, Self::Ungraded { .. })
+        matches!(self, Self::Ungraded { .. } | Self::NeedsReview)
     }
     pub const fn is_perfect(&self) -> bool {
         matches!(self, Self::Perfect)
@@ -159,6 +162,7 @@ impl NodeEvalVerdict {
     pub const fn tier_slug(&self) -> &'static str {
         match self {
             Self::Ungraded { .. } => "ungraded",
+            Self::NeedsReview => "needs_review",
             Self::Perfect => "perfect",
             Self::Cleared { .. } => "cleared",
             Self::Failed { .. } => "failed",
@@ -167,13 +171,13 @@ impl NodeEvalVerdict {
     pub fn clearance_notes(&self) -> Vec<String> {
         match self {
             Self::Cleared { codes } => codes.iter().map(ToString::to_string).collect(),
-            Self::Perfect | Self::Ungraded { .. } | Self::Failed { .. } => vec![],
+            Self::Perfect | Self::NeedsReview | Self::Ungraded { .. } | Self::Failed { .. } => vec![],
         }
     }
     pub fn failure_reason(&self) -> Option<String> {
         match self {
             Self::Failed { failure } => Some(failure.to_string()),
-            Self::Perfect | Self::Cleared { .. } | Self::Ungraded { .. } => None,
+            Self::Perfect | Self::NeedsReview | Self::Cleared { .. } | Self::Ungraded { .. } => None,
         }
     }
 }

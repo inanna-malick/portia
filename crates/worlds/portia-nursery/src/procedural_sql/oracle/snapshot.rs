@@ -259,23 +259,47 @@ fn multiset_diff(left: &[Vec<SqlScalar>], right: &[Vec<SqlScalar>]) -> Vec<Vec<S
 }
 
 impl crate::procedural_sql::WorldIdentifierInventory {
-    /// Read physical names and text values, including columns projected by SQLite views.
-    pub fn extend_from_sqlite(&mut self, db: &SqlxMultiDbBackend) -> Result<()> {
+    /// Read names and text values from SQLite tables and views. Return the exact number
+    /// of base-table rows scanned, excluding projections of rows by views.
+    pub fn extend_from_sqlite(&mut self, db: &SqlxMultiDbBackend) -> Result<usize> {
         let pool = sqlite_pool(db)?;
-        let relations: Vec<String> = db.block_on(sqlx::query_scalar(
-            "SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        let relations: Vec<(String, String)> = db.block_on(sqlx::query_as(
+            "SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetch_all(pool))?;
-        for name in relations {
+        let mut base_rows = 0;
+        for (name, kind) in relations {
             self.tables_lower.insert(name.to_ascii_lowercase());
             let relation = query_sqlite_relation(db, &format!("SELECT * FROM {}", crate::procedural_sql::qi(&name)))?;
+            if kind == "table" {
+                base_rows += relation.rows.len();
+            }
             self.columns_lower.extend(relation.columns.iter().map(|name| name.to_ascii_lowercase()));
-            for value in relation.rows.into_iter().flatten() {
-                if let SqlScalar::Text(text) = value {
-                    self.slugs_lower.insert(text.to_ascii_lowercase());
+            let temporal_columns: Vec<String> = db.block_on(sqlx::query_scalar(
+                "SELECT name FROM pragma_table_xinfo(?) WHERE upper(trim(type)) IN ('DATE','DATETIME','TIME','TIMESTAMP')"
+            ).bind(&name).fetch_all(pool))?;
+            // SQLite permits arbitrary text even in DATE columns. Validate with its clock
+            // functions so labels and invalid dates still participate in vocabulary isolation.
+            let mut clocks = BTreeMap::new();
+            for column in temporal_columns {
+                let ident = crate::procedural_sql::qi(&column);
+                let table = crate::procedural_sql::qi(&name);
+                let sql = format!("SELECT DISTINCT {ident} FROM {table} WHERE typeof({ident})='text' AND datetime({ident}) IS NOT NULL");
+                let values: Vec<String> = db.block_on(sqlx::query_scalar(&sql).fetch_all(pool))?;
+                clocks.insert(column, values.into_iter().collect::<BTreeSet<_>>());
+            }
+            for row in relation.rows {
+                for (column, value) in relation.columns.iter().zip(row) {
+                    if let SqlScalar::Text(text) = value {
+                        if clocks.get(column).is_some_and(|values| values.contains(&text)) {
+                            self.temporal_values_lower.insert(text.to_ascii_lowercase());
+                        } else {
+                            self.slugs_lower.insert(text.to_ascii_lowercase());
+                        }
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(base_rows)
     }
 
     /// Union the materialized identifiers and text values of all SQLite files in a corpus.

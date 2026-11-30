@@ -117,3 +117,107 @@ fn a_flat_fixture_round_trips_but_cannot_impersonate_an_operational_world() {
     .unwrap();
     assert!(serde_json::from_value::<ProceduralSqlWorld>(classic_tagged).is_err());
 }
+
+#[test]
+fn operational_identifiers_and_text_values_are_partition_disjoint() {
+    let mut inventories = Vec::new();
+    let mut projections = Vec::new();
+    for enabled in [false, true] {
+        for frontier in [DispatchFrontier::IngestLagging, DispatchFrontier::ShiftComplete] {
+            projections.push(DbProjectionOp::Dispatch { frontier, observed_miss: enabled });
+        }
+        projections.extend([
+            DbProjectionOp::Billing { retained_history: enabled },
+            DbProjectionOp::Cohort { unfinished_jobs: enabled },
+            DbProjectionOp::CohortRollup { window_scoped_cap: enabled },
+            DbProjectionOp::Rollup { retry_fanout: enabled },
+            DbProjectionOp::Workspace { open_invoice: enabled },
+        ]);
+    }
+    for evidence in [ReceiptEvidence::UnlinkedMovement, ReceiptEvidence::LinkedMissing,
+                     ReceiptEvidence::LinkedPosted, ReceiptEvidence::OffDatabase] {
+        projections.push(DbProjectionOp::Receiving { evidence });
+    }
+    for partition in [
+        WorldPartition::CalibrationTrain,
+        WorldPartition::HeldOutEval,
+    ] {
+        let mut combined = WorldIdentifierInventory::default();
+        for &projection in &projections {
+            let world =
+                ProceduralSqlWorld::try_from_causal(partition, 45, state(projection)).unwrap();
+            combined.extend_from(&world.identifier_inventory());
+        }
+        inventories.push(combined);
+    }
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
+    inventories.push(WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap());
+    let mut collisions = Vec::new();
+    for (left, right) in [(0, 1), (0, 2), (1, 2)] {
+        let a = &inventories[left];
+        let b = &inventories[right];
+        for name in a
+            .all_identifiers_lower()
+            .intersection(&b.all_identifiers_lower())
+        {
+            collisions.push((left, right, "identifier", name.clone()));
+        }
+        for text in a.slugs_lower.intersection(&b.slugs_lower) {
+            collisions.push((left, right, "text", text.clone()));
+        }
+    }
+    assert!(
+        collisions.is_empty(),
+        "train=0 eval=1 examples=2, overlapping physical values: {collisions:?}"
+    );
+}
+
+#[test]
+fn inventory_distinguishes_typed_clocks_from_date_shaped_labels() {
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup("CREATE TABLE schedule(at DATETIME, label TEXT); INSERT INTO schedule VALUES ('2026-11-01T06:59:59Z','2026-11-01'),('not-a-clock','carrier');").unwrap();
+    db.execute_raw_setup("CREATE VIEW visible_schedule AS SELECT label FROM schedule;").unwrap();
+    let mut inventory = WorldIdentifierInventory::default();
+    assert_eq!(inventory.extend_from_sqlite(&db).unwrap(), 2);
+    assert_eq!(
+        inventory.temporal_values_lower,
+        ["2026-11-01t06:59:59z".into()].into()
+    );
+    assert_eq!(
+        inventory.slugs_lower,
+        ["2026-11-01".into(), "not-a-clock".into(), "carrier".into()].into()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_operational_world_can_rehydrate_inside_a_single_thread_runtime() {
+    let world = ProceduralSqlWorld::try_from_causal(
+        WorldPartition::HeldOutEval,
+        8,
+        state(DbProjectionOp::Receiving {
+            evidence: ReceiptEvidence::LinkedPosted,
+        }),
+    )
+    .unwrap();
+    let encoded = serde_json::to_string(&world).unwrap();
+    let decoded: ProceduralSqlWorld = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(world, decoded);
+    decoded.verify_witnesses().unwrap();
+}
+
+
+#[test]
+fn physical_row_counts_measure_shrink_progress_after_materialization() {
+    let projection = DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false };
+    let count = |rows: u16| {
+        let state = CausalWorldState { projection, operational_rows: rows.try_into().unwrap() };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 8, state).unwrap();
+        let snapshot = TypedDbSnapshot::capture(&world.open_in_memory().unwrap()).unwrap();
+        let actual: usize = snapshot.tables.values().map(|table| table.rows.len()).sum();
+        assert_eq!(world.operational_physical_rows(), Some(actual));
+        actual
+    };
+    let floor = count(5);
+    for rows in 1..5 { assert_eq!(count(rows), floor); }
+    assert!(count(12) > floor);
+}

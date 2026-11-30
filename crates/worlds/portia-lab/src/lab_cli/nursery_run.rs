@@ -59,6 +59,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::RenderReport {
             progress_file,
             from_report_json,
+            spec_defects_jsonl,
             load_bank_json,
             out_json,
             out_md,
@@ -75,6 +76,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let header: ReportHeader = serde_json::from_str(&raw)?;
             let (json, md) = match header.schema_version {
                 ReportSchemaVersion::V2 => {
+                    anyhow::ensure!(spec_defects_jsonl.is_none(), "archived v2 report has no spec review evidence");
                     anyhow::ensure!(
                         load_bank_json.is_none(),
                         "archived v2 reports are read-only and cannot be regraded with a v3 bank"
@@ -91,7 +93,11 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                             report, &bank,
                         )?;
                     }
-                    (report.to_json_pretty()?, report.render_markdown_appendix())
+                    if let Some(path) = &spec_defects_jsonl {
+                        report.write_spec_defects_jsonl(path)?;
+                    }
+                    let json = if load_bank_json.is_some() { report.to_json_pretty()? } else { raw };
+                    (json, report.render_markdown_appendix())
                 }
             };
             if let Some(ref json_path) = out_json {
@@ -137,7 +143,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
             let bank = if let Some(twin_path) = save_subagent_twin_json.as_deref() {
                 let seed = seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED);
-                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema), seed,
+                save_twinned_eval_banks(build_twinned_eval_portfolio(seed, blind_schema)?, seed,
                     rewriter.as_ref(), luna_concurrency, &save_bank_json, twin_path)?
             } else if build_calibration_bank {
                 build_calibration_scenario_bank_for_channel(
@@ -412,6 +418,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             worker_cmd,
             launch_options,
             failures_jsonl,
+            spec_defects_jsonl,
             out_json,
             out_md,
             rust_isolation,
@@ -425,7 +432,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             let mut active_eval_bank = loaded_bank;
             if let (Some(save_path), Some(twin_path)) = (&save_bank_json, &save_subagent_twin_json) {
-                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema), eval_seed,
+                active_eval_bank = Some(save_twinned_eval_banks(build_twinned_eval_portfolio(eval_seed, blind_schema)?, eval_seed,
                     rewriter.as_ref(), luna_concurrency, save_path, twin_path)?);
             } else if let Some(ref save_path) = save_bank_json {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
@@ -486,6 +493,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 act_filter,
                 loaded_bank: active_eval_bank.clone(),
                 load_bank_path: load_bank_json.clone(),
+                review_bank_sha256: None,
                 episodes,
                 only_episode,
                 only_node,
@@ -505,8 +513,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 progress_file: progress_file.clone(),
             };
 
-            let write_md_if_requested =
+            let write_sql_outputs =
                 |rep: &crate::nursery_cmd::ProceduralTreeSweepReport| -> Result<()> {
+                    if let Some(path) = &spec_defects_jsonl { rep.write_spec_defects_jsonl(path)?; }
                     if let Some(ref md_path) = out_md {
                         if let Some(parent) = md_path.parent() {
                             std::fs::create_dir_all(parent)?;
@@ -519,7 +528,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let json_txt = match app_filter {
                 NurseryAppFilter::Sql => {
                     let report = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
-                    write_md_if_requested(&report)?;
+                    write_sql_outputs(&report)?;
                     report.to_json_pretty()?
                 }
                 NurseryAppFilter::RustAstHylo => {
@@ -546,7 +555,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 NurseryAppFilter::All => {
                     let sql_scenario_tree =
                         run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
-                    write_md_if_requested(&sql_scenario_tree)?;
+                    write_sql_outputs(&sql_scenario_tree)?;
                     let rust_cfg = RustAstSweepRunConfig {
                         episodes,
                         only_episode,
