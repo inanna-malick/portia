@@ -124,6 +124,18 @@ pub struct DisclosedColumnConflict {
 pub struct AskGrounding {
     pub facts: Vec<AskObservedFact>,
     pub question_topics: Vec<String>,
+    /// Each group of physical cells must occur together in one disclosed source row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_row_facts: Vec<Vec<AskObservedFact>>,
+    /// Complete physical relations required before the operator may disclose the missing fact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_reads: Vec<String>,
+    /// Every scalar must appear in the actual question in addition to any topic or wording check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_citations: Vec<portia_sql::SqlScalar>,
+    /// Complete localized paraphrases which request the authored clarification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_questions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otherwise_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
