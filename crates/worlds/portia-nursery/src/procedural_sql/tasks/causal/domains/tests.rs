@@ -239,7 +239,7 @@ fn split_roster_evidence_binds_the_window_dates_and_population_basis() {
         let target = b.key + 1;
         let dates = format!("{day} IN ('2026-10-30','2026-10-31')");
         let mut reads = vec![
-            format!("SELECT {wid} AS focal FROM {windows} WHERE {name}='{}'", b.scope),
+            format!("SELECT w.* FROM {windows} AS w WHERE w.{name}='{}'", b.scope),
             format!("SELECT {visitors}, {day} FROM {totals} WHERE {wid}={target} AND {dates}"),
             format!("SELECT {basis}, {rid} FROM {registry} WHERE {wid}={target}"),
         ];
