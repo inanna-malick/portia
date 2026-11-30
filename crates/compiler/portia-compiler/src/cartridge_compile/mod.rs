@@ -117,10 +117,21 @@ pub enum CaptureSource {
     InputJson,
 }
 
+/// Independent calibration coverage recorded by the producer at capture time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CaptureScope {
+    pub independent_worlds: usize,
+    pub fit_worlds: usize,
+    pub guard_worlds: usize,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileCartridgeInputSpec {
     #[serde(default)]
     pub status: CaptureStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_scope: Option<CaptureScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activations_safetensors: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,9 +231,13 @@ pub fn compile_cartridge_with_plan_validator(
     validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
+    let gaps = spec.capture_scope.as_ref().map_or(&[][..], |scope| scope.reasons.as_slice());
+    if !gaps.is_empty() {
+        anyhow::bail!("targeted diagnostic capture lacks required calibration coverage: {}", gaps.join("; "));
+    }
     anyhow::ensure!(
         spec.status != CaptureStatus::DiagnosticActivations,
-        "targeted diagnostic capture lacks the complete SQL router rule coverage required for compilation"
+        "targeted diagnostic capture lacks the required calibration coverage"
     );
     pipeline::compile_cartridge_input(spec, input_json, mutability, target_policy, out_json)
 }

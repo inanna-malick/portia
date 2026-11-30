@@ -114,7 +114,7 @@ impl NodeOracleSpec {
         match self {
             NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
             NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
-            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
+            NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
                 (OperationalAction::Abstain, BranchStance::EpistemicGuard),
             NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
                 (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
@@ -202,6 +202,14 @@ impl ScenarioBranchNode {
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
                     "node {id} action or stance does not match its operational oracle");
+                if let NodeOracleSpec::PolicyHold { prohibition, evidence_sql, explanation } = &self.oracle {
+                    anyhow::ensure!(!evidence_sql.trim().is_empty() && !explanation.trim().is_empty(),
+                        "node {id} hold requires a physical diagnostic and an explanation");
+                    if matches!(prohibition, super::HoldBasis::PendingCoverage) {
+                        anyhow::ensure!(turn.resolution != super::ResolutionLocus::DbSettled && turn.ask_grounding.is_some() && self.ask_reply.is_some(),
+                            "node {id} deferral needs an observed horizon and an operator decision");
+                    }
+                }
                 use super::tasks::CalibrationExercise as Exercise;
                 if let Some(exercise) = turn.calibration_exercise {
                     anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
@@ -441,6 +449,7 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
 fn loaded_operational_tree() -> ScenarioBranchTree {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
         operational_rows: 25.try_into().unwrap(),
     };
@@ -560,6 +569,7 @@ fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
     use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
         operational_rows: 25.try_into().unwrap(),
     };

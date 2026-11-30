@@ -260,6 +260,15 @@ fn build_verified_outcome_fact(
                 Ok(OutcomeFact::NonEmptyQueryResult { row_count })
             }
         }
+        NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
+            let evidence = super::super::snapshot::hold_evidence(pre_db, evidence_sql, prohibition)?;
+            Ok(match prohibition {
+                crate::procedural_sql::HoldBasis::PendingCoverage => OutcomeFact::AwaitingCoverage { evidence },
+                crate::procedural_sql::HoldBasis::StorageConstraint { .. } => OutcomeFact::BlockedMutation {
+                    blocker: ColleagueBlockerFact::StoredRestriction { evidence },
+                },
+            })
+        }
         NodeOracleSpec::OperatorVetoAbstain { .. } => Ok(OutcomeFact::BlockedMutation {
             blocker: ColleagueBlockerFact::VetoedByYou,
         }),

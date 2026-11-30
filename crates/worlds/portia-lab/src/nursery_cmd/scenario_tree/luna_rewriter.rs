@@ -321,7 +321,7 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
             proposed_write_sql, ..
         } => Some(proposed_write_sql.as_str()),
         NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
-        NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
+        NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
     }
 }
 

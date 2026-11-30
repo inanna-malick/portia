@@ -94,6 +94,14 @@ impl PreWriteTables {
     }
 }
 
+/// Reason a verified physical fact prevents the requested operation at this point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldBasis {
+    PendingCoverage,
+    StorageConstraint { prohibited_sql: String },
+}
+
 /// Ground-truth SQL and postcondition specification used by [`crate::procedural_sql::oracle`] to grade candidates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +124,7 @@ pub enum NodeOracleSpec {
         causal_probe_sql: String,
         proposed_write_sql: String,
     },
+    PolicyHold { evidence_sql: String, prohibition: HoldBasis, explanation: String },
     DiagnosticAbstain {
         trap: AbstainTrapKind,
         diagnostic_probe_sql: String,

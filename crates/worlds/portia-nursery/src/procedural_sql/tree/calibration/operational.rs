@@ -3,68 +3,19 @@ use anyhow::{ensure, Context, Result};
 use portia_core::Mode;
 use portia_sql::SqlScalar;
 
-use crate::procedural_sql::schema::{causal::{domains, tracers::Tracer}, qi, sql_str};
+use crate::procedural_sql::schema::{causal::{domains, entity::BusinessEntity}, qi, sql_str};
 use crate::procedural_sql::tasks::h_step;
 use crate::procedural_sql::{
     query_sqlite_relation, render_chitchat_exchange, AbstainTrapKind,
     AskGrounding, AskObservedFact, BranchNodeCoord, CalibrationExercise as Exercise, CausalTurn,
     DbProjectionOp, EpistemicRuleTag as Rule, NodeOracleSpec as Oracle, NodeWorldState,
-    OperationalSqlWorld, PreWriteTables, PredicateBoundary, PredicateMutant, ReferenceTurnStep,
+    PreWriteTables, PredicateBoundary, PredicateMutant, ReferenceTurnStep,
     ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree, SessionAccessMode, StepDriverEffect,
     StepHarvestRole, StoryBeat, WorldPartition, WriteApprovalPolicy,
 };
 
-/// The materializers own physical identifiers; business nouns are the only names in a blind prompt.
-struct Entity {
-    table: String,
-    key: String,
-    label: String,
-    child: String,
-    noun: &'static str,
-    dependents: &'static str,
-}
-impl Entity {
-    fn new(names: [&str; 3], child: &str, noun: &'static str, dependents: &'static str) -> Self {
-        Self { table: names[0].into(), key: names[1].into(), label: names[2].into(), child: child.into(), noun, dependents }
-    }
-
-    fn for_world(world: &OperationalSqlWorld) -> Self {
-        match world.state.projection {
-            DbProjectionOp::Transfer { .. } => unreachable!("external databases never enter calibration"),
-            DbProjectionOp::Dispatch { .. } => {
-                let t = Tracer::from_world(world);
-                Self::new([&t.name("sites"), &t.name("site"), &t.name("name")], &t.name("frontiers"), "dispatch hub", "coverage certificates")
-            }
-            DbProjectionOp::Receiving { .. } => {
-                let t = Tracer::from_world(world);
-                Self::new([&t.name("bins"), &t.name("bin"), &t.name("label")], &t.name("movements"), "receiving bay", "inventory movements")
-            }
-            DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => {
-                let n = domains::billing::names(world);
-                Self::new(n.account, n.bill[0], n.customer, "billing statements")
-            }
-            DbProjectionOp::Cohort { .. } => {
-                let n = domains::jobs::names(world);
-                Self::new([n.release[0], n.release[1], n.release[2]], n.lease[0], n.batch, "equipment assignments")
-            }
-            DbProjectionOp::CohortRollup { .. } => {
-                let n = domains::audience::names(world);
-                Self::new(n.window, n.totals[0], n.campaign, "daily audience tallies")
-            }
-            DbProjectionOp::Rollup { .. } => {
-                let n = domains::rollup::names(world);
-                Self::new(n.group, n.item[0], n.category, "transit records")
-            }
-            DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => {
-                let n = domains::workspace::names(world);
-                Self::new([n.account[0], n.account[1], n.account[2]], n.bill[0], n.customer, "billing statements")
-            }
-        }
-    }
-}
-
 struct CalibrationRecords {
-    entity: Entity,
+    entity: BusinessEntity,
     ids: [i64; 2],
     labels: [String; 2],
     fk: String,
@@ -76,7 +27,7 @@ struct CalibrationRecords {
 impl CalibrationRecords {
     fn load(tree: &ScenarioBranchTree) -> Result<Self> {
         let world = tree.world.operational().context("expected an operational calibration world")?;
-        let e = Entity::for_world(world);
+        let e = BusinessEntity::for_world(world).context("external dataset has no procedural business entity")?;
         let db = tree.world.open_in_memory()?;
         let parent = db.discover_table_schema(&e.table)?;
         let child = db.discover_table_schema(&e.child)?;
@@ -101,12 +52,14 @@ impl CalibrationRecords {
         let maximum = query_sqlite_relation(&db, &format!("SELECT MAX({k}) FROM {t};"))?;
         let [SqlScalar::Int(maximum)] = maximum.rows[0].as_slice() else { anyhow::bail!("invalid parent key"); };
         let missing_key = maximum.checked_add(17).context("missing record id out of range")?;
-        let values = parent.columns.iter().map(|col| {
+        let writable: Vec<_> = parent.columns.iter().filter(|c| c.generation.allows_explicit_insert_value()).collect();
+        let columns = writable.iter().map(|c| qi(&c.name)).collect::<Vec<_>>().join(", ");
+        let values = writable.iter().map(|col| {
             if col.name == e.key { missing_key.to_string() }
             else if col.name == e.label { sql_str(&format!("Counterfactual {missing_key}")) }
             else { qi(&col.name) }
         }).collect::<Vec<_>>().join(", ");
-        let add_missing = format!("INSERT INTO {t} SELECT {values} FROM {t} WHERE {k} = {id};");
+        let add_missing = format!("INSERT INTO {t} ({columns}) SELECT {values} FROM {t} WHERE {k} = {id};");
         // Remove descendants before their parent. Current projections have at most one further edge here.
         let mut remove_dependents = String::new();
         for descendant in &child.referenced_by {
