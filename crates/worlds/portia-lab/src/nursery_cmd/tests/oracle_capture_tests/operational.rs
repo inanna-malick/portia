@@ -8,7 +8,9 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
-    procedural_sql::{tree::calibration_observation_pair, ProceduralSqlWorld, ScenarioBranchTree},
+    procedural_sql::{
+        tree::calibration_observation_pair, ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
+    },
     InteractionChannel,
 };
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
@@ -120,9 +122,9 @@ fn assert_capture(
                 < shrunk["original_operational_rows"].as_u64().unwrap()
         );
         eprintln!(
-            "dispatch {:?}, {entry}, reference SQL step {}, first different token {}, SQL rows {} -> {}",
+            "dispatch {}, {entry}, reference SQL step {}, first different token {}, physical rows {} -> [{}, {}]",
             shrunk["channel"], arms[0]["target_sql_step"], pair["first_differing_token"],
-            shrunk["original_operational_rows"], shrunk["arms"][0]["state"]["operational_rows"]
+            shrunk["original_physical_rows"], shrunk["arms"][0]["physical_rows"], shrunk["arms"][1]["physical_rows"]
         );
         let mut agreements = BTreeSet::new();
         for (arm, sign) in ["pos", "neg"].into_iter().enumerate() {
@@ -261,9 +263,9 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
                 max_plan_tokens: 16,
                 ..OracleCaptureHarvestConfig::default()
             };
-            let worker = worker.clone();
+            let cmd = worker.clone();
             let receipt = run_oracle_capture_harvest_with_factory(&config, &path, move |_, _| {
-                Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
+                Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?)
             })
             .unwrap_or_else(|err| panic!("dispatch {channel:?} jobs={jobs}: {err:#}"));
             assert_eq!(receipt.verified_observation_pairs, 2, "{receipt:?}");
@@ -276,6 +278,26 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
                 assert!(bytes == prior, "capture JSON or packed tensors diverged between jobs=1 and jobs=2 for {channel:?}");
             }
             previous = Some(bytes);
+            if channel == InteractionChannel::HumanColleague && jobs == 1 {
+                let mut config = config.clone();
+                let step =
+                    &mut config.load_bank_trees.as_mut().unwrap()[0].nodes[0].reference_steps[0];
+                step.harvest_role = StepHarvestRole::FastForward {
+                    mode: step.mode,
+                    plan_line: step.grounded_plan_line(),
+                };
+                let cmd = worker.clone();
+                let error = run_oracle_capture_harvest_with_factory(
+                    &config,
+                    &dir.join("synthetic.json"),
+                    move |_, _| Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?),
+                )
+                .expect_err("unrecorded assistant history cannot support a warm observation fork");
+                assert!(
+                    format!("{error:#}").contains("requires worker-recorded assistant turns"),
+                    "{error:#}"
+                );
+            }
         }
     }
 }

@@ -104,7 +104,7 @@ pub(super) fn same_model_failure(original: &ObservationArm, replayed: &Observati
 
 /// Bind rewritten display text to the same causal turn. SQL probes, result payloads and
 /// world changes stay with the reconstructed SQLite world.
-fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode) -> bool {
+pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode) -> bool {
     if node.coord != source.coord
         || node.task_kind != source.task_kind
         || node.reference_steps.len() != source.reference_steps.len()
