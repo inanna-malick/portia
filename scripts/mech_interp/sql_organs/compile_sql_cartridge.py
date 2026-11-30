@@ -308,8 +308,12 @@ def _compile_rungs(args, rungs):
                 recv = add_machine_entries(manifest, 'OrientTrunk', ml, recv)
                 eye = add_machine_entries(manifest, 'OrientTrunk', layer, eye)
                 machines['machine1'] = metrics
-            render_fisher_vs_conic_diagnostics_figure(baseline_diag, cv_diags[0], cv_diags[-1],
-                out / 'fig1_core_router_margins.png', cv_label=f'{rung} core, even/odd worlds (prior to machine additions)')
+            render_fisher_vs_conic_diagnostics_figure(
+                baseline_diag if baseline.get('banks') else None,
+                cv_diags[0] if stage else None, cv_diags[-1], out / 'fig1_core_router_margins.png',
+                baseline_label=Path(args.conic_cartridge).name, comparison_label='v5a core',
+                cv_label=f'{rung} core before machine additions',
+            )
         else:
             with _report_replay_failure(out, rung, provenance):
                 ml, join_obs, read, metrics = compile_machine2_nope_relational_join_bus(meta, tensors, manifest,

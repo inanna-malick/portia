@@ -519,12 +519,14 @@ def evaluate_existing_cartridge_on_split(
 
 
 def render_fisher_vs_conic_diagnostics_figure(
-    conic_guard_diag: Dict[str, Dict[str, Any]],
-    fisher_no_pair_diag: Dict[str, Dict[str, Any]],
+    conic_guard_diag: Optional[Dict[str, Dict[str, Any]]],
+    fisher_no_pair_diag: Optional[Dict[str, Dict[str, Any]]],
     fisher_pair_diag: Dict[str, Dict[str, Any]],
     out_png_path: str | Path,
     *,
     cv_label: str,
+    baseline_label: str = "Rust conic reference",
+    comparison_label: str = "Single-cone Fisher (k=1)",
 ) -> Path:
     rules = [
         r for r in fisher_pair_diag
@@ -535,43 +537,33 @@ def render_fisher_vs_conic_diagnostics_figure(
         for r in rules
     ]
     x = _pkg.np.arange(len(rules), dtype=float)
-    width = 0.26
-
+    series = [
+        (label, diag, color) for label, diag, color in (
+            (baseline_label, conic_guard_diag, "#d95f02"),
+            (comparison_label, fisher_no_pair_diag, "#7570b3"),
+            (cv_label, fisher_pair_diag, "#1b9e77"),
+        ) if diag is not None
+    ]
+    width = 0.78 / len(series)
     fig, axes = _pkg.plt.subplots(3, 1, figsize=(15.5, 11.5), dpi=150, constrained_layout=True)
-
-    ax = axes[0]
-    c_gmin = [conic_guard_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
-    np_gmin = [fisher_no_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
-    fp_gmin = [fisher_pair_diag.get(r, {}).get("guard_pos", {}).get("gate_min", _pkg.np.nan) for r in rules]
-    ax.bar(x - width, c_gmin, width, label="Rust Conic (in-sample ref)", color="#d95f02", alpha=0.75)
-    ax.bar(x, np_gmin, width, label="Single-Cone Fisher (k=1)", color="#7570b3", alpha=0.88)
-    ax.bar(x + width, fp_gmin, width, label=cv_label, color="#1b9e77", alpha=0.94)
-    ax.axhline(0.0, color="#222222", linestyle="--", linewidth=1.1)
-    ax.set_xticks(x)
-    ax.set_xticklabels(short_labels, rotation=28, ha="right", fontsize=8.5)
-    ax.set_ylabel("Held-Out Guard Pos Gate Min")
-    ax.set_title("1. Out-of-Episode (`guard`) Union Positive Gate Min Across Sub-Cones")
-    ax.legend(loc="lower right", ncol=2, fontsize=8.5)
-    ax.grid(axis="y", alpha=0.25)
-
-    ax2 = axes[1]
-    c_nmax = [conic_guard_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
-    np_nmax = [fisher_no_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
-    fp_nmax = [fisher_pair_diag.get(r, {}).get("guard_neg", {}).get("gate_max", _pkg.np.nan) for r in rules]
-    ax2.bar(x - width, c_nmax, width, label="Rust Conic (in-sample ref)", color="#d95f02", alpha=0.75)
-    ax2.bar(x, np_nmax, width, label="Single-Cone Fisher (k=1)", color="#7570b3", alpha=0.88)
-    ax2.bar(x + width, fp_nmax, width, label=cv_label, color="#1b9e77", alpha=0.94)
-    ax2.axhline(0.0, color="#b2182b", linestyle="--", linewidth=1.1)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(short_labels, rotation=28, ha="right", fontsize=8.5)
-    ax2.set_ylabel("Held-Out Guard Neg Gate Max")
-    ax2.set_title("2. Out-of-Episode (`guard`) Competitor Gate Max")
-    ax2.legend(loc="upper right", ncol=2, fontsize=8.5)
-    ax2.grid(axis="y", alpha=0.25)
+    for ax, split, metric, label, title in (
+        (axes[0], "guard_pos", "gate_min", "Minimum positive gate", "Held-out positives by router rule"),
+        (axes[1], "guard_neg", "gate_max", "Maximum competing gate", "Held-out competitors by router rule"),
+    ):
+        for index, (name, diag, color) in enumerate(series):
+            values = [diag.get(rule, {}).get(split, {}).get(metric, _pkg.np.nan) for rule in rules]
+            ax.bar(x + (index - (len(series) - 1) / 2) * width, values, width, label=name, color=color)
+        ax.axhline(0.0, color="#222222", linestyle="--", linewidth=1.1)
+        ax.set_xticks(x)
+        ax.set_xticklabels(short_labels, rotation=28, ha="right", fontsize=8.5)
+        ax.set_ylabel(label)
+        ax.set_title(title)
+        ax.legend(fontsize=8.5)
+        ax.grid(axis="y", alpha=0.25)
 
     ax3 = axes[2]
-    fp_wl2 = [fisher_pair_diag.get(r, {}).get("guard_pos", {}).get("write_l2_mean", 0.0) for r in rules]
-    fp_nl2 = [fisher_pair_diag.get(r, {}).get("guard_neg", {}).get("write_l2_max", 0.0) for r in rules]
+    fp_wl2 = [fisher_pair_diag.get(r, {}).get("guard_pos", {}).get("write_l2_mean", _pkg.np.nan) for r in rules]
+    fp_nl2 = [fisher_pair_diag.get(r, {}).get("guard_neg", {}).get("write_l2_max", _pkg.np.nan) for r in rules]
     ax3.bar(x, fp_wl2, 0.42, label="Pos ||Δh||_2 (mean)", color="#1b9e77", alpha=0.92)
     ax3.plot(x, fp_nl2, "o--", color="#b2182b", markersize=5.0, linewidth=1.5, label="Max Competitor Leak ||Δh||_2")
     ax3.set_xticks(x)
