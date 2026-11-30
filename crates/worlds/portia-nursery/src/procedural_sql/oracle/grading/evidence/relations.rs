@@ -1,5 +1,7 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
+mod join;
+
 use super::super::kripke::fiber::{physically_equal, query, validate_mutant, witness_sql};
 use super::super::{read_tables, WireVisiblePage};
 use crate::procedural_sql::oracle::snapshot::sqlite_pool;
@@ -421,9 +423,9 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     if observed_query(db, turn, reads, &reference, None)? {
         return Ok(true);
     }
-    let Some([total, count, population]) = parse(&reference).and_then(|q| mean_components(&q))
-    else {
-        return Ok(false);
+    let Some(syntax) = parse(&reference) else { return Ok(false) };
+    let Some([total, count, population]) = mean_components(&syntax) else {
+        return join::observed(db, turn, reads, &syntax);
     };
     let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
     let counts = aggregate_receipts(reads, &["COUNT"]);
