@@ -97,34 +97,52 @@ pub fn assess_causal_ask(
     let Some(scenario) = &node.scenario else { return A::ProbeFirst };
     let mut receipts = Vec::new();
     let mut coordinates = Vec::new();
+    let mut schema_receipts = Vec::new();
+    let schemas = std::cell::OnceCell::new();
     for (prior_room, turns) in history.iter().enumerate().map(|(i, room)| {
         (Some(i), match room {
             PublicRoomEvidence::Room { turns, .. } => Some(turns.as_slice()),
             PublicRoomEvidence::LegacyObservation(_) => None,
         })
     }).chain(std::iter::once((None, Some(prefix)))) {
-        let Some(turns) = turns else { receipts.clear(); coordinates.clear(); continue };
+        let Some(turns) = turns else {
+            receipts.clear();
+            coordinates.clear();
+            schema_receipts.clear();
+            continue;
+        };
         let mut epoch = receipts.len();
         for (i, turn) in turns.iter().enumerate() {
             if turn.action.committed().is_some() {
                 receipts.clear();
                 coordinates.clear();
                 epoch = 0;
+            } else if let super::ObservedTurnStep::Probe { sql } = &turn.action {
+                if let Some(Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog })) =
+                    turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire)
+                {
+                    let schemas = schemas.get_or_init(|| db.discover_schemas_metadata().unwrap_or_default());
+                    let mut ledger = SessionEpistemicLedger::default();
+                    ledger.record_probe_sql(db, schemas, sql, Some(&ddl_or_catalog));
+                    for table in ledger.session_probed_tables {
+                        schema_receipts.push((table, prior_room, i));
+                    }
+                }
             } else if let Ok(Some(receipt)) = SessionEpistemicLedger::decode_verified_turn_read(db, turn, &receipts[epoch..]) {
                 receipts.push(receipt);
                 coordinates.push((prior_room, i));
             }
         }
     }
-    if receipts.is_empty() { return A::ProbeFirst; }
+    if receipts.is_empty() && schema_receipts.is_empty() { return A::ProbeFirst; }
     let rule = scenario.ask_grounding.as_ref();
-    if rule.is_some_and(|r| r.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f)))) {
-        return A::ProbeFirst;
-    }
     let question = portia_sql::format_ask_payload_for_display(question);
     let has_topic = rule.is_some_and(|r| r.question_topics.iter().any(|t| mentions(&question, t)));
     if scenario.resolution != ResolutionLocus::DbSettled {
         let Some(rule) = rule else { return A::ProbeFirst; };
+        if rule.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f))) {
+            return A::ProbeFirst;
+        }
         let cited = if rule.question_topics.is_empty() {
             rule.facts.iter().any(|f| mentions_cell(&question, &f.value))
         } else { has_topic };
@@ -137,18 +155,21 @@ pub fn assess_causal_ask(
             let mentions_both = conflict.role_labels.iter().all(|role| mentions(&question, role));
             let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
             if exact_claim && mentions_both && question_key(&conflict.role_labels[0]) != question_key(&conflict.role_labels[1]) && mentions(canonical, chosen) {
-                if !omitted { return A::Redundant; }
-                if let Some(index) = receipts.iter().position(|read| distinguishes(db, read, conflict)).filter(|_| different_answers(db, conflict)) {
-                    let (prior_room, turn) = coordinates[index];
+                if question_key(&node.user_prompt) == question_key(canonical) {
+                    return A::Redundant;
+                }
+                let observed = receipts.iter().position(|read| distinguishes(db, read, conflict))
+                    .map(|index| coordinates[index])
+                    .or_else(|| schema_receipts.iter().find(|(table, _, _)| table.eq_ignore_ascii_case(&conflict.table))
+                        .map(|(_, room, turn)| (*room, *turn)));
+                if let Some((prior_room, turn)) = observed.filter(|_| omitted && different_answers(db, conflict)) {
                     return A::Confirmed { claim: format!("The request omits the choice between {} and {}.",
                         conflict.role_labels[0], conflict.role_labels[1]), prior_room, turn };
                 }
             }
         }
     }
-    let cites_evidence = receipts.iter().any(|read| {
-        read.page.relation.columns.iter().any(|col| mentions(&question, col))
-            || read.page.relation.rows.iter().flatten().any(|cell| mentions_cell(&question, cell))
-    });
-    if has_topic || cites_evidence { A::NeedsReview } else { A::Redundant }
+    // Free text can express the very distinction the authored surface lost. A lexical miss
+    // provides no evidence that the public request already answers this question.
+    A::NeedsReview
 }

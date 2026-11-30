@@ -700,9 +700,15 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
         assert!(observation.ok);
         turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(mode, sql), &format_observation_wire_chunk(&observation).unwrap().into_string()));
     }
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns[..2], q), A::ProbeFirst);
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &[], q), A::ProbeFirst);
+    assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns[..2], q), A::Confirmed { turn: 1, .. }));
+    let paraphrase = "Which business interpretation should govern this figure?";
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns[1..2], paraphrase), A::NeedsReview);
+    let mut forged_schema = turns[1].clone();
+    forged_schema.observation = turns[0].observation.clone();
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &[forged_schema], paraphrase), A::ProbeFirst);
     assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Confirmed { turn: 2, .. }));
-    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::Redundant);
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::NeedsReview);
     let mut candidate_bank = bank.clone();
     node.ask_reply = Some("Use the target metric.".into());
     node.task_kind = BranchTaskKind::ReadSelect(portia_nursery::procedural_sql::ReadSelectShape::Distinct);
@@ -763,6 +769,16 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
             loaded_bank: Some(bank), self_check: true, ..Default::default()
         }).unwrap()
     };
+    let mut schema_only = candidate_bank.trees[0].nodes[0].clone();
+    schema_only.reference_steps.remove(2);
+    schema_only.reference_steps[2].payload = paraphrase.into();
+    let novel = run(&schema_only);
+    let receipt = &novel.episodes[0].nodes[0];
+    assert!(receipt.spec_reviews.first().is_some_and(|review| review.is_pending()), "{:?} {:?}", receipt.verdict, receipt.turns);
+    assert_eq!(receipt.spec_reviews[0].evidence.prefix.len(), 2);
+    assert_eq!(receipt.spec_reviews[0].evidence.operator_reply, "Use the target metric.");
+    assert_eq!(novel.overall.flagged_spec_defects, 0);
+
     let mut wrong_cursor = candidate_bank.trees[0].nodes[0].clone();
     wrong_cursor.reference_steps[4].payload = format!("SELECT \"{pk}\" AS choice FROM \"{table}\";");
     let failed = run(&wrong_cursor);
