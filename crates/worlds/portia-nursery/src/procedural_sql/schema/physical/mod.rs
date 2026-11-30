@@ -86,6 +86,37 @@ fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
+impl OperationalSqlWorld {
+    fn projection_sql(&self) -> (String, String, String) {
+        use causal::{domains, tracers};
+        match self.state.projection {
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
+                tracers::ddl_sql(self),
+                tracers::seed_sql(self),
+                tracers::domain_slug(self),
+            ),
+            DbProjectionOp::Billing { .. }
+            | DbProjectionOp::Cohort { .. }
+            | DbProjectionOp::CohortRollup { .. }
+            | DbProjectionOp::Rollup { .. }
+            | DbProjectionOp::Workspace { .. } => (
+                domains::ddl_sql(self),
+                domains::seed_sql(self),
+                domains::domain_slug(self),
+            ),
+        }
+    }
+
+    /// Canonical materializer inputs with the branch axis neutralized. Raw seeds,
+    /// episode slots and question wording are deliberately absent from this witness.
+    pub fn calibration_baseline_sql(&self) -> (String, String) {
+        let mut baseline = self.clone();
+        baseline.state.projection = self.state.projection.fold_baseline();
+        let (ddl, seeds, _) = baseline.projection_sql();
+        (ddl, seeds)
+    }
+}
+
 impl ProceduralSqlWorld {
     pub(super) fn from_classic(world: ClassicSqlWorld) -> Self {
         Self(WorldStorage::Classic(Box::new(world)))
@@ -112,23 +143,7 @@ impl ProceduralSqlWorld {
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
-        use causal::{domains, tracers};
-        let (ddl, seeds, domain_slug) = match operational.state.projection {
-            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => (
-                tracers::ddl_sql(&operational),
-                tracers::seed_sql(&operational),
-                tracers::domain_slug(&operational),
-            ),
-            DbProjectionOp::Billing { .. }
-            | DbProjectionOp::Cohort { .. }
-            | DbProjectionOp::CohortRollup { .. }
-            | DbProjectionOp::Rollup { .. }
-            | DbProjectionOp::Workspace { .. } => (
-                domains::ddl_sql(&operational),
-                domains::seed_sql(&operational),
-                domains::domain_slug(&operational),
-            ),
-        };
+        let (ddl, seeds, domain_slug) = operational.projection_sql();
         let db = SqlxMultiDbBackend::open_in_memory()?;
         db.execute_raw_setup(&setup_sql(&ddl, &seeds))
             .with_context(|| format!("materialize operational SQL world {domain_slug}"))?;

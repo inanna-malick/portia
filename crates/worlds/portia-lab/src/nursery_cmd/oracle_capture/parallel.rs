@@ -182,8 +182,7 @@ where
 {
     let effective_episodes = config
         .load_bank_trees
-        .as_ref()
-        .map_or(config.episodes, Vec::len);
+        .as_deref().map(super::calibration_world_count).transpose()?.unwrap_or(config.episodes);
     if effective_episodes == 0 || effective_episodes > super::MAX_ORACLE_TRAIN_EPISODES {
         anyhow::bail!(
             "--oracle-capture-out requires --episodes in 1..={} (got {})",

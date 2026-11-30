@@ -46,6 +46,19 @@ impl DbProjectionOp {
         }
     }
 
+    /// Pin interventions to one member of each physical projection family for fold identification.
+    pub(crate) const fn fold_baseline(self) -> Self {
+        match self {
+            Self::Dispatch { .. } => Self::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
+            Self::Receiving { .. } => Self::Receiving { evidence: ReceiptEvidence::LinkedMissing },
+            Self::Billing { .. } => Self::Billing { retained_history: false },
+            Self::Cohort { .. } => Self::Cohort { unfinished_jobs: false },
+            Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
+            Self::Rollup { .. } => Self::Rollup { retry_fanout: false },
+            Self::Workspace { .. } => Self::Workspace { open_invoice: false },
+        }
+    }
+
     pub const fn arc(self) -> ArcTemplate {
         match self {
             Self::Dispatch { .. } => ArcTemplate::DispatchWatermark,

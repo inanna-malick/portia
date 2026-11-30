@@ -26,6 +26,46 @@ use std::{borrow::Cow, sync::Arc};
 pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
     pub(in crate::nursery_cmd) tree: Arc<ScenarioBranchTree>,
     pub(in crate::nursery_cmd) node_ids: Vec<usize>,
+    pub(super) fold: CalibrationWorldFingerprint,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(super) struct CalibrationWorldFingerprint {
+    world_id: u32,
+    seed: u64,
+    episode_index: usize,
+    physical_sha256: String,
+    pair_neutral_sha256: String,
+}
+
+fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for bytes in [ddl.as_bytes(), seed_sql.as_bytes()] {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+impl CalibrationWorldFingerprint {
+    fn new(tree: &ScenarioBranchTree) -> Result<Self> {
+        let physical_sha256 = sqlite_input_digest(&tree.world.ddl_sql(), &tree.world.seed_sql());
+        let pair_neutral_sha256 = if let Some(world) = tree.world.operational() {
+            let (ddl, seeds) = world.calibration_baseline_sql();
+            sqlite_input_digest(&ddl, &seeds)
+        } else {
+            physical_sha256.clone()
+        };
+        Ok(Self {
+            world_id: world_fold(tree)?, seed: tree.world.seed(), episode_index: tree.episode_index,
+            physical_sha256, pair_neutral_sha256,
+        })
+    }
+}
+
+pub(in crate::nursery_cmd) fn calibration_world_count(trees: &[ScenarioBranchTree]) -> Result<usize> {
+    Ok(trees.iter().map(world_fold).collect::<Result<std::collections::BTreeSet<_>>>()?.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -40,12 +80,6 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
     blind_schema: bool,
 ) -> Result<(Vec<ProceduralHarvestWorkUnit>, usize, usize)> {
     let trees: Vec<ScenarioBranchTree> = if let Some(bank_trees) = load_bank_trees {
-        ensure!(
-            !bank_trees.is_empty() && bank_trees.len() <= super::MAX_ORACLE_TRAIN_EPISODES,
-            "loaded calibration bank must have 1..={} trees (got {})",
-            super::MAX_ORACLE_TRAIN_EPISODES,
-            bank_trees.len()
-        );
         for t in bank_trees {
             ensure!(
                 t.world.partition() == WorldPartition::CalibrationTrain,
@@ -79,21 +113,32 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         out
     };
 
-    let train_episodes = trees.len();
+    let train_episodes = calibration_world_count(&trees)?;
+    ensure!((1..=super::MAX_ORACLE_TRAIN_EPISODES).contains(&train_episodes),
+        "oracle calibration requires 1..={} independent worlds (got {train_episodes})", super::MAX_ORACLE_TRAIN_EPISODES);
     let mut total_nodes = 0usize;
     let mut units = Vec::with_capacity(train_episodes);
     // A u32 is required by the capture ABI. Detect any two different physical seeds
     // that truncate to the same fold before launching the calibration workers.
     let mut folds = std::collections::BTreeMap::new();
+    let mut materializations = std::collections::BTreeMap::new();
     for tree in trees {
+        let fold = CalibrationWorldFingerprint::new(&tree)?;
         let key = (tree.world.partition(), tree.world.seed(), tree.world.causal_state().is_some());
-        if let Some(previous) = folds.insert(world_fold(&tree)?, key) {
+        if let Some(previous) = folds.insert(fold.world_id, key) {
             ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        }
+        for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
+            if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
+                ensure!(other == fold.world_id,
+                    "same physical SQL world appears in independent calibration folds {other} and {}", fold.world_id);
+            }
         }
         let node_count = tree.nodes.len();
         total_nodes += node_count;
         units.push(ProceduralHarvestWorkUnit {
             tree: Arc::new(tree),
+            fold,
             node_ids: (0..node_count).collect(),
         });
     }

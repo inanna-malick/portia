@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
-from portia_schemas.capture_and_plan import capture_sidecar_path, domain_tag, row_trajectory_ids
+from portia_schemas.capture_and_plan import capture_sidecar_path, domain_tag, row_trajectory_ids, verify_calibration_worlds
 
 import torch
 import torch.nn as nn
@@ -330,6 +330,7 @@ _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")
 
 
 def require_compilable_capture(meta):
+    verify_calibration_worlds(meta)
     if meta.get("status") == "diagnostic_activations":
         raise ValueError("diagnostic_activations have partial rule coverage and cannot compile a production cartridge")
 

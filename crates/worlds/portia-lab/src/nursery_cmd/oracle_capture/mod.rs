@@ -5,6 +5,7 @@
 
 pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};
 pub use procedural::CalibrationTrajectoryVariant;
+pub(in crate::nursery_cmd) use procedural::calibration_world_count;
 pub use self::rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
     OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus,
@@ -117,8 +118,7 @@ pub(super) fn prepare_harvest_geometry(
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     let effective_episodes = config
         .load_bank_trees
-        .as_ref()
-        .map_or(config.episodes, Vec::len);
+        .as_deref().map(calibration_world_count).transpose()?.unwrap_or(config.episodes);
     if effective_episodes == 0 || effective_episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(
             "--oracle-capture-out requires --episodes in 1..={} (got {}) so held-out evaluation worlds stay strictly disjoint",
@@ -229,6 +229,7 @@ struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
     oracle_decisions: Vec<evidence::OracleDecision>,
+    calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
     rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
     sibling_pairs: evidence::VerifiedPairs,
@@ -367,6 +368,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             compiler_weight_geometry: Some(weight_geometry),
             ..CompileCartridgeInputSpec::default()
         },
+        calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
         oracle_decisions: harvester.evidence.decisions,
         rule_support: support.clone(),
         observation_fork_arms: harvester.evidence.candidates,
