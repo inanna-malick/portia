@@ -331,26 +331,6 @@ impl ProceduralSqlWorld {
         self.mid_base_id + 1 + self.layout.mid_ranks[&role] as i64
     }
 
-    pub(crate) fn mid_status_and_stamp(&self, role: MidLedgerId) -> (&str, String) {
-        let star = self.star_schema().expect("star_schema");
-        let (_, status, _) = role.initial();
-        let status_str = match status {
-            MidStatus::Open => star.mid_open_val.as_str(),
-            MidStatus::Settled => star.mid_settled_val.as_str(),
-            MidStatus::Voided => star.mid_void_val.as_str(),
-        };
-        let dates = self.mid_dates();
-        (status_str, dates[self.layout.mid_ranks[&role]].clone())
-    }
-
-    pub(crate) fn mid_referenced_id(&self) -> i64 {
-        self.mid_id(MidLedgerId::AlphaOperating)
-    }
-
-    pub(crate) fn mid_empty_open_id(&self) -> i64 {
-        self.mid_id(MidLedgerId::AlphaReserve)
-    }
-
     #[must_use]
     pub fn mid_void_id(&self) -> i64 {
         self.mid_id(MidLedgerId::OwnerCleanup)
