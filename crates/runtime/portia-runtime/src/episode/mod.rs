@@ -474,16 +474,14 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                     bank_policy,
                     wire_style,
                 );
-                let mut records = self.spans.iter().filter_map(|span| {
+                let records = self.spans.iter().filter_map(|span| {
                     if let EpisodeSpanKind::AssistantRelaySpan { turn_index: index, phase, .. } = span.kind {
                         (index == turn_index).then_some((phase, span.resolved_bank, span.text.as_str(), span.token_ids.as_slice()))
                     } else {
                         None
                     }
-                }).peekable();
-                if records.peek().is_some() {
-                    crate::wire::fold_recorded_turn(&mut replay, wire_style, records)?;
-                }
+                });
+                crate::wire::fold_recorded_turn(&mut replay, wire_style, records)?;
                 Ok(replay)
             })
             .collect()

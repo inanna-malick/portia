@@ -911,9 +911,8 @@ proptest! {
         prop_assert!(portia_runtime::wire::emit_replay_spans_for_completed_turn_with_style(0, &completed, &policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
         let mut partial = completed.clone();
         partial.spans[0].token_ids.clear();
-        let fallback = emit_replay_spans_for_completed_turn(0, &partial, &policy).unwrap();
-        prop_assert!(fallback[0].token_ids.is_empty());
-        prop_assert_eq!(&fallback[0].text, &spans[0].text);
+        let error = emit_replay_spans_for_completed_turn(0, &partial, &policy).unwrap_err();
+        prop_assert!(error.to_string().contains("missing token IDs for nonempty record 0 (TurnOpenPrefill)"));
 
         // Verify JSON-RPC WorkerRequest::Prefill round-trip preserves every PostThinkDirect span verbatim!
         for s in &spans {

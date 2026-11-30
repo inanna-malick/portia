@@ -333,6 +333,12 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
     )
     .expect("split UTF-8 & straddled plan capture");
     assert_eq!(out.generated_plan_line, "Inspect squid.");
+    assert_eq!(out.spans[1].resolved_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(out.spans[1].text, "\nPlan: Inspect squid.\n</think>\n");
+    assert_eq!(out.spans[1].token_ids, [1, 601]);
+    assert_eq!(out.spans[2].resolved_bank, CartridgeBank::ModePayload(Mode::Read));
+    assert_eq!(out.spans[2].text, "<sql>\nSELECT '🦑';\n");
+    assert_eq!(out.spans[2].token_ids, [1, 701, 702, 703, 198]);
     // Post-plan prefill sent ONLY `<sql>\n` (not duplicating `</think>\n`!):
     assert!(w
         .prefills

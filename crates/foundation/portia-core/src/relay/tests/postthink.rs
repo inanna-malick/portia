@@ -1,6 +1,6 @@
 use crate::bpe::{
     canonical_mode_header_tokens_under_orient, QWEN3_IM_END, QWEN3_THINK_CLOSE,
-    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_THINK_CLOSE,
+    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_THINK_CLOSE,
 };
 use crate::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
@@ -162,18 +162,30 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
         QwenTurnWireStyle::PostThinkDirect,
     );
     batched.flush_harness_prefill(|_| vec![1, 2]).unwrap();
+    for (ids, text, close_id, piece) in [
+        (vec![11], "note", Some(TOKEN_NEWLINE), "</think>"),
+        (vec![11], "note", Some(QWEN3_THINK_CLOSE), "</think>"),
+        (vec![11], "note", Some(TOKEN_THINK_CLOSE), "note"),
+        (vec![11], "note", None, "</think>"),
+        (vec![TOKEN_THINK_CLOSE], "note</think>", None, ""),
+        (vec![TOKEN_THINK_CLOSE], "note", Some(TOKEN_THINK_CLOSE), "</think>"),
+    ] {
+        assert!(matches!(batched.step_thinking_body_span(ids, text, close_id, piece),
+            Err(CoreProtocolError::BoundaryViolation(_))));
+        assert_eq!(batched.phase(), RelayPhase::ThinkingBody);
+    }
     let span = batched
         .step_thinking_body_span(
             vec![11, 12],
             "Reason over joins.\n",
-            Some(QWEN3_THINK_CLOSE),
+            Some(TOKEN_THINK_CLOSE),
             "</think>",
         )
         .unwrap();
     assert_eq!(span.phase, RelayPhase::ThinkingBody);
     assert_eq!(span.producer_bank, Some(CartridgeBank::Base));
     assert_eq!(span.consumer_bank, CartridgeBank::Base);
-    assert_eq!(span.token_ids, vec![11, 12, QWEN3_THINK_CLOSE]);
+    assert_eq!(span.token_ids, vec![11, 12, TOKEN_THINK_CLOSE]);
     assert_eq!(batched.phase(), RelayPhase::PostThinkingPrefill);
     batched.flush_harness_prefill(|_| vec![3]).unwrap();
     batched

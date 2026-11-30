@@ -63,6 +63,7 @@ pub fn plan_ended_complete_sentence(raw_plan: &str) -> bool {
 
 pub(super) struct PlanCalibrationOutcome {
     pub(super) generated_plan_line: String,
+    pub(super) consumed_text: String,
     pub(super) plan_rows: Vec<CapturedPlanStepRow>,
     pub(super) remaining_post_plan_framing: String,
     pub(super) last_layers: LayerMap<CapturedLayerState>,
@@ -107,6 +108,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             }
             Ok(PlanCalibrationOutcome {
                 generated_plan_line: plan_line.trim().to_string(),
+                consumed_text: plan_rows.iter().map(|row| row.token_piece.as_str()).collect(),
                 plan_rows,
                 remaining_post_plan_framing: post_plan,
                 last_layers: prev_layers,
@@ -114,7 +116,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             })
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
-            let mut raw_plan = String::new();
+            let mut consumed_text = String::new();
             let mut remaining_post_plan_framing = post_plan.clone();
             let mut terminated_with_newline = false;
             let mut plan_rows = Vec::new();
@@ -140,12 +142,11 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 // Natural `\n` / `\n\n` emitted directly at cursor (empty head before `\n`):
                 if let Some(ref split) = delim_split {
                     if split.head_before_delimiter.is_empty() {
-                        let consume_tid = if split.healed_double_newline
-                            && split.consumed_framing_prefix_bytes == 0
-                        {
-                            TOKEN_NEWLINE
+                        let (consume_tid, consumed_piece) = if split.healed_double_newline
+                            && split.consumed_framing_prefix_bytes == 0 {
+                            (TOKEN_NEWLINE, "\n")
                         } else {
-                            sampled.token_id
+                            (sampled.token_id, sampled.token_piece.as_str())
                         };
                         let comp = select_competitor_token_id(
                             &cur_top,
@@ -172,6 +173,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         prev_top_ids = out.top_token_ids;
                         remaining_post_plan_framing = split.remaining_framing_to_prefill.clone();
                         span1_tids.push(consume_tid);
+                        consumed_text.push_str(consumed_piece);
                         terminated_with_newline = true;
                         break;
                     }
@@ -180,7 +182,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 // Counterfactual ramble after a complete sentence (`>= 14` chars ending `.`/`。`/`!`/`?`):
                 if step_i > 0
                     && sampled.token_id != TOKEN_NEWLINE
-                    && plan_ended_complete_sentence(&raw_plan)
+                    && plan_ended_complete_sentence(&consumed_text)
                 {
                     plan_rows.push(CapturedPlanStepRow {
                         step_index: step_i,
@@ -201,13 +203,14 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
                     span1_tids.push(TOKEN_NEWLINE);
+                    consumed_text.push('\n');
                     terminated_with_newline = true;
                     break;
                 }
 
                 // Fused non-empty head + `\n` (`"text.\n"`): cursor before `"text."` was mid-sentence!
                 if let Some(split) = delim_split {
-                    raw_plan.push_str(&split.head_before_delimiter);
+                    consumed_text.push_str(&sampled.token_piece);
                     let comp = select_competitor_token_id(
                         &cur_top,
                         sampled.token_id,
@@ -240,7 +243,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 // Ordinary mid-sentence interior token (`is_close_boundary = false`):
                 let comp =
                     select_competitor_token_id(&cur_top, sampled.token_id, sampled.token_id);
-                raw_plan.push_str(&sampled.token_piece);
+                consumed_text.push_str(&sampled.token_piece);
                 plan_rows.push(CapturedPlanStepRow {
                     step_index: step_i,
                     is_close_boundary: false,
@@ -262,7 +265,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 span1_tids.push(sampled.token_id);
             }
 
-            let trimmed = raw_plan.trim().to_string();
+            let trimmed = consumed_text.split('\n').next().unwrap_or_default().trim().to_owned();
             if trimmed.is_empty() {
                 return Err(CalibrationError::EmptyGeneratedPlan.into());
             }
@@ -272,9 +275,11 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 prev_layers = out.captured_layers;
                 prev_top_ids = out.top_token_ids;
                 span1_tids.push(TOKEN_NEWLINE);
+                consumed_text.push('\n');
             }
             Ok(PlanCalibrationOutcome {
                 generated_plan_line: trimmed,
+                consumed_text,
                 plan_rows,
                 remaining_post_plan_framing,
                 last_layers: prev_layers,

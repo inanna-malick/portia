@@ -102,6 +102,7 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
             coord,
             effective_max_turns,
             true,
+            &mut false,
             followup_waves,
         )?;
         if !rust_driver.session().wipeout_diagnoses.is_empty()

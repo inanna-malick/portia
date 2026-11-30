@@ -208,14 +208,19 @@ pub(crate) fn fold_recorded_turn<'a>(
     for span in spans.iter_mut() {
         span.text.clear();
     }
-    let mut complete = [true; 4];
-    while let Some((phase, bank, text, ids)) = records.next() {
+    let mut records = records.enumerate().peekable();
+    while let Some((record_index, (phase, bank, text, ids))) = records.next() {
+        if !text.is_empty() && ids.is_empty() {
+            return Err(RuntimeError::invalid_transition(format!(
+                "missing token IDs for nonempty record {record_index} ({phase:?}); use synthetic text replay for unrecorded turns"
+            )));
+        }
         let index = match phase {
             RelayPhase::TurnOpenPrefill | RelayPhase::ThinkingBody => 0,
             RelayPhase::ModeLabel => usize::from(style.is_post_think()),
             RelayPhase::PostThinkingPrefill | RelayPhase::PostModePrefill | RelayPhase::PlanBody => 1,
             RelayPhase::PostPlanPrefill => 2,
-            RelayPhase::PayloadBody if matches!(records.peek(), Some((RelayPhase::PayloadBody, ..))) => 2,
+            RelayPhase::PayloadBody if matches!(records.peek(), Some((_, (RelayPhase::PayloadBody, ..)))) => 2,
             RelayPhase::PayloadBody | RelayPhase::TurnComplete => 3,
         };
         let span = &mut spans[index];
@@ -226,12 +231,6 @@ pub(crate) fn fold_recorded_turn<'a>(
         }
         span.text.push_str(text);
         span.token_ids.extend_from_slice(ids);
-        complete[index] &= text.is_empty() || !ids.is_empty();
-    }
-    for (span, complete) in spans.iter_mut().zip(complete) {
-        if !complete {
-            span.token_ids.clear();
-        }
     }
     Ok(())
 }

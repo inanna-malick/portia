@@ -11,6 +11,7 @@ use portia_core::bpe::{
     TOKEN_SPACE_WRITE,
 };
 use portia_core::Mode;
+use portia_core::relay::QwenTurnWireStyle;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -92,7 +93,10 @@ pub enum CalibrationHistoryEntry {
         plan: String,
         payload: String,
     },
-    RecordedAssistantTurn(std::sync::Arc<[EpisodeWireSpan; 4]>),
+    RecordedAssistantTurn {
+        wire_style: QwenTurnWireStyle,
+        spans: std::sync::Arc<[EpisodeWireSpan; 4]>,
+    },
     ToolObs(ObservationWireChunk),
 }
 
@@ -114,7 +118,7 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
     }
     let mut prev_user = false;
     for (idx, entry) in history.iter().enumerate() {
-        if let CalibrationHistoryEntry::RecordedAssistantTurn(spans) = entry {
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } = entry {
             if spans.iter().any(|span| !span.text.is_empty() && span.token_ids.is_empty()) {
                 return Err(CalibrationError::MissingPrefillIds.into());
             }
@@ -271,6 +275,7 @@ pub struct CapturedPayloadBoundaryRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibrationTurnCapture {
+    pub wire_style: QwenTurnWireStyle,
     pub oracle_mode: Mode,
     pub generated_plan_line: String,
     pub router_decision_layers: LayerMap<CapturedLayerState>,
@@ -290,7 +295,7 @@ impl CalibrationTurnCapture {
             span.captured_layers.clear();
             span.captured_sites.clear();
         }
-        CalibrationHistoryEntry::RecordedAssistantTurn(spans.into())
+        CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: self.wire_style, spans: spans.into() }
     }
 }
 

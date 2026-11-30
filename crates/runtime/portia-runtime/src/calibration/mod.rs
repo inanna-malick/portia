@@ -25,7 +25,7 @@ use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
 use portia_core::bpe::{QwenThinkingTokens, TOKEN_CLOSE_BRACKET};
 use portia_core::relay::{
-    GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_THINK_MODE_OPEN_FRAMING,
+    GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
 };
 use portia_core::{
@@ -81,6 +81,13 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
     let wire_style = worker.provenance().qwen_turn_wire_style();
+    for (index, entry) in history.iter().enumerate() {
+        if let CalibrationHistoryEntry::RecordedAssistantTurn { wire_style: recorded, .. } = entry {
+            if *recorded != wire_style {
+                return Err(CalibrationError::HistoryWireStyleMismatch { index, recorded: *recorded, requested: wire_style }.into());
+            }
+        }
+    }
     let restored_k = match prefix_cache.as_deref_mut() {
         Some(cache) => cache.restore_longest_prefix_into_default(worker, history)?,
         None => 0,
@@ -140,7 +147,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
             }
-            CalibrationHistoryEntry::RecordedAssistantTurn(spans) => {
+            CalibrationHistoryEntry::RecordedAssistantTurn { spans, .. } => {
                 for span in spans.iter() {
                     prefix_wire.push_str(&span.text);
                 }
@@ -215,7 +222,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let plan_open = worker.prefill(
         plan_res,
         PenOwner::HarnessPen,
-        NormalizedWireChunk::normalize("\nPlan:", Some(oracle_mode)),
+        NormalizedWireChunk::normalize(POST_MODE_FRAMING, Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
         capture,
     )?;
@@ -310,7 +317,9 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     );
     // Only the token that completes the tag detaches ModePayload, even when the
     // tokenizer merges the suffix newline with part or all of the closing tag.
-    spans[2].text.pop(); // canonical newline is included in the actual suffix pieces
+    spans[1].text = format!("{POST_MODE_FRAMING}{}", plan_outcome.consumed_text);
+    spans[2].text = plan_outcome.remaining_post_plan_framing;
+    spans[2].text.push_str(&payload_body_str);
     for (_, piece) in preceding {
         spans[2].text.push_str(piece);
     }
@@ -326,6 +335,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     );
 
     Ok(CalibrationTurnCapture {
+        wire_style,
         oracle_mode,
         generated_plan_line,
         router_decision_layers,
@@ -474,6 +484,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     );
 
     Ok(CalibrationTurnCapture {
+        wire_style: QwenTurnWireStyle::PostThinkDirect,
         oracle_mode,
         generated_plan_line,
         router_decision_layers,

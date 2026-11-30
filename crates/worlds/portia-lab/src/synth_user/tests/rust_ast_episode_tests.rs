@@ -212,6 +212,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         &coord,
         8,
         true,
+        &mut false,
     )
     .expect("5-turn synth-user coding-agent episode should complete and pass rustc --test");
 

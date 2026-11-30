@@ -151,6 +151,12 @@ pub enum CalibrationError {
     EmptyForcedRouteSuffix,
     #[error("worker returned no token IDs for a nonempty calibration prefill; cannot record exact replay")]
     MissingPrefillIds,
+    #[error("recorded calibration turn at history index {index} uses {recorded:?}, requested {requested:?}")]
+    HistoryWireStyleMismatch {
+        index: usize,
+        recorded: portia_core::relay::QwenTurnWireStyle,
+        requested: portia_core::relay::QwenTurnWireStyle,
+    },
     #[error("{0}")]
     BpeBoundary(#[from] CoreProtocolError),
 }

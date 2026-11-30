@@ -63,19 +63,25 @@ impl RelayMachine<QwenChatMlProtocol> {
                 ),
             });
         }
-        if let Some(close_tid) = close_token_id {
-            token_ids.push(close_tid);
+        let tokens = self.state.thinking_tokens;
+        if !matches!((close_token_id, close_piece), (None, ""))
+            && (close_token_id, close_piece) != (Some(tokens.think_close), "</think>")
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid separate thinking close ({close_token_id:?}, {close_piece:?}); expected ({}, </think>)", tokens.think_close
+            )));
         }
         let span_text = format!("{text_before_close}{close_piece}");
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(&span_text);
-        let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &token_ids)?
+        let Some(body) = tokens.checked_emitted_body(&candidate, &token_ids)?
         else {
             return Err(CoreProtocolError::BoundaryViolation(
                 "step_thinking_body_span requires closing </think> delimiter".to_string(),
             ));
         };
 
+        token_ids.extend(close_token_id);
         let base_bank = self.resolve_bank(CartridgeBank::Base);
         self.state.plan_buf = body.to_owned();
         let record = PenSpanRecord {

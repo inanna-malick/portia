@@ -4,6 +4,44 @@
 mod common;
 
 #[test]
+fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
+    use portia_runtime::{drive_calibration_turn_with_prefix_cache, CalibrationPrefixSlotCache};
+    let base = "Qwen/Qwen3.5-4B-Base";
+    let instruct = "Qwen/Qwen3.5-4B";
+    for (source, target) in [(base, instruct), (instruct, base)] {
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+        worker.provenance.resolved_model_family = Some(source.into());
+        let capture = |worker: &mut ScriptedWorker, cache: Option<&mut CalibrationPrefixSlotCache>, history: &[CalibrationHistoryEntry]| {
+            drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, Mode::Probe,
+                CalibrationPlanMode::TeacherForced { plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
+                ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
+                &CaptureRequest::none())
+        };
+        let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
+        let turn = capture(&mut worker, None, &history).unwrap();
+        assert!(turn.spans.iter().all(|span| span.resolved_bank == CartridgeBank::Base));
+        history.extend([turn.into_history_entry(), CalibrationHistoryEntry::ToolObs(
+            ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"))]);
+        let mut cache = CalibrationPrefixSlotCache::new();
+        capture(&mut worker, Some(&mut cache), &history).unwrap();
+        assert_eq!(cache.slot_entries("cal_pfx_0"), Some(history.as_slice()));
+        worker.provenance.resolved_model_family = Some(target.into());
+        worker.ops.clear();
+        worker.active_kv_slot = "untouched".into();
+        let slots = worker.slot_step_counters.clone();
+        for cache in [None, Some(&mut cache)] {
+            let err = capture(&mut worker, cache, &history).unwrap_err();
+            assert!(matches!(err, portia_runtime::RuntimeError::Calibration(
+                portia_runtime::CalibrationError::HistoryWireStyleMismatch { index: 1, recorded, requested }
+            ) if recorded != requested));
+            assert!(worker.ops.is_empty());
+            assert_eq!(worker.active_kv_slot, "untouched");
+            assert_eq!(worker.slot_step_counters, slots);
+        }
+    }
+}
+
+#[test]
 fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_keys() {
     use portia_core::bpe::TOKEN_THINK_CLOSE;
     use portia_runtime::{drive_calibration_turn_with_prefix_cache, CalibrationPrefixSlotCache};

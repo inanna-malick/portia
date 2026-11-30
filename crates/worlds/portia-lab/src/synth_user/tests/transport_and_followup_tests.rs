@@ -219,6 +219,7 @@ with open(log_path, "w", encoding="utf-8") as lf:
         &coord,
         6,
         true,
+        &mut false,
         1,
     )
     .expect("2-wave stateful episode should succeed");

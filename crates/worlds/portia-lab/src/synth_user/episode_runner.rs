@@ -37,6 +37,7 @@ pub fn run_synth_user_epistemic_episode<E, U, C: Clone>(
     coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
 ) -> Result<SynthUserEpisodeReceipt<E::Observation, C>>
 where
     E: EpistemicDomainEnv + ?Sized,
@@ -49,6 +50,7 @@ where
         coordinate,
         max_turns,
         reset_model_session,
+        kv_has_tool_obs,
         0,
     )
 }
@@ -58,6 +60,7 @@ struct SynthWaveParams<'a, C> {
     wave_prompt: &'a str,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &'a mut bool,
 }
 
 fn drive_single_synth_wave<E, U, C: Clone>(
@@ -78,9 +81,7 @@ where
         portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
     };
     let config = EpisodeConfig {
-        prior_kv_has_tool_obs: events
-            .iter()
-            .any(|event| event.continues_with_tool_observation()),
+        prior_kv_has_tool_obs: *params.kv_has_tool_obs,
         max_turns: params.max_turns,
         max_tokens_per_turn,
         reset_policy: if params.reset_model_session {
@@ -129,11 +130,13 @@ where
     })();
 
     events.extend_from_slice(machine.events());
+    *params.kv_has_tool_obs = machine.kv_has_tool_obs();
     res
 }
 
 /// Drive a multi-turn [`EpistemicDomainEnv`] episode plus `followup_waves` stateful REPL follow-up
 /// waves (`reset_model_session = false` on follow-ups so worker KV state persists across waves).
+#[allow(clippy::too_many_arguments)]
 pub fn run_synth_user_epistemic_episode_with_followups<E, U, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
@@ -141,6 +144,7 @@ pub fn run_synth_user_epistemic_episode_with_followups<E, U, C: Clone>(
     coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
+    kv_has_tool_obs: &mut bool,
     followup_waves: usize,
 ) -> Result<SynthUserEpisodeReceipt<E::Observation, C>>
 where
@@ -178,6 +182,7 @@ where
                 wave_prompt: &wave_prompt,
                 max_turns,
                 reset_model_session: wave_reset_kv,
+                kv_has_tool_obs,
             },
             &mut events,
             &mut ask_exchanges,

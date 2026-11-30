@@ -93,9 +93,18 @@ impl QwenThinkingTokens {
     }
 
     pub fn checked_raw_body<'a>(self, text: &'a str, ids: &[u32]) -> Result<Option<&'a str>, CoreProtocolError> {
-        self.checked_body(text, ids).map_err(|err| CoreProtocolError::BoundaryViolation(format!(
+        self.checked_emitted_body(text, ids).map_err(|err| CoreProtocolError::BoundaryViolation(format!(
             "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"
         )))
+    }
+
+    pub(crate) fn checked_emitted_body<'a>(self, text: &'a str, ids: &[u32]) -> Result<Option<&'a str>, CoreProtocolError> {
+        if ids.contains(&self.think_close) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "thinking close token {} must be supplied separately from emitted body IDs", self.think_close
+            )));
+        }
+        self.checked_body(text, ids)
     }
 
     pub fn checked_body<'a>(
