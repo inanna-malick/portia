@@ -197,7 +197,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
         .ask_grounding
         .as_ref()
         .unwrap();
-    assert!(rule.accepted_questions.iter().any(|form| form == ask));
+    assert!(!rule.accepted_questions.iter().any(|form| form == ask));
     assert!(!rule.otherwise_reply.as_ref().unwrap().contains("1392"));
     let db = open_node_pre_state_backend(&world, &node).unwrap();
     let assess = |prefix: &[EvidenceTurn], q| assess_causal_ask(&db, &node, &[], prefix, q);
@@ -214,7 +214,16 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
             &wire,
         ));
     }
-    assert_eq!(assess(&observed, ask), CausalAskAssessment::Required);
+    assert_eq!(
+        assess(&observed, ask),
+        CausalAskAssessment::UnvettedClarification
+    );
+    let cited = rule
+        .accepted_questions
+        .iter()
+        .find(|q| q.starts_with("Siguen en curso"))
+        .unwrap();
+    assert_eq!(assess(&observed, cited), CausalAskAssessment::Required);
     assert_ne!(assess(&observed, "Floor?"), CausalAskAssessment::Required);
 }
 
