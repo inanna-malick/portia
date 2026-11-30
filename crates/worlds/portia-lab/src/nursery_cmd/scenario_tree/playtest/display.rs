@@ -159,44 +159,63 @@ pub(super) fn render(mode: Mode, wire: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_core::WriteConfirmState;
-    use portia_nursery::procedural_sql::ObservedTurnStep;
     use portia_runtime::ObservationWireChunk;
-    use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
+    use portia_sql::session::{format_observation_wire_chunk, LiveSqlSessionDriver};
 
     #[test]
     fn copy_uses_only_the_displayed_read_page_and_disambiguated_columns() {
-        let rows = (0..75)
-            .map(|i| vec![Value::from(i), Value::from("東京".repeat(300))])
-            .collect();
-        let obs = DriverObservation::ok_read(
-            "r",
-            0,
-            Default::default(),
-            vec!["key".into(), "key".into()],
-            rows,
-            None,
-            WriteConfirmState::Ready,
+        let setup = format!(
+            "CREATE TABLE samples (item INTEGER PRIMARY KEY, note TEXT);
+             WITH RECURSIVE series(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM series WHERE i<75)
+             INSERT INTO samples SELECT i, '{}' FROM series;",
+            "東京".repeat(300)
         );
-        let wire = format_observation_wire_chunk(&obs).unwrap().into_string();
-        let output = render(Mode::Read, &wire).unwrap();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+        assert!(super::super::copy_last_read(&driver, "No read yet.").is_err());
+        driver.mark_all_tables_probed().unwrap();
+        let query = "SELECT item AS duplicate, note AS duplicate FROM samples ORDER BY item;";
+        let read = driver.execute_turn(Mode::Read, query, |_| unreachable!());
+        assert!(read.ok, "{:?}", read.error);
+        let wire = format_observation_wire_chunk(&read).unwrap();
+        let output = render(Mode::Read, wire.as_str()).unwrap();
         assert!(!output.contains("<tool_response>"));
         assert!(output.contains("rows_truncated: true"));
-        let recorded = super::super::RecordedPlaytestTurn {
-            observation: wire.clone(),
-            action: ObservedTurnStep::Read {
-                sql: "SELECT ...".into(),
-            },
-            reply_fed: None,
-        };
-        let submitted = super::super::copy_last_read(&[recorded], "Visible records.").unwrap();
-        let result: Value = serde_json::from_str(&submitted).unwrap();
-        assert_eq!(result["summary"], "Visible records.");
-        assert!(result["rows"].as_array().unwrap().len() < 50);
-        assert!(result["rows"][0]["key#2"]
-            .as_str()
-            .unwrap()
-            .contains("truncated"));
+
+        let submitted = super::super::copy_last_read(&driver, "Visible records.").unwrap();
+        let returned = driver.execute_turn(Mode::Result, &submitted, |_| unreachable!());
+        let result = returned.resolved_result.unwrap();
+        assert_eq!(result.summary, "Visible records.");
+        assert_eq!(result.verified_sql.as_deref(), Some(query));
+        assert!(!result.rows.is_empty() && result.rows.len() < 50);
+        let first = serde_json::to_value(&result.rows[0]).unwrap();
+        assert_eq!(first["duplicate"], 1);
+        assert!(first["duplicate#2"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn copy_empty_binds_its_query_and_rejects_stale_or_prior_task_cursors() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let external = portia_sql::SqlxMultiDbBackend::open_with_mode(
+            portia_sql::DbTarget::SqliteFile(db.path().into()), false,
+        ).unwrap();
+        external.execute_raw_setup(
+            "CREATE TABLE samples (id INTEGER PRIMARY KEY); INSERT INTO samples VALUES (1);",
+        ).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(db.path()).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let query = "SELECT id FROM samples WHERE id=2;";
+        assert!(driver.execute_turn(Mode::Read, query, |_| unreachable!()).ok);
+        let submitted = super::super::copy_last_read(&driver, "There are no matches.").unwrap();
+        let returned = driver.execute_turn(Mode::Result, &submitted, |_| unreachable!());
+        let result = returned.resolved_result.unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.summary, "There are no matches.");
+        assert_eq!(result.verified_sql.as_deref(), Some(query));
+        external.execute_raw_setup("INSERT INTO samples VALUES (2);").unwrap();
+        assert!(super::super::copy_last_read(&driver, "Stale empty result.").is_err());
+        assert!(driver.execute_turn(Mode::Read, query, |_| unreachable!()).ok);
+        driver.begin_new_task();
+        assert!(super::super::copy_last_read(&driver, "Previous task.").is_err());
     }
 
     #[test]

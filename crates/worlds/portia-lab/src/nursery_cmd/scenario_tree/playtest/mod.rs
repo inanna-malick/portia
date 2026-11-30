@@ -333,59 +333,17 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     Ok(banner)
 }
 
-fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<String> {
-    for turn in turns.iter().rev() {
-        match &turn.action {
-            ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::Committed, .. } =>
-                bail!("The database changed after the last read. Read the current rows or submit explicit Result JSON with empty rows."),
-            ObservedTurnStep::Read { .. } => {
-                if let Ok(portia_sql::session::ParsedSqlToolResponse::ReadOk {
-                    relation,
-                    rows_truncated,
-                    repeated_unchanged,
-                }) = portia_sql::session::parse_sql_tool_response_wire(&turn.observation)
-                {
-                    ensure!(
-                        !(repeated_unchanged && rows_truncated),
-                        "The last repeated read truncated its rows; submit explicit Result JSON or read a narrower projection."
-                    );
-                    let keys = portia_runtime::allocate_unique_json_column_keys(&relation.columns);
-                    let rows = relation
-                        .rows
-                        .into_iter()
-                        .map(|r| {
-                            portia_sql::ResultRowObject::try_from(
-                                keys.iter().cloned().zip(r).collect::<Vec<_>>(),
-                            )
-                        })
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let result = portia_sql::ResultPayload {
-                        verified_sql: None,
-                        rows,
-                        summary: summary.to_owned(),
-                    };
-                    return Ok(serde_json::to_string(&result)?);
-                }
-                let mut visible = display::visible_observation(&turn.observation)?;
-                ensure!(
-                    !(visible.get("already_observed_unchanged").is_some()
-                        && visible.get("rows_truncated").is_some()),
-                    "The last repeated read truncated its rows; submit explicit Result JSON or read a narrower projection."
-                );
-                let rows = visible.remove("rows").context("last read has no recorded rows")?;
-                let result = portia_sql::ResultPayload {
-                    verified_sql: None,
-                    rows: serde_json::from_value(rows)?,
-                    summary: summary.to_owned(),
-                };
-                return Ok(serde_json::to_string(&result)?);
-            }
-            ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. } | ObservedTurnStep::Abstain { .. } |
-            ObservedTurnStep::Result { .. } | ObservedTurnStep::ResultFromLastRead { .. } |
-            ObservedTurnStep::Rejected { .. } | ObservedTurnStep::Probe { .. } => {}
+fn copy_last_read(driver: &LiveSqlSessionDriver, summary: &str) -> Result<String> {
+    use portia_core::{PriorReadState, ResultRowPresence};
+
+    let selector = match driver.task_epistemic_phase().prior_read {
+        PriorReadState::Read(ResultRowPresence::Empty) => "empty",
+        PriorReadState::Read(ResultRowPresence::NonEmpty) => "rows",
+        PriorReadState::Unread | PriorReadState::OnlyAbortedBeforeFirstRow => {
+            bail!("Read the current rows before copying them into a Result.")
         }
-    }
-    bail!("This room has no successful Read to copy.")
+    };
+    Ok(format!("RETURN {selector}\nSummary: {summary}"))
 }
 
 pub enum PlaytestPayload<'a> {
@@ -433,15 +391,6 @@ pub fn step_playtest_session_with_options<'a>(
     }
 
     let mode = parse_mode_cli(mode_raw)?;
-    let copied;
-    let payload = match input.into() {
-        PlaytestPayload::Literal(text) => text,
-        PlaytestPayload::LastReadWithSummary(summary) => {
-            ensure!(mode == Mode::Result, "--playtest-copy-last-read requires --playtest-mode result");
-            copied = copy_last_read(&state.room_turns, summary)?;
-            copied.as_str()
-        }
-    };
     let sqlite_path = playtest_dir.join(PLAYTEST_SQLITE_FILENAME);
     let pre_sqlite_path = playtest_dir.join(PLAYTEST_PRE_SQLITE_FILENAME);
     let nid = state.path_node_ids[state.room_cursor];
@@ -465,6 +414,15 @@ pub fn step_playtest_session_with_options<'a>(
             legal.as_slice()
         );
     }
+    let copied;
+    let payload = match input.into() {
+        PlaytestPayload::Literal(text) => text,
+        PlaytestPayload::LastReadWithSummary(summary) => {
+            ensure!(mode == Mode::Result, "--playtest-copy-last-read requires --playtest-mode result");
+            copied = copy_last_read(&driver, summary)?;
+            copied.as_str()
+        }
+    };
     let _ = TypedTurnAction::parse_for_mode(mode, payload)
         .with_context(|| format!("payload wire-contract error for {mode:?}"))?;
 
@@ -569,7 +527,7 @@ pub fn step_playtest_session_with_options<'a>(
         return Ok(format!(
             "{display}\nNext legal modes: {:?}{}",
             next_legal.as_slice(),
-            if next_legal.as_slice().contains(&Mode::Result) { "\nResult accepts JSON with rows and summary. To reuse visible rows: --playtest-mode result --playtest-copy-last-read --playtest-payload 'your summary'." } else { "" }
+            if next_legal.as_slice().contains(&Mode::Result) { "\nReturn the current read with --playtest-mode result --playtest-copy-last-read --playtest-payload 'your summary'." } else { "" }
         ));
     }
 
