@@ -212,7 +212,7 @@ impl ProceduralTreeSweepReport {
                     NodeEvalVerdict::Failed { failure } => Some(failure.to_string()),
                     NodeEvalVerdict::Perfect
                     | NodeEvalVerdict::Cleared { .. }
-                    | NodeEvalVerdict::Ungraded { .. } => None,
+                    | NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. } => None,
                 }
             },
         )
