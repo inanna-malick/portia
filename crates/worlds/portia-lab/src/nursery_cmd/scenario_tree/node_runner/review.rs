@@ -38,10 +38,17 @@ pub(super) fn prepare_ask(
 pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
     turns: &[EvidenceTurn], pre: &Path, canonical_intent: Option<&str>,
-    archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>, adjudicate_deferred: bool,
+    archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>, offline_regrade: bool,
 ) -> Result<Vec<SpecDefectReview>> {
-    let Some(scenario) = &node.scenario else { return Ok(Vec::new()) };
+    // A live resume can abort before delivering the reply. Only persisted suspension
+    // receipts claim that the worker actually received it.
+    let recorded_suspensions = offline_regrade.then(|| archived.iter().filter(|review| review.basis.before_reply()).count());
+    let Some(scenario) = &node.scenario else {
+        ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching scenario");
+        return Ok(Vec::new());
+    };
     if !turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) {
+        ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching turn");
         return Ok(Vec::new());
     }
     let (db, _scratch) = open_node_effective_pre_state_backend(&tree.world, node, Some(pre))?;
@@ -89,7 +96,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             &clarification, basis, AskReviewContext { official, bank_sha256, canonical_intent })?;
         if review.basis.before_reply() {
             review.restore_suspension(prior.expect("basis requires an archived suspension"))?;
-            if adjudicate_deferred && review.basis.deferred() && review.is_pending() {
+            if offline_regrade && review.basis.deferred() && review.is_pending() {
                 review.adjudicate(prior, official)?;
             }
         } else {
@@ -104,6 +111,8 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         ensure!(expected_reply == Some(clarification.as_str()), "Ask receipt differs from its reconstructed operator reply");
         reviews.push(review);
     }
+    ensure!(recorded_suspensions.is_none_or(|count| reviews.iter().filter(|review| review.basis.before_reply()).count() == count),
+        "recorded Ask suspension has no matching grounded question and operator reply");
     Ok(reviews)
 }
 

@@ -711,51 +711,17 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
 
     let worker =
         super::live_clarification::write_scripted_worker(scratch.path(), tree, 2, None, None);
-    let manifest = scratch.path().join("test-cartridge.json");
-    let slot = serde_json::json!({"0": [{"slot_lo": 32, "slot_hi": 33,
-        "w_gate": [[0.25]], "w_up": [[0.5]], "w_down": [[0.25]]}]});
-    std::fs::write(
-        &manifest,
-        serde_json::to_vec(&serde_json::json!({
-            "model_id": "Qwen/Qwen3.5-0.8B-Base", "base_intermediate_size": 32, "widened_slots": 1,
-            "banks": {"OrientTrunk": slot, "ModePayload:Ask": slot, "Prefill:ToolObs": slot}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let cartridge = super::live_clarification::journal_cartridge(scratch.path());
     let run = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(bank.clone()),
         structural_only: true,
         jobs: 1,
-        cartridge: portia_core::CartridgeRequestSpec::ExplicitFile(manifest),
+        cartridge,
         worker_cmd: Some(format!("python3 -u {}", worker.display())),
         ..Default::default()
     })
     .unwrap();
-    let journal = std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap();
-    let mut committed = Vec::new();
-    let mut replayed = Vec::new();
-    let mut reply_span = None;
-    for line in journal.lines() {
-        let (room, bank, ids, batches, text): (usize, String, Vec<u32>, bool, String) =
-            serde_json::from_str(line).unwrap();
-        if room == 1 && text.contains(&answer) {
-            reply_span = Some((bank.clone(), ids[0]));
-        }
-        let entries = ids.into_iter().map(|id| (bank.clone(), id));
-        if room < 2 && !batches {
-            committed.extend(entries);
-        } else if room == 2 && batches {
-            replayed.extend(entries);
-        }
-    }
-    assert_eq!(
-        committed, replayed,
-        "restore each acknowledged ancestor token in order under its original bank"
-    );
-    assert!(replayed.contains(&reply_span.expect("operator reply on worker wire")));
-    assert!(replayed.iter().any(|(bank, _)| bank == "ModePayload:Ask"));
-
+    let journal = super::live_clarification::assert_parent_kv_replay(scratch.path(), &answer);
     let offline =
         crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
     for report in [&run, &offline] {

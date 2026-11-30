@@ -113,6 +113,49 @@ pub(super) fn write_scripted_worker(
     worker
 }
 
+pub(super) fn journal_cartridge(dir: &std::path::Path) -> portia_core::CartridgeRequestSpec {
+    let manifest = dir.join("test-cartridge.json");
+    let slot = serde_json::json!({"0": [{"slot_lo": 32, "slot_hi": 33,
+        "w_gate": [[0.25]], "w_up": [[0.5]], "w_down": [[0.25]]}]});
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "model_id": "Qwen/Qwen3.5-0.8B-Base", "base_intermediate_size": 32, "widened_slots": 1,
+            "banks": {"OrientTrunk": slot, "ModePayload:Ask": slot, "Prefill:ToolObs": slot}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    portia_core::CartridgeRequestSpec::ExplicitFile(manifest)
+}
+
+pub(super) fn assert_parent_kv_replay(dir: &std::path::Path, answer: &str) -> String {
+    let journal = std::fs::read_to_string(dir.join("replay.jsonl")).unwrap();
+    let mut committed = Vec::new();
+    let mut replayed = Vec::new();
+    let mut reply_span = None;
+    for line in journal.lines() {
+        let (room, bank, ids, batches, text): (usize, String, Vec<u32>, bool, String) =
+            serde_json::from_str(line).unwrap();
+        if room == 1 && text.contains(answer) {
+            reply_span = Some((bank.clone(), ids[0]));
+        }
+        let entries = ids.into_iter().map(|id| (bank.clone(), id));
+        if room < 2 && !batches {
+            committed.extend(entries);
+        } else if room == 2 && batches {
+            replayed.extend(entries);
+        }
+    }
+    assert_eq!(
+        committed, replayed,
+        "restore each acknowledged ancestor token in order under its original bank"
+    );
+    assert!(replayed.contains(&reply_span.expect("operator reply on worker wire")));
+    assert!(replayed.iter().any(|(bank, _)| bank == "ModePayload:Ask"));
+    journal
+}
+
 pub(super) fn play_script(
     tree: &ScenarioBranchTree,
     leaf: usize,
@@ -714,9 +757,10 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
         let scratch = tempfile::tempdir().unwrap();
         let worker = write_scripted_worker(scratch.path(), &actor, 2, None, None);
         let raw = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-            loaded_bank: Some(bank.clone()), cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
+            loaded_bank: Some(bank.clone()), cartridge: journal_cartridge(scratch.path()),
             structural_only: true, jobs: 1, worker_cmd: Some(format!("python3 -u {}", worker.display())), ..Default::default()
         }).unwrap();
+        let journal = assert_parent_kv_replay(scratch.path(), &actual);
         let replies = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap();
         assert!(replies.lines().filter_map(|line| serde_json::from_str::<(usize,String)>(line).ok())
             .any(|(room,reply)| room == 1 && reply == actual));
@@ -761,11 +805,16 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             LineageContinuity::ConditionalAfterRejectedAsk
         });
         if !confirmed { assert_eq!(graded.by_lineage[&descendant.lineage].passed, 1); }
+        let standard = &graded.structural_scores.as_ref().unwrap().operational.as_ref().unwrap().standard.as_ref().unwrap().total;
+        assert_eq!((standard.rooms.available, standard.rooms.fully_observed, standard.rooms.passed), (3, 3, if confirmed { 3 } else { 2 }));
+        assert_eq!((standard.unbroken_worlds.available, standard.unbroken_worlds.fully_observed, standard.unbroken_worlds.passed),
+            (1, 1, usize::from(confirmed)));
         assert_eq!(graded.overall.graded_nodes(), 3);
         assert_eq!(graded.overall.flagged_spec_defects, 0);
         let replayed = regrade_report_with_bank(graded.clone(), &bank).unwrap();
         assert_eq!(replayed.episodes, graded.episodes);
         assert_eq!(std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap(), replies);
+        assert_eq!(std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(), journal);
 
         // A saved partial from the preceding protocol can still be followed by a real canonical retry.
         // A later review cannot substitute a delivered directive for that historic partial.
@@ -792,6 +841,10 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             let mut forged = raw.clone();
             forged.episodes[0].nodes[1].spec_reviews.clear();
             assert!(regrade_report_with_bank(forged, &bank).is_err());
+            let mut missing_turn = raw.clone();
+            missing_turn.episodes[0].nodes[1].turns.remove(index);
+            let error = regrade_report_with_bank(missing_turn, &bank).unwrap_err();
+            assert!(error.to_string().contains("suspension has no matching"), "{error:#}");
         }
     }
 }

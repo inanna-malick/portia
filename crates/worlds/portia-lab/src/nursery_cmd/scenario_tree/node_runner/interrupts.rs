@@ -605,6 +605,7 @@ mod tests {
             ("confirmed", format!("Could your handheld records trace stock event {movement} back to its delivery?")),
             ("redundant", format!("Could your handheld records tell me what time stock event {movement} occurred?")),
             ("needs_review", format!("What does your handheld say about stock event {movement}?")),
+            ("deferred", format!("Can your scanner trace stock event {movement} back to its delivery?")),
         ] {
             let scratch = tempfile::tempdir().unwrap();
             let path = scratch.path().join("room.sqlite");
@@ -615,18 +616,24 @@ mod tests {
             let cited_turn = operator.causal_turns.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
                 && t.observation.as_deref().is_some_and(|s| s.contains(&movement))).unwrap();
             let mut judge = Judge { outcome, question: question.clone(), cited: movement.clone(), turn: cited_turn };
+            let deferred = outcome == "deferred";
+            let releases_answer = deferred || outcome == "confirmed";
             let decision = operator.reply_with_judge(node, driver.backend(), &question,
-                super::super::review::AskReviewContext { official: true, ..Default::default() }, None,
-                |review| review.adjudicate_at(None, Some(&mut judge), scratch.path())).unwrap();
+                super::super::review::AskReviewContext { official: !deferred, ..Default::default() }, None,
+                |review| {
+                    assert!(!deferred, "the headless worker must resume without a judge");
+                    review.adjudicate_at(None, Some(&mut judge), scratch.path())
+                }).unwrap();
             assert!(!operator.write_permitted);
             let reply = decision.resume().unwrap();
-            assert_eq!(matches!(&reply, portia_core::SessionInterruptReply::ClarifyAnswer(answer) if Some(answer) == node.ask_reply.as_ref()), outcome == "confirmed");
+            assert_eq!(matches!(&reply, portia_core::SessionInterruptReply::ClarifyAnswer(answer) if Some(answer) == node.ask_reply.as_ref()), releases_answer);
             let observed = driver.execute_turn(Mode::Ask, &question, |_| Ok(reply.clone()));
             assert!(observed.ok, "{observed:?}");
             operator.observe(&tree.world, node, &driver, &question, &observed).unwrap();
-            assert_eq!(operator.write_permitted, outcome == "confirmed");
+            assert_eq!(operator.write_permitted, releases_answer);
             assert_eq!(operator.reviews.len(), 1);
-            assert!(operator.reviews[0].judge.is_some());
+            assert_eq!(operator.reviews[0].judge.is_none(), deferred);
+            assert_eq!(operator.reviews[0].basis.deferred(), deferred);
         }
     }
 
