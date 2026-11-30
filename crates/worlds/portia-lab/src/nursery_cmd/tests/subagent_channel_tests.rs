@@ -19,7 +19,6 @@ use portia_nursery::procedural_sql::{
     BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
     SubagentBriefStyle, WorldPartition,
 };
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[test]
