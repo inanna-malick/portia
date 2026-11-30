@@ -94,6 +94,9 @@ fn grade(
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
 ) -> Check {
+    if world.operational().is_some() {
+        node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
+    }
     let path = match &submission {
         NodeSubmission::TurnTrace {
             pre_sqlite_path, ..

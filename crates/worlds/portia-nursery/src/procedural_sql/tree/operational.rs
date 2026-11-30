@@ -13,7 +13,7 @@ use crate::procedural_sql::{
 };
 use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
 
-fn domain_node(
+pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
@@ -157,6 +157,10 @@ fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord
 }
 
 pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
+    crate::procedural_sql::schema::with_sqlite(|| materialize_tree(world, channel, episode_index))
+}
+
+fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
     let state = world.causal_state().context("operational tree requires a causal world")?;
     let arc = state.projection.arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };

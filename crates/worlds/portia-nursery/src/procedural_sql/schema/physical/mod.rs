@@ -82,7 +82,7 @@ impl<'de> Deserialize<'de> for ProceduralSqlWorld {
                 operational: OperationalSqlWorld,
             }
             let seed: Seed = serde_json::from_value(value).map_err(D::Error::custom)?;
-            return Self::hydrate(seed.operational).map_err(D::Error::custom);
+            return with_sqlite(|| Self::hydrate(seed.operational)).map_err(D::Error::custom);
         }
         if value.get("causal").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(
@@ -97,6 +97,21 @@ impl<'de> Deserialize<'de> for ProceduralSqlWorld {
 
 fn setup_sql(ddl: &str, seeds: &str) -> String {
     format!("PRAGMA foreign_keys = ON;\nBEGIN;\n{ddl}\n{seeds}\nCOMMIT;\n")
+}
+
+// SqlxMultiDbBackend owns a synchronous Tokio runtime. Deserialization may itself be
+// called by an async bank reader, including on a single-thread runtime.
+pub(crate) fn with_sqlite<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("portia-world-sqlite".into())
+            .spawn_scoped(scope, work)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("operational SQLite materializer thread panicked"))?
+    })
 }
 
 impl ProceduralSqlWorld {
@@ -123,7 +138,7 @@ impl ProceduralSqlWorld {
     }
 
     pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
-        Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state })
+        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state }))
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
@@ -192,7 +207,7 @@ impl ProceduralSqlWorld {
         let Some(world) = self.operational() else {
             return Ok(());
         };
-        match world.state.projection {
+        with_sqlite(|| match world.state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
                 causal::tracers::verify_witnesses(world)
             }
@@ -201,7 +216,7 @@ impl ProceduralSqlWorld {
             | DbProjectionOp::CohortRollup { .. }
             | DbProjectionOp::Rollup { .. }
             | DbProjectionOp::Workspace { .. } => causal::domains::verify_witnesses(world),
-        }
+        })
     }
 
     pub fn operational(&self) -> Option<&OperationalSqlWorld> {
@@ -237,7 +252,8 @@ impl ProceduralSqlWorld {
         self.physical_catalog().map(|catalog| &catalog.inventory)
     }
     pub(super) fn operational_setup_sql(&self) -> Option<String> {
-        self.physical_catalog().map(|catalog| setup_sql(&catalog.ddl, &catalog.seeds))
+        self.physical_catalog()
+            .map(|catalog| setup_sql(&catalog.ddl, &catalog.seeds))
     }
     pub(super) fn operational_ddl(&self) -> Option<&str> {
         self.physical_catalog().map(|catalog| catalog.ddl.as_str())
