@@ -39,6 +39,19 @@ impl OperationalWorldPurpose {
     }
 }
 
+/// Omitted by original signed banks, whose SQLite values include the decimal seed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PublicLabelScheme {
+    #[default]
+    DecimalSeed,
+    BusinessNamesV1,
+}
+
+impl PublicLabelScheme {
+    fn is_legacy(&self) -> bool { *self == Self::DecimalSeed }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationalSqlWorld {
@@ -46,9 +59,18 @@ pub struct OperationalSqlWorld {
     pub purpose: OperationalWorldPurpose,
     pub seed: u64,
     pub state: CausalWorldState,
+    #[serde(default, skip_serializing_if = "PublicLabelScheme::is_legacy")]
+    public_labels: PublicLabelScheme,
 }
 
 impl OperationalSqlWorld {
+    pub(crate) fn public_label(&self, old_prefix: &str, separator: char, generate: impl FnOnce(u64) -> String) -> String {
+        match self.public_labels {
+            PublicLabelScheme::DecimalSeed => format!("{old_prefix}{separator}{}", self.seed),
+            PublicLabelScheme::BusinessNamesV1 => generate(crate::procedural_sql::lexicon::mix64(self.seed, 0x4e41_4d45)),
+        }
+    }
+
     pub const fn transfer_dataset(&self) -> Option<super::ExternalTransferFixture> {
         match self.state.projection {
             DbProjectionOp::Transfer { fixture, .. } => Some(fixture),
@@ -204,7 +226,18 @@ impl ProceduralSqlWorld {
     }
 
     pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
-        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state }))
+        let public_labels = match state.projection {
+            DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } | DbProjectionOp::Transfer { .. } => PublicLabelScheme::DecimalSeed,
+            _ => PublicLabelScheme::BusinessNamesV1,
+        };
+        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels }))
+    }
+
+    /// Keep the recorded materialization scheme and case identity during counterfactual replay.
+    pub fn with_causal_state(&self, state: CausalWorldState) -> Result<Self> {
+        let mut model = self.operational().context("counterfactual requires an operational world")?.clone();
+        model.state = state;
+        with_sqlite(|| Self::hydrate(model))
     }
 
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {

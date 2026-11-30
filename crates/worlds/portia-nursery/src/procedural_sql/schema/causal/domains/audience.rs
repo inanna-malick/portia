@@ -45,7 +45,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Audience {
         totals,
         register,
         roster,
-        scope: format!("{prefix}-{}", w.seed),
+        scope: super::project(w, prefix, match w.partition {
+            WorldPartition::CalibrationTrain => &["Crossing", "Footlights", "Northbound", "Overture", "Solstice", "Undertow"],
+            WorldPartition::HeldOutEval => &["Atlas", "Cobalt", "Juniper", "Linden", "Saffron", "Zephyr"],
+        }),
         scoped,
         current,
         noun,
