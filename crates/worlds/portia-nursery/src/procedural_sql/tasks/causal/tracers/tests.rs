@@ -431,6 +431,15 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
         } else {
             t.sql(&format!("SELECT COUNT(*) AS pallets,SUM($units) AS received_units FROM $receipts WHERE $bin={} AND $shift=7;",t.tag))
         };
+        if projection == absent {
+            // A prior scoped closing certificate plus an empty stream proves no misses.
+            // Exercise the negative case by leaving only the candidate read on this turn.
+            let steps = &mut tree.nodes[index].reference_steps;
+            let last = steps.iter().rposition(|step| step.mode == portia_core::Mode::Read).unwrap();
+            let final_steps = steps.split_off(last);
+            steps.retain(|step| step.mode != portia_core::Mode::Read);
+            steps.extend(final_steps);
+        }
         tree.nodes[index]
             .reference_steps
             .iter_mut()
