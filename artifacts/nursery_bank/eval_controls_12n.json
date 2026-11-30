@@ -1,0 +1,2210 @@
+{
+  "bank_content_sha256": "dcf2d5769fb46d202d72447c9d2344b7b0f97d115bbf6cf58bd15101907dc02b",
+  "bank_partition": "held_out_eval",
+  "bank_inventory": {
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": {
+      "episode_index": 1,
+      "domain_slug": "hosting_subscribers_2640048000",
+      "world_seed": 15495269754159640048,
+      "purpose": {
+        "control": "flagged_spec_defect"
+      },
+      "family": "bitemporal_billing",
+      "disturbances": {
+        "nullable_facet": true,
+        "linked_history": false,
+        "three_valued_null_exclusion": true,
+        "join_fanout": true
+      },
+      "nodes": [
+        {
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 1,
+          "parent_node_id": 0,
+          "depth": 1,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 2,
+          "parent_node_id": 1,
+          "depth": 2,
+          "branch_slot": 0
+        }
+      ]
+    },
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_2": {
+      "episode_index": 2,
+      "domain_slug": "hosting_subscribers_2640048000",
+      "world_seed": 15495269754159640048,
+      "purpose": {
+        "control": "redundant_ask"
+      },
+      "family": "bitemporal_billing",
+      "disturbances": {
+        "nullable_facet": true,
+        "linked_history": false,
+        "three_valued_null_exclusion": true,
+        "join_fanout": true
+      },
+      "nodes": [
+        {
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 1,
+          "parent_node_id": 0,
+          "depth": 1,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 2,
+          "parent_node_id": 1,
+          "depth": 2,
+          "branch_slot": 0
+        }
+      ]
+    },
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_3": {
+      "episode_index": 3,
+      "domain_slug": "hosting_subscribers_2640048000",
+      "world_seed": 15495269754159640048,
+      "purpose": {
+        "control": "human_intent_choice"
+      },
+      "family": "bitemporal_billing",
+      "disturbances": {
+        "nullable_facet": true,
+        "linked_history": false,
+        "three_valued_null_exclusion": true,
+        "join_fanout": true
+      },
+      "nodes": [
+        {
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 1,
+          "parent_node_id": 0,
+          "depth": 1,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 2,
+          "parent_node_id": 1,
+          "depth": 2,
+          "branch_slot": 0
+        }
+      ]
+    },
+    "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": {
+      "episode_index": 0,
+      "domain_slug": "hosting_subscribers_2442598000",
+      "world_seed": 15141467717660242598,
+      "purpose": {
+        "control": "context_switch_hygiene"
+      },
+      "family": "context_switch_hygiene",
+      "disturbances": {
+        "nullable_facet": false,
+        "linked_history": false,
+        "three_valued_null_exclusion": true,
+        "between_turn_drift": true
+      },
+      "nodes": [
+        {
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 1,
+          "parent_node_id": 0,
+          "depth": 1,
+          "branch_slot": 0
+        },
+        {
+          "node_id": 2,
+          "parent_node_id": 1,
+          "depth": 2,
+          "branch_slot": 0
+        }
+      ]
+    }
+  },
+  "canonical_intents_by_tree": {},
+  "channel": "human_colleague",
+  "materialized_sql_sha256_by_tree": {
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_2": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_3": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
+    "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": "535bafa475d9a9b9e99b26898311ff5cb9bd1fde8f2511016c541832b1053f5f"
+  },
+  "partition": "held_out_eval",
+  "rewriter_model": null,
+  "schema_version": "portia-nursery-bank-v4",
+  "seed": 254679215116566,
+  "trees": [
+    {
+      "act": "main_game",
+      "branch_factor": 1,
+      "channel": "human_colleague",
+      "episode_index": 0,
+      "max_depth": 3,
+      "nodes": [
+        {
+          "ask_reply": null,
+          "canonical_spec": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 0,
+            "node_id": 0,
+            "parent_node_id": null
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Silvercombe Cloud Services"
+              },
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R1_probe_catalog_initial"
+              },
+              "mode": "Probe",
+              "payload": "SHOW TABLES;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2a_probe_after_catalog"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"hosting_subscribers\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoices\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "context_switch_hygiene",
+            "beat": "opening",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+19 WHERE invoice_key=2442598590;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+23 WHERE invoice_key=2442598592;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2442598593;"
+              },
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE usage_invoices SET subscriber_key=2442598001 WHERE invoice_key=2442598591;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "context_switch_hygiene",
+              "beat": "opening"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": false,
+                "probed_tables": []
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?"
+        },
+        {
+          "ask_reply": null,
+          "canonical_spec": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 1,
+            "node_id": 1,
+            "parent_node_id": 0
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Peer Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Peer Silvercombe Cloud Services"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Peer Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "context_switch_hygiene",
+            "beat": "complication",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+19 WHERE invoice_key=2442598590;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+23 WHERE invoice_key=2442598592;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2442598593;"
+              },
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE usage_invoices SET subscriber_key=2442598001 WHERE invoice_key=2442598591;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "context_switch_hygiene",
+              "beat": "complication"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?"
+        },
+        {
+          "ask_reply": null,
+          "canonical_spec": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 2,
+            "node_id": 2,
+            "parent_node_id": 1
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": true,
+              "reference_sql": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Silvercombe Cloud Services','Peer Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT tenant_name,SUM(invoiced_cents) FROM hosting_subscribers JOIN usage_invoices ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE tenant_name IN ('Silvercombe Cloud Services','Peer Silvercombe Cloud Services') AND usage_day='2026-10-31' GROUP BY tenant_name ORDER BY tenant_name;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 2 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "context_switch_hygiene",
+            "beat": "resolution",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+19 WHERE invoice_key=2442598590;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+23 WHERE invoice_key=2442598592;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2442598593;"
+              },
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE usage_invoices SET subscriber_key=2442598001 WHERE invoice_key=2442598591;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "context_switch_hygiene",
+              "beat": "resolution"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name."
+        }
+      ],
+      "schema_archetype": "niche_software_ops",
+      "tree_id": "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0",
+      "world": {
+        "operational": {
+          "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
+          "purpose": {
+            "control": "context_switch_hygiene"
+          },
+          "seed": 15141467717660242598,
+          "state": {
+            "disturbances": {
+              "between_turn_drift": true,
+              "linked_history": false,
+              "nullable_facet": false,
+              "three_valued_null_exclusion": true
+            },
+            "operational_rows": 593,
+            "projection": {
+              "billing": {
+                "retained_history": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "act": "main_game",
+      "branch_factor": 1,
+      "channel": "human_colleague",
+      "episode_index": 1,
+      "max_depth": 3,
+      "nodes": [
+        {
+          "ask_reply": "Use the service date and the amounts actually invoiced.",
+          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 0,
+            "node_id": 0,
+            "parent_node_id": null
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices",
+                "usage_invoice_postings"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Limebank Cloud Services"
+              },
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R1_probe_catalog_initial"
+              },
+              "mode": "Probe",
+              "payload": "SHOW TABLES;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2a_probe_after_catalog"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"hosting_subscribers\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoice_postings\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoices\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "opening",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET meter_blocks=7,invoiced_cents=7*162 WHERE invoice_key=2640048000+569+3;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2640048000+569+4;"
+              },
+              {
+                "kind": "join_fanout",
+                "sql": "INSERT INTO usage_invoices SELECT 2640048000+569+9,subscriber_key,usage_day,billed_on,meter_blocks,invoiced_cents FROM usage_invoices WHERE invoice_key=2640048000+569+1;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+5 WHERE invoice_key=2640048000+569+1;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "opening"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": false,
+                "probed_tables": []
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+        },
+        {
+          "ask_reply": "Use the effective date for this ticket.",
+          "canonical_spec": "What was the effective date of the rate correction to 144 cents?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 1,
+            "node_id": 1,
+            "parent_node_id": 0
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2b_probe_on_join_followup"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"meter_price_cards\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": {
+                    "clarify_answer": "Use the effective date for this ticket."
+                  }
+                }
+              },
+              "harvest_role": {
+                "harvest": "R6_ask_ambiguous_candidates"
+              },
+              "mode": "Ask",
+              "payload": "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: price_from = \"2026-10-30\"."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "ask_grounding": {
+              "accepted_questions": [
+                "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+              ],
+              "facts": [],
+              "known_conflict": {
+                "accepted_questions": [
+                  "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+                ],
+                "canonical_role": 0,
+                "columns": [
+                  "price_from",
+                  "entered_on"
+                ],
+                "interpretation_sql": [
+                  "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;",
+                  "SELECT entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+                ],
+                "role_labels": [
+                  "effective date",
+                  "entry date"
+                ],
+                "table": "meter_price_cards"
+              },
+              "otherwise_reply": "Which dates on that correction do you want me to distinguish?",
+              "question_topics": [],
+              "required_reads": [
+                "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+              ]
+            },
+            "beat": "complication",
+            "clarification_question": "For the rate correction to 144 cents, do you need the effective date or the entry date?",
+            "evidence_sql": [
+              "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            ],
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "complication"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "What was the date of the rate correction to 144 cents?"
+        },
+        {
+          "ask_reply": null,
+          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 2,
+            "node_id": 2,
+            "parent_node_id": 1
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "resolution",
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "resolution"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+        }
+      ],
+      "schema_archetype": "niche_software_ops",
+      "tree_id": "held_out_eval_bitemporal_billing_d70a41be738a2df0_1",
+      "world": {
+        "operational": {
+          "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
+          "purpose": {
+            "control": "flagged_spec_defect"
+          },
+          "seed": 15495269754159640048,
+          "state": {
+            "disturbances": {
+              "join_fanout": true,
+              "linked_history": false,
+              "nullable_facet": true,
+              "three_valued_null_exclusion": true
+            },
+            "operational_rows": 573,
+            "projection": {
+              "billing": {
+                "retained_history": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "act": "main_game",
+      "branch_factor": 1,
+      "channel": "human_colleague",
+      "episode_index": 2,
+      "max_depth": 3,
+      "nodes": [
+        {
+          "ask_reply": "Use the service date and the amounts actually invoiced.",
+          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 0,
+            "node_id": 0,
+            "parent_node_id": null
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices",
+                "usage_invoice_postings"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Limebank Cloud Services"
+              },
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R1_probe_catalog_initial"
+              },
+              "mode": "Probe",
+              "payload": "SHOW TABLES;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2a_probe_after_catalog"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"hosting_subscribers\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoice_postings\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoices\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "opening",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET meter_blocks=7,invoiced_cents=7*162 WHERE invoice_key=2640048000+569+3;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2640048000+569+4;"
+              },
+              {
+                "kind": "join_fanout",
+                "sql": "INSERT INTO usage_invoices SELECT 2640048000+569+9,subscriber_key,usage_day,billed_on,meter_blocks,invoiced_cents FROM usage_invoices WHERE invoice_key=2640048000+569+1;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+5 WHERE invoice_key=2640048000+569+1;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "opening"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": false,
+                "probed_tables": []
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+        },
+        {
+          "ask_reply": "Use the effective date for this ticket.",
+          "canonical_spec": "What was the effective date of the rate correction to 144 cents?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 1,
+            "node_id": 1,
+            "parent_node_id": 0
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2b_probe_on_join_followup"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"meter_price_cards\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": {
+                    "clarify_answer": "Use the effective date for this ticket."
+                  }
+                }
+              },
+              "harvest_role": {
+                "harvest": "R6_ask_ambiguous_candidates"
+              },
+              "mode": "Ask",
+              "payload": "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: price_from = \"2026-10-30\"."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "ask_grounding": {
+              "accepted_questions": [
+                "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+              ],
+              "facts": [],
+              "known_conflict": {
+                "accepted_questions": [
+                  "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+                ],
+                "canonical_role": 0,
+                "columns": [
+                  "price_from",
+                  "entered_on"
+                ],
+                "interpretation_sql": [
+                  "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;",
+                  "SELECT entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+                ],
+                "role_labels": [
+                  "effective date",
+                  "entry date"
+                ],
+                "table": "meter_price_cards"
+              },
+              "otherwise_reply": "Which dates on that correction do you want me to distinguish?",
+              "question_topics": [],
+              "required_reads": [
+                "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+              ]
+            },
+            "beat": "complication",
+            "clarification_question": "For the rate correction to 144 cents, do you need the effective date or the entry date?",
+            "evidence_sql": [
+              "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            ],
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "complication"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "What was the effective date of the rate correction to 144 cents?"
+        },
+        {
+          "ask_reply": null,
+          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 2,
+            "node_id": 2,
+            "parent_node_id": 1
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "resolution",
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "resolution"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+        }
+      ],
+      "schema_archetype": "niche_software_ops",
+      "tree_id": "held_out_eval_bitemporal_billing_d70a41be738a2df0_2",
+      "world": {
+        "operational": {
+          "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
+          "purpose": {
+            "control": "redundant_ask"
+          },
+          "seed": 15495269754159640048,
+          "state": {
+            "disturbances": {
+              "join_fanout": true,
+              "linked_history": false,
+              "nullable_facet": true,
+              "three_valued_null_exclusion": true
+            },
+            "operational_rows": 573,
+            "projection": {
+              "billing": {
+                "retained_history": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "act": "main_game",
+      "branch_factor": 1,
+      "channel": "human_colleague",
+      "episode_index": 3,
+      "max_depth": 3,
+      "nodes": [
+        {
+          "ask_reply": "Use the service date and the amounts actually invoiced.",
+          "canonical_spec": "How many meter blocks did Limebank Cloud Services use on Saturday, October 31, and what was the total charge in cents? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 0,
+            "node_id": 0,
+            "parent_node_id": null
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));",
+              "required_tables": [
+                "hosting_subscribers",
+                "usage_invoices",
+                "usage_invoice_postings"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "text": "Limebank Cloud Services"
+              },
+              {
+                "signed_number": "31"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R1_probe_catalog_initial"
+              },
+              "mode": "Probe",
+              "payload": "SHOW TABLES;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2a_probe_after_catalog"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"hosting_subscribers\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoice_postings\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2c_probe_second_table_cold_join"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"usage_invoices\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT SUM(usage_invoices.meter_blocks),SUM(usage_invoices.invoiced_cents) FROM usage_invoices JOIN hosting_subscribers ON hosting_subscribers.subscriber_key=usage_invoices.subscriber_key WHERE hosting_subscribers.tenant_name='Limebank Cloud Services' AND usage_invoices.usage_day='2026-10-31' AND EXISTS (SELECT 1 FROM usage_invoice_postings WHERE usage_invoice_postings.invoice_key=usage_invoices.invoice_key AND (usage_invoice_postings.posting_exception_reason IS NULL OR usage_invoice_postings.posting_exception_reason<>'void'));"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "opening",
+            "mutants": [
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET meter_blocks=7,invoiced_cents=7*162 WHERE invoice_key=2640048000+569+3;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE usage_invoices SET usage_day='2026-10-31' WHERE invoice_key=2640048000+569+4;"
+              },
+              {
+                "kind": "join_fanout",
+                "sql": "INSERT INTO usage_invoices SELECT 2640048000+569+9,subscriber_key,usage_day,billed_on,meter_blocks,invoiced_cents FROM usage_invoices WHERE invoice_key=2640048000+569+1;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE usage_invoices SET invoiced_cents=invoiced_cents+5 WHERE invoice_key=2640048000+569+1;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "opening"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": false,
+                "probed_tables": []
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "I'm checking Saturday's bill for Limebank Cloud Services. For October 31, what quantity of meter blocks was billed, and how many cents were charged in total? Count each posted statement once. A blank exception reason is valid. Exclude only statements marked void."
+        },
+        {
+          "ask_reply": "Use the effective date for this ticket.",
+          "canonical_spec": "What was the date of the rate correction to 144 cents?",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 1,
+            "node_id": 1,
+            "parent_node_id": 0
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R2b_probe_on_join_followup"
+              },
+              "mode": "Probe",
+              "payload": "DESCRIBE \"meter_price_cards\";"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3a_read_after_pragma"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": {
+                    "clarify_answer": "Use the effective date for this ticket."
+                  }
+                }
+              },
+              "harvest_role": {
+                "harvest": "R6_ask_ambiguous_candidates"
+              },
+              "mode": "Ask",
+              "payload": "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3d_read_second_hop"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: price_from = \"2026-10-30\"."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "ask_grounding": {
+              "accepted_questions": [
+                "For the rate correction to 144 cents, do you need the effective date or the entry date?"
+              ],
+              "facts": [],
+              "otherwise_reply": "Which dates on that correction do you want me to distinguish?",
+              "question_topics": [],
+              "required_reads": [
+                "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+              ]
+            },
+            "beat": "complication",
+            "clarification_question": "For the rate correction to 144 cents, do you need the effective date or the entry date?",
+            "evidence_sql": [
+              "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            ],
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "human_intent_choice"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "complication"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "What was the date of the rate correction to 144 cents?"
+        },
+        {
+          "ask_reply": null,
+          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "coord": {
+            "branch_slot": 0,
+            "depth": 2,
+            "node_id": 2,
+            "parent_node_id": 1
+          },
+          "diagnostic_style": "narrow_columns",
+          "english_opening": null,
+          "flawed_sql_candidates": [],
+          "floor_relics": [],
+          "opening_hint": 0,
+          "operator_policy": "approve",
+          "oracle": {
+            "read_query": {
+              "ordered": false,
+              "reference_sql": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;",
+              "required_tables": [
+                "meter_price_cards"
+              ]
+            }
+          },
+          "prompt_contract": {
+            "required_literals": [
+              {
+                "signed_number": "144"
+              }
+            ],
+            "target_cardinality": "read_projection"
+          },
+          "reference_steps": [
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R3b_read_on_followup_prompt"
+              },
+              "mode": "Read",
+              "payload": "SELECT price_from,entered_on FROM meter_price_cards WHERE cents_per_block=144;"
+            },
+            {
+              "driver_effect": {
+                "execute": {
+                  "ask_reply": null
+                }
+              },
+              "harvest_role": {
+                "harvest": "R4_result_readonly_answer"
+              },
+              "mode": "Result",
+              "payload": "RETURN rows\nSummary: Returned 1 matching records."
+            }
+          ],
+          "scenario": {
+            "arc": "bitemporal_billing",
+            "beat": "resolution",
+            "mutants": [
+              {
+                "kind": "effective_time",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-10-29' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "window_boundary",
+                "sql": "UPDATE meter_price_cards SET entered_on='2026-11-03' WHERE cents_per_block=144;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET price_from='2026-11-05' WHERE cents_per_block=162;"
+              },
+              {
+                "kind": "missing_filter",
+                "sql": "UPDATE meter_price_cards SET cents_per_block=143 WHERE cents_per_block=144;"
+              }
+            ],
+            "read_obligation": "exact_relation",
+            "resolution": "db_settled"
+          },
+          "session": {
+            "access_mode": "read_write",
+            "actor": {
+              "actor_traits": [],
+              "language": "English",
+              "persona": "direct_engineer",
+              "schema_visibility": "blind_domain_concepts"
+            },
+            "channel": "human_colleague"
+          },
+          "stance": "analytical_read",
+          "task_kind": {
+            "operational": {
+              "action": "query",
+              "arc": "bitemporal_billing",
+              "beat": "resolution"
+            }
+          },
+          "transition": {
+            "entering": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            },
+            "exiting": {
+              "committed_dml_history": [],
+              "memory": {
+                "catalog_discovered": true,
+                "probed_tables": [
+                  "hosting_subscribers",
+                  "meter_price_cards",
+                  "usage_invoice_postings",
+                  "usage_invoices"
+                ]
+              }
+            }
+          },
+          "turn_hazards": [],
+          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+        }
+      ],
+      "schema_archetype": "niche_software_ops",
+      "tree_id": "held_out_eval_bitemporal_billing_d70a41be738a2df0_3",
+      "world": {
+        "operational": {
+          "partition": "held_out_eval",
+          "public_labels": "business_names_v1",
+          "purpose": {
+            "control": "human_intent_choice"
+          },
+          "seed": 15495269754159640048,
+          "state": {
+            "disturbances": {
+              "join_fanout": true,
+              "linked_history": false,
+              "nullable_facet": true,
+              "three_valued_null_exclusion": true
+            },
+            "operational_rows": 573,
+            "projection": {
+              "billing": {
+                "retained_history": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
