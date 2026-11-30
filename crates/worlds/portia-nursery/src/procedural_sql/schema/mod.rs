@@ -19,7 +19,7 @@ use crate::roguelite_lattice::IdentifierSwarm;
 use super::lexicon::{self, domain_pack, mix64};
 
 mod build;
-pub use build::sampling::{arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
+pub use build::sampling::{arb_nursery_act, arb_schema_archetype, arb_xhard_flavor, arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
 pub(crate) mod causal;
 mod catalog;
 mod ddl;

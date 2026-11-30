@@ -43,9 +43,9 @@ pub use prompts::{
 pub use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
 pub use tasks::{ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard,
     SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, UserActorProfile};
-pub use tree::{arb_nursery_act, arb_schema_archetype, arb_xhard_flavor, EvalDifficultyTier,
+pub use tree::{EvalDifficultyTier,
     NurseryAct, SchemaArchetype, XHardFlavor};
-pub use schema::{arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
+pub use schema::{arb_nursery_act, arb_schema_archetype, arb_xhard_flavor, arb_world_spec_for_act, arb_world_spec_for_band, stratified_world_spec, stratified_world_spec_for_band, world_spec_for_act};
 pub use schema::{
     qi, sql_ident, sql_str, AuditTrailSchema, ChildTableSchema, DistractorTableSchema,
     JunctionLink, JunctionSchema, MidLedgerId, MidStatus, NullableRealColumns, PkStorageKind,

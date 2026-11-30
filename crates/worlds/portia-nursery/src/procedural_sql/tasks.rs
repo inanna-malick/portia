@@ -573,38 +573,4 @@ impl BranchTaskKind {
     pub const fn is_chitchat(&self) -> bool {
         matches!(self, Self::ClarifyAsk(ClarifyAskKind::Chitchat))
     }
-
-    /// True when the task prompt states an explicit single target primary key (enabling
-    /// single-key curveballs such as `FriendlyNotFoundCheck` and `OffByOneIdRumor`).
-    #[must_use]
-    pub fn has_explicit_single_target_key(&self, world: &ProceduralSqlWorld) -> bool {
-        match self {
-            Self::Operational { .. } => false,
-            Self::ReadSelect(ReadSelectShape::Point)
-            | Self::ConstraintOrMissingAbstain(_)
-            | Self::SqlErrorSelfRepair(_)
-            | Self::WarmFollowup(
-                WarmFollowupKind::PostMutationVerifyRead
-                    | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
-            ) => true,
-            Self::CommitDml { op, .. } => match op {
-                DmlOperationKind::SingleKeyUpdate
-                | DmlOperationKind::CompositeTwoKeyUpdate
-                | DmlOperationKind::SoftArchive
-                | DmlOperationKind::InsertJunctionLink
-                | DmlOperationKind::UnlinkDeprecatedMapping => true,
-                DmlOperationKind::UnreferencedDelete => world.star_schema().is_none(),
-                DmlOperationKind::Insert
-                | DmlOperationKind::UniqueHandleLookupUpdate
-                | DmlOperationKind::NullOffsetBackfillUpdate
-                | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::ParentFkLookupThenChildInsert
-                | DmlOperationKind::ReconcileDriftedParentFromChild
-                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                | DmlOperationKind::ReconcileSummaryDrift
-                | DmlOperationKind::UpdateActiveGroup => false,
-            },
-            Self::ReadSelect(_) | Self::ClarifyAsk(_) | Self::WarmFollowup(_) => false,
-        }
-    }
 }

@@ -255,7 +255,8 @@ impl SqlPromptLexemeScanner {
         QuotedSpans::scan(sql, false).outside
     }
 
-    pub(crate) fn sql_text_literals(sql: &str) -> impl Iterator<Item = String> {
+    #[cfg(test)]
+    fn sql_text_literals(sql: &str) -> impl Iterator<Item = String> {
         QuotedSpans::scan(sql, false).values.into_iter()
             .filter_map(|(quote, value)| (quote == '\'').then_some(value))
     }

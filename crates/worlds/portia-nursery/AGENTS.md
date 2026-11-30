@@ -1,6 +1,6 @@
 # `portia-nursery` — Agent Map (`crates/worlds/portia-nursery/AGENTS.md`)
 
-`portia-nursery` generates partitioned procedural SQL worlds (`CalibrationTrain ⊥ HeldOutEval`), 3-Act Roguelite branching scenario trees, `PromptContract` disclosure invariants and shadow-SQLite postcondition oracles. Category worlds are re-exported from `portia-worlds-extra`.
+`portia-nursery` generates partitioned operational SQLite stories, tracks the evidence required for each decision, and grades recorded trajectories. Category worlds are re-exported from `portia-worlds-extra`.
 
 ---
 
@@ -24,7 +24,7 @@ The `schema/causal/domains/` modules define partition-specific physical relation
 
 Carrier shift and receiving-ledger histories lower in `schema/causal/tracers/`; `certificate.rs` recomputes coverage or stock-conservation bounds against SQLite and compares serialized database images for both endpoint histories. Their three-turn tasks, read obligations, operator replies, and mutations live in `tasks/causal/tracers/`.
 
-All SQL world generation, counterfactual calibration (`--oracle-capture-out`), multi-turn `O(b^d)` scenario-tree evaluation (`portia-lab nursery`), `IdentifierSwarm` haystack scaling, `OpaqueGibberish` schemas, and shadow-SQLite grading live in `src/procedural_sql/`. For category generators, see [portia-worlds-extra](../portia-worlds-extra/AGENTS.md). Do not duplicate SQL schema generators or partition enums.
+SQL scenario sampling, calibration and shadow-database grading live in `src/procedural_sql/`. The same tree is consumed by bank export, live evaluation and compiler capture. Category generation lives in [portia-worlds-extra](../portia-worlds-extra/AGENTS.md).
 
 ---
 
@@ -41,7 +41,7 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
   - `prompt_contract.rs`: `PromptContract`, `TargetCardinality`, `RequiredIdent`, `SqlLiteralToken`, `ColleagueInterruptSpec`, and script-aware `SqlPromptLexemeScanner`.
   - `lexicon/` (`mod.rs`, `train_domains.rs`, `eval_domains.rs`, `columns.rs`): `64` singular-noun `DomainRoots` packs (`26` `CalibrationTrain` $\perp$ `38` `HeldOutEval`), natural `_id | _key | _no` suffix sampling, typed seeded facets (`TEXT`/`REAL`/`INTEGER`), SQLite keyword packs, and `opaque_gibberish_ident`.
   - `schema/` (`mod.rs`, `build.rs`, `spec.rs`, `catalog.rs`, `ddl.rs`, `seed.rs`, `inventory.rs`): `ProceduralWorldSpec`, `PrimaryEntityId` / `MidLedgerId` / `MidStatus`, domain-authentic `WorldCatalog` (`SummaryView`, `ManyToManyJunction`, `SoftDeleteAndAuditTrail`), pairwise-distinct cluster `domain_groups`, unified `slot_ord` PKs (`5`-digit in-band `missing_key`, lowercase hex `SwarmUuidSlug` vs uppercase display handles), and multi-row set seeding.
-  - `tasks.rs` & `tasks/state.rs`: `EpistemicRuleTag` (`R0..R10`), `BranchTaskKind` + `min_act()` curriculum gates (`SingleKeyUpdate` direct-PK $\perp$ `UniqueHandleLookupUpdate` indirect handle->PK; `ReadOnly` sessions gate write-only abstain traps so only `ReadOnlySessionMutation` `R7c` is inhabited), `NodeOracleSpec`, `VetoedDeleteSpec`, `FocusedPrimaryRecord`, SQLite-backed `NodeWorldState`, and single-open `inhabited_tasks_for_room`.
+  - `tasks.rs` retains `BranchTaskKind` and the historical task tags needed to decode stored episode reports. Operational nodes declare their story, beat and action.
   - `tasks/state.rs` owns reference steps, discovery sequencing, session memory and recorded SQL oracles. `tasks/session.rs` and `tasks/modifiers.rs` carry the session and historical modifier metadata used by replay and reporting.
   - `schema/build/sampling.rs` samples classic SQLite fixture layouts for catalog and storage checks. Archived banks retain their serialized nodes, SQL and evidence. New rooms are authored by the operational domains.
   - `tree/calibration/operational.rs` derives training-only rule exercises from the operational database: real constraint and arithmetic errors, empty targets, linked records, operator veto/revision, warm discovery, and displayed choices.
@@ -54,9 +54,9 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
 
 ## Key Invariants & Verification
 
-Twins preserve the source `task_kind` verbatim after greeting replacement, including localized revision metadata. Use `operator_policy` and `reference_steps` for executable feedback: on IPC twins these carry the English revision directive.
+Channel twins preserve the saved story, evidence SQL, bounds, branch coordinates and approval decision. Public prompts, clarification dialogue and revision notes use the target channel and language. Historical classic trees remain available for inspection and replay.
 
-Only `SingleEntity` and `ParentChildOneToMany` can have `Easy` rooms. Other topologies start at `Medium`. On non-decoy `MainGame` floors, composite join mismatch, null backfill/delete, and deprecated mapping unlink are `Hard`; `XHard` acts and deprecated decoy columns override every task to `XHard`. The tier coverage test counts the seeded 220-node portfolio as drawn, without rerolling or dropping rooms.
+Operational difficulty labels follow story beats. Archived classic rooms retain the difficulty rules attached to their saved task kinds and schemas.
 
 1. Extend the domain in `schema/causal` and `tasks/causal`, materialize its reference in `tree/operational.rs`, and check the grounded result with the live driver and oracle.
 2. **Strict Lexicon & Blind-Schema Disjointness:** `CalibrationTrain ⊥ HeldOutEval ⊥ examples/*.sqlite` maintain `{}` identifier/slug intersection. Under `BlindDomainConcepts`, neither `user_prompt` nor `Ask`/`Abstain`/`Result` reference payloads may disclose physical schema identifiers.
