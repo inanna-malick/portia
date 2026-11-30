@@ -3,6 +3,76 @@ use super::projections::Projection;
 use super::{integer, SqlScalar, TypedRelation};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A count and a comparison of that same count are two different typed claims even
+/// when a unique business key makes their returned values coincide in every world.
+#[derive(Clone, Copy)]
+pub(super) struct CountDecision {
+    count: usize,
+    decision: usize,
+}
+
+impl CountDecision {
+    pub(super) fn parse(sql: &str) -> Option<Self> {
+        use sqlparser::ast::{
+            BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem,
+            SetExpr, Statement, Value,
+        };
+        use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+        let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+        let [Statement::Query(q)] = statements.as_slice() else {
+            return None;
+        };
+        let SetExpr::Select(s) = q.body.as_ref() else {
+            return None;
+        };
+        let [a, b] = s.projection.as_slice() else {
+            return None;
+        };
+        fn item_expr(i: &SelectItem) -> Option<&Expr> {
+            match i {
+                SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
+                    Some(expr)
+                }
+                _ => None,
+            }
+        }
+        for (count, decision, tally, answer) in [
+            (0, 1, item_expr(a)?, item_expr(b)?),
+            (1, 0, item_expr(b)?, item_expr(a)?),
+        ] {
+            let Expr::Function(f) = tally else { continue };
+            if !f.name.to_string().eq_ignore_ascii_case("count")
+                || f.over.is_some()
+                || f.filter.is_some()
+                || !matches!(&f.args,FunctionArguments::List(args) if args.duplicate_treatment.is_none() && args.clauses.is_empty() && matches!(args.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]))
+            {
+                continue;
+            }
+            let answer = match answer {
+                Expr::Cast { expr, .. } | Expr::Nested(expr) => expr,
+                other => other,
+            };
+            let Expr::BinaryOp { left, op, right } = answer else {
+                continue;
+            };
+            if matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+            ) && [(left, right), (right, left)].iter().any(|(expr, n)| {
+                expr.as_ref() == tally && matches!(n.as_ref(), Expr::Value(Value::Number(_, _)))
+            }) {
+                return Some(Self { count, decision });
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EventProof {
     empty: bool,
@@ -19,10 +89,21 @@ impl EventProof {
         selected: &TypedRelation,
         events: &TypedRelation,
         fields: Option<&[String]>,
+        pair: Option<CountDecision>,
     ) -> BTreeSet<Projection> {
         let count = events.rows.len();
         self.empty |= count == 0;
         self.nonempty |= count > 0;
+        if let Some(pair) = pair {
+            let matches = matches!(selected.rows.as_slice(), [row] if row.len() == 2
+                && integer(&row[pair.count]).and_then(|n| usize::try_from(n).ok()) == Some(count)
+                && integer(&row[pair.decision]) == Some(i64::from(count > 0)));
+            return if matches {
+                BTreeSet::from([Projection::EventCountDecision])
+            } else {
+                BTreeSet::new()
+            };
+        }
         let mut paths = BTreeSet::new();
         if let [row] = selected.rows.as_slice() {
             for (i, cell) in row.iter().enumerate() {
