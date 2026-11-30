@@ -19,9 +19,8 @@ pub(in crate::nursery_cmd) use self::lineage::{
     synthesize_checkpoint_lineage_with_style, ExecutedNodeOutcome, LiveRoomRunOutcome,
     NodeParentFrontier,
 };
-pub(in crate::nursery_cmd::scenario_tree) use self::lineage::{
-    observed_action, warm_driver_for_node,
-};
+pub(in crate::nursery_cmd) use self::lineage::observed_action;
+pub(in crate::nursery_cmd::scenario_tree) use self::lineage::warm_driver_for_node;
 
 use self::lineage::{
     derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,

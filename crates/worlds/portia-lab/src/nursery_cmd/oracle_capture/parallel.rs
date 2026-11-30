@@ -182,8 +182,7 @@ where
 {
     let effective_episodes = config
         .load_bank_trees
-        .as_ref()
-        .map_or(config.episodes, Vec::len);
+        .as_deref().map(super::calibration_world_count).transpose()?.unwrap_or(config.episodes);
     if effective_episodes == 0 || effective_episodes > super::MAX_ORACLE_TRAIN_EPISODES {
         anyhow::bail!(
             "--oracle-capture-out requires --episodes in 1..={} (got {})",
@@ -218,7 +217,7 @@ where
 
     let cfg_snapshot = config.clone();
     let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
-        units.into_iter().enumerate().collect();
+        units.iter().cloned().enumerate().collect();
 
     let (setup, ordered_shards, mut replay_worker) = run_on_lab_runtime(async move {
         let workers = prewarm_workers(worker_count, spawn_worker_slot)
@@ -262,6 +261,7 @@ where
         combined,
         &setup,
         config,
+        &units,
         train_episodes_harvested,
         branch_nodes_harvested,
         output_path,

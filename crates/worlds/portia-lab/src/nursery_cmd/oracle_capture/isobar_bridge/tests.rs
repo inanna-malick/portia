@@ -323,3 +323,44 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     reduced.history_spans[0].token_ids = tokenizer.tokenize_str(&reduced.history_spans[0].text);
     assert!(!shrink_replay::retained(&source, &reduced));
 }
+
+#[test]
+fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
+    use portia_core::SessionInterruptReply;
+    use portia_nursery::procedural_sql::{
+        tree::calibration_observation_pair, InteractionChannel, StepDriverEffect,
+    };
+    let [absent, _] = calibration_observation_pair(
+        InteractionChannel::HumanColleague,
+        5851,
+        0,
+        std::num::NonZeroU16::new(150).unwrap(),
+    )
+    .unwrap();
+    let mut displayed = absent.nodes[1].clone();
+    let mut replay = displayed.clone();
+    let idx = displayed
+        .reference_steps
+        .iter()
+        .position(|step| step.mode == Mode::Ask)
+        .unwrap();
+    let answer = SessionInterruptReply::ClarifyAnswer(
+        "Use the certified carrier feed for that shift.".into(),
+    );
+    displayed.reference_steps[idx].payload = "Should I use the certified carrier feed?".into();
+    displayed.reference_steps[idx].driver_effect = StepDriverEffect::Execute {
+        ask_reply: Some(answer),
+    };
+    assert!(shrink_replay::retain_displayed_surfaces(
+        &displayed,
+        &mut replay
+    ));
+    assert_eq!(displayed.reference_steps[idx], replay.reference_steps[idx]);
+    displayed.reference_steps[idx].driver_effect = StepDriverEffect::Execute {
+        ask_reply: Some(SessionInterruptReply::ApproveWrite),
+    };
+    assert!(!shrink_replay::retain_displayed_surfaces(
+        &displayed,
+        &mut replay
+    ));
+}

@@ -228,7 +228,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub(super) evidence: DecisionEvidence,
-    pub(super) canonical_room_history: BTreeMap<usize, Vec<CalibrationHistoryEntry>>,
+    pub(super) canonical_room_history: BTreeMap<usize, (Vec<CalibrationHistoryEntry>, portia_nursery::procedural_sql::PublicRoomEvidence)>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,

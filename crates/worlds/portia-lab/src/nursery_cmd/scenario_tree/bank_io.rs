@@ -263,14 +263,10 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
         !bank.trees.is_empty(),
         "NurseryScenarioBankJson must contain at least one ScenarioBranchTree"
     );
-    if bank.partition == WorldPartition::CalibrationTrain
-        && bank.trees.len() > MAX_ORACLE_TRAIN_EPISODES
-    {
-        bail!(
-            "CalibrationTrain bank has {} trees (max allowed is {})",
-            bank.trees.len(),
-            MAX_ORACLE_TRAIN_EPISODES
-        );
+    if bank.partition == WorldPartition::CalibrationTrain {
+        let n = crate::nursery_cmd::oracle_capture::calibration_world_count(&bank.trees)?;
+        ensure!(n <= MAX_ORACLE_TRAIN_EPISODES,
+            "CalibrationTrain bank has {n} independent worlds (max allowed is {MAX_ORACLE_TRAIN_EPISODES})");
     }
 
     bank.inventory()?;
