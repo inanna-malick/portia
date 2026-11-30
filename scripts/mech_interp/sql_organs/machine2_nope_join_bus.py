@@ -1,6 +1,7 @@
 """Machine 2: the factored NoPE relational JOIN bus and OV copy-head opener."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from string import ascii_lowercase, ascii_uppercase
@@ -169,66 +170,116 @@ class ReadRows:
     worlds: set[int]
     join_reads: int
     single_reads: int
+    groups: list[dict]
 
 
-def _read_rows(model, manifest, layer, tapes, *, full_select, match_columns):
-    # Preserve one authentic context per physical world and query kind. Order by length
-    # to bound replay cost; duplicate visits to the same tree cannot upweight a world.
+def _select_read_tapes(tapes, *, full_select, match_columns):
+    """Retain a witnessed context for every observed world, entry condition and query kind."""
     selected = {}
+    counts = Counter()
     for tape in sorted(tapes, key=lambda t: (len(t.ids), t.fixture)):
         if tape.decision['expected_mode'] != 'Read':
             continue
-        if all((tape.world_id, is_join) in selected for is_join in (True, False)):
-            continue
+        entry = tape.decision['entry']
+        if entry not in ('cold', 'warm'):
+            raise ValueError(f'{tape.fixture}: unrecognized relational entry {entry!r}')
         cursors = _read_cursors(tape, match_columns=match_columns)
+        group = (tape.world_id, entry, bool(tape.decision['tape']['sql']['join']))
+        counts[group] += 1
         if cursors is None:
             continue
         start = cursors.select if full_select else cursors.join
-        if match_columns and start is not None and not any(start <= cursor < cursors.end for _, cursor, _ in cursors.column_edges):
-            continue
-        selected.setdefault((tape.world_id, cursors.join is not None), (tape, cursors))
-    results = []
+        eligible_edges = sum(start is not None and start <= cursor < cursors.end
+                             for _, cursor, _ in cursors.column_edges)
+        # Also preserve authentic controls without uniquely bound edges (e.g. COUNT(*)).
+        # When the group has a productive column occurrence, prefer its shortest real tape.
+        if group not in selected or (eligible_edges and not selected[group][2]):
+            selected[group] = (tape, cursors, eligible_edges)
+    missing = counts.keys() - selected.keys()
+    if missing:
+        raise ValueError(f"physical READ groups lack disclosed DDL/SELECT support (world, entry, join): {sorted(missing)}")
+    return [(group, tape, cursors, counts[group])
+            for group, (tape, cursors, _) in sorted(selected.items())]
+
+
+def _replay_read_rows(model, manifest, layer, selected, *, full_select):
+    ddl, ddl_off, query, query_off, edges = [], [], [], [], []
+    identifier_ids, select_ids, worlds, groups = set(), set(), set(), []
+    join_reads = single_reads = 0
     captured = []
-    layer_mlp = _get_layers(model)[layer].mlp
-    with CartridgeBankMounter(model, manifest) as mounter, layer_mlp.register_forward_pre_hook(
+    with CartridgeBankMounter(model, manifest) as mounter, _get_layers(model)[layer].mlp.register_forward_pre_hook(
             lambda _, inp: captured.append(inp[0][0].detach().float().cpu())):
-        for parity in (0, 1):
-            ddl, ddl_off, query, query_off, edges = [], [], [], [], []
-            identifier_ids, select_ids, worlds = set(), set(), set()
-            join_reads = single_reads = 0
-            for (world, is_join), (tape, cur) in sorted(selected.items()):
-                if world % 2 != parity:
-                    continue
-                captured.clear()
-                replay_tape(model, mounter, manifest, tape)
-                x = torch.cat(captured)
-                if len(x) != len(tape.ids):
-                    raise ValueError(f"{tape.fixture}: READ activations and captured token IDs differ in length")
-                ddl.append(x[list(cur.ddl_tokens)])
-                identifier_ids.update(tape.ids[pos] for pos in cur.ddl_tokens)
-                select_ids.add(tape.ids[cur.select])
-                marked = set(cur.ddl_tokens)
-                off = [pos for span in tape.spans[:cur.payload_span] if span.bank == 'Prefill:ToolObs'
-                       for pos in range(span.start, span.stop) if pos not in marked]
-                if off:
-                    ddl_off.append(x[off])
-                span = tape.spans[cur.payload_span]
-                start = cur.select if full_select else cur.join
-                if start is None:
-                    query_off.append(x[span.start:span.stop].clone())
-                else:
-                    query.append(x[start:cur.end].clone())
-                    query_off.append(torch.cat((x[span.start:start], x[cur.end:span.stop])))
-                    edges.extend((x[src].clone(), x[dest].clone(), x[list(decoys)])
-                                 for src, dest, decoys in cur.column_edges if start <= dest < cur.end)
-                worlds.add(world)
-                join_reads += int(is_join)
-                single_reads += int(not is_join)
-            if not (join_reads and single_reads and ddl_off and query_off):
-                raise ValueError(f"split {parity} lacks operational JOIN, single-table or off-cursor support")
-            results.append(ReadRows(torch.cat(ddl), torch.cat(ddl_off), torch.cat(query), torch.cat(query_off),
-                                    edges, identifier_ids, select_ids, worlds, join_reads, single_reads))
-    return tuple(results)
+        for (world, entry, is_join), tape, cur, candidate_count in selected:
+            captured.clear()
+            replay_tape(model, mounter, manifest, tape)
+            x = torch.cat(captured)
+            if len(x) != len(tape.ids):
+                raise ValueError(f"{tape.fixture}: READ activations and captured token IDs differ in length")
+            ddl.append(x[list(cur.ddl_tokens)])
+            identifier_ids.update(tape.ids[pos] for pos in cur.ddl_tokens)
+            select_ids.add(tape.ids[cur.select])
+            marked = set(cur.ddl_tokens)
+            off = [pos for span in tape.spans[:cur.payload_span] if span.bank == 'Prefill:ToolObs'
+                   for pos in range(span.start, span.stop) if pos not in marked]
+            ddl_off.append(x[off])
+            span = tape.spans[cur.payload_span]
+            start = cur.select if full_select else cur.join
+            if start is None:
+                query.append(x[:0].clone())
+                query_off.append(x[span.start:span.stop].clone())
+            else:
+                query.append(x[start:cur.end].clone())
+                query_off.append(torch.cat((x[span.start:start], x[cur.end:span.stop])))
+                edges.extend((x[src].clone(), x[dest].clone(), x[list(decoys)])
+                             for src, dest, decoys in cur.column_edges if start <= dest < cur.end)
+            groups.append(dict(world=world, entry=entry, query_kind='join' if is_join else 'single',
+                               fixture=tape.fixture, available_decisions=candidate_count,
+                               ddl=len(ddl[-1]), ddl_off=len(off), query=len(query[-1]), query_off=len(query_off[-1])))
+            worlds.add(world)
+            join_reads += int(is_join)
+            single_reads += int(not is_join)
+    expected = {(entry, kind) for entry in ('cold', 'warm') for kind in ('join', 'single')}
+    supported = {(group['entry'], group['query_kind']) for group in groups if group['ddl_off'] and group['query_off']}
+    if missing := expected - supported:
+        raise ValueError(f"relational split lacks operational cold/warm READ and off-cursor support: {sorted(missing)}")
+    return ReadRows(torch.cat(ddl), torch.cat(ddl_off), torch.cat(query), torch.cat(query_off),
+                    edges, identifier_ids, select_ids, worlds, join_reads, single_reads, groups)
+
+
+def _read_rows(model, manifest, layer, tapes, *, full_select, match_columns):
+    sources = _select_read_tapes(tapes, full_select=full_select, match_columns=match_columns)
+    return tuple(_replay_read_rows(model, manifest, layer, [row for row in sources if row[0][0] % 2 == parity],
+                                   full_select=full_select) for parity in (0, 1))
+
+
+def _measure_writes(rows, entries):
+    wg, wu = (torch.cat([torch.as_tensor(e[k], dtype=torch.bfloat16) for e in entries])
+              for k in ('w_gate', 'w_up'))
+    wd = torch.cat([torch.as_tensor(e['w_down'], dtype=torch.bfloat16) for e in entries], dim=1)
+    norms = []
+    for x in rows.split(512):
+        x = x.to(torch.bfloat16)
+        delta = F.linear(F.silu(F.linear(x, wg)) * F.linear(x, wu), wd)
+        norms.append(delta.float().norm(dim=-1))
+    return torch.cat(norms)
+
+
+def _measure_read_contrast(rows, key_entries, query_entries):
+    """Check the emitted bf16 writes on the exact positive and off-cursor positions in each tape."""
+    result = {}
+    for name, on_name, off_name, entries in (('key', 'ddl', 'ddl_off', key_entries),
+                                             ('query', 'query', 'query_off', query_entries)):
+        on = _measure_writes(getattr(rows, on_name), entries)
+        off = _measure_writes(getattr(rows, off_name), entries)
+        on_parts = on.split([group[on_name] for group in rows.groups])
+        off_parts = off.split([group[off_name] for group in rows.groups])
+        result[name] = dict(on=len(on), off=len(off), bf16_min_on_write_l2=float(on.min()),
+                            bf16_max_off_write_l2=float(off.max()), groups=[
+            dict(world=group['world'], entry=group['entry'], query_kind=group['query_kind'],
+                 fixture=group['fixture'], available_decisions=group['available_decisions'], on=len(pos), off=len(neg),
+                 bf16_min_on_write_l2=float(pos.min()) if len(pos) else None, bf16_max_off_write_l2=float(neg.max()))
+            for group, pos, neg in zip(rows.groups, on_parts, off_parts, strict=True)])
+    return result
 
 
 def _fit_rows(tensors, meta, layer, kind):
@@ -398,6 +449,8 @@ def compile_machine2_nope_relational_join_bus(
         "guard_single_reads": guard.single_reads,
         "fit_join_reads": fit.join_reads,
         "guard_join_reads": guard.join_reads,
+        "fit_contrast": _measure_read_contrast(fit, [toolobs_entry], [read_payload_entry]),
+        "guard_contrast": _measure_read_contrast(guard, [toolobs_entry], [read_payload_entry]),
         "off_target_read_act_max": (F.silu(off_target_gate) * (off_target_read @ wu_q)).abs().max().item(),
         "off_target_boundary_grazing_count": _count_grazing(off_target_gate) + _count_grazing(guard.ddl_off @ wg_k),
         "close_and_bg_gate_max": round(float(max((Xn_jq @ wg_q).max().item(), (Xb_all @ wg_q).max().item())), 2),

@@ -1,6 +1,8 @@
 """Offline unit tests for `v6_compiler.compile_v6_cartridge` orchestration helpers."""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,6 +20,7 @@ from mech_interp.v6_compiler import (
     resolve_scale_config,
 )
 from mech_interp.v6_compiler.propagator import _build_model_forward_caller
+from mech_interp.sql_organs import diagnostics_and_rails
 from mech_interp.sql_organs import machine2_nope_join_bus as machine2
 from mech_interp.sql_organs.operational_replay import ReplaySpan, OperationalTape
 from mech_interp.v6_compiler import compile_v6_cartridge as compiler
@@ -39,7 +42,7 @@ def _make_diode_entry(lo: int, d: int, dir_idx: int, amp: float = 0.25) -> dict:
     }
 
 
-def read_tape(world, join):
+def read_tape(world, join, entry="warm"):
     """A UTF-8 READ with independently recorded token boundaries on a real column name."""
     spans, ids = [], []
     def span(bank, role, text, marker=None):
@@ -69,8 +72,8 @@ def read_tape(world, join):
     sql = 'SELECT f."金額" FROM fees AS f' + (' JOIN paid AS p ON p.id=f.id' if join else '') + ';'
     payload = span('ModePayload:Read', 'payload', '<sql>\n' + sql + '\n</sql')
     span('Base', 'close', '><|im_end|>\n')
-    ref = {'expected_mode': 'Read', 'entry': 'warm', 'world_id': world, 'reference_step': 1, 'router_row': 0,
-           'trajectory_id': f"world-{world}/join-{join}", 'tape': {'router': {'span': orient.id, 'token': 5}}}
+    ref = {'expected_mode': 'Read', 'entry': entry, 'world_id': world, 'reference_step': 1, 'router_row': 0,
+           'trajectory_id': f"world-{world}/{entry}/join-{join}", 'tape': {'router': {'span': orient.id, 'token': 5}}}
     def locate(span, name, byte=0):
         start = span.text.encode().index(name.encode(), byte)
         end = start + len(name.encode())
@@ -114,6 +117,62 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         fit, _ = tapes
         self.assertEqual(transport.call_args.args[3], [list(fit.ids[:fit.cursor('router') + 1])])
 
+    def test_v6_cli_vetoes_a_zero_guard_row_and_a_missing_physical_world(self):
+        model_id = 'Qwen/Qwen3.5-9B'
+        tapes = [read_tape(w, False) for w in (0, 1, 3)]
+        for row, tape in enumerate(tapes):
+            tape.decision.update(router_row=row, positive_router_row=row, warranted=True, rule='R3')
+        decisions = [tape.decision for tape in tapes]
+        worlds = [0, 1, 3]
+        obligation = dict(layer=0, obligation_id='R3', bank_name='OrientTrunk', positive_prompt_indices=[0, 1, 2])
+        meta = dict(model_family=model_id, _opened_sidecar_bytes_sha256='example', _opened_capture_bytes_sha256='example',
+                    row_trajectory_ids=worlds, obligations=[obligation], checkpoint_revision='fixture',
+                    sibling_pairs={'records': []}, oracle_decisions=decisions)
+        plan = dict(aux_layer=0, target_layer=0, d_model=4, orient_router={'min_guard_margin': 1.5})
+        slot = dict(_make_diode_entry(16, 4, 0), obligation_id='R3')
+        manifest = dict(base_intermediate_size=16, banks={'OrientTrunk': {'0': [slot]}})
+        model = nn.Module()
+        model.layers = [SimpleNamespace(mlp=nn.Identity())]
+        ablation = SimpleNamespace(pruned_manifest=manifest, baseline_columns=2, pruned_columns=2,
+                                   baseline_min_q05_margin=2., pruned_min_q05_margin=2.,
+                                   baseline_max_bleed_l2=0., pruned_max_bleed_l2=0.)
+        transport = SimpleNamespace(singular_gains=[], identity_cos_by_carrier=[], max_forb_leak=0.)
+        metric = dict(gqa_layer=1, rank_r=2, mean_matched_vs_decoy_margin_before=0., mean_matched_vs_decoy_margin_after=1.)
+        observed = dict(pairs=0, mean_candidate=None, mean_upstream=None)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            (root/'plan_v6_9b.json').write_text(json.dumps(plan))
+            args = ['compile-v6', '--tag', '9b', '--model', model_id, '--captures', 'case.json',
+                    '--plan-source', 'embedded', '--out-root', tmp, '--skip-static-fusion']
+            stack.enter_context(patch('sys.argv', args))
+            stack.enter_context(patch('transformers.utils.cached_file', return_value='fixture/config.json'))
+            stack.enter_context(patch.object(diagnostics_and_rails, 'CartridgeBankMounter'))
+            stack.enter_context(patch.object(diagnostics_and_rails, 'replay_tape',
+                                            side_effect=lambda *a, **kw: model.layers[0].mlp(torch.zeros(1, 1, 4))))
+            verify = stack.enter_context(patch.object(compiler, 'verify_published_router', wraps=compiler.verify_published_router))
+            for name, value in dict(load_capture_bundle=(meta, {}), freeze_plan=plan, load_qwen_for_mech_interp=(model, None, ''),
+                    result_contract={}, result_rows={}, calibration_audit=({}, {}), load_operational_tapes=tapes[:2],
+                    _extract_top_vocab_basis=torch.empty(0, 4), fit_laminar_transport_basis=transport,
+                    compile_fisher_cartridge_from_captures=dict(manifest=manifest, guard_inputs={}, diagnostics={}, coaxial_l15_metrics={}),
+                    evaluate_and_prune_organ_slices=ablation, harvest_and_compile_full_select_relational_bridge=('0', [], [], metric, None),
+                    compile_machine1_cgs2_and_cardinality_organ=('0', [], [], [], dict(mem_heads=[])),
+                    _sync_manifest_guard_header={}, recapture_machine1_grazing={}, _guard_binding_receipt=dict(by_entry={'cold':observed, 'warm':observed}),
+                    compute_ribbon_crossfire_and_tail_margins={}, v5_silence={}, v5_shadow={}, render_v5_card=None,
+                    assess_rails=dict(status='passed', failures=[])).items():
+                stack.enter_context(patch.object(compiler, name, return_value=value))
+            with self.assertRaisesRegex(RuntimeError, 'Gate-1 failed'):
+                compiler.main()
+            self.assertIs(verify.call_args.kwargs['row_worlds'], worlds)
+            self.assertIs(verify.call_args.kwargs['decisions'], decisions)
+            self.assertEqual(verify.call_args.args[-1], (tapes[1],))
+            gate = root/'gate1_v6_9b'
+            report = json.loads((gate/'xray_summary.json').read_text())['rails']['deployed_held_out_router']
+            self.assertEqual(report['status'], 'failed')
+            self.assertEqual(report['coverage']['R3']['missing_physical_rows'], [2])
+            self.assertEqual(report['rules']['R3']['bf16_all_columns_gate_min'], 0.)
+            self.assertTrue((gate/'s2_held_out_column_binding.png').is_file())
+            self.assertFalse((root/'cartridges_v6').exists())
+
     def test_relational_rows_follow_bound_identifiers_and_recorded_banks(self):
         import types
         width = 4
@@ -137,13 +196,17 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             return SimpleNamespace(past_key_values=start + input_ids.numel())
         model.forward = forward
         manifest = {'banks': {'Prefill:ToolObs': {}, 'ModePayload:Read': {}}}
-        tapes = [read_tape(world, join) for world in (0, 1, 2, 3) for join in (False, True)]
+        tapes = [read_tape(world, join, entry) for world in (0, 1, 2, 3)
+                 for entry in ('cold', 'warm') for join in (False, True)]
         with patch.object(machine2, 'CartridgeBankMounter', Mounter), torch.no_grad():
             fit, guard = machine2._read_rows(model, manifest, 0, tapes, full_select=True, match_columns=True)
             join_fit, _ = machine2._read_rows(model, manifest, 0, tapes, full_select=False, match_columns=True)
         self.assertEqual(fit.worlds, {0, 2})
         self.assertEqual(guard.worlds, {1, 3})
-        self.assertEqual((fit.single_reads, fit.join_reads, guard.single_reads, guard.join_reads), (2, 2, 2, 2))
+        self.assertEqual((fit.single_reads, fit.join_reads, guard.single_reads, guard.join_reads), (4, 4, 4, 4))
+        for side in (fit, guard):
+            self.assertEqual({(g['world'], g['entry'], g['query_kind']) for g in side.groups},
+                             {(w, entry, kind) for w in side.worlds for entry in ('cold', 'warm') for kind in ('single', 'join')})
         self.assertTrue((fit.ddl[:, 3] == 1).all())
         self.assertTrue((fit.query[:, 2] == 1).all())
         self.assertEqual(fit.select_ids, {300})
@@ -155,6 +218,85 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             self.assertEqual((source[3], cursor[2]), (1, 1))
             self.assertTrue((decoys[:, 3] == 1).all())
             self.assertNotIn(source[1], decoys[:, 1])
+
+    def test_missing_warm_declared_ddl_cannot_fall_back_to_cold(self):
+        cold = read_tape(1, False, 'cold')
+        warm = read_tape(1, False, 'warm')
+        warm.observations.clear()
+        with self.assertRaisesRegex(ValueError, 'lack disclosed DDL/SELECT support.*warm'):
+            machine2._select_read_tapes([warm, cold], full_select=True, match_columns=True)
+
+    def test_m2_rails_need_independent_bf16_positive_writes_and_s2_bound_edge_uplift(self):
+        unit = dict(w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]], slot_lo=0, slot_hi=1)
+        groups = [dict(world=3, entry='cold', query_kind='join', fixture='held-out-join', available_decisions=1,
+                       ddl=1, ddl_off=1, query=1, query_off=1)]
+        pos, neg = torch.tensor([[1.]]), torch.tensor([[-1.]])
+        rows = SimpleNamespace(ddl=pos, ddl_off=neg, query=pos, query_off=neg, groups=groups)
+        def assess(contrast, **other):
+            m2 = dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0., guard_contrast=contrast, **other)
+            return compiler.assess_rails(
+                {'banks': {'OrientTrunk': {'1': [unit]}}},
+                dict(dtype='bfloat16', total_columns_checked=1, banks={'OrientTrunk': {}},
+                     unhooked_forward_verified=True, recursive_hook_count_after=0),
+                {'x': {'bg_max_act': 0.}}, {'max_compiled_interior_act': 0.}, {'machine2': m2},
+                plan={'orient_router': {'min_guard_margin': 1.5}},
+                obligations=[dict(bank_name='OrientTrunk', obligation_id='router')],
+                core_cv={'router': dict(bank='OrientTrunk', guard_pos=dict(count=1, gate_min=2., bf16_all_columns_gate_min=2.))})
+        live = machine2._measure_read_contrast(rows, [unit], [unit])
+        self.assertEqual(live['key']['groups'][0]['fixture'], 'held-out-join')
+        self.assertAlmostEqual(live['key']['bf16_min_on_write_l2'], float(F.silu(pos.bfloat16()).item()))
+        self.assertEqual(assess(live)['failures'], [])
+        dead = machine2._measure_read_contrast(rows, [unit], [dict(unit, w_down=[[0.]])])
+        for invalid in [dead, {}, dict(live, key=dict(live['key'], off=0)),
+                        dict(live, query=dict(live['query'], bf16_min_on_write_l2=float('nan')))]:
+            self.assertTrue(any('bf16 write' in f for f in assess(invalid)['failures']))
+        positive = dict(pairs=2, mean_upstream=-1., mean_candidate=2.)
+        self.assertEqual(assess(live, rank_r=3, guard_binding=dict(by_entry=dict(cold=positive, warm=positive)))['failures'], [])
+        for n, a, b in [(0, None, None), (2, 1., 1.), (2, 2., -1.)]:
+            bad = assess(live, rank_r=3, guard_binding=dict(by_entry=dict(cold=positive, warm=dict(pairs=n, mean_upstream=a, mean_candidate=b))))
+            self.assertTrue(any('bound pairs' in f for f in bad['failures']))
+
+    def test_s2_qk_hooks_score_only_bound_columns_and_keep_other_native_slots(self):
+        tape = read_tape(1, True)
+        cur = machine2._read_cursors(tape)
+        heads = [0, 1]
+        width = 4
+        q_norm, k_norm = nn.Identity(), nn.Identity()
+        attn = SimpleNamespace(q_norm=q_norm, k_norm=k_norm, o_proj=nn.Linear(2*width, 2),
+                               k_proj=nn.Linear(2, width), head_dim=width, scaling=width**-.5)
+        model = nn.Module()
+        model.layers = [SimpleNamespace(self_attn=attn)]
+        s2_key, s2_query, other = {}, {}, {}
+        candidate = dict(banks={'Prefill:ToolObs': {'0': [other, s2_key]}, 'ModePayload:Read': {'0': [s2_query]}})
+        placed = {'Prefill:ToolObs': [s2_key], 'ModePayload:Read': [s2_query]}
+        received = []
+        def replay(model, mounter, manifest, tape, *, stop):
+            received.append(manifest)
+            q = torch.ones(1, stop, 2, width)
+            k = torch.zeros(1, stop, 1, width)
+            assert manifest['banks']['Prefill:ToolObs']['0'][0] is other
+            if any(entry is s2_key for entry in manifest['banks']['Prefill:ToolObs']['0']):
+                for src, _, _ in cur.column_edges:
+                    k[0, src, :, 1:] = 1
+            for start, end in [(0, 2), (2, stop)]:
+                q_norm(q[:, start:end])
+                k_norm(k[:, start:end])
+        with patch.object(compiler, 'CartridgeBankMounter'), patch.object(compiler, 'replay_tape', side_effect=replay):
+            metrics = dict(gqa_layer=0, upstream_layer=0, full_select_span_from_pos0=True, copy_heads=heads)
+            # Both selected source columns are same-table decoys for one another. Keep one matched edge to
+            # give the check a physically distinct negative in this fixture.
+            only = type(cur)(cur.ddl_tokens, (cur.column_edges[0],), cur.select, cur.join, cur.end, cur.payload_span)
+            with patch.object(compiler, '_select_read_tapes', return_value=[((1,'warm',True), tape, only, 1)]):
+                cur = only
+                report = compiler._guard_binding_receipt(model, candidate, placed, [tape], metrics)
+        self.assertEqual(report['pairs'], 1)
+        self.assertEqual(report['by_entry']['cold']['pairs'], 0)
+        self.assertEqual(report['by_entry']['warm']['pairs'], 1)
+        self.assertEqual(report['mean_upstream'], 0.)
+        self.assertEqual(report['mean_candidate'], 1.5)
+        self.assertEqual(report['groups'][0]['fixture'], tape.fixture)
+        self.assertEqual(len(received), 2)
+        self.assertEqual(len(q_norm._forward_hooks) + len(k_norm._forward_hooks), 0)
 
     def test_same_named_columns_require_a_bound_owner_and_exact_bpe(self):
         tape = read_tape(0, True)

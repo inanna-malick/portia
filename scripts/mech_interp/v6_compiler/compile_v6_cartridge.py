@@ -58,7 +58,7 @@ from mech_interp.sql_organs.machine1_deltanet_eyelid import (
     compile_machine1_cgs2_and_cardinality_organ,
     recapture_machine1_grazing,
 )
-from mech_interp.sql_organs.machine2_nope_join_bus import _fit_rows, _read_rows
+from mech_interp.sql_organs.machine2_nope_join_bus import _fit_rows, _measure_read_contrast, _read_rows, _select_read_tapes
 from mech_interp.sql_organs.operational_replay import load_operational_tapes, replay_tape
 from mech_interp.sql_organs.wire_templates import resolve_qwen_wire_style, result_contract, result_rows
 from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
@@ -66,7 +66,7 @@ from worker_common.banks import validate_mlp_bundle_tensors
 
 from .ablation import evaluate_and_prune_organ_slices
 from .propagator import fit_laminar_transport_basis
-from .relational_bridge import compile_rank_r_nope_relational_bridge
+from .relational_bridge import _resolve_gqa_geometry, compile_rank_r_nope_relational_bridge
 from .static_fusion import _eval_bf16_mats, fuse_banks_into_static_manifest
 from .types import OrganAblationReport, OrganSliceSpec, RelationalBridgeReceipt, RelationalMatchPair, SupplementalFusionRows
 
@@ -135,8 +135,8 @@ def harvest_and_compile_full_select_relational_bridge(
 
     fit, guard = _read_rows(model, upstream_manifest, up_l, tapes, full_select=full_select_from_pos0, match_columns=True)
     edge_pairs = [RelationalMatchPair(*edge) for edge in fit.edges]
-    if not edge_pairs or not guard.edges:
-        raise ValueError("S2 needs disclosed DDL-to-READ column matches on both world splits")
+    if not edge_pairs:
+        raise ValueError("S2 needs fit-world disclosed DDL-to-READ column matches")
     X_ddl_off, X_qry_off = fit.ddl_off, fit.query_off
     guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = guard.ddl_off
     guard_rows[f'negative_rows.ModePayload:Read.{up_l}'] = guard.query_off
@@ -184,9 +184,6 @@ def harvest_and_compile_full_select_relational_bridge(
     grazing = int(_count_grazing(guard_query_gates) + _count_grazing(guard.ddl_off @ wg_k_cat.T))
     wu_q_cat = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in qry_entries_lam])
     guard_read_activation = torch.nn.functional.silu(guard_query_gates) * (guard.query_off @ wu_q_cat.T)
-    eff_after = float(bridge_rec.mean_matched_vs_decoy_margin_before) + (scale_k * scale_q) * (
-        float(bridge_rec.mean_matched_vs_decoy_margin_after) - float(bridge_rec.mean_matched_vs_decoy_margin_before)
-    )
     metrics = {
         "gqa_layer": int(bridge_rec.gqa_layer),
         "upstream_layer": int(bridge_rec.upstream_layer),
@@ -198,16 +195,113 @@ def harvest_and_compile_full_select_relational_bridge(
         "wv_linear_leakage_max": round(float(bridge_rec.wv_leak_max), 7),
         "forb_leakage_max": round(float(bridge_rec.forb_leak_max), 7),
         "off_target_read_act_max": float(guard_read_activation.abs().max()),
+        "fit_contrast": _measure_read_contrast(fit, key_entries_lam, qry_entries_lam),
+        "guard_contrast": _measure_read_contrast(guard, key_entries_lam, qry_entries_lam),
         "fit_worlds": sorted(fit.worlds),
         "guard_worlds": sorted(guard.worlds),
         "fit_column_matches": len(edge_pairs),
         "guard_column_matches": len(guard.edges),
         "off_target_boundary_grazing_count": grazing,
-        "matched_vs_decoy_scope": "fit-world edges; post-scaling margin estimate",
+        "matched_vs_decoy_scope": "fit objective before laminar scaling",
         "mean_matched_vs_decoy_margin_before": round(float(bridge_rec.mean_matched_vs_decoy_margin_before), 4),
-        "mean_matched_vs_decoy_margin_after": round(eff_after, 4),
+        "mean_matched_vs_decoy_margin_after": round(float(bridge_rec.mean_matched_vs_decoy_margin_after), 4),
     }
     return str(up_l), key_entries_lam, qry_entries_lam, metrics, bridge_rec
+
+
+@torch.no_grad()
+def _guard_binding_margins(model, manifest, selected, metrics):
+    """Measure the NoPE contribution to native QK logits at each bound column vs same-table decoys."""
+    attn = _get_layers(model)[metrics['gqa_layer']].self_attn
+    hd, rotary_fraction = _resolve_gqa_geometry(model, attn, attn.o_proj.weight.shape[1])
+    start_dim = int(hd * rotary_fraction)
+    heads = metrics['copy_heads']
+    group_size = attn.o_proj.weight.shape[1] // attn.k_proj.weight.shape[0]
+    key_heads = [head // group_size for head in heads]
+    queries, keys, scores = [], [], {}
+    def capture(store, indices):
+        def hook(module, inputs, output):
+            store.append(output[0, :, indices, start_dim:].detach().float().cpu())
+        return hook
+    with CartridgeBankMounter(model, manifest) as mounter, \
+            attn.q_norm.register_forward_hook(capture(queries, heads)), \
+            attn.k_norm.register_forward_hook(capture(keys, key_heads)):
+        for _, tape, cur, _ in selected:
+            start = cur.select if metrics['full_select_span_from_pos0'] else cur.join
+            pairs = [(src, dest, decoys) for src, dest, decoys in cur.column_edges
+                     if start is not None and start <= dest < cur.end]
+            if not pairs:
+                continue
+            queries.clear()
+            keys.clear()
+            stop = max(dest for _, dest, _ in pairs) + 1
+            replay_tape(model, mounter, manifest, tape, stop=stop)
+            q, k = torch.cat(queries), torch.cat(keys)
+            if len(q) != stop or len(k) != stop:
+                raise ValueError(f'{tape.fixture}: GQA Q/K hook token count disagrees with native tape')
+            scores[tape.fixture] = [
+                float(((k[src] - k[list(decoys)].mean(dim=0)) * q[dest]).sum(dim=-1).mean() * attn.scaling)
+                for src, dest, decoys in pairs]
+    return scores
+
+
+def _guard_binding_receipt(model, candidate, placed, guard_tapes, metrics):
+    # The ablation retains all other deployed slots, including those in the same banks and layer.
+    upstream = dict(candidate, banks=dict(candidate['banks']))
+    layer = str(metrics['upstream_layer'])
+    for bank, entries in placed.items():
+        removed = {id(entry) for entry in entries}
+        layers = candidate['banks'][bank]
+        others = [entry for entry in layers[layer] if id(entry) not in removed]
+        if len(layers[layer]) - len(others) != len(removed):
+            raise ValueError(f'S2 ablation cannot identify its deployed slots in {bank}')
+        upstream['banks'][bank] = dict(layers, **{layer: others})
+    full = metrics['full_select_span_from_pos0']
+    selected = _select_read_tapes(guard_tapes, full_select=full, match_columns=True)
+    before = _guard_binding_margins(model, upstream, selected, metrics)
+    after = _guard_binding_margins(model, candidate, selected, metrics)
+    groups, count, upstream_sum, candidate_sum = [], 0, 0., 0.
+    for (world, entry, is_join), tape, _, _ in selected:
+        a, b = before.get(tape.fixture, []), after.get(tape.fixture, [])
+        if len(a) != len(b):
+            raise ValueError(f'{tape.fixture}: upstream and S2 measured different bound edges')
+        count += len(a)
+        upstream_sum += sum(a)
+        candidate_sum += sum(b)
+        groups.append(dict(world=world, entry=entry, fixture=tape.fixture, query_kind='join' if is_join else 'single',
+                           pairs=len(a), upstream=sum(a)/len(a) if a else None, candidate=sum(b)/len(b) if b else None))
+    by_entry = {}
+    for entry in ('cold', 'warm'):
+        subset = [group for group in groups if group['entry'] == entry and group['pairs']]
+        pairs = sum(group['pairs'] for group in subset)
+        by_entry[entry] = dict(pairs=pairs, **{
+            'mean_' + arm: sum(g['pairs'] * g[arm] for g in subset) / pairs if pairs else None
+            for arm in ('upstream', 'candidate')})
+    attn = _get_layers(model)[metrics['gqa_layer']].self_attn
+    return dict(pairs=count, mean_upstream=upstream_sum/count if count else None,
+                mean_candidate=candidate_sum/count if count else None, groups=groups, by_entry=by_entry,
+                checkpoint_forward_dtype=str(attn.k_proj.weight.dtype))
+
+
+def _render_guard_binding(binding, path):
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(6, 3.5), constrained_layout=True)
+    colors = {'upstream': '#566473', 'candidate': '#216e61'}
+    for arm, offset in [('upstream', -.18), ('candidate', .18)]:
+        x, y = [], []
+        for index, entry in enumerate(('cold', 'warm')):
+            mean = binding['by_entry'][entry]['mean_' + arm]
+            if mean is not None:
+                x.append(index + offset)
+                y.append(mean)
+        ax.bar(x, y, width=.32, color=colors[arm], label='S2 mounted' if arm == 'candidate' else 'S2 ablated')
+    ax.axhline(0, color='#555555', linewidth=.7)
+    ax.set_xticks([0, 1], [f"{entry.capitalize()} ({binding['by_entry'][entry]['pairs']} edges)"
+                            for entry in ('cold', 'warm')])
+    ax.set(ylabel='Mean matched – decoy NoPE logit', title='Held-out DDL-to-READ column binding')
+    ax.legend()
+    fig.savefig(path)
+    plt.close(fig)
 
 
 @torch.no_grad()
@@ -529,8 +623,10 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         meta, tensors, pruned_manifest, target_layer=target_layer, rank_r=rank_r, full_select_from_pos0=full_from_pos0,
         model=model, guard_rows=replay_rows, tapes=tapes,
     )
-    add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml2, s2_key)
-    add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry)
+    placed_s2 = {
+        "Prefill:ToolObs": add_machine_entries(pruned_manifest, "Prefill:ToolObs", ml2, s2_key),
+        "ModePayload:Read": add_machine_entries(pruned_manifest, "ModePayload:Read", ml2, s2_qry),
+    }
     # Round upstream (`aux_layer` + `S2`) banks to deployed `bf16` BEFORE Machine-1 captures `L21/L29` rows
     # so `f32 -> bf16` upstream quantization cannot shift downstream gate boundaries:
     _sync_manifest_guard_header(pruned_manifest, {**replay_rows, **tensors}, model, probe_ids, core_cv['guard_inputs'])
@@ -560,13 +656,16 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
 
     out_gate = args.out_root / f"gate1_v6_{args.tag}"
     out_gate.mkdir(parents=True, exist_ok=True)
+    s2_metrics['guard_binding'] = _guard_binding_receipt(model, pruned_manifest, placed_s2, guard_tapes, s2_metrics)
+    _render_guard_binding(s2_metrics['guard_binding'], out_gate / 's2_held_out_column_binding.png')
     cf = compute_ribbon_crossfire_and_tail_margins(pruned_manifest, meta, tensors, traj_ids, guard, model=model)
     sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
     shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain, tapes=guard_tapes)
     render_v5_card(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
     rails = assess_rails(pruned_manifest, deployed_guard, core_cv["coaxial_l15_metrics"], sil, machines,
                          plan=plan, obligations=meta["obligations"], core_cv=core_cv["diagnostics"])
-    verify_published_router(rails, model, pruned_manifest, plan, meta["obligations"], guard_tapes)
+    verify_published_router(rails, model, pruned_manifest, plan, meta["obligations"], guard_tapes,
+                            row_worlds=traj_ids, decisions=meta['oracle_decisions'])
     provenance = dict(model=model_id, checkpoint_revision=meta['checkpoint_revision'], wire_style=wire_style,
                       capture_sha256=meta['_opened_capture_bytes_sha256'], sidecar_sha256=meta['_opened_sidecar_bytes_sha256'],
                       plan_sha256=hashlib.sha256(plan_path.read_bytes()).hexdigest(),
