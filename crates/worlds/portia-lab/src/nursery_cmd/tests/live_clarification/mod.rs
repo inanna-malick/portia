@@ -477,7 +477,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     .unwrap();
     assert_eq!(
         execution_error_reply,
-        portia_core::SessionInterruptReply::ApproveWrite
+        portia_core::SessionInterruptReply::VetoWrite
     );
     assert_eq!(
         op_wrong, rev_node.operator_policy,
