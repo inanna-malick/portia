@@ -71,7 +71,7 @@ pub enum LabCommands {
         episodes: Option<usize>,
         #[arg(long, default_value = "sql")]
         app: String,
-        /// Language of a generated human SQL surface (en, zh, es, ja, ru, de, fr, id).
+        /// Language of a generated human SQL surface (en, zh, es, ja, ru, de, fr, id), or multilingual for seven languages stratified across standard worlds.
         #[arg(long)]
         language: Option<String>,
         /// Operational wording variant: plain or shift-handoff.

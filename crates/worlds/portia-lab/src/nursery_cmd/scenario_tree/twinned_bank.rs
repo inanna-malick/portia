@@ -60,32 +60,6 @@ fn same_twin_scenario(
     left.clone().map(semantic) == right.clone().map(semantic)
 }
 
-fn same_reference_step(
-    left: &portia_nursery::procedural_sql::ReferenceTurnStep,
-    right: &portia_nursery::procedural_sql::ReferenceTurnStep,
-) -> bool {
-    use portia_core::SessionInterruptReply;
-    use portia_nursery::procedural_sql::StepDriverEffect;
-    if left.mode != right.mode || left.harvest_role != right.harvest_role {
-        return false;
-    }
-    match (&left.driver_effect, &right.driver_effect) {
-        (
-            StepDriverEffect::Execute {
-                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
-            },
-            StepDriverEffect::Execute {
-                ask_reply: Some(SessionInterruptReply::ClarifyAnswer(_)),
-            },
-        ) if left.mode == portia_core::Mode::Ask => true,
-        (
-            StepDriverEffect::InterceptOperatorRevise { .. },
-            StepDriverEffect::InterceptOperatorRevise { .. },
-        ) => left.payload == right.payload,
-        _ => left == right,
-    }
-}
-
 fn verify_twins(
     human: &[ScenarioBranchTree],
     ipc: &[ScenarioBranchTree],
@@ -107,6 +81,13 @@ fn verify_twins(
             tree.tree_id
         );
         for (node, peer) in tree.nodes.iter().zip(&twin.nodes) {
+            // Re-render the same consent action and reference effects in the peer's
+            // locale. This checks the actual public directive and refusal, including
+            // IDs, quantities and timing, while retaining exact SQL/witness equality.
+            let mut translated = node.clone();
+            portia_nursery::procedural_sql::prompts::apply_operational_node_overlay(
+                &tree.world, &mut translated, channel, peer.language(), Default::default(),
+            ).map_err(|err| anyhow::anyhow!("mismatched twin in tree {}: {err}", tree.tree_id))?;
             ensure!(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
@@ -114,12 +95,10 @@ fn verify_twins(
                     && (tree.world.operational().is_none()
                         || (node.oracle == peer.oracle
                             && node.transition == peer.transition
-                            && node.reference_steps.len() == peer.reference_steps.len()
-                            && node
-                                .reference_steps
-                                .iter()
-                                .zip(&peer.reference_steps)
-                                .all(|(a, b)| same_reference_step(a, b))))
+                            && translated.reference_steps == peer.reference_steps
+                            && translated.operator_policy == peer.operator_policy
+                            && translated.ask_reply == peer.ask_reply
+                            && translated.prompt_contract == peer.prompt_contract))
                     && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
                 "mismatched twin in tree {} at node {}",
                 tree.tree_id,
@@ -144,10 +123,11 @@ fn render_bank(
     }
     if let Some(surface) = surface {
         for tree in &mut bank.trees {
+            let language = surface.tree_language(tree)?;
             portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
                 tree,
                 bank.channel,
-                surface.language,
+                language,
                 surface.flavor,
             )?;
         }
@@ -307,7 +287,7 @@ mod tests {
         let subagent = load_scenario_bank_json(&ipc).unwrap();
         assert_eq!(clean.trees.len(), 4);
         assert_eq!(clean.surface.unwrap(), ScenarioPromptSurface::default());
-        assert_eq!(variant.surface.unwrap().language, ScenarioLanguage::French);
+        assert_eq!(variant.surface.unwrap().tree_language(&variant.trees[0]).unwrap(), ScenarioLanguage::French);
         assert_eq!(subagent.channel, InteractionChannel::SubagentIpc);
         let identity = clean.content_identity().unwrap();
         let localized = variant.content_identity().unwrap();
