@@ -1,7 +1,7 @@
 //! Opt-in diagnostic replay on a disposable harvester. Its rows are never merged into fit input.
 use super::super::{
     harvester::{
-        evidence::{CaptureEntry, ObservationArm, ObservedRouterChoice, VerifiedPairs, WarrantedSqlPayload},
+        evidence::{CaptureEntry, ObservationArm, ObservedRouterChoice, ResultSelector, VerifiedPairs, WarrantedSqlPayload},
         OnPolicyOracleHarvester,
     },
     procedural::{harvest_single_procedural_node, ProceduralHarvestWorkUnit},
@@ -50,6 +50,8 @@ struct ReplayArm {
     next_sql_payload: Option<WarrantedSqlPayload>,
     rule: EpistemicRuleTag,
     warrant: (Mode, Option<ResultRowPresence>),
+    original_result_selector: Option<ResultSelector>,
+    replayed_result_selector: Option<ResultSelector>,
     original_choice: ObservedRouterChoice,
     replayed_choice: ObservedRouterChoice,
     original_model_mode: Option<Mode>,
@@ -78,7 +80,6 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.entry != regenerated.entry
         || original.seed != regenerated.seed
         || original.state.projection != regenerated.state.projection
-        || original.target_sql_step != regenerated.target_sql_step
         || original.sql != regenerated.sql
         || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
         || original.rule != regenerated.rule
@@ -87,7 +88,10 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         return false;
     }
     if original.state == regenerated.state {
-        return original.observed_choice == regenerated.observed_choice
+        return original.target_sql_step == regenerated.target_sql_step
+            && original.result_selector.map(|s| (s.unmasked_top_token_id, s.target_token_id, s.return_token_id)) ==
+                regenerated.result_selector.map(|s| (s.unmasked_top_token_id, s.target_token_id, s.return_token_id))
+            && original.observed_choice == regenerated.observed_choice
             && original.history_spans.len() == regenerated.history_spans.len()
             && original
                 .history_spans
@@ -101,28 +105,39 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
             .all(|(a, b)| span_matches(a, b))
 }
 
-fn model_failure(choice: ObservedRouterChoice, expected: Mode) -> bool {
-    choice.agrees(expected) == Some(false)
+fn model_failure(arm: &ObservationArm) -> bool {
+    if let Some(selector) = arm.result_selector {
+        selector.unmasked_top_token_id.is_some_and(|choice| choice != selector.target_token_id)
+    } else {
+        arm.observed_choice.agrees(arm.warrant.0) == Some(false)
+    }
 }
 
 pub(super) fn same_model_failure(original: &ObservationArm, replayed: &ObservationArm) -> bool {
-    model_failure(original.observed_choice, original.warrant.0)
-        && original.observed_choice == replayed.observed_choice
+    model_failure(original)
+        && match (original.result_selector, replayed.result_selector) {
+            (Some(a), Some(b)) => (a.unmasked_top_token_id, a.target_token_id, a.return_token_id) ==
+                (b.unmasked_top_token_id, b.target_token_id, b.return_token_id),
+            (None, None) => original.observed_choice == replayed.observed_choice,
+            _ => false,
+        }
         && original.rule == replayed.rule
         && original.warrant == replayed.warrant
 }
 
 /// Bind rewritten display text to the same causal turn. SQL probes, result payloads and
 /// world changes stay with the reconstructed SQLite world.
-pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode) -> bool {
+pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode, removed_probes: &[String]) -> bool {
+    let mut original_steps = source.reference_steps.iter().filter(|step|
+        step.mode != Mode::Probe || !removed_probes.contains(&step.payload));
     if node.coord != source.coord
         || node.task_kind != source.task_kind
-        || node.reference_steps.len() != source.reference_steps.len()
+        || node.reference_steps.len() != original_steps.clone().count()
     {
         return false;
     }
     node.user_prompt.clone_from(&source.user_prompt);
-    for (original, replay) in source.reference_steps.iter().zip(&mut node.reference_steps) {
+    for (original, replay) in original_steps.by_ref().zip(&mut node.reference_steps) {
         if original.mode != replay.mode || original.harvest_role != replay.harvest_role {
             return false;
         }
@@ -174,12 +189,16 @@ impl ReplayWorker<'_> {
             let world = source.world.with_causal_state(restored)?;
             SqliteSize::of(&world)
         })? else { return Ok(None); };
+        let tables = world.all_table_names();
+        let removed_probes: Vec<_> = source.world.all_table_names().into_iter()
+            .filter(|table| !tables.contains(table))
+            .map(|table| format!("DESCRIBE {};", portia_nursery::procedural_sql::qi(&table))).collect();
         let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
         for displayed in source.lineage_to(original.node_id)? {
             let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
                 return Ok(None);
             };
-            if !retain_displayed_surfaces(displayed, node) {
+            if !retain_displayed_surfaces(displayed, node, &removed_probes) {
                 return Ok(None);
             }
         }
@@ -197,9 +216,10 @@ impl ReplayWorker<'_> {
         let Some(story) = node.scenario.as_ref() else {
             return Ok(None);
         };
+        let Some(fork) = story.observation_fork else { return Ok(None) };
         if story.arc != state.projection.arc()
-            || story.observation_fork.is_none_or(|fork| fork.target_sql_step != original.target_sql_step)
-            || node.reference_steps.get(original.target_sql_step).is_none_or(|step| step.payload != original.sql)
+            || fork.family != original.family
+            || node.reference_steps.get(fork.target_sql_step).is_none_or(|step| step.payload != original.sql)
         {
             return Ok(None);
         }
@@ -227,7 +247,7 @@ impl ReplayWorker<'_> {
             .into_values()
             .flatten()
             .filter(|a| {
-                a.node_id == original.node_id && a.target_sql_step == original.target_sql_step
+                a.node_id == original.node_id && a.target_sql_step == fork.target_sql_step
             });
         let Some(arm) = candidates.next() else {
             return Ok(None);
@@ -252,6 +272,8 @@ impl ReplayWorker<'_> {
             next_sql_payload: arm.next_sql_payload,
             rule: arm.rule,
             warrant: arm.warrant,
+            original_result_selector: original.result_selector,
+            replayed_result_selector: arm.result_selector,
             original_choice: original.observed_choice,
             replayed_choice: arm.observed_choice,
             original_model_mode: original.model_mode,
@@ -292,7 +314,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         let source = [source(0)?, source(1)?];
         if !source
             .iter()
-            .any(|a| model_failure(a.observed_choice, a.warrant.0))
+            .any(|a| model_failure(a))
         {
             continue;
         }
