@@ -20,17 +20,8 @@ from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
-from .wire_templates import (
-    CAL_JOIN_SYNTH_SCHEMAS,
-    POST_THINK_WIRE_STYLE,
-    assistant_turn,
-    identifiers,
-    psql_rows,
-    resolve_qwen_wire_style,
-    router_turn_open_prefill,
-    sql_turn,
-    tool_response,
-)
+from .operational_replay import replay_tape
+
 
 
 def _check_abstain_ids(readout, vocab_size):
@@ -198,60 +189,49 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
 
 
 @torch.no_grad()
-def v5_shadow(model, tokenizer, manifest, fork, abstain, *, wire_style=None):
-    eff_style = resolve_qwen_wire_style(
-        wire_style=wire_style,
-        model_id=(manifest or {}).get('model_id') if isinstance(manifest, dict) else None,
-        meta=(manifest or {}).get('header') if isinstance(manifest, dict) else None,
-    )
-    table, _, pk, num, _ = identifiers(CAL_JOIN_SYNTH_SCHEMAS[0])
-    start = f'<|im_start|>user\nReport the current {num} for {pk} 10.<|im_end|>\n'
-    ancestor = (
-        assistant_turn('RESULT', 'Confirm change.', 'result', 'RETURN empty\nSummary: Updated one row.', wire_style=eff_style, cold=True)
-        + '<|im_start|>user\nNow read the current row.<|im_end|>\n'
-    )
-    res_cursor = (
-        '<|im_start|>assistant\n<think>\nReturn verified rows.\n</think>\n[MODE: RESULT]\n<result>\nRETURN'
-        if eff_style == POST_THINK_WIRE_STYLE
-        else '<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Return verified rows.\n</think>\n<result>\nRETURN'
-    )
-    tail = (
-        sql_turn('READ', 'Read current row.', f'SELECT {pk}, {num} FROM {table} WHERE {pk} = 10', wire_style=eff_style, cold=True)
-        + tool_response(psql_rows((pk, num), [(10, 42)]))
-        + res_cursor
-    )
-    def probe_ids(wire, bank):
-        if eff_style == POST_THINK_WIRE_STYLE:
-            from .machine1_deltanet_eyelid import _token_schedule
-            return _token_schedule(tokenizer, wire, fixture='v5 shadow', cursor_bank=bank)[0]
-        return tokenizer.encode(wire, add_special_tokens=False)
-    def margin(wire):
-        ids = probe_ids(wire, 'ModePayload:Result')
-        for suffix, tid in [(' rows', fork['promote_token_id']), (' empty', fork['suppress_token_ids'][0])]:
-            if probe_ids(wire + suffix, 'ModePayload:Result') != ids + [tid]:
-                raise ValueError(f'straddled decision cursor: {suffix}')
-        logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
-        return (logits[fork['promote_token_id']] - logits[fork['suppress_token_ids'][0]]).item()
-    cold, warm = margin(start + tail), margin(start + ancestor + tail)
-    abstain_wire = start + (
-        router_turn_open_prefill(eff_style, cold=True) + ' ABSTAIN]\n<to_user>\n'
-        if eff_style == POST_THINK_WIRE_STYLE
-        else '<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\nPlan: Do not modify the locked row.\n</think>\n<to_user>\n'
-    )
-    def abstain_margin():
-        ids = probe_ids(abstain_wire, 'ModePayload:Abstain')
-        logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device), use_cache=False).logits[0, -1].float()
-        _check_abstain_ids(abstain, logits.shape[-1])
-        return (logits[abstain['promote_token_id']] - logits[abstain['suppress_token_ids']].max()).item()
-    abstain_base = abstain_margin()
-    with CartridgeBankMounter(model, manifest) as mounter:
-        mounter.mount('ModePayload:Result')
-        patched = margin(start + ancestor + tail)
-        mounter.mount('ModePayload:Abstain')
-        abstain_patched = abstain_margin()
-    return dict(fork_token_offset=fork['fork_token_offset'], cold_base=cold, warm_base=warm, warm_cartridge=patched,
-                abstain_pos0_margins=dict(base=abstain_base, cartridge=abstain_patched),
-                warm_lift=patched-warm, probe='one-bank whole-prefix synthetic prefill, not a phase-switched rollout')
+def v5_shadow(model, tokenizer, manifest, fork, abstain, *, tapes):
+    """Measure stock and mounted logits on the identical held-out native prefixes."""
+    wanted = {}
+    for tape in tapes:
+        mode = tape.decision['expected_mode']
+        if mode == 'Result' and tape.decision['tape'].get('result_fork') is not None:
+            if tape.ids[tape.cursor('result_fork')] != fork['promote_token_id']:
+                continue
+            key = mode, tape.decision['entry']
+        elif mode == 'Abstain' and tape.decision['language'] == 'en':
+            key = mode, 'english'
+        else:
+            continue
+        # Shortest physical example per class, reproducible across worker completion order.
+        if key not in wanted or (len(tape.ids), tape.fixture) < (len(wanted[key].ids), wanted[key].fixture):
+            wanted[key] = tape
+    if ('Result', 'cold') not in wanted or ('Result', 'warm') not in wanted or ('Abstain', 'english') not in wanted:
+        raise ValueError('payload shadow needs a cold and inherited Result and an English Abstain in guard worlds')
+    measured = {}
+    sources = {}
+    for arm, candidate in [('stock', {'banks': {}}), ('candidate', manifest)]:
+        with CartridgeBankMounter(model, candidate) as mounter:
+            for (mode, entry), tape in wanted.items():
+                if mode == 'Result':
+                    # The anchor names the selector itself. Stop before consuming its teacher token.
+                    stop = tape.cursor('result_fork')
+                    spec = fork
+                    if tuple(tape.ids[tape.body_start:stop]) != tuple(fork['return_prefix_token_ids']):
+                        raise ValueError(f'{tape.fixture}: Result fork differs from frozen RETURN token prefix')
+                else:
+                    stop, spec = tape.body_start, abstain
+                logits = replay_tape(model, mounter, candidate, tape, stop=stop).logits[0, -1].float()
+                margin = (logits[spec['promote_token_id']] - logits[spec['suppress_token_ids']].max()).item()
+                measured[arm, mode, entry] = margin
+                sources[mode + '/' + entry] = dict(trajectory=tape.fixture, world=tape.world_id, stop=stop)
+    cold = measured['stock', 'Result', 'cold']
+    warm = measured['stock', 'Result', 'warm']
+    patched = measured['candidate', 'Result', 'warm']
+    return dict(fork_token_offset=fork['fork_token_offset'], cold_base=cold, warm_base=warm,
+                warm_cartridge=patched, warm_lift=patched - warm, sources=sources,
+                abstain_pos0_margins=dict(base=measured['stock', 'Abstain', 'english'],
+                                         cartridge=measured['candidate', 'Abstain', 'english']),
+                probe='guard-world captured prefixes, incrementally switched requested banks')
 
 
 def _count_grazing(gates: torch.Tensor, lo: float = -3.0, hi: float = 0.5) -> int:
@@ -340,6 +320,109 @@ def _held_out_router_rail(plan, obligations, diagnostics):
     return dict(scope='fit-world core evaluated on guard-world positives', required_min=limit, rules=measured), failures
 
 
+@torch.no_grad()
+def verify_published_router(rails, model, manifest, plan, obligations, guard_tapes, *, row_worlds=None, decisions=None):
+    """Replay every supervised guard decision and reconcile it with the Rust positive-row inventory."""
+    if rails['failures']:
+        rails['deployed_held_out_router'] = dict(status='skipped_after_failed_rail')
+        return
+    if row_worlds is None or decisions is None:
+        rails['deployed_held_out_router'] = dict(status='missing_capture_inventory')
+        rails['failures'].append('candidate router requires capture row worlds and physical oracle decisions')
+        rails['status'] = 'failed'
+        return
+
+    from mech_interp.fisher_compiler.guard import evaluate_slot_entries_on_rows
+    from mech_interp.model_hooks import _get_layers
+
+    def world(row):
+        if type(row) is not int or not 0 <= row < len(row_worlds):
+            raise ValueError(f'invalid capture row {row!r} in candidate router inventory')
+        world_id = row_worlds[row]
+        if type(world_id) is not int or world_id < 0:
+            raise ValueError(f'invalid world {world_id!r} for candidate router capture row {row}')
+        return world_id
+
+    expected = {ob['obligation_id']: {r for r in ob['positive_prompt_indices'] if world(r) % 2 == 1}
+                for ob in obligations if ob.get('bank_name') == 'OrientTrunk'}
+    signed = {}
+    for decision in decisions:
+        row = decision['router_row']
+        canonical = decision['positive_router_row']
+        if canonical is None:
+            continue
+        rule = decision['rule']
+        if (decision['warranted'] is not True or world(row) != decision['world_id']
+                or world(canonical) != world(row)):
+            raise ValueError(f'inconsistent capture row {row} for candidate router rule {rule}')
+        if world(row) % 2 == 0:
+            continue
+        if canonical not in expected.get(rule, ()) or row in signed:
+            raise ValueError(f'unexpected or duplicate guard capture row {row} for candidate router rule {rule}')
+        signed[row] = decision
+
+    layer = plan['target_layer']
+    entries = manifest['banks'].get('OrientTrunk', {}).get(str(layer), [])
+    last = None
+
+    def capture(_, args):
+        nonlocal last
+        last = args[0][0, -1].detach()
+
+    seen = {}
+    states = {rule: [] for rule in expected}
+    with (CartridgeBankMounter(model, manifest) as mounter,
+          _get_layers(model)[layer].mlp.register_forward_pre_hook(capture)):
+        for tape in guard_tapes:
+            rule = tape.decision['rule']
+            row = tape.decision['router_row']
+            canonical = tape.decision['positive_router_row']
+            if canonical is None:
+                continue
+            if signed.get(row) != tape.decision or row in seen:
+                raise ValueError(f'{tape.fixture}: router tape contradicts its signed physical guard row')
+            last = None
+            replay_tape(model, mounter, manifest, tape, stop=tape.cursor('router') + 1)
+            if last is None:
+                raise ValueError(f'{tape.fixture}: candidate router MLP input was not captured')
+            states[rule].append(last.to(device='cpu', dtype=torch.float32, copy=True))
+            seen[row] = canonical
+
+    diagnostics, coverage, incomplete = {}, {}, []
+    for rule, canonical in expected.items():
+        physical = {r for r, d in signed.items() if d['rule'] == rule}
+        checked = physical.intersection(seen)
+        checked_canonical = {seen[r] for r in checked}
+        missing = sorted(canonical - checked_canonical)
+        missing_physical = sorted(physical - checked)
+        missing_representatives = sorted(canonical.difference(seen))
+        coverage[rule] = dict(
+            expected_worlds=sorted({world(r) for r in canonical}), replayed_worlds=sorted({world(r) for r in checked}),
+            expected_canonical_rows=len(canonical), replayed_canonical_rows=len(checked_canonical),
+            expected_physical_rows=len(physical), replayed_physical_rows=len(checked),
+            missing_canonical_rows=missing, missing_physical_rows=missing_physical,
+            missing_representative_rows=missing_representatives,
+        )
+        if missing or missing_physical or missing_representatives:
+            incomplete.append(f'{rule}: incomplete candidate guard replay; missing canonical rows {missing}, '
+                              f'physical rows {missing_physical}, or representative tapes {missing_representatives}')
+        if states[rule]:
+            owned = [e for e in entries if e.get('obligation_id') == rule]
+            guard_pos = evaluate_slot_entries_on_rows(torch.stack(states[rule]), owned)
+            diagnostics[rule] = dict(bank='OrientTrunk', guard_pos=guard_pos)
+
+    report, failures = _held_out_router_rail(plan, obligations, diagnostics)
+    failures.extend(incomplete)
+    report['scope'] = 'candidate banks replayed through each warranted physical guard-world router cursor'
+    report['status'] = 'failed' if failures else 'passed'
+    report['coverage'] = coverage
+    report['canonical_positive_rows'] = {rule: rows['replayed_canonical_rows'] for rule, rows in coverage.items()}
+    rails['deployed_held_out_router'] = report
+    rails['failures'].extend(failures)
+    if failures:
+        rails['status'] = 'failed'
+
+
 def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obligations=(), core_cv=None):
     expected = sum(entry['slot_hi'] - entry['slot_lo'] for layers in manifest['banks'].values()
                    for entries in layers.values() for entry in entries)
@@ -348,6 +431,10 @@ def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obli
     grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
     failures = []
     for row in silence.get('rows', []):
+        if row.get('localized_negative_openers_checked'):
+            localized_spill = row.get('localized_opener_bf16_act_max')
+            if type(localized_spill) not in (int, float) or not 0 <= localized_spill < .02:
+                failures.append(f"{row['id']}: held-out localized opener bf16 activation {localized_spill} must be < 0.02")
         if (row['bank'].startswith('ModePayload:') or row['status'] == 'wrong_cursor_offset') and row['status'] != 'compiled':
             if row['status'] == 'invalid_result_obligation':
                 failures.append(f"Invalid Result capture obligation: {row['id']}; remove it from capture obligations before recapture")
@@ -383,16 +470,35 @@ def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obli
         if type(leak) not in (int, float) or not 0 <= leak < .02:
             failures.append(f"Machine1 off-target activation {leak} at {metrics.get('off_target_peak_at')}; require [0, 0.02)")
         fractions = metrics.get('witness_retained_fractions')
-        for schema in CAL_JOIN_SYNTH_SCHEMAS:
-            for child in ('one_read', 'zero_read'):
-                trial = f'{schema[0]}/{child}'
-                value = fractions.get(trial) if isinstance(fractions, dict) else None
-                if type(value) not in (int, float) or not math.isfinite(value) or value < .25:
-                    failures.append(f'Machine1 {trial} retained fraction {value}; require >= 0.25 after native decay')
+        trials = metrics.get('expected_retention_trials')
+        if (not isinstance(trials, (list, tuple)) or not trials or len(set(trials)) != len(trials)
+                or not isinstance(fractions, dict) or set(fractions) != set(trials)):
+            failures.append('Machine1 retention needs a complete measured ambiguity-parent one/zero pair set')
+        for trial, value in (fractions.items() if isinstance(fractions, dict) else ()):
+            if type(value) not in (int, float) or not math.isfinite(value) or value < .25:
+                failures.append(f'Machine1 {trial} retained fraction {value}; require >= 0.25 after native decay')
     if 'machine2' in machines:
         leak = machines['machine2'].get('off_target_read_act_max')
         if type(leak) not in (int, float) or not 0 <= leak < .02:
             failures.append('Machine2 off-target Read activation missing, nonfinite or outside [0, 0.02)')
+        contrast = machines['machine2'].get('guard_contrast')
+        for lane in ('key', 'query'):
+            measured = contrast.get(lane, {}) if isinstance(contrast, dict) else {}
+            if not isinstance(measured, dict):
+                measured = {}
+            on, off = measured.get('bf16_min_on_write_l2'), measured.get('bf16_max_off_write_l2')
+            if not (all(type(measured.get(k)) is int and measured[k] > 0 for k in ('on', 'off'))
+                    and all(type(v) in (int, float) and math.isfinite(v) for v in (on, off))
+                    and on > off >= 0):
+                failures.append(f'Machine2 held-out {lane} requires minimum positive bf16 write > maximum off-cursor write; got {on}, {off}')
+        if 'rank_r' in machines['machine2']:
+            binding = machines['machine2'].get('guard_binding') or {}
+            pairs = binding.get('pairs')
+            before, after = binding.get('mean_upstream'), binding.get('mean_candidate')
+            if not (type(pairs) is int and pairs > 0
+                    and all(type(v) in (int, float) and math.isfinite(v) for v in (before, after))
+                    and after > before):
+                failures.append(f'S2 held-out NoPE matched-minus-decoy margin requires positive uplift on bound pairs; got {pairs} pairs, {before} to {after}')
     router, router_failures = _held_out_router_rail(plan or {}, obligations, core_cv or {})
     failures.extend(router_failures)
     return dict(status='failed' if failures else 'passed', failures=failures, held_out_router=router,

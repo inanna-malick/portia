@@ -618,6 +618,7 @@ class _SolveRouter:
                 alpha_c = alpha_by_rule_sub.get((rid, c_i), 1.0)
                 wu_cal = wu * alpha_c
                 entry = {
+                    "obligation_id": rid,
                     "slot_lo": int(cur_s),
                     "slot_hi": int(cur_s + 2),
                     "w_gate": _pkg.torch.stack([wg, wg], dim=0).tolist(),
@@ -679,6 +680,7 @@ class _SolveRouter:
             scrub_entries, scrub_metrics = _pkg.compile_toolobs_decay_scrub(
                 self.meta, self.tensors, model=self.model, tokenizer=self.tokenizer,
                 aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale, guard_rows=self.synthetic_guard_rows,
+                fit_worlds=self.fit_trajs,
             )
             if scrub_entries:
                 self.banks_out.setdefault("Prefill:ToolObs", {})[str(self.aux_layer)] = scrub_entries

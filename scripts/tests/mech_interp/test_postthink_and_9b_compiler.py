@@ -31,7 +31,7 @@ from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_rec
 from mech_interp.sql_organs import compile_sql_cartridge as sql_compiler
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
-from mech_interp.sql_organs import wire_templates as wire
+from tests.mech_interp.fixtures import wire
 from tests.mech_interp.test_sql_organs import fixture_tokenizer
 
 
@@ -442,24 +442,24 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         style = wire.POST_THINK_WIRE_STYLE
         for path, labels, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
-            ids, schedule = machine1._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style, cold=not labels), fixture='cold')
+            ids, schedule = wire._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style, cold=not labels), fixture='cold')
             cold, *warm = [ids[span.start:span.stop] for span in schedule if span.role == 'think']
             self.assertEqual(cold[-3:], [248068, 271, 248069])
             self.assertTrue(all(tokens[-3:] != cold[-3:] for tokens in warm))
         user = '<|im_start|>user\nQuote <tool_response> literally.<|im_end|>\n'
         cold = wire.sql_turn('READ', '', 'SELECT 1', wire_style=style, cold=True)
         with self.assertRaisesRegex(ValueError, r'bad cold fixture: .*248068, 271, 248069.*got \['):
-            machine1._token_schedule(fixture_tokenizer(), user + cold, fixture='bad cold fixture', allow_completed_turn=True)
+            wire._token_schedule(fixture_tokenizer(), user + cold, fixture='bad cold fixture', allow_completed_turn=True)
         history = user + cold + wire.tool_response('1')
         thought = '[MODE: WRITE] is not the route.'
         for turn in (wire.sql_turn('READ', thought, 'SELECT 2', wire_style=style), wire.router_turn_open_prefill(style, short_thought=thought)):
-            ids, spans = machine1._token_schedule(tokenizer, history + turn, fixture='header in thought', allow_completed_turn=True)
+            ids, spans = wire._token_schedule(tokenizer, history + turn, fixture='header in thought', allow_completed_turn=True)
             think = [span for span in spans if span.role == 'think'][-1]
             self.assertIn(thought, tokenizer.decode(ids[think.start:think.stop]))
         with self.assertRaisesRegex(ValueError, 'cold thought'):
-            machine1._token_schedule(tokenizer, user + wire.router_turn_open_prefill(style), fixture='cold mismatch')
+            wire._token_schedule(tokenizer, user + wire.router_turn_open_prefill(style), fixture='cold mismatch')
         with self.assertRaisesRegex(ValueError, 'warm thought'):
-            machine1._token_schedule(tokenizer, user + cold + wire.tool_response('1') + wire.router_turn_open_prefill(style, cold=True),
+            wire._token_schedule(tokenizer, user + cold + wire.tool_response('1') + wire.router_turn_open_prefill(style, cold=True),
                                      fixture='warm mismatch')
         for thought in ('', '\n', '  '):
             with self.assertRaisesRegex(ValueError, 'short_thought'):
@@ -469,14 +469,14 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 wire.router_turn_open_prefill(style, short_thought='Seen ' + marker)
             bad = wire.router_turn_open_prefill(style, short_thought='Seen marker').replace('Seen marker', 'Seen ' + marker)
             with self.assertRaisesRegex(ValueError, 'raw stop marker'):
-                machine1._token_schedule(tokenizer, history + bad, fixture='raw stop marker')
+                wire._token_schedule(tokenizer, history + bad, fixture='raw stop marker')
 
     def test_partial_result_body_cannot_consume_detach(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         full = '<|im_start|>user\nInspect.<|im_end|>\n' + wire.assistant_turn(
             'RESULT', '', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE, cold=True)
         def schedule(text):
-            return machine1._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
+            return wire._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
         body = full.split('\n</result>')[0]
         self.assertEqual(schedule(body)[1][-1].bank, 'ModePayload:Result')
         self.assertEqual(schedule(body.split('RETURN')[0] + 'RETURN')[1][-1].bank, 'ModePayload:Result')
@@ -494,13 +494,13 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     schedule(text.replace('Done.', 'Done.' + tag + 'more'))
             sql = full.replace('RESULT]', 'READ]').replace('<result>', '<sql>').replace('</result>', '</sql>').replace('RETURN rows\nSummary: Done.', "SELECT '" + tag + "';")
             for text in (sql, sql.split('\n</sql>')[0]):
-                machine1._token_schedule(tokenizer, text, fixture='quoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
-                machine1._token_schedule(tokenizer, text.replace("'", '"'), fixture='quoted name', cursor_bank='ModePayload:Read', allow_completed_turn=True)
+                wire._token_schedule(tokenizer, text, fixture='quoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
+                wire._token_schedule(tokenizer, text.replace("'", '"'), fixture='quoted name', cursor_bank='ModePayload:Read', allow_completed_turn=True)
                 with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
-                    machine1._token_schedule(tokenizer, text.replace("'" + tag + "'", '1 /* ' + tag + ' */'),
+                    wire._token_schedule(tokenizer, text.replace("'" + tag + "'", '1 /* ' + tag + ' */'),
                                              fixture='SQL comment', cursor_bank='ModePayload:Read', allow_completed_turn=True)
                 with self.assertRaisesRegex(ValueError, 'premature route delimiter'):
-                    machine1._token_schedule(tokenizer, text.replace("'", ''), fixture='unquoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
+                    wire._token_schedule(tokenizer, text.replace("'", ''), fixture='unquoted SQL', cursor_bank='ModePayload:Read', allow_completed_turn=True)
         for suffix in ('', '<|im_end|>'):
             with self.assertRaisesRegex(machine1.Machine1ReplayError, 'complete ChatML turn suffix'):
                 schedule(body + '\n</result>' + suffix)
@@ -512,8 +512,8 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         from mech_interp.fisher_compiler import compile_toolobs_decay_scrub
         from mech_interp.workbench.payload import probe_result_and_abstain_cursor_shadowing
 
-        tokenizer = fixture_tokenizer(postthink_tokens=True)
-        tokenizer.add_tokens([']\n', ';\n'])
+        from tests.mech_interp.test_operational_replay import ByteTokenizer, observation_capture
+        tokenizer = ByteTokenizer()
         class RecordingModel(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -523,26 +523,26 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     SimpleNamespace(in_proj_a=SimpleNamespace(weight=torch.ones(1, 1)), in_proj_b=SimpleNamespace(weight=torch.zeros(1, 1)),
                                     A_log=torch.zeros(1), dt_bias=torch.zeros(1), out_proj=SimpleNamespace(weight=torch.ones(1, 1))))]
 
-            def forward(self, input_ids, use_cache):
+            def forward(self, input_ids, use_cache, past_key_values=None, **kwargs):
                 self.inputs.append(input_ids[0].tolist())
                 self.layers[0].mlp(input_ids.unsqueeze(-1).float())
-                return SimpleNamespace(logits=torch.zeros(1, 1, 9))
+                return SimpleNamespace(logits=torch.zeros(1, 1, 259), past_key_values=(past_key_values or 0) + input_ids.numel())
 
         model = RecordingModel()
-        meta = dict(wire_style=wire.POST_THINK_WIRE_STYLE)
+        meta = observation_capture(True)
+        meta.update(wire_style=wire.POST_THINK_WIRE_STYLE, row_trajectory_ids=[0]*4)
         legacy = probe_result_and_abstain_cursor_shadowing(model, tokenizer, {}, capture_meta=meta)
         self.assertIn('skipped', legacy)
         self.assertFalse(model.inputs)
-        with patch.object(rails, 'CartridgeBankMounter'):
-            rails.v5_shadow(model, tokenizer, {'header': meta}, dict(fork_token_offset=1, promote_token_id=2, suppress_token_ids=[3]),
-                            dict(promote_token_id=7, suppress_token_ids=[6]))
-        self.assertEqual(len(model.inputs), 5)
         guard_rows = {}
         tensors = {'activations.0': torch.zeros(4, 1)}
         with patch('mech_interp.fisher_compiler._get_norm_multiplier', return_value=torch.ones(1)), \
              patch('mech_interp.fisher_compiler.solve_fisher_reverse_bias_slot_pair', return_value=(torch.ones(1), torch.ones(1))) as solver:
-            entries, _ = compile_toolobs_decay_scrub(meta, tensors, model=model, tokenizer=tokenizer,
+            entries, measured = compile_toolobs_decay_scrub(meta, tensors, model=model, tokenizer=tokenizer,
                                         aux_layer=0, base_m=2, eff_scale=1., guard_rows=guard_rows)
+        self.assertEqual(measured['operational_observations'], 3)
+        for observation in meta['operational_tape']['spans'][-3:]:
+            self.assertIn(observation['token_ids'], model.inputs)
         scrub, = entries
         bank = 'Prefill:ToolObs'
         negatives = guard_rows[f'negative_rows.{bank}.0.toolobs_decay_scrub']
@@ -557,17 +557,6 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         scrub['w_down'] = [[1., 1.]]
         with self.assertRaisesRegex(ValueError, 'toolobs_decay_scrub.*bf16_write_l2_max'):
             rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
-        self.assertEqual(len(model.inputs), 12)
-        for ids in model.inputs:
-            text = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
-            cursor = 'ModePayload:Abstain' if text.endswith('<to_user>\n') else 'ModePayload:Result'
-            expected, spans = machine1._token_schedule(tokenizer, text, fixture='probe', cursor_bank=cursor)
-            self.assertEqual(ids, expected)
-            self.assertIn([248068, 271, 248069], [ids[pos:pos + 3] for pos in range(len(ids))])
-            self.assertEqual(ids.count(60), text.count('[MODE:'))
-            for span in spans:
-                if span.role == 'payload':
-                    self.assertNotIn(tokenizer.convert_tokens_to_ids(';\n'), ids[span.start:span.stop])
 
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
         self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B-Base"), "pre_think_with_plan")
@@ -602,7 +591,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         self.assertEqual(spans_raw[-1].span_role, "cursor")
         self.assertEqual(spans_raw[-1].text, "\n[MODE:")
 
-        ids, schedule = machine1._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink")
+        ids, schedule = wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink")
         self.assertFalse(any(sp.bank.startswith("ModePlan:") for sp in schedule))
 
         # Final cursor span must have Base on <think>...</think> and OrientTrunk on \n[MODE: with marker at final ':'
@@ -634,111 +623,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         # Observation-to-assistant boundary check must also guard PostThinkDirect <think> opener
         tokenizer.add_tokens(["\n<|im_start|>assistant"])
         with self.assertRaisesRegex(machine1.Machine1ReplayError, r"observation-to-assistant"):
-            machine1._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink_boundary")
-
-    def test_postthink_machine1_recapture_and_witness_retention(self) -> None:
-        tokenizer = fixture_tokenizer(postthink_tokens=True)
-        markers = [
-            "-- kiln_batches (3 rows",
-            "\n(4 rows)",
-            "-- repeated unchanged read",
-            "</tool_response>",
-            "\n(1 rows)",
-            "\n(0 rows)",
-            "CREATE TABLE",
-            " READ",
-            "Hello!",
-        ]
-        other_counts = [f"\n({count} rows)" for count in (2, 3, 5, 6)]
-        tokenizer.add_tokens([*markers, *other_counts])
-        _, multi, _, _, one, zero, ddl, _, hello_tid = tokenizer.convert_tokens_to_ids(markers)
-        multis = [multi, *tokenizer.convert_tokens_to_ids(other_counts)]
-
-        class TinyPostThinkModel(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.scale = nn.Parameter(torch.tensor(1.0))
-                self.bank = "Base"
-                self.tx_enabled = True
-                dn = nn.Identity()
-                dn.in_proj_a = nn.Identity()
-                dn.dt_bias, dn.A_log = torch.tensor([-5.0]), torch.zeros(1)
-                self.layers = [
-                    SimpleNamespace(mlp=nn.Identity(), post_attention_layernorm=nn.Identity(), self_attn=nn.Identity()),
-                    SimpleNamespace(linear_attn=dn, mlp=nn.Identity(), post_attention_layernorm=nn.Identity()),
-                ]
-
-            def forward(self, input_ids: torch.Tensor, use_cache: bool, past_key_values=None, **_kwargs):
-                carry = 0 if past_key_values is None else past_key_values.carry
-                state = torch.zeros(1, 2, 2) if past_key_values is None else past_key_values.state
-                previous = 0.0 if past_key_values is None else past_key_values.conv
-                if hello_tid in input_ids:
-                    carry = 5
-                values = torch.ones_like(input_ids).float()
-                gates = self.layers[1].linear_attn.in_proj_a(torch.zeros_like(values).unsqueeze(-1))
-                state = state * torch.exp(-torch.nn.functional.softplus(gates - 5).sum())
-                if self.bank == "Prefill:ToolObs":
-                    if ddl in input_ids:
-                        carry = 4
-                    elif any(t in input_ids for t in multis):
-                        carry = 1
-                        if self.tx_enabled:
-                            state[0, 0, 0] += 1.0
-                    elif carry == 1 and (one in input_ids or zero in input_ids):
-                        carry = 2 if one in input_ids else 3
-                        key = torch.nn.functional.normalize(torch.tensor([[0.5 + previous, 1.0]]), dim=1)
-                        state, _ = step_deltanet_recurrence_state(
-                            state, key, torch.tensor([[0.0, 1.0]]), torch.ones(1), torch.ones(1)
-                        )
-                received = carry if self.bank == "OrientTrunk" else 0
-                rows = self.layers[0].mlp(torch.stack((values, torch.full_like(values, received)), dim=-1) * self.scale)
-                self.layers[1].mlp(torch.stack((torch.ones_like(values), values), dim=-1))
-                cache = SimpleNamespace(
-                    carry=carry,
-                    conv=float(input_ids[0, -1] >= 0) / 2.0,
-                    state=state,
-                    get_recurrent_state=lambda layer, state_idx=0: state[None],
-                )
-                return SimpleNamespace(logits=rows, past_key_values=cache if use_cache else None)
-
-        class Mount:
-            def __init__(self, model_m, manifest_m):
-                self.model = model_m
-                self.set_config(manifest_m)
-
-            def set_config(self, manifest_m):
-                self.model.tx_enabled = any(
-                    e["slot_lo"] == 3 for e in manifest_m["banks"].get("Prefill:ToolObs", {}).get("0", [])
-                )
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def mount(self, bank):
-                if isinstance(bank, dict):
-                    self.set_config(bank)
-                else:
-                    self.model.bank = bank
-
-        model = TinyPostThinkModel()
-        entry = {"w_gate": [[-8.0, 0.0]], "w_up": [[1.0, 0.0]]}
-        obs = [entry | {"slot_lo": idx} for idx in range(4)]
-        eye = [{"slot_lo": 4, "w_gate": [[-8.0, 0.0]], "w_up": [[1.0, 0.0]]}]
-        manifest = {
-            "model_id": "Qwen/Qwen3.5-9B",
-            "header": {"model_family": "Qwen/Qwen3.5-9B"},
-            "banks": {"Prefill:ToolObs": {"0": obs}, "OrientTrunk": {"0": [entry], "1": eye}},
-        }
-        with patch.object(machine1, "CartridgeBankMounter", Mount):
-            receipt = machine1.recapture_machine1_grazing(model, tokenizer, manifest, 0, obs, [entry], eye, [0])
-        self.assertEqual(receipt["wire_style"], "post_think_direct")
-        self.assertEqual(receipt["off_target_boundary_grazing_count"], 0)
-        self.assertLess(receipt["off_target_act_max"], 0.02)
-        for frac in receipt["witness_retained_fractions"].values():
-            self.assertAlmostEqual(frac, 0.5, places=4)
+            wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink_boundary")
 
     def test_exit_speaker_policy_reaches_orient_solver_from_legacy_and_custom_plans(self):
         from mech_interp import fisher_compiler as fisher
@@ -962,19 +847,58 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             max_slot_hi=12352,
         )
         self.assertTrue(eye_entries)
-        calls = analyzer.compute_full_head_and_source_attribution.call_args_list
-        self.assertEqual(len(calls), 2)
-        for call in calls:
-            chat, = call.args
-            ids = call.kwargs['input_ids_override']
-            expected, spans = machine1._token_schedule(tokenizer, chat, fixture='ribbon', cursor_bank='OrientTrunk')
-            self.assertEqual(ids, expected)
-            self.assertEqual(call.kwargs['token_pos'], len(ids) - 1)
-            thinks = [ids[span.start:span.stop] for span in spans if span.role == 'think']
-            self.assertEqual(thinks[0][-3:], [248068, 271, 248069])
-            self.assertNotIn(tokenizer.convert_tokens_to_ids(']\n'), ids)
+        # This geometry-only archive predates native worker tapes. It supplies no measured habit probes.
+        analyzer.compute_full_head_and_source_attribution.assert_not_called()
         self.assertEqual(eye_metrics["gqa_layer"], 27)
         self.assertLess(eye_metrics["bg_max_act"], 0.02)
+
+    def test_habit_head_attribution_uses_the_recorded_fit_prefix_and_candidates_on_both_wires(self):
+        from copy import deepcopy
+        from mech_interp.fisher_compiler.ribbon import _operational_habit_head_dla
+        from mech_interp.sql_organs.operational_replay import load_operational_tapes
+        from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks, observation_capture
+
+        tokenizer = ByteTokenizer()
+        for post in (False, True):
+            meta = captured_forks(post)
+            raw = meta['operational_tape']
+            refusal, result, warm = meta['oracle_decisions']
+            warm['world_id'] = 2
+            odd = deepcopy(warm)
+            odd['world_id'] = 3
+            meta['oracle_decisions'] = [odd]
+            observed = observation_capture(post)['operational_tape']
+            raw['spans'].append(observed['spans'][-1])
+            observation_id = len(raw['spans']) - 1
+            for previous, row in ((refusal, 7), (result, 9)):
+                parent = 0
+                for idx in previous['tape']['turn']:
+                    raw['prefixes'].append(dict(parent=parent, span=idx))
+                    parent = len(raw['prefixes']) - 1
+                raw['prefixes'].append(dict(parent=parent, span=observation_id, observation=observed['prefixes'][-1]['observation']))
+                decision = deepcopy(warm)
+                decision.update(positive_router_row=row, router_row=row)
+                decision['tape']['history'] = len(raw['prefixes']) - 1
+                meta['oracle_decisions'].append(decision)
+            odd['positive_router_row'] = 1
+            tapes = load_operational_tapes(meta, tokenizer)
+            index = {t.fixture: t for t in tapes if t.world_id == 2}
+            with self.subTest(post=post), patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer') as cls:
+                analyzer = cls.return_value
+                analyzer._resolve_single_token_id.side_effect = {' RESULT': 1, ' ABSTAIN': 2, ' READ': 3}.__getitem__
+                attribution = analyzer.compute_full_head_and_source_attribution
+                attribution.return_value = {'gqa_heads': [SimpleNamespace(layer=7, head_idx=0, head_dla=2.)]}
+                scores, receipt = _operational_habit_head_dla(meta, tokenizer, object(), {2}, {7, 9}, 22)
+                self.assertAlmostEqual(scores[7, 0], 2.9)
+                self.assertEqual(receipt['missing_prior_banks'], [])
+                self.assertEqual(len(receipt['samples']), 2)
+                for call, sample in zip(attribution.call_args_list, receipt['samples'], strict=True):
+                    tape = index[sample['fixture']]
+                    pos = tape.cursor('router')
+                    self.assertEqual(call.kwargs['input_ids_override'], list(tape.ids[:pos + 1]))
+                    self.assertEqual(call.kwargs['token_pos'], pos)
+                    self.assertEqual(call.kwargs['cand_a_id'], {'READ': 3, 'ABSTAIN': 2}[sample['candidate']])
+                    self.assertEqual(call.kwargs['cand_b_id'], 1)
 
     def test_chunked_vocab_gram_cholesky_matches_exact_gram(self) -> None:
         d, vocab = 16, 4096

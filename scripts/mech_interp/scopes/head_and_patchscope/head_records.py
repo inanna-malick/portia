@@ -7,6 +7,7 @@ from . import (
     Dict,
     List,
     Optional,
+    Sequence,
     SourceTokenAttributionItem,
     Tuple,
     ValueWeightedGQAHeadRecord,
@@ -262,6 +263,8 @@ class _HeadRecords:
         target_neuron_layer: Optional[int] = None,
         target_neuron_col: Optional[int] = None,
         top_k_sources: int = 8,
+        *,
+        input_ids_override: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """
         Compute exact Value-Weighted Source-Token Attribution (`DLA_src`) across all Full-GQA
@@ -276,6 +279,7 @@ class _HeadRecords:
             target_neuron_layer=target_neuron_layer,
             target_neuron_col=target_neuron_col,
             top_k_sources=top_k_sources,
+            input_ids_override=input_ids_override,
         )
         return {
             "token_pos": res["token_pos"],

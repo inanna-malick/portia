@@ -345,6 +345,38 @@ class XRayTelemetryV3Tests(unittest.TestCase):
         for h in comp["top_heads"]:
             self.assertLess(h["conservation_err_dla"], 1e-4)
 
+    def test_native_gqa_source_ranges_reach_the_model_without_retokenization(self) -> None:
+        ids = (65, 66, 45, 65, 66, 58)
+        baseline = HeadAndPatchscopeAnalyzer(self.vlm, self.tok).compute_value_weighted_gqa_source_attribution(
+            self.tok.decode(list(ids)), len(ids) - 1, 41, 42, 0, 0,
+        )
+        embedded = []
+        with self.vlm.model.language_model.embed_tokens.register_forward_pre_hook(
+            lambda _, args: embedded.append(args[0][0].tolist())
+        ):
+            result = probe_gqa_source_span_competition(
+                self.vlm, self.tok, "unrelated serialized text", 41, 42, input_ids_override=ids,
+                source_token_ranges={"later_AB": (3, 5), "fork": (5, 6)},
+            )
+        self.assertEqual(embedded, [list(ids)])
+        self.assertEqual(result["cursor_pos"], 5)
+        self.assertEqual(result["span_token_ranges"], {"later_AB": [3, 5], "fork": [5, 6]})
+        for name, (lo, hi) in result["span_token_ranges"].items():
+            expected = sum(sum(h.all_source_dla[lo:hi]) for h in baseline["gqa_heads"])
+            self.assertAlmostEqual(result["span_dla_all_gqa"][name], expected, places=6)
+
+    def test_native_gqa_invalid_coordinates_fail(self) -> None:
+        for ids, bounds in [
+            ((), (0, 1)), ((False, 7), (0, 1)), ((128,), (0, 1)), ((7,), (-1, 1)),
+            ((7,), (0, 2)), ((7,), (1, 1)), ((7,), (0, 1.0)),
+        ]:
+            with self.subTest(ids=ids, bounds=bounds), self.assertRaisesRegex(ValueError, "GQA"):
+                probe_gqa_source_span_competition(self.vlm, self.tok, "", 41, 42, input_ids_override=ids,
+                                                  source_token_ranges={"test": bounds})
+        with self.assertRaisesRegex(ValueError, "explicit source token ranges"):
+            probe_gqa_source_span_competition(self.vlm, self.tok, "AB", 41, 42, {"x": "B"},
+                                              input_ids_override=(65, 66))
+
     def test_parameterized_yang_3term_deltanet_and_wire_span_conservation(self) -> None:
         scope = DeltaNetStateScope(self.vlm, self.tok)
         wire = (
@@ -544,11 +576,7 @@ class XRayTelemetryV3Tests(unittest.TestCase):
             self.assertTrue(f5.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
             shad = probe_result_and_abstain_cursor_shadowing(self.vlm, self.tok, round2_cart, target_layer=6)
-            self.assertEqual(shad["probe_kind"], "SYNTHETIC_FIXED_WIRE_PROBE")
-            self.assertNotEqual(
-                shad["result_pos2_tokens"]["promote_nonempty_id"],
-                shad["result_pos2_tokens"]["suppress_empty_id"],
-            )
+            self.assertIn('skipped', shad)
             f6 = render_payload_cursor_shadowing_and_silence_card(sil_r2, shad, tmp_p / "fig6.png")
             self.assertTrue(f6.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
             f6_skip = render_payload_cursor_shadowing_and_silence_card(

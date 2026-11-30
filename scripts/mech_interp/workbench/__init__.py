@@ -244,10 +244,10 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         )
         silence_diag["manifest_provenance"] = "cv_fold_full"
         in_sample_silence_diag = None
-    shadowing_diag = probe_result_and_abstain_cursor_shadowing(
+    shadowing_diag = {'skipped': 'ModePayload banks omitted under --fast-cv.'} if args.fast_cv else probe_result_and_abstain_cursor_shadowing(
         model,
         tokenizer,
-        full_res["manifest"],
+        cv_eval_manifest,
         target_layer=layer,
         capture_meta=meta,
     )

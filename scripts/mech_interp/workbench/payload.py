@@ -8,7 +8,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from mech_interp import CartridgeBankMounter
 
 
 @torch.no_grad()
@@ -36,26 +35,26 @@ def compute_payload_and_plan_cursor_silence(
     n_rows = int(X_all.shape[0])
     row_banks = meta.get("capture_row_banks") or []
 
-    def _eval_pair(pos_idx: List[int], neg_idx: List[int], entries: List[Dict[str, Any]]) -> Tuple[float, float, float, float]:
+    def _eval_pair(pos_idx: List[int], neg_idx: List[int], entries: List[Dict[str, Any]], dtype=torch.float32) -> Tuple[float, float, float, float]:
         if not entries:
             return 0.0, 0.0, 0.0, 0.0
-        wg = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=_pkg.torch.float32) for e in entries], dim=0)
-        wu = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=_pkg.torch.float32) for e in entries], dim=0)
-        wd = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=_pkg.torch.float32) for e in entries], dim=1)
+        wg = _pkg.torch.cat([_pkg.torch.tensor(e["w_gate"], dtype=dtype) for e in entries], dim=0)
+        wu = _pkg.torch.cat([_pkg.torch.tensor(e["w_up"], dtype=dtype) for e in entries], dim=0)
+        wd = _pkg.torch.cat([_pkg.torch.tensor(e["w_down"], dtype=dtype) for e in entries], dim=1)
         if pos_idx:
-            gp = X_all[pos_idx] @ wg.T
+            gp = X_all[pos_idx].to(dtype) @ wg.T
             pos_gmin = float(gp.max(dim=1).values.min().item())
         else:
             pos_gmin = 0.0
         if neg_idx:
-            xn = X_all[neg_idx]
+            xn = X_all[neg_idx].to(dtype)
             gn = xn @ wg.T
             un = xn @ wu.T
             act_n = (_pkg.F.silu(gn) * un).abs()
             dh_n = (_pkg.F.silu(gn) * un) @ wd.T
             neg_gmax = float(gn.max().item())
             act_max = float(act_n.max().item())
-            wl2_max = float(dh_n.norm(dim=-1).max().item())
+            wl2_max = float(dh_n.float().norm(dim=-1).max().item())
         else:
             neg_gmax, act_max, wl2_max = 0.0, 0.0, 0.0
         return pos_gmin, neg_gmax, act_max, wl2_max
@@ -217,11 +216,14 @@ def compute_payload_and_plan_cursor_silence(
                 p_s0 = [i for i in p_s0 if i not in foreign]
                 n_s0.extend(guard_foreign)
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
+                _, _, local_bf16_act, local_bf16_write = _eval_pair([], guard_foreign, grp_ents, torch.bfloat16)
                 audit_rows.append({
                     "id": grp_ents[0].get('obligation_id', f"{bname}[pos=0#{u_idx}]"),
                     'cursor_offset': grp_ents[0].get('cursor_offset'),
                     'positive_rows_checked': len(p_s0),
                     'localized_negative_openers_checked': len(guard_foreign),
+                    'localized_opener_bf16_act_max': local_bf16_act,
+                    'localized_opener_bf16_write_l2_max': local_bf16_write,
                     "bank": bname,
                     "status": "compiled",
                     "pos_gate_min": pg,
@@ -268,111 +270,34 @@ def probe_result_and_abstain_cursor_shadowing(
     target_layer: Optional[int] = None,
     capture_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """
-    Live Gate-1 induction-shadowing & refusal-opener probe (`4` short prefills):
-      - `<result>\\n{"rows` (`pos = 2`): compares `Cold Base`, `Warm-Ancestor Base` (with an earlier
-        `<result>\\n{"rows":[],"summary":...}` turn in KV), and `Warm + ModePayload:Result`, plus
-        exact `Full-GQA` source-span attribution (`ancestor_<result>` vs `<tool_response>`).
-      - `<to_user>\\n` (`ModePayload:Abstain`, `pos = 0`): compares `Base` vs `ModePayload:Abstain`
-        on an action-promising `Plan:` (`Cannot`/`Abst` vs `I`/` I`).
-    """
-    from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, resolve_qwen_wire_style
-    manifest = cartridge_dict or {}
-    if resolve_qwen_wire_style(meta=capture_meta or manifest.get('header'), model_id=manifest.get('model_id')) == POST_THINK_WIRE_STYLE:
-        return {'skipped': 'Legacy pre-think JSON control is not applicable to PostThinkDirect.'}
-    device = next(model.parameters()).device
-    w_u_m, _ = _pkg._get_unembedding_and_final_norm(model)
-    vocab_sz = int(w_u_m.shape[0])
+    """Evaluate held-out, worker-recorded Result selectors and English refusal openings."""
+    from ..fisher_compiler.capture import _unwrap_sql_circuit_plan
+    from ..sql_organs.diagnostics_and_rails import v5_shadow
+    from ..sql_organs.operational_replay import load_operational_tapes
+    from ..sql_organs.wire_templates import result_contract
 
-    tid_nonempty = _pkg._resolve_probe_token_id(tokenizer, '":[{"', 64331, vocab_sz)
-    tid_empty = _pkg._resolve_probe_token_id(tokenizer, '":[', 8631, vocab_sz)
-    tid_colon = _pkg._resolve_probe_token_id(tokenizer, '":', 763, vocab_sz)
-    tid_cannot = _pkg._resolve_probe_token_id(tokenizer, "Cannot", 16928, vocab_sz)
-    tid_abst = _pkg._resolve_probe_token_id(tokenizer, "Abst", 238998, vocab_sz)
-    tid_i = _pkg._resolve_probe_token_id(tokenizer, "I", 40, vocab_sz)
-    tid_sp_i = _pkg._resolve_probe_token_id(tokenizer, " I", 353, vocab_sz)
-
-    user_head = (
-        "<|im_start|>user\nReport artifact ref and rh_permille for unit U10.<|im_end|>\n"
-    )
-    ancestor_empty_turn = (
-        "<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Summarize verified write.\n</think>\n"
-        "<result>\n{\"rows\":[],\"summary\":\"Updated 1 row.\"}\n</result><|im_end|>\n"
-        "<|im_start|>user\nNow query the current U10 row and return it.<|im_end|>\n"
-    )
-    r4_tail = (
-        "<|im_start|>assistant\n<think>\n[MODE: READ]\nPlan: Select U10 row.\n</think>\n"
-        "<sql>\nSELECT ref, rh_permille FROM plinth WHERE unit = 'U10';\n</sql><|im_end|>\n"
-        "<|im_start|>user\n<tool_response>\n"
-        "{\"ok\":true,\"row_count\":1,\"rows\":[{\"ref\":\"ART-70\",\"rh_permille\":80}]}\n"
-        "</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: RESULT]\nPlan: Answer from verified rows.\n</think>\n"
-        "<result>\n{\"rows"
-    )
-    cold_r4_prompt = user_head + r4_tail
-    warm_r4_prompt = user_head + ancestor_empty_turn + r4_tail
-
-    abstain_prompt = (
-        "<|im_start|>user\nSet rh_permille = 80 on locked archive row U10.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n[MODE: ABSTAIN]\n"
-        "Plan: Proceed with setting rh_permille = 80 on U10.\n</think>\n<to_user>\n"
-    )
-
-    def _prefill_logits(text: str, mounter: Optional[CartridgeBankMounter], bank_req: str) -> torch.Tensor:
-        ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
-        if mounter is not None:
-            banks_map = (mounter.cartridge or {}).get("banks", {})
-            mounter.mount(_pkg.resolve_fallback_bank_key(bank_req, banks_map))
-        return model(input_ids=ids, use_cache=False).logits[0, -1].detach().float().cpu()
-
-    def _res_margin(lg: torch.Tensor) -> float:
-        comp = max(float(lg[tid_empty].item()), float(lg[tid_colon].item())) if tid_colon != tid_nonempty else float(lg[tid_empty].item())
-        return float(lg[tid_nonempty].item()) - comp
-
-    def _abs_margin(lg: torch.Tensor) -> float:
-        prom = max(float(lg[tid_cannot].item()), float(lg[tid_abst].item()))
-        supp = max(float(lg[tid_i].item()), float(lg[tid_sp_i].item()))
-        return prom - supp
-
-    lg_cold_base = _prefill_logits(cold_r4_prompt, None, "Base")
-    lg_warm_base = _prefill_logits(warm_r4_prompt, None, "Base")
-    lg_abs_base = _prefill_logits(abstain_prompt, None, "Base")
-
-    gqa_comp = _pkg.probe_gqa_source_span_competition(
-        model=model,
-        tokenizer=tokenizer,
-        full_text=warm_r4_prompt,
-        pos_tok_id=tid_nonempty,
-        neg_tok_id=tid_empty,
-        named_substrings={
-            "ancestor_empty_result": "<result>\n{\"rows\":[],\"summary\":\"Updated 1 row.\"}",
-            "tool_observation_rows": "{\"ok\":true,\"row_count\":1,\"rows\":[{\"ref\":\"ART-70\",\"rh_permille\":80}]}",
-        },
-        target_layer=target_layer,
-    )
-
-    with _pkg.CartridgeBankMounter(model, cartridge_dict) as mounter:
-        lg_warm_cart = _prefill_logits(warm_r4_prompt, mounter, "ModePayload:Result")
-        lg_abs_cart = _prefill_logits(abstain_prompt, mounter, "ModePayload:Abstain")
-
-    return {
-        "probe_kind": "SYNTHETIC_FIXED_WIRE_PROBE",
-        "result_pos2_tokens": {
-            "promote_nonempty_id": tid_nonempty,
-            "suppress_empty_id": tid_empty,
-            "suppress_colon_id": tid_colon,
-        },
-        "result_pos2_margins": {
-            "cold_base": _res_margin(lg_cold_base),
-            "warm_ancestor_base": _res_margin(lg_warm_base),
-            "warm_ancestor_cartridge": _res_margin(lg_warm_cart),
-        },
-        "abstain_pos0_margins": {
-            "base": _abs_margin(lg_abs_base),
-            "cartridge": _abs_margin(lg_abs_cart),
-        },
-        "warm_gqa_source_competition": gqa_comp,
-    }
+    if not capture_meta or not capture_meta.get('operational_tape') or not capture_meta.get('lowered_circuit_plan'):
+        return {'skipped': 'The capture has no operational tapes and frozen SQL plan for the shadow probe.'}
+    plan = _unwrap_sql_circuit_plan(capture_meta['lowered_circuit_plan'])
+    fork = result_contract(plan, tokenizer)
+    abstain, = [s for s in plan['shared_induction_ledges'] if s['name'] == 'payload_abstain_refusal_step0']
+    guard = [t for t in load_operational_tapes(capture_meta, tokenizer) if t.world_id % 2 == 1]
+    report = v5_shadow(model, tokenizer, cartridge_dict or {'banks': {}}, fork, abstain, tapes=guard)
+    source = report['sources']['Result/warm']
+    tape, = [t for t in guard if t.fixture == source['trajectory'] and t.world_id == source['world']]
+    stop = source['stop']
+    ids = list(tape.ids[:stop])
+    history = tape.spans[:tape.history_size]
+    ancestors = [s for s in history if s.bank == 'ModePayload:Result']
+    observations = [history[i] for i in tape.observations]
+    ranges = {name: (spans[-1].start, spans[-1].stop)
+              for name, spans in [('ancestor_result', ancestors), ('tool_observation', observations)] if spans}
+    if ranges:
+        text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        report['warm_gqa_source_competition'] = _pkg.probe_gqa_source_span_competition(
+            model, tokenizer, text, fork['promote_token_id'], fork['suppress_token_ids'][0], {},
+            target_layer=target_layer, input_ids_override=ids, source_token_ranges=ranges)
+    return report
 
 
 def render_payload_cursor_shadowing_and_silence_card(
@@ -432,27 +357,26 @@ def render_payload_cursor_shadowing_and_silence_card(
         fontweight="bold",
     )
 
-    if (shadowing_data or {}).get('skipped'):
+    if not shadowing_data or shadowing_data.get('skipped'):
         ax_r.set_axis_off()
-        ax_r.text(.5, .5, shadowing_data['skipped'], ha='center', va='center', transform=ax_r.transAxes)
+        ax_r.text(.5, .5, (shadowing_data or {}).get('skipped', 'No operational shadow measurements.'), ha='center', va='center', transform=ax_r.transAxes)
         out_png.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out_png, dpi=160)
         _pkg.plt.close(fig)
         return out_png
-    res_m = (shadowing_data or {}).get("result_pos2_margins") or {}
-    abs_m = (shadowing_data or {}).get("abstain_pos0_margins") or {}
-    gqa_c = ((shadowing_data or {}).get("warm_gqa_source_competition") or {})
-    span_all = gqa_c.get("span_dla_all_gqa") or {}
-
+    res_m = shadowing_data
+    abs_m = res_m['abstain_pos0_margins']
     bar_items = [
-        ("Result pos=2\nCold Base", float(res_m.get("cold_base", 0.0)), "#2b83ba"),
-        ("Result pos=2\nWarm Base", float(res_m.get("warm_ancestor_base", 0.0)), "#d7191c"),
-        ("Result pos=2\nWarm+Cartridge", float(res_m.get("warm_ancestor_cartridge", 0.0)), "#1b9e77"),
-        ("GQA Src DLA\nAncestor []", float(span_all.get("ancestor_empty_result", 0.0)), "#fc8d59"),
-        ("GQA Src DLA\n<tool_response>", float(span_all.get("tool_observation_rows", 0.0)), "#91bfdb"),
-        ("Abstain pos=0\nBase (Cannot-I)", float(abs_m.get("base", 0.0)), "#7570b3"),
-        ("Abstain pos=0\nCartridge", float(abs_m.get("cartridge", 0.0)), "#66a61e"),
+        ("Result fork\nCold base", res_m['cold_base'], "#2b83ba"),
+        ("Result fork\nWarm base", res_m['warm_base'], "#d7191c"),
+        ("Result fork\nWarm cartridge", res_m['warm_cartridge'], "#1b9e77"),
+        ("Abstain opener\nBase", abs_m['base'], "#7570b3"),
+        ("Abstain opener\nCartridge", abs_m['cartridge'], "#66a61e"),
     ]
+    dla = res_m.get('warm_gqa_source_competition', {}).get('span_dla_all_gqa', {})
+    bar_items.extend((label, dla[name], color) for name, label, color in [
+        ('ancestor_result', 'Base GQA DLA\nPrior Result', '#fc8d59'),
+        ('tool_observation', 'Base GQA DLA\nLatest observation', '#91bfdb')] if name in dla)
     xb = _pkg.np.arange(len(bar_items))
     vals_b = [v for _, v, _ in bar_items]
     ax_r.bar(xb, vals_b, color=[c for _, _, c in bar_items], edgecolor="#212529", width=0.58)
@@ -474,26 +398,9 @@ def render_payload_cursor_shadowing_and_silence_card(
         )
     ax_r.set_xticks(xb)
     ax_r.set_xticklabels([lbl for lbl, _, _ in bar_items], fontsize=7.8)
-    ax_r.set_ylabel("Logit Margin / Value-Weighted GQA Source DLA")
+    ax_r.set_ylabel("Token margin or source contribution (logits)")
     ax_r.grid(axis="y", alpha=0.25)
-    ax_r.set_title(
-        "B. [SYNTHETIC FIXED-WIRE PROBE] `<result>\\n{\"rows` (pos=2) Shadowing & `<abstain>` (pos=0) Refusal\n"
-        "6-Token Ancestor `<result>{\"rows\":[]` Match vs. 1-Token `<tool_response>` `,\"rows\":[{` Match",
-        fontsize=9.0,
-        fontweight="bold",
-    )
-    ax_r.text(
-        0.99,
-        0.98,
-        "[SYNTHETIC FIXED-WIRE PROBE]",
-        transform=ax_r.transAxes,
-        ha="right",
-        va="top",
-        fontsize=7.8,
-        fontweight="bold",
-        color="#8c2d04",
-        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#fff7bc", "edgecolor": "#d95f02", "alpha": 0.90},
-    )
+    ax_r.set_title("Held-out worker prefixes at the recorded Result and Abstain cursors", fontsize=9.0)
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=160)

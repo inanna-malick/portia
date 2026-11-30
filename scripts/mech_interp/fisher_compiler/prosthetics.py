@@ -438,7 +438,7 @@ def compile_orient_unblending_clutches(
 def compile_toolobs_decay_scrub(
     meta: Dict[str, Any], tensors: Dict[str, torch.Tensor], *, model: Optional[nn.Module],
     tokenizer: Optional[Any], aux_layer: Optional[int], base_m: int, eff_scale: float,
-    guard_rows: Optional[Dict[str, torch.Tensor]] = None,
+    guard_rows: Optional[Dict[str, torch.Tensor]] = None, fit_worlds: Optional[set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Compile a 2-slot static `bf16` `DecayScrub` diode on `Prefill:ToolObs` at `aux_layer` (`0` runtime hooks)."""
     if model is None or tokenizer is None or aux_layer is None or f"activations.{aux_layer}" not in tensors:
@@ -452,49 +452,45 @@ def compile_toolobs_decay_scrub(
         return [], {}
     X_aux_all = tensors[f"activations.{aux_layer}"].float()
     d, dev = int(X_aux_all.shape[1]), next(model.parameters()).device
-    sel_obs = [
-        " rec_id \n--------\n(0 rows)",
-        " rec_id \n--------\n(0 rows)\n-- session_access: READ_ONLY (writes disabled)",
-        " rec_id | metric_val \n--------+------------\n 101 | 42 \n(1 rows)",
-        " rec_id | status_tag \n--------+------------\n 204 | 'OPEN' \n(1 rows)\n-- session_access: READ_ONLY (writes disabled)",
-        " rec_id \n--------\n 101 \n 102 \n(2 rows)",
-    ]
-    prb_obs = [
-        "-- tbl_alpha (1 rows, pk: rec_id)\n-- tbl_beta (0 rows)",
-        "-- table: tbl_alpha (1 rows)\nCREATE TABLE tbl_alpha (\n  rec_id INTEGER PRIMARY KEY\n);",
-    ]
+    if "operational_tape" not in meta:
+        # Historic sidecars have no bank-authenticated observation replay.
+        return [], {"status": "missing_operational_tape"}
+    from ..sql_organs.operational_replay import load_operational_tapes, replay_tape
+    tapes = load_operational_tapes(meta, tokenizer)
+    probes = {}
+    for tape in tapes:
+        if fit_worlds is not None and tape.world_id not in fit_worlds:
+            continue
+        for idx, receipt in tape.observations.items():
+            kind = receipt['kind']
+            if kind not in ('read', 'catalog', 'describe'):
+                continue
+            span = tape.spans[idx]
+            key = tape.world_id, kind, min(2, receipt['visible_rows']) if kind == 'read' else None
+            if key not in probes or (span.stop, tape.fixture) < (probes[key][1].stop, probes[key][0].fixture):
+                probes[key] = tape, span
     pos_acts, neg_acts, captured = [], [], []
-    h_pre = layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _m, inp: captured.append(inp[0].detach().float().cpu()))
-    try:
-        with torch.no_grad():
-            from ..sql_organs.machine1_deltanet_eyelid import _token_schedule
-            from ..sql_organs.wire_templates import POST_THINK_WIRE_STYLE, assistant_turn, resolve_qwen_wire_style, tool_response
-            style = resolve_qwen_wire_style(meta=meta)
-            for is_sel, obs_list in ((True, sel_obs), (False, prb_obs)):
-                for idx_o, body in enumerate(obs_list):
-                    sql = "SELECT * FROM tbl_alpha;" if is_sel else ("SHOW TABLES;", "DESCRIBE tbl_alpha;")[idx_o]
-                    mode_lbl = "READ" if is_sel else "PROBE"
-                    chat = (f"<|im_start|>user\nCheck record {idx_o + 10}.<|im_end|>\n"
-                            + assistant_turn(mode_lbl, 'Inspect data.', 'sql', sql, wire_style=style, cold=True)
-                            + tool_response(body))
-                    if style == POST_THINK_WIRE_STYLE:
-                        full_ids, spans = _token_schedule(tokenizer, chat, fixture='ToolObs scrub')
-                        obs_lo, close_lo = spans[-1].start, spans[-1].marker
-                    else:
-                        full_ids = tokenizer.encode(chat, add_special_tokens=False)
-                        obs_lo = len(tokenizer.encode(chat[: chat.rfind("<|im_start|>user\n<tool_response>")], add_special_tokens=False))
-                        close_lo = len(tokenizer.encode(chat[: chat.rfind("</tool_response>")], add_special_tokens=False))
-                    captured.clear()
-                    model(input_ids=torch.tensor([full_ids], dtype=torch.long, device=dev), use_cache=False)
-                    seq_act = captured[0][0]
-                    for ti in range(max(0, obs_lo), seq_act.shape[0]):
-                        (pos_acts if (is_sel and ti >= close_lo) else neg_acts).append(seq_act[ti])
-    finally:
-        h_pre.remove()
-    if len(pos_acts) < 3 or not neg_acts:
-        return [], {}
-    Xp, Xn = torch.stack(pos_acts, dim=0), torch.stack(neg_acts, dim=0)
-    Xb = X_aux_all[:: max(1, X_aux_all.shape[0] // 512)][:512]
+    with layers[int(aux_layer)].mlp.register_forward_pre_hook(lambda _, inp: captured.append(inp[0].detach())):
+        for (_, kind, _), (tape, span) in sorted(probes.items()):
+            captured.clear()
+            replay_tape(model, None, None, tape, stop=span.stop)
+            rows = captured[-1][0].float().cpu()
+            if len(rows) != span.stop - span.start or span.marker is None:
+                raise ValueError(f'{tape.fixture}: missing terminal observation capture at layer {aux_layer}')
+            close = span.marker - span.start
+            if kind == 'read':
+                pos_acts.append(rows[close:])
+                neg_acts.append(rows[:close])
+            else:
+                neg_acts.append(rows)
+    if not pos_acts or not neg_acts:
+        raise ValueError("ToolObs decay scrub needs recorded fit-world read and off-target observation rows")
+    Xp, Xn = torch.cat(pos_acts), torch.cat(neg_acts)
+    world_ids = meta['row_trajectory_ids']
+    fit_indices = [i for i, w in enumerate(world_ids) if fit_worlds is None or w in fit_worlds]
+    if not fit_indices:
+        raise ValueError("ToolObs decay scrub has no fit-world background")
+    Xb = X_aux_all[fit_indices[::max(1, len(fit_indices) // 512)][:512]]
     gamma_dn = _pkg._get_norm_multiplier(layers[dn_layer].input_layernorm, d, dev, model=model).float().cpu()
     w_a = dn_mod.in_proj_a.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
     w_b = dn_mod.in_proj_b.weight.detach().float().cpu() * gamma_dn.unsqueeze(0)
@@ -524,12 +520,12 @@ def compile_toolobs_decay_scrub(
         return [], {}
     wg, wu = _pkg.solve_fisher_reverse_bias_slot_pair(Xp, [Xn], Xb, [Xp, Xn], pos_weight=220.0, neg_weight=240.0, bg_weight=180.0, within_weight=35.0, pair_weight=0.0, lam=45.0, g_pos=5.0, g_neg=-9.4, u_pos=1.0, irls_steps=6, irls_neg_thresh=-4.5, irls_neg_mult=3.0, irls_bg_thresh=-7.2)
     act_mean = max(0.5, float((_pkg.F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
-    r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
+    r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), world_ids, fit_worlds) if f"residuals.{aux_layer}" in tensors else None
     wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
     organ = 'toolobs_decay_scrub'
     if guard_rows is not None:
         guard_rows[f'negative_rows.Prefill:ToolObs.{aux_layer}.{organ}'] = Xn
-    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "guard_organ": organ, "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
+    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "guard_organ": organ, "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"fit_worlds": sorted({key[0] for key in probes}), "operational_observations": len(probes), "upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
 
 
 def build_world_midpoint_pair_gram(

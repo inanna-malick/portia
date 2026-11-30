@@ -22,7 +22,7 @@ if str(SCRIPTS) not in sys.path:
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import compile_sql_cartridge as compiler
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
-from mech_interp.sql_organs import wire_templates as wire
+from tests.mech_interp.fixtures import wire
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
 
 
@@ -51,33 +51,48 @@ class WireTests(unittest.TestCase):
                 wire.psql_rows(('v',), [(value,)])
 
     def test_warm_shadow_result_framing_and_single_token_forks(self):
-        tokenizer = fixture_tokenizer()
-        encoded = {}
-        encode = tokenizer.encode
-
-        def record(text, **kwargs):
-            encoded[text] = encode(text, **kwargs)
-            return encoded[text]
-
+        from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks, observation_capture
+        from mech_interp.sql_organs.operational_replay import load_operational_tapes
         class CpuProbe(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.logits = torch.nn.Parameter(torch.arange(9, dtype=torch.float32).reshape(1, 1, 9))
+                self.p = torch.nn.Parameter(torch.zeros(1))
                 self.inputs = []
 
-            def forward(self, input_ids, use_cache):
-                self.inputs.append(input_ids[0].tolist())
-                return SimpleNamespace(logits=self.logits)
+            def forward(self, input_ids, past_key_values, **kwargs):
+                seen = tuple(past_key_values or ()) + tuple(input_ids[0].tolist())
+                self.inputs.append(seen)
+                return SimpleNamespace(past_key_values=seen, logits=torch.zeros(1, 1, 259))
 
-        model = CpuProbe()
-        with patch.object(tokenizer, 'encode', side_effect=record), patch.object(rails, 'CartridgeBankMounter'):
-            rails.v5_shadow(model, tokenizer, {}, dict(fork_token_offset=1, promote_token_id=2, suppress_token_ids=[3]),
-                            dict(promote_token_id=7, suppress_token_ids=[6]))
-        warm, = [text for text in encoded if 'Now read the current row.' in text and text.endswith('<result>\nRETURN')]
-        self.assertIn('<result>\nRETURN empty\nSummary: Updated one row.\n</result><|im_end|>\n', warm)
-        self.assertEqual(model.inputs.count(encoded[warm]), 2)
-        for suffix, expected in [(' rows', 2), (' empty', 3)]:
-            self.assertEqual(encoded[warm + suffix], encoded[warm] + [expected])
+        for post in (False, True):
+            model = CpuProbe()
+            tokenizer = ByteTokenizer()
+            meta = captured_forks(post)
+            raw = meta['operational_tape']
+            warm = meta['oracle_decisions'][-1]
+            observed = observation_capture(post)['operational_tape']
+            raw['spans'].append(observed['spans'][-1])
+            raw['prefixes'].append(dict(parent=warm['tape']['history'], span=len(raw['spans']) - 1,
+                                        observation=observed['prefixes'][-1]['observation']))
+            warm['tape']['history'] = len(raw['prefixes']) - 1
+            tapes = load_operational_tapes(meta, tokenizer)
+            fork = dict(fork_token_offset=1, promote_token_id=257, suppress_token_ids=[258], return_prefix_token_ids=[256])
+            refusal = dict(name='payload_abstain_refusal_step0', promote_token_id=7, suppress_token_ids=[6])
+            meta['lowered_circuit_plan'] = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={},
+                                                shared_induction_ledges=[refusal])
+            from mech_interp.workbench import probe_result_and_abstain_cursor_shadowing
+            with (patch.object(rails, 'CartridgeBankMounter'),
+                  patch('mech_interp.sql_organs.wire_templates.result_contract', return_value=fork),
+                  patch('mech_interp.workbench.probe_gqa_source_span_competition') as dla):
+                report = probe_result_and_abstain_cursor_shadowing(model, tokenizer, {}, capture_meta=meta)
+            for tape in tapes:
+                stop = tape.body_start if tape.decision['expected_mode'] == 'Abstain' else tape.cursor('result_fork')
+                self.assertIn(tape.ids[:stop], model.inputs)
+            warm_tape = tapes[-1]
+            obs_span = warm_tape.spans[max(warm_tape.observations)]
+            self.assertEqual(dla.call_args.kwargs['source_token_ranges'], dict(tool_observation=(obs_span.start, obs_span.stop)))
+            self.assertEqual(dla.call_args.kwargs['input_ids_override'], list(warm_tape.ids[:warm_tape.cursor('result_fork')]))
+            self.assertEqual(set(report['sources']), {'Result/warm', 'Result/cold', 'Abstain/english'})
 
     def test_observation_strings_round_trip_utf8(self):
         for invalid in ('\ud800', '\udfff'):
@@ -203,7 +218,7 @@ class WireTests(unittest.TestCase):
         tokenizer.add_tokens([*pieces, ']', ']\n', '\nPlan:', ': READ', ' PROBE', ';\n'])
         path = next(path for path, labels, _ in wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2])
                        if labels[-2:] == ('ambig_cand', 'ambig_cand'))
-        ids, schedule = machine1._token_schedule(tokenizer, path, fixture='aquifer_wells/repeat')
+        ids, schedule = wire._token_schedule(tokenizer, path, fixture='aquifer_wells/repeat')
         for piece in (']\n', ': READ', ' PROBE', ';\n'):
             merged = tokenizer.convert_tokens_to_ids(piece)
             self.assertIn(merged, tokenizer.encode(path, add_special_tokens=False))
@@ -211,7 +226,7 @@ class WireTests(unittest.TestCase):
                 if span.role in ('orient', 'plan', 'payload', 'close'):
                     self.assertNotIn(merged, ids[span.start:span.stop])
         for span, mode in zip((span for span in schedule if span.role == 'orient'), ('PROBE', 'PROBE', 'READ', 'READ'), strict=True):
-            self.assertEqual(ids[span.start:span.marker + 1], tokenizer.encode(machine1.TURN_OPEN_PREFILL, add_special_tokens=False))
+            self.assertEqual(ids[span.start:span.marker + 1], tokenizer.encode(wire.TURN_OPEN_PREFILL, add_special_tokens=False))
             header = [' PRO', 'BE', ']'] if mode == 'PROBE' else [' READ', ']']
             self.assertEqual(ids[span.marker + 1:span.stop], tokenizer.convert_tokens_to_ids(header))
         owners = [span.bank for span in schedule for _ in ids[span.start:span.stop]]
@@ -229,17 +244,17 @@ class WireTests(unittest.TestCase):
         paths = list(wire.machine1_paths(2, wire.CAL_JOIN_SYNTH_SCHEMAS[2]))
         repeated = next(path for path, labels, _ in paths if labels[-2:] == ('ambig_cand', 'ambig_cand'))
         parent = repeated.rsplit('<|im_start|>assistant', 1)[0]
-        parent_ids, parent_spans = machine1._token_schedule(tokenizer, parent, fixture='aquifer_wells/parent')
+        parent_ids, parent_spans = wire._token_schedule(tokenizer, parent, fixture='aquifer_wells/parent')
         for child, labels, _ in paths[-2:]:
             with self.subTest(child=labels[-1]):
-                ids, spans = machine1._token_schedule(tokenizer, child, fixture='aquifer_wells/' + labels[-1])
+                ids, spans = wire._token_schedule(tokenizer, child, fixture='aquifer_wells/' + labels[-1])
                 self.assertEqual(ids[:len(parent_ids)], parent_ids)
                 self.assertEqual(spans[:len(parent_spans)], parent_spans)
         tokenizer.add_tokens(['\n<|im_start|>assistant'])
         for child, _, _ in paths[-2:]:
             token_id = tokenizer.convert_tokens_to_ids('\n<|im_start|>assistant')
             with self.assertRaisesRegex(machine1.Machine1ReplayError, rf'aquifer_wells/child: Prefill:ToolObs tool_obs\[\d+\].*observation-to-assistant.*token_id={token_id} offsets=\(\d+, \d+\)'):
-                machine1._token_schedule(tokenizer, child, fixture='aquifer_wells/child')
+                wire._token_schedule(tokenizer, child, fixture='aquifer_wells/child')
 
     def test_payload_requires_matching_close(self):
         tokenizer = fixture_tokenizer()
@@ -248,11 +263,11 @@ class WireTests(unittest.TestCase):
         for invalid in [turn.replace(' FROM', '\nFROM'), turn.partition('</sql>')[0], turn.replace('</sql>', '</result>'),
                         turn.partition('</think>')[0], turn.partition('\nPlan:')[0], turn.replace('\nPlan: Read wells.\n', '\n')]:
             with self.subTest(wire=invalid), self.assertRaisesRegex(ValueError, 'single-line SQL payload.*matching close'):
-                machine1._token_schedule(tokenizer, user + invalid, fixture='truncated')
+                wire._token_schedule(tokenizer, user + invalid, fixture='truncated')
         with self.assertRaisesRegex(machine1.Machine1ReplayError, 'requires PROBE, READ or WRITE'):
-            machine1._token_schedule(tokenizer, user + turn.replace('MODE: READ', 'MODE: ASK'), fixture='ask/sql')
+            wire._token_schedule(tokenizer, user + turn.replace('MODE: READ', 'MODE: ASK'), fixture='ask/sql')
         def schedule(chat):
-            return machine1._token_schedule(tokenizer, chat, fixture='wells')
+            return wire._token_schedule(tokenizer, chat, fixture='wells')
         for illegal in (user + turn + turn, user + wire.tool_response('1'), wire.tool_response('1'), turn):
             with self.assertRaisesRegex(machine1.Machine1ReplayError, 'consecutive|start with user_prompt'):
                 schedule(illegal)
@@ -457,152 +472,6 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'eyelid write direction collapsed'):
             machine1._project_orth(torch.tensor([1., 0.]), basis, require_direction='Machine1 eyelid')
 
-    def test_cached_recapture_audits_both_reads_and_their_successors(self):
-        tokenizer = fixture_tokenizer()
-        markers = ['-- kiln_batches (3 rows', '\n(4 rows)', '-- repeated unchanged read', '</tool_response>',
-                   '\n(1 rows)', '\n(0 rows)', 'CREATE TABLE', ' READ']
-        tokenizer.add_tokens(markers)
-        catalog_token, multi, repeated, close, one, zero, ddl, early = tokenizer.convert_tokens_to_ids(markers)
-        other_counts = [f'\n({count} rows)' for count in (2, 3, 5, 6)]
-        tokenizer.add_tokens(other_counts)
-        multis = [multi, *tokenizer.convert_tokens_to_ids(other_counts)]
-        class TinyModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.scale = torch.nn.Parameter(torch.tensor(1.))
-                self.layers = [SimpleNamespace(mlp=torch.nn.Identity(), post_attention_layernorm=torch.nn.Identity(),
-                                               self_attn=torch.nn.Identity())]
-                self.fault = catalog_token
-                self.fault_value = 0
-                self.eye_fault, self.eye_value = None, -1.
-                self.eye_only_carry = None
-                self.drop_witness = False
-                self.drop_cache = False
-                self.native_mix = .5
-                dn = torch.nn.Identity()
-                dn.in_proj_a = torch.nn.Identity()
-                dn.dt_bias, dn.A_log = torch.tensor([-5.]), torch.zeros(1)
-                self.layers.append(SimpleNamespace(linear_attn=dn, mlp=torch.nn.Identity(),
-                                                   post_attention_layernorm=torch.nn.Identity()))
-            def forward(self, input_ids, use_cache, past_key_values=None, **kwargs):
-                carry = 0 if past_key_values is None else past_key_values.carry
-                state = torch.zeros(1, 2, 2) if past_key_values is None else past_key_values.state
-                previous = 0. if past_key_values is None else past_key_values.conv
-                if tokenizer.convert_tokens_to_ids('Hello!') in input_ids:
-                    carry = 5
-                values = torch.ones_like(input_ids).float()
-                gates = self.layers[1].linear_attn.in_proj_a(torch.zeros_like(values).unsqueeze(-1))
-                state = state * torch.exp(-torch.nn.functional.softplus(gates - 5).sum())
-                if self.bank == 'Prefill:ToolObs':
-                    if self.fault == catalog_token or (multi in input_ids and repeated not in input_ids):
-                        values[input_ids == self.fault] = self.fault_value
-                    if ddl in input_ids:
-                        carry = 4
-                    elif any(token in input_ids for token in multis):
-                        carry = 1
-                        if self.tx_enabled and not self.drop_witness:
-                            state[0, 0, 0] += 1
-                    elif carry == 1 and (one in input_ids or zero in input_ids):
-                        carry = 2 if one in input_ids else 3
-                        key = torch.nn.functional.normalize(torch.tensor([[self.native_mix + previous, 1.]]), dim=1)
-                        state, _ = step_deltanet_recurrence_state(state, key, torch.tensor([[0., 1.]]),
-                                                                  torch.ones(1), torch.ones(1))
-                elif self.bank == 'OrientTrunk' and self.fault == early and carry == 1:
-                    values[input_ids == early] = self.fault_value
-                received = carry if self.bank == 'OrientTrunk' else 0
-                rows = self.layers[0].mlp(torch.stack((values, torch.full_like(values, received)), dim=-1) * self.scale)
-                eye_values = torch.ones_like(values)
-                if self.bank == 'OrientTrunk' and self.eye_fault is not None and self.eye_only_carry in (None, carry):
-                    eye_values[input_ids == self.eye_fault] = self.eye_value
-                self.layers[1].mlp(torch.stack((eye_values, values), dim=-1))
-                cache = SimpleNamespace(carry=carry, conv=float(input_ids[0, -1] >= 0) / 2, state=state,
-                                        get_recurrent_state=lambda layer, state_idx: state[None])
-                if not use_cache or self.drop_cache and self.bank == 'Prefill:ToolObs':
-                    cache = None
-                return SimpleNamespace(logits=rows, past_key_values=cache)
-        class Mount:
-            def __init__(self, model, manifest):
-                self.model = model
-                self.set_config(manifest)
-            def set_config(self, manifest):
-                self.model.tx_enabled = any(entry['slot_lo'] == 3 for entry in manifest['banks'].get('Prefill:ToolObs', {}).get('0', []))
-            def __enter__(self): return self
-            def __exit__(self, *_): pass
-            def mount(self, bank):
-                if isinstance(bank, dict):
-                    self.set_config(bank)
-                else:
-                    self.model.bank = bank
-        tokenizer.add_tokens(['Hello!'])
-        model = TinyModel()
-        entry = dict(w_gate=[[-4., 0.]], w_up=[[1., 0.]])
-        obs = [entry | dict(slot_lo=index) for index in range(4)]
-        eye = [dict(slot_lo=4, w_gate=[[-8., 0.]], w_up=[[1., 0.]])]
-        banks = {'Prefill:ToolObs': {'0': obs}, 'OrientTrunk': {'0': [entry], '1': eye}}
-        with patch.object(machine1, 'CartridgeBankMounter', Mount):
-            def measure():
-                return machine1.recapture_machine1_grazing(model, tokenizer, dict(banks=banks), 0, obs, [entry], eye, [0])
-            classes, receivers, cold, *_ = machine1._capture_machine1_rows(model, tokenizer, dict(banks=banks), 0)
-            self.assertGreater(len(cold), 2 * len(wire.CAL_JOIN_SYNTH_SCHEMAS))
-            self.assertTrue({1., 2., 3.}.issubset(receivers[:, 1].tolist()))
-            self.assertEqual(len(classes[3]), 8)
-            receipt = measure()
-            for fraction in receipt['witness_retained_fractions'].values():
-                self.assertAlmostEqual(fraction, .5, places=4)
-            self.assertGreater(receipt['catalog_negative_tokens'], 0)
-            self.assertEqual(receipt['off_target_boundary_grazing_count'], 4)
-            model.eye_fault, model.eye_only_carry = tokenizer.convert_tokens_to_ids(':'), 1
-            self.assertLess(measure()['final_eyelid_replay']['keep_open_cursor']['act_max'], .02)
-            model.eye_only_carry = 5
-            chitchat = measure()
-            self.assertGreater(chitchat['final_eyelid_replay']['chitchat_keep_open_cursor']['act_max'], 7.)
-            self.assertIn('R0_chitchat_ask', chitchat['off_target_peak_at'])
-            guard = dict(dtype='bfloat16', total_columns_checked=1, banks={'OrientTrunk': {}},
-                         unhooked_forward_verified=True, recursive_hook_count_after=0)
-            failures = rails.assess_rails({'banks': {'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=5)]}}}, guard,
-                                          {'aux': dict(bg_max_act=0.)}, dict(max_compiled_interior_act=0.),
-                                          dict(machine1=chitchat | dict(final_gqa_eyelid_active=True)))['failures']
-            self.assertTrue(any('off-target activation' in msg and 'R0_chitchat_ask' in msg for msg in failures))
-            model.eye_only_carry = None
-            for label, fault in [('keep_open_cursor', tokenizer.convert_tokens_to_ids(':')), ('orient_non_cursor', early)]:
-                model.eye_fault = fault
-                model.eye_value = -1.
-                leak = measure()
-                self.assertGreater(leak['final_eyelid_replay'][label]['act_max'], 7.)
-                self.assertGreater(leak['off_target_act_max'], 7.)
-                self.assertRegex(leak['off_target_peak_at'], r'eyelid on .*(orient|cursor)\[\d+\] token \d+')
-                model.eye_value = 0.
-                graze = measure()
-                self.assertGreater(graze['off_target_boundary_grazing_count'], 4)
-                self.assertGreater(graze['final_eyelid_replay'][label]['grazing'], 0)
-            model.eye_fault = None
-            for fault, expected in [(multi, 4), (close, 3)]:
-                model.fault = fault
-                with self.subTest(first_read_fault=fault):
-                    self.assertEqual(measure()['off_target_boundary_grazing_count'], expected)
-            model.fault_value = -1
-            model.native_mix = 3.
-            receipt = measure()
-            self.assertTrue(all(0 < value < .25 for value in receipt['witness_retained_fractions'].values()))
-            self.assertEqual(receipt['off_target_boundary_grazing_count'], 0)
-            self.assertGreater(receipt['off_target_act_max'], 3.)
-            self.assertRegex(receipt['off_target_peak_at'], r'aquifer_wells .*tool_obs\[\d+\] token \d+')
-            model.fault = early
-            receipt = measure()
-            self.assertGreater(receipt['off_target_act_max'], 3.)
-            self.assertRegex(receipt['off_target_peak_at'], r'recv on .*orient\[\d+\] token \d+')
-            model.drop_witness = True
-            with tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaisesRegex(RuntimeError, 'kiln_batches/one_read: missing parent ambiguity witness'):
-                    with compiler._report_replay_failure(Path(tmp), 'v5c', {}):
-                        measure()
-                report = json.loads((Path(tmp) / 'xray_summary.json').read_text())
-                self.assertEqual(report['rails']['status'], 'failed')
-                self.assertIn('v5c: Machine1 kiln_batches/one_read: missing parent', report['rails']['failures'][0])
-            model.drop_cache = True
-            with self.assertRaisesRegex(machine1.Machine1ReplayError, r'kiln_batches/catalog/describe: Prefill:ToolObs tool_obs tokens \[\d+, \d+\) requires a recurrent cache'):
-                measure()
-
     def test_retention_rejects_erasure_flip_and_missing_parent(self):
         parent = torch.tensor([[[1.]]], dtype=torch.float64)
         decay = torch.tensor([.5], dtype=torch.float64).log()
@@ -685,20 +554,21 @@ class GateTests(unittest.TestCase):
                     def samples(axis):
                         return 20 * basis[axis].repeat(8, 1)
                     rows = ([samples(axis) for axis in range(4)], samples(4), samples(5), samples(6), samples(7), basis[91:92])
-                    meta = dict(obligations=[dict(expected_mode=mode, bank_name='OrientTrunk',
+                    meta = dict(row_trajectory_ids=[0] * 24, obligations=[dict(expected_mode=mode, bank_name='OrientTrunk',
                         positive_prompt_indices=list(indices), background_prompt_indices=[16])
                         for mode, indices in [('Result', range(8)), ('Read', range(8, 16))]])
                     tensors = {'activations.1': torch.cat([samples(axis) for axis in (8, 9, 10)])}
                     def capture(*args, eye_rows=None, **kwargs):
                         for group in (eye_rows or {}).values():
-                            group.append(samples(9)[0])
+                            group.append(samples(9)[:1])
                         return rows
                     guard_rows = {}
                     with patch.object(machine1, '_capture_machine1_rows', side_effect=capture), \
                             patch.object(machine1, '_extract_top_vocab_basis', return_value=basis[92:93]):
                         manifest = {'banks': {'OrientTrunk': {'1': [dict(w_gate=basis[65:66].tolist())]}}}
                         _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
-                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows)
+                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows,
+                            tapes=[SimpleNamespace(world_id=0)])
                     deployed = torch.tensor(recv[0]['w_down'])[:, 0]
                     self.assertLess(abs(deployed[65].item()), 1e-7)
                     self.assertTrue((z_rows[:3] @ deployed > 0).all())
@@ -782,6 +652,12 @@ class GateTests(unittest.TestCase):
                 argv = ['compile', '--tag', '2b', '--out-root', directory, '--captures', str(capture), '--only-rungs', final_rung]
                 stack.enter_context(patch.object(sys, 'argv', argv + (['--include-legacy-json-controls'] if legacy else [])))
                 stack.enter_context(patch('transformers.utils.cached_file', return_value=output / 'test-rev/config.json'))
+                from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks
+                from mech_interp.sql_organs.operational_replay import load_operational_tapes
+                fixture = captured_forks(False)
+                fixture['oracle_decisions'][0]['world_id'] = 0
+                stack.enter_context(patch.object(compiler, 'load_operational_tapes', return_value=load_operational_tapes(fixture, ByteTokenizer())))
+                stack.enter_context(patch.object(compiler, 'verify_published_router'))
                 def stub(name, **kwargs):
                     return stack.enter_context(patch.object(compiler, name, **kwargs))
 
@@ -789,41 +665,44 @@ class GateTests(unittest.TestCase):
                                domain=dict(domain='sql', legacy_sql_plan=plan), sidecar_bindings=[
                                    dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256='b' * 64),
                                    dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='a' * 64)])
-                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped,
+                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped, oracle_decisions=fixture['oracle_decisions'], sibling_pairs={'records': []},
                      _opened_sidecar_bytes_sha256='a' * 64, _opened_sidecar_path=str(output / 'acts.st')), tensors))
                 stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
                 stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
                 stub('evaluate_existing_cartridge_on_split')
                 cv_pairs = dict(status='fit_only', total_pairs=12, used_pairs=6)
-                all_pairs = dict(status='full_corpus', total_pairs=12, used_pairs=12)
                 pos = dict(count=0 if failure == 'missing held-out router positives' else 1,
                            gate_min=-8.96 if failure == 'held-out router gate_min' else 1.75,
                            bf16_all_columns_gate_min=1.5 if failure == 'held-out router bf16_all_columns_gate_min' else 1.75)
                 cv_diag = dict(R0=dict(bank='OrientTrunk', guard_pos=pos))
-                stub('compile_fisher_cartridge_from_captures', side_effect=[dict(manifest={}, diagnostics=cv_diag,
-                     sibling_pair_whitening=cv_pairs), dict(sibling_pair_whitening=all_pairs,
-                    manifest=full, guard_inputs={}, bf16_guard_receipt=guard, coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01)))] * 2)
+                stub('compile_fisher_cartridge_from_captures', return_value=dict(manifest=full, diagnostics=cv_diag,
+                      sibling_pair_whitening=cv_pairs, guard_inputs={}, bf16_guard_receipt=guard,
+                      coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01))))
                 if final_rung != 'v5a':
                     obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
                     machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
                          dict(upstream_layer=0, mem_heads=[0], final_gqa_eyelid_active=True)))
                     machine2 = stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
-                         dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0)))
+                         dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0,
+                              guard_contrast={n: dict(on=1, off=1, bf16_min_on_write_l2=1., bf16_max_off_write_l2=0.)
+                                              for n in ('key', 'query')})))
                     stub('_sync_manifest_guard_header', side_effect=[guard | dict(total_columns_checked=n) for n in (5, 7)])
-                    def recapture(model, tokenizer, manifest, layer, obs_gates, receiver, eyelid, heads):
+                    def recapture(model, tokenizer, manifest, layer, obs_gates, receiver, eyelid, heads, *, tapes, verified_pairs):
+                        self.assertTrue(all(tape.world_id % 2 for tape in tapes))
                         self.assertIs(obs_gates[0], manifest['banks']['Prefill:ToolObs']['0'][0])
                         self.assertIs(receiver[0], manifest['banks']['OrientTrunk']['0'][0])
                         self.assertIs(eyelid[0], manifest['banks']['OrientTrunk']['1'][-1])
                         self.assertEqual(heads, [0])
                         if failure in ('no token covers observation close', 'observation-to-assistant'):
-                            from mech_interp.sql_organs.machine1_deltanet_eyelid import _token_schedule, TURN_OPEN_PREFILL
+                            from tests.mech_interp.fixtures.wire import _token_schedule, TURN_OPEN_PREFILL
                             history = '<|im_start|>user\nRead.<|im_end|>\n' + wire.sql_turn('READ', 'Read.', 'SELECT 1') + wire.tool_response('sample')
                             if failure == 'no token covers observation close':
-                                tokens, edges = wire.encoded_offsets(tokenizer, wire.tool_response('sample'))
+                                genuine_offsets = wire.encoded_offsets
+                                tokens, edges = genuine_offsets(tokenizer, wire.tool_response('sample'))
                                 def offsets(tok, text):
                                     return ((tokens, [(0, 0)] * len(edges)) if text == wire.tool_response('sample')
-                                            else wire.encoded_offsets(tok, text))
-                                with patch('mech_interp.sql_organs.machine1_deltanet_eyelid.encoded_offsets', side_effect=offsets):
+                                            else genuine_offsets(tok, text))
+                                with patch('tests.mech_interp.fixtures.wire.encoded_offsets', side_effect=offsets):
                                     _token_schedule(tokenizer, history, fixture='aquifer_wells/child')
                             tokenizer.add_tokens(['\n<|im_start|>assistant'])
                             _token_schedule(tokenizer, history + TURN_OPEN_PREFILL, fixture='aquifer_wells/child')
@@ -831,12 +710,12 @@ class GateTests(unittest.TestCase):
                             class NoCache(torch.nn.Embedding):
                                 def forward(self, input_ids, **kwargs):
                                     return SimpleNamespace(logits=super().forward(input_ids))
-                            from mech_interp.sql_organs.machine1_deltanet_eyelid import _cached_replay, _Span
+                            from tests.mech_interp.fixtures.wire import _cached_replay, _Span
                             _cached_replay(NoCache(2, 2), SimpleNamespace(mount=lambda bank: None), manifest, [0, 1],
                                            [_Span('Prefill:ToolObs', 'tool_obs', 0, 2, 0, 0, 2)], fixture='aquifer_wells/zero_read')
                         has_bus = 'ModePayload:Read' in manifest['banks']
                         return dict(off_target_boundary_grazing_count=int(has_bus), off_target_act_max=0.,
-                                    witness_retained_fractions=self.passing_fractions())
+                                    witness_retained_fractions=self.passing_fractions(), expected_retention_trials=list(self.passing_fractions()))
                     replay = stub('recapture_machine1_grazing', side_effect=recapture)
                 stub('render_fisher_vs_conic_diagnostics_figure')
                 stub('compute_ribbon_crossfire_and_tail_margins', return_value={})
@@ -865,7 +744,7 @@ class GateTests(unittest.TestCase):
                         'v5b: aquifer_wells/zero_read: Prefill:ToolObs tool_obs tokens [0, 2) requires a recurrent cache']))
                     self.assertFalse((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').exists())
                     continue
-                self.assertEqual(report['sibling_pair_whitening'], dict(core_cv=cv_pairs, full_corpus=all_pairs))
+                self.assertEqual(report['sibling_pair_whitening'], dict(core_cv=cv_pairs))
                 if final_rung == 'v5c':
                     self.assertEqual(replay.call_count, 2)
                     for machine in (machine1, machine2):
@@ -879,14 +758,14 @@ class GateTests(unittest.TestCase):
 
     @staticmethod
     def passing_fractions():
-        return {f'{schema[0]}/{child}': .25 for schema in wire.CAL_JOIN_SYNTH_SCHEMAS for child in ('one_read', 'zero_read')}
+        return {f'world-1/{child}': .25 for child in ('one_read', 'zero_read')}
 
     def test_deployment_rails(self):
         manifest = {'banks': {'OrientTrunk': {'22': [dict(slot_lo=10, slot_hi=12)]}}}
         guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0,
                      banks={'OrientTrunk': {'22': dict(all_rows=dict(bf16_write_l2_max=0.1))}})
         machines = dict(machine1=dict(final_gqa_eyelid_active=True, off_target_boundary_grazing_count=0,
-                                      off_target_act_max=.019, witness_retained_fractions=self.passing_fractions()))
+                                      off_target_act_max=.019, witness_retained_fractions=self.passing_fractions(), expected_retention_trials=list(self.passing_fractions())))
         def assess(*, interior=0.019, aux=0.019, receipt=guard, metrics=machines):
             return rails.assess_rails(manifest, receipt, {} if aux is None else {'R0': {'bg_max_act': aux}},
                                       dict(max_compiled_interior_act=interior), metrics,
@@ -901,12 +780,14 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('ModePayload:Abstain[pos=0_MISSING]', result['failures'][0])
         for change in (dict(off_target_act_max=.02), dict(witness_retained_fractions={}),
-                       *(dict(witness_retained_fractions=self.passing_fractions() | {'loom_beams/one_read': bad})
+                       *(dict(witness_retained_fractions=self.passing_fractions() | {'world-1/one_read': bad})
                          for bad in (-1, .249, float('nan'), float('inf')))):
             self.assertEqual(assess(metrics={'machine1': machines['machine1'] | change})['status'], 'failed')
         self.assertEqual(assess(metrics={})['status'], 'passed')  # v5a has no eyelid
         for value in (0.0199999, 0.02, 0.03, float('nan'), float('inf'), None):
-            metrics = machines | {'machine2': dict(off_target_read_act_max=value, off_target_boundary_grazing_count=0)}
+            metrics = machines | {'machine2': dict(off_target_read_act_max=value, off_target_boundary_grazing_count=0,
+                                                    guard_contrast={n: dict(on=1, off=1, bf16_min_on_write_l2=1., bf16_max_off_write_l2=0.)
+                                                                    for n in ('key', 'query')})}
             self.assertEqual(assess(metrics=metrics)['status'], 'passed' if value == 0.0199999 else 'failed')
         for value in (float('nan'), float('inf'), -float('inf')):
             banks = {'OrientTrunk': {'22': {'neg_rows': {'bf16_write_l2_max': value}}}}

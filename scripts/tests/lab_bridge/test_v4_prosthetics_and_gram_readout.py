@@ -233,36 +233,20 @@ class TestV4ProstheticsAndGramReadout(unittest.TestCase):
         class _Model(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.embed = nn.Embedding(64, d)
+                self.embed = nn.Embedding(259, d)
                 self.layers = nn.ModuleList([_Layer(False), _Layer(True)])
                 self.norm = _Norm()
                 self.lm_head = nn.Linear(d, 64, bias=False)
                 self.config = type("Cfg", (), {"model_type": "qwen3_5_text", "hidden_size": d})()
 
-            def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> object:
+            def forward(self, input_ids: torch.Tensor, use_cache: bool = False, past_key_values=None, **kwargs) -> object:
                 x = self.embed(input_ids)
                 for lyr in self.layers:
                     x = x + lyr.mlp(lyr.post_attention_layernorm(x))
-                return type("Out", (), {"logits": self.lm_head(self.norm(x))})()
+                return type("Out", (), {"logits": self.lm_head(self.norm(x)), "past_key_values": (past_key_values or 0) + input_ids.numel()})()
 
-        class _Tok:
-            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-                out: list[int] = []
-                i = 0
-                while i < len(text):
-                    if text.startswith("</tool_response>", i):
-                        out.append(61)
-                        i += len("</tool_response>")
-                    elif text.startswith('"purpose":', i):
-                        out.append(62)
-                        i += len('"purpose":')
-                    else:
-                        out.append(1 + (ord(text[i]) % 55))
-                        i += 1
-                return out
-
+        from tests.mech_interp.test_operational_replay import ByteTokenizer, observation_capture
         m = _Model()
-        # Make token 61 (`</tool_response>`) after `"purpose":` distinct at layer 0 pre-MLP:
         with torch.no_grad():
             m.embed.weight[61] = 0.0
             m.embed.weight[61, 0] = 6.0
@@ -271,8 +255,9 @@ class TestV4ProstheticsAndGramReadout(unittest.TestCase):
         meta = {"compiler_weight_geometry": {"norm_weight": [0.0] * d, "named_token_unembeddings": {
             "Read": torch.randn(d).tolist(), "Result": torch.randn(d).tolist(), "Abstain": torch.randn(d).tolist()
         }}}
+        meta.update(observation_capture(False), row_trajectory_ids=[0] * 64)
         entries, metrics = compile_toolobs_decay_scrub(
-            meta, tensors, model=m, tokenizer=_Tok(), aux_layer=0, base_m=base_m, eff_scale=1.0
+            meta, tensors, model=m, tokenizer=ByteTokenizer(), aux_layer=0, base_m=base_m, eff_scale=1.0
         )
         self.assertEqual(_count_recursive_hooks(m), 0)
         self.assertEqual(len(entries), 1)
