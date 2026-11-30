@@ -430,13 +430,15 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
 
 #[test]
 fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
-    use crate::procedural_sql::{build_three_act_eval_portfolio, WriteApprovalPolicy};
+    use crate::procedural_sql::{build_twinned_eval_portfolio, WriteApprovalPolicy};
     use std::collections::HashMap;
-    let bank = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
+    let (bank, twins) = build_twinned_eval_portfolio(0xE7A1_2026_1116, true).unwrap();
     assert_eq!(bank.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 216);
     let mut surfaces = HashMap::<_, BTreeSet<String>>::new();
     let mut revisions = BTreeSet::new();
-    for tree in bank {
+    assert_eq!(bank.len(), twins.len());
+    for (tree, twin) in bank.into_iter().zip(twins) {
+        assert_eq!(tree.nodes.len(), twin.nodes.len());
         let family = match tree.world.operational().unwrap().state.projection {
             DbProjectionOp::Dispatch { .. } => "dispatch",
             DbProjectionOp::Receiving { .. } => "receiving",
@@ -447,7 +449,10 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
             DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => "workspace",
             _ => continue,
         };
-        for node in &tree.nodes {
+        for (node, counterpart) in tree.nodes.iter().zip(&twin.nodes) {
+            assert_eq!(node.canonical_spec, counterpart.canonical_spec);
+            assert_eq!(node.oracle, counterpart.oracle);
+            assert_ne!(node.user_prompt, counterpart.user_prompt, "{family} {:?}", node.scenario.as_ref().unwrap().beat);
             for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
                 let prompt = render_operational_request(&tree.world, node, channel, ScenarioLanguage::English, OperationalPromptFlavor::Plain).unwrap();
                 assert_eq!(Some(&prompt.canonical_spec), node.canonical_spec.as_ref());

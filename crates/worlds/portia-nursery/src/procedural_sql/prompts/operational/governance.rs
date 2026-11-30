@@ -84,25 +84,17 @@ pub(super) fn workspace(
                 "Avant la migration, donne-moi pour {name} le nombre de licences en cache, le nombre de licences non révoquées et l’ancienne adresse de rappel.",
                 "Sebelum migrasi, tampilkan jumlah lisensi dalam cache untuk {name}, jumlah yang belum dicabut, dan alamat callback lama.")
         }
-        StoryBeat::Complication if studio => {
-            say!(l; "The migration is complete. Pause this studio's active notification receivers and show which destinations remain enabled.",
-            "迁移完成了。请暂停这家工作室启用的通知接收端，再列出哪些目的地仍然启用。",
-            "La migración ha terminado. Pausa los receptores de notificaciones activos de ese estudio e indica qué destinos siguen habilitados.",
-            "移行が完了しました。このスタジオで稼働中の通知受信先を一時停止し、どの宛先が有効なままか教えてください。",
-            "Миграция завершена. Приостановите активные приёмники уведомлений этой студии и покажите, какие адресаты остаются включёнными.",
-            "Die Migration ist durch. Pausiere die aktiven Benachrichtigungsempfänger dieses Studios und zeig mir, welche Ziele noch aktiviert sind.",
-            "La migration est terminée. Mets en pause les récepteurs de notifications actifs de ce studio et indique quelles destinations restent activées.",
-            "Migrasi sudah selesai. Jeda penerima notifikasi aktif milik studio ini, lalu tunjukkan tujuan mana yang masih diaktifkan.")
-        }
         StoryBeat::Complication => {
-            say!(l; "The migration is complete. Pause the active webhooks for this workspace and show which destinations remain enabled.",
-            "迁移完成了。请暂停这个工作区启用的 webhook，再列出哪些目的地仍然启用。",
-            "Terminó la migración. Pausa los webhooks activos de este espacio de trabajo e indica qué destinos siguen habilitados.",
-            "移行が完了しました。このワークスペースで稼働中の webhook を一時停止し、どの宛先が有効なままか教えてください。",
-            "Миграция завершена. Приостановите активные вебхуки этого рабочего пространства и покажите, какие адресаты остаются включёнными.",
-            "Die Migration ist durch. Pausiere die aktiven Webhooks dieses Arbeitsbereichs und zeig mir, welche Ziele noch aktiviert sind.",
-            "La migration est terminée. Mets en pause les webhooks actifs de cet espace de travail et indique quelles destinations restent activées.",
-            "Migrasi sudah selesai. Jeda webhook aktif di ruang kerja ini, lalu tunjukkan tujuan mana yang masih diaktifkan.")
+            let endpoints = if studio { say!(l; "this studio's notification receivers", "这家工作室的通知接收端", "los receptores de notificaciones del estudio", "このスタジオの通知受信先", "приёмники уведомлений студии", "die Benachrichtigungsempfänger des Studios", "les récepteurs de notifications du studio", "penerima notifikasi studio ini") }
+                else { say!(l; "this workspace's webhooks", "这个工作区的 webhook", "los webhooks de este espacio de trabajo", "このワークスペースの webhook", "вебхуки рабочего пространства", "die Webhooks des Arbeitsbereichs", "les webhooks de cet espace de travail", "webhook ruang kerja ini") };
+            say!(l; "Review {endpoints} after migration. They carry billing notices. Check active destinations and outstanding balances, propose pausing the active destinations, then report which remain enabled.",
+                "迁移完成了。请查看{endpoints}，账单通知走的就是这些渠道。核对还启用着哪些目的地、还有哪些款项未付，再提出暂停现用目的地的方案。最后告诉我哪些仍然启用。",
+                "Terminó la migración. Revisa {endpoints}, que llevan los avisos de facturación. Comprueba los destinos activos y los saldos pendientes, propón pausar los destinos activos e indica cuáles quedan habilitados.",
+                "移行が終わりました。請求通知に使う{endpoints}について、有効な宛先と未払い残高を確認し、有効な宛先の一時停止を提案してください。最終的にどの宛先が有効かも教えてください。",
+                "Миграция завершена. Проверьте {endpoints}: через них идут уведомления по счетам. Уточните активные адресаты и непогашенные остатки, предложите приостановить активные адресаты и покажите, какие остались включены.",
+                "Die Migration ist abgeschlossen. Prüfe {endpoints}, über die Rechnungsmitteilungen laufen. Kläre, welche Ziele aktiv und welche Beträge offen sind. Schlage vor, die aktiven Ziele zu pausieren, und melde, welche danach aktiv bleiben.",
+                "La migration est terminée. Vérifie {endpoints}, qui transmettent les avis de facturation. Fais le point sur les destinations actives et les soldes impayés, propose de suspendre les destinations actives et indique lesquelles restent en service.",
+                "Migrasi selesai. Periksa {endpoints} yang digunakan untuk pemberitahuan tagihan. Cek tujuan aktif dan saldo terutang, usulkan penjedaan tujuan aktif, lalu laporkan mana yang tetap aktif.")
         }
         StoryBeat::Resolution => {
             anchors.push(SqlLiteralToken::int(2));
