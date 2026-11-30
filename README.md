@@ -56,7 +56,9 @@ Replay the exact bank used by a model when grading its report. The bank seal bin
 ./target/release/portia-lab nursery --channel subagent --load-bank-json artifacts/nursery_bank/eval_standard_subagent_216n.json --model 2b-base --out-json /tmp/agent.json
 ```
 
-The reference gate replays SQL and operator dialogue on SQLite. The independent-agent gate requires 216 successful rooms on each English arm, offline adjudication of novel clarification questions, and zero passes on invalid controls. For headless runs, use `--structural-only` and then `--from-report-json` with the same sealed bank to adjudicate recorded evidence. Calibration captures use twelve fit and twelve guard worlds. The compiler checks the held-out router margins before publishing a cartridge.
+The reference gate replays SQL and operator dialogue on SQLite. The independent-agent gate requires 216 successful rooms on each English arm, offline adjudication of novel clarification questions, and zero passes on invalid controls. For headless runs, use `--structural-only` and then `--from-report-json` with the same sealed bank. A grounded Ask can receive an operator reply and continue through its children while its grade stays `NeedsReview`. The v5 clarification reviewer accepted 12 of 12 valid questions and rejected 11 of 12 invalid questions on its fresh panel. Both counts must reach 12 before its receipts can settle a pending grade. [Saved qualification result](crates/worlds/portia-lab/tests/fixtures/ask_qualification/v5/fresh/score.json)
+
+Calibration uses twelve fit worlds and twelve held-out guard worlds. The compiler checks the candidate's router margins on the guard worlds before publishing its weights.
 
 ## Interactive flight microscope for coding episodes
 
