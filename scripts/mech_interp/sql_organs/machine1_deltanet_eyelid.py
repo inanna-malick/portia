@@ -488,14 +488,22 @@ class _Span(NamedTuple):
     sample_stop: int
 
 
-def _validate_sql_close(body, fixture):
-    """Only an unquoted route delimiter may complete a single-line synthetic SQL turn."""
-    candidate = body + '\n</sql>'
-    wire = candidate.encode('utf-8')
-    tags = (b'</sql>', b'</to_database>', b'</tool_call>', b'</to_sql>')
-    starts = [offset for offset, kind in duckdb.tokenize(candidate) if kind == duckdb.token_type.operator]
-    if [offset for offset in starts if wire.startswith(tags, offset)] != [len(wire) - len(tags[0])]:
-        raise Machine1ReplayError(f'{fixture}: SQL close missing outside literals or premature route delimiter')
+def _validate_route_body(body, tag, fixture, *, partial=False):
+    """Keep route delimiters out of payloads, respecting quoted SQL literals and identifiers."""
+    tags = ('</sql>', '</result>', '</to_user>', '</to_database>', '</tool_call>', '</to_sql>')
+    if tag == 'sql':
+        candidate = body if partial else body + '\n</sql>'
+        wire = candidate.encode('utf-8')
+        closers = tuple(text.encode() for text in tags)
+        tokens = duckdb.tokenize(candidate)
+        hits = [pos for index, (start, kind) in enumerate(tokens) if kind == duckdb.token_type.operator
+                for pos in range(start, tokens[index + 1][0] if index + 1 < len(tokens) else len(wire))
+                if wire.startswith(closers, pos)]
+        if hits == ([] if partial else [len(wire) - len('</sql>')]):
+            return
+    elif not any(close in body for close in tags):
+        return
+    raise Machine1ReplayError(f'{fixture}: {tag.upper()} close missing outside literals or premature route delimiter')
 
 
 def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cursor_bank=None, offsets=None):
@@ -586,7 +594,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                     '\n' in body or not body.rstrip().endswith(';') or not body_up.startswith(mode_verbs[mode]) or
                     close.text != sql_close[1:] + suffix):
                 raise Machine1ReplayError(f'{fixture}: expected plan and single-line SQL payload followed by its matching close at {char}')
-            _validate_sql_close(body, fixture)
+            _validate_route_body(body, 'sql', fixture)
             cursor_tokens = encode(TURN_OPEN_PREFILL)
             append(span, cursor_tokens + header(mode), len(cursor_tokens) - 1, sample_start=cursor_start)
             append(plan, encode('\nPlan:') + encode(plan_body))
@@ -605,6 +613,8 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                 raise Machine1ReplayError(f'{fixture}: cold thought must be empty before a tool observation at {char}')
             think_ids = (encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
                          if saw_observation else encode(span.text))
+            if not saw_observation and think_ids[-3:] != [248068, 271, 248069]:
+                raise Machine1ReplayError(f'{fixture}: Qwen3.5 cold think expected [248068, 271, 248069], got {think_ids}')
             post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
             if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
                 append(span, think_ids)
@@ -629,8 +639,9 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
             append(span, think_ids)
             append(orient_sp, post_cursor_ids + header(mode), len(post_cursor_ids) - 1)
             if partial:
-                if f'\n</{tag}>' in body or '<|im_end|>' in body:
+                if body.endswith(f'\n</{tag}>') or '<|im_end|>' in body:
                     raise Machine1ReplayError(f'{fixture}: route close requires the complete ChatML turn suffix')
+                _validate_route_body(body, tag, fixture, partial=True)
                 append(payload, encode(opener) + (encode(body) if body else []))
             else:
                 close = turn[-1]
@@ -640,7 +651,7 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                 if tag == 'sql':
                     if '\n' in body or not body.rstrip().endswith(';') or not body.lstrip().upper().startswith(mode_verbs[mode]):
                         raise Machine1ReplayError(f'{fixture}: expected single-line SQL payload followed by its matching close at {char}')
-                    _validate_sql_close(body, fixture)
+                _validate_route_body(body, tag, fixture)
                 append_payload(payload, close, opener, body, tag)
             index += len(turn)
             char += sum(len(part.text) for part in turn)

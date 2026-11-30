@@ -140,6 +140,7 @@ def verify_deployed_bf16_bank_guard(
     effective_activations_by_bank: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
     pos0_indices_by_bank: Optional[Dict[str, Sequence[int]]] = None,
     indexed_layers: Optional[set[str]] = None,
+    synthetic_guard_rows: Optional[Dict[str, torch.Tensor]] = None,
     permanent_static: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     model: Optional[nn.Module] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
@@ -150,6 +151,8 @@ def verify_deployed_bf16_bank_guard(
     and `banks_out` is genuinely mounted via `CartridgeBankMounter` and executed with `0` PyTorch hooks.
     """
     bank_receipts: Dict[str, Dict[str, Any]] = {}
+    if synthetic_guard_rows:
+        tensors = {**tensors, **synthetic_guard_rows}
     total_cols_checked = 0
     all_entries_flat: List[Dict[str, Any]] = []
     ceiling = None if max_neg_bf16_write_l2 is None else float(max_neg_bf16_write_l2)
@@ -636,6 +639,7 @@ class _SolveManifest:
                 resolved_probe_ids = cand_tids if cand_tids else [min(1, v_sz - 1), min(2, v_sz - 1), min(3, v_sz - 1)]
 
         guard_inputs = dict(
+            synthetic_guard_rows=self.synthetic_guard_rows,
             neg_indices_by_bank=neg_indices_by_bank_compile,
             max_neg_bf16_write_l2=eff_neg_ceiling,
             pos0_indices_by_bank=pos0_indices_by_bank_compile,

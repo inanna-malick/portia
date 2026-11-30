@@ -320,6 +320,15 @@ def harvest_and_compile_full_select_relational_bridge(
     return str(up_l), key_entries_lam, qry_entries_lam, metrics, bridge_rec
 
 
+def _supplemental_fusion_layers(manifest, tensors, row_banks):
+    observed = set(row_banks)
+    needed = {int(layer) for bank, layers in manifest['banks'].items() for layer, entries in layers.items()
+              if entries and (bank not in observed or f'activations.{layer}' not in tensors)}
+    needed.update(int(layer) for layer, entries in (manifest.get('permanent_static') or {}).items()
+                  if entries and f'activations.{layer}' not in tensors)
+    return sorted(needed)
+
+
 def fuse_v6_manifest_two_tier(
     manifest: dict[str, Any],
     tensors: dict[str, torch.Tensor],
@@ -349,12 +358,17 @@ def fuse_v6_manifest_two_tier(
     bisim_tol = 0.10 * width_scale
     permanent = manifest.get('permanent_static') or {}
     slot_layers = set(permanent).union(*(layers.keys() for layers in manifest['banks'].values()))
-    tiers = [(slot_layers & cap_layers, tensors, row_banks)] if slot_layers & cap_layers else []
+    extra_layer_rows = extra_layer_rows or {}
+    capture_only = (slot_layers & cap_layers) - extra_layer_rows.keys()
+    tiers = [(capture_only, tensors, row_banks)] if capture_only else []
     guard_tensors = dict(tensors)
-    for layer in sorted(slot_layers - cap_layers, key=int):
-        if not extra_layer_rows or layer not in extra_layer_rows:
+    for layer in sorted(slot_layers - capture_only, key=int):
+        if layer not in extra_layer_rows:
             raise ValueError(f'Missing supplemental fusion rows for layer {layer}')
         labels, activations = extra_layer_rows[layer]
+        if layer in cap_layers:
+            labels = [*row_banks, *labels]
+            activations = torch.cat((tensors[f'activations.{layer}'], activations))
         layer_tensors = {f'activations.{layer}': activations}
         tiers.append(({layer}, layer_tensors, labels))
         guard_tensors.update(layer_tensors)
@@ -430,19 +444,11 @@ def _capture_supplemental_bank_rows(
                     raise ValueError(f'{fixture}: supplemental activation/token count mismatch')
                 last_obs = max((span.stop for span in spans if span.role == 'tool_obs'), default=0)
                 for span in spans:
-                    if span.role in ('user_prompt', 'ancestor_room'):
-                        keep = True
-                    elif cursor_only:
-                        keep = span.role == 'cursor'
-                    else:
-                        keep = span.role == 'tool_obs' or (span.start >= last_obs and (
-                            span.role in ('think', 'orient', 'payload', 'close') or span.role == 'plan' and span.bank in manifest['banks']
-                        ))
-                    if not keep:
-                        continue
+                    start, stop = ((span.start, span.stop) if span.stop <= last_obs else
+                                   (span.sample_start, span.sample_stop))
                     for li in supp_layers:
-                        rows_by_layer[li].append(boxes[li][0][0, span.sample_start:span.sample_stop])
-                    bank_labels.extend([span.bank] * (span.sample_stop - span.sample_start))
+                        rows_by_layer[li].append(boxes[li][0][0, start:stop])
+                    bank_labels.extend([span.bank] * (stop - start))
             for schema in CAL_JOIN_SYNTH_SCHEMAS[:3]:
                 chat, _ = machine2_wire(schema, join=True, wire_style=eff_style)
                 capture(chat, str(schema[0]), cursor_only=False)
@@ -602,10 +608,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     static_summary: dict[str, Any] | None = None
     if not args.skip_static_fusion:
         try:
-            cap_layers = {int(k.split(".", 1)[1]) for k in tensors if k.startswith("activations.")}
-            maps = [*pruned_manifest['banks'].values(), pruned_manifest.get('permanent_static') or {}]
-            all_manifest_layers = sorted({int(layer) for layer_map in maps for layer in layer_map})
-            supp_layers = [li for li in all_manifest_layers if li not in cap_layers]
+            supp_layers = _supplemental_fusion_layers(pruned_manifest, tensors, meta['capture_row_banks'])
             extra_rows = _capture_supplemental_bank_rows(model, tokenizer, pruned_manifest, supp_layers, **style_kw)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

@@ -571,6 +571,7 @@ class _SolveInduction:
                     self.banks_out.setdefault("ModePayload:Result", {}).setdefault(str(self.layer), []).append({
                         "slot_lo": int(cur_lo_res),
                         "slot_hi": int(cur_lo_res + 2),
+                        "cursor_offset": fork_off,
                         "w_gate": _pkg.torch.stack([wg_res, wg_res], dim=0).tolist(),
                         "w_up": _pkg.torch.stack([wu_res, wu_res], dim=0).tolist(),
                         "w_down": _pkg.torch.stack([0.5 * wd_res, 0.5 * wd_res], dim=1).tolist(),

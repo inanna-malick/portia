@@ -120,8 +120,13 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
     plan = plan or {}
     required = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']
                 if ob['bank_name'] == bank or (ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id'])}
-    required.update((ledge['bank_name'], ledge['name']) for ledge in plan.get('shared_induction_ledges', ())
-                    if ledge['bank_name'].startswith('ModePayload:'))
+    ledges = {(ledge['bank_name'], ledge['name']) for group in ('shared_induction_ledges', 'step_zero_induction_ledges')
+              for ledge in plan.get(group, ())}
+    required.update(key for key in ledges if key[0].startswith('ModePayload:'))
+    for row in rows:
+        if (row['bank'], row['id']) in ledges and row['status'] == 'compiled' and (
+                type(row.get('cursor_offset')) is not int or row['cursor_offset'] != 0):
+            row['status'] = 'wrong_cursor_offset'
     reported = {(row['bank'], row['id']) for row in rows if row['status'] == 'compiled'
                 and row.get('cursor_offset') in (None, 0)}
     known_ids = {oid for _, oid in required}
@@ -135,7 +140,7 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
             else:
                 required.add((next(iter(candidates), 'ModePayload:*'), oid))
     missing = required - reported
-    misplaced = set()
+    misplaced = {(row['bank'], row['id']) for row in rows if row['status'] == 'wrong_cursor_offset'}
     for row in rows:
         key = (row['bank'], row['id'])
         if key in missing and row['status'] == 'compiled':
@@ -160,8 +165,10 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
                 raise ValueError(f"{row['id']}: no negative guard-world support for silence check")
     layer = str(meta['obligations'][0]['layer'])
     entries = result_layers.get(layer)
-    if not entries:
-        rows.append(dict(bank=bank, id=f"{bank}[fork={fork['fork_token_offset']}]", status='missing_result_fork'))
+    fork_offset = fork['fork_token_offset']
+    if not entries or any(type(entry.get('cursor_offset')) is not int or entry['cursor_offset'] != fork_offset for entry in entries):
+        rows.append(dict(bank=bank, id=f'{bank}[fork={fork_offset}]', status='missing_result_fork',
+                         observed_offsets=[entry.get('cursor_offset') for entry in entries or ()]))
         return dict(diag, rows=rows)
     classes, interior = fork_rows
     positives, empty = ([i for i in sorted(classes[token]) if world_ids[i] in guard]
@@ -310,13 +317,13 @@ def assess_rails(manifest, guard, coaxial, silence, machines):
     grazing = {name: metrics['off_target_boundary_grazing_count'] for name, metrics in machines.items()}
     failures = []
     for row in silence.get('rows', []):
-        if row['bank'].startswith('ModePayload:') and row['status'] != 'compiled':
+        if (row['bank'].startswith('ModePayload:') or row['status'] == 'wrong_cursor_offset') and row['status'] != 'compiled':
             if row['status'] == 'invalid_result_obligation':
                 failures.append(f"Invalid Result capture obligation: {row['id']}; remove it from capture obligations before recapture")
             elif row['status'] == 'missing_result_fork':
                 failures.append(f"Missing Result fork: {row['id']}; check fork support and rebuild the dedicated Result diode")
             elif row['status'] == 'wrong_cursor_offset':
-                failures.append(f"Missing payload opener: {row['id']} is at offset {row['cursor_offset']}; recompile the opener at offset 0")
+                failures.append(f"Missing opener: {row['id']} is at offset {row.get('cursor_offset')}; recompile the opener at offset 0")
             else:
                 failures.append(f"Missing payload obligation: {row['id']} ({row['status']}); recapture opener support and recompile")
     if not aux or any(not math.isfinite(x) or x >= .02 for x in aux):

@@ -41,7 +41,7 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
             orient_obs=[], fit_trajs=None, include_mode_plan=True, layer=4,
             X_all=rows, X_all_eff=rows, n_rows=rows.shape[0], row_banks=[bank, "Base"], ep_ids=[0, 0],
             non_orient_obs_by_bank={bank: ["payload_read_close_0_198"]},
-            banks_out={bank: {"4": [entry]}}, tensors={"activations.4": rows},
+            banks_out={bank: {"4": [entry]}}, tensors={"activations.4": rows}, synthetic_guard_rows={},
             compiled_neg_rows_by_bank={bank: {0, 1}}, compiled_pos_rows_by_bank={},
             meta={"obligations": [{"bank_name": bank, "obligation_id": "payload_read_close_0_198",
                                    "negative_prompt_indices": [0]}]},

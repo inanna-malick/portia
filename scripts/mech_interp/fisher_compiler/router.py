@@ -25,6 +25,7 @@ def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, w
 
 class _SolveGeometry:
     def prepare(self):
+        self.synthetic_guard_rows = {}
         cpath = _pkg.Path(self.capture_json_path)
         if self.preloaded_bundle is not None:
             cached_meta, self.tensors = self.preloaded_bundle
@@ -659,7 +660,7 @@ class _SolveRouter:
         if self.enable_toolobs_decay_scrub and not self.router_only and self.model is not None and self.tokenizer is not None:
             scrub_entries, scrub_metrics = _pkg.compile_toolobs_decay_scrub(
                 self.meta, self.tensors, model=self.model, tokenizer=self.tokenizer,
-                aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale,
+                aux_layer=self.aux_layer, base_m=self.base_m, eff_scale=self.eff_aux_scale, guard_rows=self.synthetic_guard_rows,
             )
             if scrub_entries:
                 self.banks_out.setdefault("Prefill:ToolObs", {})[str(self.aux_layer)] = scrub_entries

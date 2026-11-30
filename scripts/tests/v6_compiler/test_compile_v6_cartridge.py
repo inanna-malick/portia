@@ -69,7 +69,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertTrue(different)
 
     def test_relational_fit_rows_follow_forwarded_ids(self):
-        tokenizer = fixture_tokenizer()
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
         tokenizer.add_tokens([']\n', ';\n', 'SELECT', 'CREATE TABLE', 'INTEGER', ' JOIN', '</tool_response>'])
         width = 40
         probe = nn.Module()
@@ -186,6 +186,13 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             },
         }
         tensors = {"activations.15": x_cap_15, "activations.22": x_cap_22}
+        mixed = dict(tensors, **{'activations.18': torch.zeros_like(x_cap_15)})
+        self.assertEqual(compiler._supplemental_fusion_layers(manifest, mixed, row_banks), [18])
+        with patch.object(compiler, 'fuse_banks_into_static_manifest', wraps=compiler.fuse_banks_into_static_manifest) as fit:
+            fuse_v6_manifest_two_tier(manifest, mixed, row_banks, {'18': (supp_banks, x_supp_18)})
+        layer_call, = [call for call in fit.call_args_list if '18' in call.args[0]['permanent_static']]
+        self.assertEqual(layer_call.args[2], row_banks + supp_banks)
+        torch.testing.assert_close(layer_call.args[1]['activations.18'].cpu(), torch.cat((mixed['activations.18'], x_supp_18)))
         fused = fuse_v6_manifest_two_tier(manifest, tensors, row_banks, {"18": (supp_banks, x_supp_18)})
         stat = fused["static_manifest"]
         self.assertEqual(stat["banks"], {})
@@ -222,7 +229,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         self.assertEqual(mid_post, "Qwen/Qwen3.5-9B")
         self.assertEqual(cfg_post["d_model"], 4096)
 
-        tokenizer = fixture_tokenizer()
+        tokenizer = fixture_tokenizer(postthink_tokens=True)
         tokenizer.add_tokens([']\n', ';\n', '\n[MODE:', '<tool_response>', '</tool_response>', '<|im_start|>user\nJoin ', 'SELECT'])
         user_token, read_token = tokenizer.convert_tokens_to_ids(['<|im_start|>user\nJoin ', 'SELECT'])
         d = 8
@@ -301,7 +308,9 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             return [round(float(row[0]) * 65536) for label, row in zip(labels_26, act_26, strict=True) if label == bank]
 
         encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
-        expected_obs, expected_reads, expected_prefix = [], [], []
+        expected_obs, expected_reads, expected_prefix, expected_routes = [], [], [], []
+        close = encode('\n</sql>')[-1:] + encode('<|im_end|>\n')
+        n_closes = 0
         for schema in wire.CAL_JOIN_SYNTH_SCHEMAS[:3]:
             chat, _ = wire.machine2_wire(schema, wire_style=wire.POST_THINK_WIRE_STYLE)
             observations = [tok for body in chat.split(wire.OBS_OPEN)[1:]
@@ -311,10 +320,36 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             read_ids = encode('\n<sql>\n') + encode(sql) + encode('\n')
             expected_reads.extend(read_ids)
             expected_prefix.extend([(len(observations), 3 * len(encode('\n[MODE: PROBE]')) + len(encode('\n[MODE: READ]')))] * len(read_ids))
+            expected_routes.extend(encode('\n[MODE: PROBE]') * 3 + encode('\n[MODE: READ]'))
+            n_closes += 4
+        primary_reads = len(expected_reads)
+        expected_probe_history = []
+        chats = [wire.machine2_wire(schema, wire_style=wire.POST_THINK_WIRE_STYLE)[0] for schema in wire.CAL_JOIN_SYNTH_SCHEMAS[:3]]
+        for path, labels, _ in list(wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=wire.POST_THINK_WIRE_STYLE))[:4]:
+            chat = path + wire.router_turn_open_prefill(wire.POST_THINK_WIRE_STYLE, cold=not labels)
+            chats.append(chat)
+            ids, spans = _token_schedule(tokenizer, chat, fixture='supplemental cursor')
+            for span in spans:
+                tokens = ids[span.start:span.stop]
+                if span.bank == 'Prefill:ToolObs':
+                    expected_obs.extend(tokens)
+                elif span.bank == 'ModePayload:Read':
+                    expected_reads.extend(tokens)
+                elif span.bank == 'OrientTrunk':
+                    expected_routes.extend(tokens)
+                elif span.role == 'close':
+                    n_closes += 1
+        for chat in chats:
+            ids, spans = _token_schedule(tokenizer, chat, fixture='historical probes', allow_completed_turn=True)
+            for span in spans:
+                if span.bank == 'ModePayload:Probe':
+                    expected_probe_history.extend(ids[span.start:span.stop])
+        self.assertTrue(expected_probe_history)
+        self.assertEqual(captured_ids('ModePayload:Probe'), expected_probe_history)
         self.assertEqual(captured_ids('Prefill:ToolObs'), expected_obs)
         self.assertEqual(captured_ids('ModePayload:Read'), expected_reads)
         self.assertEqual(captured_ids('Prefill:User').count(user_token), 3)
-        self.assertEqual(captured_ids('ModePayload:Read').count(read_token), 3)
+        self.assertGreaterEqual(captured_ids('ModePayload:Read').count(read_token), 3)
         collision = act_26[:, 3:4]
         unit = dict(slot_lo=16, slot_hi=17, w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
         read_manifest = dict(base_intermediate_size=16, widened_slots=2, banks={'ModePayload:Read': {'26': [unit]}})
@@ -322,15 +357,14 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         compiler.fuse_banks_into_static_manifest(read_manifest, {'activations.26': collision[nonuser]}, [labels_26[index] for index in nonuser])
         with self.assertRaisesRegex(ValueError, 'Cross-bank f32 leak|Deployed bf16 bisimulation error'):
             compiler.fuse_banks_into_static_manifest(read_manifest, {'activations.26': collision}, labels_26)
-        close = encode('\n</sql>')[-1:] + encode('<|im_end|>\n')
         base = captured_ids('Base')
-        self.assertEqual(sum(base[index:index + len(close)] == close for index in range(len(base))), 3)
+        self.assertEqual(sum(base[index:index + len(close)] == close for index in range(len(base))), n_closes)
         cursor = encode('\n[MODE:')
         self.assertEqual(len(cursor), 1)
-        self.assertEqual(captured_ids('OrientTrunk'), (cursor + [18104, 60]) * 3 + cursor * 4)
-        self.assertEqual(tokenizer.decode(expected_reads, clean_up_tokenization_spaces=False).count('\n<sql>\nSELECT '), 3)
+        self.assertEqual(captured_ids('OrientTrunk'), expected_routes)
+        self.assertEqual(tokenizer.decode(expected_reads[:primary_reads], clean_up_tokenization_spaces=False).count('\n<sql>\nSELECT '), 3)
         self.assertEqual([tuple(row[1:3].int().tolist()) for label, row in zip(labels_26, act_26, strict=True)
-                          if label == 'ModePayload:Read'], expected_prefix)
+                          if label == 'ModePayload:Read'][:primary_reads], expected_prefix)
 
 
 if __name__ == "__main__":

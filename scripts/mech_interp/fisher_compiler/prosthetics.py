@@ -344,6 +344,7 @@ def compile_orient_unblending_clutches(
 def compile_toolobs_decay_scrub(
     meta: Dict[str, Any], tensors: Dict[str, torch.Tensor], *, model: Optional[nn.Module],
     tokenizer: Optional[Any], aux_layer: Optional[int], base_m: int, eff_scale: float,
+    guard_rows: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Compile a 2-slot static `bf16` `DecayScrub` diode on `Prefill:ToolObs` at `aux_layer` (`0` runtime hooks)."""
     if model is None or tokenizer is None or aux_layer is None or f"activations.{aux_layer}" not in tensors:
@@ -431,7 +432,10 @@ def compile_toolobs_decay_scrub(
     act_mean = max(0.5, float((_pkg.F.silu(Xp @ wg) * (Xp @ wu)).mean().item()))
     r_med = _pkg._fit_residual_median(tensors.get(f"residuals.{aux_layer}"), [0] * int(X_aux_all.shape[0]), None) if f"residuals.{aux_layer}" in tensors else None
     wd = ((0.22 * (max(2.5, r_med) if r_med is not None else 8.0 * eff_scale)) / act_mean) * (clean_dir / clean_dir.norm()).float()
-    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
+    organ = 'toolobs_decay_scrub'
+    if guard_rows is not None:
+        guard_rows[f'negative_rows.Prefill:ToolObs.{aux_layer}.{organ}'] = Xn
+    return [{"slot_lo": int(base_m), "slot_hi": int(base_m + 2), "guard_organ": organ, "w_gate": torch.stack([wg, wg], dim=0).tolist(), "w_up": torch.stack([wu, wu], dim=0).tolist(), "w_down": torch.stack([0.5 * wd, 0.5 * wd], dim=1).tolist()}], {"upstream_mlp_layer": int(aux_layer), "deltanet_layer": int(dn_layer), "flush_heads": flush_heads, "lock_heads": lock_heads, "pos_gate_min": round(float((Xp @ wg).min().item()), 2), "interior_gate_max": round(float((Xn @ wg).max().item()), 2), "bg_gate_max": round(float((Xb @ wg).max().item()), 2)}
 
 
 def build_world_midpoint_pair_gram(

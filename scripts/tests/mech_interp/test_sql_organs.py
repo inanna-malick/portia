@@ -439,7 +439,7 @@ class GateTests(unittest.TestCase):
     def test_silence_requires_guard_negative_rows(self):
         read, result = 'ModePayload:Read', 'ModePayload:Result'
         entry = dict(slot_lo=10, slot_hi=11, w_gate=[[0.0]], w_up=[[0.0]], w_down=[[1.0]])
-        manifest = dict(banks={read: {'0': [dict(entry, obligation_id='read-close')]}, result: {'0': [entry]}})
+        manifest = dict(banks={read: {'0': [dict(entry, obligation_id='read-close')]}, result: {'0': [dict(entry, cursor_offset=1)]}})
         worlds = [0, 1, 1] + [1] * 4 + [3] * 4
         obligation = dict(obligation_id='read-close', bank_name=read, layer=0, positive_prompt_indices=[1], negative_prompt_indices=[0])
         meta = dict(obligations=[obligation], capture_row_banks=[read] * 3 + [result] * 8)
