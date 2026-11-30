@@ -1,11 +1,11 @@
 //! Unbroken structural outcomes and coverage for the scheduled worlds.
 use super::ScenarioNodeReceipt;
 use portia_nursery::procedural_sql::{
-    ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalWorldPurpose,
+    ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalDisturbances, OperationalWorldPurpose,
     ScenarioBranchNode, ScenarioBranchTree, ScenarioControl, WarmFollowupKind, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionScore {
@@ -37,6 +37,8 @@ pub struct ClusteredWorld {
     pub family: ArcTemplate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_dataset: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disturbances: BTreeSet<OperationalDisturbances>,
     pub rooms: CompletionScore,
     pub needs_review: usize,
     pub unbroken_passed_rooms: usize,
@@ -72,10 +74,14 @@ impl PortfolioScores {
                 partition: model.partition,
                 family: model.story_arc(),
                 transfer_dataset: model.transfer_dataset().map(|d| d.slug().to_owned()),
+                disturbances: BTreeSet::new(),
                 rooms: CompletionScore::default(),
                 needs_review: 0,
                 unbroken_passed_rooms: 0,
             });
+        if !model.state.disturbances.is_empty() {
+            world.disturbances.insert(model.state.disturbances);
+        }
         // A configured depth or node limit can truncate the stored tree. Its
         // observed prefix cannot contribute a successful complete three-beat arc.
         world.rooms.available += tree

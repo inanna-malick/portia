@@ -9,9 +9,13 @@ mod tests;
 mod workspace;
 
 pub(super) fn read(sql: String, tables: &[&str]) -> NodeOracleSpec {
+    read_with_order(sql, tables, false)
+}
+
+pub(super) fn read_with_order(sql: String, tables: &[&str], ordered: bool) -> NodeOracleSpec {
     NodeOracleSpec::ReadQuery {
         reference_sql: sql,
-        ordered: true,
+        ordered,
         required_tables: tables.iter().map(|s| (*s).to_owned()).collect(),
     }
 }
@@ -40,7 +44,7 @@ pub(crate) fn node(
             audience::node(world, window_scoped_cap, beat, coord, session, entering)
         }
         DbProjectionOp::Rollup { .. } => rollup::node(world, beat, coord, session, entering),
-        DbProjectionOp::Workspace { open_invoice } => {
+        DbProjectionOp::Workspace { open_invoice, .. } => {
             workspace::node(world, open_invoice, beat, coord, session, entering)
         }
         DbProjectionOp::WorkspaceDirectory { .. } => workspace::node(world, false, beat, coord, session, entering),

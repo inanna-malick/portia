@@ -283,6 +283,13 @@ fn grade(
                     return Err(F::InvalidSql);
                 };
                 if commits.is_empty() && pre_first_commit_reads.is_none() {
+                    if is_trace {
+                        if let Some(turn) = &node.scenario {
+                            for reference in &turn.evidence_sql {
+                                evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
+                            }
+                        }
+                    }
                     pre_first_commit_reads = Some(ledger.reads_at_pre_write_boundary(index));
                 }
                 let snap_before_step = TypedDbSnapshot::capture(&candidate)?;
@@ -546,6 +553,11 @@ fn grade(
         NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
             if steps.iter().any(|s| s.mode() == Mode::Write) { return Err(F::UnexpectedMutation); }
             super::snapshot::hold_evidence(&db, evidence_sql, prohibition)?;
+            if let Some(turn) = &node.scenario {
+                for reference in &turn.evidence_sql {
+                    if reference != evidence_sql { evidence::operational_read(node, &db, &ledger, None, reference)?; }
+                }
+            }
             evidence::operational_read(node, &db, &ledger, None, evidence_sql)
         }
         NodeOracleSpec::OperatorVetoAbstain {

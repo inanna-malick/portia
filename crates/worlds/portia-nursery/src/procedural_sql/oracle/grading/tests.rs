@@ -1024,7 +1024,7 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
     let point = query_sqlite_relation(&db, &total_sql).unwrap().rows[0][0].to_wire_value().as_i64().unwrap();
     assert!(point > 1);
     let mut turn = CausalTurn::new(ArcTemplate::CensoredCohort, StoryBeat::Resolution, ResolutionLocus::DbSettled);
-    turn.bound = Some(SharpBoundSpec::LowerBoundedRay { lo: point, law: AlgebraicBoundLaw::NonNegativeElapsedFloor });
+    turn.bound = Some(SharpBoundSpec::LowerBoundedRay { lo: point.into(), law: AlgebraicBoundLaw::NonNegativeElapsedFloor });
     turn.mutants.push(PredicateMutant {kind:PredicateBoundary::CensoredElapsed, sql:format!("UPDATE {table} SET {metric} = 1")});
     let one_member = format!("{support} ORDER BY ABS({metric}) DESC LIMIT 1");
     let coarse = format!("SELECT MAX(ABS({metric})) / COUNT({key}) FROM {table}");

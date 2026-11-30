@@ -4,7 +4,7 @@ use super::{
 };
 use crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport;
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalWorldPurpose, WorldPartition};
+use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, OperationalDisturbances, OperationalWorldPurpose, WorldPartition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -24,6 +24,8 @@ pub struct BankTreeInventory {
     pub purpose: Option<OperationalWorldPurpose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<ArcTemplate>,
+    #[serde(default, skip_serializing_if = "OperationalDisturbances::is_empty")]
+    pub disturbances: OperationalDisturbances,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -150,6 +152,7 @@ impl NurseryScenarioBankJson {
                             transfer_dataset: tree.world.operational().and_then(|w| w.transfer_dataset()).map(|d| d.slug().to_owned()),
                             purpose: tree.world.operational().map(|w| w.purpose),
                             family: tree.world.operational().map(|w| w.story_arc()),
+                            disturbances: tree.world.causal_state().map(|s| s.disturbances).unwrap_or_default(),
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -344,6 +347,34 @@ mod tests {
     use super::*;
     use crate::{execute_lab_command, LabCli};
     use clap::Parser;
+
+    #[test]
+    fn bank_and_clustered_report_preserve_active_disturbances() {
+        use crate::nursery_cmd::scenario_tree::scoreboard::StructuralScores;
+        use portia_nursery::procedural_sql::{tree::build_development_eval_portfolio_for_channel, ProceduralSqlWorld};
+        use portia_nursery::InteractionChannel;
+
+        let channel = InteractionChannel::HumanColleague;
+        let mut tree = build_development_eval_portfolio_for_channel(channel, 17).remove(0);
+        let world = tree.world.operational().unwrap();
+        let seed = world.seed;
+        let mut state = world.state;
+        state.disturbances = OperationalDisturbances { linked_history: true, nullable_facet: true };
+        tree.world = ProceduralSqlWorld::for_purpose(world.purpose, seed, state).unwrap();
+        let mut scores = StructuralScores::default();
+        scores.record(&tree, &[]);
+        assert_eq!(
+            scores.operational.unwrap().development.unwrap().by_world_seed[&seed].disturbances,
+            BTreeSet::from([state.disturbances])
+        );
+        let id = tree.tree_id.clone();
+        let bank = NurseryScenarioBankJson {
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(), partition: WorldPartition::HeldOutEval,
+            channel, seed: 17, rewriter_model: None, surface: None, canonical_intents_by_tree: BTreeMap::new(),
+            trees: vec![tree],
+        };
+        assert_eq!(bank.inventory().unwrap()[&id].disturbances, state.disturbances);
+    }
 
     #[test]
     fn published_transfer_banks_bind_the_complete_pinned_corpus_and_both_independent_datasets() {

@@ -1,5 +1,5 @@
 //! Matched date-ambiguity controls and a deliberate change of subject on a real billing database.
-use super::domains::{mutant, read};
+use super::domains::{mutant, read, read_with_order};
 use crate::procedural_sql::schema::causal::domains::billing::{names, Billing};
 use crate::procedural_sql::*;
 
@@ -84,5 +84,6 @@ fn switch_customer(b: &Billing, beat: StoryBeat, coord: BranchNodeCoord, session
         mutant(PredicateBoundary::WindowBoundary, format!("UPDATE {bills} SET {day}='2026-10-31' WHERE {bill}={};", k+4)),
         mutant(PredicateBoundary::MissingLineage, format!("UPDATE {bills} SET {key}={} WHERE {bill}={};", b.key+1, k+2)),
     ];
-    ScenarioBranchNode::operational(coord, session, entering, turn, read(reference, &[accounts,bills]), request)
+    let oracle = read_with_order(reference, &[accounts, bills], beat == StoryBeat::Resolution);
+    ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request)
 }

@@ -39,8 +39,8 @@ pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::CohortRollup { window_scoped_cap } => {
             audience::seed(world, window_scoped_cap)
         }
-        DbProjectionOp::Rollup { retry_fanout } => rollup::seed(world, retry_fanout),
-        DbProjectionOp::Workspace { open_invoice } => workspace::seed(world, open_invoice),
+        DbProjectionOp::Rollup { retry_fanout, period_closed } => rollup::seed(world, retry_fanout, period_closed),
+        DbProjectionOp::Workspace { open_invoice, .. } => workspace::seed(world, open_invoice),
         DbProjectionOp::WorkspaceDirectory { .. } => workspace::seed(world, false),
         DbProjectionOp::Transfer { .. } | DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
             unreachable!("handled by the selected physical domain")

@@ -63,18 +63,18 @@ pub(super) fn node(
             let readback = if w.state.disturbances.linked_history {
                 let entity = BusinessEntity::for_world(w).expect("rollup has a transit group");
                 let history = entity.history_name();
-                let h = qi(&history);
-                let minute = qi(&entity.history_minute_name());
+                let h = &history;
+                let minute = entity.history_minute_name();
                 let slot = qi(&entity.facet_name());
-                let mut join = format!("h.{gid}={i}.{gid}");
+                let mut join = format!("{h}.{gid}={i}.{gid}");
                 request.push_str(&format!(" For each listed delivery, also report how many transit audits its {group} has on record, so we know which groups still need a first inspection."));
                 if w.state.disturbances.nullable_facet {
                     request.push_str(" If the group has a scheduled inspection, count only audits before that appointment.");
-                    join.push_str(&format!(" AND ({g}.{slot} IS NULL OR h.{minute}<{g}.{slot})"));
+                    join.push_str(&format!(" AND ({g}.{slot} IS NULL OR {h}.{minute}<{g}.{slot})"));
                 }
                 // Keep deliveries with zero qualifying inspections in the report. Joining the
                 // two ledgers before aggregating without a group key would repeat each delivery.
-                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT(h.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} h ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
+                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT({h}.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
                 // Move the same inspection records to the peer entity. The ledger's
                 // global row count and its timestamps are unchanged by this intervention.
                 turn.mutants.push(mutant(PredicateBoundary::MissingLineage,
@@ -91,11 +91,24 @@ pub(super) fn node(
             (request, "Keep the same reporting window and eligibility rules.".to_owned(), readback)
         }
         StoryBeat::Resolution=>{
-            let write=format!("UPDATE {i} SET {qa}=1 WHERE {claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}') AND {filter};");
-            let policy=PreWriteTables::new([i,s], [g,a]);
-            (format!("Flag just those test-source deliveries from the slowest {group}, then give me the corrected October mean latency by {group}."),
-            "Change only the test flag on the identified deliveries and rerun the original report.".into(),
-            NodeOracleSpec::CommitWrite{pre_write_tables:policy,causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+            let [period, month, _, _, closed] = b.period;
+            let target = format!("({claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}')) AND {filter}");
+            let forbidden = format!("UPDATE {i} SET {qa}=1 WHERE {target};");
+            let write = format!("UPDATE {i} SET {qa}=1 WHERE {target} AND EXISTS (SELECT 1 FROM {period} WHERE {period}.{gid}={i}.{gid} AND {month}='2026-10-01' AND {closed} IS NULL);");
+            let period_read = format!("SELECT {g}.{label},{period}.{month},{period}.{closed} FROM {period} JOIN {g} ON {g}.{gid}={period}.{gid} WHERE {g}.{label}='{winner}' AND {period}.{month}='2026-10-01';");
+            turn.evidence_sql = vec![period_read.clone()];
+            turn.mutants.push(mutant(PredicateBoundary::MissingFilter,
+                format!("UPDATE {period} SET {closed}=CASE WHEN {closed} IS NULL THEN '2026-11-03' ELSE NULL END WHERE {month}='2026-10-01';")));
+            let request=format!("If the October reporting period for that {group} is open, flag only the identified test-source deliveries and give me the corrected mean latency by {group}. If closed, leave the records as they are and tell me which period blocks the change.");
+            if matches!(w.state.projection, DbProjectionOp::Rollup { period_closed: true, .. }) {
+                let explanation = format!("The October 2026 reporting period for {winner} closed on November 2. I left the deliveries unchanged. Reopen that period to apply the flags.");
+                (request, explanation.clone(), NodeOracleSpec::PolicyHold {
+                    evidence_sql: period_read, prohibition: HoldBasis::StorageConstraint { prohibited_sql: forbidden }, explanation,
+                })
+            } else {
+                (request, "Change only the test flag on the identified deliveries and rerun the original report.".into(),
+                 NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([i,s,period], [g,a]),causal_probe_sql:incidents,initial_write_sql:write.clone(),committed_sql:write,verify_read_sql:avg,requires_clarification_ask:false})
+            }
         }
     };
     let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);

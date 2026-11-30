@@ -88,7 +88,7 @@ fn locate(
         NodeOracleSpec::ReadQuery {
             reference_sql: answer,
             required_tables: vec![accounts.into(), bills.into(), ledger.to_string()],
-            ordered: true,
+            ordered: false,
         }
     } else {
         reply = Some(format!(

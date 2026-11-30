@@ -269,6 +269,7 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
     let lag = DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false };
     for partition in WorldPartition::ALL {
         let mut public = None;
+        let mut partial_reply = None;
         for wait in [false, true] {
             for late_miss in [false, true] {
                 let seed = 62 + u64::from(late_miss) + u64::from(wait) * 180_000;
@@ -302,6 +303,9 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
                     let mut no_reply = replay.observed_steps.clone();
                     no_reply[ask_at].observation = None;
                     assert!(!grade(&no_reply).is_pass(), "no operator instruction to wait");
+                    let mut declined_hold = replay.observed_steps.clone();
+                    declined_hold[ask_at].observation.clone_from(&partial_reply);
+                    assert!(!grade(&declined_hold).is_pass(), "the real instruction to report a slice cannot authorize a hold");
                     let mut localized = node.clone();
                     let mut explanations = std::collections::BTreeSet::new();
                     let mut replies = std::collections::BTreeSet::new();
@@ -313,6 +317,7 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
                 } else {
                     assert!(matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }));
                     assert!(matches!(terminal.action, ObservedTurnStep::Result { .. }));
+                    partial_reply.clone_from(&replay.observed_steps[ask_at].observation);
                 }
                 let closing = &tree.nodes[2];
                 let NodeOracleSpec::ReadQuery { reference_sql, .. } = &closing.oracle else { panic!("closing batch settles both reports") };

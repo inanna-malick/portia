@@ -218,8 +218,8 @@ pub struct MentionedObservedRow {
 /// the displayed cursor can carry a weaker bound sufficient for a threshold decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BoundedAnswerEvidence {
-    pub minimum_possible: i64,
-    pub maximum_possible: Option<i64>,
+    pub minimum_possible: crate::procedural_sql::BoundValue,
+    pub maximum_possible: Option<crate::procedural_sql::BoundValue>,
     pub question: BoundedQuestion,
 }
 
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
-        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true });
+        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
         let commit_node = tree
             .nodes
             .iter()

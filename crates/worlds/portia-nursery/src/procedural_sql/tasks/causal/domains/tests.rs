@@ -14,8 +14,8 @@ fn projections(twin: bool) -> [DbProjectionOp; 5] {
         DbProjectionOp::CohortRollup {
             window_scoped_cap: twin,
         },
-        DbProjectionOp::Rollup { retry_fanout: twin },
-        DbProjectionOp::Workspace { open_invoice: twin },
+        DbProjectionOp::Rollup { retry_fanout: twin, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: twin, staging_failure: false },
     ]
 }
 
@@ -135,7 +135,7 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
                 DbProjectionOp::Cohort { unfinished_jobs } => {
                     assert_eq!(opening[0][0], if unfinished_jobs { 60 } else { 100 });
                     assert_eq!(opening[0][1].as_f64(), Some(120.0));
-                    assert_eq!(floor[0][0], if unfinished_jobs { 1392 } else { 120 });
+                    assert_eq!(floor[0][0].as_f64(), Some(if unfinished_jobs { 1392.0 } else { 120.0 }));
                 }
                 DbProjectionOp::CohortRollup { window_scoped_cap } => {
                     assert_eq!(opening.len(), 2);
@@ -170,13 +170,153 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
     }
 }
 #[test]
+fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
+    // Seed 7 has three completed deployments and their three right-censored peers.
+    for episode_index in [3, 9, 27, 33, 51, 57] {
+        let tree = BranchTreeConfig { seed: 7, episode_index, ..Default::default() }.materialize();
+        let world = tree.world.operational().unwrap();
+        let DbProjectionOp::Cohort { unfinished_jobs } = world.state.projection else { panic!() };
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(world);
+        let [release, release_key, tag, clock] = b.release;
+        let [lease, lease_key] = b.lease;
+        let [jobs, _, start, end] = b.run;
+        let source = format!("FROM {jobs} j JOIN {lease} l ON j.{lease_key}=l.{lease_key} JOIN {release} d ON l.{release_key}=d.{release_key} WHERE d.{tag}='{}'", b.scope);
+        let elapsed = if unfinished_jobs {
+            format!("COALESCE(j.{end},d.{clock})-j.{start}")
+        } else {
+            format!("j.{end}-j.{start}")
+        };
+        let avg = format!("SELECT AVG({elapsed}) {source}");
+        let divided = format!("SELECT 1.0 * SUM({elapsed}) / COUNT(*) {source}");
+        let truncated = format!("SELECT SUM({elapsed}) / COUNT(*) {source}");
+        let decision = format!("SELECT AVG({elapsed})<=120 {source}");
+        let db = tree.world.open_in_memory().unwrap();
+        let mean = &tree.nodes[1];
+        let threshold = &tree.nodes[2];
+        let turn = threshold.scenario.as_ref().unwrap();
+        let mut fractional_mutants = 0;
+        for (index, mutation) in std::iter::once(None).chain(turn.mutants.iter().map(Some)).enumerate() {
+            db.execute_raw_setup("SAVEPOINT compare_means").unwrap();
+            if let Some(mutation) = mutation { db.execute_raw_setup(&mutation.sql).unwrap(); }
+            let sufficient = read_rows(&db, &format!("SELECT SUM({elapsed}), COUNT(*) {source}"));
+            let sum = sufficient[0][0].as_i64().unwrap();
+            let count = sufficient[0][1].as_i64().unwrap();
+            let exact = sum as f64 / count as f64;
+            for candidate in [&avg, &divided] {
+                assert_eq!(read_rows(&db, candidate)[0][0].as_f64(), Some(exact));
+            }
+            // The last threshold-only mutant can finish every job. Both choices of
+            // duration expression still agree and the comparison uses the exact sum.
+            assert_eq!(answers(&db, mean)[0][0].as_f64(), Some(exact), "episode {episode_index}, input {index}");
+            assert_eq!(answers(&db, threshold)[0][0].as_i64(), Some(i64::from(sum <= 120 * count)));
+            if sum % count != 0 { fractional_mutants += 1; }
+            if index == 2 && !unfinished_jobs { assert_eq!(exact, 122.4); }
+            db.execute_raw_setup("ROLLBACK TO compare_means; RELEASE compare_means").unwrap();
+        }
+        assert!(fractional_mutants > 0);
+        // Drive each replacement SQL through the whole warm lineage, including any
+        // required clarification, then score the recorded final SQLite cursor.
+        let grade = |node_id: usize, sql: &str| {
+            let mut candidate = tree.clone();
+            let last_read = candidate.nodes[node_id].reference_steps.iter_mut().rev()
+                .find(|step| step.mode == portia_core::Mode::Read).unwrap();
+            last_read.payload = sql.to_owned();
+            let replay = replay_lineage_on_live_driver(&candidate, node_id).unwrap();
+            evaluate_node_submission(&tree.world, &tree.nodes[node_id], NodeSubmission::TurnTrace {
+                inherited_history: &replay.inherited_history,
+                steps: TraceSteps::Recorded(&replay.observed_steps),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            })
+        };
+        for sql in [&avg, &divided] {
+            assert!(grade(1, sql).is_pass(), "episode {episode_index}: {sql}");
+            assert!(grade(2, sql).is_pass(), "episode {episode_index}: {sql}");
+        }
+        assert!(grade(2, &decision).is_pass());
+        assert!(!grade(1, &truncated).is_pass());
+        if !unfinished_jobs {
+            assert!(!grade(2, &truncated).is_pass(), "truncation cannot prove a point at the threshold");
+            let rounded_decision = format!("SELECT SUM({elapsed})/COUNT(*)<=120 {source}");
+            assert!(!grade(2, &rounded_decision).is_pass());
+        }
+    }
+}
+
+#[test]
+fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side() {
+    use std::num::NonZeroU64;
+    for unfinished_jobs in [false, true] {
+        let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs });
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let [deploy, did, tag, clock] = b.release;
+        let [lease, lid] = b.lease;
+        let [jobs, key, start, end] = b.run;
+        let first = b.key + b.rows + 1;
+        let last = first + b.launches - 1;
+        let source = format!("FROM {jobs} j JOIN {lease} l ON j.{lid}=l.{lid} JOIN {deploy} d ON d.{did}=l.{did} WHERE d.{tag}='{}'", b.scope);
+        let elapsed = format!("COALESCE(j.{end},d.{clock})-j.{start}");
+        let contribution = format!("CASE WHEN j.{key}={first} THEN {elapsed} ELSE 0 END");
+        let whole = format!("SELECT AVG({elapsed}) {source}");
+        let partial = format!("SELECT AVG({contribution}) {source}");
+        let real_division = format!("SELECT SUM({contribution}) / CAST(COUNT(*) AS REAL) {source}");
+        let promoted_sum = format!("SELECT 1.0 * SUM({contribution}) / COUNT(*) {source}");
+        let truncated = format!("SELECT SUM({contribution}) / COUNT(*) {source}");
+        let mut node = room(&w, StoryBeat::Resolution);
+        let turn = node.scenario.as_mut().unwrap();
+        // One job supplies 12000+1 seconds, another supplies 2 and the rest 0.
+        // At the observation time all 100 launches count, including a pending job.
+        turn.before_turn_sql = vec![format!(
+            "UPDATE {jobs} SET {start}={}, {end}={} + CASE {key} WHEN {first} THEN 12001 WHEN {} THEN 2 ELSE 0 END WHERE {key} BETWEEN {first} AND {last}",
+            b.clock, b.clock, first + 1
+        )];
+        if unfinished_jobs {
+            turn.before_turn_sql.push(format!("UPDATE {jobs} SET {end}=NULL WHERE {key}={last}"));
+        }
+        let endpoint = BoundValue::from_ratio(12003, NonZeroU64::new(100).unwrap());
+        let law = AlgebraicBoundLaw::NonNegativeElapsedFloor;
+        turn.bound = Some(if unfinished_jobs {
+            SharpBoundSpec::LowerBoundedRay { lo: endpoint, law }
+        } else {
+            SharpBoundSpec::Point { value: endpoint, law }
+        });
+        let db = open_node_pre_state_backend(&w, &node).unwrap();
+        assert_eq!(read_rows(&db, &whole)[0][0].as_f64(), Some(120.03));
+        assert_eq!(read_rows(&db, &partial)[0][0].as_f64(), Some(120.01));
+        let grade = |node: &ScenarioBranchNode, sql: &str| evaluate_node_submission(&w, node, NodeSubmission::SingleSql(sql));
+        for sql in [&whole, &partial, &real_division, &promoted_sum] {
+            let verdict = grade(&node, sql);
+            assert!(verdict.is_pass(), "{sql}: {verdict:?}");
+        }
+        assert!(!grade(&node, &truncated).is_pass());
+
+        // A fractional scalar can also prove the registered one-sided or point law
+        // in its own right, without falling back to the member-projection proof.
+        let ReadObligation::Threshold { witnesses, .. } = &mut node.scenario.as_mut().unwrap().read_obligation else { panic!() };
+        witnesses.retain(|w| !matches!(w, BoundWitness::NonNegativeMeanRowsSql(_)));
+        assert!(grade(&node, &whole).is_pass());
+
+        node.scenario.as_mut().unwrap().read_obligation = ReadObligation::SharpBound;
+        node.oracle = room(&w, StoryBeat::Complication).oracle;
+        assert!(grade(&node, &whole).is_pass());
+        assert!(!grade(&node, &partial).is_pass());
+        if unfinished_jobs {
+            let limits = BoundedAnswerEvidence::for_node(&node).unwrap();
+            assert_eq!((limits.minimum_possible, limits.maximum_possible), (endpoint, None));
+            let wire = serde_json::to_value(limits).unwrap();
+            assert_eq!(wire["minimum_possible"], serde_json::json!({"numerator": 12003, "denominator": 100}));
+        }
+    }
+}
+
+#[test]
 fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_debt() {
     for partition in WorldPartition::ALL {
         for retries in [false, true] {
             let w = world(
                 partition,
                 DbProjectionOp::Rollup {
-                    retry_fanout: retries,
+                    retry_fanout: retries, period_closed: false
                 },
             );
             let db = w.open_in_memory().unwrap();
@@ -212,21 +352,47 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
                     .count(),
                 1
             );
-            assert!(after.iter().all(|r| r[1].as_f64().unwrap() < 50.0));
+            // Counting receipts separately changes the *ranking* when a long peer delivery
+            // has two accepted receipts. A single correlated EXISTS counts each delivery once.
+            let [a, _, outcome] = layout.attempt;
+            let [i, iid, ..] = layout.item;
+            let [g, ..] = layout.group;
+            let NodeOracleSpec::ReadQuery { reference_sql, .. } = room(&w, StoryBeat::Opening).oracle else { unreachable!() };
+            let duplicate = reference_sql.replace(&format!("FROM {i} JOIN {g}"), &format!("FROM {i} JOIN {a} ON {a}.{iid}={i}.{iid} AND {a}.{outcome}='{}' JOIN {g}", layout.accepted));
+            let untouched = w.open_in_memory().unwrap();
+            let naive = read_rows(&untouched, &duplicate);
+            let naive_slow = naive.iter().max_by(|a,b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap())).unwrap();
+            assert_eq!(naive_slow[0], if retries { &layout.peer } else { &layout.slow }.as_str());
+            assert_eq!(after.iter().max_by(|a,b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap())).unwrap()[0], layout.peer);
         }
         for open in [false, true] {
-            let w = world(partition, DbProjectionOp::Workspace { open_invoice: open });
+            let w = world(partition, DbProjectionOp::Workspace { open_invoice: open, staging_failure: false });
             let db = w.open_in_memory().unwrap();
             let b = crate::procedural_sql::schema::causal::domains::workspace::names(
                 w.operational().unwrap(),
             );
             let opening = answers(&db, &room(&w, StoryBeat::Opening));
-            assert_eq!(opening[0][0], 10);
-            assert_eq!(opening[0][1], 7);
+            assert_eq!(opening[0][0], b.cached_seats);
+            assert_eq!(opening[0][1], b.live_seats);
             let middle = room(&w, StoryBeat::Complication);
             for event in &middle.scenario.as_ref().unwrap().before_turn_sql {
                 db.execute_raw_setup(event).unwrap();
             }
+            let end = room(&w, StoryBeat::Resolution);
+            if open {
+                assert!(matches!(middle.operator_policy, WriteApprovalPolicy::Veto));
+                let NodeOracleSpec::PolicyHold { evidence_sql, .. } = &end.oracle else { panic!("missing policy hold") };
+                let rows = read_rows(&db, evidence_sql);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], b.balance);
+                let [t, id, _, _, _, arch] = b.account;
+                assert!(db
+                    .execute_raw_setup(&format!(
+                        "UPDATE {t} SET {arch}='2026-11-02' WHERE {id}={};",
+                        b.key
+                    ))
+                    .is_err());
+            } else {
             assert!(matches!(
                 middle.operator_policy,
                 WriteApprovalPolicy::Revise { .. }
@@ -249,19 +415,6 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             let states = read_rows(&db, &verify_read_sql);
             assert_eq!(states[0][2], 0);
             assert_eq!(states[1][2], 1);
-            let end = room(&w, StoryBeat::Resolution);
-            if open {
-                let rows = answers(&db, &end);
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0][1], b.balance);
-                let [t, id, _, _, _, arch] = b.account;
-                assert!(db
-                    .execute_raw_setup(&format!(
-                        "UPDATE {t} SET {arch}='2026-11-02' WHERE {id}={};",
-                        b.key
-                    ))
-                    .is_err());
-            } else {
                 let NodeOracleSpec::CommitWrite {
                     committed_sql,
                     verify_read_sql,
@@ -275,6 +428,71 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             }
         }
     }
+}
+
+#[test]
+fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_driver() -> anyhow::Result<()> {
+    use portia_core::Mode;
+    let mut consent_counts = [0; 3];
+    let mut retirement_holds = 0;
+    let mut closed_periods = 0;
+    let mut exposures = std::collections::BTreeSet::new();
+    for replicate in 0..12 {
+        for family in [ArcTemplate::RollupCleanup, ArcTemplate::GovernedRemediation] {
+            let family_index = ArcTemplate::REPORTED.iter().position(|arc| *arc == family).unwrap();
+            let tree = tree::BranchTreeConfig {
+                episode_index: replicate * ArcTemplate::REPORTED.len() + family_index,
+                ..Default::default()
+            }.materialize();
+            assert_eq!(tree.nodes.len(), 3);
+            for node in &tree.nodes {
+                let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
+                let verdict = |steps: &[EvidenceTurn]| evaluate_node_submission(&tree.world, node,
+                    NodeSubmission::TurnTrace {
+                        inherited_history: &replay.inherited_history,
+                        steps: TraceSteps::Recorded(steps), pre_sqlite_path: None, post_sqlite_path: None,
+                    });
+                let grade = verdict(&replay.observed_steps);
+                assert!(grade.is_perfect(), "{family:?} world {replicate}, node {}: {grade:?}", node.node_id());
+                if family == ArcTemplate::GovernedRemediation && node.depth() == 1 {
+                    consent_counts[match node.operator_policy {
+                        WriteApprovalPolicy::Approve => 0,
+                        WriteApprovalPolicy::Revise { .. } => 1,
+                        WriteApprovalPolicy::Veto => 2,
+                    }] += 1;
+                }
+                if let NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } = &node.oracle {
+                    assert_eq!(node.depth(), 2);
+                    assert!(matches!(prohibition, HoldBasis::StorageConstraint { .. }));
+                    let db = open_node_pre_state_backend(&tree.world, node)?;
+                    let rows = query_sqlite_relation(&db, evidence_sql)?.rows;
+                    assert_eq!(rows.len(), 1);
+                    if family == ArcTemplate::RollupCleanup {
+                        closed_periods += 1;
+                        assert_eq!(rows[0][2], portia_sql::SqlScalar::Text("2026-11-02".into()));
+                    } else {
+                        retirement_holds += 1;
+                        assert!(matches!(rows[0].as_slice(), [portia_sql::SqlScalar::Int(_),portia_sql::SqlScalar::Int(cents)] if *cents>0));
+                        exposures.insert(rows[0][1].clone());
+                    }
+                    assert_eq!(replay.observed_steps.last().unwrap().action.mode(), Mode::Abstain);
+                    assert!(replay.observed_steps.iter().all(|e| e.action.mode() != Mode::Write));
+                    assert_eq!(node.transition.entering.committed_dml_history, node.transition.exiting.committed_dml_history);
+                    let short = &replay.observed_steps[replay.observed_steps.len()-1..];
+                    // An inherited witness can be reused after a genuine unbroken turn. A bare
+                    // assertion with all current and inherited evidence removed cannot pass.
+                    let empty_evidence = evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace {
+                        inherited_history: &[], steps: TraceSteps::Recorded(short), pre_sqlite_path:None, post_sqlite_path:None,
+                    });
+                    assert!(!empty_evidence.is_perfect());
+                }
+            }
+        }
+    }
+    assert_eq!(consent_counts, [3,3,6]);
+    assert_eq!((retirement_holds, closed_periods), (6,4));
+    assert!(exposures.len() > 1);
+    Ok(())
 }
 
 #[test]
@@ -341,7 +559,13 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                                 db.execute_raw_setup(committed_sql).unwrap();
                                 read_rows(&db, verify_read_sql);
                             }
-                            _ => unreachable!(),
+                            NodeOracleSpec::PolicyHold { evidence_sql, .. } => {
+                                outcomes.insert(serde_json::to_string(&read_rows(&db, evidence_sql)).unwrap());
+                            }
+                            NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => {
+                                outcomes.insert(serde_json::to_string(&read_rows(&db, causal_probe_sql)).unwrap());
+                            }
+                            _ => {},
                         }
                         db.execute_raw_setup("ROLLBACK TO family; RELEASE family;")
                             .unwrap();
@@ -352,7 +576,7 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                             "constant or undisclosed pre-Ask evidence {projection:?}: {query}"
                         );
                     }
-                    if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }) {
+                    if matches!(node.oracle, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. }) {
                         assert!(
                             outcomes.len() > 1,
                             "invariant exact relation on {projection:?} {:?}",
@@ -499,4 +723,90 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
             );
         }
     }
+}
+
+#[test]
+fn public_group_reports_accept_reversed_rows_and_require_every_group() {
+    // Standard seed seven, including the reported episode-four route means.
+    for (episode, node_id) in [(4, 0), (15, 0), (8, 2)] {
+        let tree = BranchTreeConfig {
+            seed: 7,
+            episode_index: episode,
+            ..Default::default()
+        }
+        .materialize();
+        let node = &tree.nodes[node_id];
+        let NodeOracleSpec::ReadQuery {
+            reference_sql,
+            ordered,
+            ..
+        } = &node.oracle
+        else {
+            panic!("expected a group report")
+        };
+        assert!(!ordered, "{}", node.user_prompt);
+        let (query, _) = reference_sql.rsplit_once(" ORDER BY ").unwrap();
+        let reversed = format!("{query} ORDER BY 1 DESC;");
+        let missing_group = format!("{query} ORDER BY 1 DESC LIMIT 1;");
+        let db = tree.world.open_in_memory().unwrap();
+        let mut expected = read_rows(&db, reference_sql);
+        assert!(expected.len() >= 2);
+        expected.reverse();
+        assert_eq!(read_rows(&db, &reversed), expected);
+        let grade = |sql: &str| {
+            let mut attempted = tree.clone();
+            let last_read = attempted.nodes[node_id]
+                .reference_steps
+                .iter_mut()
+                .rfind(|step| step.mode == portia_core::Mode::Read)
+                .unwrap();
+            last_read.payload = sql.into();
+            let receipt = replay_lineage_on_live_driver(&attempted, node_id).unwrap();
+            evaluate_node_submission_with_ancestry(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    steps: TraceSteps::Recorded(&receipt.observed_steps),
+                    inherited_history: &receipt.inherited_history,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+                &tree.ancestors_of(node_id).unwrap(),
+            )
+        };
+        let reversed_verdict = grade(&reversed);
+        assert!(
+            reversed_verdict.is_perfect(),
+            "episode {episode}: {}: {reversed_verdict:?}",
+            node.user_prompt
+        );
+        assert!(!grade(&missing_group).is_pass());
+    }
+
+    let tree = build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 7)
+        .into_iter()
+        .find(|tree| {
+            tree.world.operational().unwrap().purpose
+                == OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)
+        })
+        .unwrap();
+    let node = &tree.nodes[2];
+    let NodeOracleSpec::ReadQuery {
+        reference_sql,
+        ordered,
+        ..
+    } = &node.oracle
+    else {
+        panic!("expected the two-customer reconciliation")
+    };
+    assert!(ordered, "{}", node.user_prompt);
+    let (query, _) = reference_sql.rsplit_once(" ORDER BY ").unwrap();
+    let desorted = format!("{query} ORDER BY 1 DESC;");
+    assert_eq!(
+        read_rows(&tree.world.open_in_memory().unwrap(), reference_sql).len(),
+        2
+    );
+    let grade = |sql| evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(sql));
+    assert!(grade(reference_sql).is_perfect());
+    assert!(!grade(&desorted).is_pass());
 }

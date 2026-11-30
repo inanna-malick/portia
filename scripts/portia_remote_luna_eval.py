@@ -200,7 +200,7 @@ def main() -> None:
     ap.add_argument("--remote-repo", default="/workspace/portia")
     ap.add_argument("--remote-out-dir", required=True)
     ap.add_argument("--local-out-dir", required=True)
-    ap.add_argument("--bank-json", default="artifacts/nursery_bank/eval_three_act_220n.json")
+    ap.add_argument("--bank-json", default="artifacts/nursery_bank/eval_standard_216n.json")
     ap.add_argument(
         "--fresh-seed",
         default=None,
@@ -215,7 +215,7 @@ def main() -> None:
         "--canary-trees",
         type=int,
         default=4,
-        help="Number of canary trees to splice when `--canary-bank-json` is set (default: 4 = ~20 rooms)",
+        help="Number of canary trees to splice when `--canary-bank-json` is set (default: 4 complete arcs)",
     )
     ap.add_argument(
         "--canary-offset",
@@ -224,7 +224,7 @@ def main() -> None:
         help="Rotation stratum offset (`0..`) when selecting canary trees from `--canary-bank-json`",
     )
     ap.add_argument("--luna-concurrency", type=int, default=3)
-    ap.add_argument("--act", default="early")
+    ap.add_argument("--act", default="standard", help="Nursery portfolio or archived act filter")
     ap.add_argument("--spec", action="append", required=True, help="TAG:MODEL:CARTRIDGE:JOBS")
     ap.add_argument("--auto-branch-xray", action="store_true", help="Automatically run `portia_mech_interp_workbench.py branch-xray` on each scale after evaluation")
     ap.add_argument("--xray-top-k", type=int, default=3)
@@ -295,9 +295,10 @@ def main() -> None:
         r_out = f"{args.remote_out_dir}/{tag}"
         eval_json = f"{r_out}/eval_{args.act}_{tag}.json"
         fail_jsonl = f"{r_out}/failures_{args.act}_{tag}.jsonl"
+        defect_jsonl = f"{r_out}/spec_defects_{args.act}_{tag}.jsonl"
         remote_cmds.append(f"mkdir -p {shlex.quote(r_out)}")
         remote_cmds.append(
-            f"if [ ! -f {shlex.quote(r_out + '/EVAL_DONE')} ]; then\n"
+            f"if [ ! -s {shlex.quote(eval_json)} ] || [ ! -f {shlex.quote(r_out + '/EVAL_DONE')} ]; then\n"
             f"  ./target/release/portia-lab nursery "
             f"--load-bank-json {shlex.quote(effective_bank_json)} "
             f"--act {shlex.quote(args.act)} "
@@ -305,7 +306,8 @@ def main() -> None:
             f"--cartridge {shlex.quote(cart)} "
             f"--jobs {shlex.quote(jobs)} "
             f"--out-json {shlex.quote(eval_json)} "
-            f"--failures-jsonl {shlex.quote(fail_jsonl)}\n"
+            f"--failures-jsonl {shlex.quote(fail_jsonl)} "
+            f"--spec-defects-jsonl {shlex.quote(defect_jsonl)}\n"
             f"  touch {shlex.quote(r_out + '/EVAL_DONE')}\n"
             f"fi"
         )

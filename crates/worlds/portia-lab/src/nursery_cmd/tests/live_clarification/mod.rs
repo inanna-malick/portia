@@ -399,7 +399,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 2. ColleagueInterruptSpec preserves clean `node.ask_reply` even when `preferred_value` is in
     //    `prompt_contract.forbidden_literals`, while rejecting hidden-PK leaks:
-    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
+    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
     let mut int_node = tree.nodes[0].clone();
     int_node.session.actor.language = ScenarioLanguage::Russian;
     int_node.prompt_contract = PromptContract {
@@ -533,7 +533,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 3. The clone passes candidate SQL errors to the live driver, vetoes wrong-row DML,
     //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
-    let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
+    let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
     let rev_node = rev_tree.nodes[1].clone();
     assert!(matches!(rev_node.operator_policy,WriteApprovalPolicy::Revise {..}));
     let NodeOracleSpec::CommitWrite {

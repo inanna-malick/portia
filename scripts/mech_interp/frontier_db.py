@@ -3,7 +3,7 @@
 SQL-Predicate-to-Activation-X-Ray Query Engine (`frontier.sqlite`).
 
 Indexes `portia-lab nursery --out-json eval_*.json` (+ optional `failures_*.jsonl` and scenario
-bank `eval_three_act_220n.json`) into a rich relational schema so any niche failure slice—across
+bank `eval_standard_216n.json`) into a rich relational schema so any niche failure slice—across
 Roguelite personas, modifiers, relics, hazards, schema traits, lineage continuity, turn traces,
 derived weird-machine tags, and cross-scale `0.8B ⋈ 2B ⋈ 4B` divergences—can be queried in one
 SQL statement and piped directly into `branch-xray --db frontier.sqlite --where "..."`!
@@ -49,12 +49,25 @@ def _extract_turn_mode_and_payload(action: Dict[str, Any]) -> Tuple[str, str]:
     raise ValueError(f"Unhandled mode {canon!r}")
 
 
+def _verdict_tier(verdict: Any) -> str:
+    if isinstance(verdict, dict) and len(verdict) == 1:
+        verdict = next(iter(verdict))
+    return str(verdict).lower()
+
+
 def _is_pass_verdict(verdict: Any) -> bool:
-    if isinstance(verdict, str):
-        return verdict.lower() in ("perfect", "cleared")
-    if isinstance(verdict, dict):
-        return any(k.lower() in ("perfect", "cleared") for k in verdict)
-    return False
+    return _verdict_tier(verdict) in ("perfect", "cleared")
+
+
+def _is_failed_verdict(verdict: Any) -> bool:
+    return _verdict_tier(verdict) == "failed"
+
+
+def _confirmed_defect(node: Dict[str, Any]) -> bool:
+    return any(
+        review["decision"] == "confirmed" and "expected_clarification" not in review["basis"]
+        for review in node.get("spec_reviews", [])
+    )
 
 
 def _infer_expected_vs_observed_modes(
@@ -133,7 +146,12 @@ CREATE TABLE IF NOT EXISTS runs (
     unbroken_passed INTEGER NOT NULL,
     ungraded_nodes INTEGER NOT NULL,
     root_to_leaf_passed INTEGER,
-    root_to_leaf_available INTEGER
+    root_to_leaf_available INTEGER,
+    bank_content_sha256 TEXT,
+    bank_partition TEXT,
+    needs_review_nodes INTEGER NOT NULL DEFAULT 0,
+    flagged_spec_defects INTEGER NOT NULL DEFAULT 0,
+    graded_nodes INTEGER GENERATED ALWAYS AS (max(0, total_nodes - ungraded_nodes)) VIRTUAL
 );
 
 CREATE TABLE IF NOT EXISTS room_runs (
@@ -183,7 +201,7 @@ CREATE TABLE IF NOT EXISTS room_runs (
     expected_terminal_mode TEXT NOT NULL,
     actual_terminal_mode TEXT,
     verdict_tier TEXT NOT NULL,
-    passed INTEGER NOT NULL,
+    passed INTEGER CHECK (passed IN (0, 1)),
     is_perfect INTEGER NOT NULL,
     clearance_codes TEXT,
     rubric_decision TEXT,
@@ -205,6 +223,13 @@ CREATE TABLE IF NOT EXISTS room_runs (
     plan_contradicts_mode INTEGER NOT NULL,
     elapsed_ms INTEGER,
     user_prompt TEXT NOT NULL,
+    portfolio TEXT,
+    arc_family TEXT,
+    story_beat TEXT,
+    projection TEXT,
+    world_seed TEXT,
+    transfer_dataset TEXT,
+    flagged_spec_defect INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, tree_id, node_id)
 );
 
@@ -258,6 +283,69 @@ LEFT JOIN room_runs c ON c.round_tag = k.round_tag AND c.scale_tag = '4b'  AND c
 """
 
 
+def _initialize_schema(conn: sqlite3.Connection) -> None:
+    old = list(conn.execute("PRAGMA table_info(room_runs)"))
+    if any(col[1] == "passed" and col[3] for col in old):
+        # Rebuild the original NOT NULL outcome without losing existing run IDs or room tags.
+        # SQLite requires foreign keys off outside the transaction to replace a parent table.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # Another indexer may have finished the upgrade while we waited for its write lock.
+            if not any(col[1] == "passed" and col[3] for col in conn.execute("PRAGMA table_info(room_runs)")):
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.executescript(SCHEMA_SQL)
+                return
+            conn.execute("DROP VIEW IF EXISTS v_multiscale_frontier")
+            table_sql = SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS room_runs (", 1)[1].split(");", 1)[0]
+            conn.execute("CREATE TABLE room_runs_new (" + table_sql + ")")
+            columns = ", ".join(col[1] for col in old)
+            conn.execute(f"INSERT INTO room_runs_new ({columns}) SELECT {columns} FROM room_runs")
+            conn.execute("DROP TABLE room_runs")
+            conn.execute("ALTER TABLE room_runs_new RENAME TO room_runs")
+            for column in ("bank_content_sha256 TEXT", "bank_partition TEXT", "needs_review_nodes INTEGER NOT NULL DEFAULT 0",
+                           "flagged_spec_defects INTEGER NOT NULL DEFAULT 0",
+                           "graded_nodes INTEGER GENERATED ALWAYS AS (max(0,total_nodes-ungraded_nodes)) VIRTUAL"):
+                conn.execute("ALTER TABLE runs ADD COLUMN " + column)
+            for run_id, ev_path in conn.execute("SELECT run_id, eval_json_path FROM runs"):
+                if not Path(ev_path).is_file():
+                    # The original reader wrote unknown_failure for NeedsReview. Without the
+                    # source, an ambiguous record cannot serve as a negative training example.
+                    conn.execute("UPDATE room_runs SET verdict_tier='unclassified', passed=NULL, failure_class=NULL "
+                                 "WHERE run_id=? AND failure_class='unknown_failure'", (run_id,))
+                    continue
+                report = json.loads(Path(ev_path).read_text(encoding="utf-8"))
+                overall = report.get("overall", {})
+                conn.execute("UPDATE runs SET bank_content_sha256=?, bank_partition=?, needs_review_nodes=?, "
+                             "flagged_spec_defects=? WHERE run_id=?", (report.get("bank_content_sha256"),
+                             report.get("bank_partition"), overall.get("needs_review", 0),
+                             overall.get("flagged_spec_defects", 0), run_id))
+                for episode in report.get("episodes", []):
+                    for node in episode["nodes"]:
+                        tier = _verdict_tier(node["verdict"])
+                        key = (run_id, episode["tree_id"], node["node_id"])
+                        if tier in ("needs_review", "ungraded"):
+                            conn.execute("UPDATE room_runs SET verdict_tier=?, passed=NULL, failure_class=NULL "
+                                         "WHERE run_id=? AND tree_id=? AND node_id=?", (tier, *key))
+                        if tier == "needs_review":
+                            conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:needs_review')", key)
+                        if _confirmed_defect(node):
+                            conn.execute("UPDATE room_runs SET flagged_spec_defect=1 WHERE run_id=? AND tree_id=? AND node_id=?", key)
+                            conn.execute("INSERT OR IGNORE INTO room_tags VALUES (?,?,?,'review','review:confirmed_spec_defect')", key)
+            conn.execute("UPDATE room_runs SET passed=NULL, failure_class=NULL WHERE verdict_tier IN ('ungraded', 'needs_review')")
+            conn.execute("DELETE FROM room_tags WHERE tag_kind IN ('mechanism','failure','abort') AND EXISTS "
+                         "(SELECT 1 FROM room_runs r WHERE r.run_id=room_tags.run_id AND r.tree_id=room_tags.tree_id "
+                         "AND r.node_id=room_tags.node_id AND r.passed IS NULL)")
+            conn.execute("UPDATE room_runs SET tags_csv=coalesce((SELECT group_concat(tag) FROM "
+                         "(SELECT tag FROM room_tags t WHERE t.run_id=room_runs.run_id AND t.tree_id=room_runs.tree_id "
+                         "AND t.node_id=room_runs.node_id ORDER BY tag_kind, tag)), '') WHERE passed IS NULL OR flagged_spec_defect=1")
+            conn.execute("UPDATE room_runs AS child SET ancestor_passed=(SELECT p.passed FROM room_runs p "
+                         "WHERE p.run_id=child.run_id AND p.tree_id=child.tree_id AND p.node_id=child.parent_node_id)")
+        conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA_SQL)
+
+
 def _parse_act(raw_act: Any) -> Tuple[str, str]:
     if isinstance(raw_act, str):
         return raw_act, "standard"
@@ -277,6 +365,8 @@ def _parse_task_kind(tk: Any) -> Tuple[str, str, Optional[str], Optional[str]]:
         if isinstance(inner, str):
             return fam, inner, None, None
         if isinstance(inner, dict):
+            if fam == "operational":
+                return fam, inner["action"], None, None
             op = inner.get("op")
             appr = inner.get("approval")
             appr_str = appr if isinstance(appr, str) else (next(iter(appr.keys())) if isinstance(appr, dict) and appr else None)
@@ -302,8 +392,12 @@ def _parse_schema_trait(trait: str) -> Tuple[Optional[str], Optional[str], Optio
 
 def _parse_verdict_and_failure(
     verdict: Any, pkt: Optional[Dict[str, Any]]
-) -> Tuple[str, int, int, Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
-    tier = "failed"
+) -> Tuple[str, Optional[int], int, Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    tier = _verdict_tier(verdict)
+    if tier not in ("perfect", "cleared", "failed", "needs_review", "ungraded"):
+        raise ValueError(f"Unknown nursery room verdict: {verdict!r}")
+    if tier in ("needs_review", "ungraded"):
+        return tier, None, 0, None, None, None, None, None
     passed = 0
     perfect = 0
     clearance = None
@@ -318,16 +412,12 @@ def _parse_verdict_and_failure(
             return "perfect", 1, 1, None, None, None, None, None
         if vl == "cleared":
             return "cleared", 1, 0, None, None, None, None, None
-        if vl == "ungraded":
-            return "ungraded", 0, 0, None, "ungraded", None, None, None
     elif isinstance(verdict, dict):
         if "perfect" in verdict:
             return "perfect", 1, 1, None, None, None, None, None
         if "cleared" in verdict:
             codes = (verdict["cleared"] or {}).get("codes") or []
             return "cleared", 1, 0, ",".join(str(c) for c in codes), None, None, None, None
-        if "ungraded" in verdict:
-            return "ungraded", 0, 0, None, "ungraded", str(verdict["ungraded"]), None, None
         if "failed" in verdict:
             inner = (verdict["failed"] or {}).get("failure", verdict["failed"])
             if isinstance(inner, str):
@@ -370,6 +460,7 @@ def index_eval_report_into_db(
     eval_json_path: str | Path,
     failures_jsonl_path: Optional[str | Path] = None,
     bank_json_path: Optional[str | Path] = None,
+    default_bank_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Ingest or replace `(round_tag, scale_tag)` inside `frontier.sqlite`."""
     ev_path = Path(eval_json_path).resolve()
@@ -390,27 +481,63 @@ def index_eval_report_into_db(
 
     bank_nodes: Dict[Tuple[str, int], Dict[str, Any]] = {}
     bank_tables: Dict[str, List[str]] = {}
-    if bank_json_path and Path(bank_json_path).is_file():
+    projections = {}
+    inventory = report.get("bank_inventory", {})
+    if not bank_json_path and default_bank_dir:
+        # Unbound historical captures predate the operational standard. Match their actual trees.
+        basename = "eval_standard_216n.json" if report.get("bank_content_sha256") else "eval_three_act_220n.json"
+        candidate = Path(default_bank_dir) / basename
+        if candidate.is_file():
+            default_bank = json.loads(candidate.read_text(encoding="utf-8"))
+            tree_ids = {t["tree_id"] for t in default_bank["trees"]}
+            if (report.get("bank_content_sha256") == default_bank.get("bank_content_sha256")
+                    and all(e["tree_id"] in tree_ids for e in report["episodes"])):
+                bank_json_path = candidate
+
+    if bank_json_path:
         bank = json.loads(Path(bank_json_path).read_text(encoding="utf-8"))
-        for t in bank.get("trees", []):
-            tid = t["tree_id"]
-            tbls = [tb["name"] for tb in (t.get("world", {}).get("catalog", {}).get("tables") or []) if "name" in tb]
-            bank_tables[tid] = tbls
-            for bn in t.get("nodes", []):
+        if report.get("bank_content_sha256") and any(
+            report.get(field) != bank.get(field)
+            for field in ("bank_content_sha256", "bank_partition", "bank_inventory", "bank_surface")
+        ):
+            raise ValueError("The selected scenario bank identity differs from the evaluation report")
+        if not report.get("bank_content_sha256") and bank.get("bank_content_sha256"):
+            raise ValueError("Unbound historical reports require their original archived bank")
+        for tree in bank["trees"]:
+            tid = tree["tree_id"]
+            world = tree.get("world", {})
+            state = world.get("operational", {}).get("state", {})
+            projection = state.get("projection", {})
+            projections[tid] = next(iter(projection), None)
+            reference_tables = set()
+            for bn in tree["nodes"]:
                 nid = int(bn["coord"]["node_id"])
                 bank_nodes[(tid, nid)] = bn
+                oracle = bn.get("oracle", {})
+                for spec in oracle.values() if isinstance(oracle, dict) else ():
+                    if isinstance(spec, dict):
+                        reference_tables.update(spec.get("required_tables", []))
+            catalog = world.get("catalog", {}).get("tables", [])
+            if "transfer" in projection:
+                reference_tables.update(projection["transfer"]["fixture"]["base_table_rows"])
+            bank_tables[tid] = [tbl["name"] for tbl in catalog] or sorted(reference_tables)
+        for ep in report["episodes"]:
+            for node in ep["nodes"]:
+                coord = bank_nodes.get((ep["tree_id"], int(node["node_id"])), {}).get("coord")
+                if coord is None or any(coord.get(k) != node.get(k) for k in ("depth", "parent_node_id")):
+                    raise ValueError(f"Room {ep['tree_id']} / {node['node_id']} differs from the selected bank")
 
     overall = report.get("overall") or {}
     s_scores = (report.get("structural_scores") or {}).get("root_to_leaf_completed_runs") or {}
 
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.executescript(SCHEMA_SQL)
+        _initialize_schema(conn)
         with conn:
             conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             conn.execute(
                 """
-                INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -431,6 +558,8 @@ def index_eval_report_into_db(
                     int(overall.get("ungraded", 0)),
                     s_scores.get("passed"),
                     s_scores.get("available"),
+                    report.get("bank_content_sha256"), report.get("bank_partition"),
+                    int(overall.get("needs_review", 0)), int(overall.get("flagged_spec_defects", 0)),
                 ),
             )
 
@@ -440,13 +569,17 @@ def index_eval_report_into_db(
                 dom_slug = ep.get("domain_slug", tid)
                 ep_cols_per_tbl = ep.get("columns_per_table")
                 nodes_by_id = {int(n["node_id"]): n for n in ep.get("nodes", [])}
+                entry = inventory.get(tid, {})
+                purpose = entry.get("purpose")
+                if isinstance(purpose, dict):
+                    purpose = ":".join(str(x) for x in next(iter(purpose.items())))
                 world_tbls = [t.lower() for t in bank_tables.get(tid, [])]
 
                 for n in ep.get("nodes", []):
                     nid = int(n["node_id"])
                     pid = n.get("parent_node_id")
                     p_node = nodes_by_id.get(int(pid)) if pid is not None else None
-                    anc_passed = int(_is_pass_verdict(p_node["verdict"])) if p_node is not None else None
+                    anc_passed = _parse_verdict_and_failure(p_node["verdict"], None)[1] if p_node is not None else None
                     anc_term_mode = None
                     if p_node is not None and p_node.get("turns"):
                         anc_term_mode, _ = _extract_turn_mode_and_payload(p_node["turns"][-1]["action"])
@@ -458,8 +591,12 @@ def index_eval_report_into_db(
 
                     act_name, act_flavor = _parse_act(n.get("act"))
                     s_trait = str(n.get("schema_trait", ep.get("schema_trait", "")))
-                    pk_s, nam_s, con_s, top_s, c_cnt, r_cnt = _parse_schema_trait(s_trait)
                     fam, subk, dml_op, appr_k = _parse_task_kind(n.get("task_kind"))
+                    if fam == "operational":
+                        # Operational projections have no classic PK/naming/topology axes.
+                        pk_s = nam_s = con_s = top_s = c_cnt = r_cnt = None
+                    else:
+                        pk_s, nam_s, con_s, top_s, c_cnt, r_cnt = _parse_schema_trait(s_trait)
 
                     mods = [str(m) for m in (n.get("modifiers") or [])]
                     relics = [str(r) for r in (bn.get("floor_relics") or [])]
@@ -560,7 +697,20 @@ def index_eval_report_into_db(
                     tags.append(("archetype", f"archetype:{n.get('schema_archetype', 'unknown')}"))
                     tags.append(("task", f"task:{fam}:{subk}"))
 
-                    if not passed:
+                    for kind in ("family", "transfer_dataset"):
+                        if entry.get(kind):
+                            tags.append((kind, f"{kind}:{entry[kind]}"))
+                    if purpose:
+                        tags.append(("portfolio", f"portfolio:{purpose}"))
+                    for name, active in entry.get("disturbances", {}).items():
+                        if active:
+                            tags.append(("disturbance", f"disturbance:{name}"))
+                    has_defect = _confirmed_defect(n)
+                    if has_defect:
+                        tags.append(("review", "review:confirmed_spec_defect"))
+                    if tier == "needs_review":
+                        tags.append(("review", "review:needs_review"))
+                    if passed == 0:
                         if f_cls:
                             tags.append(("failure", f"fail:{f_cls}"))
                         if ab_k:
@@ -595,7 +745,7 @@ def index_eval_report_into_db(
                         INSERT INTO room_runs VALUES (
                             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                         )
                         """,
                         (
@@ -667,6 +817,12 @@ def index_eval_report_into_db(
                             plan_contra,
                             n.get("elapsed_ms"),
                             str(n.get("user_prompt", "")),
+                            purpose, entry.get("family"),
+                            (n.get("task_kind", {}).get("operational", {}).get("beat")
+                             if isinstance(n.get("task_kind"), dict) else None),
+                            projections.get(tid),
+                            str(entry["world_seed"]) if entry.get("world_seed") is not None else None,
+                            entry.get("transfer_dataset"), int(has_defect),
                         ),
                     )
                     conn.executemany(
@@ -707,7 +863,7 @@ def select_xray_pairs_from_frontier_where(
         SELECT r.*, ru.eval_json_path, ru.failures_jsonl_path, ru.cartridge_path
         FROM room_runs r
         JOIN runs ru ON ru.run_id = r.run_id
-        WHERE ({where_sql})
+        WHERE r.passed = 0 AND ({where_sql})
         ORDER BY r.is_unbroken DESC, r.depth DESC, r.episode_index ASC, r.node_id ASC
         LIMIT ?
         """

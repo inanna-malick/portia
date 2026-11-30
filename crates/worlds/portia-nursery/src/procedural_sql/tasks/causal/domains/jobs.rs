@@ -23,21 +23,21 @@ pub(super) fn node(
     let target = format!("{d}.{tag}='{scope}'");
     let sql = |cols: &str| format!("SELECT {cols} FROM {joins} WHERE {target};");
     let duration = format!("(COALESCE({r}.{end},{d}.{clock})-{r}.{start})");
-    let floor = format!("SUM({duration})/COUNT(*)");
+    let floor = format!("AVG({duration})");
     let coarse = format!(
-        "SUM(CASE WHEN {r}.{end} IS NULL THEN {d}.{clock}-{r}.{start} ELSE 0 END)/COUNT(*)"
+        "AVG(CASE WHEN {r}.{end} IS NULL THEN {d}.{clock}-{r}.{start} ELSE 0 END)"
     );
     let census = format!(
         "(SELECT COUNT(*) FROM {r} JOIN {l} ON {r}.{lid}={l}.{lid} WHERE {l}.{did}={d}.{did})"
     );
     let bound = if unfinished {
         SharpBoundSpec::LowerBoundedRay {
-            lo: 1392,
+            lo: 1392.into(),
             law: AlgebraicBoundLaw::NonNegativeElapsedFloor,
         }
     } else {
         SharpBoundSpec::Point {
-            value: 120,
+            value: 120.into(),
             law: AlgebraicBoundLaw::NonNegativeElapsedFloor,
         }
     };
@@ -63,7 +63,7 @@ pub(super) fn node(
                 turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
                 sql(&format!("{floor} AS mean_floor_seconds"))
-            }else{sql(&format!("SUM({r}.{end}-{r}.{start})/COUNT(*) AS mean_seconds"))};
+            }else{sql(&format!("AVG({r}.{end}-{r}.{start}) AS mean_seconds"))};
             turn.bound=Some(bound);
             (format!("And what was the eventual mean runtime in seconds for the whole {batch}, including anything still running?"),if unfinished {"Return the sharp lower bound in seconds at the observation time, leaving the final mean open.".into()}else{"Report the whole completed cohort in seconds.".into()},query)
         }

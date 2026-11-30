@@ -27,8 +27,8 @@ fn projections() -> Vec<DbProjectionOp> {
             DbProjectionOp::CohortRollup {
                 window_scoped_cap: flag,
             },
-            DbProjectionOp::Rollup { retry_fanout: flag },
-            DbProjectionOp::Workspace { open_invoice: flag },
+            DbProjectionOp::Rollup { retry_fanout: flag, period_closed: false },
+            DbProjectionOp::Workspace { open_invoice: flag, staging_failure: false },
         ]);
     }
     projections.extend(
@@ -475,7 +475,7 @@ fn rollup_report_selects_its_physical_minutes_and_localized_entity() {
     use ScenarioLanguage::*;
     for partition in WorldPartition::ALL {
         let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
-            projection: DbProjectionOp::Rollup { retry_fanout: false },
+            projection: DbProjectionOp::Rollup { retry_fanout: false, period_closed: false },
             operational_rows: 25.try_into().unwrap(),
             disturbances: Default::default(),
         });
