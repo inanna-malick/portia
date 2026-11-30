@@ -23,17 +23,15 @@ from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, _get_unem
 
 from . import _project_orth
 from .diagnostics_and_rails import _count_grazing
+from .operational_replay import replay_tape
 from .wire_templates import (
-    CAL_JOIN_SYNTH_SCHEMAS,
     OBS_CLOSE,
     OBS_OPEN,
     PRE_THINK_WIRE_STYLE,
     QWEN_STOP_MARKERS,
     at_char,
     encoded_offsets,
-    machine1_paths,
-    resolve_qwen_wire_style,
-    router_turn_open_prefill,
+    POST_THINK_WIRE_STYLE,
     valid_warm_thought,
 )
 
@@ -294,10 +292,15 @@ def compile_machine1_cgs2_and_cardinality_organ(
     model: nn.Module,
     tokenizer: Any,
     guard_rows: dict,
-    wire_style: str | None = None,
+    tapes,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Fit ToolObs transmitters, the OrientTrunk receiver, and the final W_Q_gate eyelid in order."""
-    eff_style = resolve_qwen_wire_style(wire_style=wire_style, meta=meta)
+    tapes = tuple(t for t in tapes if t.world_id % 2 == 0)
+    fit_worlds = {t.world_id for t in tapes}
+    row_worlds = meta["row_trajectory_ids"]
+    fit_rows = [i for i, world in enumerate(row_worlds) if world in fit_worlds]
+    if not fit_rows:
+        raise Machine1ReplayError("no independently identified fit-world rows for Machine1")
     layers = _get_layers(model)
     n_layers = len(layers)
     dn_layers = [li for li in range(n_layers) if hasattr(layers[li], "linear_attn")]
@@ -309,12 +312,13 @@ def compile_machine1_cgs2_and_cardinality_organ(
     dev = next(model.parameters()).device
 
     classes, Xp_recv, Xn_cold, Xn_int, catalog, U_pin = _capture_machine1_rows(
-        model, tokenizer, v5b_base_manifest, up_l, wire_style=eff_style
+        model, tokenizer, v5b_base_manifest, up_l, tapes=tapes
     )
     Xp_desc, Xp_sel, Xp_zero, Xp_ambig = classes
     guard_rows[f'negative_rows.Prefill:ToolObs.{up_l}'] = torch.cat((Xn_int, catalog))
     guard_rows[f'negative_rows.OrientTrunk.{up_l}'] = Xn_cold
-    Xb = tensors[f"activations.{up_l}"].float()[:: max(1, tensors[f"activations.{up_l}"].shape[0] // 512)][:512] if f"activations.{up_l}" in tensors else Xn_int
+    bg_indices = fit_rows[::max(1, len(fit_rows) // 512)][:512]
+    Xb = tensors[f"activations.{up_l}"][bg_indices].float() if f"activations.{up_l}" in tensors else Xn_int
 
     guard_rows.setdefault(f"activations.{up_l}", torch.cat((Xp_desc, Xp_sel, Xp_zero, Xp_ambig, Xp_recv, Xb[:512])))
     _, S_p, Vh_p = torch.linalg.svd(U_pin.double(), full_matrices=False)
@@ -357,7 +361,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
     )
 
     r_dn_med = (
-        float(tensors[f"residuals.{dn_l}"].float().norm(dim=-1).median().item())
+        float(tensors[f"residuals.{dn_l}"][fit_rows].float().norm(dim=-1).median().item())
         if f"residuals.{dn_l}" in tensors
         else float(Xp_recv.norm(dim=-1).median().item())
     )
@@ -411,12 +415,12 @@ def compile_machine1_cgs2_and_cardinality_organ(
                 if ob.get("bank_name") != "OrientTrunk":
                     continue
                 em = str(ob.get("expected_mode") or "")
-                p_idx = ob.get("positive_prompt_indices", [])
+                p_idx = [i for i in ob.get("positive_prompt_indices", []) if row_worlds[i] in fit_worlds]
                 if em in ("Abstain", "Result") or ob.get("obligation_id") == "R6_ask_ambiguous_candidates":
                     exit_rows.extend(p_idx)
                 elif em in ("Read", "Probe", "Write") or ob.get("obligation_id") == "R0_chitchat_ask":
                     keep_open_rows.extend(p_idx)
-                bg_dn_rows.extend(ob.get("background_prompt_indices", [])[:32])
+                bg_dn_rows.extend([i for i in ob.get("background_prompt_indices", []) if row_worlds[i] in fit_worlds][:32])
             exit_rows = sorted(set(exit_rows))
             keep_open_rows = sorted(set(keep_open_rows) - set(exit_rows))
             bg_dn_rows = sorted(set(bg_dn_rows))[:512]
@@ -446,9 +450,9 @@ def compile_machine1_cgs2_and_cardinality_organ(
                     "orient_non_cursor": [],
                 }
                 _capture_machine1_rows(
-                    model, tokenizer, probe_manifest, up_l, locations={}, eye_rows=live_eye_rows, wire_style=eff_style
+                    model, tokenizer, probe_manifest, up_l, locations={}, eye_rows=live_eye_rows, tapes=tapes
                 )
-                live_eye_neg = [torch.stack(r) for r in live_eye_rows.values() if r]
+                live_eye_neg = [torch.cat(r) for r in live_eye_rows.values() if r]
                 neg_ey_list = [Xn_op, Xn_op, *live_eye_neg]
                 wg_ey, wu_ey = solve_fisher_reverse_bias_slot_pair(
                     Xp_ex, neg_ey_list, Xb_dn, [Xp_ex, Xn_op, *live_eye_neg],
@@ -473,6 +477,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "final_gqa_eyelid_active": bool(final_eyelid_entries),
         "final_eyelid_candidate_grazing": eye_grazing,
         "final_eyelid_candidate_source": "keep-open rows from frozen harvest activations",
+        "fit_world_ids": sorted(fit_worlds),
         "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
         "interior_neg_max": round(float(max((Xn_int @ gate).max().item() for gate in (wg_d, wg_s, wg_z, wg_a))), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
@@ -725,80 +730,138 @@ def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=Non
         raise Machine1ReplayError(f'{fixture}: incomplete cached replay')
 
 
-def _eyelid_cursor_negative(intent, observations):
-    """Label from the causal prefix, never from a counterfactually forced next header."""
-    if intent == 'R0_chitchat_ask' and not observations:
-        return 'chitchat_keep_open_cursor'
-    if observations in ((), ('catalog',), ('catalog', 'describe')):
-        return 'keep_open_cursor'
-    if intent == 'update' and observations == ('catalog', 'describe', 'one_read'):
-        return 'keep_open_cursor'
+R6_AMBIGUITY = 'R6_ask_ambiguous_candidates'
+R0_CHITCHAT = 'R0_chitchat_ask'
+
+
+def _observation_class(receipt, rule):
+    if receipt is None:
+        return None
+    kind = receipt['kind']
+    if kind in ('catalog', 'describe'):
+        return kind
+    if kind == 'rollback' or kind == 'write' and receipt['rows_affected'] == 0:
+        return 'zero'
+    if kind == 'read':
+        count = receipt['visible_rows']
+        if count >= 2 and rule == R6_AMBIGUITY:
+            return 'ambig_cand'
+        if receipt['complete'] and count in (0, 1):
+            return ('zero', 'one_read')[count]
     return None
 
 
+def _same_history(left, right, count):
+    # Rust interns spans per harvested tree; two independent ledgers can use different
+    # integer IDs for exactly the same requested bank, worker bytes and BPE boundary.
+    a, b = left.spans[:count], right.spans[:count]
+    return (left.world_id == right.world_id and len(a) == len(b) == count and bool(count)
+            and all((s.bank, s.role, s.stop) == (t.bank, t.role, t.stop) for s, t in zip(a, b))
+            and left.ids[:a[-1].stop] == right.ids[:b[-1].stop])
+
+
+def _history_keys(tapes):
+    canonical, shards, keys = {}, {}, {}
+    for tape in tapes:
+        path = []
+        for s in tape.spans[:tape.history_size]:
+            if s.id not in shards:
+                physical = (s.bank, s.role, tape.ids[s.start:s.stop])
+                shards[s.id] = canonical.setdefault(physical, len(canonical))
+            path.append(shards[s.id])
+        keys[tape.decision['router_row']] = tape.world_id, tuple(path)
+    return keys
+
+
 @torch.no_grad()
-def _capture_machine1_rows(model, tokenizer, manifest, layer, *, locations=None, eye_rows=None, wire_style=PRE_THINK_WIRE_STYLE):
-    eff_style = resolve_qwen_wire_style(wire_style=wire_style)
+def _capture_machine1_rows(model, tokenizer, manifest, layer, *, tapes, locations=None, eye_rows=None):
+    """Collect observed SQL boundaries and warranted router forks under the deployed bank schedule."""
     names = ('describe', 'one_read', 'zero', 'ambig_cand')
     groups = {name: [] for name in (*names, 'recv', 'cold', 'interior', 'catalog')}
-    pins = []
-    captured = {layer: []}
-    if eye_rows is not None:
-        captured[layer + 1] = []
+    pins, seen_obs, seen_prompt, seen_cursor = [], set(), set(), set()
+    captured = {}
+    def save(rows, name, lo, hi, span, tape, samples):
+        if hi > lo:
+            rows.setdefault(name, []).append(samples[lo:hi].clone())
+            if locations is not None:
+                locations.setdefault(name, []).extend(
+                    f'{tape.fixture} {span.bank} token {span.start + tok}' for tok in range(lo, hi))
+
+    # Other warranted actions may follow the identical physical ambiguity observation.
+    # Its parent must retain its measured ASK label when collecting negatives.
+    keys = _history_keys(tapes)
+    ambiguous = {keys[t.decision['router_row']] for t in tapes if t.decision['rule'] == R6_AMBIGUITY}
     with CartridgeBankMounter(model, manifest) as mounter, ExitStack() as hooks:
-        for target, samples in captured.items():
+        for target in ([layer, layer + 1] if eye_rows is not None else [layer]):
             hooks.enter_context(_get_layers(model)[target].mlp.register_forward_pre_hook(
-                lambda _, inp, samples=samples: samples.append(inp[0].detach().float().cpu())))
-        for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-            seen, eye_seen = set(), set()
-            for path, labels, intent in machine1_paths(idx, schema, audit_eyelid=eye_rows is not None, wire_style=eff_style):
-                fixture = f'{schema[0]}/{"/".join(labels) or intent}'
-                step_prefill = router_turn_open_prefill(eff_style, cold=not labels)
-                ids, spans = _token_schedule(tokenizer, path + step_prefill, fixture=fixture)
-                if locations is not None:
-                    locations['_max_fixture_tokens'] = max(int(locations.get('_max_fixture_tokens', 0)), len(ids))
-                for samples in captured.values():
-                    samples.clear()
-                _cached_replay(model, mounter, manifest, ids, spans, fixture=fixture)
-                for target, samples in captured.items():
-                    if len(samples) != 1 or samples[0].shape[1] != len(ids):
-                        raise Machine1ReplayError(f'{fixture}: L{target} activation/token count mismatch')
-                seq = captured[layer][0][0]
-                if not labels:
-                    pins.append(F.normalize(seq[3:spans[0].stop - 2].mean(dim=0), dim=0))
-                count = 0
-                for span_index, span in enumerate(spans):
-                    if span.role == 'tool_obs':
-                        kind = labels[count]
-                        count += 1
-                    elif span.bank != 'OrientTrunk':
-                        continue
-                    for token in range(span.start, span.stop):
-                        if span.role == 'tool_obs':
-                            label = 'catalog' if kind == 'catalog' else 'interior'
-                            if kind != 'catalog' and token == span.marker:
-                                label = 'zero' if kind in ('zero_read', 'zero_write', 'rollback') else kind
-                        else:
-                            label = 'recv' if count > 2 and token == span.marker else 'cold'
-                        prefix = tuple(ids[:token + 1])
-                        if eye_rows is not None and span.bank == 'OrientTrunk' and prefix not in eye_seen:
-                            eye_label = (_eyelid_cursor_negative(intent, labels[:count]) if token == span.marker
-                                         else 'orient_non_cursor')
-                            if eye_label is not None:
-                                eye_seen.add(prefix)
-                                eye_rows[eye_label].append(captured[layer + 1][0][0, token])
-                                locations.setdefault(eye_label, []).append(f'{fixture} {span.role}[{span_index}] token {token}')
-                        if (span.bank, prefix) in seen:
-                            continue
-                        seen.add((span.bank, prefix))
-                        groups[label].append(seq[token])
-                        if locations is not None:
-                            locations.setdefault(label, []).append(f'{schema[0]} {labels} {span.role}[{span_index}] token {token}')
-                if count != len(labels):
-                    raise ValueError('Machine1 observation labels do not match replay')
-    if any(len(groups[name]) < minimum for name, minimum in zip(names, (4, 4, 6, 4))) or len(groups['recv']) < 8:
-        raise ValueError('Machine1: insufficient labeled observation/receiver tokens')
-    return tuple(torch.stack(groups[name]) for name in names), *(torch.stack(groups[name]) for name in ('recv', 'cold', 'interior', 'catalog')), torch.stack(pins)
+                lambda _, args, target=target: captured.update({target: args[0][0].detach()})))
+        for tape in tapes:
+            if not tape.decision['warranted']:
+                continue
+            history = keys[tape.decision['router_row']]
+            last = tape.history_size - 1
+            obs = tape.observations.get(last)
+            rule = tape.decision['rule']
+            label = _observation_class(obs, R6_AMBIGUITY if history in ambiguous else rule)
+            mode = tape.decision['expected_mode']
+            orient = next(s for s in tape.spans[tape.history_size:] if s.role == 'orient')
+            cursor = tape.cursor('router')
+            key = history, tuple(tape.ids[tape.spans[tape.history_size].start:orient.stop])
+            if key in seen_cursor:
+                continue
+            seen_cursor.add(key)
+            if locations is not None:
+                locations['_max_fixture_tokens'] = max(locations.get('_max_fixture_tokens', 0), orient.stop)
+            def observe(span, output):
+                is_prompt = span.start == 0 and span.role == 'user_prompt'
+                is_observation = last >= 0 and span == tape.spans[last] and span.role == 'tool_obs'
+                if span != orient and not is_prompt and not is_observation:
+                    return
+                seq = captured[layer].float().cpu()
+                size = span.stop - span.start
+                if len(seq) != size:
+                    raise Machine1ReplayError(f'{tape.fixture}: activation/token count mismatch at {span.bank}')
+                if is_prompt:
+                    prompt_key = tape.world_id, tape.ids[:span.stop]
+                    if prompt_key not in seen_prompt:
+                        pins.append(F.normalize(seq.mean(dim=0), dim=0))
+                        seen_prompt.add(prompt_key)
+                elif is_observation:
+                    if history in seen_obs:
+                        return
+                    seen_obs.add(history)
+                    if label == 'catalog':
+                        save(groups, 'catalog', 0, size, span, tape, seq)
+                    elif label in names:
+                        if span.marker is None:
+                            raise Machine1ReplayError(f'{tape.fixture}: measured observation lacks a close marker')
+                        marker = span.marker - span.start
+                        save(groups, 'interior', 0, marker, span, tape, seq)
+                        save(groups, label, marker, marker + 1, span, tape, seq)
+                        save(groups, 'interior', marker + 1, size, span, tape, seq)
+                    else:
+                        save(groups, 'interior', 0, size, span, tape, seq)
+                else:
+                    marker = cursor - span.start
+                    receiver = 'recv' if obs and obs['kind'] in ('read', 'write', 'rollback') else 'cold'
+                    save(groups, 'cold', 0, marker, span, tape, seq)
+                    save(groups, receiver, marker, marker + 1, span, tape, seq)
+                    save(groups, 'cold', marker + 1, size, span, tape, seq)
+                    if eye_rows is not None:
+                        eye = captured[layer + 1].float().cpu()
+                        save(eye_rows, 'orient_non_cursor', 0, marker, span, tape, eye)
+                        save(eye_rows, 'orient_non_cursor', marker + 1, size, span, tape, eye)
+                        if history not in ambiguous and (mode in ('Read', 'Probe', 'Write') or rule == R0_CHITCHAT):
+                            target = 'chitchat_keep_open_cursor' if rule == R0_CHITCHAT else 'keep_open_cursor'
+                            save(eye_rows, target, marker, marker + 1, span, tape, eye)
+            replay_tape(model, mounter, manifest, tape, stop=orient.stop, observe=observe)
+
+    if not pins or any(not parts for parts in groups.values()):
+        raise Machine1ReplayError(f'Machine1 incomplete operational support: {[k for k,v in groups.items() if not v]}')
+    matrices = {key: torch.cat(parts) for key, parts in groups.items()}
+    if any(len(matrices[name]) < minimum for name, minimum in zip((*names, 'recv'), (4, 4, 6, 4, 8))):
+        raise Machine1ReplayError('Machine1: insufficient independent measured boundaries for fit/guard')
+    return tuple(matrices[name] for name in names), *(matrices[name] for name in ('recv', 'cold', 'interior', 'catalog')), torch.stack(pins)
 
 
 def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype, *, eye_check=None):
@@ -840,24 +903,6 @@ def _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, d
                 off_target_peak_at=peak_at, first_grazing_at=graze_at, final_eyelid_replay=eye_report)
 
 
-class _ParentSlotAblation:
-    """Use the same static banks except during the first ambiguity observation."""
-
-    def __init__(self, mounter, deployed, ablated):
-        self.mounter, self.deployed, self.ablated = mounter, deployed, ablated
-        self.observations = 0
-        self.in_parent = False
-
-    def mount(self, bank):
-        if bank == 'Prefill:ToolObs':
-            self.observations += 1
-        parent = bank == 'Prefill:ToolObs' and self.observations == 3
-        if parent != self.in_parent:
-            self.mounter.mount(self.ablated if parent else self.deployed)
-            self.in_parent = parent
-        self.mounter.mount(bank)
-
-
 def _retained_fraction(parent, child, log_decay):
     """Signed projection of the surviving causal contrast onto the parent contrast."""
     energy = parent.square().sum(dim=(-2, -1))
@@ -870,71 +915,149 @@ def _retained_fraction(parent, child, log_decay):
     return value.item()
 
 
-def _witness_retention(model, tokenizer, manifest, layer, heads, ambiguity_slot, *, wire_style=PRE_THINK_WIRE_STYLE):
-    """Read actual parent/child recurrent caches in deployed and parent-only slot-ablation arms."""
-    eff_style = resolve_qwen_wire_style(wire_style=wire_style)
+def _retention_trials(tapes, verified_pairs):
+    """Join the independently verified Result fork endpoints to their measured ambiguity ancestor."""
+    steps = {(t.decision['trajectory_id'], t.decision['reference_step']): t for t in tapes}
+    rows = {t.decision['router_row']: t for t in tapes}
+    trials, coverage = {}, {}
+    for record in verified_pairs:
+        if record['family'] != 'result_presence':
+            continue
+        arms = record['original_arms']
+        if len(arms) != 2 or len({a['world_id'] for a in arms}) != 1:
+            raise Machine1ReplayError('Machine1 Result fork has invalid physical arms')
+        world = arms[0]['world_id']
+        if world % 2 == 0:
+            continue
+        parents = [steps.get((a['trajectory_id'], a['target_sql_step'] - 1)) for a in arms]
+        # The certified arms carry their original requested banks independently of the
+        # selected decision tapes. A missing R6 decision must not erase a nominated trial.
+        last_modes = [
+            [s['requested_bank'] for s in a['history_spans'] if s['requested_bank'].startswith('ModePayload:')][-2:]
+            for a in arms
+        ]
+        if (not any(m == ['ModePayload:Ask', 'ModePayload:Read'] for m in last_modes)
+                and not any(t and t.decision['rule'] == R6_AMBIGUITY for t in parents)):
+            continue
+        if not all(t and t.decision['warranted'] and t.decision['rule'] == R6_AMBIGUITY for t in parents):
+            raise Machine1ReplayError(f"{record['pair_id']}: unmatched warranted R6 parent")
+        if parents[0].history_size != parents[1].history_size or not _same_history(parents[0], parents[1], parents[0].history_size):
+            raise Machine1ReplayError(f"{record['pair_id']}: ambiguity parents have different worker prefixes")
+        kinds = set()
+        for arm, parent_tape in zip(arms, parents, strict=True):
+            tape = rows.get(arm['router_row'])
+            if (tape is None or not tape.decision['warranted'] or tape.world_id != world
+                    or tape.decision['trajectory_id'] != arm['trajectory_id']
+                    or tape.decision['reference_step'] != arm['target_sql_step'] + 1
+                    or tape.decision['rule'] != 'R4_result_readonly_answer'):
+                raise Machine1ReplayError(f"{record['pair_id']}: missing warranted Result fork endpoint")
+            read = steps.get((arm['trajectory_id'], arm['target_sql_step']))
+            if not read or read.decision['expected_mode'] != 'Read':
+                raise Machine1ReplayError(f"{record['pair_id']}: Result fork lost its warranted Read")
+            branch = tape.cursor('result_fork')
+            if branch < 1 or tuple(tape.ids[branch-1:branch+1]) != (arm['return_token_id'], arm['target_token_id']):
+                raise Machine1ReplayError(f"{record['pair_id']}: wrong certified RETURN branch cursor")
+            history = tape.spans[:tape.history_size]
+            original = arm['history_spans']
+            if len(original) != len(history) or any(
+                (s.bank, s.text, tape.ids[s.start:s.stop]) !=
+                (r['requested_bank'], r['text'], tuple(r['token_ids']))
+                for s, r in zip(history, original, strict=True)
+            ):
+                raise Machine1ReplayError(f"{record['pair_id']}: worker tape differs from certified arm")
+            parent_idx, child_idx = parent_tape.history_size - 1, tape.history_size - 1
+            if (not 0 <= parent_idx < child_idx or not _same_history(tape, parent_tape, parent_idx + 1)
+                    or record['first_differing_span'] != child_idx):
+                raise Machine1ReplayError(f"{record['pair_id']}: certified fork is not the next observed SQL child")
+            previous = tape.observations.get(parent_idx)
+            child = tape.observations.get(child_idx)
+            if (_observation_class(previous, R6_AMBIGUITY) != 'ambig_cand' or not previous['complete']
+                    or not child or child['kind'] != 'read' or not child['complete'] or child['visible_rows'] not in (0, 1)
+                    or any(tape.observations.get(i, {}).get('kind') != 'ask'
+                           for i in range(parent_idx + 1, child_idx) if tape.spans[i].role == 'tool_obs')):
+                raise Machine1ReplayError(f"{record['pair_id']}: incomplete or intervening SQL observation")
+            label = 'one_read' if child['visible_rows'] else 'zero_read'
+            key = f"{world}/{record['pair_id']}/{label}"
+            if key in trials:
+                raise Machine1ReplayError(f'{key}: duplicate retention endpoint')
+            trials[key] = (tape, parent_idx, child_idx)
+            kinds.add(label)
+        if kinds != {'one_read', 'zero_read'}:
+            raise Machine1ReplayError(f"{record['pair_id']}: Result fork lacks one-row and zero-row descendants")
+        counts = coverage.setdefault(str(world), dict(paired_parents=0, one_read=0, zero_read=0))
+        counts['paired_parents'] += 1
+        for label in kinds:
+            counts[label] += 1
+    if not trials:
+        raise Machine1ReplayError('Machine1 found no verified held-out R6 → one/zero Result fork')
+    return trials, coverage
+
+
+def _witness_retention(model, manifest, layer, heads, ambiguity_slot, trials):
+    """Measure native decay and the difference caused by the slot on exactly one recorded parent."""
     bank = 'Prefill:ToolObs'
     layers = manifest['banks'][bank]
     entries = layers[str(layer)]
     keep = [entry for entry in entries if entry['slot_lo'] != ambiguity_slot]
     if len(entries) - len(keep) != 1 or not heads:
-        raise ValueError('Machine1 witness needs one placed ambiguity slot and selected memory heads')
+        raise Machine1ReplayError('Machine1 witness needs one placed ambiguity slot and selected memory heads')
     ablated = dict(manifest, banks=manifest['banks'] | {bank: layers | {str(layer): keep}})
     dn = _get_layers(model)[layer + 1].linear_attn
-    trials = {}
-    for idx, schema in enumerate(CAL_JOIN_SYNTH_SCHEMAS):
-        for path, labels, _ in machine1_paths(idx, schema, wire_style=eff_style):
-            if labels[-2:] not in (('ambig_cand', 'one_read'), ('ambig_cand', 'zero_read')):
-                continue
-            fixture = f'{schema[0]}/{labels[-1]}'
-            ids, spans = _token_schedule(tokenizer, path, fixture=fixture)
-            observations = [span for span in spans if span.role == 'tool_obs']
-            parent, child = observations[-2:]
-            parent_ids, parent_spans = _token_schedule(tokenizer, path.rsplit('<|im_start|>assistant', 1)[0], fixture=fixture + '/parent')
-            if parent_ids != ids[:parent.stop] or parent_spans != spans[:spans.index(parent) + 1]:
-                raise Machine1ReplayError(f'Machine1 {fixture} changed standalone parent token prefix')
-            trials[schema[0], labels[-1]] = ids, spans, parent, child
     snapshots = {}
     for arm in ('deployed', 'ablated', 'native'):
         config = {'banks': {}} if arm == 'native' else manifest
         with CartridgeBankMounter(model, config) as mounter:
-            for trial, (ids, spans, parent, child) in trials.items():
+            for trial, (tape, parent_idx, child_idx) in trials.items():
+                parent, child = tape.spans[parent_idx], tape.spans[child_idx]
+                if parent.bank != bank or child.bank != bank:
+                    raise Machine1ReplayError(f'{trial}: parent or child observation is not a ToolObs span')
                 states, decay = [], []
-                mounted = _ParentSlotAblation(mounter, manifest, ablated) if arm == 'ablated' else mounter
-                def observe(span, cache):
+                def observe(span, output):
                     if arm != 'native' and span in (parent, child):
-                        state = cache.get_recurrent_state(layer + 1, state_idx=0)
+                        state = output.past_key_values.get_recurrent_state(layer + 1, state_idx=0)
                         states.append(state[0, heads].detach().cpu().double().clone())
+                    if arm == 'ablated':
+                        if span.stop == parent.start:
+                            # The next forward resolves the parent’s requested bank in the ablated manifest.
+                            mounter.mount(ablated)
+                            mounter.mount(bank)
+                        elif span == parent:
+                            mounter.mount(manifest)
+                            mounter.mount(bank)
                 def native_decay(_, args, output):
-                    decay.append((-dn.A_log[heads].float().exp() * F.softplus(output[0, :, heads].float() + dn.dt_bias[heads])).detach().cpu().double())
+                    decay.append((-dn.A_log[heads].float().exp() * F.softplus(
+                        output[0, :, heads].float() + dn.dt_bias[heads])).detach().cpu().double())
                 with ExitStack() as stack:
                     if arm == 'native':
                         stack.enter_context(dn.in_proj_a.register_forward_hook(native_decay))
-                    _cached_replay(model, mounted, config, ids, spans, fixture='/'.join((*trial, arm)), observe=observe)
+                    replay_tape(model, mounter, config, tape, stop=child.stop, observe=observe)
                 if arm == 'native':
                     logs = torch.cat(decay)
-                    if len(logs) != len(ids):
+                    if len(logs) != child.stop:
                         raise Machine1ReplayError(f'Machine1 native decay/token mismatch: {trial}')
                     snapshots[arm, trial] = logs[parent.stop:child.stop].sum(dim=0)
                 else:
-                    if len(states) != 2 or arm == 'ablated' and mounted.observations != 4:
+                    if len(states) != 2:
                         raise Machine1ReplayError(f'Machine1 incomplete witness capture: {trial}')
                     snapshots[arm, trial] = torch.stack(states)
     fractions = {}
     for trial in trials:
         parent, child = snapshots['deployed', trial] - snapshots['ablated', trial]
         try:
-            fractions['/'.join(trial)] = _retained_fraction(parent, child, snapshots['native', trial])
+            fractions[trial] = _retained_fraction(parent, child, snapshots['native', trial])
         except ValueError as err:
-            raise Machine1ReplayError(f'Machine1 {"/".join(trial)}: {err}') from err
+            raise Machine1ReplayError(f'Machine1 {trial}: {err}') from err
     return fractions
 
 
 @torch.no_grad()
-def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads, *, wire_style=None):
-    eff_style = resolve_qwen_wire_style(
-        wire_style=wire_style, model_id=manifest.get('model_id'), meta=manifest.get('header')
-    )
+def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye, heads, *, tapes, verified_pairs):
+    tapes = tuple(t for t in tapes if t.world_id % 2 == 1)
+    trials, coverage = _retention_trials(tapes, verified_pairs)
+    styles = {POST_THINK_WIRE_STYLE if t.spans[t.history_size].role == 'think' else PRE_THINK_WIRE_STYLE for t in tapes}
+    if len(styles) != 1:
+        raise Machine1ReplayError('expected a single held-out wire style')
+    eff_style, = styles
     if not {'OrientTrunk', 'Prefill:ToolObs'} <= manifest['banks'].keys():
         raise ValueError('Machine1 recapture requires both deployed banks')
     placed = manifest['banks']['OrientTrunk'].get(str(layer + 1), [])
@@ -942,23 +1065,28 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye
         raise Machine1ReplayError(f'Machine1 requires the placed final eyelid at OrientTrunk L{layer + 1}')
     locations, eye_rows = {}, {'keep_open_cursor': [], 'chitchat_keep_open_cursor': [], 'orient_non_cursor': []}
     classes, _, cold, interior, catalog, _ = _capture_machine1_rows(
-        model, tokenizer, manifest, layer, locations=locations, eye_rows=eye_rows, wire_style=eff_style
+        model, tokenizer, manifest, layer, locations=locations, eye_rows=eye_rows, tapes=tapes
     )
+    if not any(t.decision['rule'] == R0_CHITCHAT for t in tapes):
+        eye_rows.pop('chitchat_keep_open_cursor')
     if not all(eye_rows.values()):
         raise Machine1ReplayError('Machine1 eyelid replay lacks keep-open cursors or OrientTrunk non-cursors')
     def dtype(target):
         mlp = _get_layers(model)[target].mlp
         return mlp.gate_proj.weight.dtype if hasattr(mlp, 'gate_proj') else next(model.parameters()).dtype
-    eye_check = eye[0], {label: torch.stack(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
+    eye_check = eye[0], {label: torch.cat(rows) for label, rows in eye_rows.items()}, dtype(layer + 1)
     max_fixture_tokens = int(locations.pop('_max_fixture_tokens', 0))
     scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
     return dict(
         **scores,
         catalog_negative_tokens=len(catalog),
         max_fixture_tokens=max_fixture_tokens,
-        grazing_source='cached replay on assembled manifest',
+        grazing_source='warranted held-out operational decision and tool observation spans',
+        expected_retention_trials=sorted(trials),
+        retention_guard_worlds=sorted(map(int, coverage)),
+        retention_coverage=coverage,
         wire_style=eff_style,
         witness_retained_fractions=_witness_retention(
-            model, tokenizer, manifest, layer, heads, obs[3]['slot_lo'], wire_style=eff_style
+            model, manifest, layer, heads, obs[3]['slot_lo'], trials
         ),
     )
