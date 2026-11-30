@@ -1181,7 +1181,7 @@ fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
     for legacy_history in [&[][..], legacy.as_slice()] {
         assert!(archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, legacy_history,
             db, Some(&ancestors)).is_err(), "operational ancestry must remain chronological");
-        let classic = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 12);
+        let classic = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 108);
         let mut classic_root = make_room(&classic, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
         classic_root.coord = root.coord;
         let mut classic_child = classic_root.clone();
