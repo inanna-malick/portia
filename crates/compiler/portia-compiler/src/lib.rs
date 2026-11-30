@@ -76,8 +76,8 @@ pub use numerics::{
     apply_qwen35_rmsnorm_1p_weight, effective_rmsnorm_scale, qwen35_rmsnorm_1p_scale,
     raw_from_effective_rmsnorm_scale, read_activation_sidecar, read_activation_sidecar_with_sha256,
     rms_norm_bf16_ref, rms_norm_qwen35_1p, rms_norm_with_convention, rotate_chordal_submerged,
-    write_f64_row_matrices_sidecar, LayerAttentionKind, OutputHeadBinding, QueryLayout,
-    RmsNormWeightConvention, SplitMix64,
+    write_f64_row_matrices_sidecar, write_f64_sidecar_views, CaptureRows, LayerAttentionKind,
+    OutputHeadBinding, QueryLayout, RmsNormWeightConvention, SidecarRows, SplitMix64,
 };
 pub use solvers::deltanet::control::{DeltaNetControlAudit, DeltaNetControlAuditKind};
 pub use solvers::deltanet::scrub::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};

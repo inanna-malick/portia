@@ -14,7 +14,7 @@ pub use chunked_svd::SVD_STREAM_CHUNK_ROWS;
 use portia_arch::error::V2CompilerError;
 pub use crate::activation_sidecar::{
     canonicalize_zero_f64, read_activation_sidecar, read_activation_sidecar_with_sha256,
-    write_f64_row_matrices_sidecar,
+    write_f64_row_matrices_sidecar, write_f64_sidecar_views, CaptureRows, SidecarRows,
 };
 pub use crate::subspace::OrthonormalSubspace;
 use faer::Mat;

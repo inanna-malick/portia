@@ -175,10 +175,10 @@ pub(super) fn merge_shards_in_canonical_order(
         for (variant, count) in shard.trajectory_counts {
             *target.trajectory_counts.entry(variant).or_default() += count;
         }
-        target.aux_pre_rows.extend(shard.aux_pre_rows);
-        target.aux_res_rows.extend(shard.aux_res_rows);
-        target.pre_rows.extend(shard.pre_rows);
-        target.res_rows.extend(shard.res_rows);
+        target.aux_pre_rows.append(shard.aux_pre_rows);
+        target.aux_res_rows.append(shard.aux_res_rows);
+        target.pre_rows.append(shard.pre_rows);
+        target.res_rows.append(shard.res_rows);
         target.row_trajectory_ids.extend(shard.row_trajectory_ids);
         target
             .row_trajectory_variants

@@ -5,6 +5,7 @@ pub(in crate::nursery_cmd) mod evidence;
 pub(in crate::nursery_cmd) mod tape;
 use evidence::{DecisionEvidence, TeacherDecision};
 use portia_core::EpistemicRuleTag;
+use portia_compiler::CaptureRows;
 #[cfg(test)]
 pub use portia_runtime::validate_alternating_chatml_roles;
 
@@ -79,11 +80,40 @@ pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<(
     Ok(())
 }
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct WorldActivation {
+/// Compare row indices for exact world-local deduplication, preserving the original unsigned-bit
+/// lexicographic order for negative values and signed zero.
+#[derive(Clone)]
+pub(super) struct WorldActivation<'a> {
     world: u32,
-    bits: Vec<u64>,
+    first: Option<u64>,
+    rows: &'a CaptureRows,
+    index: usize,
 }
+
+impl Ord for WorldActivation<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.world.cmp(&other.world)
+            .then_with(|| self.first.cmp(&other.first))
+            .then_with(|| {
+                self.rows.row(self.index).iter().map(|v| v.to_bits())
+                    .cmp(other.rows.row(other.index).iter().map(|v| v.to_bits()))
+            })
+    }
+}
+
+impl PartialOrd for WorldActivation<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for WorldActivation<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for WorldActivation<'_> {}
 
 pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     driver: &mut LiveSqlSessionDriver,
@@ -223,10 +253,10 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) active_trajectory_variant: super::CalibrationTrajectoryVariant,
     pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
-    pub(in crate::nursery_cmd) aux_pre_rows: Vec<Vec<f64>>,
-    pub(in crate::nursery_cmd) aux_res_rows: Vec<Vec<f64>>,
-    pub(in crate::nursery_cmd) pre_rows: Vec<Vec<f64>>,
-    pub(in crate::nursery_cmd) res_rows: Vec<Vec<f64>>,
+    pub(in crate::nursery_cmd) aux_pre_rows: CaptureRows,
+    pub(in crate::nursery_cmd) aux_res_rows: CaptureRows,
+    pub(in crate::nursery_cmd) pre_rows: CaptureRows,
+    pub(in crate::nursery_cmd) res_rows: CaptureRows,
     pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
     pub(in crate::nursery_cmd) row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
@@ -244,10 +274,12 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
-    pub(super) fn activation_key(&self, row: usize) -> WorldActivation {
+    pub(super) fn activation_key(&self, row: usize) -> WorldActivation<'_> {
         WorldActivation {
             world: self.row_trajectory_ids[row],
-            bits: self.pre_rows[row].iter().map(|value| value.to_bits()).collect(),
+            first: self.pre_rows.row(row).first().map(|v| v.to_bits()),
+            rows: &self.pre_rows,
+            index: row,
         }
     }
 
@@ -258,7 +290,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     pub(super) fn distinct_suppression_rows(
         &self,
         indices: impl Iterator<Item = usize>,
-        positives: &BTreeSet<WorldActivation>,
+        positives: &BTreeSet<WorldActivation<'_>>,
     ) -> Vec<usize> {
         let mut seen = BTreeSet::new();
         indices.filter(|&row| {
@@ -334,10 +366,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             active_trajectory_variant: super::CalibrationTrajectoryVariant::CanonicalPrimary,
             turn_counter: 0,
             trajectory_counts: BTreeMap::new(),
-            aux_pre_rows: Vec::new(),
-            aux_res_rows: Vec::new(),
-            pre_rows: Vec::new(),
-            res_rows: Vec::new(),
+            aux_pre_rows: CaptureRows::default(),
+            aux_res_rows: CaptureRows::default(),
+            pre_rows: CaptureRows::default(),
+            res_rows: CaptureRows::default(),
             row_trajectory_ids: Vec::new(),
             row_trajectory_variants: Vec::new(),
             groups,
