@@ -437,6 +437,15 @@ impl StratifiedBucketAccumulator {
     }
 }
 
+/// Actual topology of the complete input bank before any execution filters or beam.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTreeShape {
+    /// Largest number of immediate children of a real node. Root-only trees have zero.
+    pub max_children_per_parent: usize,
+    /// Number of levels from a root at depth zero through the deepest room.
+    pub depth_levels: usize,
+}
+
 /// Aggregated JSON report emitted by `portia-lab nursery` on procedural SQL scenario-trees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
@@ -444,6 +453,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub schema_version: ReportSchemaVersion,
     #[serde(flatten)]
     pub bank_identity: Option<ScenarioBankIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tree_shape: Option<SourceTreeShape>,
     #[serde(default)]
     pub channel: InteractionChannel,
     pub model_id: String,
@@ -459,7 +470,9 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub act_filter: Option<NurseryActFilter>,
     pub seed: u64,
     pub jobs: usize,
+    /// Requested generation limit, including when the source is a fixed portfolio.
     pub branch_factor: usize,
+    /// Requested generation limit in levels. Older reports sometimes stored materialized levels.
     pub max_depth: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beam_width: Option<usize>,
