@@ -54,14 +54,7 @@ pub(super) fn apply(
         },
     );
     node.user_prompt = displayed;
-    node.session.channel = channel;
-    node.session.actor.language = l;
-    if channel.is_subagent() {
-        node.session.actor.persona = crate::procedural_sql::PersonaCard::DirectEngineer;
-        node.session.actor.actor_traits.clear();
-        node.session.actor.schema_visibility =
-            crate::procedural_sql::SchemaVisibility::BlindDomainConcepts;
-    }
+    super::set_surface_channel(node, channel, l);
     if control != ScenarioControl::ContextSwitchHygiene && beat == StoryBeat::Complication {
         let turn = node.scenario.as_mut().expect("control beat");
         let rule = turn
