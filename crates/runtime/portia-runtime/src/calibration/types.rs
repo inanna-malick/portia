@@ -341,6 +341,9 @@ pub struct CalibrationTurnCapture {
     pub router_background: Vec<RouterBackgroundStep>,
     pub plan_rows: Vec<CapturedPlanStepRow>,
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
+    /// Worker-consumed body within the third collapsed span; excludes both route tags.
+    pub payload_tokens: std::ops::Range<usize>,
+    pub payload_bytes: std::ops::Range<usize>,
     pub full_turn_wire: String,
     pub spans: [EpisodeWireSpan; 4],
 }

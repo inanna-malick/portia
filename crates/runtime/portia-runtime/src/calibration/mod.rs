@@ -209,6 +209,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         .tokens
         .split_last()
         .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
+    let payload_tokens = span2_tids.len()..span2_tids.len() + body_tokens.tokens.len();
     span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
     let mut span3_tids = vec![*last_id];
     span3_tids.extend(recorded_prefill_ids(close_out.token_ids)?);
@@ -225,6 +226,8 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     // Only the token that completes the tag detaches ModePayload, even when the
     // tokenizer merges the suffix newline with part or all of the closing tag.
     spans[1].text = format!("{POST_MODE_FRAMING}{}", plan_outcome.consumed_text);
+    let payload_start = plan_outcome.remaining_post_plan_framing.len();
+    let payload_bytes = payload_start..payload_start + payload_body_str.len();
     spans[2].text = plan_outcome.remaining_post_plan_framing;
     spans[2].text.push_str(&payload_body_str);
     for (_, piece) in preceding {
@@ -252,6 +255,8 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         router_background,
         plan_rows,
         payload_rows,
+        payload_tokens,
+        payload_bytes,
         full_turn_wire,
         spans,
     })
@@ -364,6 +369,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         .tokens
         .split_last()
         .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
+    let payload_tokens = span2_tids.len()..span2_tids.len() + body_tokens.tokens.len();
     span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
     let mut span3_tids = vec![*last_id];
     span3_tids.extend(recorded_prefill_ids(close_out.token_ids)?);
@@ -377,6 +383,8 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         policy,
         QwenTurnWireStyle::PostThinkDirect,
     );
+    let payload_start = route_open_framing.len();
+    let payload_bytes = payload_start..payload_start + payload_body_str.len();
     spans[2].text.pop();
     for (_, piece) in preceding {
         spans[2].text.push_str(piece);
@@ -414,6 +422,8 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         router_background,
         plan_rows: Vec::new(),
         payload_rows,
+        payload_tokens,
+        payload_bytes,
         full_turn_wire,
         spans,
     })
