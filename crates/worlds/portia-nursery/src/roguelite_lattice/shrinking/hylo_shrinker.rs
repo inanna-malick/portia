@@ -178,8 +178,8 @@ fn visit_coordinates<S: Clone + Ord, B>(
 }
 
 /// Search the shared row budget and disturbance powerset, retaining each arm's
-/// intervention. Breadth-first traversal visits every strictly smaller point
-/// before a point it dominates. Reproduction need not be monotone.
+/// intervention. Breadth-first traversal reaches a candidate only after visiting
+/// all points strictly below it. Reproduction need not be monotone.
 pub fn smallest_reproducing_causal_pair<W, E>(
     arms: [CausalWorldState; 2],
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
@@ -212,10 +212,16 @@ pub fn smallest_reproducing_causal_pair<W, E>(
             queue.extend(rows.checked_add(1).map(|next| (next, disturbances)));
         }
         if !disturbances.nullable_facet && upper.1.nullable_facet {
-            queue.push_back((rows, OperationalDisturbances { nullable_facet: true, ..disturbances }));
+            queue.push_back((rows, OperationalDisturbances {
+                nullable_facet: true,
+                ..disturbances
+            }));
         }
         if !disturbances.linked_history && upper.1.linked_history {
-            queue.push_back((rows, OperationalDisturbances { linked_history: true, ..disturbances }));
+            queue.push_back((rows, OperationalDisturbances {
+                linked_history: true,
+                ..disturbances
+            }));
         }
         ControlFlow::Continue(())
     });

@@ -172,6 +172,11 @@ fn assert_capture(
             }
             assert!(reduced["restorations"]["row_budget"]["physical_rows"].as_u64().unwrap()
                 > smaller_count as u64);
+            if entry == "cold" {
+                eprintln!("dispatch {}, {entry}, arm {arm}, original {}, reduced rows={} nullable={} foreign_keys={}, restorations {}",
+                    shrunk["channel"], shrunk["original_sizes"][arm],
+                    reduced["physical_rows"], reduced["nullable_columns"], reduced["foreign_keys"], reduced["restorations"]);
+            }
             let prompts: String = tree
                 .lineage_to(arms[arm]["node_id"].as_u64().unwrap() as usize)
                 .unwrap()
