@@ -38,9 +38,9 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
     let trees = build_transfer_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 99);
     let tokenize = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
     let mut grammars = BTreeMap::new();
-    let mut accepted = BTreeSet::new();
     let mut datasets = BTreeSet::new();
     let mut coverage = BTreeSet::new();
+    let mut failures = Vec::new();
     ensure!(trees.len() == 12);
     for tree in &trees {
         let db = tree
@@ -58,7 +58,7 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
         ensure!(tree.nodes.len() == 3);
         for node in &tree.nodes {
             let context = format!("{} {case:?} beat {}", fixture.slug(), node.node_id());
-            if let NodeOracleSpec::ReadQuery {reference_sql, ..} = &node.oracle {
+            if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle {
                 let original = open_node_pre_state_backend(&tree.world, node)?;
                 let answer = query_sqlite_relation(&original, reference_sql)?;
                 let mut distinguishes_constant = false;
@@ -70,7 +70,11 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
                         break;
                     }
                 }
-                ensure!(distinguishes_constant, "{context}: a constant relation survives every physical variation");
+                if !distinguishes_constant {
+                    failures.push(format!(
+                        "{context}: a constant relation survives every physical variation"
+                    ));
+                }
             }
             let replay =
                 replay_lineage_checking_target_steps(tree, node.node_id(), |driver, _, step| {
@@ -85,19 +89,23 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
                         let GrammarCartridgeSpec::LarkGrammar(lark) = selected? else {
                             anyhow::bail!("missing grammar")
                         };
-                        if accepted.insert((lark.clone(), step.payload.clone())) {
-                            if !grammars.contains_key(&lark) {
-                                grammars.insert(
-                                    lark.clone(),
-                                    GrammarVerifier::new(
-                                        tokenize.clone(),
-                                        GrammarUnderTest::Lark(lark.clone()),
-                                    )?,
-                                );
+                        let (verifier, accepted) = match grammars.entry(lark) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let verifier = GrammarVerifier::new(
+                                    tokenize.clone(),
+                                    GrammarUnderTest::Lark(entry.key().clone()),
+                                )?;
+                                entry.insert((verifier, BTreeSet::new()))
                             }
-                            let v = grammars[&lark]
+                        };
+                        if accepted.insert(step.payload.clone()) {
+                            let v = verifier
                                 .verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
-                            ensure!(v.is_accepted(), "{model}: {v:?}: {}", step.payload);
+                            if !v.is_accepted() {
+                                failures
+                                    .push(format!("{context} {model}: {v:?}: {}", step.payload));
+                            }
                         }
                     }
                     Ok(())
@@ -113,10 +121,13 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
                     post_sqlite_path: None,
                 },
             );
-            ensure!(grade.is_perfect(), "{context}: {grade:?}");
+            if !grade.is_perfect() {
+                failures.push(format!("{context}: {grade:?}"));
+            }
             coverage.insert((tree.episode_index, node.node_id()));
         }
     }
     ensure!(coverage.len() == 36 && datasets.len() == 2);
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
