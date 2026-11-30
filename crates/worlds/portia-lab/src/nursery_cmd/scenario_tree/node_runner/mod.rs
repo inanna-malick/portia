@@ -382,7 +382,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
 
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
-        canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official))?;
+        canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official), cfg.review_bank_sha256.as_deref())?;
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,
         grading_mode,

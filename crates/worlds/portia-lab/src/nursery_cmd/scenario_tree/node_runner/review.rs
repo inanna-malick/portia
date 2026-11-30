@@ -13,7 +13,7 @@ use std::path::Path;
 pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     tree: &ScenarioBranchTree, node: &ScenarioBranchNode, inherited: &[PublicRoomEvidence],
     turns: &[EvidenceTurn], pre: &Path, canonical_intent: Option<&str>,
-    archived: &[SpecDefectReview], official: bool,
+    archived: &[SpecDefectReview], official: bool, bank_sha256: Option<&str>,
 ) -> Result<Vec<SpecDefectReview>> {
     let Some(scenario) = &node.scenario else { return Ok(Vec::new()) };
     if scenario.resolution != ResolutionLocus::DbSettled
@@ -49,7 +49,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
         };
         let evidence = SpecDefectEvidence {
             tree_id: tree.tree_id.clone(), node_id: node.node_id(), channel: node.channel(),
-            bank_content_sha256: None,
+            bank_content_sha256: bank_sha256.map(str::to_owned),
             canonical_spec: visible.canonical_spec.clone().unwrap_or_else(|| node.user_prompt.clone()),
             user_prompt: node.user_prompt.clone(), authored_rule: scenario.ask_grounding.as_ref().map(serde_json::to_value).transpose()?,
             ask_turn_index: index, prior_rooms: inherited.to_owned(), prefix: turns[..index].to_owned(),

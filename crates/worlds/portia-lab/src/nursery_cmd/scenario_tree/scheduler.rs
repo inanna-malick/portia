@@ -227,7 +227,9 @@ pub fn run_procedural_nursery_tree_sweep(
 
     let spawn_cfg = config.clone();
     let spawn_resolved = resolved_cartridge.clone();
-    let exec_cfg = Arc::new(config.clone());
+    let mut execution_config = config.clone();
+    execution_config.review_bank_sha256 = Some(bank_identity.bank_content_sha256.clone());
+    let exec_cfg = Arc::new(execution_config);
     let async_trees = scheduled_trees.clone();
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
