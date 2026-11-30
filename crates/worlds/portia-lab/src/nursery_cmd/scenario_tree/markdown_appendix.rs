@@ -212,7 +212,7 @@ impl ProceduralTreeSweepReport {
                     NodeEvalVerdict::Failed { failure } => Some(failure.to_string()),
                     NodeEvalVerdict::Perfect
                     | NodeEvalVerdict::Cleared { .. }
-                    | NodeEvalVerdict::Ungraded { .. } => None,
+                    | NodeEvalVerdict::NeedsReview | NodeEvalVerdict::Ungraded { .. } => None,
                 }
             },
         )
@@ -299,6 +299,10 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out, "| **Wall-Clock Elapsed** | `{} s` |", self.elapsed_sec);
         let _ = writeln!(out);
 
+        if self.overall.flagged_spec_defects > 0 || self.overall.needs_review > 0 {
+            let _ = writeln!(out, "Confirmed spec defects in {} scored rooms. {} rooms await spec review.\n",
+                self.overall.flagged_spec_defects, self.overall.needs_review);
+        }
         // 2. Overall & by-depth summary
         let _ = writeln!(out, "## 2. Overall & By-Depth Pass Rate");
         let _ = writeln!(out);

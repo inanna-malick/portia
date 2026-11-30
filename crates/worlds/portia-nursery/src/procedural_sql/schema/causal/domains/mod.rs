@@ -1,16 +1,17 @@
 //! Operational relations for the billing, deployment, analytics, and access-control arcs.
 use crate::procedural_sql::{DbProjectionOp, OperationalSqlWorld, WorldPartition};
+pub(crate) mod audience;
 pub(crate) mod billing;
 pub(crate) mod jobs;
-pub(crate) mod audience;
 pub(crate) mod rollup;
-pub(crate) mod workspace;
 mod witnesses;
+pub(crate) mod workspace;
 pub(crate) use witnesses::verify_witnesses;
 
 pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
     let partition = match world.partition {
-        WorldPartition::CalibrationTrain => 1, WorldPartition::HeldOutEval => 2,
+        WorldPartition::CalibrationTrain => 1,
+        WorldPartition::HeldOutEval => 2,
     };
     let key = partition * 1_000_000_000 + (world.seed % 900_000) as i64 * 1000;
     (key, i64::from(world.state.operational_rows.get()))
@@ -23,7 +24,9 @@ pub(crate) fn ddl_sql(world: &OperationalSqlWorld) -> String {
         DbProjectionOp::CohortRollup { .. } => audience::ddl(world),
         DbProjectionOp::Rollup { .. } => rollup::ddl(world),
         DbProjectionOp::Workspace { .. } => workspace::ddl(world),
-        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..} => unreachable!("handled by tracer domains"),
+        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by tracer domains")
+        }
     }
 }
 
@@ -31,23 +34,33 @@ pub(crate) fn seed_sql(world: &OperationalSqlWorld) -> String {
     match world.state.projection {
         DbProjectionOp::Billing { retained_history } => billing::seed(world, retained_history),
         DbProjectionOp::Cohort { unfinished_jobs } => jobs::seed(world, unfinished_jobs),
-        DbProjectionOp::CohortRollup { window_scoped_cap } => audience::seed(world, window_scoped_cap),
-        DbProjectionOp::Rollup { retry_fanout } => rollup::seed(world,retry_fanout),
-        DbProjectionOp::Workspace { open_invoice } => workspace::seed(world,open_invoice),
-        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..} => unreachable!("handled by tracer domains"),
+        DbProjectionOp::CohortRollup { window_scoped_cap } => {
+            audience::seed(world, window_scoped_cap)
+        }
+        DbProjectionOp::Rollup { retry_fanout } => rollup::seed(world, retry_fanout),
+        DbProjectionOp::Workspace { open_invoice } => workspace::seed(world, open_invoice),
+        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by tracer domains")
+        }
     }
 }
 
-pub(crate) fn domain_slug(world:&OperationalSqlWorld)->String {
-    let family=match world.state.projection{
-        DbProjectionOp::Billing {..}=>billing::names(world).account[0],
-        DbProjectionOp::Cohort {..}=>jobs::names(world).release[0],
-        DbProjectionOp::CohortRollup {..}=>audience::names(world).window[0],
-        DbProjectionOp::Rollup {..}=>rollup::names(world).group[0],
-        DbProjectionOp::Workspace {..}=>workspace::names(world).account[0],
-        DbProjectionOp::Dispatch {..} | DbProjectionOp::Receiving {..}=>unreachable!("handled by tracer domains"),
+pub(crate) fn domain_slug(world: &OperationalSqlWorld) -> String {
+    let family = match world.state.projection {
+        DbProjectionOp::Billing { .. } => billing::names(world).account[0],
+        DbProjectionOp::Cohort { .. } => jobs::names(world).release[0],
+        DbProjectionOp::CohortRollup { .. } => audience::names(world).window[0],
+        DbProjectionOp::Rollup { .. } => rollup::names(world).group[0],
+        DbProjectionOp::Workspace { .. } => workspace::names(world).account[0],
+        DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
+            unreachable!("handled by tracer domains")
+        }
     };
-    let (base,_) = dimensions(world);
-    let site = if matches!(world.state.projection,DbProjectionOp::CohortRollup{..}) {base+1} else {base};
+    let (base, _) = dimensions(world);
+    let site = if matches!(world.state.projection, DbProjectionOp::CohortRollup { .. }) {
+        base + 1
+    } else {
+        base
+    };
     format!("{family}_{site}")
 }

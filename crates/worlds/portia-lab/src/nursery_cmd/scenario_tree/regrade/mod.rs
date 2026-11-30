@@ -49,6 +49,7 @@ enum PendingNodeRubric {
         prepared: Box<PreparedRubricCheck>,
         old_rubric: Option<RubricRecord>,
         use_official: bool,
+        structural_spec_replay: bool,
     },
 }
 
@@ -203,6 +204,9 @@ pub fn regrade_report_with_bank(
                 raw_verdict
             };
 
+            let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
+                &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()))?;
+            rec.spec_reviews = reviews;
             let pending = match prepare_room_rubric(
                 data_verdict.clone(),
                 &tree.world,
@@ -222,6 +226,8 @@ pub fn regrade_report_with_bank(
                         prepared: Box::new(prepared),
                         old_rubric: rec.prose_rubric.clone(),
                         use_official: !report.self_check && judge_ungraded && !has_matching_v4,
+                        structural_spec_replay: !judge_ungraded && !rec.spec_reviews.is_empty()
+                            && rec.prose_rubric.as_ref().is_some_and(RubricRecord::is_structural),
                     }
                 }
             };
@@ -242,9 +248,10 @@ pub fn regrade_report_with_bank(
                             prepared,
                             old_rubric,
                             use_official,
+                            structural_spec_replay,
                         } => {
                             let (v, rec) = tokio::task::spawn_blocking(move || {
-                                let mode = if self_check {
+                                let mode = if self_check || structural_spec_replay {
                                     GradingMode::Structural
                                 } else if use_official {
                                     GradingMode::Official
@@ -267,7 +274,7 @@ pub fn regrade_report_with_bank(
 
     for ((ep_idx, rec_pos), verdict, rubric_rec) in resolved {
         let rec = &mut report.episodes[ep_idx].nodes[rec_pos];
-        rec.verdict = verdict;
+        rec.verdict = super::node_runner::review::apply_reviews(verdict, &rec.spec_reviews);
         rec.prose_rubric = rubric_rec;
     }
 
@@ -278,10 +285,10 @@ pub fn regrade_report_with_bank(
 
     for (ep, scored_count) in report.episodes.iter_mut().zip(scored_counts) {
         let tree = tree_by_id[ep.tree_id.as_str()];
-        let passed_by_nid: BTreeMap<usize, bool> = ep
+        let usable_by_nid: BTreeMap<usize, bool> = ep
             .nodes
             .iter()
-            .map(|r| (r.node_id, r.verdict.is_pass()))
+            .map(|r| (r.node_id, r.completed_with_usable_poststate.unwrap_or_else(|| r.verdict.is_pass())))
             .collect();
         let rescued: BTreeSet<usize> = ep
             .nodes
@@ -300,11 +307,11 @@ pub fn regrade_report_with_bank(
                 }
             }
             let lineage = tree.lineage_to(rec.node_id)?;
-            let ancestors_passed = lineage[..lineage.len().saturating_sub(1)]
+            let ancestors_usable = lineage[..lineage.len().saturating_sub(1)]
                 .iter()
-                .all(|anc| passed_by_nid.get(&anc.node_id()) == Some(&true));
+                .all(|anc| usable_by_nid.get(&anc.node_id()) == Some(&true));
             let unbroken =
-                ancestors_passed && lineage.iter().all(|n| !rescued.contains(&n.node_id()));
+                ancestors_usable && lineage.iter().all(|n| !rescued.contains(&n.node_id()));
             rec.lineage =
                 super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken);
 

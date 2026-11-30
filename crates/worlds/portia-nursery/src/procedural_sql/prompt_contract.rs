@@ -89,6 +89,7 @@ impl PromptContract {
         self.required_identifiers.is_empty()
             && self.required_literals.is_empty()
             && self.forbidden_literals.is_empty()
+            && self.target_cardinality == TargetCardinality::default()
     }
 }
 
