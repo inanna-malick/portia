@@ -341,6 +341,8 @@ pub struct CalibrationTurnCapture {
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
     /// Worker-consumed body within the third collapsed span; excludes both route tags.
     pub payload_tokens: std::ops::Range<usize>,
+    /// First generated plan token inside the ModePlan span; absent in post-think framing.
+    pub plan_token_start: Option<usize>,
     pub payload_bytes: std::ops::Range<usize>,
     pub full_turn_wire: String,
     pub spans: [EpisodeWireSpan; 4],

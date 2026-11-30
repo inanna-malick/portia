@@ -133,6 +133,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         capture,
     )?;
     let mut span1_tids = recorded_prefill_ids(plan_open.token_ids)?;
+    let plan_token_start = Some(span1_tids.len());
     let plan_outcome = step_calibration_plan(
         worker,
         oracle_mode,
@@ -246,6 +247,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     Ok(CalibrationTurnCapture {
         wire_style,
         history_spans,
+        plan_token_start,
         router_top_token_ids,
         post_think: None,
         oracle_mode,
@@ -407,6 +409,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     Ok(CalibrationTurnCapture {
         wire_style: QwenTurnWireStyle::PostThinkDirect,
         history_spans,
+        plan_token_start: None,
         router_top_token_ids,
         post_think: Some(CalibrationThinkingTrace {
             text: spans[0].text.clone(),
