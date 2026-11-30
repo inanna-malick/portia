@@ -148,6 +148,21 @@ pub fn render_operational_request(
             canonical_surface = true;
         }
     }
+    if !canonical_surface && matches!(projection, DbProjectionOp::Billing { .. })
+        && (model.state.disturbances.three_valued_null_exclusion || model.state.disturbances.join_fanout)
+    {
+        let scope = say!(lang;
+            "Use posted statements only, counting each non-void statement once.",
+            "只使用已过账的账单，每张未作废的账单只计一次。",
+            "Usa solo facturas contabilizadas y cuenta una sola vez cada factura que no esté anulada.",
+            "計上済みの請求書だけを使い、無効になっていないものを1通につき1回だけ数えてください。",
+            "Учитывайте только проведённые счета, каждый неаннулированный счёт считайте один раз.",
+            "Berücksichtige nur gebuchte Rechnungen und zähle jede nicht stornierte Rechnung genau einmal.",
+            "Utilise uniquement les factures comptabilisées et compte chaque facture non annulée une seule fois.",
+            "Gunakan hanya tagihan yang sudah dibukukan dan hitung setiap tagihan yang tidak dibatalkan satu kali saja.");
+        user_prompt.push(' ');
+        user_prompt.push_str(&scope);
+    }
     if !canonical_surface && matches!(projection, DbProjectionOp::Rollup { .. })
         && turn.beat == StoryBeat::Complication && model.state.disturbances.linked_history
     {

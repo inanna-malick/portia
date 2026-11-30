@@ -6,18 +6,23 @@ pub(super) fn render(
     l: ScenarioLanguage,
 ) -> Result<Clarification> {
     let (question, paraphrase, retry) = match model.state.projection {
-        DbProjectionOp::Dispatch { .. } => (
-            say!(l; "The carrier's certified feed ends at minute 100 (01:40). Should I report only that slice or wait for the rest of shift 7?",
-                "承运商确认的数据只到第100分钟（01:40）。只报这段时间，还是等第7班剩余的数据？",
-                "El registro certificado del transportista llega hasta el minuto 100 (01:40). ¿Informo solo de ese tramo o espero al resto del turno 7?",
-                "運送会社の確定記録は開始から100分（01:40）までです。その範囲だけを報告しますか、それとも第7シフトの残りを待ちますか？",
-                "Перевозчик подтвердил данные по минуту 100 (01:40). Отчитаться за этот отрезок или подождать сведения за остаток смены 7?",
-                "Die bestätigten Daten reichen bis Minute 100 (01:40). Soll ich nur diesen Zeitraum melden oder auf den Rest der Schicht 7 warten?",
-                "Le flux certifié s’arrête à la minute 100 (01:40). Dois-je rendre compte de cette période ou attendre la fin du service 7 ?",
-                "Data pengangkut baru tersertifikasi hingga menit 100 (01:40). Laporkan rentang itu saja atau tunggu sisa sif 7?"),
+        DbProjectionOp::Dispatch { .. } => {
+            let tracer = Tracer::from_world(model);
+            let cutoff = tracer.partial_cutoff();
+            let clock = tracer.partial_cutoff_clock();
+            (
+            say!(l; "The carrier's certified feed ends at minute {cutoff} ({clock}). Should I report only that slice or wait for the rest of shift 7?",
+                "承运商确认的数据只到第{cutoff}分钟（{clock}）。只报这段时间，还是等第7班剩余的数据？",
+                "El registro certificado del transportista llega hasta el minuto {cutoff} ({clock}). ¿Informo solo de ese tramo o espero al resto del turno 7?",
+                "運送会社の確定記録は開始から{cutoff}分（{clock}）までです。その範囲だけを報告しますか、それとも第7シフトの残りを待ちますか？",
+                "Перевозчик подтвердил данные по минуту {cutoff} ({clock}). Отчитаться за этот отрезок или подождать сведения за остаток смены 7?",
+                "Die bestätigten Daten reichen bis Minute {cutoff} ({clock}). Soll ich nur diesen Zeitraum melden oder auf den Rest der Schicht 7 warten?",
+                "Le flux certifié s’arrête à la minute {cutoff} ({clock}). Dois-je rendre compte de cette période ou attendre la fin du service 7 ?",
+                "Data pengangkut baru tersertifikasi hingga menit {cutoff} ({clock}). Laporkan rentang itu saja atau tunggu sisa sif 7?"),
             say!(l; "Should I limit the report to the certified part of the shift?", "只报班次里已确认的时间段吗？", "¿Limito el informe a la parte certificada del turno?", "シフトの確定分だけを報告しますか？", "Ограничить отчёт подтверждённой частью смены?", "Soll ich nur den bestätigten Teil der Schicht melden?", "Dois-je limiter le rapport à la partie certifiée du service ?", "Apakah laporan dibatasi pada bagian sif yang sudah tersertifikasi?"),
             say!(l; "I need to know which part of the shift your question is about.", "你问的是这个班次的哪段时间？", "¿A qué tramo del turno se refiere tu pregunta?", "シフトのどの時間帯についての質問ですか？", "Какой отрезок смены вы имеете в виду?", "Auf welchen Teil der Schicht bezieht sich deine Frage?", "Sur quelle partie du service porte ta question ?", "Bagian sif mana yang ingin Anda pastikan?"),
-        ),
+            )
+        }
         DbProjectionOp::Receiving { .. } => {
             let t = Tracer::from_world(model);
             let (a, b, m) = (t.receipt_a(), t.receipt_b(), t.movement());

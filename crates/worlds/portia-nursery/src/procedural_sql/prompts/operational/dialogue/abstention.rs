@@ -9,7 +9,7 @@ pub(super) fn explanation(
 ) -> Result<String> {
     match (model.state.projection, oracle) {
         (DbProjectionOp::Dispatch { .. }, NodeOracleSpec::PolicyHold { prohibition: HoldBasis::PendingCoverage, .. }) =>
-            Ok(replies::dispatch_hold_explanation(language)),
+            Ok(replies::dispatch_hold_explanation(language, Tracer::from_world(model).partial_cutoff_clock())),
         (DbProjectionOp::Rollup { .. }, NodeOracleSpec::PolicyHold { prohibition: HoldBasis::StorageConstraint { .. }, .. }) => {
             let route = domains::rollup::names(model).slow;
             Ok(say!(language;
