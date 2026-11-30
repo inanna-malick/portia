@@ -35,7 +35,7 @@ pub(super) fn node(
     let (request,reply,oracle)=match beat{
         StoryBeat::Opening=>(format!("For {customer} {name}, show the cached seat count, the number of unrevoked seats and the legacy callback address before migration."),
            "Count the live assignments independently of the cached value.".into(),
-           read(format!("SELECT t.{cache},COUNT(s.{sid}),t.{legacy} FROM {t} t LEFT JOIN {s} s ON t.{id}=s.{id} AND s.{revoked} IS NULL WHERE t.{label}='{name}' GROUP BY t.{id},t.{cache},t.{legacy};"),&[t,s])),
+           read(format!("SELECT {t}.{cache},COUNT({s}.{sid}),{t}.{legacy} FROM {t} LEFT JOIN {s} ON {t}.{id}={s}.{id} AND {s}.{revoked} IS NULL WHERE {t}.{label}='{name}' GROUP BY {t}.{id},{t}.{cache},{t}.{legacy};"),&[t,s])),
         StoryBeat::Complication=>{
             turn.before_turn_sql=vec![format!("UPDATE {t} SET {legacy}=NULL WHERE {id}={k};"),format!("UPDATE {h} SET {on}=1,{fail}=19 WHERE {hid}={k};")];
             let note=format!("The {stage} destination is healthy. Pause only the failing {prod} {endpoint} and show the status of both destinations.");
@@ -51,8 +51,8 @@ pub(super) fn node(
             let reply="Keep paid and zero-balance bills out of the blocker list. Preserve the healthy destination.".into();
             if open {(request,reply,read(debts,&[t,i]))}
             else{
-                let write=format!("UPDATE {t} SET {arch}='2026-11-02' WHERE {label}='{name}' AND {arch} IS NULL AND NOT EXISTS (SELECT 1 FROM {i} WHERE {id}=({subject}) AND {debt}) AND NOT EXISTS (SELECT 1 FROM {h} WHERE {own} AND {env}='{prod}' AND {on}=1);");
-                let probe=format!("SELECT t.{label},t.{arch},(SELECT COUNT(*) FROM {i} WHERE {own} AND {debt}) AS unpaid,(SELECT {on} FROM {h} WHERE {own} AND {env}='{prod}') AS production_enabled FROM {t} t WHERE t.{label}='{name}';");
+                let write=format!("UPDATE {t} SET {arch}='2026-11-02' WHERE {label}='{name}' AND {arch} IS NULL AND NOT EXISTS (SELECT 1 FROM {i} WHERE {i}.{id}={t}.{id} AND {debt}) AND NOT EXISTS (SELECT 1 FROM {h} WHERE {h}.{id}={t}.{id} AND {env}='{prod}' AND {on}=1);");
+                let probe=format!("SELECT {t}.{label},{t}.{arch},COUNT({i}.{iid}),{h}.{on} FROM {t} JOIN {h} ON {h}.{id}={t}.{id} LEFT JOIN {i} ON {i}.{id}={t}.{id} AND {i}.{amount}>0 AND {i}.{paid} IS NULL WHERE {t}.{label}='{name}' AND {h}.{env}='{prod}' GROUP BY {t}.{id},{t}.{label},{t}.{arch},{h}.{on};");
                 (request,reply,NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([t,i,h],[]),causal_probe_sql:probe,initial_write_sql:write.clone(),committed_sql:write,
                   verify_read_sql:format!("SELECT {label},{arch} FROM {t} WHERE {label}='{name}';"),requires_clarification_ask:false})
             }

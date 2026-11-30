@@ -108,6 +108,8 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     let n = b.rows;
     let focal = b.focal;
     let price = b.original;
+    let original_tier_credit = 10 + w.seed % 10;
+    let alternate_tier_credit = 3 + (w.seed / 2) % 5;
     let (old_tier, new_tier) = match w.partition {
         WorldPartition::CalibrationTrain => ("Depot pickup", "Long haul"),
         WorldPartition::HeldOutEval => ("Reserved compute", "Burst compute"),
@@ -127,7 +129,7 @@ INSERT INTO {h} SELECT {k}-x,{k}+(x%2),'2026-01-01',NULL FROM seq;
 {retained}
 INSERT INTO {h} VALUES({k},{k}+1,'2026-11-04',NULL),({k}+1,{k}+1,'2026-11-04',NULL);
 INSERT INTO {r} VALUES ({k},'2026-01-01','2026-01-01',{price}),({k}+1,'2026-01-01','2026-01-01',{price}),
- ({k},'2026-10-30','2026-11-02',{price}-17),({k}+1,'2026-10-30','2026-11-02',{price}-6),
+ ({k},'2026-10-30','2026-11-02',{price}-{original_tier_credit}),({k}+1,'2026-10-30','2026-11-02',{price}-{alternate_tier_credit}),
  ({k},'2026-11-08','2026-11-02',{price}-22),({k},'2026-10-30','2026-11-09',{price}-13);
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+1,'2026-10-29','2026-10-30',1,{price} FROM seq;

@@ -20,17 +20,19 @@ pub(super) fn node(
     let synthetic = b.test;
     let group = b.category;
     let noun = b.noun;
-    let filter=format!("z.{stamp}>='2026-10-01T07:00:00Z' AND z.{stamp}<'2026-11-01T07:00:00Z' AND z.{qa}=0 AND z.{voided} IS NULL AND (z.{status} IS NULL OR z.{status}<>'{cancel}') AND EXISTS (SELECT 1 FROM {a} a WHERE a.{iid}=z.{iid} AND a.{outcome}='{good}')");
-    let base = format!("FROM {i} z JOIN {g} g ON g.{gid}=z.{gid} WHERE {filter}");
+    let filter = format!("({i}.{stamp}>='2026-10-01T07:00:00Z' AND {i}.{stamp}<'2026-11-01T07:00:00Z') AND {i}.{qa}=0 AND {i}.{voided} IS NULL AND COALESCE({i}.{status},'')<>'{cancel}' AND EXISTS (SELECT 1 FROM {a} WHERE {a}.{iid}={i}.{iid} AND {a}.{outcome}='{good}')");
     let avg = format!(
-        "SELECT g.{label},AVG(z.{mins}) {base} GROUP BY g.{gid},g.{label} ORDER BY g.{label};"
+        "SELECT {g}.{label},AVG({i}.{mins}) FROM {i} JOIN {g} ON {g}.{gid}={i}.{gid} WHERE {filter} GROUP BY {g}.{gid},{g}.{label} ORDER BY {g}.{label};"
     );
-    let winner = format!(
-        "SELECT g.{gid} {base} GROUP BY g.{gid} ORDER BY AVG(z.{mins}) DESC,g.{gid} LIMIT 1"
-    );
-    let scoped=format!("FROM {i} z JOIN {s} s ON s.{sid}=z.{sid} WHERE {filter} AND s.{origin}='{synthetic}' AND z.{gid}=({winner})");
-    let incidents = format!("SELECT z.{iid},z.{mins},s.{origin} {scoped} ORDER BY z.{iid};");
+    // Both follow-ups refer to the cohort named by the preceding report. Preserve that
+    // identity during remediation; a fresh ranking after the change can pick another cohort.
+    let winner = &b.slow;
+    let claimed = format!("{i}.{gid}=(SELECT {gid} FROM {g} WHERE {label}='{winner}')");
+    let incidents = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin} FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} ORDER BY {i}.{iid};");
     let mut turn = CausalTurn::new(ArcTemplate::RollupCleanup, beat, ResolutionLocus::DbSettled);
+    if beat == StoryBeat::Complication {
+        turn.evidence_sql.push(avg.clone());
+    }
     turn.mutants = vec![
         mutant(
             PredicateBoundary::JoinFanout,
@@ -59,7 +61,7 @@ pub(super) fn node(
         StoryBeat::Complication=>(format!("For the {group} with the highest mean in that report, list the still-included test-source deliveries, their latency in minutes and their source."),
             "Keep the same reporting window and eligibility rules.".to_owned(),read(incidents,&[g,i,a,s])),
         StoryBeat::Resolution=>{
-            let write=format!("UPDATE {i} SET {qa}=1 WHERE {iid} IN (SELECT z.{iid} {scoped});");
+            let write=format!("UPDATE {i} SET {qa}=1 WHERE {claimed} AND {sid}=(SELECT {sid} FROM {s} WHERE {origin}='{synthetic}') AND {filter};");
             let policy=PreWriteTables::new([i,s], [g,a]);
             (format!("Flag just those test-source deliveries from the slowest {group}, then give me the corrected October mean latency by {group}."),
             "Change only the test flag on the identified deliveries and rerun the original report.".into(),

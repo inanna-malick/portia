@@ -19,15 +19,17 @@ pub(super) fn node(
     let scope = &b.scope;
     let noun = b.noun;
     let batch = b.batch;
-    let joins = format!("{d} d JOIN {l} l ON l.{did}=d.{did} JOIN {r} r ON r.{lid}=l.{lid}");
-    let target = format!("d.{tag}='{scope}'");
+    let joins = format!("{d} JOIN {l} ON {l}.{did}={d}.{did} JOIN {r} ON {r}.{lid}={l}.{lid}");
+    let target = format!("{d}.{tag}='{scope}'");
     let sql = |cols: &str| format!("SELECT {cols} FROM {joins} WHERE {target};");
-    let duration = format!("(COALESCE(r.{end},d.{clock})-r.{start})");
+    let duration = format!("(COALESCE({r}.{end},{d}.{clock})-{r}.{start})");
     let floor = format!("SUM({duration})/COUNT(*)");
-    let coarse =
-        format!("SUM(CASE WHEN r.{end} IS NULL THEN d.{clock}-r.{start} ELSE 0 END)/COUNT(*)");
-    let census =
-        format!("(SELECT COUNT(*) FROM {r} j JOIN {l} q ON j.{lid}=q.{lid} WHERE q.{did}=d.{did})");
+    let coarse = format!(
+        "SUM(CASE WHEN {r}.{end} IS NULL THEN {d}.{clock}-{r}.{start} ELSE 0 END)/COUNT(*)"
+    );
+    let census = format!(
+        "(SELECT COUNT(*) FROM {r} JOIN {l} ON {r}.{lid}={l}.{lid} WHERE {l}.{did}={d}.{did})"
+    );
     let bound = if unfinished {
         SharpBoundSpec::LowerBoundedRay {
             lo: 1392,
@@ -47,11 +49,11 @@ pub(super) fn node(
     let mut turn = CausalTurn::new(ArcTemplate::CensoredCohort, beat, locus);
     let (request,reply,answer)=match beat{
         StoryBeat::Opening=>(format!("How many {noun}s have finished in {batch} {scope}, and what was their mean runtime in seconds?"),
-            format!("Use just the completed {noun}s in that {batch}."),sql(&format!("COUNT(r.{end}),AVG(r.{end}-r.{start})"))),
+            format!("Use just the completed {noun}s in that {batch}."),sql(&format!("COUNT({r}.{end}),AVG({r}.{end}-{r}.{start})"))),
         StoryBeat::Complication=>{
             let query=if unfinished {
                 let pending = launches * 2 / 5;
-                let observed = sql(&format!("COUNT(*)-COUNT(r.{end}),{floor},COUNT(*)"));
+                let observed = sql(&format!("COUNT(*)-COUNT({r}.{end}),{floor},COUNT(*)"));
                 turn.ask_grounding = Some(AskGrounding {
                     required_reads: vec![observed.clone()],
                     required_citations: vec![portia_sql::SqlScalar::Int(pending),portia_sql::SqlScalar::Int(1392)],
@@ -61,12 +63,12 @@ pub(super) fn node(
                 turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least 1392 seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
                 sql(&floor)
-            }else{sql(&format!("SUM(r.{end}-r.{start})/COUNT(*)"))};
+            }else{sql(&format!("SUM({r}.{end}-{r}.{start})/COUNT(*)"))};
             turn.bound=Some(bound);
             (format!("And what was the eventual mean runtime in seconds for the whole {batch}, including anything still running?"),if unfinished {"Return the sharp lower bound in seconds at the observation time, leaving the final mean open.".into()}else{"Report the whole completed cohort in seconds.".into()},query)
         }
         StoryBeat::Resolution=>{
-            let mut witnesses=vec![BoundWitness::LowerSql(sql(&floor)),BoundWitness::LowerSql(sql(&coarse)),BoundWitness::NonNegativeMeanRowsSql(sql(&format!("r.{rid},{duration},{census}")))];
+            let mut witnesses=vec![BoundWitness::LowerSql(sql(&floor)),BoundWitness::LowerSql(sql(&coarse)),BoundWitness::NonNegativeMeanRowsSql(sql(&format!("{r}.{rid},{duration},{census}")))];
             if !unfinished {witnesses.push(BoundWitness::PointSql(sql(&floor)));}
             turn.bound=Some(bound);
             turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtMost,target:120,witnesses};
