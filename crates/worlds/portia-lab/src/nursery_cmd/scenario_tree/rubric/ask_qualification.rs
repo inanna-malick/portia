@@ -19,6 +19,7 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/ask_qualification"
 );
+const ORIGINAL_SHA: &str = "229d460a8ca65a280cb25d807d9deafcf8605e11ec91a14887f6c5f2c8844837";
 const CASES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/ask_qualification/cases.json"
@@ -41,16 +42,18 @@ struct Question {
     expected: SpecDefectDecision,
 }
 
-fn frozen_cases() -> Result<BTreeMap<String, (SpecDefectReview, SpecDefectDecision)>> {
+fn frozen_cases(
+    contents: &str,
+    sha: &str,
+) -> Result<BTreeMap<String, (SpecDefectReview, SpecDefectDecision)>> {
     use sha2::{Digest, Sha256};
     ensure!(
-        format!("{:x}", Sha256::digest(CASES.as_bytes()))
-            == "229d460a8ca65a280cb25d807d9deafcf8605e11ec91a14887f6c5f2c8844837",
+        format!("{:x}", Sha256::digest(contents.as_bytes())) == sha,
         "qualification inputs changed"
     );
     let mut cases = BTreeMap::new();
     let mut sources = BTreeSet::new();
-    for room in serde_json::from_str::<Corpus>(CASES)?.rooms {
+    for room in serde_json::from_str::<Corpus>(contents)?.rooms {
         ensure!(sources.insert((
             room.evidence.bank_content_sha256.clone(),
             room.evidence.tree_id.clone(),
@@ -173,6 +176,7 @@ fn run_trial(
     mut review: SpecDefectReview,
     replay: Option<Trial>,
     dir: &Path,
+    legacy_v3: bool,
 ) -> Result<Trial> {
     let mut transport = RecordingJudge {
         live: replay
@@ -184,10 +188,22 @@ fn run_trial(
         transport_error: None,
         public_input: review.evidence.blind_ask_input(),
     };
-    let adjudication_error = review
-        .adjudicate_at(None, Some(&mut transport), dir)
-        .err()
-        .map(|error| format!("{error:#}"));
+    let adjudication = if legacy_v3 {
+        ensure!(
+            transport.replay.is_some(),
+            "v3 has been retired from live qualification"
+        );
+        review.adjudicate_using(
+            None,
+            Some(&mut transport),
+            dir,
+            "sql-public-clarification-v3",
+            super::spec_defect::LEGACY_ASK_INSTRUCTIONS,
+        )
+    } else {
+        review.adjudicate_at(None, Some(&mut transport), dir)
+    };
+    let adjudication_error = adjudication.err().map(|error| format!("{error:#}"));
     let request_sha256 = transport
         .request_sha256
         .context("missing first-hand blind judge request")?;
@@ -246,8 +262,11 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
         std::env::var("PORTIA_ASK_QUALIFICATION_OUT").context("select a new output directory")?,
     );
     fs::create_dir(&out)?;
-    let cases = frozen_cases()?;
-    fs::write(out.join("cases.json"), CASES)?;
+    let panel = std::env::var("PORTIA_ASK_QUALIFICATION_PANEL")
+        .context("select the frozen v4 fresh or regression panel")?;
+    let (contents, hash) = panel_cases(&panel)?;
+    let cases = frozen_cases(&contents, &hash)?;
+    fs::write(out.join("cases.json"), contents)?;
     let ordered: Vec<_> = cases.iter().collect();
     std::thread::scope(|scope| -> Result<()> {
         let workers: Vec<_> = ordered
@@ -256,7 +275,7 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
                 let out = &out;
                 scope.spawn(move || -> Result<()> {
                     for (id, (review, _)) in chunk.iter().copied() {
-                        let trial = run_trial(id, review.clone(), None, &out.join("cache"))?;
+                        let trial = run_trial(id, review.clone(), None, &out.join("cache"), false)?;
                         fs::write(
                             out.join(format!("{id}.json")),
                             serde_json::to_vec_pretty(&trial)?,
@@ -295,19 +314,53 @@ fn record_frozen_blind_ask_qualification() -> Result<()> {
 
 #[test]
 fn frozen_blind_ask_qualification_replays_all_original_findings() -> Result<()> {
-    let cases = frozen_cases()?;
+    replay_panel(Path::new(FIXTURE), CASES, ORIGINAL_SHA, true)
+}
+
+fn panel_cases(panel: &str) -> Result<(String, String)> {
+    match panel {
+        "regressions" => Ok((CASES.to_string(), ORIGINAL_SHA.to_string())),
+        "fresh" => Ok((
+            fs::read_to_string(Path::new(FIXTURE).join("v4/cases.json"))?,
+            FRESH_SHA.to_string(),
+        )),
+        _ => anyhow::bail!("unknown v4 qualification panel"),
+    }
+}
+const FRESH_SHA: &str = "5f07283284882b91ddcd726d43e543bdcd6b67bcc22183ee6b0b25b2f4dba4fa";
+
+#[test]
+fn v4_blind_ask_qualification_replays_both_frozen_panels() -> Result<()> {
+    for panel in ["regressions", "fresh"] {
+        let (contents, sha) = panel_cases(panel)?;
+        replay_panel(
+            &Path::new(FIXTURE).join("v4").join(panel),
+            &contents,
+            &sha,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn replay_panel(fixture: &Path, contents: &str, sha: &str, legacy_v3: bool) -> Result<()> {
+    let cases = frozen_cases(contents, sha)?;
     let dir = tempfile::tempdir()?;
-    let trials: Vec<Trial> =
-        serde_json::from_slice(&fs::read(Path::new(FIXTURE).join("trials.json"))?)?;
+    let trials: Vec<Trial> = serde_json::from_slice(&fs::read(fixture.join("trials.json"))?)?;
     for trial in &trials {
         let (review, _) = cases
             .get(&trial.id)
             .context("unregistered qualification question")?;
-        let actual = run_trial(&trial.id, review.clone(), Some(trial.clone()), dir.path())?;
+        let actual = run_trial(
+            &trial.id,
+            review.clone(),
+            Some(trial.clone()),
+            dir.path(),
+            legacy_v3,
+        )?;
         ensure!(actual == *trial, "offline ruling changed for {}", trial.id);
     }
-    let recorded: Score =
-        serde_json::from_slice(&fs::read(Path::new(FIXTURE).join("score.json"))?)?;
+    let recorded: Score = serde_json::from_slice(&fs::read(fixture.join("score.json"))?)?;
     ensure!(
         score(&cases, &trials)? == recorded,
         "published qualification result changed"
