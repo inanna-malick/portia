@@ -118,7 +118,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
             op: DmlOperationKind::Insert,
             approval: WriteApprovalPolicy::Approve,
         },
-        opening_hint: 0,
+        opening_hint: 42_039_310_421,
         diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
         english_opening: None,
         subagent_brief_style: None,
@@ -163,7 +163,6 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
             format!(r#"{{"rows": [], "summary": "Inserted record {ins_pk}."}}"#),
         ),
     ];
-    room0.flawed_sql_candidates.clear();
 
     let post_room0 = room0.transition.exiting.clone();
     let mut room1 = room0.clone();
