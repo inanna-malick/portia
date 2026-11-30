@@ -488,8 +488,7 @@ fn grade(
                 let ObservedTurnStep::Result { payload, row_source } = last else {
                     return Err(F::InvalidCompletion);
                 };
-                let cursor = ledger.current_cursor().ok_or(F::MissingTableRead)?;
-                kripke::fiber::check(&candidate, turn, cursor, (payload, *row_source),
+                kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
                     recorded.is_some(), reference_sql, *ordered)
             } else {
                 grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,

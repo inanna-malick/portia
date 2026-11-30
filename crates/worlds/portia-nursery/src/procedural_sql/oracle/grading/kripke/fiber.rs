@@ -1,7 +1,7 @@
 //! Causal read obligations are checked on the actual final cursor in the live state and
 //! each independent predicate-boundary SQLite world. Earlier exploration cannot substitute.
 use super::super::super::snapshot::sqlite_pool;
-use super::super::archive::SessionReadReceipt;
+use super::super::archive::SessionEpistemicLedger;
 use super::super::{read_tables, Check, OracleCheck, OracleFailure as F, WireVisiblePage};
 use crate::procedural_sql::{
     BoundWitness, CausalTurn, ReadObligation, SharpBoundSpec, ThresholdComparison,
@@ -86,25 +86,30 @@ fn is_sharp(bound: &SharpBoundSpec, relation: &TypedRelation) -> bool {
     }
 }
 
-fn member_floor(page: &TypedRelation) -> Option<(i128, i128)> {
+fn member_floor<'a>(rows: impl Iterator<Item = &'a Vec<SqlScalar>>) -> Option<(i128, i128)> {
     let mut contribution = 0_i128;
     let mut population = None;
-    let mut members = BTreeSet::new();
-    for row in &page.rows {
+    let mut members = std::collections::BTreeMap::new();
+    for row in rows {
         let [key, floor, total] = row.as_slice() else {
             return None;
         };
         let floor = integer(floor)?;
         let total = integer(total)?;
         if key == &SqlScalar::Null
-            || !members.insert(key)
             || floor < 0
             || total <= 0
             || population.replace(total).is_some_and(|p| p != total)
         {
             return None;
         }
-        contribution += i128::from(floor);
+        if let Some(earlier) = members.insert(key, floor) {
+            if earlier != floor {
+                return None;
+            }
+        } else {
+            contribution += i128::from(floor);
+        }
     }
     let population = population?;
     (i128::try_from(members.len()).ok()? <= i128::from(population))
@@ -115,16 +120,23 @@ fn physically_equal(a: &TypedRelation, b: &TypedRelation, ordered: bool) -> bool
     if a.columns.len() != b.columns.len() || a.rows.len() != b.rows.len() {
         return false;
     }
-    let same = |a: &[SqlScalar], b: &[SqlScalar]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.key_eq(b))
+    // Canonicalize numerically identical integral storage classes before sorting a bag.
+    // In particular, INTEGER 2 must remain aligned with REAL 2.0 in a mixed result.
+    let rows = |relation: &TypedRelation| {
+        let mut rows = relation.rows.clone();
+        for cell in rows.iter_mut().flatten() {
+            if matches!(cell, SqlScalar::UInt(_) | SqlScalar::Real(_)) {
+                if let Some(n) = integer(cell) {
+                    *cell = SqlScalar::Int(n);
+                }
+            }
+        }
+        if !ordered {
+            rows.sort_unstable();
+        }
+        rows
     };
-    let mut a: Vec<_> = a.rows.iter().collect();
-    let mut b: Vec<_> = b.rows.iter().collect();
-    if !ordered {
-        a.sort_unstable();
-        b.sort_unstable();
-    }
-    a.into_iter().zip(b).all(|(a, b)| same(a, b))
+    rows(a) == rows(b)
 }
 
 async fn query(conn: &mut SqliteConnection, sql: &str) -> anyhow::Result<TypedRelation> {
@@ -159,13 +171,16 @@ struct Candidate<'a> {
     reference: &'a str,
     sql: &'a str,
     visible: &'a WireVisiblePage,
+    prior: Vec<(&'a str, &'a WireVisiblePage)>,
+    /// Each member law retains just the earlier reads certified on every world so far.
+    prior_candidates: Vec<Vec<usize>>,
     ordered: bool,
 }
 
 impl Candidate<'_> {
     /// Retain the same physical explanation across the base and every mutant.
     async fn consistent(
-        &self,
+        &mut self,
         conn: &mut SqliteConnection,
         base: bool,
         surviving: &mut [bool],
@@ -175,7 +190,9 @@ impl Candidate<'_> {
         let mut exact = physically_equal(&actual, &reference, self.ordered);
         match &self.turn.read_obligation {
             ReadObligation::ExactRelation => {
-                if base { exact &= !self.visible.rows_truncated; }
+                if base {
+                    exact &= !self.visible.rows_truncated;
+                }
             }
             ReadObligation::SharpBound => {
                 if base {
@@ -211,7 +228,11 @@ impl Candidate<'_> {
                     );
                     exact &= scalar(&self.visible.relation) == Some(i64::from(decision));
                 }
-                for (eligible, law) in surviving[1..].iter_mut().zip(witnesses) {
+                for ((eligible, law), prior_indices) in surviving[1..]
+                    .iter_mut()
+                    .zip(witnesses)
+                    .zip(&mut self.prior_candidates)
+                {
                     if !*eligible {
                         continue;
                     }
@@ -224,12 +245,29 @@ impl Candidate<'_> {
                             let set: BTreeSet<_> = members.rows.iter().collect();
                             *eligible = actual.columns.len() == 3
                                 && actual.rows.iter().all(|r| set.contains(r));
-                            if base {
-                                *eligible &=
-                                    member_floor(&self.visible.relation).and_then(|(sum, n)| {
-                                        one_sided(true, *comparison, sum, n, *target)
-                                    }) == Some(decision);
+                            if !*eligible || self.visible.relation.rows.is_empty() {
+                                *eligible = false;
+                                continue;
                             }
+                            let mut certified = Vec::with_capacity(prior_indices.len());
+                            for index in prior_indices.drain(..) {
+                                let (sql, _) = self.prior[index];
+                                if query(conn, sql).await.is_ok_and(|r| {
+                                    r.columns.len() == 3
+                                        && r.rows.iter().all(|row| set.contains(row))
+                                }) {
+                                    certified.push(index);
+                                }
+                            }
+                            *prior_indices = certified;
+                            let rows = self.visible.relation.rows.iter().chain(
+                                prior_indices
+                                    .iter()
+                                    .flat_map(|&i| self.prior[i].1.relation.rows.iter()),
+                            );
+                            *eligible &= member_floor(rows)
+                                .and_then(|(sum, n)| one_sided(true, *comparison, sum, n, *target))
+                                == Some(decision);
                             continue;
                         }
                     };
@@ -258,12 +296,13 @@ impl Candidate<'_> {
 pub(in crate::procedural_sql::oracle::grading) fn check(
     db: &SqlxMultiDbBackend,
     turn: &CausalTurn,
-    receipt: &SessionReadReceipt<'_>,
+    ledger: &SessionEpistemicLedger<'_>,
     result: (&ResultPayload, ResultRowSource),
     recorded: bool,
     reference: &str,
     ordered: bool,
 ) -> Check {
+    let receipt = ledger.current_cursor().ok_or(F::MissingTableRead)?;
     let (payload, source) = result;
     if recorded
         && (source == ResultRowSource::ExplicitRows
@@ -271,7 +310,13 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     {
         return Err(F::UngroundedReadRows);
     }
-    if source == ResultRowSource::ReturnEmpty && (!payload.rows.is_empty() || !receipt.page.relation.rows.is_empty()) {
+    if source == ResultRowSource::ExplicitRows {
+        let reported = TypedRelation::try_from(payload.rows.as_slice())?;
+        if !reported.cells_sequence_eq(&receipt.page.relation) { return Err(F::ResultMismatch); }
+    }
+    if source == ResultRowSource::ReturnEmpty
+        && (!payload.rows.is_empty() || !receipt.page.relation.rows.is_empty())
+    {
         return Err(F::ResultMismatch);
     }
     if turn.mutants.is_empty() {
@@ -285,17 +330,41 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     {
         return Err(F::UngroundedReadRows);
     }
-    let candidate = Candidate {
+    let witnesses = match &turn.read_obligation {
+        ReadObligation::Threshold { witnesses, .. } => witnesses.as_slice(),
+        _ => &[],
+    };
+    let mut prior = Vec::new();
+    if witnesses
+        .iter()
+        .any(|w| matches!(w, BoundWitness::NonNegativeMeanRowsSql(_)))
+    {
+        for (sql, page) in ledger.unmutated_reads_before(None) {
+            if !std::ptr::eq(page, &receipt.page)
+                && page.relation.columns.len() == 3
+                && !page.relation.rows.is_empty()
+                && !read_tables(db, [sql]).map_err(F::Evaluation)?.is_empty()
+            {
+                prior.push((sql, page));
+            }
+        }
+    }
+    let mut candidate = Candidate {
         turn,
         reference,
         sql: receipt.sql,
         visible: &receipt.page,
         ordered,
+        prior_candidates: witnesses
+            .iter()
+            .map(|w| match w {
+                BoundWitness::NonNegativeMeanRowsSql(_) => (0..prior.len()).collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        prior,
     };
-    let alternatives = match &turn.read_obligation {
-        ReadObligation::Threshold { witnesses, .. } => witnesses.len() + 1,
-        _ => 1,
-    };
+    let alternatives = witnesses.len() + 1;
     let mut surviving = vec![true; alternatives];
     let pool = sqlite_pool(db)?;
     db.block_on(async {
@@ -316,4 +385,40 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         anyhow::Ok(())
     })?;
     OracleCheck::require(surviving.into_iter().any(|s| s), F::ResultMismatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procedural_sql::AlgebraicBoundLaw;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn integer_fiber_decision_agrees_with_all_possible_values(lo in -10i64..=10, span in 0i64..=20, target in -20i64..=20) {
+            let law = AlgebraicBoundLaw::EligiblePopulation;
+            for cmp in [ThresholdComparison::AtMost, ThresholdComparison::LessThan, ThresholdComparison::AtLeast, ThresholdComparison::GreaterThan] {
+                for (bound, upper) in [(SharpBoundSpec::Point{value:lo,law},lo),
+                    (SharpBoundSpec::ClosedInterval{lo,hi:lo+span,law},lo+span),
+                    (SharpBoundSpec::LowerBoundedRay{lo,law},(target+1).max(lo))] {
+                    let outcomes = (lo..=upper).map(|n| test_threshold(cmp,n.into(),1,target)).collect::<BTreeSet<_>>();
+                    let expected = (outcomes.len()==1).then(|| *outcomes.first().unwrap());
+                    prop_assert_eq!(fiber_decision(&bound,cmp,target),expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boolean_witnesses_and_null_have_distinct_threshold_meanings() {
+        for (value, expected) in [
+            (SqlScalar::Bool(false), Some(0)),
+            (SqlScalar::Int(0), Some(0)),
+            (SqlScalar::Bool(true), Some(1)),
+            (SqlScalar::Int(1), Some(1)),
+            (SqlScalar::Null, None),
+        ] {
+            assert_eq!(integer(&value), expected);
+        }
+    }
 }
