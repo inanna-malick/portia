@@ -99,6 +99,14 @@ pub struct CausalWorldState {
     pub operational_rows: NonZeroU16,
 }
 
+impl CausalWorldState {
+    /// Neutralize the nominated database intervention while preserving every shared physical coordinate.
+    pub const fn calibration_baseline(mut self) -> Self {
+        self.projection = self.projection.fold_baseline();
+        self
+    }
+}
+
 /// Serialize a physical witness after checking every SQLite foreign key.
 pub(crate) fn sqlite_image(db: &portia_sql::SqlxMultiDbBackend) -> anyhow::Result<Vec<u8>> {
     use portia_sql::LiveSqlxPool;

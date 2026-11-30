@@ -73,7 +73,7 @@ pub(super) fn turn(
             causal.before_turn_sql.push(t.sql(&format!("INSERT INTO $events VALUES ({},{n},'$carrier','{arrived}',240,410);",u32::from(n)+1)));
             causal.before_turn_sql.push(t.sql(&format!("UPDATE $frontiers SET $through_min=360 WHERE {horizon};")));
             let request = if late_empty { format!("We held the rest of the Hub {site} handoff. The carrier's closing batch has now landed. How many distinct runs from shift 7 need a missed-dispatch follow-up?") }
-                else if observed { format!("Route that Hub {site} miss to the follow-up desk. With the closing batch now posted, how many distinct runs from shift 7 need a callback?") }
+                else if observed { format!("Our earlier check found a missed departure at Hub {site}. With the closing batch now posted, how many distinct runs from shift 7 need a callback?") }
                 else { format!("We signed off Hub {site} as clear. Recheck the closing batch: how many distinct runs from shift 7 need a missed-dispatch follow-up?") };
             (request,t.read(&format!("SELECT COUNT(DISTINCT $runs.$run) AS callbacks FROM $events JOIN $runs ON $events.$run=$runs.$run WHERE {filter};"),&["events","runs"]))
         }

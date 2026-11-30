@@ -537,7 +537,7 @@ mod tests {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
         let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
         let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-        let clarifier = RoomClarification::new(&tree.world, greeting, driver.backend(), &[]).unwrap();
+        let clarifier = RoomClarification::new(&tree, greeting, driver.backend(), &[]).unwrap();
         let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload);
         assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
         assert!(reply.resume().is_none());

@@ -2,7 +2,7 @@
 use super::*;
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_three_act_eval_portfolio, calibration_corpus, BranchTreeConfig, ScenarioBranchTree,
+    build_three_act_eval_portfolio, calibration_corpus, BranchTreeConfig, InteractionChannel, ScenarioBranchTree,
 };
 use portia_sql::session::LiveSqlSessionDriver;
 use std::collections::BTreeSet;
@@ -137,6 +137,9 @@ fn procedural_nursery_self_check_grades_complete_arcs_and_replays_the_requested_
     })
     .expect("procedural nursery --self-check");
 
+    let markdown = report.render_markdown_appendix();
+    assert!(markdown.contains("# SQL nursery reference replay") && !markdown.contains("Model Checkpoint"));
+    assert!(markdown.contains("Maximum children per parent in source bank** | `1`"));
     assert_eq!(report.total_episodes, 4);
     assert_eq!(report.overall.nodes, 12);
     for episode in &report.episodes {
@@ -328,10 +331,48 @@ fn standard_and_development_worlds_are_disjoint_across_release_seeds() {
         let standard = build_three_act_eval_portfolio(seed, None);
         let development = build_development_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed);
         assert_eq!((standard.len(), development.len()), (72, 4));
+        let at_depth: Vec<BTreeSet<_>> = (0..3).map(|depth| standard.iter()
+            .map(|tree| tree.nodes[depth].difficulty_tier(&tree.world)).collect()).collect();
+        assert!(at_depth.iter().all(|tiers| tiers.len() > 1));
+        let all_tiers: BTreeSet<_> = at_depth.into_iter().flatten().collect();
+        assert_eq!(all_tiers.len(), 4);
         for tree in standard.iter().chain(&development) {
             assert!(all_seeds.insert(tree.world.operational().unwrap().seed));
             assert_eq!(tree.nodes.len(), 3);
             assert_eq!(tree.lineage_to(2).unwrap().len(), 3);
         }
+    }
+}
+
+#[test]
+fn rolling_canaries_keep_whole_families_and_unique_coordinates_even_on_the_same_seed() {
+    use crate::nursery_cmd::scenario_tree::CanaryBankSliceSpec;
+    let build = |seed, source| build_eval_scenario_bank(Some(NurseryActFilter::Early), None,
+        1, None, seed, 1, 3, 3, true, None, 1, source).unwrap();
+    let source = build(712, None);
+    for seed in [712, 831] {
+        let rolled = build(seed, Some(CanaryBankSliceSpec {
+            canary_bank: &source, canary_trees: 4, canary_offset: 1,
+        }));
+        assert_eq!(rolled.trees.len(), source.trees.len());
+        let mut families = std::collections::BTreeMap::new();
+        let mut seeds = BTreeSet::new();
+        let mut episodes = BTreeSet::new();
+        let mut carried = 0;
+        for tree in &rolled.trees {
+            let world = tree.world.operational().unwrap();
+            assert!(seeds.insert(world.seed) && episodes.insert(tree.episode_index));
+            *families.entry(world.story_arc()).or_insert(0) += 1;
+            assert_eq!(tree.nodes.len(), 3);
+            if tree.tree_id.contains("_canary_") {
+                let original = source.trees.iter().find(|t| t.world.seed() == world.seed).unwrap();
+                assert_eq!(original.nodes, tree.nodes);
+                assert_eq!(original.world, tree.world);
+                carried += 1;
+            }
+        }
+        assert_eq!(carried, 4);
+        assert!(families.len() == 6 && families.values().all(|n| *n == 3));
+        rolled.content_identity().expect("a rolled release is reproducible and independently scorable");
     }
 }
