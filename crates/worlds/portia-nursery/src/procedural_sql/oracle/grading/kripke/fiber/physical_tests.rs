@@ -423,3 +423,24 @@ fn empty_receipts_have_zero_received_units_under_sku_diversion() {
     assert!(!super::equivalent_empty_receipt_totals(billing_opening, &empty, &zero));
     assert!(!super::physically_equal(&empty, &zero, false));
 }
+
+#[test]
+fn retained_assignment_accepts_total_credit_and_missing_assignment_requires_each_tier() {
+    for retained_history in [true, false] {
+        let tree = tree(DbProjectionOp::Billing { retained_history });
+        let reference = reference(&tree, 2);
+        let total = format!("WITH credits(tier, amount) AS ({reference}) SELECT SUM(amount) FROM credits");
+        expect(&tree, 2, false, &[reference], true);
+        expect(&tree, 2, false, &[&total], retained_history);
+
+        let db = open_node_pre_state_backend(&tree.world, &tree.nodes[2]).unwrap();
+        let base = query_sqlite_relation(&db, &total).unwrap().rows;
+        let [portia_sql::SqlScalar::Int(amount)] = base[0].as_slice() else {
+            panic!("expected scalar credit")
+        };
+        let constant = format!("WITH credits(tier, amount) AS ({reference}) SELECT {amount} FROM credits LIMIT 1");
+        expect(&tree, 2, false, &[&constant], false);
+        let late_rates = total.replace("2026-11-02", "2026-11-03");
+        expect(&tree, 2, false, &[&late_rates], false);
+    }
+}

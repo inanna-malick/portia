@@ -321,6 +321,39 @@ pub struct CausalTurn {
 }
 
 impl CausalTurn {
+    fn story_projection(
+        &self,
+        world: &crate::procedural_sql::ProceduralSqlWorld,
+    ) -> Option<crate::procedural_sql::DbProjectionOp> {
+        use crate::procedural_sql::OperationalWorldPurpose;
+        let world = world.operational()?;
+        (self.calibration_exercise.is_none()
+            && matches!(world.purpose, OperationalWorldPurpose::Standard | OperationalWorldPurpose::Development | OperationalWorldPurpose::Calibration)
+            && world.state.projection.arc() == self.arc)
+            .then_some(world.state.projection)
+    }
+
+    /// The retained assignment settles the total credit. The signed relation also
+    /// identifies the tier, which only the missing-history question requests per row.
+    pub(crate) fn read_reference_for_cursor<'a>(
+        &self,
+        world: &crate::procedural_sql::ProceduralSqlWorld,
+        column_count: Option<usize>,
+        reference: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        use crate::procedural_sql::DbProjectionOp;
+        if column_count == Some(1)
+            && self.beat == StoryBeat::Resolution
+            && self.read_obligation == ReadObligation::ExactRelation
+            && matches!(self.story_projection(world), Some(DbProjectionOp::Billing { retained_history: true }))
+        {
+            let relation = reference.trim_end().trim_end_matches(';');
+            format!("WITH credit_by_tier(tier, cents) AS ({relation}) SELECT SUM(cents) FROM credit_by_tier").into()
+        } else {
+            reference.into()
+        }
+    }
+
     /// Early banks marked every read as ordered, including reports whose grouping
     /// keys identify rows and whose public request specifies no row sequence.
     pub(crate) fn read_rows_are_ordered(
@@ -328,15 +361,9 @@ impl CausalTurn {
         world: &crate::procedural_sql::ProceduralSqlWorld,
         declared: bool,
     ) -> bool {
-        use crate::procedural_sql::{DbProjectionOp, OperationalWorldPurpose};
-        let Some(world) = world.operational() else { return declared };
-        if self.calibration_exercise.is_some()
-            || !matches!(world.purpose, OperationalWorldPurpose::Standard | OperationalWorldPurpose::Development | OperationalWorldPurpose::Calibration)
-            || world.state.projection.arc() != self.arc
-        {
-            return declared;
-        }
-        match (world.state.projection, self.beat) {
+        use crate::procedural_sql::DbProjectionOp;
+        let Some(projection) = self.story_projection(world) else { return declared };
+        match (projection, self.beat) {
             (DbProjectionOp::Rollup { .. }, StoryBeat::Opening | StoryBeat::Complication)
             | (DbProjectionOp::CohortRollup { .. }, StoryBeat::Opening)
             | (DbProjectionOp::Billing { .. }, StoryBeat::Complication | StoryBeat::Resolution)
