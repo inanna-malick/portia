@@ -5,6 +5,8 @@
 pub mod spec_defect;
 
 #[cfg(test)]
+mod ask_qualification;
+#[cfg(test)]
 mod tests;
 
 use std::{
