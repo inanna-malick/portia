@@ -93,6 +93,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                             report, &bank,
                         )?;
                     }
+                    if let Some(path) = &spec_defects_jsonl {
+                        report.write_spec_defects_jsonl(path)?;
+                    }
                     let json = if load_bank_json.is_some() { report.to_json_pretty()? } else { raw };
                     (json, report.render_markdown_appendix())
                 }

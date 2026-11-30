@@ -734,6 +734,22 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let original = std::fs::read_to_string(&packet).unwrap();
     assert_eq!(original.lines().count(), 1);
     assert!(original.contains("Use the target metric."));
+    let saved = dir.path().join("report.json");
+    let emitted = dir.path().join("offline.jsonl");
+    let rendered = dir.path().join("rendered.md");
+    std::fs::write(&saved, report.to_json_pretty().unwrap()).unwrap();
+    {
+        use clap::Parser;
+        let cli = crate::LabCli::try_parse_from(["portia-lab", "nursery", "--from-report-json",
+            saved.to_str().unwrap(), "--spec-defects-jsonl", emitted.to_str().unwrap(),
+            "--out-md", rendered.to_str().unwrap()]).unwrap();
+        crate::execute_lab_command(cli.command).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(emitted).unwrap(), original);
+    let mut forged = report.clone();
+    forged.episodes[0].nodes[0].spec_reviews[0].evidence.operator_reply = "A substituted reply".into();
+    assert!(forged.write_spec_defects_jsonl(&packet).is_err());
+    assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
     crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &candidate_bank)
         .unwrap().write_spec_defects_jsonl(&packet).unwrap();
     assert_eq!(std::fs::read_to_string(&packet).unwrap(), original);
@@ -747,6 +763,14 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
             loaded_bank: Some(bank), self_check: true, ..Default::default()
         }).unwrap()
     };
+    let mut wrong_cursor = candidate_bank.trees[0].nodes[0].clone();
+    wrong_cursor.reference_steps[4].payload = format!("SELECT \"{pk}\" AS choice FROM \"{table}\";");
+    let failed = run(&wrong_cursor);
+    assert!(!failed.episodes[0].nodes[0].verdict.is_pass());
+    assert_eq!(failed.overall.flagged_spec_defects, 1);
+    failed.write_spec_defects_jsonl(&packet).unwrap();
+    assert_eq!(std::fs::read_to_string(&packet).unwrap().lines().count(), 1);
+
     let redundant = run(&node);
     assert!(redundant.episodes[0].nodes[0].verdict.is_cleared());
     assert_eq!(redundant.overall.flagged_spec_defects, 0);

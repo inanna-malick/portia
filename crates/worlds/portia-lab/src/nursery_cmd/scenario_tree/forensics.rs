@@ -379,7 +379,25 @@ impl super::ProceduralTreeSweepReport {
                 anyhow::ensure!(review.evidence.bank_content_sha256.as_ref() == Some(&identity.bank_content_sha256)
                     && review.evidence.tree_id == room.tree_id && review.evidence.node_id == room.node_id,
                     "spec defect does not match its room or bank");
-                let key = (&room.tree_id, room.node_id, review.ask_turn_index());
+                let index = review.ask_turn_index();
+                let ask = room.turns.get(index).context("spec finding has no recorded Ask")?;
+                anyhow::ensure!(matches!(&ask.action, portia_nursery::procedural_sql::ObservedTurnStep::Ask {
+                    question, resolution: portia_nursery::procedural_sql::AskResolution::OperatorClarified,
+                } if portia_sql::format_ask_payload_for_display(question) == review.evidence.question)
+                    && matches!(portia_sql::session::parse_sql_tool_response_wire(&ask.observation),
+                        Ok(portia_sql::session::ParsedSqlToolResponse::AskClarified { clarification })
+                        if clarification == review.evidence.operator_reply),
+                    "spec finding does not match the recorded Ask and reply");
+                anyhow::ensure!(room.user_prompt == review.evidence.user_prompt
+                    && room.inherited_history == review.evidence.prior_rooms
+                    && room.turns[..index].iter().map(super::CompactNodeTranscriptTurn::evidence)
+                        .eq(review.evidence.prefix.iter().cloned()),
+                    "spec finding does not match its visible context");
+                let mut checked = super::spec_defect::SpecDefectReview::prepare(
+                    review.evidence.clone(), review.basis.clone())?;
+                checked.adjudicate(Some(review), false)?;
+                anyhow::ensure!(&checked == review, "spec finding has an invalid decision or evidence digest");
+                let key = (&room.tree_id, room.node_id, index);
                 let packet = SpecDefectPacket {
                     bank_content_sha256: &identity.bank_content_sha256,
                     bank_partition: identity.bank_partition, seed: self.seed, model_id: &self.model_id,

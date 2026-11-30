@@ -34,6 +34,10 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             execute_sqlite_statement(&db, sql)?;
         }
         let ObservedTurnStep::Ask { question, resolution: AskResolution::OperatorClarified } = &turn.action else { continue };
+        let displayed_question = portia_sql::format_ask_payload_for_display(question);
+        if !displayed_question.chars().any(char::is_alphanumeric) {
+            continue;
+        }
         let Some(ParsedSqlToolResponse::AskClarified { clarification }) = turn.observation.as_deref()
             .map(parse_sql_tool_response_wire).transpose().map_err(anyhow::Error::msg)? else { continue; };
         ensure!(node.ask_reply.as_deref() == Some(clarification.as_str()), "settled Ask receipt contains a different operator reply");
@@ -53,7 +57,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
             canonical_spec: visible.canonical_spec.clone().unwrap_or_else(|| node.user_prompt.clone()),
             user_prompt: node.user_prompt.clone(), authored_rule: scenario.ask_grounding.as_ref().map(serde_json::to_value).transpose()?,
             ask_turn_index: index, prior_rooms: inherited.to_owned(), prefix: turns[..index].to_owned(),
-            question: portia_sql::format_ask_payload_for_display(question), operator_reply: clarification,
+            question: displayed_question, operator_reply: clarification,
         };
         let mut review = SpecDefectReview::prepare(evidence, basis)?;
         review.adjudicate(archived.iter().find(|r| r.ask_turn_index() == index), official)?;
