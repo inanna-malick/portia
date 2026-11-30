@@ -7,7 +7,10 @@ use portia_compiler::cartridge_compile::{
     compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_core::{ObservationWireChunk, RouteTag};
-use portia_nursery::{procedural_sql::tree::calibration_observation_pair, InteractionChannel};
+use portia_nursery::{
+    procedural_sql::{tree::calibration_observation_pair, ProceduralSqlWorld, ScenarioBranchTree},
+    InteractionChannel,
+};
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, num::NonZeroU16, path::Path};
@@ -67,7 +70,11 @@ fn assert_receipted_fork(tokenizer: &TokenizerHarness, fork: &Value, arms: &Valu
     assert!(target.contains(arms[0]["sql"].as_str().unwrap()));
 }
 
-fn assert_capture(checkpoint_tokenizer: &TokenizerHarness, path: &Path) {
+fn assert_capture(
+    checkpoint_tokenizer: &TokenizerHarness,
+    path: &Path,
+    trees: &[ScenarioBranchTree; 2],
+) {
     let capture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(capture["status"], "diagnostic_activations");
     let sidecar = path
@@ -129,6 +136,37 @@ fn assert_capture(checkpoint_tokenizer: &TokenizerHarness, path: &Path) {
             assert_eq!(shrunk["world_id"], *world);
             assert_eq!(shrunk["episode_indices"][arm], arms[arm]["episode_index"]);
             assert_eq!(arms[arm]["world_id"], *world);
+            let tree = trees
+                .iter()
+                .find(|t| arms[arm]["episode_index"] == t.episode_index)
+                .unwrap();
+            let original_count = tree.world.operational_physical_rows().unwrap();
+            let minimized = ProceduralSqlWorld::try_from_causal(
+                tree.world.partition(),
+                tree.world.seed(),
+                serde_json::from_value(shrunk["arms"][arm]["state"].clone()).unwrap(),
+            )
+            .unwrap();
+            let smaller_count = minimized.operational_physical_rows().unwrap();
+            assert_eq!(shrunk["original_physical_rows"][arm], original_count);
+            assert_eq!(shrunk["arms"][arm]["physical_rows"], smaller_count);
+            assert!(smaller_count < original_count);
+            let prompts: String = tree
+                .lineage_to(arms[arm]["node_id"].as_u64().unwrap() as usize)
+                .unwrap()
+                .iter()
+                .map(|node| portia_runtime::format_user_prompt_envelope(&node.user_prompt))
+                .collect();
+            for recording in [&arms[arm], &shrunk["arms"][arm]] {
+                let tape: Vec<EpisodeWireSpan> =
+                    serde_json::from_value(recording["history_spans"].clone()).unwrap();
+                let displayed: String = tape
+                    .iter()
+                    .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. }))
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(displayed, prompts);
+            }
             assert_eq!(capture["row_trajectory_ids"][row], *world);
             assert_eq!(decision["entry"], entry);
             assert_eq!(decision["trajectory_id"], pair["trajectories"][arm]);
@@ -191,8 +229,21 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         (InteractionChannel::HumanColleague, "human"),
         (InteractionChannel::SubagentIpc, "ipc"),
     ] {
-        let trees =
+        let mut trees =
             calibration_observation_pair(channel, seed, 0, NonZeroU16::new(150).unwrap()).unwrap();
+        // A persisted rewrite changes the displayed utterance while the canonical intent
+        // and teacher actions still describe the seed. Use a distinct surface for each entry.
+        for tree in &mut trees {
+            for node in &mut tree.nodes {
+                let preface = match node.node_id() {
+                    0 => "Before I finish my handover",
+                    1 => "Following up on that roster",
+                    3 => "I just took over the desk",
+                    _ => "One more thing",
+                };
+                node.user_prompt = format!("{preface}. {}", node.user_prompt);
+            }
+        }
         let mut previous = None;
         for jobs in [1, 2] {
             let dir = temp.path().join(slug).join(jobs.to_string());
@@ -216,7 +267,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
             })
             .unwrap_or_else(|err| panic!("dispatch {channel:?} jobs={jobs}: {err:#}"));
             assert_eq!(receipt.verified_observation_pairs, 2, "{receipt:?}");
-            assert_capture(&tokenizer, &path);
+            assert_capture(&tokenizer, &path, &trees);
             let bytes = [
                 fs::read(&path).unwrap(),
                 fs::read(dir.join("capture.json.activations.safetensors")).unwrap(),

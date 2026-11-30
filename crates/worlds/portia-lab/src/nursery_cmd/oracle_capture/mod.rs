@@ -217,6 +217,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         harvester,
         setup,
         config,
+        units,
         train_episodes_harvested,
         branch_nodes_harvested,
         output_path,
@@ -240,6 +241,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     mut harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
+    units: &[procedural::ProceduralHarvestWorkUnit],
     train_episodes_harvested: usize,
     branch_nodes_harvested: usize,
     output_path: &Path,
@@ -281,11 +283,9 @@ pub(super) fn finalize_oracle_capture_harvest(
     let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
     if config.shrink_failures && !sibling_pairs.records.is_empty() {
         let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;
-        isobar_bridge::shrink_captured_pairs(worker, setup, config, &harvester.evidence.candidates, &mut sibling_pairs, |state, seed, episode| {
-            use portia_nursery::procedural_sql::{tree, ProceduralSqlWorld, WorldPartition};
-            let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
-            tree::try_operational_tree(world, config.channel, episode)
-        })?;
+        isobar_bridge::shrink_captured_pairs(
+            worker, setup, config, units, &harvester.evidence.candidates, &mut sibling_pairs,
+        )?;
     }
     let verified_observation_pairs = sibling_pairs.records.len();
     // Each lane contributes one observed pre-MLP vector at its post-observation

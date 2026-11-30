@@ -471,6 +471,9 @@ fn harvest_trajectory(
             advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
             history.extend_from_slice(room);
         } else {
+            ensure!(tree.world.causal_state().is_none(),
+                "operational capture requires recorded canonical history for ancestor {} in {}",
+                ancestor.node_id(), tree.tree_id);
             fast_forward_node_on_driver(&mut driver, &mut history, ancestor, wave_idx, wire_style)?;
         }
     }
@@ -486,7 +489,13 @@ fn harvest_trajectory(
     validate_calibration_history(&history)?;
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant)?;
+    let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
     for (step_index, step) in steps.iter().enumerate() {
+        if fork.is_some_and(|f| f.target_sql_step.checked_add(1) == Some(step_index)) {
+            ensure!(!history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::AssistantTurn { .. })),
+                "operational observation fork on {} node {target_nid} requires worker-recorded assistant turns",
+                tree.tree_id);
+        }
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
