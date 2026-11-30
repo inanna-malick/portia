@@ -493,12 +493,14 @@ def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obli
                 failures.append(f'Machine2 held-out {lane} requires minimum positive bf16 write > maximum off-cursor write; got {on}, {off}')
         if 'rank_r' in machines['machine2']:
             binding = machines['machine2'].get('guard_binding') or {}
-            pairs = binding.get('pairs')
-            before, after = binding.get('mean_upstream'), binding.get('mean_candidate')
-            if not (type(pairs) is int and pairs > 0
-                    and all(type(v) in (int, float) and math.isfinite(v) for v in (before, after))
-                    and after > before):
-                failures.append(f'S2 held-out NoPE matched-minus-decoy margin requires positive uplift on bound pairs; got {pairs} pairs, {before} to {after}')
+            for entry in ('cold', 'warm'):
+                arm = binding.get('by_entry', {}).get(entry, {})
+                pairs = arm.get('pairs')
+                before, after = arm.get('mean_upstream'), arm.get('mean_candidate')
+                if not (type(pairs) is int and pairs > 0
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in (before, after))
+                        and after > before):
+                    failures.append(f'S2 held-out {entry} NoPE matched-minus-decoy margin requires positive uplift on bound pairs; got {pairs} pairs, {before} to {after}')
     router, router_failures = _held_out_router_rail(plan or {}, obligations, core_cv or {})
     failures.extend(router_failures)
     return dict(status='failed' if failures else 'passed', failures=failures, held_out_router=router,
