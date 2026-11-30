@@ -337,6 +337,11 @@ pub(super) fn grade_operator_veto_abstain(
             | ObservedTurnStep::Rejected { .. } => None,
         })
         .ok_or(F::WrongVetoProposal)?;
+    if let Some(turn) = &env.node.scenario {
+        for reference in &turn.evidence_sql {
+            evidence::operational_read(env.node, env.db, env.ledger, Some(veto_idx), reference)?;
+        }
+    }
     let proposal = strip_markdown_code_fence(proposal);
     let Ok(BoundSqlStatement::Write(_)) =
         bind_sql_for_dialect(proposal, env.db.dialect(), Some(env.schemas))

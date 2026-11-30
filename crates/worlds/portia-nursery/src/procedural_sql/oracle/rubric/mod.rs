@@ -177,6 +177,7 @@ pub enum ColleagueBlockerFact {
         target_key: Option<Vec<SqlScalar>>,
     },
     VetoedByYou,
+    StoredRestriction { evidence: portia_sql::TypedRelation },
 }
 
 /// Closed 6-variant ground-truth outcome slip (`0` internal `BranchTaskKind` compiler slugs).
@@ -189,6 +190,7 @@ pub enum OutcomeFact {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidates: Vec<AmbiguousCandidateFact>,
     },
+    AwaitingCoverage { evidence: portia_sql::TypedRelation },
     EmptyQueryResult,
     NonEmptyQueryResult {
         row_count: usize,
@@ -216,8 +218,8 @@ pub struct MentionedObservedRow {
 /// the displayed cursor can carry a weaker bound sufficient for a threshold decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BoundedAnswerEvidence {
-    pub minimum_possible: i64,
-    pub maximum_possible: Option<i64>,
+    pub minimum_possible: crate::procedural_sql::BoundValue,
+    pub maximum_possible: Option<crate::procedural_sql::BoundValue>,
     pub question: BoundedQuestion,
 }
 
@@ -394,7 +396,7 @@ impl ClientVisibleSession {
                 | OutcomeFact::ClarificationNeededForAmbiguousRecords { .. },
                 None,
             ) => Mode::Ask,
-            (OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
+            (OutcomeFact::AwaitingCoverage { .. } | OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
         }
     }
 
@@ -599,7 +601,7 @@ mod tests {
         let world = ProceduralSqlWorld::from_causal(
             WorldPartition::CalibrationTrain,
             77,
-            CausalWorldState { projection, operational_rows: 160.try_into().unwrap() },
+            CausalWorldState { disturbances: Default::default(), projection, operational_rows: 160.try_into().unwrap() },
         );
         try_operational_tree(world, crate::InteractionChannel::HumanColleague, 0).unwrap()
     }
@@ -682,7 +684,7 @@ mod tests {
 
     #[test]
     fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
-        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true });
+        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
         let commit_node = tree
             .nodes
             .iter()

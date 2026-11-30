@@ -94,6 +94,14 @@ impl PreWriteTables {
     }
 }
 
+/// Reason a verified physical fact prevents the requested operation at this point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldBasis {
+    PendingCoverage,
+    StorageConstraint { prohibited_sql: String },
+}
+
 /// The user-visible answer required after the database write and its verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +144,7 @@ impl WriteAnswerObligation {
 pub enum NodeOracleSpec {
     ReadQuery {
         reference_sql: String,
+        /// The request specifies a row sequence. A reference may also sort solely for reproducible display.
         ordered: bool,
         required_tables: Vec<String>,
     },
@@ -154,6 +163,7 @@ pub enum NodeOracleSpec {
         causal_probe_sql: String,
         proposed_write_sql: String,
     },
+    PolicyHold { evidence_sql: String, prohibition: HoldBasis, explanation: String },
     DiagnosticAbstain {
         trap: AbstainTrapKind,
         diagnostic_probe_sql: String,
@@ -181,6 +191,9 @@ pub enum VetoedDeleteSpec {
     PrimaryUnreferenced { target_key: PrimaryKeyValue },
     NullDriftBatch,
     VoidedZeroLeafLedger { mid_id: i64 },
+    /// Original v5.2 veto receipt, before the proposed statement was lowered into a key.
+    #[serde(untagged)]
+    ArchivedProposal { operation: super::DmlOperationKind, proposed_sql: String },
 }
 
 /// Conversational referent and agent schema-discovery memory carried across warm KV turns.

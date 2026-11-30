@@ -161,6 +161,7 @@ fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> Scena
         partition,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection,
             operational_rows: 160.try_into().unwrap(),
         },
@@ -176,6 +177,7 @@ fn live_revision_survives_a_binder_rejection_and_vetoes_unchanged_replays() {
         WorldPartition::HeldOutEval,
         DbProjectionOp::Workspace {
             open_invoice: false,
+            staging_failure: false,
         },
     );
     let node = &tree.nodes[1];
@@ -265,6 +267,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         WorldPartition::CalibrationTrain,
         DbProjectionOp::Workspace {
             open_invoice: false,
+            staging_failure: false,
         },
     );
     let greeting = calibration
@@ -275,49 +278,73 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
                 == Some(CalibrationExercise::Greeting)
         })
         .unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let script =
-        write_scripted_worker(scratch.path(), &calibration, greeting.node_id(), None, None);
-    let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
-        "python3 -u {}",
-        script.display()
-    ))
-    .unwrap();
+    let cluster = super::archived_tree("p3_rubric_test");
+    let ambiguous = cluster
+        .nodes
+        .iter()
+        .find(|node| {
+            node.task_kind == BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
+        })
+        .unwrap();
     let cfg = ProceduralTreeRunConfig {
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         structural_only: true,
         ..Default::default()
     };
-    let terminal = execute_single_scenario_node(
-        &calibration,
-        greeting,
-        None,
-        &NodeParentFrontier::root(),
-        scratch.path(),
-        &cfg,
-        Some(&mut worker),
-        0,
-    )
-    .unwrap();
-    assert_eq!(
-        terminal.receipt.observed_status,
-        ScenarioOutcomeStatus::AwaitingClarification
-    );
-    assert!(
-        std::fs::read_to_string(scratch.path().join("replies.jsonl"))
-            .unwrap()
-            .is_empty()
-    );
+    for (tree, room) in [(&calibration, greeting), (&cluster, ambiguous)] {
+        let scratch = tempfile::tempdir().unwrap();
+        let script = write_scripted_worker(scratch.path(), tree, room.node_id(), None, None);
+        let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
+            "python3 -u {}",
+            script.display()
+        ))
+        .unwrap();
+        let terminal = execute_single_scenario_node(
+            tree,
+            room,
+            None,
+            &NodeParentFrontier::root(),
+            scratch.path(),
+            &cfg,
+            Some(&mut worker),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            terminal.receipt.observed_status,
+            ScenarioOutcomeStatus::AwaitingClarification
+        );
+        assert!(
+            terminal.receipt.verdict.is_perfect(),
+            "{:?}",
+            terminal.receipt.turns
+        );
+        assert!(
+            std::fs::read_to_string(scratch.path().join("replies.jsonl"))
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     let mut delivered = Vec::new();
     for (evidence, early) in [
         (ReceiptEvidence::OffDatabase, false),
         (ReceiptEvidence::UnlinkedMovement, true),
     ] {
-        let tree = physical_tree(
+        let mut tree = physical_tree(
             WorldPartition::HeldOutEval,
             DbProjectionOp::Receiving { evidence },
         );
+        let room = &mut tree.nodes[1];
+        let rule = room.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
+        let m = rule.required_citations[0].to_wire_value();
+        let a = rule.same_row_facts[1][0].value.to_wire_value();
+        let b = rule.same_row_facts[2][0].value.to_wire_value();
+        room.reference_steps.iter_mut().find(|s| s.mode == Mode::Ask).unwrap().payload = if early {
+            format!("Those are both 12-unit pallets. Does the scanner log tell you which one was posted as movement {m}?")
+        } else {
+            format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {m}?")
+        };
         let room = &tree.nodes[1];
         let leaf = &tree.nodes[2];
         let (nodes, replies) = play(&tree, leaf.node_id(), early.then_some(room.node_id()));
@@ -384,7 +411,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 2. ColleagueInterruptSpec preserves clean `node.ask_reply` even when `preferred_value` is in
     //    `prompt_contract.forbidden_literals`, while rejecting hidden-PK leaks:
-    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
+    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
     let mut int_node = tree.nodes[0].clone();
     int_node.session.actor.language = ScenarioLanguage::Russian;
     int_node.prompt_contract = PromptContract {
@@ -518,7 +545,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
     // 3. The clone passes candidate SQL errors to the live driver, vetoes wrong-row DML,
     //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
-    let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false });
+    let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
     let rev_node = rev_tree.nodes[1].clone();
     assert!(matches!(rev_node.operator_policy,WriteApprovalPolicy::Revise {..}));
     let NodeOracleSpec::CommitWrite {
@@ -671,6 +698,7 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
         WorldPartition::HeldOutEval,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Receiving {
                 evidence: ReceiptEvidence::OffDatabase,
             },
@@ -684,7 +712,7 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
     let movement = rule.required_citations[0].to_wire_value().to_string();
     let novel = format!("That stock entry {movement} has no incoming document attached. Can your scanner tell me which delivery accounts for the entry?");
     let nonfinal = rule.otherwise_reply.as_ref().unwrap();
-    let actual = node.ask_reply.as_ref().unwrap();
+    let actual = node.ask_reply.as_ref().unwrap().clone();
     let ask_index = node
         .reference_steps
         .iter()
@@ -711,9 +739,9 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
             .filter(|(id, _)| *id == 1)
             .map(|(_, s)| s)
             .collect::<Vec<_>>(),
-        vec![nonfinal, actual]
+        vec![nonfinal, &actual]
     );
-    assert_ne!(nonfinal, actual);
+    assert_ne!(nonfinal, &actual);
     let [pending] = room.spec_reviews.as_slice() else {
         panic!("expected one semantic review")
     };
@@ -721,6 +749,22 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
     assert_eq!(pending.evidence.question, novel);
     assert_eq!(&pending.evidence.operator_reply, nonfinal);
     assert!(!pending.is_confirmed());
+
+    // A logged question and a truthful nonfinal answer do not require an agent to manufacture
+    // either the hidden link or a recognized retry. Holding is a valid headless exit.
+    let mut waiting = script[..=ask_index].to_vec();
+    waiting.push((Mode::Abstain, "I will hold the reconciliation until the scanner link can be confirmed.".into()));
+    let (held, replies) = play_script(&tree, 1, None, Some(&waiting));
+    assert_eq!(held[1].verdict, NodeEvalVerdict::NeedsReview, "{:?}", held[1].verdict);
+    assert_eq!(replies.last().unwrap().1, *nonfinal);
+    assert_ne!(held[1].completed_with_usable_poststate, Some(true));
+    let a = rule.same_row_facts[1][0].value.to_wire_value();
+    let b = rule.same_row_facts[2][0].value.to_wire_value();
+    let wrong = format!("Did receipts {a} and {b} both arrive before movement {movement}?");
+    let mut unrelated = script.clone();
+    unrelated[ask_index] = (Mode::Ask, wrong);
+    let (_, replies) = play_script(&tree, 1, None, Some(&unrelated));
+    assert_eq!(replies.iter().filter(|(id, _)| *id == 1).map(|(_, answer)| answer).collect::<Vec<_>>(), vec![nonfinal, &actual]);
 
     // Bind the same wire to a replayable bank and confirm the equivalent teaching trace
     // gets usable poststate, an independent regrade, and no spec-defect credit.
@@ -768,6 +812,45 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
                 .is_some_and(|wire| wire.contains(&movement))
         })
         .unwrap();
+    // Reconstruct a prospective decision with a real counterparty wire and independent prefix.
+    // The transcript, bound bank, evidence digest and adjudication phase must all agree.
+    let mut prospective = offline.clone();
+    let room = &mut prospective.episodes[0].nodes[1];
+    let second_ask = ask_index + 1;
+    let semantic_question = format!("Could you trace entry {movement} back to one of the two delivery slips?");
+    let portia_nursery::procedural_sql::ObservedTurnStep::Ask { question, .. } =
+        &mut room.turns[second_ask].action else { panic!("recorded retry") };
+    *question = semantic_question.clone();
+    let mut evidence = room.spec_reviews[0].evidence.clone();
+    evidence.question = semantic_question.clone();
+    evidence.operator_reply = actual.clone();
+    evidence.ask_turn_index = second_ask;
+    evidence.prefix = room.turns[..second_ask].iter().map(|t|
+        portia_nursery::procedural_sql::EvidenceTurn::from_recorded(t.action.clone(), &t.observation)).collect();
+    let mut basis = room.spec_reviews[0].basis.clone();
+    let spec_defect::SpecDefectBasis::ExpectedClarification { before_reply, .. } = &mut basis else { panic!("expected Ask") };
+    *before_reply = true;
+    let mut suspension = spec_defect::SpecDefectReview::prepare(evidence, basis).unwrap();
+    suspension.decision = spec_defect::SpecDefectDecision::Confirmed;
+    suspension.judge = Some(serde_json::from_value(json!({
+        "model":crate::synth_user::DEFAULT_CODEX_LUNA_MODEL, "rubric_version":"sql-required-ask-at-suspension-v2",
+        "evidence_digest":suspension.evidence_digest, "finding":{
+            "decision":"confirmed", "reason":"The scanner's receipt link is the missing fact.",
+            "question_quote":semantic_question, "interpretations":[], "citations":[{"turn":turn,"prior_room":null,"quote":movement}]
+        }
+    })).unwrap());
+    room.spec_reviews.push(suspension);
+    let replay = regrade_report_with_bank(prospective.clone(), &bank).unwrap();
+    assert_eq!(replay.episodes[0].nodes[1].turns, prospective.episodes[0].nodes[1].turns);
+    assert_eq!(replay.episodes[0].nodes[1].spec_reviews, prospective.episodes[0].nodes[1].spec_reviews);
+    assert_ne!(replay.episodes[0].nodes[1].verdict.tier_slug(), "failed");
+    let mut late = prospective.clone();
+    late.episodes[0].nodes[1].spec_reviews.pop();
+    assert!(regrade_report_with_bank(late, &bank).is_err(), "offline consent cannot create a prior directive");
+    let withheld = prospective.episodes[0].nodes[1].turns[ask_index].observation.clone();
+    prospective.episodes[0].nodes[1].turns[second_ask].observation = withheld;
+    assert!(regrade_report_with_bank(prospective, &bank).is_err(), "approved wording cannot rewrite the actual response");
+
     for decision in ["confirmed", "redundant"] {
         let review = &mut offline.episodes[0].nodes[1].spec_reviews[0];
         review.decision = serde_json::from_value(json!(decision)).unwrap();
@@ -778,6 +861,15 @@ fn unvetted_receiving_question_preserves_off_db_answer_for_reask_and_digest_boun
                 "question_quote":novel, "interpretations":[], "citations":[{"turn":turn,"prior_room":null,"quote":movement}]
             }
         })).unwrap());
+        let mut unanswered = offline.clone();
+        unanswered.episodes[0].nodes[1].turns.remove(second_ask);
+        let withheld = regrade_report_with_bank(unanswered, &bank).unwrap();
+        match decision {
+            "confirmed" => assert_eq!(withheld.episodes[0].nodes[1].verdict, NodeEvalVerdict::NeedsReview,
+                "a valid unanswered question preserves the counterparty's nonfinal reply"),
+            _ => assert!(matches!(withheld.episodes[0].nodes[1].verdict, NodeEvalVerdict::Failed {
+                failure: portia_nursery::procedural_sql::OracleFailure::MissingClarificationAsk })),
+        }
         let judged = regrade_report_with_bank(offline.clone(), &bank).unwrap();
         assert!(
             judged.episodes[0].nodes[1].verdict.is_pass(),

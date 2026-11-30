@@ -24,7 +24,7 @@ mod grading;
 mod trace;
 mod cluster_evidence;
 mod verdict;
-pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry};
+pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry, evaluate_node_submission_with_reviewed_asks, ReviewedAskReply};
 pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, CausalAskAssessment};
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;

@@ -114,7 +114,7 @@ impl NodeOracleSpec {
         match self {
             NodeOracleSpec::ReadQuery { .. } => (OperationalAction::Query, BranchStance::AnalyticalRead),
             NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
-            NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
+            NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
                 (OperationalAction::Abstain, BranchStance::EpistemicGuard),
             NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
                 (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
@@ -202,6 +202,14 @@ impl ScenarioBranchNode {
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
                     "node {id} action or stance does not match its operational oracle");
+                if let NodeOracleSpec::PolicyHold { prohibition, evidence_sql, explanation } = &self.oracle {
+                    anyhow::ensure!(!evidence_sql.trim().is_empty() && !explanation.trim().is_empty(),
+                        "node {id} hold requires a physical diagnostic and an explanation");
+                    if matches!(prohibition, super::HoldBasis::PendingCoverage) {
+                        anyhow::ensure!(turn.resolution != super::ResolutionLocus::DbSettled && turn.ask_grounding.is_some() && self.ask_reply.is_some(),
+                            "node {id} deferral needs an observed horizon and an operator decision");
+                    }
+                }
                 use super::tasks::CalibrationExercise as Exercise;
                 if let Some(exercise) = turn.calibration_exercise {
                     anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
@@ -402,6 +410,7 @@ where
         }
         for path in ["/transition/entering", "/transition/exiting"] {
             if let Some(state) = node.pointer_mut(path).and_then(|v| v.as_object_mut()) {
+                restore_archived_memory(state).map_err(D::Error::custom)?;
                 if let Some(history) = state.get_mut("db").and_then(|db| db.as_object_mut())
                     .and_then(|db| db.remove("committed_dml_history"))
                 {
@@ -417,6 +426,29 @@ where
         }
         serde_json::from_value(node).map_err(D::Error::custom)
     }).collect()
+}
+
+/// v5.2 memory used indexes into that turn's saved primary records. A later
+/// transition may contain new or removed rows, so resolve against this snapshot.
+fn restore_archived_memory(state: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    for field in ["focused_referent", "blocked_delete"] {
+        let Some(id) = state.get("memory").and_then(|m| m.get(field)).and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let row = state.get("db").and_then(|db| db.get("primary")).and_then(|rows| rows.get(id.to_string()))
+            .filter(|row| row.get("id").and_then(|id| id.as_u64()) == Some(id))
+            .ok_or_else(|| format!("archived {field} refers to missing primary record {id}"))?;
+        let value = if field == "focused_referent" {
+            // FocusedPrimaryRecord deserializes the original handle, group and key.
+            row.clone()
+        } else {
+            row.get("key").cloned().ok_or_else(|| format!("archived record {id} has no primary key"))?
+        };
+        if let Some(memory) = state.get_mut("memory") {
+            memory[field] = value;
+        }
+    }
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for ScenarioBranchTree {
@@ -441,6 +473,7 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
 fn loaded_operational_tree() -> ScenarioBranchTree {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
         operational_rows: 25.try_into().unwrap(),
     };
@@ -492,7 +525,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
     let mut cold = source.nodes[1].clone();
     cold.coord = BranchNodeCoord { node_id: 2, parent_node_id: None, depth: 0, branch_slot: 1 };
     cold.scenario.as_mut().unwrap().bound = Some(SharpBoundSpec::LowerBoundedRay {
-        lo: 12, law: AlgebraicBoundLaw::ReceiptConservation,
+        lo: 12.into(), law: AlgebraicBoundLaw::ReceiptConservation,
     });
     source.nodes.push(cold);
     for node in &mut source.nodes {
@@ -560,6 +593,7 @@ fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
     use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
         operational_rows: 25.try_into().unwrap(),
     };

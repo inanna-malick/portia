@@ -34,6 +34,7 @@ pub(super) fn effective_node_turn_budget(configured_max_turns: usize, table_coun
 }
 
 pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
+    pub(super) ask_reviews: Vec<super::super::rubric::spec_defect::SpecDefectReview>,
     pub(super) events: Vec<SessionEvent<DriverObservation>>,
     pub(super) awaiting_clarification: bool,
     pub(super) abort_diag: Option<MidTurnAbortDiagnostic>,
@@ -43,7 +44,7 @@ pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
 impl LiveRoomRunOutcome {
     pub(super) fn aborted(err: &anyhow::Error) -> Self {
         Self {
-            events: Vec::new(),
+            ask_reviews: Vec::new(), events: Vec::new(),
             awaiting_clarification: false,
             abort_diag: Some(build_abort_diagnostic(err, &InFlightTurnTracker::default())),
             live_spans: Vec::new(),
@@ -214,7 +215,7 @@ pub(super) fn run_self_check_reference_steps(
             }
             (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
-                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &step.payload, Default::default(), None)?.resume() {
                         driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                     } else {
                         awaiting_clarification = true;
@@ -506,7 +507,7 @@ mod fail_fast_tests {
             node,
             &[],
             &[],
-            8,
+            8, Default::default(),
         ) {
             Ok(_) => panic!("expected WorkerFatalError to fail fast"),
             Err(e) => e,

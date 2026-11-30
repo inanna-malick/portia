@@ -52,8 +52,8 @@ pub(super) fn node(
         tables.extend([c, r]);
     }
     let bound = SharpBoundSpec::ClosedInterval {
-        lo: 80,
-        hi: if window_cap { 92 } else { 160 },
+        lo: 80.into(),
+        hi: (if window_cap { 92 } else { 160 }).into(),
         law,
     };
     let (request,reply,answer)=match beat{

@@ -38,7 +38,7 @@ use anyhow::{Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent};
 use portia_core::KvPrefillDisposition;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission_with_ancestry, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
+    evaluate_node_submission_with_reviewed_asks, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
     ObservedTurnStep, OracleFailure, PublicRoomEvidence, ScenarioBranchNode,
     ScenarioBranchTree,
 };
@@ -51,6 +51,7 @@ use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver}
 use std::path::Path;
 use std::time::Instant;
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd) fn run_live_worker_node(
     tree: &ScenarioBranchTree,
     driver: &mut LiveSqlSessionDriver,
@@ -58,7 +59,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     node: &ScenarioBranchNode,
     effective_wire_history: &[EpisodeWireSpan],
     inherited_history: &[PublicRoomEvidence],
-    turn_budget: usize,
+    turn_budget: usize, ask_context: review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
     let world = &tree.world;
     let reset_model_session = if effective_wire_history.is_empty() {
@@ -192,7 +193,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                     }
                 }
                 AskWidgetKind::ConversationalClarify => {
-                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &completed_turn.payload).resume() {
+                    if let Some(reply) = clarification.reply_to(node, driver.backend(), &completed_turn.payload, ask_context, None)?.resume() {
                         if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
                             let err = anyhow::Error::from(err);
                             if is_unavoidable_worker_fatal_error(&err) {
@@ -237,7 +238,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         events,
         awaiting_clarification,
         abort_diag,
-        live_spans: machine.spans().to_vec(),
+        live_spans: machine.spans().to_vec(), ask_reviews: clarification.reviews,
     })
 }
 
@@ -309,12 +310,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     }
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
 
+    let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
+    let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),
+        bank_sha256: cfg.review_bank_sha256.as_deref(), canonical_intent: canonical_intent.as_deref() };
     let is_live = worker.is_some();
     let LiveRoomRunOutcome {
         events,
         awaiting_clarification,
         abort_diag,
-        live_spans,
+        live_spans, ask_reviews,
     } = match worker {
         Some(live_worker) => run_live_worker_node(
             tree,
@@ -323,7 +327,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             node,
             &effective_parent_wire,
             &inherited_history,
-            turn_budget,
+            turn_budget, ask_context,
         )?,
         None => match run_self_check_reference_steps(
             tree,
@@ -335,7 +339,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
                 events,
                 awaiting_clarification,
                 abort_diag: None,
-                live_spans: Vec::new(),
+                live_spans: Vec::new(), ask_reviews: Vec::new(),
             },
             Err(err) => LiveRoomRunOutcome::aborted(&err),
         },
@@ -363,7 +367,9 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         })
         .collect::<Result<_>>()?;
     let evidence: Vec<_> = compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect();
-    let raw_verdict = evaluate_node_submission_with_ancestry(
+    let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
+        ask_context.canonical_intent, &ask_reviews, ask_context.official, ask_context.bank_sha256)?;
+    let raw_verdict = evaluate_node_submission_with_reviewed_asks(
         &tree.world,
         node,
         NodeSubmission::TurnTrace {
@@ -372,7 +378,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&child_sqlite_path),
         },
-        &tree.ancestors_of(node.node_id())?,
+        &tree.ancestors_of(node.node_id())?, &review::reviewed_replies(&spec_reviews),
     );
     let data_verdict = if let Some(abort) = &abort_diag {
         NodeEvalVerdict::Failed {
@@ -382,9 +388,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         raw_verdict
     };
 
-    let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
-    let spec_reviews = review::review_asks(tree, node, &inherited_history, &evidence, &pre_sqlite_path,
-        canonical_intent.as_deref(), &[], matches!(grading_mode, super::rubric::GradingMode::Official), cfg.review_bank_sha256.as_deref())?;
     let data_passed = data_verdict.is_pass();
     let (verdict, prose_rubric) = super::rubric::grade(
         data_verdict,

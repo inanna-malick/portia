@@ -3,7 +3,7 @@
 //! authentic member and its certified elapsed floor. Zero is sound for any member.
 use super::{integer, SqlScalar, TypedRelation};
 use sqlparser::ast::{
-    BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    BinaryOperator, DataType, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
     Value,
 };
@@ -32,6 +32,20 @@ fn unwrapped(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// A type promotion leaves the membership and integer summands intact. The
+/// result still has to agree with their independently recomputed mean.
+fn promoted_operand(expr: &Expr) -> &Expr {
+    let one = |expr: &Expr| matches!(unwrapped(expr),
+        Expr::Value(Value::Number(n, _)) if n.parse::<f64>() == Ok(1.0));
+    match unwrapped(expr) {
+        Expr::Cast { expr, data_type: DataType::Real | DataType::Float(_) | DataType::Double | DataType::DoublePrecision, .. } =>
+            promoted_operand(expr),
+        Expr::BinaryOp { left, op: BinaryOperator::Multiply, right } if one(left) => promoted_operand(right),
+        Expr::BinaryOp { left, op: BinaryOperator::Multiply, right } if one(right) => promoted_operand(left),
+        other => other,
+    }
+}
+
 fn argument<'a>(expr: &'a Expr, name: &str) -> Option<&'a FunctionArgExpr> {
     let Expr::Function(f) = unwrapped(expr) else {
         return None;
@@ -52,6 +66,30 @@ fn argument<'a>(expr: &'a Expr, name: &str) -> Option<&'a FunctionArgExpr> {
         return None;
     };
     Some(arg)
+}
+
+/// Historical elapsed-mean references divided two SQLite INTEGER aggregates.
+/// Replay their original population, summands and NULL handling with real division.
+pub(super) fn exact_reference(sql: &str) -> std::borrow::Cow<'_, str> {
+    let Some(mut query) = select_query(sql) else { return sql.into() };
+    let SetExpr::Select(select) = query.body.as_mut() else { return sql.into() };
+    let mut changed = false;
+    for item in &mut select.projection {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else { continue };
+        let Expr::BinaryOp { left, op: BinaryOperator::Divide, right } = expr else { continue };
+        if matches!(argument(left, "sum"), Some(FunctionArgExpr::Expr(_)))
+            && matches!(argument(right, "count"), Some(FunctionArgExpr::Wildcard))
+        {
+            **left = Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: left.clone(),
+                data_type: DataType::Real,
+                format: None,
+            };
+            changed = true;
+        }
+    }
+    if changed { query.to_string().into() } else { sql.into() }
 }
 
 fn tables(select: &Select) -> impl Iterator<Item = (&ObjectName, &Ident)> {
@@ -112,10 +150,10 @@ pub(super) fn inputs_sql(submitted: &str, support: &str) -> Option<String> {
             op: BinaryOperator::Divide,
             right,
         } => {
-            let FunctionArgExpr::Expr(value) = argument(left, "sum")? else {
+            let FunctionArgExpr::Expr(value) = argument(promoted_operand(left), "sum")? else {
                 return None;
             };
-            let counted = match argument(right, "count")? {
+            let counted = match argument(promoted_operand(right), "count")? {
                 FunctionArgExpr::Wildcard => Expr::Value(Value::Number("1".into(), false)),
                 FunctionArgExpr::Expr(e) => e.clone(),
                 _ => return None,
@@ -194,7 +232,7 @@ pub(super) fn lower_bound(
     match value {
         // Integer SQL division truncates. The weaker number actually seen is the witness.
         SqlScalar::Int(n) if i128::from(*n) == sum / denominator => Some((i128::from(*n), 1)),
-        SqlScalar::Real(r) if r.get() == (sum as f64) / (total as f64) => Some((sum, denominator)),
+        SqlScalar::Real(r) if num_traits::ToPrimitive::to_f64(&num_rational::Ratio::new_raw(sum, denominator)) == Some(r.get()) => Some((sum, denominator)),
         _ => None,
     }
 }

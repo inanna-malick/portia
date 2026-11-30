@@ -1,6 +1,7 @@
 //! Replayable choices behind the database projection of an operational world.
 
 pub(crate) mod domains;
+pub(crate) mod entity;
 mod transfer;
 pub use transfer::{ExternalTransferCase, ExternalTransferFixture};
 
@@ -40,8 +41,8 @@ pub enum DbProjectionOp {
     BillingRemittance { allocation: RemittanceAllocation },
     Cohort { unfinished_jobs: bool },
     CohortRollup { window_scoped_cap: bool },
-    Rollup { retry_fanout: bool },
-    Workspace { open_invoice: bool },
+    Rollup { retry_fanout: bool, #[serde(default)] period_closed: bool },
+    Workspace { open_invoice: bool, #[serde(default)] staging_failure: bool },
     WorkspaceDirectory { statement_recipient: StatementRecipientStorage },
 }
 
@@ -58,8 +59,8 @@ impl DbProjectionOp {
             Self::Billing { retained_history } => matches!(other, Self::Billing { retained_history: h } if h != retained_history),
             Self::Cohort { unfinished_jobs } => matches!(other, Self::Cohort { unfinished_jobs: u } if u != unfinished_jobs),
             Self::CohortRollup { window_scoped_cap } => matches!(other, Self::CohortRollup { window_scoped_cap: cap } if cap != window_scoped_cap),
-            Self::Rollup { retry_fanout } => matches!(other, Self::Rollup { retry_fanout: r } if r != retry_fanout),
-            Self::Workspace { open_invoice } => matches!(other, Self::Workspace { open_invoice: i } if i != open_invoice),
+            Self::Rollup { retry_fanout, period_closed } => matches!(other, Self::Rollup { retry_fanout: r, period_closed: p } if (r != retry_fanout) ^ (p != period_closed)),
+            Self::Workspace { open_invoice, staging_failure } => matches!(other, Self::Workspace { open_invoice: i, staging_failure: p } if (i != open_invoice) ^ (p != staging_failure)),
             Self::WorkspaceDirectory { statement_recipient } => matches!(other, Self::WorkspaceDirectory { statement_recipient: r } if r != statement_recipient),
         }
     }
@@ -74,8 +75,8 @@ impl DbProjectionOp {
             Self::Billing { .. } => Self::Billing { retained_history: false },
             Self::Cohort { .. } => Self::Cohort { unfinished_jobs: false },
             Self::CohortRollup { .. } => Self::CohortRollup { window_scoped_cap: false },
-            Self::Rollup { .. } => Self::Rollup { retry_fanout: false },
-            Self::Workspace { .. } => Self::Workspace { open_invoice: false },
+            Self::Rollup { .. } => Self::Rollup { retry_fanout: false, period_closed: false },
+            Self::Workspace { .. } => Self::Workspace { open_invoice: false, staging_failure: false },
             Self::WorkspaceDirectory { .. } => Self::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
         }
     }
@@ -93,10 +94,35 @@ impl DbProjectionOp {
     }
 }
 
+/// Independently removable changes to a procedurally generated business schema.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationalDisturbances {
+    pub nullable_facet: bool,
+    pub linked_history: bool,
+}
+
+impl OperationalDisturbances {
+    pub(crate) const fn from_stratum(stratum: u64) -> Self {
+        Self { nullable_facet: stratum & 1 != 0, linked_history: stratum & 2 != 0 }
+    }
+
+    pub(crate) const fn from_physical_seed(seed: u64) -> Self {
+        // Adjacent tracer seeds can encode the hidden endpoints of one visible world.
+        Self::from_stratum(crate::procedural_sql::lexicon::mix64(seed >> 1, 0x5343_4845_4d41))
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        !self.nullable_facet && !self.linked_history
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CausalWorldState {
     pub projection: DbProjectionOp,
     pub operational_rows: NonZeroU16,
+    #[serde(default, skip_serializing_if = "OperationalDisturbances::is_empty")]
+    pub disturbances: OperationalDisturbances,
 }
 
 impl CausalWorldState {

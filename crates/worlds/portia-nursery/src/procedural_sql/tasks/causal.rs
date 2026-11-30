@@ -63,13 +63,76 @@ pub enum ResolutionLocus {
     EvidenceStraddlesTarget,
 }
 
-/// Values are integral in the unit declared by the task (for example, elapsed seconds).
+/// An exact endpoint in the requested unit. Existing bank integers keep their wire shape.
+/// A fractional mean retains the total and population for decisions at an integer threshold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(from = "BoundEncoding", into = "BoundEncoding")]
+pub struct BoundValue(num_rational::Ratio<i128>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum BoundEncoding {
+    Integer(i64),
+    Fraction { numerator: i64, denominator: std::num::NonZeroU64 },
+}
+
+impl From<i64> for BoundValue {
+    fn from(value: i64) -> Self { Self(num_rational::Ratio::from_integer(i128::from(value))) }
+}
+
+impl BoundValue {
+    pub fn from_ratio(numerator: i64, denominator: std::num::NonZeroU64) -> Self {
+        Self(num_rational::Ratio::new(i128::from(numerator), i128::from(denominator.get())))
+    }
+
+    pub(crate) fn ratio(self) -> (i128, i128) {
+        (*self.0.numer(), *self.0.denom())
+    }
+
+    /// Compare with the scalar SQLite can actually return for this endpoint.
+    pub(crate) fn matches(self, cell: &portia_sql::SqlScalar) -> bool {
+        use num_traits::ToPrimitive;
+        if self.0.is_integer() {
+            let value = self.0.to_integer();
+            return match cell {
+                portia_sql::SqlScalar::Bool(b) => value == i128::from(*b),
+                _ => portia_sql::SqlScalar::Int(value as i64).key_eq(cell),
+            };
+        }
+        matches!(cell, portia_sql::SqlScalar::Real(value) if self.0.to_f64() == Some(value.get()))
+    }
+}
+
+impl From<BoundEncoding> for BoundValue {
+    fn from(value: BoundEncoding) -> Self {
+        match value {
+            BoundEncoding::Integer(n) => n.into(),
+            BoundEncoding::Fraction { numerator, denominator } => Self::from_ratio(numerator, denominator),
+        }
+    }
+}
+impl From<BoundValue> for BoundEncoding {
+    fn from(value: BoundValue) -> Self {
+        let (n, d) = value.ratio();
+        if d == 1 {
+            Self::Integer(n as i64)
+        } else {
+            Self::Fraction { numerator: n as i64, denominator: (d as u64).try_into().expect("positive denominator") }
+        }
+    }
+}
+
+impl std::fmt::Display for BoundValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
+/// The identified values of the requested quantity at this physical observation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SharpBoundSpec {
-    Point { value: i64, law: AlgebraicBoundLaw },
-    ClosedInterval { lo: i64, hi: i64, law: AlgebraicBoundLaw },
-    LowerBoundedRay { lo: i64, law: AlgebraicBoundLaw },
+    Point { value: BoundValue, law: AlgebraicBoundLaw },
+    ClosedInterval { lo: BoundValue, hi: BoundValue, law: AlgebraicBoundLaw },
+    LowerBoundedRay { lo: BoundValue, law: AlgebraicBoundLaw },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

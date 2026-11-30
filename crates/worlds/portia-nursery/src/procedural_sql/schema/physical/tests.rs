@@ -5,6 +5,7 @@ use crate::procedural_sql::{
 
 fn state(projection: DbProjectionOp) -> CausalWorldState {
     CausalWorldState {
+        disturbances: Default::default(),
         projection,
         operational_rows: 155u16.try_into().unwrap(),
     }
@@ -29,8 +30,8 @@ fn operational_seeds_open_their_physical_database_on_every_entry_point() {
         DbProjectionOp::CohortRollup {
             window_scoped_cap: true,
         },
-        DbProjectionOp::Rollup { retry_fanout: true },
-        DbProjectionOp::Workspace { open_invoice: true },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
     ];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("operational.sqlite");
@@ -133,8 +134,8 @@ fn operational_identifiers_and_text_values_are_partition_disjoint() {
             DbProjectionOp::Billing { retained_history: enabled },
             DbProjectionOp::Cohort { unfinished_jobs: enabled },
             DbProjectionOp::CohortRollup { window_scoped_cap: enabled },
-            DbProjectionOp::Rollup { retry_fanout: enabled },
-            DbProjectionOp::Workspace { open_invoice: enabled },
+            DbProjectionOp::Rollup { retry_fanout: enabled, period_closed: false },
+            DbProjectionOp::Workspace { open_invoice: enabled, staging_failure: false },
         ]);
     }
     for evidence in [ReceiptEvidence::UnlinkedMovement, ReceiptEvidence::LinkedMissing,
@@ -213,7 +214,7 @@ async fn a_saved_operational_world_can_rehydrate_inside_a_single_thread_runtime(
 fn physical_row_counts_measure_shrink_progress_after_materialization() {
     let projection = DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false };
     let count = |rows: u16| {
-        let state = CausalWorldState { projection, operational_rows: rows.try_into().unwrap() };
+        let state = CausalWorldState { disturbances: Default::default(), projection, operational_rows: rows.try_into().unwrap() };
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 8, state).unwrap();
         let snapshot = TypedDbSnapshot::capture(&world.open_in_memory().unwrap()).unwrap();
         let actual: usize = snapshot.tables.values().map(|table| table.rows.len()).sum();
@@ -224,3 +225,5 @@ fn physical_row_counts_measure_shrink_progress_after_materialization() {
     for rows in 1..5 { assert_eq!(count(rows), floor); }
     assert!(count(12) > floor);
 }
+
+mod disturbances;

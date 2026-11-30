@@ -162,6 +162,7 @@ fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
             WorldPartition::CalibrationTrain,
             37,
             CausalWorldState {
+                disturbances: Default::default(),
                 projection,
                 operational_rows: 160u16.try_into().unwrap(),
             },
@@ -196,6 +197,7 @@ fn tree_at(projection: DbProjectionOp, seed: u64) -> crate::procedural_sql::Scen
         WorldPartition::CalibrationTrain,
         seed,
         CausalWorldState {
+            disturbances: Default::default(),
             projection,
             operational_rows: 155u16.try_into().unwrap(),
         },
@@ -255,6 +257,86 @@ fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() 
 }
 
 #[test]
+fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closing_outcome() {
+    use crate::procedural_sql::schema::causal::sqlite_image;
+    use crate::procedural_sql::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
+    use crate::procedural_sql::{evaluate_node_submission,
+        open_node_pre_state_backend, query_sqlite_relation, replay_lineage_on_live_driver,
+        tree::try_operational_tree, CausalWorldState, HoldBasis, InteractionChannel, NodeSubmission,
+        ObservedTurnStep, ScenarioLanguage, TraceSteps};
+    use portia_core::Mode;
+    use portia_sql::SqlScalar;
+    let lag = DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false };
+    for partition in WorldPartition::ALL {
+        let mut public = None;
+        let mut partial_reply = None;
+        for wait in [false, true] {
+            for late_miss in [false, true] {
+                let seed = 62 + u64::from(late_miss) + u64::from(wait) * 180_000;
+                let state = CausalWorldState { disturbances: Default::default(), projection: lag, operational_rows: 21.try_into().unwrap() };
+                let world = ProceduralSqlWorld::try_from_causal(partition, seed, state).unwrap();
+                let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+                let node = &tree.nodes[1];
+                let db = open_node_pre_state_backend(&tree.world, node).unwrap();
+                let replay = replay_lineage_on_live_driver(&tree, 1).unwrap();
+                let ask_at = replay.observed_steps.iter().position(|s| s.action.mode() == Mode::Ask).unwrap();
+                let observed = (sqlite_image(&db).unwrap(), node.user_prompt.clone(),
+                    replay.observed_steps[..ask_at].to_vec(),
+                    node.reference_steps[ask_at].payload.clone());
+                if let Some(previous) = &public { assert_eq!(previous, &observed); } else { public = Some(observed); }
+                let grade = |steps: &[_]| evaluate_node_submission(&tree.world, node, NodeSubmission::TurnTrace {
+                    inherited_history: &replay.inherited_history, steps: TraceSteps::Recorded(steps),
+                    pre_sqlite_path: None, post_sqlite_path: None,
+                });
+                assert!(grade(&replay.observed_steps).is_perfect(), "{partition:?} {seed}: {:?}",grade(&replay.observed_steps));
+                let terminal = replay.observed_steps.last().unwrap();
+                if wait {
+                    let NodeOracleSpec::PolicyHold { evidence_sql, prohibition: HoldBasis::PendingCoverage, .. } = &node.oracle else { panic!("expected coverage hold") };
+                    assert_eq!(query_sqlite_relation(&db,evidence_sql).unwrap().rows, vec![vec![SqlScalar::Int(100),SqlScalar::Int(0)]]);
+                    assert_eq!(terminal.action.mode(), Mode::Abstain);
+                    let mut no_ask = replay.observed_steps.clone();
+                    no_ask.remove(ask_at);
+                    assert!(!grade(&no_ask).is_pass(), "premature unapproved hold");
+                    let mut no_horizon = replay.observed_steps.clone();
+                    no_horizon.retain(|s| s.action.mode() != Mode::Read);
+                    assert!(!grade(&no_horizon).is_pass(), "no certified horizon was read");
+                    let mut no_reply = replay.observed_steps.clone();
+                    no_reply[ask_at].observation = None;
+                    assert!(!grade(&no_reply).is_pass(), "no operator instruction to wait");
+                    let mut declined_hold = replay.observed_steps.clone();
+                    declined_hold[ask_at].observation.clone_from(&partial_reply);
+                    assert!(!grade(&declined_hold).is_pass(), "the real instruction to report a slice cannot authorize a hold");
+                    let mut localized = node.clone();
+                    let mut explanations = std::collections::BTreeSet::new();
+                    let mut replies = std::collections::BTreeSet::new();
+                    for lang in ScenarioLanguage::ALL {
+                        apply_operational_node_overlay(&tree.world, &mut localized, InteractionChannel::HumanColleague, lang, OperationalPromptFlavor::Plain).unwrap();
+                        assert!(explanations.insert(localized.reference_steps.last().unwrap().payload.clone()));
+                        assert!(replies.insert(localized.ask_reply.clone().unwrap()));
+                    }
+                } else {
+                    assert!(matches!(node.oracle, NodeOracleSpec::ReadQuery { .. }));
+                    assert!(matches!(terminal.action, ObservedTurnStep::Result { .. }));
+                    partial_reply.clone_from(&replay.observed_steps[ask_at].observation);
+                }
+                let closing = &tree.nodes[2];
+                let NodeOracleSpec::ReadQuery { reference_sql, .. } = &closing.oracle else { panic!("closing batch settles both reports") };
+                let after = open_node_pre_state_backend(&tree.world, closing).unwrap();
+                assert_eq!(query_sqlite_relation(&after,reference_sql).unwrap().rows, vec![vec![SqlScalar::Int(i64::from(late_miss))]]);
+            }
+        }
+        // Choosing to wait on missing evidence never authorizes abstention after a
+        // positive observation or a certified negative.
+        for (frontier,observed_miss) in [(DispatchFrontier::ShiftComplete,false),(DispatchFrontier::ShiftComplete,true),(DispatchFrontier::IngestLagging,true)] {
+            let t = Tracer::new(partition, 180_062, DbProjectionOp::Dispatch {frontier,observed_miss}, 21);
+            let turn = dispatch::turn(&t, StoryBeat::Complication, frontier, observed_miss);
+            assert!(matches!(turn.oracle, NodeOracleSpec::ReadQuery { .. }));
+            assert!(turn.causal.clarification_question.is_none());
+        }
+    }
+}
+
+#[test]
 fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_question() {
     use crate::procedural_sql::{
         assess_causal_ask, open_node_pre_state_backend, replay_lineage_on_live_driver,
@@ -287,6 +369,19 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         CausalAskAssessment::Required
     );
     let t = Tracer::from_world(tree.world.operational().unwrap());
+    let (a, b, m) = (t.receipt_a(), t.receipt_b(), t.movement());
+    for (question, expected) in [
+        (format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {m}?"), CausalAskAssessment::Required),
+        (format!("Those are both 12-unit pallets. Does the scanner log tell you which one was posted as movement {m}?"), CausalAskAssessment::Required),
+        (format!("Which receipt produced movement {m}?"), CausalAskAssessment::Required),
+        (format!("Can you tell me which receipt did movement {m} come from?"), CausalAskAssessment::Required),
+        (format!("Did receipts {a} and {b} both arrive before movement {m}?"), CausalAskAssessment::UnvettedClarification),
+        (format!("Those are both 12-unit pallets. Does the log tell you whether they arrived before movement {m}?"), CausalAskAssessment::UnvettedClarification),
+        (format!("Which of receipts {a} and {} produced movement {m}?", b+77), CausalAskAssessment::UnvettedClarification),
+    ] {
+        assert_eq!(assess_causal_ask(&db, node, &[], &[], &question), CausalAskAssessment::ProbeFirst);
+        assert_eq!(assess_causal_ask(&db, node, &replay.inherited_history, prefix, &question), expected, "{question}");
+    }
     let arrival = format!("Which receipt produced the arrival acknowledgment for movement {}? I only need the delivery date.", t.movement());
     assert_eq!(
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),

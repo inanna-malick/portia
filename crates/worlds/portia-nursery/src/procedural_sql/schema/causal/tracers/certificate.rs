@@ -7,7 +7,8 @@ use portia_sql::{DbTarget, LiveSqlxPool, SqlxMultiDbBackend};
 
 fn open(t: &Tracer, seed: &str) -> Result<SqlxMultiDbBackend> {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory)?;
-    db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{}", t.ddl(), seed))?;
+    let (extra_ddl, extra_seed) = super::super::entity::BusinessEntity::for_tracer(t).disturbance_sql(t.disturbances);
+    db.execute_raw_setup(&format!("PRAGMA foreign_keys=ON;{}{extra_ddl}{seed}{extra_seed}", t.ddl()))?;
     Ok(db)
 }
 
@@ -97,9 +98,9 @@ impl Tracer {
             );
         }
         Ok(if lo == hi {
-            SharpBoundSpec::Point { value: lo, law }
+            SharpBoundSpec::Point { value: lo.into(), law }
         } else {
-            SharpBoundSpec::ClosedInterval { lo, hi, law }
+            SharpBoundSpec::ClosedInterval { lo: lo.into(), hi: hi.into(), law }
         })
     }
 }

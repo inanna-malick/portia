@@ -9,8 +9,8 @@ pub mod schema;
 pub mod tasks;
 pub mod tree;
 
-pub use schema::{ExternalTransferCase, ExternalTransferFixture, ClassicSqlWorld, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, CausalWorldState, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
-pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, BoundWitness, CalibrationExercise, CausalTurn, ObservationFork, ObservationForkFamily, ReadObligation, ThresholdComparison, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
+pub use schema::{ExternalTransferCase, ExternalTransferFixture, ClassicSqlWorld, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, CausalWorldState, OperationalDisturbances, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
+pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, BoundValue, BoundWitness, CalibrationExercise, CausalTurn, ObservationFork, ObservationForkFamily, ReadObligation, ThresholdComparison, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
 
 use proptest::prelude::*;
 
@@ -58,7 +58,7 @@ pub use schema::{
 };
 pub use tasks::{
     AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind,
-    ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, NodeOracleSpec,
+    ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, WriteAnswerObligation, ReadSelectShape,
     ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind, StepDriverEffect, StepHarvestRole,
     VetoedDeleteSpec, WarmFollowupKind, WriteApprovalPolicy,

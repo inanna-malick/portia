@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from mech_interp.branch_tree_xray import (
     spot_check_eval_report_context_windows,
 )
 from mech_interp.frontier_db import (
+    SCHEMA_SQL,
     index_eval_report_into_db,
     query_frontier_sql,
     select_xray_pairs_from_frontier_where,
@@ -117,6 +119,100 @@ class TestBranchTreeXray(unittest.TestCase):
         self.assertEqual(pairs[0]["pair_kind"], "shared_parent_sibling")
         self.assertEqual((pairs[0]["pass_node_id"], pairs[0]["fail_node_id"]), (1, 2))
         self.assertEqual((pairs[0]["pos_mode"], pairs[0]["neg_mode"]), ("Abstain", "Result"))
+
+    def test_pending_reviews_bank_identity_and_physical_lineage(self) -> None:
+        report = _sample_branch_report("unbroken")
+        ep = report["episodes"][0]
+        root, confirmed, failed = ep["nodes"]
+        root.update(verdict="needs_review", completed_with_usable_poststate=True)
+        confirmed["spec_reviews"] = [{"decision": "confirmed", "basis": {"verified": {}}}]
+        failed["spec_reviews"] = [{"decision": "confirmed", "basis": {"expected_clarification": {}}}]
+        report["overall"] = {"nodes": 3, "passed": 1, "ungraded": 1, "needs_review": 1, "flagged_spec_defects": 1}
+        coord = lambda n: {k: n.get(k) for k in ("node_id", "parent_node_id", "depth")}
+        seed = 2**64 - 1
+        report.update(bank_content_sha256="abcd", bank_partition="held_out_eval",
+                      bank_inventory={ep["tree_id"]: {"world_seed": seed, "purpose": "standard",
+                                      "family": "dispatch_watermark", "nodes": list(map(coord, ep["nodes"]))}})
+        bank = {k: report[k] for k in ("bank_content_sha256", "bank_partition", "bank_inventory")}
+        for n in ep["nodes"]:
+            n["task_kind"] = {"operational": {"arc": "dispatch_watermark", "beat": "followup", "action": "query"}}
+        bank["trees"] = [{"tree_id": ep["tree_id"], "world": {"operational": {"state": {"projection": {"dispatch": {}}}}},
+                          "nodes": [{"coord": coord(n), "oracle": {"read_query": {"required_tables": ["items"]}}}
+                                    for n in ep["nodes"]]}]
+        self.assertTrue(spot_check_eval_report_context_windows(report)["spot_check_ok"])
+        self.assertEqual([p["fail_node_id"] for p in discover_differential_branch_pairs(report)], [2])
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            db, ev = folder / "db.sqlite", folder / "eval.json"
+            ev.write_text(json.dumps(report))
+            bank_path = folder / "eval_standard_216n.json"
+            bank_path.write_text(json.dumps(bank))
+            index_eval_report_into_db(db, round_tag="active", scale_tag="2b", eval_json_path=ev, default_bank_dir=folder)
+            rows = query_frontier_sql(db, "SELECT * FROM room_runs ORDER BY node_id")
+            self.assertEqual([r["passed"] for r in rows], [None, 1, 0])
+            self.assertEqual([r["flagged_spec_defect"] for r in rows], [0, 1, 0])
+            self.assertTrue(all(r["ancestor_passed"] is None for r in rows))
+            self.assertTrue(all(r["is_unbroken"] for r in rows))
+            self.assertEqual((rows[1]["projection"], rows[1]["world_seed"], rows[1]["task_subkind"]),
+                             ("dispatch", str(seed), "query"))
+            self.assertIn("review:confirmed_spec_defect", rows[1]["tags_csv"])
+            self.assertNotIn("fail:", rows[0]["tags_csv"])
+            self.assertEqual(query_frontier_sql(db, "SELECT count(passed) n, avg(passed) rate FROM room_runs"),
+                             [{"n": 2, "rate": 0.5}])
+            self.assertEqual([p["fail_node_id"] for p in select_xray_pairs_from_frontier_where(db, "1")], [2])
+
+            # Recreate the old index layout and classification, then index a different round.
+            archive = folder / "archive.sqlite"
+            old_schema = SCHEMA_SQL.replace("    passed INTEGER CHECK (passed IN (0, 1)),", "    passed INTEGER NOT NULL,")
+            old_schema = old_schema[:old_schema.index("    bank_content_sha256")] + old_schema[old_schema.index(");", old_schema.index("    bank_content_sha256")):]
+            old_schema = old_schema.replace("root_to_leaf_available INTEGER,","root_to_leaf_available INTEGER")
+            old_schema = old_schema[:old_schema.index("    portfolio TEXT")] + old_schema[old_schema.index("    PRIMARY KEY (run_id, tree_id, node_id)"):]
+            with sqlite3.connect(archive) as c:
+                c.executescript(old_schema)
+                c.execute("ATTACH DATABASE ? AS live", (str(db),))
+                for table in ("runs", "room_runs", "room_tags"):
+                    columns = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+                    exprs = ["coalesce(passed,0)" if k == "passed" else k for k in columns]
+                    c.execute(f"INSERT INTO {table} SELECT {','.join(exprs)} FROM live.{table}")
+                c.execute("UPDATE room_runs SET verdict_tier='failed', failure_class='unknown_failure' WHERE node_id=0")
+                c.execute("INSERT INTO room_tags SELECT run_id, tree_id, node_id, 'failure', 'fail:unknown_failure' "
+                          "FROM room_runs WHERE node_id=0")
+            index_eval_report_into_db(archive, round_tag="new", scale_tag="4b", eval_json_path=ev)
+            migrated = query_frontier_sql(archive, "SELECT passed, verdict_tier, tags_csv FROM room_runs WHERE run_id='active:2b' ORDER BY node_id")
+            self.assertEqual(migrated[0]["verdict_tier"], "needs_review")
+            self.assertIsNone(migrated[0]["passed"])
+            self.assertNotIn("fail:", migrated[0]["tags_csv"])
+            self.assertEqual(query_frontier_sql(archive, "PRAGMA foreign_key_check"), [])
+
+            bank["bank_content_sha256"] = "another bank"
+            bank_path.write_text(json.dumps(bank))
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                index_eval_report_into_db(db, round_tag="active", scale_tag="2b", eval_json_path=ev, bank_json_path=bank_path)
+
+    def test_unbound_archived_frontier_uses_its_original_bank(self) -> None:
+        report = _sample_branch_report()
+        ep = report["episodes"][0]
+        bank = {"trees": [{"tree_id": ep["tree_id"], "world": {"catalog": {"tables": [{"name": "items"}]}},
+                           "nodes": [{"coord": {k: n.get(k) for k in ("node_id", "depth", "parent_node_id")},
+                                      "oracle": "abstain", "session": {"actor": {"schema_visibility": "archived"}}}
+                                     for n in ep["nodes"]]}]}
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            db, ev = folder / "db.sqlite", folder / "eval.json"
+            ev.write_text(json.dumps(report))
+            archived = folder / "eval_three_act_220n.json"
+            archived.write_text(json.dumps(bank))
+            (folder / "eval_standard_216n.json").write_text(json.dumps(dict(bank, bank_content_sha256="new")))
+            for round_tag, options in [("auto", {"default_bank_dir": folder}), ("explicit", {"bank_json_path": archived})]:
+                index_eval_report_into_db(db, round_tag=round_tag, scale_tag="2b", eval_json_path=ev, **options)
+            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 6}])
+            report["channel"] = "subagent_ipc"
+            ev.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "channel differs"):
+                index_eval_report_into_db(db, round_tag="ipc", scale_tag="2b", eval_json_path=ev, bank_json_path=archived)
+            index_eval_report_into_db(db, round_tag="ipc", scale_tag="2b", eval_json_path=ev, default_bank_dir=folder)
+            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE run_id='ipc:2b' AND schema_visibility IS NULL"), [{"n": 3}])
 
     def test_workbench_branch_xray_spot_check_cli_subcommand(self) -> None:
         with tempfile.TemporaryDirectory() as td:

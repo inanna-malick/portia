@@ -44,6 +44,54 @@ fn question_key(question: &str) -> String {
     question.trim().trim_end_matches(['?', '？', '.']).trim().to_lowercase()
 }
 
+/// Interpret a request for the missing receiving FK against its authenticated role bindings.
+/// The optional scanner lead, candidate phrase and posting predicate compose independently.
+/// An arrival-time relation cannot consume a posting predicate.
+fn asks_receipt_provenance(rule: &crate::procedural_sql::AskGrounding, question: &str) -> bool {
+    let [movement, first, second] = rule.same_row_facts.as_slice() else { return false };
+    let ([id, backlink], [a, size_a], [b, size_b]) =
+        (movement.as_slice(), first.as_slice(), second.as_slice()) else { return false };
+    if backlink.value != SqlScalar::Null || a.table != b.table || a.column != b.column
+        || a.column != backlink.column || id.table != backlink.table || id.table == a.table
+        || size_a.column != size_b.column || size_a.value != size_b.value || a.value == b.value {
+        return false;
+    }
+    let (SqlScalar::Int(m), SqlScalar::Int(a), SqlScalar::Int(b), SqlScalar::Int(units)) =
+        (&id.value, &a.value, &b.value, &size_a.value) else { return false };
+    let text = question_key(question);
+    let mut body = text.as_str();
+    let mut refers_to_pair = false;
+    let pair = format!("those are both {units}-unit pallets. ");
+    if let Some(rest) = body.strip_prefix(&pair) {
+        refers_to_pair = true;
+        body = rest;
+    }
+    for lead in ["can you check the scanner log and tell me whether ", "can you check the scanner log and tell me ",
+        "can you tell me whether ", "can you tell me ",
+        "does the scanner log tell you ", "does the scanner acknowledgment tell us ",
+        "can you confirm ", "please confirm "] {
+        if let Some(rest) = body.strip_prefix(lead) { body = rest; break; }
+    }
+    let movement = format!("movement {m}");
+    if ["come from", "originate from"].iter().any(|relation|
+        body == format!("which receipt did {movement} {relation}")) ||
+        body == format!("which receipt is {movement} linked to") {
+        return true;
+    }
+    let Some(before_movement) = body.strip_suffix(&movement) else { return false };
+    let Some(subject) = [" accounts for ", " produced ", " generated ", " was posted as ",
+        " is linked to "].iter().find_map(|relation| before_movement.strip_suffix(relation)) else { return false };
+    if matches!(subject, "which receipt" | "which pallet receipt" | "which of the two receipts")
+        || (refers_to_pair && matches!(subject, "which one" | "which of them")) {
+        return true;
+    }
+    [(a, b), (b, a)].into_iter().any(|(first, second)| {
+        [format!("receipt {first} or {second}"), format!("receipt {first} or receipt {second}"),
+            format!("which of receipts {first} and {second}"), format!("which of the receipts {first} and {second}")]
+            .iter().any(|candidates| candidates == subject)
+    })
+}
+
 fn column_indices(
     db: &SqlxMultiDbBackend, receipt: &SessionReadReceipt<'_>, table: &str, column: &str,
 ) -> Vec<usize> {
@@ -203,7 +251,10 @@ pub(super) fn assess_with_receipts(
         let key = question_key(&question);
         let accepted = !key.is_empty() && scenario.clarification_question.iter().chain(&rule.accepted_questions)
             .any(|authored| question_key(authored) == key);
-        if accepted && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
+        let provenance = scenario.arc == crate::procedural_sql::ArcTemplate::PalletReconciliation
+            && matches!(scenario.resolution, ResolutionLocus::OffDbLinkingWitness | ResolutionLocus::EvidenceStraddlesTarget)
+            && asks_receipt_provenance(rule, &question);
+        if (accepted || provenance) && rule.required_citations.iter().all(|cell| mentions_cell(&question, cell)) {
             return A::Required;
         }
         // A topic fragment or an echoed number cannot name an operator choice. A full

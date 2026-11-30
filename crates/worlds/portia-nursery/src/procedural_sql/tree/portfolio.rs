@@ -7,11 +7,12 @@ use portia_core::domain::BiasedScaleBand;
 use serde::{Deserialize, Serialize};
 
 use super::calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
+use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use super::{NurseryAct, ScenarioBranchTree, XHardFlavor};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
 use crate::procedural_sql::prompts::InteractionChannel;
 use crate::procedural_sql::{ArcTemplate, CausalWorldState, DbProjectionOp, DispatchFrontier,
-    OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
+    OperationalDisturbances, OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
 
 const WORLDS_PER_FAMILY: usize = 12;
 
@@ -34,8 +35,8 @@ fn projection(arc: ArcTemplate, replicate: usize) -> DbProjectionOp {
         ArcTemplate::CensoredCohort if (replicate / 2).is_multiple_of(2) =>
             DbProjectionOp::Cohort { unfinished_jobs: on },
         ArcTemplate::CensoredCohort => DbProjectionOp::CohortRollup { window_scoped_cap: on },
-        ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on },
-        ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on },
+        ArcTemplate::RollupCleanup => DbProjectionOp::Rollup { retry_fanout: on, period_closed: (replicate / 2) % 3 == 2 },
+        ArcTemplate::GovernedRemediation => DbProjectionOp::Workspace { open_invoice: on, staging_failure: (replicate / 2) % 2 == 1 },
         ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene | ArcTemplate::ExternalTransfer =>
             unreachable!("controls are authored against a concrete physical projection"),
     }
@@ -51,6 +52,43 @@ fn act_for_replicate(replicate: usize) -> NurseryAct {
     }
 }
 
+/// Rotate the eligible dispatch encounters through both operator instructions. Four
+/// calibration replicates put one of each policy on each existing fit/guard fold.
+fn dispatch_report_policy(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> Option<DispatchReportPolicy> {
+    let families = ArcTemplate::REPORTED;
+    if families[episode % families.len()] != ArcTemplate::DispatchWatermark { return None; }
+    let replicate = episode / families.len();
+    let offset = mix64(seed, 0x4445_534b) & 1;
+    let rotation = match purpose {
+        OperationalWorldPurpose::Standard if replicate % 4 == 3 => replicate / 4,
+        OperationalWorldPurpose::Calibration => replicate ^ (replicate / 2),
+        _ => return None,
+    };
+    Some(if (rotation as u64 + offset) & 1 == 0 { DispatchReportPolicy::CoveredSlice } else { DispatchReportPolicy::AwaitClosingBatch })
+}
+
+fn select_dispatch_seed(seed: u64, policy: DispatchReportPolicy, preserve_fold: bool) -> u64 {
+    use DispatchReportPolicy as Policy;
+    if Policy::from_seed(seed) == policy { return seed; }
+    let mask = u64::MAX >> 2;
+    let namespace = seed & !mask;
+    let local = seed & mask;
+    // Move by one full public-site cycle to reverse the policy without changing
+    // the hub or future miss. All further candidates have exactly the same three.
+    let switched = if local < Policy::SITE_CYCLE { local + Policy::SITE_CYCLE } else { local - Policy::SITE_CYCLE };
+    let stride = 2 * Policy::SITE_CYCLE;
+    let residue = switched % stride;
+    let positions = (mask - residue) / stride + 1;
+    let fold = |s| WorldPartition::CalibrationTrain.operational_world_fold(s) % 2;
+    let wanted = fold(seed);
+    for offset in 0..positions {
+        let position = (switched / stride + offset) % positions;
+        let candidate = namespace | (position * stride + residue);
+        if !preserve_fold || fold(candidate) == wanted { return candidate; }
+    }
+    unreachable!("no fitting calibration fold in the dispatch seed stratum")
+}
+
 fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> u64 {
     let namespace = match purpose {
         OperationalWorldPurpose::Calibration => 0,
@@ -60,17 +98,46 @@ fn sampled_seed(purpose: OperationalWorldPurpose, seed: u64, episode: usize) -> 
         OperationalWorldPurpose::Transfer => unreachable!("external sources use their immutable dataset identity"),
     };
     let initial = (namespace << 62) | (mix64(seed, episode as u64 + 1) & (u64::MAX >> 2));
-    if purpose != OperationalWorldPurpose::Calibration { return initial; }
+    let calibration = purpose == OperationalWorldPurpose::Calibration;
 
     // Alternate each arc's independent replicate across fit/guard before running a model.
     // Keep standard, development, control and already-sealed world fold identities stable.
     let families = ArcTemplate::REPORTED.len();
     let parity = ((episode / families + episode % families) % 2) as u32;
     let mut candidate = initial;
-    while WorldPartition::CalibrationTrain.operational_world_fold(candidate) % 2 != parity {
+    while calibration && WorldPartition::CalibrationTrain.operational_world_fold(candidate) % 2 != parity {
         candidate = candidate.wrapping_add(1) & (u64::MAX >> 2);
     }
-    candidate
+    dispatch_report_policy(purpose, seed, episode).map_or(candidate, |policy|
+        select_dispatch_seed(candidate, policy, calibration))
+}
+
+#[test]
+fn dispatch_sample_balances_the_operator_choice_separately_from_the_fit_guard_fold() {
+    use OperationalWorldPurpose::{Calibration, Standard};
+    let families = ArcTemplate::REPORTED;
+    let slot = families.iter().position(|arc| *arc == ArcTemplate::DispatchWatermark).unwrap();
+    for seed in [0, 1, 7, 101, 0xCA11_B000_2026_1116, u64::MAX] {
+        let world = |purpose,replicate| sampled_seed(purpose,seed,slot + families.len() * replicate);
+        let standard: BTreeSet<_> = [3,7,11].map(|r| DispatchReportPolicy::from_seed(world(Standard,r))).into_iter().collect();
+        assert_eq!(standard.len(), 2);
+        let calibration: BTreeSet<_> = (0..4).map(|r| { let s = world(Calibration,r);
+            (WorldPartition::CalibrationTrain.operational_world_fold(s)%2, DispatchReportPolicy::from_seed(s)) }).collect();
+        assert_eq!(calibration.len(), 4);
+        for namespace in 0..4 {
+            for local in [0, 1, u64::MAX >> 2] {
+                let original = (namespace << 62) | local;
+                for policy in [DispatchReportPolicy::CoveredSlice, DispatchReportPolicy::AwaitClosingBatch] {
+                    let sampled = select_dispatch_seed(original, policy, true);
+                    assert_eq!(sampled >> 62, namespace);
+                    assert_eq!(sampled % DispatchReportPolicy::SITE_CYCLE, original % DispatchReportPolicy::SITE_CYCLE);
+                    assert_eq!(DispatchReportPolicy::from_seed(sampled), policy);
+                    assert_eq!(WorldPartition::CalibrationTrain.operational_world_fold(sampled)%2,
+                        WorldPartition::CalibrationTrain.operational_world_fold(original)%2);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -107,8 +174,14 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     episode: usize, band: Option<BiasedScaleBand>) -> ScenarioBranchTree {
     let families = ArcTemplate::REPORTED;
     let replicate = episode / families.len();
+    // Rotate across all four schema shapes in every four independent seeds per family.
+    // Swapping the two low replicate bits keeps the schema schedule distinct from the act schedule.
+    let offset = mix64(seed, (episode % families.len()) as u64);
+    let stratum = replicate / 4 + 2 * (replicate % 2) + (replicate % 4) / 2;
+    let disturbances = OperationalDisturbances::from_stratum(offset.wrapping_add(stratum as u64));
     let seed = sampled_seed(purpose, seed, episode);
     let state = CausalWorldState {
+        disturbances,
         projection: projection(families[episode % families.len()], replicate),
         operational_rows: operational_rows(seed, band),
     };
@@ -133,7 +206,7 @@ pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, see
         .enumerate().map(|(episode, control)| {
             let purpose = OperationalWorldPurpose::Control(control);
             let world_seed = sampled_seed(purpose, seed, usize::from(control != ContextSwitchHygiene));
-            let state = CausalWorldState { projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
+            let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(world_seed), projection: DbProjectionOp::Billing { retained_history: true }, operational_rows: operational_rows(world_seed, None) };
             let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
             super::operational_tree(world, channel, episode)
         }).collect()
@@ -170,8 +243,7 @@ impl Default for BranchTreeConfig {
     }
 }
 
-/// Build a held-out evaluation suite for a specific [`NurseryAct`], sampling across all `38`
-/// `HeldOutEval` domains under `seed`.
+/// Select complete three-turn stories for one act of the seeded held-out portfolio.
 #[must_use]
 pub fn build_act_eval_suite(
     act: NurseryAct,
@@ -188,7 +260,7 @@ pub fn build_act_eval_suite(
     )
 }
 
-/// Build a held-out evaluation suite for `(channel, act)`, sampling across all `38` `HeldOutEval` domains.
+/// Select complete stories for the requested interaction channel and curriculum act.
 #[must_use]
 pub fn build_act_eval_suite_for_channel(
     channel: InteractionChannel,
@@ -208,8 +280,7 @@ pub fn build_act_eval_suite_for_channel(
     )
 }
 
-/// Build a held-out evaluation suite for `act`, permuting `HeldOutEval` domain pools under
-/// `domain_perm_seed` and excluding `exclude_domains`.
+/// Select complete held-out stories for one act, excluding the specified domain slugs.
 #[must_use]
 pub fn build_act_eval_suite_excluding_domains(
     act: NurseryAct,
@@ -230,8 +301,7 @@ pub fn build_act_eval_suite_excluding_domains(
     )
 }
 
-/// Build a held-out evaluation suite for `(channel, act)`, permuting `HeldOutEval` domain pools
-/// under `domain_perm_seed` and excluding `exclude_domains`.
+/// Return as many complete held-out stories as fit the node budget and domain selection.
 #[must_use]
 pub fn build_act_eval_suite_excluding_domains_for_channel(
     channel: InteractionChannel,
@@ -242,29 +312,16 @@ pub fn build_act_eval_suite_excluding_domains_for_channel(
     visibility: Option<SchemaVisibility>,
     exclude_domains: &BTreeSet<String>,
 ) -> Vec<ScenarioBranchTree> {
-    if target_nodes == 0 {
-        return Vec::new();
-    }
     let _ = visibility; // Operational requests always introduce public domain concepts.
-    let mut trees = Vec::new();
-    let mut remaining = target_nodes;
-    for episode in 0.. {
-        if act_for_replicate(episode / ArcTemplate::REPORTED.len()) != act {
-            continue;
-        }
-        let mut tree = sampled_tree(channel, OperationalWorldPurpose::Standard,
-            mix64(seed, domain_perm_seed), episode, None);
-        if exclude_domains.contains(tree.world.domain_slug()) {
-            continue;
-        }
-        tree.nodes.truncate(remaining);
-        remaining -= tree.nodes.len();
-        trees.push(tree);
-        if remaining == 0 {
-            break;
-        }
-    }
-    trees
+    let families = ArcTemplate::REPORTED.len();
+    let budget = target_nodes / crate::procedural_sql::StoryBeat::ALL.len();
+    let suite_seed = mix64(seed, domain_perm_seed);
+    (0..families * WORLDS_PER_FAMILY)
+        .filter(|episode| act_for_replicate(episode / families) == act)
+        .map(|episode| sampled_tree(channel, OperationalWorldPurpose::Standard, suite_seed, episode, None))
+        .filter(|tree| !exclude_domains.contains(tree.world.domain_slug()))
+        .take(budget)
+        .collect()
 }
 
 /// Build the full 216-node operational portfolio over 72 independent held-out worlds.
@@ -399,7 +456,7 @@ pub fn build_transfer_eval_portfolio_for_channel(channel: InteractionChannel, _s
     let mut trees = Vec::new();
     for fixture in ExternalTransferFixture::ALL {
         for case in ExternalTransferCase::ALL {
-            let state = CausalWorldState { projection: DbProjectionOp::Transfer { fixture, case },
+            let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::Transfer { fixture, case },
                 operational_rows: NonZeroU16::new(fixture.rows()).expect("nonempty external anchor") };
             let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Transfer, fixture.seed(), state)
                 .expect("pinned external source must materialize");

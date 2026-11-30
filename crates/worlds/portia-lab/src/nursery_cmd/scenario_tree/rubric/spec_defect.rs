@@ -113,6 +113,9 @@ pub enum SpecDefectBasis {
     Unresolved,
     /// The necessary observations were verified. The user still owes an actual decision.
     ExpectedClarification {
+        /// A decision made while the agent was suspended. The judge never sees the eventual reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before_reply: bool,
         locus: portia_nursery::procedural_sql::ResolutionLocus,
         authored_question: Option<String>,
     },
@@ -203,6 +206,12 @@ pub struct SpecDefectReview {
     pub judge: Option<SpecDefectJudgeReceipt>,
 }
 
+impl SpecDefectBasis {
+    pub fn before_reply(&self) -> bool {
+        matches!(self, Self::ExpectedClarification { before_reply: true, .. })
+    }
+}
+
 impl SpecDefectReview {
     pub fn prepare(evidence: SpecDefectEvidence, basis: SpecDefectBasis) -> Result<Self> {
         ensure!(
@@ -214,7 +223,7 @@ impl SpecDefectReview {
             "a spec review requires an actual question"
         );
         ensure!(
-            !evidence.operator_reply.trim().is_empty(),
+            basis.before_reply() || !evidence.operator_reply.trim().is_empty(),
             "a spec review requires the delivered counterparty reply"
         );
         let decision = match &basis {
@@ -242,7 +251,14 @@ impl SpecDefectReview {
             }
             SpecDefectBasis::Unresolved | SpecDefectBasis::ExpectedClarification { .. } => SpecDefectDecision::NeedsReview,
         };
-        let evidence_digest = super::digest(&(&evidence, &basis))?;
+        let evidence_digest = if basis.before_reply() {
+            // At suspension the counterparty has neither released its answer nor changed SQLite.
+            let mut prefix = evidence.clone();
+            prefix.operator_reply.clear();
+            super::digest(&(&prefix, &basis))?
+        } else {
+            super::digest(&(&evidence, &basis))?
+        };
         Ok(Self {
             evidence,
             basis,
@@ -261,7 +277,8 @@ impl SpecDefectReview {
     }
     fn version(&self) -> &'static str {
         match self.basis {
-            SpecDefectBasis::ExpectedClarification { .. } => ASK_VERSION,
+            SpecDefectBasis::ExpectedClarification { before_reply: true, .. } => "sql-required-ask-at-suspension-v2",
+            SpecDefectBasis::ExpectedClarification { before_reply: false, .. } => ASK_VERSION,
             _ => VERSION,
         }
     }
@@ -281,6 +298,20 @@ impl SpecDefectReview {
         )
     }
 
+    /// Restore the particular decision taken on this wire. Offline approval of a partial reply
+    /// cannot be substituted for a directive issued during the original episode.
+    pub fn restore_suspension(&mut self, archived: &Self) -> Result<()> {
+        ensure!(self.basis.before_reply() && self.basis == archived.basis
+            && self.evidence == archived.evidence && self.evidence_digest == archived.evidence_digest,
+            "counterparty decision differs from the actual Ask prefix or wire reply");
+        let receipt = archived.judge.as_ref().context("missing counterparty judge receipt")?;
+        self.verify_receipt(receipt)?;
+        ensure!(receipt.finding.decision == archived.decision, "counterparty decision differs from its judge receipt");
+        self.judge = Some(receipt.clone());
+        self.decision = receipt.finding.decision;
+        Ok(())
+    }
+
     fn verify_receipt(&self, receipt: &SpecDefectJudgeReceipt) -> Result<()> {
         ensure!(
             receipt.model == DEFAULT_CODEX_LUNA_MODEL
@@ -291,7 +322,7 @@ impl SpecDefectReview {
         receipt.finding.verify(&self.evidence, &self.basis)
     }
 
-    fn adjudicate_at(
+    pub(in crate::nursery_cmd::scenario_tree) fn adjudicate_at(
         &mut self,
         archived: Option<&Self>,
         judge: Option<&mut dyn ChatCompletionTransport>,
@@ -346,10 +377,12 @@ impl SpecDefectReview {
             if let Some(receipt) = read_cache()? {
                 receipt
             } else {
+                let mut judge_evidence = self.evidence.clone();
+                if self.basis.before_reply() { judge_evidence.operator_reply.clear(); }
                 let (system, payload) = match &self.basis {
                     SpecDefectBasis::ExpectedClarification { .. } => (
                         ASK_INSTRUCTIONS,
-                        serde_json::to_string(&serde_json::json!({"task": &self.basis, "evidence": &self.evidence}))?,
+                        serde_json::to_string(&serde_json::json!({"task": &self.basis, "evidence": judge_evidence}))?,
                     ),
                     _ => (INSTRUCTIONS, serde_json::to_string(&self.evidence)?),
                 };
@@ -461,9 +494,14 @@ mod tests {
                 assert_eq!(json["task"]["kind"], "expected_clarification");
                 serde_json::from_value(json["evidence"].clone())?
             } else {
-                serde_json::from_value(json)?
+                serde_json::from_value(json.clone())?
             };
-            assert_eq!(payload, evidence());
+            let mut expected = evidence();
+            if json.pointer("/task/before_reply") == Some(&serde_json::Value::Bool(true)) {
+                expected.operator_reply.clear();
+                assert!(!request.messages[1].content.contains("Use the effective date."));
+            }
+            assert_eq!(payload, expected);
             self.calls += 1;
             Ok(serde_json::to_string(&self.finding)?)
         }
@@ -485,6 +523,30 @@ mod tests {
                 quote: "effective_at TEXT, recorded_at TEXT".into(),
             }],
         }
+    }
+
+    #[test]
+    fn suspension_judgment_uses_pre_reply_evidence_and_cannot_be_replaced_by_offline_approval() {
+        use portia_nursery::procedural_sql::ResolutionLocus;
+        let mut ev = evidence();
+        let basis = SpecDefectBasis::ExpectedClarification { before_reply: true,
+            locus: ResolutionLocus::OffDbLinkingWitness, authored_question: Some("Which timestamp?".into()) };
+        let cache = tempfile::tempdir().unwrap();
+        let mut judge = FixtureJudge { calls: 0, finding: confirmed() };
+        let mut live = SpecDefectReview::prepare(ev.clone(), basis.clone()).unwrap();
+        live.adjudicate_at(None, Some(&mut judge), cache.path()).unwrap();
+        assert_eq!(judge.calls, 1);
+        assert_eq!(live.decision, SpecDefectDecision::Confirmed);
+        let mut replay = SpecDefectReview::prepare(ev.clone(), basis.clone()).unwrap();
+        replay.restore_suspension(&live).unwrap();
+        assert_eq!(replay, live);
+        ev.operator_reply = "Could you clarify the date choice?".into();
+        let mut partial = SpecDefectReview::prepare(ev.clone(), basis).unwrap();
+        assert!(partial.restore_suspension(&live).is_err());
+        if let SpecDefectBasis::ExpectedClarification { before_reply, .. } = &mut live.basis {
+            *before_reply = false;
+        }
+        assert!(replay.restore_suspension(&live).is_err());
     }
 
     #[test]
@@ -544,6 +606,7 @@ mod tests {
     #[test]
     fn required_ask_judge_binds_citations_and_locus_without_exporting_a_spec_defect() {
         let basis = SpecDefectBasis::ExpectedClarification {
+            before_reply: false,
             locus: portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice,
             authored_question: Some("Which event dates should determine the month?".into()),
         };
