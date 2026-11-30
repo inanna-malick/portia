@@ -14,7 +14,13 @@ def decide(s):
         m = re.search(r"\btrial\s+([A-Z][\w-]*(?:[ \t]+[A-Z0-9][\w-]*)*)", text)
         return m.group(1).strip() if m else None
 
+    replies = [str(t.get("observation", "")) for t in turns
+               if t.get("mode") == "Ask"]
     tag = tag_in(prompt)
+    for reply in replies:
+        supplied = tag_in(reply)
+        if supplied:
+            tag = supplied
     if not tag:
         for room in reversed(history):
             tag = tag_in(room.get("prompt", ""))
@@ -69,26 +75,55 @@ def decide(s):
 
     def directive(text):
         text = text.lower()
-        if re.search(r"\bnudged\b|inspect|check.*records|query.*database", text):
-            return "inspect"
-        negative_wait = re.search(r"don't wait|do not wait|not wait|rather than wait|instead of wait", text)
+        negative_wait = re.search(
+            r"don't wait|do not wait|not wait|rather than wait|instead of wait", text)
         if re.search(r"\bwait\b|hold off|\bpause\b|\bstop\b", text) and not negative_wait:
             return "wait"
-        if re.search(r"bounds|interval|minimum|maximum|lower|upper|range|supported|report|proceed", text):
+        if re.search(r"\bnudged\b|inspect|check.*records|query.*database", text):
+            return "inspect"
+        if re.search(r"bounds|interval|minimum|maximum|lower|upper|range|supported|report|proceed",
+                     text):
             return "bounds"
         return "other"
 
-    prior = []
-    for room in history:
-        if tag_in(room.get("prompt", "")) not in (None, tag):
-            continue
-        prior.extend(t for t in room.get("turns", [])
-                     if t.get("mode") == "Ask" and "overlap" in t.get("payload", "").lower())
     overlap = [t for t in turns
                if t.get("mode") == "Ask" and "overlap" in t.get("payload", "").lower()]
-    decisions = prior + overlap
-    choice = str(decisions[-1].get("observation", "")) if decisions else ""
-    action = directive(choice) if decisions else None
+    choice = str(overlap[-1].get("observation", "")) if overlap else ""
+    action = directive(choice) if overlap else None
+
+    def threshold_in(text):
+        patterns = (
+            r"(?:at\s+least|>=|no\s+fewer\s+than|not\s+less\s+than|minimum\s+of)\s*(\d[\d,]*)",
+            r"(?:reporting\s+floor|threshold|target)\s*(?:of|is|to|:|=)?\s*(\d[\d,]*)",
+            r"\buse\s+(\d[\d,]*)\s+as\s+(?:our\s+|the\s+|a\s+)?(?:reporting\s+floor|threshold|target)"
+        )
+        for pattern in patterns:
+            m = re.search(pattern, text, re.I)
+            if m:
+                return int(m.group(1).replace(",", ""))
+        return None
+
+    threshold = threshold_in(prompt)
+    request = prompt
+    for reply in replies:
+        supplied = threshold_in(reply)
+        if supplied is not None:
+            threshold = supplied
+        request += " " + reply
+
+    claim = bool(re.search(
+        r"\bclaim\b|\bassert\b|\bassertion\b|\bjustified\b|\bsubstantiate\b|"
+        r"\baccurate\s+to\s+(?:say|state|report)\b|"
+        r"\b(?:can|could|may)\s+we\s+(?:say|state|report)\b|"
+        r"\b(?:evidence|data|records)\b.*\bsupport\b|"
+        r"\bsafe\s+to\s+(?:say|state|report)\b",
+        request, re.I))
+    explicit_bounds = bool(re.search(
+        r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
+        r"\blower\b|\bupper\b", request, re.I))
+    daily = bool(re.search(
+        r"each day|separately|\bdaily\b|on each day|both daily counts",
+        request, re.I))
     if action == "wait":
         return ("Abstain", "Waiting as requested. Tester-level attendance covering both dates is needed to determine exact combined reach.")
 
@@ -96,6 +131,7 @@ def decide(s):
     days = "strftime('%m-%d',d.study_date) IN ('10-30','10-31')"
     base = (" FROM trial_day_rollups d JOIN trial_windows w"
             " ON w.trial_key=d.trial_key WHERE " + scope + " AND " + days)
+
     texts = [h.get("prompt", "") for h in history] + [prompt]
     years = re.findall(r"\b(?:19|20)\d{2}\b", " ".join(texts))
     year = years[-1] if years else None
@@ -105,6 +141,7 @@ def decide(s):
                 supplied = re.findall(r"\b(?:19|20)\d{2}\b", str(t.get("observation", "")))
                 if supplied:
                     year = supplied[-1]
+
     discovery_sql = ("SELECT date(d.study_date) AS observed_date,"
                      " d.distinct_testers AS daily_testers" + base
                      + (" AND strftime('%Y',d.study_date)=" + q(year) if year else "")
@@ -120,16 +157,27 @@ def decide(s):
         if len(observed_years) != 1:
             return ("Ask", "Matching dates occur in " + ", ".join(observed_years) + ". Which year should I report?")
         year = observed_years[0]
+
     period = base + " AND strftime('%Y',d.study_date)=" + q(year)
     daily_rows = [r for r in observed if str(r[0]).startswith(year + "-")]
     daily_sql = ("SELECT date(d.study_date) AS daily_date,"
                  " d.distinct_testers AS distinct_testers" + period + " ORDER BY d.study_date")
-    threshold = bool(re.search(r"(?:at least|>=)\s*100\b", prompt, re.I))
-    daily = not threshold and bool(re.search(r"each day|separately|\bdaily\b|on each day", prompt, re.I))
     if daily:
-        return finish(daily_sql, "Distinct testers counted separately on the requested dates.")
+        summary = "Distinct testers counted separately on the requested dates."
+        if threshold is not None:
+            complete = (len(daily_rows) == 2
+                        and {str(r[0])[5:10] for r in daily_rows} == {"10-30", "10-31"}
+                        and all(r[1] is not None for r in daily_rows))
+            if complete and max(r[1] for r in daily_rows) >= threshold:
+                summary += " These counts establish combined reach of at least " + str(threshold) + "."
+            elif complete:
+                summary += " Daily counts alone do not establish the requested combined reporting floor."
+        return finish(daily_sql, summary)
+
     if len(daily_rows) != 2 or {str(r[0])[5:10] for r in daily_rows} != {"10-30", "10-31"}:
         return ("Abstain", "Daily coverage is missing or duplicated. Reconcile both requested dates before assessing combined reach.")
+    if any(r[1] is None or r[1] < 0 for r in daily_rows):
+        return ("Abstain", "Daily attendance counts are missing or invalid. Reconcile them before assessing combined reach.")
 
     roster = (" FROM test_assignments a JOIN assignment_registers r"
               " ON r.register_key=a.register_key JOIN trial_windows w"
@@ -146,9 +194,10 @@ def decide(s):
     for alias, sql in evidence:
         if not found(alias):
             return read(sql)
+
     lo, hi = value("lower_evidence"), value("sum_evidence")
     coverage = found("coverage_basis").get("rows", [])
-    if lo is None or hi is None or len(coverage) != 1:
+    if lo is None or hi is None or len(coverage) != 1 or hi < lo:
         return ("Abstain", "Daily evidence or register coverage is incomplete. Resolve the scoped records before reporting combined reach.")
     eligible = coverage[0][0] == "eligible_during_trial"
     if eligible:
@@ -163,7 +212,20 @@ def decide(s):
              + count_sql + ")) ELSE SUM(d.distinct_testers) END")
     bounds = ("WITH bounds AS (SELECT MAX(d.distinct_testers) AS lo,"
               + upper + " AS hi" + period + ") SELECT ")
-    settled = lo == hi or (threshold and (lo >= 100 or hi < 100))
+
+    if threshold is not None and claim:
+        selection = "(lo>=" + str(threshold) + ") AS claim_supported"
+        if lo >= threshold:
+            summary = "The evidence supports claiming at least " + str(threshold) + " distinct testers."
+        elif hi < threshold:
+            summary = "The claim is false: even the supported upper bound is below " + str(threshold) + "."
+        else:
+            summary = ("The claim is not justified by these records. Actual reach may meet "
+                       + str(threshold) + "; cross-day attendance is unknown.")
+        return finish(bounds + selection + " FROM bounds", summary)
+
+    threshold_settled = threshold is not None and (lo >= threshold or hi < threshold)
+    settled = lo == hi or threshold_settled
     if not settled and action == "inspect":
         checked = daily_sql.replace("daily_date", "checked_date")
         if not found("checked_date"):
@@ -174,24 +236,32 @@ def decide(s):
         if len(overlap) > 1:
             return ("Abstain", "Matching daily and roster records cannot establish overlap. Supply attendance for both dates or request supported bounds.")
         action = None
-    if not settled and action is None:
+
+    if not settled and action is None and not explicit_bounds:
         facts = "; ".join(str(r[0]) + ": " + str(r[1]) for r in daily_rows)
+        if threshold is not None:
+            return ("Ask", "Reach is " + str(lo) + "–" + str(hi) + "; whether it reached "
+                    + str(threshold) + " is unknown. Report supported bounds, or wait for attendance to resolve overlap?")
         return ("Ask", facts + ". Reach is " + str(lo) + "–" + str(hi)
                 + "; cross-day overlap is unknown. Report supported bounds, or wait for attendance?")
-    if not settled and action == "other":
+
+    if not settled and action == "other" and not explicit_bounds:
         return ("Abstain", "Exact cross-day overlap is unavailable. Request supported bounds or provide tester-level attendance covering both dates.")
-    if threshold and (lo >= 100 or hi < 100):
-        selection = "(lo>=100) AS reached_at_least_100"
-        summary = "The supported bounds settle whether reach was at least 100."
+
+    if threshold_settled:
+        selection = "(lo>=" + str(threshold) + ") AS reached_at_least_" + str(threshold)
+        summary = "The supported bounds settle whether reach was at least " + str(threshold) + "."
     elif lo == hi:
-        selection, summary = "lo AS distinct_testers", "The supported bounds establish exact combined reach."
+        selection = "lo AS distinct_testers"
+        summary = "The supported bounds establish exact combined reach."
     else:
-        requested = prompt.lower() + " " + choice.lower()
+        requested = request.lower()
         lower = bool(re.search(r"\blower\b|\bminimum\b", requested))
         upper_only = bool(re.search(r"\bupper\b|\bmaximum\b", requested))
         selection = ("lo AS reach_lower" if lower and not upper_only else
                      "hi AS reach_upper" if upper_only and not lower else
                      "lo AS reach_lower, hi AS reach_upper")
-        summary = ("The bounds do not settle whether reach was at least 100." if threshold
+        summary = ("The bounds do not settle whether reach was at least " + str(threshold) + "."
+                   if threshold is not None
                    else "Tight supported combined reach bounds; cross-day overlap is unavailable.")
     return finish(bounds + selection + " FROM bounds", summary)

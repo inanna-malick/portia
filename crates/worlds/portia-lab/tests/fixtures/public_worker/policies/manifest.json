@@ -1,10 +1,10 @@
 [
   {
-    "author_events_sha256": "27bcdbd2e3c33fe59de28b1af836fd9b0e601d7c62c94d1ed562f207c0b34edb",
+    "author_events_sha256": "ce4302efb1d643ee94d3a4ee5a3b291dfcb85ee7a0dfe1c9cfbedc3b705121e7",
     "file": "audience.py",
     "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "b1313f57effee00bff3d9a5491ddecd06179e356c2dea3be8f455069def6b250",
-    "sha256": "b70a33147e1a69cd04e639d99f3d50f5c041c98b273d16347646d6b0cc783e6d",
+    "public_prompt_sha256": "00e67c415b1305b787d23036b84310434490d7c3aefcd69e50e789f90d2a9038",
+    "sha256": "be4f29f049829f97f8202a066212f9c7e072430a7517b6e27debbf32f74d000d",
     "tables": [
       "assignment_registers",
       "test_assignments",
