@@ -140,6 +140,16 @@ impl ChatCompletionTransport for RecordingJudge {
                 saved.request_sha256 == digest,
                 "the production prompt, schema or public evidence changed"
             );
+            // Publish the exact request and schema only after matching the first-pass
+            // hash. This export uses offline data and never invokes the reviewer.
+            if let Some(dir) = std::env::var_os("PORTIA_ASK_QUALIFICATION_REQUESTS") {
+                let dir = Path::new(&dir);
+                fs::create_dir_all(dir)?;
+                fs::write(
+                    dir.join(format!("{}.json", saved.id)),
+                    serde_json::to_vec(&(request, schema))?,
+                )?;
+            }
             saved
                 .raw_response
                 .clone()
