@@ -114,7 +114,7 @@ pub(super) fn audience(
 }
 
 pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
-    if (model.seed >> 8) % 2 == 0 { return None }
+    if (model.seed >> 8).is_multiple_of(2) { return None }
     match model.state.projection {
         DbProjectionOp::Cohort { .. } => {
             let b = domains::jobs::names(model);

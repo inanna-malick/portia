@@ -67,7 +67,7 @@ pub(super) fn billing(
 
 pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> Option<String> {
     let DbProjectionOp::Billing { retained_history } = model.state.projection else { return None };
-    if (model.seed >> 8) % 2 == 0 { return None }
+    if (model.seed >> 8).is_multiple_of(2) { return None }
     let b = domains::billing::names(model);
     let (name, unit, customer) = (b.focal, b.unit, b.customer);
     Some(match beat {
