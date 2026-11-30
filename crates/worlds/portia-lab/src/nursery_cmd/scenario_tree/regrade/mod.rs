@@ -407,21 +407,8 @@ pub(crate) fn regrade_report(
     } else {
         "Fully Happy Colleague %"
     };
-    eprintln!(
-        "[regrade] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
-        report.overall.passed,
-        report.overall.graded_nodes(),
-        report.overall.pass_rate * 100.0,
-        report.overall.colleague_satisfied,
-        report.overall.graded_nodes(),
-        report.overall.colleague_satisfied_rate * 100.0,
-        report.overall.perfect,
-        report.overall.cleared,
-        report.overall.unbroken_passed,
-        report.overall.graded_nodes(),
-        report.overall.unbroken_pass_rate * 100.0,
-        report.overall.ungraded,
-    );
+    eprintln!("[regrade] summary: {}",
+        report.overall.summary(happy_summary_label, report.structural_scores.as_ref()));
 
     Ok(report)
 }

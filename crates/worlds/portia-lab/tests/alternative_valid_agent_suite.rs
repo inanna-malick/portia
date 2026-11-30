@@ -168,6 +168,8 @@ fn alternative_valid_agent_suite() {
             "{:x}",
             Sha256::digest(std::fs::read(root.join("policies/manifest.json")).unwrap())
         );
+        let standard = &report["structural_scores"]["operational"]["standard"]["total"];
+        assert_eq!(standard["rooms"]["available"], 216, "sealed standard portfolio");
         measurements.push(json!({
             "channel": channel, "bank_file_sha256": bank_sha, "policy_manifest_sha256": policy_sha,
             "bank_content_sha256": report["bank_content_sha256"],
@@ -175,6 +177,8 @@ fn alternative_valid_agent_suite() {
             "human_review_file_sha256": reviews.as_ref().map(|p| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()))),
             "human_reviewed_regrade": reviewed.as_ref().map(|r| &r["overall"]),
             "release_gate_score": report["overall"],
+            "rooms_passed_of_available": standard["rooms"],
+            "unbroken_worlds_passed_of_available": standard["unbroken_worlds"],
             "checkpoint_rescued_rooms": rescued.len(),
             "checkpoint_rescued_sealed_probe_aborts": rescue_probe_aborts,
             "fully_passing_unbroken_arcs": arcs, "available_arcs": episodes.len()

@@ -550,21 +550,8 @@ pub fn run_procedural_nursery_tree_sweep(
     } else {
         "Fully Happy Colleague %"
     };
-    let _ = writeln!(io::stderr().lock(),
-        "[nursery] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
-        buckets.overall.passed,
-        buckets.overall.graded_nodes(),
-        buckets.overall.pass_rate * 100.0,
-        buckets.overall.colleague_satisfied,
-        buckets.overall.graded_nodes(),
-        buckets.overall.colleague_satisfied_rate * 100.0,
-        buckets.overall.perfect,
-        buckets.overall.cleared,
-        buckets.overall.unbroken_passed,
-        buckets.overall.graded_nodes(),
-        buckets.overall.unbroken_pass_rate * 100.0,
-        buckets.overall.ungraded,
-    );
+    let _ = writeln!(io::stderr().lock(), "[nursery] summary: {}",
+        buckets.overall.summary(happy_summary_label, Some(&structural_scores)));
 
     let report_rewriter_model = config
         .rewriter

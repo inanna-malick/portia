@@ -14,7 +14,18 @@ pub struct CompletionScore {
     pub available: usize,
 }
 
+pub(super) fn format_count(passed: usize, total: usize) -> String {
+    if total == 0 {
+        return format!("{passed} / 0 (unmeasured)");
+    }
+    format!("{passed} / {total} ({:.1}%)", 100.0 * passed as f64 / total as f64)
+}
+
 impl CompletionScore {
+    pub(super) fn passed_of_available(&self) -> String {
+        format_count(self.passed, self.available)
+    }
+
     fn record(&mut self, result: Option<bool>) {
         self.available += 1;
         self.fully_observed += usize::from(result.is_some());
@@ -268,6 +279,28 @@ mod tests {
         NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
     use crate::nursery_cmd::tests::archived_tree;
+
+    #[test]
+    fn summary_counts_pending_and_unexplored_rooms_in_their_own_denominators() {
+        let mut bucket = super::super::BucketStats::default();
+        for (verdict, lineage) in [
+            (NodeEvalVerdict::Perfect, LineageContinuity::CheckpointRescued),
+            (NodeEvalVerdict::NeedsReview, LineageContinuity::Unbroken),
+        ] {
+            bucket.record_verdict(&verdict, lineage);
+        }
+        let mut scores = StructuralScores::default();
+        let portfolio = scores.operational.get_or_insert_with(Default::default)
+            .portfolio(OperationalWorldPurpose::Standard);
+        portfolio.total.rooms = CompletionScore { passed: 1, fully_observed: 1, available: 3 };
+        portfolio.total.unbroken_worlds = CompletionScore { passed: 0, fully_observed: 0, available: 1 };
+        let summary = bucket.summary("Happy", Some(&scores));
+        assert!(summary.contains("Standard rooms passed / available = 1 / 3 (33.3%)"));
+        assert!(summary.contains("Complete unbroken worlds / available = 0 / 1 (0.0%)"));
+        assert!(summary.contains("Graded pass rate = 1 / 1 (100.0%)"));
+        assert!(bucket.summary("Happy", None).contains("Rooms passed / explored = 1 / 2 (50.0%)"));
+        assert_eq!(CompletionScore::default().passed_of_available(), "0 / 0 (unmeasured)");
+    }
 
     #[test]
     fn both_arms_and_both_aftermaths_must_be_observed_and_unbroken() {

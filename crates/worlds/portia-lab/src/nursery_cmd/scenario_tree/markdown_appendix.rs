@@ -326,7 +326,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
 
         if self.overall.flagged_spec_defects > 0 || self.overall.needs_review > 0 {
-            let _ = writeln!(out, "Confirmed spec defects in {} scored rooms. {} rooms await spec review.\n",
+            let _ = writeln!(out, "Confirmed spec defects in {} scored rooms. {} rooms await review.\n",
                 self.overall.flagged_spec_defects, self.overall.needs_review);
         }
         // 2. Overall & by-depth summary
@@ -334,12 +334,13 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Tree Slice | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Tree Slice | Passed / explored rooms | Passed / graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |");
         let _ = writeln!(
             out,
-            "| **Overall (`HeldOutEval`)** | **`{} / {}`** | **{}** | **{}** | {} | **{}** | `{}` |",
+            "| **Overall (`HeldOutEval`)** | **{}** | **`{} / {}`** | **{}** | **{}** | {} | **{}** | `{}` |",
+            self.overall.explored_completion().passed_of_available(),
             self.overall.passed,
             self.overall.graded_nodes(),
             format_rate(self.overall.graded_nodes(), self.overall.pass_rate),
@@ -356,7 +357,8 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             };
             let _ = writeln!(
                 out,
-                "| `depth = {depth}` ({role}) | `{} / {}` | {} | {} | {} | {} | `{}` |",
+                "| `depth = {depth}` ({role}) | {} | `{} / {}` | {} | {} | {} | {} | `{}` |",
+                stats.explored_completion().passed_of_available(),
                 stats.passed,
                 stats.graded_nodes(),
                 format_rate(stats.graded_nodes(), stats.pass_rate),
@@ -385,16 +387,16 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         if let Some(scores) = &self.structural_scores {
             if let Some(portfolios) = &scores.operational {
                 let _ = writeln!(out, "### Operational portfolios\n");
-                let _ = writeln!(out, "| Portfolio | Family | Rooms passed / graded | Unbroken worlds passed / graded | Graded / available worlds | Pending rooms |");
-                let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: |");
+                let _ = writeln!(out, "| Portfolio | Family | Rooms passed / available | Rooms passed / graded | Complete unbroken worlds / available | Unbroken worlds passed / graded | Pending rooms |");
+                let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: | ---: |");
                 let cohorts = [("Standard", &portfolios.standard), ("Development", &portfolios.development), ("Calibration", &portfolios.calibration), ("External transfer", &portfolios.transfer)];
                 for (label, portfolio) in cohorts.into_iter().filter_map(|(k,v)| v.as_ref().map(|v| (k.to_owned(),v)))
                     .chain(portfolios.controls.iter().map(|(k,v)| (format!("Control ({k:?})"),v))) {
                     for (family, count) in std::iter::once(("All", &portfolio.total)).chain(portfolio.by_family.iter().map(|(k,v)| (k.slug(),v))) {
                         let worlds = &count.unbroken_worlds;
                         let rooms = &count.rooms;
-                        let _ = writeln!(out, "| {label} | {family} | {} / {} | {} / {} | {} / {} | {} |",
-                            rooms.passed, rooms.fully_observed, worlds.passed, worlds.fully_observed, worlds.fully_observed, worlds.available, count.needs_review);
+                        let _ = writeln!(out, "| {label} | {family} | {} | {} / {} | {} | {} / {} | {} |",
+                            rooms.passed_of_available(), rooms.passed, rooms.fully_observed, worlds.passed_of_available(), worlds.passed, worlds.fully_observed, count.needs_review);
                     }
                 }
                 let _ = writeln!(out);
@@ -434,7 +436,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Task Kind | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Task Kind | Passed / Graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut tasks: Vec<(&String, &BucketStats)> = self.by_task_kind.iter().collect();
@@ -462,7 +464,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Roguelite Act | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+                "| Roguelite Act | Passed / Graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
             for (&tier, stats) in &self.by_act {
@@ -489,7 +491,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         if !self.by_difficulty_tier.is_empty() {
             let _ = writeln!(out, "## {next_sec}. By Difficulty Tier (easy / medium / hard / xhard)\n");
             next_sec += 1;
-            let _ = writeln!(out, "| Tier | Nodes | Passed | Pass % | {happy_col_header} | Unbroken | Ungraded |");
+            let _ = writeln!(out, "| Tier | Nodes | Passed | Graded pass % | {happy_col_header} | Unbroken | Ungraded |");
             let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
             for tier in portia_nursery::EvalDifficultyTier::ALL {
                 if let Some(stats) = self.by_difficulty_tier.get(tier.slug()) {
@@ -512,7 +514,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Schema Archetype | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+                "| Schema Archetype | Passed / Graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
             for (&arch, stats) in archetypes {
@@ -536,7 +538,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Physical schema trait | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Physical schema trait | Passed / Graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut traits: Vec<(&String, &BucketStats)> = self.by_schema_trait.iter().collect();
@@ -563,7 +565,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Language | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Language | Passed / Graded | Graded pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut langs: Vec<(&ScenarioLanguage, &BucketStats)> = self.by_language.iter().collect();
@@ -591,7 +593,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Episode | Domain | Tables × Cols | Passed / Graded | Pass % | {happy_col_header} | Unbroken Run | Ungraded |"
+            "| Episode | Domain | Tables × Cols | Passed / Graded | Graded pass % | {happy_col_header} | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(
             out,

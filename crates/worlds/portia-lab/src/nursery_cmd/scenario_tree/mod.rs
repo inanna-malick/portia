@@ -215,6 +215,7 @@ pub struct BucketStats {
     pub cleared: usize,
     #[serde(default)]
     pub unbroken_passed: usize,
+    /// Historical fraction among graded nodes. Pending rooms are included in `nodes`.
     pub pass_rate: f64,
     #[serde(default)]
     pub colleague_satisfied_rate: f64,
@@ -229,6 +230,24 @@ impl BucketStats {
         self.record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.flagged_spec_defects += usize::from(rec.spec_reviews.iter().any(spec_defect::SpecDefectReview::is_confirmed));
         self.needs_review += usize::from(matches!(rec.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::NeedsReview));
+    }
+
+    fn explored_completion(&self) -> CompletionScore {
+        CompletionScore { passed: self.passed, fully_observed: self.graded_nodes(), available: self.nodes }
+    }
+
+    fn summary(&self, happy_label: &str, scores: Option<&StructuralScores>) -> String {
+        let standard = scores.and_then(|s| s.operational.as_ref()).and_then(|o| o.standard.as_ref());
+        let headline = if let Some(s) = standard {
+            format!("Standard rooms passed / available = {} | Complete unbroken worlds / available = {}",
+                    s.total.rooms.passed_of_available(), s.total.unbroken_worlds.passed_of_available())
+        } else {
+            format!("Rooms passed / explored = {}", self.explored_completion().passed_of_available())
+        };
+        let graded = self.graded_nodes();
+        format!("{headline} | Graded pass rate = {} | {happy_label} among graded = {} | Perfect/Cleared = {}/{} | Unbroken / graded = {} | Ungraded = {} (needs review = {})",
+                scoreboard::format_count(self.passed, graded), scoreboard::format_count(self.colleague_satisfied, graded),
+                self.perfect, self.cleared, scoreboard::format_count(self.unbroken_passed, graded), self.ungraded, self.needs_review)
     }
 
     pub fn graded_nodes(&self) -> usize {
