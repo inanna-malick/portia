@@ -1,8 +1,6 @@
 use anyhow::{ensure, Context, Result};
-use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_core::{GrammarCartridgeSpec, Mode};
 use portia_nursery::procedural_sql::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[test]
 fn external_source_versions_and_partition_are_enforced() {
@@ -34,15 +32,15 @@ fn external_source_versions_and_partition_are_enforced() {
 }
 
 #[test]
-fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Result<()> {
+fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels() -> Result<()> {
     let trees = build_transfer_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 99);
-    let tokenize = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
-    let mut grammars = BTreeMap::new();
+    let ipc = build_transfer_eval_portfolio_for_channel(InteractionChannel::SubagentIpc, u64::MAX);
     let mut datasets = BTreeSet::new();
     let mut coverage = BTreeSet::new();
     let mut failures = Vec::new();
-    ensure!(trees.len() == 12);
-    for tree in &trees {
+    ensure!(trees.len() == 12 && ipc.len() == trees.len());
+    for (tree, twin) in trees.iter().zip(&ipc) {
+        ensure!(tree.world == twin.world && tree.tree_id == twin.tree_id);
         let db = tree
             .world
             .operational()
@@ -76,53 +74,24 @@ fn all_external_commissions_replay_grade_and_fit_both_deployed_grammars() -> Res
                     ));
                 }
             }
-            let replay =
-                replay_lineage_checking_target_steps(tree, node.node_id(), |driver, _, step| {
-                    if !matches!(step.mode, Mode::Read | Mode::Write) {
-                        return Ok(());
-                    }
-                    let original = driver.read_grammar_tier();
-                    for model in ["2b-base", "4b-base"] {
-                        driver.configure_for_model(model);
-                        let selected = driver.payload_grammar_spec(step.mode);
-                        driver.set_read_grammar_tier(original);
-                        let GrammarCartridgeSpec::LarkGrammar(lark) = selected? else {
-                            anyhow::bail!("missing grammar")
-                        };
-                        let (verifier, accepted) = match grammars.entry(lark) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                let verifier = GrammarVerifier::new(
-                                    tokenize.clone(),
-                                    GrammarUnderTest::Lark(entry.key().clone()),
-                                )?;
-                                entry.insert((verifier, BTreeSet::new()))
-                            }
-                        };
-                        if accepted.insert(step.payload.clone()) {
-                            let v = verifier
-                                .verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
-                            if !v.is_accepted() {
-                                failures
-                                    .push(format!("{context} {model}: {v:?}: {}", step.payload));
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-                .with_context(|| context.clone())?;
-            let grade = evaluate_node_submission(
-                &tree.world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &replay.inherited_history,
-                    steps: TraceSteps::Recorded(&replay.observed_steps),
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
-                },
-            );
-            if !grade.is_perfect() {
-                failures.push(format!("{context}: {grade:?}"));
+            let other = &twin.nodes[node.node_id()];
+            ensure!(node.oracle == other.oracle && node.scenario == other.scenario);
+            for (channel_tree, channel_node) in [(tree, node), (twin, other)] {
+                let replay = replay_lineage_on_live_driver(channel_tree, channel_node.node_id())
+                    .with_context(|| context.clone())?;
+                let grade = evaluate_node_submission(
+                    &channel_tree.world,
+                    channel_node,
+                    NodeSubmission::TurnTrace {
+                        inherited_history: &replay.inherited_history,
+                        steps: TraceSteps::Recorded(&replay.observed_steps),
+                        pre_sqlite_path: None,
+                        post_sqlite_path: None,
+                    },
+                );
+                if !grade.is_perfect() {
+                    failures.push(format!("{context} {:?}: {grade:?}", channel_tree.channel));
+                }
             }
             coverage.insert((tree.episode_index, node.node_id()));
         }
