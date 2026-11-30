@@ -1,6 +1,8 @@
 //! Regrade recorded SQLite states and checkpoints against `H = 0` shadow-SQLite + parallelized
 //! cached/live `sql-human-sim-v4` colleague evaluation (`ClientVisibleSession`).
 
+pub(super) mod human_reviews;
+use human_reviews::{HumanReviewReceipt, HumanReviews, ReviewKind};
 use super::rubric::{
     finalize_prepared_rubric, prepare_room_rubric, GradingMode, PreparedRubricCheck, RubricRecord,
 };
@@ -50,6 +52,7 @@ enum PendingNodeRubric {
         old_rubric: Option<RubricRecord>,
         use_official: bool,
         structural_replay: bool,
+        human_review: Option<Box<HumanReviewReceipt>>,
     },
 }
 
@@ -57,8 +60,16 @@ enum PendingNodeRubric {
 /// [`NodeEvalVerdict`] (`Perfect | Cleared | Failed`) and `sql-human-sim-v4` colleague reaction
 /// (`Satisfied | Friction | Misled`), parallelizing cached/live rubric checks in Pass 2.
 pub fn regrade_report_with_bank(
+    report: super::ProceduralTreeSweepReport,
+    bank: &NurseryScenarioBankJson,
+) -> Result<super::ProceduralTreeSweepReport> {
+    regrade_report(report, bank, None)
+}
+
+pub(crate) fn regrade_report(
     mut report: super::ProceduralTreeSweepReport,
     bank: &NurseryScenarioBankJson,
+    human_reviews_path: Option<&Path>,
 ) -> Result<super::ProceduralTreeSweepReport> {
     ensure!(
         report.schema_version == super::ReportSchemaVersion::V3,
@@ -70,8 +81,11 @@ pub fn regrade_report_with_bank(
         report.channel.cli_slug(),
         bank.channel.cli_slug()
     );
-    report.bank_identity.as_ref().context("archived report has no bank binding and is read-only")?
-        .verify_report(&report, bank)?;
+    let identity = report.bank_identity.as_ref().context("archived report has no bank binding and is read-only")?;
+    identity.verify_report(&report, bank)?;
+    let mut human_reviews = human_reviews_path
+        .map(|path| HumanReviews::load(path, &identity.bank_content_sha256))
+        .transpose()?.unwrap_or_default();
     let tree_by_id: BTreeMap<&str, &ScenarioBranchTree> =
         bank.trees.iter().map(|t| (t.tree_id.as_str(), t)).collect();
     let pkt_by_key: BTreeMap<(String, usize), super::ForensicFailurePacket> = report
@@ -81,7 +95,7 @@ pub fn regrade_report_with_bank(
         .map(|p| ((p.tree_id.clone(), p.node_id), p))
         .collect();
 
-    let judge_ungraded = std::env::var_os("PORTIA_JUDGE_UNGRADED")
+    let judge_ungraded = human_reviews_path.is_none() && std::env::var_os("PORTIA_JUDGE_UNGRADED")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !report.self_check && judge_ungraded {
         super::rubric::preflight_verify_official_sweep_judge(false, false)?;
@@ -191,6 +205,10 @@ pub fn regrade_report_with_bank(
             let reviews = super::node_runner::review::review_asks(tree, &visible_node, &rec.inherited_history,
                 &ev_turns, &pre, rec.canonical_intent.as_deref(), &rec.spec_reviews, judge_ungraded, report.bank_identity.as_ref().map(|id| id.bank_content_sha256.as_str()), true)?;
             rec.spec_reviews = reviews;
+            for review in rec.spec_reviews.iter_mut().filter(|r| r.basis.before_reply()
+                && r.grading_decision() == super::spec_defect::SpecDefectDecision::NeedsReview) {
+                review.human_review = human_reviews.take(ReviewKind::Ask, &tree.tree_id, node.node_id(), &review.evidence_digest);
+            }
             let raw_verdict = evaluate_node_submission_with_reviewed_asks(
                 &tree.world,
                 &visible_node,
@@ -232,7 +250,11 @@ pub fn regrade_report_with_bank(
                     let has_matching_v4 = rec.prose_rubric.as_ref().is_some_and(|r| {
                         r.matches(&expected_record) && r.effective_reaction().is_some()
                     });
+                    let human_review = if prepared.independent_bound_review && !prepared.structural.is_misled() {
+                        human_reviews.take(ReviewKind::BoundedAnswer, &tree.tree_id, node.node_id(), &expected_record.evidence_digest)
+                    } else { None };
                     PendingNodeRubric::NeedsRubric {
+                        human_review,
                         prepared: Box::new(prepared),
                         old_rubric: rec.prose_rubric.clone(),
                         use_official: !report.self_check && judge_ungraded && !has_matching_v4,
@@ -244,6 +266,8 @@ pub fn regrade_report_with_bank(
             pending_items.push(((ep_idx, rec_pos), pending));
         }
     }
+
+    human_reviews.finish()?;
 
     // Pass 2: Concurrent rubric evaluation across disk cache / `BoundedSemaphore(3)` `codex exec`.
     let self_check = report.self_check;
@@ -258,9 +282,12 @@ pub fn regrade_report_with_bank(
                             old_rubric,
                             use_official,
                             structural_replay,
+                            human_review,
                         } => {
                             let (v, rec) = tokio::task::spawn_blocking(move || {
-                                let mode = if self_check || structural_replay {
+                                let mode = if let Some(review) = human_review.as_deref() {
+                                    GradingMode::Human(review)
+                                } else if self_check || structural_replay {
                                     GradingMode::Structural
                                 } else if use_official {
                                     GradingMode::Official

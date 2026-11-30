@@ -177,6 +177,9 @@ pub enum LabCommands {
         /// Optional existing `ProceduralTreeSweepReport` JSON to render directly into `--out-md` without re-running workers.
         #[arg(long)]
         from_report_json: Option<PathBuf>,
+        /// Apply explicit human judgments to their exact evidence during an offline bank-bound replay.
+        #[arg(long, value_name = "PATH", requires_all = ["from_report_json", "load_bank_json"])]
+        human_reviews_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
         /// Jointly replay smaller versions of a verified calibration pair when the model chose a different mode.

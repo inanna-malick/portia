@@ -13,6 +13,7 @@ mod scheduler;
 mod scoreboard;
 pub(crate) mod twinned_bank;
 mod regrade;
+pub(crate) use regrade::regrade_report;
 mod rubric;
 pub use rubric::spec_defect;
 pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};

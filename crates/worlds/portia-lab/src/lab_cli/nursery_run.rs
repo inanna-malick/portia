@@ -76,11 +76,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::RenderReport {
             progress_file,
             from_report_json,
+            human_reviews_json,
             spec_defects_jsonl,
             load_bank_json,
             out_json,
             out_md,
         } => {
+            ensure!(human_reviews_json.is_none() || load_bank_json.is_some(),
+                "--human-reviews-json requires a bank-bound replay");
             let raw = std::fs::read_to_string(&from_report_json)?;
             use crate::nursery_cmd::scenario_tree::{
                 render_archived_appendix, ReportSchemaVersion,
@@ -106,8 +109,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         serde_json::from_str(&raw)?;
                     if let Some(ref load_path) = load_bank_json {
                         let bank = load_scenario_bank_json(load_path)?;
-                        report = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(
-                            report, &bank,
+                        report = crate::nursery_cmd::scenario_tree::regrade_report(
+                            report, &bank, human_reviews_json.as_deref(),
                         )?;
                     }
                     if let Some(path) = &spec_defects_jsonl {
