@@ -245,7 +245,7 @@ fn capture_scope(
         return scope;
     }
     scope.reasons.extend(sibling_pairs.coverage_gaps());
-    scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel, scope.fit_worlds, scope.guard_worlds));
+    scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel));
     if harvester.evidence.has_classic {
         scope.reasons.push("mixed operational and classic calibration worlds".into());
     }
@@ -317,7 +317,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     for decision in &mut harvester.evidence.decisions {
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
-    let support = evidence::rule_support(&harvester.evidence.decisions);
+    let support = evidence::rule_support(&harvester.evidence.decisions, units)?;
     let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
     if config.shrink_failures && !sibling_pairs.records.is_empty() {
         let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;

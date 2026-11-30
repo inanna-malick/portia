@@ -55,15 +55,21 @@ pub(super) fn assemble_oracle_obligations(
 ) -> Result<AssembledOracleObligations> {
     anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
     let targets = tier.harvest_targets();
-    let payload_slot_base = 2 * EpistemicRuleTag::ALL.len();
+    // Classic manifests place the first payload and plan pairs immediately after R10.
+    let router_rules: Vec<_> = EpistemicRuleTag::ALL
+        .into_iter()
+        .filter(|rule| !harvester.evidence.has_classic || *rule != EpistemicRuleTag::R7dAbstainPolicyHold)
+        .collect();
+    let payload_slot_base = 2 * router_rules.len();
     if payload_slot_base > widened_slots {
         bail!(
-            "20 unimodal OrientTrunk obligations require {payload_slot_base} slots, exceeding widened_slots={widened_slots}"
+            "{} unimodal OrientTrunk obligations require {payload_slot_base} slots, exceeding widened_slots={widened_slots}",
+            router_rules.len(),
         );
     }
     let mut positive_router_rows = BTreeMap::new();
     let targeted = !harvester.evidence.decisions.is_empty() && !harvester.evidence.has_classic;
-    let mut obligations = Vec::with_capacity(EpistemicRuleTag::ALL.len() + 24);
+    let mut obligations = Vec::with_capacity(router_rules.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
@@ -100,7 +106,7 @@ pub(super) fn assemble_oracle_obligations(
             .map(|(_, row, rule, key)| (rule, row, key)),
     );
 
-    for (rule_idx, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
+    for (rule_idx, rule) in router_rules.into_iter().enumerate() {
         let mode = rule.expected_mode();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
