@@ -384,13 +384,78 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     Ok(())
 }
 
+/// The disposable harvester starts a new turn counter. All SQL span positions,
+/// published bytes, token IDs, and bank boundaries must survive the replay.
+fn remittance_wire(span: &Value) -> anyhow::Result<EpisodeWireSpan> {
+    let mut wire: EpisodeWireSpan = serde_json::from_value(span.clone())?;
+    match &mut wire.kind {
+        EpisodeSpanKind::AssistantCollapsedSpan { turn_index, .. }
+        | EpisodeSpanKind::ToolObservation { turn_index, .. } => *turn_index = 0,
+        _ => anyhow::bail!("unexpected remittance SQL span {:?}", wire.kind),
+    }
+    Ok(wire)
+}
+
+/// Compare the recorded lookup, its SQLite result and the following routing decision
+/// against the same remittance in the smaller reconstructed world.
+fn assert_strict_remittance_arm(
+    tree: &ScenarioBranchTree,
+    node: &portia_nursery::procedural_sql::ScenarioBranchNode,
+    original: &Value,
+    witness: &Value,
+    index: usize,
+) -> anyhow::Result<usize> {
+    use portia_nursery::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation};
+    let reduced = &witness["arms"][index];
+    let original_state = tree.world.causal_state().unwrap();
+    let state = serde_json::from_value(reduced["state"].clone())?;
+    let world =
+        ProceduralSqlWorld::try_from_causal(tree.world.partition(), tree.world.seed(), state)?;
+    assert_eq!(state.projection, original_state.projection);
+    assert!(state.operational_rows < original_state.operational_rows);
+    let source_count = tree.world.operational_physical_rows().unwrap();
+    let reduced_count = world.operational_physical_rows().unwrap();
+    assert_eq!(witness["original_physical_rows"][index], source_count);
+    assert_eq!(reduced["physical_rows"], reduced_count);
+    assert!(reduced_count < source_count);
+
+    for field in ["sql", "entry", "target_sql_step", "rule", "warrant"] {
+        assert_eq!(reduced[field], original[field], "changed {field}");
+    }
+    let [original_next, reduced_next] = [original, reduced].map(|arm| &arm["next_sql_payload"]);
+    assert_eq!(original_next.is_null(), reduced_next.is_null());
+    assert_eq!(original_next["sql"], reduced_next["sql"]);
+    assert_eq!(reduced["original_choice"], original["observed_choice"]);
+    assert_eq!(reduced["replayed_choice"], original["observed_choice"]);
+    let disagrees = original["model_mode"] != original["warrant"][0];
+    assert_eq!(reduced["original_failure_reproduced"], disagrees);
+
+    let [original_spans, smaller_spans] = [original, reduced].map(|arm| {
+        let history = arm["history_spans"].as_array().unwrap();
+        &history[history.len() - 5..] // four assistant spans plus target tool observation
+    });
+    let wire = |spans: &[Value]| spans.iter().map(remittance_wire).collect::<anyhow::Result<Vec<_>>>();
+    assert_eq!(wire(original_spans)?, wire(smaller_spans)?);
+    if !original_next.is_null() {
+        assert_eq!(
+            wire(original_next["spans"].as_array().unwrap())?,
+            wire(reduced_next["spans"].as_array().unwrap())?,
+        );
+    }
+
+    let sql = original["sql"].as_str().unwrap();
+    let rows = query_sqlite_relation(&open_node_pre_state_backend(&tree.world, node)?, sql)?.rows;
+    let smaller_rows =
+        query_sqlite_relation(&open_node_pre_state_backend(&world, node)?, sql)?.rows;
+    assert_eq!(rows, smaller_rows, "statement IDs moved during shrink");
+    Ok(rows.len())
+}
+
 #[test]
 fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
 ) -> anyhow::Result<()> {
     use portia_core::Mode;
-    use portia_nursery::procedural_sql::{
-        query_sqlite_relation, tree::calibration_candidate_cardinality_triplet,
-    };
+    use portia_nursery::procedural_sql::tree::calibration_candidate_cardinality_triplet;
     let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
         eprintln!("Skipping remittance BPE capture because the checkpoint tokenizer is unavailable offline.");
         return Ok(());
@@ -406,13 +471,14 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
     );
     let seed = 412;
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 150u16.try_into()?)?;
+    let trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 24u16.try_into()?)?;
     let config = OracleCaptureHarvestConfig {
         episodes: trees.len(),
         seed,
         channel,
         checkpoint_dir: Some(checkpoint),
         jobs: 1,
+        shrink_failures: true,
         load_bank_trees: Some(trees.to_vec()),
         target_layer: Some(22),
         max_plan_tokens: 16,
@@ -438,8 +504,22 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
         assert_eq!(fork["family"], "candidate_cardinality");
         let arms = &fork["original_arms"];
         assert_receipted_fork(&tokenizer, fork, arms);
+        let witness = &fork["shrunk"];
+        assert!(
+            witness.is_object(),
+            "missing strict shrink for {} {} / {}",
+            arms[0]["entry"],
+            arms[0]["rule"],
+            arms[1]["rule"]
+        );
+        assert_receipted_fork(&tokenizer, &witness["fork"], &witness["arms"]);
+        assert!(witness["arms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arm| arm["original_failure_reproduced"] == true));
         let mut counts = Vec::new();
-        for arm in arms.as_array().unwrap() {
+        for (index, arm) in arms.as_array().unwrap().iter().enumerate() {
             let tree = trees
                 .iter()
                 .find(|tree| arm["episode_index"] == tree.episode_index)
@@ -449,12 +529,7 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
             let next = &node.reference_steps[i + 1];
             assert_eq!(arm["sql"], node.reference_steps[i].payload);
             assert_eq!(arm["warrant"][0], serde_json::to_value(next.mode)?);
-            let count = query_sqlite_relation(
-                &tree.world.open_in_memory()?,
-                &node.reference_steps[i].payload,
-            )?
-            .rows
-            .len();
+            let count = assert_strict_remittance_arm(tree, node, arm, witness, index)?;
             assert_eq!(
                 next.mode,
                 match count {
@@ -483,6 +558,9 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
             }
             counts.push(count);
         }
+        eprintln!("remittance {} candidates {counts:?}, original physical rows {}, replay physical rows [{}, {}]",
+            arms[0]["entry"], witness["original_physical_rows"],
+            witness["arms"][0]["physical_rows"], witness["arms"][1]["physical_rows"]);
         counts.sort_unstable();
         assert_eq!(arms[0]["entry"], arms[1]["entry"]);
         assert!(witnessed.insert((arms[0]["entry"].as_str().unwrap().to_owned(), counts)));
