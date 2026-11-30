@@ -429,7 +429,7 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
             pending = _pkg._verdict_tier(verdict) == "needs_review"
 
             bucket = by_depth.setdefault(
-                d, {"nodes": 0, "passed": 0, "ungraded": 0, "needs_review": 0, "unbroken": 0, "checkpoint_rescued": 0, "live_after_ancestor_rescue": 0, "broken_ancestor": 0}
+                d, {"nodes": 0, "passed": 0, "ungraded": 0, "needs_review": 0, "unbroken": 0, "checkpoint_rescued": 0, "live_after_ancestor_rescue": 0, "conditional_after_rejected_ask": 0, "broken_ancestor": 0}
             )
             bucket["nodes"] += 1
             bucket["passed"] += int(passed)
