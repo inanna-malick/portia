@@ -53,7 +53,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
         machine,
         lease,
         run,
-        scope: format!("{prefix}-{}", w.seed),
+        scope: super::project(w, prefix, match w.partition {
+            WorldPartition::CalibrationTrain => &["Afterglow", "Crossfade", "Daybreak", "Nightfall", "Seabird", "Sunrise"],
+            WorldPartition::HeldOutEval => &["Beacon", "Compass", "Lantern", "Meridian", "Orbit", "Relay"],
+        }),
         noun,
         batch,
         key,

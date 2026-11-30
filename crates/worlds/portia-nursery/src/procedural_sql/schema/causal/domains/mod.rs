@@ -8,6 +8,28 @@ mod witnesses;
 pub(crate) mod workspace;
 pub(crate) use witnesses::verify_witnesses;
 
+/// Fictional place names shared by an organization's branches and its operating area.
+fn place(partition: WorldPartition, key: u64) -> String {
+    let roots = match partition {
+        WorldPartition::CalibrationTrain => ["Alder", "Briar", "Elm", "Fern", "Hazel", "Larch", "Maple", "Moss", "Oak", "Pine", "Reed", "Willow"],
+        WorldPartition::HeldOutEval => ["Ash", "Birch", "Cedar", "Clear", "Copper", "Flint", "Gold", "Iron", "Lime", "Rose", "Silver", "Stone"],
+    };
+    let endings = ["bank", "bourne", "bridge", "brook", "burn", "combe", "crest", "dale", "field", "ford", "haven", "hill", "mere", "ridge", "vale", "wick"];
+    format!("{}{}", roots[(key % 12) as usize], endings[((key >> 16) % 16) as usize])
+}
+
+fn organization(w: &OperationalSqlWorld, legacy: &str, trades: &[&str]) -> String {
+    w.public_label(legacy, ' ', |key| format!("{} {}", place(w.partition, key), trades[((key >> 32) % trades.len() as u64) as usize]))
+}
+
+fn project(w: &OperationalSqlWorld, kind: &str, codenames: &[&str]) -> String {
+    w.public_label(kind, '-', |key| {
+        let name = codenames[(key % codenames.len() as u64) as usize];
+        let series = 1 + ((key >> 24) % 99);
+        format!("{kind} {name}-{series:02}")
+    })
+}
+
 pub(super) fn dimensions(world: &OperationalSqlWorld) -> (i64, i64) {
     let partition = match world.partition {
         WorldPartition::CalibrationTrain => 1,

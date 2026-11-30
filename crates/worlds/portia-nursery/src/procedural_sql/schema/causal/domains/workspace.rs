@@ -94,7 +94,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
             WorldPartition::CalibrationTrain => "statement_addressee",
             WorldPartition::HeldOutEval => "invoice_recipient",
         },
-        name: format!("{prefix} {}", w.seed),
+        name: super::organization(w, prefix, match w.partition {
+            WorldPartition::CalibrationTrain => &["Studio", "Animation", "Pictures", "Edit House"],
+            WorldPartition::HeldOutEval => &["Labs", "Research", "Systems", "Engineering"],
+        }),
         customer,
         endpoint,
         prod,

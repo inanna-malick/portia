@@ -13,7 +13,7 @@ use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ProceduralSqlWorld, ScenarioBranchNode,
+    tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ScenarioBranchNode,
     ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
@@ -168,14 +168,10 @@ impl ReplayWorker<'_> {
         state: CausalWorldState,
         original_size: SqliteSize,
     ) -> Result<Option<ReplayArm>> {
-        let world = ProceduralSqlWorld::try_from_causal(
-            source.world.partition(),
-            source.world.seed(),
-            state,
-        )?;
+        let world = source.world.with_causal_state(state)?;
         let size = SqliteSize::of(&world)?;
         let Some(restorations) = measure_reduction(original.state, state, original_size, size, |restored| {
-            let world = ProceduralSqlWorld::try_from_causal(source.world.partition(), source.world.seed(), restored)?;
+            let world = source.world.with_causal_state(restored)?;
             SqliteSize::of(&world)
         })? else { return Ok(None); };
         let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
