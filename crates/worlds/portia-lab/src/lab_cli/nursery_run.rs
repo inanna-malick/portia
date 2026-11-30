@@ -91,7 +91,8 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                             report, &bank,
                         )?;
                     }
-                    (report.to_json_pretty()?, report.render_markdown_appendix())
+                    let json = if load_bank_json.is_some() { report.to_json_pretty()? } else { raw };
+                    (json, report.render_markdown_appendix())
                 }
             };
             if let Some(ref json_path) = out_json {

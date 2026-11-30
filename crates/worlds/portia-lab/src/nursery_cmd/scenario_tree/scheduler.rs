@@ -131,9 +131,22 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
     Ok(out)
 }
 
-fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledTreeEntry>> {
+fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity)> {
+    let candidates = candidate_trees(cfg)?;
+    // A filtered sweep still binds the complete input. Run-time rewrites and the
+    // actual words received by the worker are retained separately in each receipt.
+    let (bank_identity, candidates) = if let Some(bank) = &cfg.loaded_bank {
+        (bank.content_identity()?, candidates)
+    } else {
+        let bank = super::NurseryScenarioBankJson {
+            schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: cfg.seed,
+            rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
+        };
+        (bank.content_identity()?, bank.trees)
+    };
     let mut scheduled = Vec::new();
-    for base_tree in candidate_trees(cfg)? {
+    for base_tree in candidates {
         if let Some(id) = cfg.only_node {
             ensure!(id < base_tree.nodes.len(),
                 "--only-node {id} does not exist in episode {} ({}, {} nodes)",
@@ -161,7 +174,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             tree: Arc::new(tree), allowed_nodes, canonical_intents: Arc::new(canonical),
         });
     }
-    Ok(scheduled)
+    Ok((scheduled, bank_identity))
 }
 
 fn is_selected(cfg: &ProceduralTreeRunConfig, id: usize, tier: portia_nursery::EvalDifficultyTier) -> bool {
@@ -180,7 +193,7 @@ pub fn run_procedural_nursery_tree_sweep(
         config.self_check,
         config.structural_only,
     )?;
-    let scheduled_trees = build_scheduled_trees(config)?;
+    let (scheduled_trees, bank_identity) = build_scheduled_trees(config)?;
     let max_depth = scheduled_trees
         .iter()
         .map(|e| e.tree.max_depth)
@@ -456,6 +469,7 @@ pub fn run_procedural_nursery_tree_sweep(
 
     Ok(ProceduralTreeSweepReport {
         schema_version: super::ReportSchemaVersion::V3,
+        bank_identity: Some(bank_identity),
         channel: config.channel,
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: report_cartridge_path.or(worker_cart_path),
