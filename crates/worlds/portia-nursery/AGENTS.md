@@ -4,7 +4,9 @@
 
 ---
 
-Signed two-day audience enrollments used different questions across channels. `prompts/operational/archived_audience.rs` reconstructs the historical commissioning text in its original language to distinguish support for a claim from actual attendance. A historical claim can be answered with its live, sharp two-day bounds and independently reviewed prose.
+Earlier signed audience banks used different questions across channels. `prompts/operational/archived_audience.rs` restores the original wording so a replay can distinguish actual attendance from what the records substantiate. A verified threshold decision or sharp two-day bounds can support a claim. The bounded explanation receives independent review.
+
+The live-driver regression in `tasks/causal/domains/tests/attendance.rs` grades both questions on the colleague and IPC channels. It checks scoped counterfactuals and the calibration label at the point where the agent decides whether to ask.
 
 For a two-day distinct-population bound, `oracle/grading/evidence/relations/population.rs` authenticates separate maximum and sum reads over the declared dated relation and the applicable roster basis and cardinality.
 

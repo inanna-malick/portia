@@ -1,3 +1,5 @@
+mod attendance;
+
 use super::*;
 use portia_sql::SqlxMultiDbBackend;
 use serde_json::Value;
