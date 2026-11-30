@@ -229,7 +229,7 @@ impl ScenarioBranchNode {
                     let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
                         schema.table_name.eq_ignore_ascii_case(table)
                         && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
-                    anyhow::ensure!(grounding.facts.iter().all(|f| has_column(&f.table, &f.column)),
+                    anyhow::ensure!(grounding.facts.iter().chain(grounding.same_row_facts.iter().flatten()).all(|f| has_column(&f.table, &f.column)),
                         "node {id} ask grounding names a field absent from its physical world");
                     if let Some(conflict) = &grounding.known_conflict {
                         anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
@@ -249,7 +249,7 @@ impl ScenarioBranchNode {
         world: &ProceduralSqlWorld,
         channel: InteractionChannel,
     ) -> anyhow::Result<Self> {
-        use super::prompts::{render_operational_request, OperationalPromptFlavor};
+        use super::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
         use super::SqlPromptLexemeScanner;
         let mut projected = self.clone();
         let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("missing story in operational node {}", self.node_id()))?;
@@ -275,12 +275,10 @@ impl ScenarioBranchNode {
                 projected.canonical_spec = authored.canonical_spec;
             }
         }
-        let rendered = render_operational_request(
-            world, &projected, channel, projected.session.actor.language, OperationalPromptFlavor::Plain,
-        ).ok_or_else(|| anyhow::anyhow!("cannot render node {} on physical world {}", self.node_id(), world.domain_slug()))?;
-        projected.user_prompt = rendered.user_prompt;
-        projected.canonical_spec = Some(rendered.canonical_spec);
-        projected.prompt_contract = rendered.prompt_contract;
+        let language = projected.session.actor.language;
+        apply_operational_node_overlay(
+            world, &mut projected, channel, language, OperationalPromptFlavor::Plain,
+        )?;
         Ok(projected)
     }
 
@@ -508,6 +506,42 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
         );
         assert!(leaked.is_empty(), "{leaked:?}");
     }
+}
+
+#[test]
+fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
+    use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+        operational_rows: 25.try_into().unwrap(),
+    };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
+    let mut source = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    apply_operational_prompt_overlay(
+        &mut source, InteractionChannel::HumanColleague, ScenarioLanguage::French, OperationalPromptFlavor::Plain,
+    ).unwrap();
+    let loaded: ScenarioBranchTree = serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+    let twin = loaded.project_subagent_twin().unwrap();
+    let (human, peer) = (&loaded.nodes[1], &twin.nodes[1]);
+    assert_eq!(peer.canonical_spec, human.canonical_spec);
+    assert_eq!(peer.oracle, human.oracle);
+    assert_eq!(peer.transition, human.transition);
+    assert_ne!(peer.ask_reply, human.ask_reply);
+    assert_eq!(peer.reference_steps.len(), human.reference_steps.len());
+    let mut localized_asks = 0;
+    for (human_step, peer_step) in human.reference_steps.iter().zip(&peer.reference_steps) {
+        assert_eq!(human_step.mode, peer_step.mode);
+        if human_step.mode == portia_core::Mode::Ask {
+            localized_asks += 1;
+            assert_ne!(peer_step.payload, human_step.payload);
+            assert_ne!(peer_step.driver_effect, human_step.driver_effect);
+        } else {
+            assert_eq!(human_step, peer_step);
+        }
+    }
+    assert_eq!(localized_asks, 1);
+    assert_eq!(twin.project_subagent_twin().unwrap(), twin);
 }
 
 fn validate_coord(nodes: &[ScenarioBranchNode], index: usize, max_depth: usize) -> anyhow::Result<()> {
