@@ -1,6 +1,6 @@
 //! Verify the paired portfolio before rewriting; verify both results before publishing either.
 
-use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0};
+use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0_with_worlds};
 use super::{NurseryScenarioBankJson, SharedRewriteTransport};
 use anyhow::{ensure, Result};
 use portia_nursery::{
@@ -85,8 +85,9 @@ pub(crate) fn save_twinned_eval_banks(
     };
     let human = rewrite(InteractionChannel::HumanColleague, human)?;
     let ipc = rewrite(InteractionChannel::SubagentIpc, ipc)?;
-    verify_scenario_bank_sqlite_h0(&human)?;
-    verify_scenario_bank_sqlite_h0(&ipc)?;
+    let mut checked_worlds = std::collections::BTreeSet::new();
+    verify_scenario_bank_sqlite_h0_with_worlds(&human, &mut checked_worlds)?;
+    verify_scenario_bank_sqlite_h0_with_worlds(&ipc, &mut checked_worlds)?;
     verify_twins(&human.trees, &ipc.trees)?;
     let human_document = human.published_document()?;
     let ipc_document = ipc.published_document()?;
