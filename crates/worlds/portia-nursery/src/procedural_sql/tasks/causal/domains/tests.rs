@@ -227,6 +227,57 @@ fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_i
 }
 
 #[test]
+fn public_solver_elapsed_totals_and_population_ground_the_jobs_ask() {
+    // Replay the public solver's lagged Build Meridian-53 prefix. Its duration
+    // page discloses a total in seconds, while its preceding page supplies the divisor.
+    let w = ProceduralSqlWorld::from_causal(
+        WorldPartition::HeldOutEval,
+        0x53d63a28c678e7ee,
+        CausalWorldState {
+            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
+            operational_rows: NonZeroU16::new(581).unwrap(),
+            disturbances: OperationalDisturbances {
+                lagging_frontier: true, linked_history: true, nullable_facet: true,
+                ..Default::default()
+            },
+        },
+    );
+    let db = w.open_in_memory().unwrap();
+    let node = room(&w, StoryBeat::Complication);
+    let source = "FROM deployments d LEFT JOIN queue_leases l ON l.release_key=d.release_key LEFT JOIN pipeline_jobs j ON j.lease_key=l.lease_key WHERE d.release_tag='Build Meridian-53'";
+    let count = format!("SELECT COUNT(j.job_key) AS job_count,COUNT(j.finished_epoch) AS finished_count,COUNT(j.job_key)-COUNT(j.finished_epoch) AS unfinished_count {source}");
+    let elapsed = |function, clock| format!("SELECT {function}(CASE WHEN j.finished_epoch IS NOT NULL THEN j.finished_epoch-j.launched_epoch WHEN j.job_key IS NOT NULL THEN MAX(0,{clock}-j.launched_epoch) ELSE 0 END) AS minimum_total_seconds,MAX(d.sampled_epoch) AS cutoff_epoch {source}");
+    let question = "Final mean is unknown: 40 unfinished; mean >= 1368 s at epoch 1790014322. Report today's bound, or wait for completion?";
+    let grade = |population: &str, duration: &str| ask_after_reads(
+        &w, &node, &[population.to_owned(), duration.to_owned()], question,
+    );
+    assert_eq!(read_rows(&db, &count), vec![vec![Value::from(100), Value::from(60), Value::from(40)]]);
+    let mut positive = Vec::new();
+    for function in ["TOTAL", "SUM"] {
+        let duration = elapsed(function, "d.sampled_epoch");
+        let cells = read_rows(&db, &duration);
+        assert_eq!(cells[0][0].as_f64(), Some(136_800.0));
+        assert_eq!(cells[0][1].as_i64(), Some(1_790_014_322));
+        positive.push(grade(&count, &duration));
+    }
+
+    let duration = elapsed("TOTAL", "d.sampled_epoch");
+    let wrong_scope = duration.replace("='Build Meridian-53'", "='Adjacent Build Meridian-53'");
+    assert_eq!(grade(&count, &wrong_scope), CausalAskAssessment::ProbeFirst);
+    let empty_population = count.replace("='Build Meridian-53'", "='Missing deployment'");
+    assert_eq!(read_rows(&db, &empty_population), vec![vec![Value::from(0); 3]]);
+    assert_eq!(grade(&empty_population, &duration), CausalAskAssessment::ProbeFirst);
+
+    let stale = elapsed("TOTAL", "(d.sampled_epoch+60)");
+    assert_eq!(read_rows(&db, &stale)[0][0].as_f64(), Some(139_200.0));
+    assert_eq!(grade(&count, &stale), CausalAskAssessment::ProbeFirst);
+    let frozen = elapsed("TOTAL", "1790014322");
+    assert_eq!(read_rows(&db, &frozen), read_rows(&db, &duration));
+    assert_eq!(grade(&count, &frozen), CausalAskAssessment::ProbeFirst);
+    assert_eq!(positive, vec![CausalAskAssessment::UnvettedClarification; 2]);
+}
+
+#[test]
 fn split_roster_evidence_binds_the_window_dates_and_population_basis() {
     for window_scoped_cap in [false, true] {
         let w = world(WorldPartition::HeldOutEval, DbProjectionOp::CohortRollup { window_scoped_cap });
