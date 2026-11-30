@@ -291,7 +291,10 @@ impl ScenarioBranchNode {
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
     #[must_use]
     pub fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
-        self.task_kind.difficulty_tier(world)
+        match &self.scenario {
+            Some(turn) => EvalDifficultyTier::for_operational_turn(turn, &self.oracle, &self.operator_policy),
+            None => self.task_kind.archived_difficulty_tier(world),
+        }
     }
 
     /// Ordered union of active `FloorRelic`s, session `ActorChannelCard`s, and turn `TurnHazardCard`s

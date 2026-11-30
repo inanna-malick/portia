@@ -90,7 +90,9 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
 
     let md = report.render_markdown_appendix();
     assert!(md.contains("| **Interaction Channel (`--channel`)** | `subagent` |"));
-    assert!(md.contains("Fully Happy Parent Agent %"));
+    assert!(md.contains("# SQL nursery reference replay"));
+    assert!(md.contains("Maximum children per parent in source bank** | `1`"));
+    assert!(!md.contains("Base W_0"));
     assert!(!md.contains("Fully Happy Colleague %"));
 
     let regraded =
@@ -178,7 +180,7 @@ fn cli_channel_flag_saves_loads_playtests_and_rejects_channel_mismatch() {
         serde_json::from_str(&std::fs::read_to_string(&report_json_path).unwrap()).unwrap();
     assert_eq!(rep_val["channel"], "subagent_ipc");
     let md_txt = std::fs::read_to_string(&report_md_path).unwrap();
-    assert!(md_txt.contains("Fully Happy Parent Agent %"));
+    assert!(md_txt.contains("Reference responses accepted %"));
 
     // 3. Playtest banner shows `Parent:` on `subagent` channel:
     let loaded_sub = load_scenario_bank_json(&subagent_bank_path).unwrap();
