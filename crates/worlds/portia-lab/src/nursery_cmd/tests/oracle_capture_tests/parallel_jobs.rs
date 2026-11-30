@@ -1,6 +1,4 @@
-//! Parallel `--jobs = 3` vs `--jobs = 1` byte-exact procedural harvest parity and
-//! `AfterSelect` aggregate starter token guard tests (`<= 350` LOC).
-
+//! Check that operational capture produces the same evidence and tensors across worker counts.
 use portia_core::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
@@ -17,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[test]
-fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest_as_jobs_1() {
+fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     let temp_dir = tempfile::tempdir().expect("tempdir for parallel parity");
     let ckpt_dir = temp_dir.path().join("synth_ckpt");
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
@@ -71,7 +69,9 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
     assert_eq!(receipt_j1.total_captured_states, receipt_j3.total_captured_states);
     assert_eq!(receipt_j1.branch_nodes_harvested, receipt_j3.branch_nodes_harvested);
     assert_eq!(receipt_j1.trajectory_counts, receipt_j3.trajectory_counts);
-    assert!(receipt_j1.trajectory_counts.len() > 1);
+    assert_eq!(receipt_j1.trajectory_counts.len(), 1);
+    assert!(receipt_j1.diagnostic && receipt_j3.diagnostic);
+    assert_eq!(receipt_j1.train_episodes_harvested, 3);
     assert_eq!(receipt_j1.rule_positive_counts, receipt_j3.rule_positive_counts);
     assert_eq!(receipt_j1.payload_positive_counts, receipt_j3.payload_positive_counts);
     assert_eq!(
@@ -115,27 +115,11 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         "ModePayload(Read) must preserve pure W_0 column induction at AfterSelect without domain-column / DISTINCT injection"
     );
 
-    let (_, prov_j1) = compile_cartridge_with_plan_validator(
-        &out_j1,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &cart_j1,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect("compile jobs=1");
-    let (_, prov_j3) = compile_cartridge_with_plan_validator(
-        &out_j3,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &cart_j3,
-        portia_sql::recipes::validate_sql_plan,
-    )
-    .expect("compile jobs=3");
-    assert!(prov_j1.bisim.bisimulation_holds());
-    assert!(prov_j3.bisim.bisimulation_holds());
-    assert_eq!(
-        std::fs::read_to_string(&cart_j1).unwrap(),
-        std::fs::read_to_string(&cart_j3).unwrap(),
-        "compiled WireCartridgeManifestJson must be byte-identical between jobs=1 and jobs=3"
-    );
+    for (input, output) in [(&out_j1, &cart_j1), (&out_j3, &cart_j3)] {
+        let err = compile_cartridge_with_plan_validator(input, CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly, output, portia_sql::recipes::validate_sql_plan)
+            .expect_err("the same three independent worlds are diagnostic at either job count");
+        assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
+        assert!(!output.exists());
+    }
 }
