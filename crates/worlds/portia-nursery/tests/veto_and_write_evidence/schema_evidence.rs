@@ -2,19 +2,7 @@ use super::*;
 
 #[test]
 fn composite_insert_can_customize_a_default_only_on_the_new_row() {
-    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::CalibrationTrain,
-        0,
-        3,
-        20,
-        1,
-        PkStorageKind::CompositeTwoColWithoutRowid,
-        QuotingStyle::AnsiQuotedKeywordsAndSpaces,
-        true,
-        RelationalTopology::ParentChildOneToMany,
-        44,
-    ));
-    let tree = build_calibration_fanout_on_world(world, 0, 44, "default_facet", None);
+    let tree = fixtures::rooms("default_facet");
     let world = &tree.world;
     assert_eq!(world.pk.names().len(), 2);
     let node = tree
@@ -82,20 +70,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
 
 #[test]
 fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup() {
-    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::CalibrationTrain,
-        0,
-        2,
-        16,
-        1,
-        PkStorageKind::CompositeTwoColWithoutRowid,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        RelationalTopology::ParentChildOneToMany,
-        23,
-    ));
-    assert!(world.star_schema().is_none() && world.child_schema().is_some());
-    let tree = build_calibration_fanout_on_world(world, 0, 23, "literal_targets", None);
+    let tree = fixtures::rooms("literal_targets");
     for op in [
         DmlOperationKind::UnreferencedDelete,
         DmlOperationKind::ParentFkLookupThenChildInsert,
@@ -157,24 +132,7 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
     ));
     let star = world.star_schema().expect("star hierarchy");
     let distractor = &world.distractors[0].table_name;
-    let session = SessionEnvelope::default();
-    let entering = NodeWorldState::initial(&world);
-
-    let make_node = |task: BranchTaskKind| -> ScenarioBranchNode {
-        let mut tree = build_calibration_fanout_on_world(world.clone(), 0, 77, "saboteur", None);
-        let plan = synthesize_node_plan(&world, &session, &entering, &intent(task));
-        let mut node = tree.nodes.pop().unwrap();
-        node.task_kind = plan.task_kind;
-        node.user_prompt = plan.user_prompt;
-        node.operator_policy = plan.operator_policy;
-        node.oracle = plan.oracle;
-        node.reference_steps = plan.reference_steps;
-        node.transition = NodeStateTransition {
-            entering: entering.clone(),
-            exiting: plan.post_state,
-        };
-        node
-    };
+    let make_node = |task| fixtures::room("saboteur",&task);
     let grade = |node: &ScenarioBranchNode, steps: Vec<ObservedTurnStep>| {
         evaluate_node_submission(
             &world,
@@ -322,22 +280,7 @@ fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write
 
 #[test]
 fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
-    let mut spec = ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        4,
-        2,
-        8,
-        0,
-        PkStorageKind::SingleIntegerPk,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        RelationalTopology::ParentChildOneToMany,
-        91,
-    );
-    spec.stress_vector.needle_depth = portia_core::domain::NeedleDepth::Bot90Pct;
-    spec.haystack_row_count = 94;
-    let world = ProceduralSqlWorld::new(spec);
-    let tree = build_calibration_fanout_on_world(world, 0, 91, "repair_grounding", None);
+    let tree = fixtures::rooms("repair_grounding");
     let node = tree
         .nodes
         .iter()
@@ -489,25 +432,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
 
     // 2. Two-table `ParentFkLookupThenChildInsert`: ancestor parent read in `inherited_history`
     //    satisfies `pre_write_tables.ideal()` (`Perfect` instead of `Cleared(MissingIdealRead)`).
-    let two_tbl_spec = ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        2,
-        2,
-        8,
-        0,
-        PkStorageKind::SingleIntegerPk,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        RelationalTopology::ParentChildOneToMany,
-        0xFA11_0007,
-    );
-    let two_tbl_tree = build_calibration_fanout_on_world(
-        ProceduralSqlWorld::new(two_tbl_spec),
-        0,
-        0xFA11_0007,
-        "fk_insert_ideal",
-        None,
-    );
+    let two_tbl_tree = fixtures::rooms("fk_insert_ideal");
     let fk_insert = two_tbl_tree
         .nodes
         .iter()

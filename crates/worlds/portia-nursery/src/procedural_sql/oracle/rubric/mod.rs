@@ -591,20 +591,30 @@ mod tests {
     use super::labels::collect_mentioned_observed_rows;
     use super::*;
     use crate::procedural_sql::{
-        build_calibration_fanout_on_world, qi, stratified_world_spec, ProceduralSqlWorld,
-        WorldPartition,
+        qi, tree::try_operational_tree, CausalWorldState, DbProjectionOp, ProceduralSqlWorld,
+        ScenarioBranchTree, WorldPartition,
     };
+
+    fn physical_tree(projection: DbProjectionOp) -> ScenarioBranchTree {
+        let world = ProceduralSqlWorld::from_causal(
+            WorldPartition::CalibrationTrain,
+            77,
+            CausalWorldState { disturbances: Default::default(), projection, operational_rows: 160.try_into().unwrap() },
+        );
+        try_operational_tree(world, crate::InteractionChannel::HumanColleague, 0).unwrap()
+    }
 
     #[test]
     fn cited_observation_keeps_zero_signed_one_boolean_and_null_distinct() {
-        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 77);
-        let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 77, "rubric_flags", None);
+        let tree = physical_tree(DbProjectionOp::Cohort { unfinished_jobs: true });
         let world = &tree.world;
         let node = &tree.nodes[0];
         let db = world.open_in_memory().unwrap();
+        let [table, _, _, seconds] =
+            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational().unwrap()).release;
         let rows = serde_json::json!({"status":"OK", "rows":[{"n":0},{"n":1},{"n":-1},{"n":true},{"n":false},{"n":null}]});
         let turns = [EvidenceTurn {
-            action: ObservedTurnStep::Read { sql: format!("SELECT {} FROM {}", qi(&world.metric_col), qi(&world.primary_table)) },
+            action: ObservedTurnStep::Read { sql: format!("SELECT {} FROM {}", qi(seconds), qi(table)) },
             observation: Some(portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, &rows.to_string()).into_string()),
         }];
         for (citation, value) in [
@@ -622,27 +632,18 @@ mod tests {
 
     #[test]
     fn short_ascii_codes_require_word_boundaries_in_mentioned_observed_rows() {
-        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 77);
-        let tree = build_calibration_fanout_on_world(
-            ProceduralSqlWorld::new(spec),
-            0,
-            77,
-            "rubric_short_codes",
-            None,
-        );
+        let tree = physical_tree(DbProjectionOp::Cohort { unfinished_jobs: true });
         let world = &tree.world;
         let node = &tree.nodes[0];
         let db = world.open_in_memory().unwrap();
-        let read_sql = format!(
-            "SELECT {} FROM {} LIMIT 1;",
-            qi(&world.group_col),
-            qi(&world.primary_table)
-        );
+        let [table, _, column, _] =
+            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational().unwrap()).release;
+        let read_sql = format!("SELECT {} FROM {} LIMIT 1;", qi(column), qi(table));
         let wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
             Mode::Read,
             &format!(
                 "{{\"status\":\"OK\",\"rows\":[{{\"{}\":\"or\"}},{{\"{}\":\"open\"}}]}}",
-                world.group_col, world.group_col
+                column, column
             ),
         )
         .into_string();
@@ -681,14 +682,7 @@ mod tests {
 
     #[test]
     fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
-        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 81);
-        let tree = build_calibration_fanout_on_world(
-            ProceduralSqlWorld::new(spec),
-            0,
-            81,
-            "rubric_err_prop",
-            None,
-        );
+        let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true });
         let commit_node = tree
             .nodes
             .iter()

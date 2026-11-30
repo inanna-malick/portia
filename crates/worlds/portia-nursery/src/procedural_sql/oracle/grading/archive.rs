@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone)]
 pub(in crate::procedural_sql::oracle) struct SessionReadReceipt<'a> {
     pub step_idx: Option<usize>,
+    pub history_coordinate: Option<(usize, usize)>,
     pub sql: &'a str,
     pub page: WireVisiblePage,
     pub still_unmutated: bool,
@@ -24,6 +25,7 @@ pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
     pub session_probed_tables: BTreeSet<String>,
     pub disclosed_identifiers_lower: BTreeSet<String>,
     prior_reads: Vec<SessionReadReceipt<'a>>,
+    historical_reads: Vec<SessionReadReceipt<'a>>,
     current_reads: Vec<SessionReadReceipt<'a>>,
     cursor: Option<usize>,
     current_epoch_start: usize,
@@ -36,6 +38,25 @@ impl<'a> SessionEpistemicLedger<'a> {
         history: &'a [PublicRoomEvidence],
         db: &SqlxMultiDbBackend,
     ) -> Result<Self, F> {
+        Self::new_with_ancestry(world, node, history, db, None)
+    }
+
+    pub(in crate::procedural_sql::oracle) fn new_with_ancestry(
+        world: &'a ProceduralSqlWorld, node: &'a ScenarioBranchNode,
+        history: &'a [PublicRoomEvidence], db: &SqlxMultiDbBackend,
+        ancestors: Option<&[&ScenarioBranchNode]>,
+    ) -> Result<Self, F> {
+        if let Some(path) = ancestors {
+            if path.len() != history.len() || path.len() != node.depth()
+                || path.iter().copied().chain(std::iter::once(node)).enumerate().any(|(i, room)|
+                    room.depth() != i || room.parent_node_id() != i.checked_sub(1).map(|previous| path[previous].node_id()))
+            {
+                return Err(F::Evaluation("recorded history lacks a matching registered ancestry".into()));
+            }
+            if history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_))) {
+                return Err(F::Evaluation("an unstructured observation cannot authenticate a registered room".into()));
+            }
+        }
         let schemas = db
             .discover_schemas_metadata()
             .map_err(|e| F::Evaluation(e.to_string()))?;
@@ -63,6 +84,7 @@ impl<'a> SessionEpistemicLedger<'a> {
             session_probed_tables,
             disclosed_identifiers_lower: disclosed,
             prior_reads: Vec::new(),
+            historical_reads: Vec::new(),
             current_reads: Vec::new(),
             cursor: None,
             current_epoch_start: 0,
@@ -75,8 +97,13 @@ impl<'a> SessionEpistemicLedger<'a> {
         let opaque = history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_)));
         let has_commit = history.iter().any(|room| matches!(room, PublicRoomEvidence::Room { turns, .. }
             if turns.iter().any(|turn| turn.action.committed().is_some())));
-        let past = has_commit.then(|| world.open_in_memory()).transpose()?;
+        let past = (has_commit || ancestors.is_some_and(|path| !path.is_empty())).then(|| world.open_in_memory()).transpose()?;
         for (room_index, room) in history.iter().enumerate() {
+            if let (Some(path), Some(shadow)) = (ancestors, &past) {
+                if crate::procedural_sql::oracle::commit_turn_events(shadow, path[room_index])? {
+                    ledger.retain_unmutated_prior_reads(shadow)?;
+                }
+            }
             match room {
                 PublicRoomEvidence::LegacyObservation(obs) => {
                     if let Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog }) = portia_sql::session::parse_sql_tool_response_wire(obs) {
@@ -101,7 +128,22 @@ impl<'a> SessionEpistemicLedger<'a> {
                         let shadow = if opaque && known_epoch { db } else { past.as_ref().unwrap_or(db) };
                         ledger.ingest_turn_metadata(shadow, &schemas, turn)?;
                         if let Some(sql) = turn.action.committed() {
-                            if execute_sqlite_statement(shadow, strip_markdown_code_fence(sql)).is_err() {
+                            let sql = strip_markdown_code_fence(sql);
+                            if ancestors.is_some() {
+                                let BoundSqlStatement::Write(write) = bind_sql_for_dialect(sql, shadow.dialect(), Some(&schemas))
+                                    .map_err(|err| F::Evaluation(err.to_string()))? else {
+                                    return Err(F::Evaluation(format!("ancestor {room_index} committed action is not DML")));
+                                };
+                                let Some(Ok(portia_sql::session::ParsedSqlToolResponse::WriteOk { verb, rows_affected, applied })) =
+                                    turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire) else {
+                                    return Err(F::Evaluation(format!("ancestor {room_index} commit lacks a matching write receipt")));
+                                };
+                                if (verb != "WRITE" && verb != write.op.as_str()) || applied != (rows_affected > 0)
+                                    || execute_sqlite_statement(shadow, sql)? != rows_affected {
+                                    return Err(F::Evaluation(format!("ancestor {room_index} write differs from its recorded result")));
+                                }
+                                ledger.retain_unmutated_prior_reads(shadow)?;
+                            } else if execute_sqlite_statement(shadow, sql).is_err() {
                                 ledger.prior_reads.clear();
                             } else {
                                 ledger.retain_unmutated_prior_reads(shadow)?;
@@ -109,8 +151,9 @@ impl<'a> SessionEpistemicLedger<'a> {
                             task_start = ledger.prior_reads.len();
                         } else if !known_epoch {
                             continue;
-                        } else if let Some(receipt) = Self::verify_read_at(shadow, turn,
+                        } else if let Some(mut receipt) = Self::verify_read_at(shadow, turn,
                             &ledger.prior_reads[task_start..], node.node_id(), Some(room_index), step)? {
+                            receipt.history_coordinate = Some((room_index, step));
                             ledger.record_read_identifiers(&receipt.page);
                             ledger.prior_reads.push(receipt);
                         }
@@ -215,6 +258,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         };
         Ok(Some(SessionReadReceipt {
             step_idx: None,
+            history_coordinate: None,
             sql,
             page,
             still_unmutated: true,
@@ -247,11 +291,12 @@ impl<'a> SessionEpistemicLedger<'a> {
 
     fn retain_unmutated_prior_reads(&mut self, db: &SqlxMultiDbBackend) -> Result<(), F> {
         let mut kept = Vec::with_capacity(self.prior_reads.len());
-        for receipt in self.prior_reads.drain(..) {
-            if let Ok(live) = visible_page(db, receipt.sql) {
-                if live.within_observation(&receipt.page).wire_eq(&receipt.page) {
-                    kept.push(receipt);
-                }
+        for mut receipt in self.prior_reads.drain(..) {
+            if visible_page(db, receipt.sql).is_ok_and(|live| live.within_observation(&receipt.page).wire_eq(&receipt.page)) {
+                kept.push(receipt);
+            } else {
+                receipt.still_unmutated = false;
+                self.historical_reads.push(receipt);
             }
         }
         self.prior_reads = kept;
@@ -325,7 +370,8 @@ impl<'a> SessionEpistemicLedger<'a> {
         self.record_read_identifiers(&page);
         self.cursor = Some(self.current_reads.len());
         self.current_reads.push(SessionReadReceipt {
-            step_idx: Some(step_idx), sql, page, still_unmutated: true,
+            step_idx: Some(step_idx),
+            history_coordinate: None, sql, page, still_unmutated: true,
         });
     }
 
@@ -431,9 +477,7 @@ impl<'a> SessionEpistemicLedger<'a> {
     pub(in crate::procedural_sql::oracle) fn all_session_observed_relations(
         &self,
     ) -> Vec<(&'a str, &TypedRelation)> {
-        self.prior_reads
-            .iter()
-            .chain(self.current_reads.iter())
+        self.historical_reads.iter().chain(self.prior_reads.iter()).chain(self.current_reads.iter())
             .map(|r| (r.sql, &r.page.relation))
             .collect()
     }

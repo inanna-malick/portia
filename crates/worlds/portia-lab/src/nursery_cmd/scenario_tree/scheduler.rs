@@ -262,7 +262,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
         let bank = super::NurseryScenarioBankJson {
             surface: None,
         schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
-            partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: cfg.seed,
+            partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: if cfg.act_filter == Some(crate::nursery_cmd::NurseryActFilter::Transfer) { 0 } else { cfg.seed },
             rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };
         (bank.content_identity()?, bank.trees)

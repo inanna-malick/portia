@@ -740,6 +740,7 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
         WorldPartition::HeldOutEval,
         77,
         CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },

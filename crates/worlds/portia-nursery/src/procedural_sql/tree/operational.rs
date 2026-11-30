@@ -9,9 +9,9 @@ use super::*;
 use crate::procedural_sql::{
     execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation, CausalWorldState, DbProjectionOp,
     DispatchFrontier, ObservationFork, ObservationForkFamily, WorldPartition,
-    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat, SynthesizedNodePlan,
+    EpistemicRuleTag as Rule, ResolutionLocus, StepDriverEffect, StoryBeat,
 };
-use crate::procedural_sql::task_sql::{build_probe_steps, h_step};
+use crate::procedural_sql::tasks::{build_probe_steps, h_step};
 
 pub(super) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
@@ -22,6 +22,7 @@ pub(super) fn domain_node(
         return causal::controls::node(world, control, beat, coord, session, entering);
     }
     match world.causal_state().expect("operational world").projection {
+        DbProjectionOp::Transfer { .. } => causal::transfer::node(world, beat, coord, session, entering),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
         _ => causal::domains::node(world, beat, coord, session, entering),
@@ -215,7 +216,7 @@ pub(super) fn calibration_pair_for_projections(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let second = first.checked_add(1).context("calibration pair episode index overflow")?;
     let tree = |episode, projection| {
-        let state = CausalWorldState { projection, operational_rows };
+        let state = CausalWorldState { disturbances: Default::default(), projection, operational_rows };
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         try_operational_tree(world, channel, episode)
     };
@@ -239,7 +240,7 @@ pub fn calibration_candidate_cardinality_triplet(
     use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
     let tree = |offset: usize, allocation| {
         let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
-        let state = CausalWorldState { projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
+        let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::BillingRemittance { allocation }, operational_rows };
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
     Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
@@ -251,6 +252,7 @@ pub fn calibration_observation_pair(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let tree = |episode_index, observed_miss| {
         let state = CausalWorldState {
+            disturbances: Default::default(),
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::IngestLagging, observed_miss,
             },
@@ -265,17 +267,4 @@ pub fn calibration_observation_pair(
 
 pub fn operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> ScenarioBranchTree {
     try_operational_tree(world, channel, episode_index).expect("seeded operational story must have a valid SQLite reference")
-}
-
-pub(crate) fn operational_plan(world: &ProceduralSqlWorld, beat: StoryBeat, session: &SessionEnvelope, entering: &NodeWorldState) -> SynthesizedNodePlan {
-    let depth = beat as usize;
-    let coord = BranchNodeCoord { node_id: depth, depth, parent_node_id: depth.checked_sub(1), branch_slot: 0 };
-    let node = make_node(world, beat, coord, session, entering).expect("operational intent must lower to real SQL");
-    SynthesizedNodePlan {
-        task_kind: node.task_kind, english_opening: node.english_opening, subagent_brief_style: node.subagent_brief_style,
-        user_prompt: node.user_prompt, canonical_spec: node.canonical_spec, prompt_contract: node.prompt_contract,
-        colleague_interrupt: node.colleague_interrupt, ask_reply: node.ask_reply, operator_policy: node.operator_policy,
-        oracle: node.oracle, reference_steps: node.reference_steps, flawed_sql_candidates: node.flawed_sql_candidates,
-        post_state: node.transition.exiting,
-    }
 }

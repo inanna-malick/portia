@@ -102,7 +102,7 @@ pub(super) fn check_intermediate_commits(
 
 #[cfg(test)]
 mod tests {
-    use crate::procedural_sql::{tree::push_synthesized_node, *};
+    use crate::procedural_sql::*;
     use portia_core::Mode;
     use portia_sql::{DbTarget, SqlScalar, SqlxMultiDbBackend};
 
@@ -135,34 +135,8 @@ mod tests {
         let mut spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 42);
         spec.pk_storage = PkStorageKind::SingleIntegerPk;
         let world = ProceduralSqlWorld::new(spec);
-        let approval = WriteApprovalPolicy::Revise {
-            delta: 2,
-            operator_note: "Use fifty.".into(),
-        };
-        let mut nodes = Vec::new();
-        push_synthesized_node(
-            &world,
-            &mut nodes,
-            BranchNodeCoord {
-                node_id: 0,
-                parent_node_id: None,
-                depth: 0,
-                branch_slot: 0,
-            },
-            SessionEnvelope::default(),
-            Vec::new(),
-            &NodeWorldState::initial(&world),
-            &TurnIntentSpec {
-                task: BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::SingleKeyUpdate,
-                    approval,
-                },
-                opening_hint: 0,
-                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                turn_hazards: Vec::new(),
-            },
-        );
-        let node = &mut nodes[0];
+        let mut archived = crate::procedural_sql::oracle::archived_test_rooms::named("timeline_revise");
+        let node = &mut archived;
         node.scenario = Some(CausalTurn::new(
             ArcTemplate::GovernedRemediation,
             StoryBeat::Complication,

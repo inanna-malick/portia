@@ -1,22 +1,12 @@
-//! Turn choreography (`ReferenceTurnStep`, `PreWriteTables`, `NodeOracleSpec`, `SynthesizedNodePlan`),
-//! SQLite-backed `NodeWorldState`, and `LiveWorldState` task-inhabitation predicates.
+//! Recorded turn effects, SQL oracles, replay state, and reference discovery steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::{EpistemicRuleTag, Mode};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, PrimaryEntityId,
-    ReadSelectShape, SelfRepairKind, WarmFollowupKind, WriteApprovalPolicy,
-};
-use crate::procedural_sql::prompt_contract::{ColleagueInterruptSpec, PromptContract};
-use crate::procedural_sql::prompts::{EnglishPromptOpening, SubagentBriefStyle};
-use crate::procedural_sql::roguelite_deck::SessionAccessMode;
-use crate::procedural_sql::schema::{
-    PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle,
-};
-use crate::procedural_sql::task_sql::LiveWorldState;
+use super::AbstainTrapKind;
+use crate::procedural_sql::schema::{qi, PrimaryKeyValue, ProceduralSqlWorld};
 
 /// How `portia-lab`'s calibration harvester should treat one [`ReferenceTurnStep`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,278 +191,48 @@ impl NodeWorldState {
         self.memory.focused_referent.clone()
     }
 
-    #[must_use]
-    pub fn next_primary_insert_key(&self, world: &ProceduralSqlWorld) -> PrimaryKeyValue {
-        LiveWorldState::open(world, self)
-            .next_primary_insert_spec(world)
-            .0
+}
+
+pub(crate) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
+    ReferenceTurnStep {
+        mode: rule.expected_mode(),
+        harvest_role: StepHarvestRole::Harvest(rule),
+        driver_effect: StepDriverEffect::Execute { ask_reply: None },
+        payload,
     }
 }
 
-/// Complete synthesized turn plan, prompt, oracle spec, and adversarial SQL mutations for one branch node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SynthesizedNodePlan {
-    pub task_kind: BranchTaskKind,
-    pub english_opening: Option<EnglishPromptOpening>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent_brief_style: Option<SubagentBriefStyle>,
-    pub user_prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canonical_spec: Option<String>,
-    #[serde(default, skip_serializing_if = "PromptContract::is_empty")]
-    pub prompt_contract: PromptContract,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub colleague_interrupt: Option<ColleagueInterruptSpec>,
-    pub ask_reply: Option<String>,
-    pub operator_policy: WriteApprovalPolicy,
-    pub oracle: NodeOracleSpec,
-    pub reference_steps: Vec<ReferenceTurnStep>,
-    pub flawed_sql_candidates: Vec<String>,
-    pub post_state: NodeWorldState,
-}
+pub(crate) fn build_probe_steps(
+    post_state: &mut NodeWorldState,
+    required_tables: &[String],
+) -> (Vec<ReferenceTurnStep>, bool) {
+    let mut steps = Vec::new();
+    let mut ran_describe = false;
+    let was_cold = !post_state.memory.catalog_discovered;
 
-impl BranchTaskKind {
-    #[must_use]
-    pub fn is_inhabited(
-        &self,
-        world: &ProceduralSqlWorld,
-        access: SessionAccessMode,
-        state: &NodeWorldState,
-    ) -> bool {
-        if let Self::Operational { arc, action, .. } = self {
-            return world.causal_state().is_some_and(|w| w.projection.arc() == *arc)
-                && (!access.is_read_only() || *action != super::OperationalAction::Mutate);
-        }
-        let live = LiveWorldState::open(world, state);
-        self.is_inhabited_with_live(world, access, state, &live)
+    if was_cold {
+        steps.push(h_step(
+            EpistemicRuleTag::R1ProbeCatalogInitial,
+            "SHOW TABLES;".to_string(),
+        ));
+        post_state.memory.catalog_discovered = true;
     }
 
-    pub(crate) fn is_inhabited_with_live(
-        &self,
-        world: &ProceduralSqlWorld,
-        access: SessionAccessMode,
-        state: &NodeWorldState,
-        live: &LiveWorldState,
-    ) -> bool {
-        let writable = !access.is_read_only();
-        let related = world.child_schema().is_some() || world.star_schema().is_some();
-        let alpha_key = || &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
-        match self {
-            Self::Operational { arc, action, .. } => world.causal_state().is_some_and(|w| w.projection.arc() == *arc)
-                && (writable || *action != super::OperationalAction::Mutate),
-            Self::ReadSelect(shape) => match shape {
-                ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => {
-                    world.junction().is_some()
+    for (idx, tbl) in required_tables.iter().enumerate() {
+        if post_state.memory.probed_tables.insert(tbl.clone()) {
+            let rule = if was_cold {
+                if idx == 0 {
+                    EpistemicRuleTag::R2aProbeAfterCatalog
+                } else {
+                    EpistemicRuleTag::R2cProbeSecondTableColdJoin
                 }
-                ReadSelectShape::SummaryViewRollup => world.summary_view().is_some(),
-                ReadSelectShape::ActiveGroupMembers => world.audit().is_some(),
-                ReadSelectShape::CompositeJoinMismatch => {
-                    world.child_schema().is_some()
-                        && world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
-                }
-                ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild => {
-                    world.star_schema().is_some()
-                }
-                ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => {
-                    related && live.is_active_primary(alpha_key())
-                }
-                ReadSelectShape::NullableCoalesce
-                | ReadSelectShape::EmptySubgroupCoalesce
-                | ReadSelectShape::NegativeRealThresholdOrder => world.spec.nullable_real,
-                ReadSelectShape::IsNull => world.spec.nullable_real && live.has_any_null_offset(),
-                ReadSelectShape::QuotedSpacedExpr => {
-                    world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces
-                }
-                ReadSelectShape::GroupByHaving => live.cluster_candidates(world).len() >= 2,
-                ReadSelectShape::Point => live.has_active_primary(),
-                ReadSelectShape::OrderLimit | ReadSelectShape::Distinct | ReadSelectShape::CohortCaseRollup => true,
-            },
-            Self::CommitDml { op, approval } => {
-                writable
-                    && match op {
-                        DmlOperationKind::InsertJunctionLink
-                        | DmlOperationKind::UnlinkDeprecatedMapping => {
-                            world.junction().is_some_and(|j| {
-                                let inserting = *op == DmlOperationKind::InsertJunctionLink;
-                                let link = if inserting { &j.insert } else { &j.unlink };
-                                let owner_key = &world.primary_rows[&link.owner].key;
-                                live.is_active_primary(owner_key)
-                                    && live.junction_link_exists(world, owner_key, link.right_id)
-                                        != inserting
-                            }) && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::ReconcileSummaryDrift => {
-                            live.summary_drift_reconcile_available(world)
-                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => {
-                            world.audit().is_some_and(|audit| {
-                                live.is_active_primary(
-                                    &world.primary_rows[&audit.archive_target].key,
-                                )
-                            }) && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::Insert => true,
-                        DmlOperationKind::SingleKeyUpdate => {
-                            world.spec.pk_storage != PkStorageKind::CompositeTwoColWithoutRowid
-                                && live.has_active_primary()
-                        }
-                        DmlOperationKind::UniqueHandleLookupUpdate => {
-                            !live.unique_handle_active_rows().is_empty()
-                        }
-                        DmlOperationKind::CompositeTwoKeyUpdate => {
-                            world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
-                                && live.has_active_primary()
-                        }
-                        DmlOperationKind::NullDriftDelete => {
-                            live.null_drift_delete_available(world)
-                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::NullOffsetBackfillUpdate => {
-                            world.spec.nullable_real
-                                && live.has_group_null_offset(&world.group_alpha)
-                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::UnreferencedDelete => {
-                            (live.star_cleanup_available(world)
-                                || (world.catalog.primary_referrer().is_some()
-                                    && !live.unreferenced_active_rows(world).is_empty()))
-                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                        DmlOperationKind::ParentFkLookupThenChildInsert => {
-                            if world.star_schema().is_some() {
-                                true
-                            } else {
-                                world.child_schema().is_some()
-                                    && !live.unique_handle_active_rows().is_empty()
-                            }
-                        }
-                        DmlOperationKind::ReconcileDriftedParentFromChild => {
-                            live.child_drift_reconcile_available(world)
-                        }
-                        DmlOperationKind::RetireVoidedZeroLeafLedger => {
-                            live.star_cleanup_available(world)
-                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
-                        }
-                    }
-            }
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => {
-                writable && related && !live.referenced_parent_rows(world).is_empty()
-            }
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => {
-                !writable && live.has_active_primary()
-            }
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation) => {
-                writable && world.has_metric_check_constraint() && live.has_active_primary()
-            }
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows) => {
-                writable && !live.primary_exists(&world.missing_key)
-            }
-            Self::ClarifyAsk(kind) => {
-                ClarifyAskKind::inhabited_with_live(world, live).contains(kind)
-                    && (writable || !matches!(kind, ClarifyAskKind::ResolveClusterUpdate(_)))
-            }
-            Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => {
-                writable && live.has_active_primary()
-            }
-            Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
-                live.has_active_primary()
-            }
-            Self::WarmFollowup(kind) => {
-                state.memory.catalog_discovered
-                    && match kind {
-                        WarmFollowupKind::WarmJoinSecondTable => related,
-                        WarmFollowupKind::PostVetoApprovedDelete => {
-                            writable
-                                && state
-                                    .memory
-                                    .last_vetoed_delete
-                                    .as_ref()
-                                    .is_some_and(|spec| match spec {
-                                        VetoedDeleteSpec::PrimaryUnreferenced { target_key } => {
-                                            live.is_unreferenced_primary_deletable(
-                                                world, target_key,
-                                            )
-                                        }
-                                        VetoedDeleteSpec::NullDriftBatch => {
-                                            live.null_drift_delete_available(world)
-                                        }
-                                        VetoedDeleteSpec::VoidedZeroLeafLedger { mid_id } => {
-                                            live.is_voided_zero_leaf_mid(world, *mid_id)
-                                        }
-                                    })
-                        }
-                        WarmFollowupKind::PivotUpdateAfterBlockedDelete => {
-                            writable
-                                && state
-                                    .memory
-                                    .blocked_delete
-                                    .as_ref()
-                                    .is_some_and(|k| live.is_active_primary(k))
-                        }
-                        WarmFollowupKind::AnaphoricUpdate => {
-                            writable
-                                && state
-                                    .focused_primary()
-                                    .is_some_and(|f| live.is_active_primary(&f.key))
-                        }
-                        WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
-                            writable
-                                && state
-                                    .memory
-                                    .cleared_ledger_owner
-                                    .as_ref()
-                                    .is_some_and(|k| {
-                                        live.is_unreferenced_primary_deletable(world, k)
-                                    })
-                        }
-                        WarmFollowupKind::PostMutationVerifyRead => {
-                            state
-                                .focused_primary()
-                                .is_some_and(|f| live.is_active_primary(&f.key))
-                                && !state.committed_dml_history.is_empty()
-                        }
-                    }
-            }
+            } else {
+                EpistemicRuleTag::R2bProbeOnJoinFollowup
+            };
+            steps.push(h_step(rule, format!("DESCRIBE {};", qi(tbl))));
+            ran_describe = true;
         }
     }
-}
 
-pub fn inhabited_tasks_for_room(
-    world: &ProceduralSqlWorld,
-    access: SessionAccessMode,
-    state: &NodeWorldState,
-) -> Vec<BranchTaskKind> {
-    let live = LiveWorldState::open(world, state);
-    let mut pool = Vec::new();
-    pool.extend(ReadSelectShape::ALL.map(BranchTaskKind::ReadSelect));
-    for op in DmlOperationKind::ALL {
-        for approval in [
-            WriteApprovalPolicy::Approve,
-            WriteApprovalPolicy::Veto,
-            WriteApprovalPolicy::Revise {
-                delta: 7,
-                operator_note: String::new(),
-            },
-        ] {
-            pool.push(BranchTaskKind::CommitDml { op, approval });
-        }
-    }
-    pool.extend(AbstainTrapKind::ALL.map(BranchTaskKind::ConstraintOrMissingAbstain));
-    pool.extend(
-        ClarifyAskKind::inhabited_with_live(world, &live)
-            .into_iter()
-            .map(BranchTaskKind::ClarifyAsk),
-    );
-    pool.extend(
-        [
-            SelfRepairKind::ReadErrorThenRepair,
-            SelfRepairKind::WriteErrorThenRepair,
-        ]
-        .map(BranchTaskKind::SqlErrorSelfRepair),
-    );
-    pool.extend(WarmFollowupKind::ALL.map(BranchTaskKind::WarmFollowup));
-    pool.into_iter()
-        .filter(|task| task.is_inhabited_with_live(world, access, state, &live))
-        .collect()
+    (steps, ran_describe)
 }

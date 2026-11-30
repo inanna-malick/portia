@@ -38,8 +38,8 @@ use anyhow::{Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent};
 use portia_core::KvPrefillDisposition;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
-    ObservedTurnStep, OracleFailure, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode,
+    evaluate_node_submission_with_ancestry, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission, TraceSteps,
+    ObservedTurnStep, OracleFailure, PublicRoomEvidence, ScenarioBranchNode,
     ScenarioBranchTree,
 };
 use portia_runtime::{
@@ -52,7 +52,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub(in crate::nursery_cmd) fn run_live_worker_node(
-    world: &ProceduralSqlWorld,
+    tree: &ScenarioBranchTree,
     driver: &mut LiveSqlSessionDriver,
     worker: &mut impl WorkerTransport,
     node: &ScenarioBranchNode,
@@ -60,6 +60,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     inherited_history: &[PublicRoomEvidence],
     turn_budget: usize,
 ) -> Result<LiveRoomRunOutcome> {
+    let world = &tree.world;
     let reset_model_session = if effective_wire_history.is_empty() {
         true
     } else {
@@ -115,7 +116,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
     let mut clarification =
-        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
     let mut events_observed = 0;
     let mut model_abort_err: Option<anyhow::Error> = None;
 
@@ -316,7 +317,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         live_spans,
     } = match worker {
         Some(live_worker) => run_live_worker_node(
-            &tree.world,
+            tree,
             &mut driver,
             live_worker,
             node,
@@ -325,7 +326,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             turn_budget,
         )?,
         None => match run_self_check_reference_steps(
-            &tree.world,
+            tree,
             &mut driver,
             node,
             &inherited_history,
@@ -362,7 +363,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         })
         .collect::<Result<_>>()?;
     let evidence: Vec<_> = compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect();
-    let raw_verdict = evaluate_node_submission(
+    let raw_verdict = evaluate_node_submission_with_ancestry(
         &tree.world,
         node,
         NodeSubmission::TurnTrace {
@@ -371,6 +372,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&child_sqlite_path),
         },
+        &tree.ancestors_of(node.node_id())?,
     );
     let data_verdict = if let Some(abort) = &abort_diag {
         NodeEvalVerdict::Failed {

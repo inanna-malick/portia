@@ -4,7 +4,7 @@ use portia_core::Mode;
 use portia_sql::SqlScalar;
 
 use crate::procedural_sql::schema::{causal::{domains, tracers::Tracer}, qi, sql_str};
-use crate::procedural_sql::task_sql::h_step;
+use crate::procedural_sql::tasks::h_step;
 use crate::procedural_sql::{
     query_sqlite_relation, render_chitchat_exchange, AbstainTrapKind,
     AskGrounding, AskObservedFact, BranchNodeCoord, CalibrationExercise as Exercise, CausalTurn,
@@ -30,6 +30,7 @@ impl Entity {
 
     fn for_world(world: &OperationalSqlWorld) -> Self {
         match world.state.projection {
+            DbProjectionOp::Transfer { .. } => unreachable!("external databases never enter calibration"),
             DbProjectionOp::Dispatch { .. } => {
                 let t = Tracer::from_world(world);
                 Self::new([&t.name("sites"), &t.name("site"), &t.name("name")], &t.name("frontiers"), "dispatch hub", "coverage certificates")

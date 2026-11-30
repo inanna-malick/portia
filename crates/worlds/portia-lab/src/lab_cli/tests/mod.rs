@@ -22,6 +22,9 @@ fn sql_default_and_self_check_select_standard_and_loaded_banks_select_their_stor
         let NurseryCommandMode::EvalSweep { act_filter, .. } = lower(&args) else { panic!("expected SQL sweep") };
         assert_eq!(act_filter, expect, "{args:?}");
     }
+    let capture = LabCli::try_parse_from(["portia-lab", "nursery", "--act", "development",
+        "--oracle-capture-out", "unwritten.json"]).unwrap();
+    assert!(NurseryCommandMode::try_from_cli(capture.command).unwrap_err().to_string().contains("CalibrationTrain"));
 }
 
 #[test]

@@ -1,28 +1,22 @@
-//! Unified procedural SQL scenario-tree generator (`ScenarioBranchTree` & `ScenarioBranchNode`):
-//! - `mod.rs`: Core `ScenarioBranchNode`, `ScenarioBranchTree`, `BranchNodeCoord`, `BranchStance`,
-//!   and `push_synthesized_node` (`0` modifier cards on `Chitchat`, `FloorRelic` directives
-//!   omitted from `luna_directives()`).
-//! - `calibration.rs` & `calibration_warm.rs`: Counterfactual + `SELECT *` sibling calibration
-//!   fanout (`calibration_corpus`) and depth `1..=2` warm follow-up waves.
-//! - `portfolio.rs`: Stratified world builders, 3-Act evaluation portfolios, and `BranchTreeConfig`.
+//! Operational SQL story trees, typed lineage, channel projection, and calibration branches.
 
 pub mod calibration;
-mod calibration_warm;
+mod curriculum;
+pub use curriculum::*;
 pub(crate) mod operational;
 mod portfolio;
-pub use operational::{calibration_candidate_cardinality_triplet, calibration_observation_pair, calibration_schema_disclosure_pair, operational_tree, try_operational_tree};
-pub(crate) use operational::operational_plan;
-
-pub use calibration::{
-    build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
-    DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+pub use operational::{
+    calibration_candidate_cardinality_triplet, calibration_observation_pair,
+    calibration_schema_disclosure_pair, operational_tree, try_operational_tree,
 };
+
+pub use calibration::DEFAULT_CALIBRATION_V2_WORLD_COUNT;
 pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
-    build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
-    calibration_corpus_for_channel, stratified_world_spec, stratified_world_spec_for_band,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
+    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    calibration_corpus_for_channel,
     BranchTreeConfig,
 };
 
@@ -32,15 +26,11 @@ use super::prompt_contract::{ColleagueInterruptSpec, PromptContract};
 use super::prompts::{
     EnglishPromptOpening, InteractionChannel, ScenarioLanguage, SubagentBriefStyle,
 };
-use super::roguelite_deck::{
-    DiagnosticReadStyle, EvalDifficultyTier, FloorRelic, ModifierCard, NurseryAct, PersonaCard,
-    SchemaArchetype, SchemaVisibility, SessionEnvelope, TurnHazardCard, TurnHazardContext,
-    UserActorProfile,
-};
+use super::tasks::{DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard, SchemaVisibility,
+    SessionEnvelope, TurnHazardCard};
 use super::schema::ProceduralSqlWorld;
-use super::task_sql::{synthesize_node_plan, TurnIntentSpec};
 use super::tasks::{
-    BranchTaskKind, NodeOracleSpec, NodeStateTransition, NodeWorldState, ReadSelectShape, ReferenceTurnStep,
+    BranchTaskKind, NodeOracleSpec, NodeStateTransition, NodeWorldState, ReferenceTurnStep,
     WriteApprovalPolicy,
 };
 
@@ -148,7 +138,7 @@ impl ScenarioBranchNode {
             coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
             floor_relics: Vec::new(), turn_hazards: Vec::new(), opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            english_opening: None, subagent_brief_style: None, canonical_spec: Some(request.clone()),
+            english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()),
             user_prompt: request, prompt_contract: PromptContract::default(),
             colleague_interrupt: None, ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
             transition: NodeStateTransition { entering: entering.clone(), exiting: entering.clone() },
@@ -411,6 +401,7 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
 fn loaded_operational_tree() -> ScenarioBranchTree {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
         operational_rows: 25.try_into().unwrap(),
     };
@@ -433,7 +424,7 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
         assert!(serde_json::from_value::<ScenarioBranchTree>(wire).is_err());
     };
     let mut mixed = tree.clone();
-    mixed.nodes[0].task_kind = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
+    mixed.nodes[0].task_kind = BranchTaskKind::ReadSelect(super::tasks::ReadSelectShape::Point);
     rejected(&mixed);
     let mut wrong_arc = tree.clone();
     wrong_arc.nodes[0].scenario.as_mut().unwrap().arc = ArcTemplate::DispatchWatermark;
@@ -450,7 +441,7 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
     required_tables.push("absent_physical_table".to_owned());
     rejected(&wrong_table);
     let mut classic = tree;
-    classic.world = ProceduralSqlWorld::new(stratified_world_spec(WorldPartition::CalibrationTrain, 0, 841));
+    classic.world = ProceduralSqlWorld::new(crate::procedural_sql::stratified_world_spec(WorldPartition::CalibrationTrain, 0, 841));
     rejected(&classic);
 }
 
@@ -485,6 +476,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
         assert_eq!(peer.canonical_spec, human.canonical_spec);
         assert_eq!(peer.session.actor.language, ScenarioLanguage::English);
         assert_eq!(peer.session.actor.persona, PersonaCard::DirectEngineer);
+        assert_eq!(peer.subagent_brief_style, Some(SubagentBriefStyle::DirectDirective));
         assert!(peer.is_blind_schema());
         assert!(peer.session.actor.actor_traits.is_empty());
         assert_ne!(peer.user_prompt, human.user_prompt);
@@ -529,6 +521,7 @@ fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
     use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
     let state = CausalWorldState {
+        disturbances: Default::default(),
         projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
         operational_rows: 25.try_into().unwrap(),
     };
@@ -584,8 +577,7 @@ impl ScenarioBranchTree {
         Ok(())
     }
 
-    /// Materialize named rooms again with blind domain nouns and the discovery history
-    /// produced by each newly synthesized parent. Existing blind sessions retain their prose.
+    /// Project selected operational sessions to public domain terms while preserving their SQL and lineage.
     pub fn regenerate_sessions_as_blind(&mut self, root_ids: &std::collections::BTreeSet<usize>) -> anyhow::Result<()> {
         self.validate_topology()?;
         let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
@@ -598,57 +590,9 @@ impl ScenarioBranchTree {
                 rebuilt.push(node.clone());
                 continue;
             }
-            if self.world.operational().is_some() {
-                rebuilt.push(node.operational_blind_twin(&self.world, node.session.channel)?);
-                continue;
-            }
-            let mut session = node.session.clone();
-            session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
-            let entering = node.parent_node_id().map_or_else(
-                || node.transition.entering.clone(),
-                |parent| rebuilt[parent].transition.exiting.clone(),
-            );
-            let ctx = TurnHazardContext {
-                act: self.act,
-                depth: node.depth(),
-                task: &node.task_kind,
-                world: &self.world,
-                session: &session,
-                diagnostic_style: node.diagnostic_style,
-            };
-            let turn = TurnIntentSpec {
-                task: node.task_kind.clone(),
-                opening_hint: node.opening_hint,
-                diagnostic_style: node.diagnostic_style,
-                turn_hazards: node
-                    .turn_hazards
-                    .iter()
-                    .copied()
-                    .filter(|h| h.is_compatible_with(&ctx))
-                    .collect(),
-            };
-            let relics = node
-                .floor_relics
-                .iter()
-                .copied()
-                .filter(|r| {
-                    r.is_compatible_with_turn(
-                        node.depth(),
-                        &turn.task,
-                        &self.world,
-                        session.actor.schema_visibility,
-                    )
-                })
-                .collect();
-            push_synthesized_node(
-                &self.world,
-                &mut rebuilt,
-                node.coord,
-                session,
-                relics,
-                &entering,
-                &turn,
-            );
+            anyhow::ensure!(self.world.operational().is_some(),
+                "archived classic rooms cannot be regenerated with a new schema visibility");
+            rebuilt.push(node.operational_blind_twin(&self.world, node.session.channel)?);
         }
         self.nodes = rebuilt;
         Ok(())
@@ -660,6 +604,14 @@ impl ScenarioBranchTree {
             .iter()
             .filter(|n| n.coord.parent_node_id == parent_id)
             .collect()
+    }
+
+    /// Registered branch from its root through the immediate parent. These private
+    /// scenario definitions let the verifier reconstruct the epoch of each public receipt.
+    pub fn ancestors_of(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
+        let mut lineage = self.lineage_to(node_id)?;
+        lineage.pop();
+        Ok(lineage)
     }
 
     pub fn lineage_to(&self, node_id: usize) -> anyhow::Result<Vec<&ScenarioBranchNode>> {
@@ -682,6 +634,7 @@ impl ScenarioBranchTree {
     /// (`0` human actor traits, `0` turn hazards, English `DirectEngineer` `BlindDomainConcepts`).
     pub fn project_subagent_twin(&self) -> anyhow::Result<Self> {
         self.validate_topology()?;
+        anyhow::ensure!(self.world.operational().is_some(), "archived classic rooms cannot be re-authored as channel twins");
         Ok(Self {
             tree_id: self.tree_id.clone(),
             episode_index: self.episode_index,
@@ -691,168 +644,8 @@ impl ScenarioBranchTree {
             world: self.world.clone(),
             branch_factor: self.branch_factor,
             max_depth: self.max_depth,
-            nodes: self.twin_nodes(InteractionChannel::SubagentIpc)?,
+            nodes: self.nodes.iter().map(|node| node.operational_blind_twin(&self.world, InteractionChannel::SubagentIpc)).collect::<anyhow::Result<_>>()?,
         })
     }
 
-    fn twin_nodes(&self, channel: InteractionChannel) -> anyhow::Result<Vec<ScenarioBranchNode>> {
-        if self.world.operational().is_some() {
-            return self.nodes.iter().map(|node| {
-                if channel.is_subagent() {
-                    node.operational_blind_twin(&self.world, channel)
-                } else {
-                    Ok(node.clone())
-                }
-            }).collect();
-        }
-        let mut rebuilt: Vec<ScenarioBranchNode> = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            let entering = node
-                .parent_node_id()
-                .and_then(|parent| rebuilt.get(parent))
-                .map_or(&node.transition.entering, |parent| {
-                    &parent.transition.exiting
-                });
-            if !channel.is_subagent()
-                && !node.task_kind.is_chitchat()
-                && entering == &node.transition.entering
-            {
-                rebuilt.push(node.clone());
-                continue;
-            }
-            let entering = entering.clone();
-            let session = if channel.is_subagent() {
-                SessionEnvelope {
-                    channel,
-                    actor: UserActorProfile {
-                        language: ScenarioLanguage::English,
-                        persona: PersonaCard::DirectEngineer,
-                        schema_visibility: SchemaVisibility::BlindDomainConcepts,
-                        actor_traits: Vec::new(),
-                    },
-                    access_mode: node.session.access_mode,
-                }
-            } else {
-                node.session.clone()
-            };
-            let replaced_task = if node.task_kind.is_chitchat() {
-                let point = BranchTaskKind::ReadSelect(ReadSelectShape::Point);
-                if point.is_inhabited(&self.world, session.access_mode, &entering) {
-                    point
-                } else {
-                    BranchTaskKind::ReadSelect(ReadSelectShape::Distinct)
-                }
-            } else {
-                node.task_kind.clone()
-            };
-            let turn = TurnIntentSpec {
-                task: replaced_task,
-                opening_hint: node.opening_hint,
-                diagnostic_style: node.diagnostic_style,
-                turn_hazards: if channel.is_subagent() {
-                    Vec::new()
-                } else {
-                    node.turn_hazards.clone()
-                },
-            };
-            let relics = node
-                .floor_relics
-                .iter()
-                .copied()
-                .filter(|r| {
-                    r.is_compatible_with_turn(
-                        node.depth(),
-                        &turn.task,
-                        &self.world,
-                        session.actor.schema_visibility,
-                    )
-                })
-                .collect();
-            let (node_id, _) = push_synthesized_node(
-                &self.world,
-                &mut rebuilt,
-                node.coord,
-                session,
-                relics,
-                &entering,
-                &turn,
-            );
-            if node.task_kind.is_chitchat() && entering.focused_primary().is_some() {
-                rebuilt[node_id].transition.exiting.memory = entering.memory.clone();
-            }
-            if channel.is_subagent() && !node.task_kind.is_chitchat() {
-                rebuilt[node_id].task_kind = node.task_kind.clone();
-            }
-        }
-        Ok(rebuilt)
-    }
-}
-
-pub(crate) fn stance_for_task(task: &BranchTaskKind) -> BranchStance {
-    match task {
-        BranchTaskKind::Operational { action, .. } => match action {
-            super::tasks::OperationalAction::Query => BranchStance::AnalyticalRead,
-            super::tasks::OperationalAction::Mutate => BranchStance::GovernedMutation,
-            super::tasks::OperationalAction::Abstain => BranchStance::EpistemicGuard,
-            super::tasks::OperationalAction::Clarify => BranchStance::ClarificationOrRepair,
-        },
-        BranchTaskKind::ReadSelect(_) => BranchStance::AnalyticalRead,
-        BranchTaskKind::CommitDml { .. } => BranchStance::GovernedMutation,
-        BranchTaskKind::ConstraintOrMissingAbstain(_) => BranchStance::EpistemicGuard,
-        BranchTaskKind::ClarifyAsk(_) | BranchTaskKind::SqlErrorSelfRepair(_) => {
-            BranchStance::ClarificationOrRepair
-        }
-        BranchTaskKind::WarmFollowup(_) => BranchStance::WarmFollowupWave,
-    }
-}
-
-pub(crate) fn push_synthesized_node(
-    world: &ProceduralSqlWorld,
-    nodes: &mut Vec<ScenarioBranchNode>,
-    coord: BranchNodeCoord,
-    session: SessionEnvelope,
-    floor_relics: Vec<FloorRelic>,
-    entering_state: &NodeWorldState,
-    turn_spec: &TurnIntentSpec,
-) -> (usize, NodeWorldState) {
-    let mut effective_turn = turn_spec.clone();
-    if effective_turn.task.is_chitchat() {
-        effective_turn.turn_hazards.clear();
-    }
-    let plan = synthesize_node_plan(world, &session, entering_state, &effective_turn);
-    let exiting = plan.post_state.clone();
-    let nid = nodes.len();
-    debug_assert_eq!(nid, coord.node_id);
-
-    nodes.push(ScenarioBranchNode {
-        coord,
-        scenario: None,
-        session,
-        floor_relics: if plan.task_kind.is_chitchat() {
-            Vec::new()
-        } else {
-            floor_relics
-        },
-        turn_hazards: effective_turn.turn_hazards,
-        stance: stance_for_task(&plan.task_kind),
-        task_kind: plan.task_kind,
-        opening_hint: effective_turn.opening_hint,
-        diagnostic_style: effective_turn.diagnostic_style,
-        english_opening: plan.english_opening,
-        subagent_brief_style: plan.subagent_brief_style,
-        user_prompt: plan.user_prompt,
-        canonical_spec: plan.canonical_spec,
-        prompt_contract: plan.prompt_contract,
-        colleague_interrupt: plan.colleague_interrupt,
-        ask_reply: plan.ask_reply,
-        operator_policy: plan.operator_policy,
-        transition: NodeStateTransition {
-            entering: entering_state.clone(),
-            exiting: exiting.clone(),
-        },
-        oracle: plan.oracle,
-        reference_steps: plan.reference_steps,
-        flawed_sql_candidates: plan.flawed_sql_candidates,
-    });
-    (nid, exiting)
 }

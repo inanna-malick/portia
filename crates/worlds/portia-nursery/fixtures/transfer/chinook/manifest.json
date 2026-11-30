@@ -1,0 +1,24 @@
+{
+  "base_table_rows": {
+    "Album": 19,
+    "Artist": 12,
+    "Genre": 25,
+    "MediaType": 5,
+    "Track": 196
+  },
+  "dataset": "chinook",
+  "files": {
+    "rows.sql": "a9c64d81f41b77eee84ad923d66f0c2d517f22e902a713bc342424688a3e3f15",
+    "schema.sql": "08292954d5cde4c149a6bfc9cdf761fe7d75245aee06bcc6fca9c684637a720b"
+  },
+  "notices": [
+    "Chinook Database\n--------------------------------------\nCopyright (c) 2008-2024 Luis Rocha\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated\ndocumentation files (the \"Software\"), to deal in the Software without restriction, including without limitation\nthe rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and\nto permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n"
+  ],
+  "revision": "4a944a942426e1f3263fe539155fb7ef92b04b4a",
+  "sources": [
+    {
+      "sha256": "bdf635be69850bd3be09c9a2dbeef7ddfb80036bd3ef3381383cd03b61e4a61a",
+      "url": "https://raw.githubusercontent.com/lerocha/chinook-database/4a944a942426e1f3263fe539155fb7ef92b04b4a/ChinookDatabase/DataSources/Chinook_Sqlite.sqlite"
+    }
+  ]
+}

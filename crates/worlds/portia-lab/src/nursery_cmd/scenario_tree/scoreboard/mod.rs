@@ -35,6 +35,8 @@ pub struct OperationalCounts {
 pub struct ClusteredWorld {
     pub partition: WorldPartition,
     pub family: ArcTemplate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_dataset: Option<String>,
     pub rooms: CompletionScore,
     pub needs_review: usize,
     pub unbroken_passed_rooms: usize,
@@ -69,6 +71,7 @@ impl PortfolioScores {
             .or_insert_with(|| ClusteredWorld {
                 partition: model.partition,
                 family: model.story_arc(),
+                transfer_dataset: model.transfer_dataset().map(|d| d.slug().to_owned()),
                 rooms: CompletionScore::default(),
                 needs_review: 0,
                 unbroken_passed_rooms: 0,
@@ -109,6 +112,8 @@ pub struct OperationalScores {
     pub development: Option<PortfolioScores>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<PortfolioScores>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<PortfolioScores>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub controls: BTreeMap<ScenarioControl, PortfolioScores>,
 }
@@ -123,6 +128,7 @@ impl OperationalScores {
             OperationalWorldPurpose::Calibration => {
                 self.calibration.get_or_insert_with(Default::default)
             }
+            OperationalWorldPurpose::Transfer => self.transfer.get_or_insert_with(Default::default),
             OperationalWorldPurpose::Control(control) => self.controls.entry(control).or_default(),
         }
     }

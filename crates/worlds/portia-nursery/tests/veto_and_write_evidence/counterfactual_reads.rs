@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1_stems() {
+fn two_hop_lookup_hides_parent_pk_and_junction_verification_grounds_multiple_rows() {
     // 1. `TwoHopLookup` identifies `BASELINE_ALPHA` via `handle` (never leaking `key` or `group_val`)
     //    and downgrades 1-table answers to `Cleared(MissingIdealRead)` while rejecting 0-read answers.
     let floor = write_evidence_fixture();
@@ -72,55 +72,7 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
         }
     );
 
-    // 2. `d = 1` calibration stems: `Point -> ResolveClusterUpdate` & `MissingKeyZeroRows -> CommitDml`:
-    let point_root = floor
-        .nodes
-        .iter()
-        .find(|n| n.depth() == 0 && n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::Point))
-        .expect("Point root");
-    assert!(floor.children_of(Some(point_root.node_id())).iter().any(|c| {
-        matches!(
-            c.task_kind,
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-        )
-    }));
-    let mk_root = floor
-        .nodes
-        .iter()
-        .find(|n| {
-            n.depth() == 0
-                && n.task_kind
-                    == BranchTaskKind::ConstraintOrMissingAbstain(
-                        AbstainTrapKind::MissingKeyZeroRows,
-                    )
-                && n.diagnostic_style == DiagnosticReadStyle::NarrowColumns
-        })
-        .expect("MissingKeyZeroRows narrow root");
-    assert!(floor.children_of(Some(mk_root.node_id())).iter().any(|c| {
-        matches!(
-            c.task_kind,
-            BranchTaskKind::CommitDml {
-                approval: WriteApprovalPolicy::Approve,
-                ..
-            }
-        )
-    }));
-
-    // 3. `InsertJunctionLink` returning a multi-row post-write `SELECT *` (pre-existing sibling link
-    //    alongside newly inserted link) passes `Perfect` instead of `UngroundedWriteRows`:
-    let j_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        4,
-        3,
-        10,
-        0,
-        PkStorageKind::SingleIntegerPk,
-        QuotingStyle::CleanSnakeCase,
-        false,
-        RelationalTopology::ManyToManyJunction,
-        109,
-    ));
-    let j_tree = build_calibration_fanout_on_world(j_world, 0, 109, "junc_ground", None);
+    let j_tree = fixtures::rooms("junc_ground");
     let j_node = j_tree
         .nodes
         .iter()
@@ -216,20 +168,9 @@ fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats(
     let session = SessionEnvelope::default();
     let entering = NodeWorldState::initial(&world);
     let make_room = |sess: &SessionEnvelope, st: &NodeWorldState, task: BranchTaskKind| {
-        let mut tree =
-            build_calibration_fanout_on_world(world.clone(), 0, 0x4B52_4950, "kripke", None);
-        let plan = synthesize_node_plan(&world, sess, st, &intent(task));
-        let mut node = tree.nodes.pop().unwrap();
-        node.session = sess.clone();
-        node.task_kind = plan.task_kind;
-        node.user_prompt = plan.user_prompt;
-        node.operator_policy = plan.operator_policy;
-        node.oracle = plan.oracle;
-        node.reference_steps = plan.reference_steps;
-        node.transition = NodeStateTransition {
-            entering: st.clone(),
-            exiting: plan.post_state,
-        };
+        let node = fixtures::room("kripke",&task);
+        assert_eq!(&node.session,sess);
+        assert_eq!(&node.transition.entering,st);
         node
     };
 

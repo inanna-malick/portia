@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::roguelite_lattice::{PrimaryKeyIsomorphism, RogueliteDimension, RogueliteStressVector};
 use super::super::lexicon::{domain_count, domain_pack, WorldPartition};
-use super::super::roguelite_deck::{FloorRelic, NurseryAct, SchemaArchetype, XHardFlavor};
+use crate::procedural_sql::{FloorRelic, NurseryAct, SchemaArchetype, XHardFlavor};
 use super::{qi, sql_ident, sql_str};
 
 pub const MIN_PROCEDURAL_TABLES: usize = 1;
