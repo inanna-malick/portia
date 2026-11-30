@@ -11,7 +11,9 @@ pub(super) fn apply(
     flavor: OperationalPromptFlavor,
 ) -> Result<bool> {
     let beat = node.scenario.as_ref().context("missing control beat")?.beat;
-    if beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene {
+    if control == ScenarioControl::AudienceClaimSupport
+        || beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene
+    {
         return Ok(false);
     }
     let b = domains::billing::names(world.operational().context("missing control world")?);

@@ -291,6 +291,16 @@ impl Candidate<'_> {
                     exact &= is_sharp(bound, &reference) && visible_matches;
                 }
             }
+            ReadObligation::ClaimJustification { comparison, target } => {
+                let bound = self.turn.bound.as_ref().ok_or_else(|| anyhow::anyhow!("claim lacks a certified bound"))?;
+                let value = single_cell(&reference).ok_or_else(|| anyhow::anyhow!("claim requires a scalar decision"))?;
+                if base {
+                    let warranted = fiber_decision(bound, *comparison, *target) == Some(true);
+                    anyhow::ensure!(integer(value) == Some(i64::from(warranted)), "claim decision contradicts the certified bound");
+                }
+                exact = (!base || visible_matches) && actual.columns.len() == 1
+                    && self.exact_projection.retain_decision(&actual, value);
+            }
             ReadObligation::Threshold {
                 comparison,
                 target,
