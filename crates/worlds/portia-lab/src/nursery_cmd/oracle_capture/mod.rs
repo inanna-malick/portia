@@ -247,15 +247,14 @@ fn capture_scope(
         scope.reasons.push("mixed operational and classic calibration worlds".into());
     }
     let tier = ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim);
-    let exact = match (tier, setup.wire_style.is_post_think()) {
-        (ModelScaleTier::Sub1B, false) => Some(24),
-        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false) => Some(12),
+    let required = match (tier, setup.wire_style.is_post_think(), worlds.len()) {
+        (ModelScaleTier::Sub1B, false, count) if count != 24 => Some("24"),
+        (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false, count)
+            if !matches!(count, 12 | 24) => Some("12 or 24"),
         _ => None,
     };
-    if let Some(required) = exact {
-        if worlds.len() != required {
-            scope.reasons.push(format!("requires {required} independent worlds for {:?}; captured {}", tier, worlds.len()));
-        }
+    if let Some(required) = required {
+        scope.reasons.push(format!("requires {required} independent worlds for {tier:?}; captured {}", worlds.len()));
     }
     if scope.fit_worlds == 0 || scope.guard_worlds == 0 {
         scope.reasons.push("both independent fit and guard folds are required".into());
