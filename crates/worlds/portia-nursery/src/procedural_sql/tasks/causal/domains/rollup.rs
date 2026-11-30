@@ -18,8 +18,8 @@ pub(super) fn node(
     let good = b.accepted;
     let cancel = b.cancelled;
     let synthetic = b.test;
-    let group = b.category;
-    let noun = b.noun;
+    let group = b.report.group_noun();
+    let noun = b.report.entity_noun();
     let filter = format!("({i}.{stamp}>='2026-10-01T07:00:00Z' AND {i}.{stamp}<'2026-11-01T07:00:00Z') AND {i}.{qa}=0 AND {i}.{voided} IS NULL AND COALESCE({i}.{status},'')<>'{cancel}' AND EXISTS (SELECT 1 FROM {a} WHERE {a}.{iid}={i}.{iid} AND {a}.{outcome}='{good}')");
     let avg = format!(
         "SELECT {g}.{label},AVG({i}.{mins}) FROM {i} JOIN {g} ON {g}.{gid}={i}.{gid} WHERE {filter} GROUP BY {g}.{gid},{g}.{label} ORDER BY {g}.{label};"

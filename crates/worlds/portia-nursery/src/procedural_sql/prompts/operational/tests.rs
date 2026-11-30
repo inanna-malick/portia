@@ -467,3 +467,34 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
     }
     assert!(revisions.len() >= 2);
 }
+
+#[test]
+fn rollup_report_selects_its_physical_minutes_and_localized_entity() {
+    use crate::procedural_sql::NodeOracleSpec;
+    use ScenarioLanguage::*;
+    for partition in WorldPartition::ALL {
+        let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
+            projection: DbProjectionOp::Rollup { retry_fanout: false },
+            operational_rows: 25.try_into().unwrap(),
+            disturbances: Default::default(),
+        });
+        let node = operational_node(&world, StoryBeat::Opening);
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("expected October report") };
+        let parcel = partition == WorldPartition::CalibrationTrain;
+        let (measure, group) = if parcel {
+            ("AVG(parcel_transits.transit_minutes)", "carrier_lanes.lane_name")
+        } else {
+            ("AVG(callback_deliveries.delivery_minutes)", "message_routes.route_tag")
+        };
+        assert!(reference_sql.contains(measure) && reference_sql.contains(group));
+        for (lang, parcel_words, callback_words) in [
+            (English, "parcel", "callback"), (Chinese, "包裹", "回调"),
+            (Spanish, "paquetes", "notificaciones de retorno"), (Japanese, "荷物", "コールバック"),
+            (Russian, "посылок", "обратных вызовов"), (German, "Pakete", "Callbacks"),
+            (French, "colis", "rappels"), (Indonesian, "paket", "callback"),
+        ] {
+            let prompt = render_operational_request(&world, &node, InteractionChannel::HumanColleague, lang, OperationalPromptFlavor::Plain).unwrap();
+            assert!(prompt.user_prompt.contains(if parcel { parcel_words } else { callback_words }), "{lang:?}: {}", prompt.user_prompt);
+        }
+    }
+}

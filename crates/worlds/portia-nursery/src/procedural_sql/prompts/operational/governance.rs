@@ -1,4 +1,5 @@
 use super::*;
+use domains::rollup::DeliveryReport;
 use crate::procedural_sql::OperationalSqlWorld;
 
 pub(super) fn rollup(
@@ -10,8 +11,8 @@ pub(super) fn rollup(
     match beat {
         StoryBeat::Opening => {
             anchors.push(SqlLiteralToken::int(2026));
-            let report = match model.partition {
-                WorldPartition::CalibrationTrain => say!(l;
+            let report = match domains::rollup::names(model).report {
+                DeliveryReport::ParcelTransit => say!(l;
                     "For October 2026 in Los Angeles local time, give me mean parcel transit time in minutes for each carrier lane.",
                     "按洛杉矶当地时间算，请给我2026年10月各条货运线路的包裹平均运输时间，以分钟计。",
                     "Para octubre de 2026, según la hora local de Los Ángeles, dame el tiempo medio de tránsito de los paquetes en minutos por línea de transporte.",
@@ -20,7 +21,7 @@ pub(super) fn rollup(
                     "Wie lange waren Pakete im Oktober 2026 nach Ortszeit Los Angeles je Transportstrecke durchschnittlich unterwegs, in Minuten?",
                     "Pour octobre 2026 en heure locale de Los Angeles, donne-moi la durée moyenne d’acheminement des colis en minutes pour chaque ligne de transport.",
                     "Untuk Oktober 2026 menurut waktu setempat Los Angeles, berapa menit rata-rata waktu pengiriman paket pada tiap jalur angkutan?"),
-                WorldPartition::HeldOutEval => say!(l;
+                DeliveryReport::CallbackDelivery => say!(l;
                     "For October 2026 in Los Angeles local time, give me mean callback delivery latency in minutes for each route.",
                     "按洛杉矶当地时间算，请给我2026年10月各条路由投递回调的平均延迟，以分钟计。",
                     "Para octubre de 2026, según la hora local de Los Ángeles, dame la latencia media de entrega de las notificaciones de retorno en minutos por ruta.",
@@ -126,10 +127,12 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat) -> O
     match model.state.projection {
         DbProjectionOp::Rollup { .. } => {
             let b = domains::rollup::names(model);
-            let (noun, group) = (b.noun, b.category);
+            let noun = b.report.entity_noun();
+            let group = b.report.group_noun();
+            let measure = b.report.mean_measure();
             Some(match (beat, edition) {
                 (StoryBeat::Opening, 1) => format!("I'm closing out October 2026 for Los Angeles. How long did {noun} take on average, in minutes, for each {group}? Count a confirmed delivery once even if retried. Leave out voids, cancellations and deliveries already marked as tests."),
-                (StoryBeat::Opening, _) => format!("Could you break down October 2026 by {group} for me? Use Los Angeles dates and report the mean time in minutes for {noun}. Include each confirmed delivery once, skipping anything voided, cancelled or already flagged as a test."),
+                (StoryBeat::Opening, _) => format!("Could you break down October 2026 by {group} for me? Use Los Angeles dates and report the {measure}. Include each confirmed delivery once, skipping anything voided, cancelled or already flagged as a test."),
                 (StoryBeat::Complication, 1) => format!("Let's look behind the highest average. In that {group}, which deliveries from test sources made it into the report? For each one I need the source and how many minutes delivery took."),
                 (StoryBeat::Complication, _) => format!("Take the slowest {group} in the breakdown you just gave me. Can you trace the test-source deliveries that still count toward its mean? List each delivery with its source and latency in minutes."),
                 (StoryBeat::Resolution, 1) => format!("Can we still correct October for the slowest {group}? If its reporting period is open, mark just the deliveries you traced as tests and rerun mean latency by {group}. If it is closed, leave everything as recorded and identify the period that prevents the correction."),

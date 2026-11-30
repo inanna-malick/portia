@@ -1,5 +1,39 @@
 //! Unmarked QA, retries, voids and month-end boundaries distort a latency report.
 use super::{dimensions, OperationalSqlWorld, WorldPartition};
+/// A report ties the counted entity and grouping dimension to its actual minutes column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeliveryReport {
+    ParcelTransit,
+    CallbackDelivery,
+}
+
+impl DeliveryReport {
+    pub(crate) fn entity_noun(self) -> &'static str {
+        match self { Self::ParcelTransit => "delivered parcels", Self::CallbackDelivery => "delivered callbacks" }
+    }
+
+    pub(crate) fn group_noun(self) -> &'static str {
+        match self { Self::ParcelTransit => "carrier lane", Self::CallbackDelivery => "route" }
+    }
+
+    pub(crate) fn mean_measure(self) -> &'static str {
+        match self { Self::ParcelTransit => "mean parcel transit time in minutes", Self::CallbackDelivery => "mean callback delivery latency in minutes" }
+    }
+
+    fn group_columns(self) -> [&'static str; 3] {
+        match self {
+            Self::ParcelTransit => ["carrier_lanes", "lane_no", "lane_name"],
+            Self::CallbackDelivery => ["message_routes", "route_key", "route_tag"],
+        }
+    }
+
+    fn item_columns(self) -> [&'static str; 7] {
+        match self {
+            Self::ParcelTransit => ["parcel_transits", "parcel_no", "arrived_utc", "transit_minutes", "exception_code", "voided_utc", "exclude_test"],
+            Self::CallbackDelivery => ["callback_deliveries", "delivery_key", "delivered_utc", "delivery_minutes", "resolution_code", "withdrawn_at", "synthetic_flag"],
+        }
+    }
+}
 pub(crate) struct Rollup {
     pub group: [&'static str; 3],
     pub source: [&'static str; 3],
@@ -9,8 +43,7 @@ pub(crate) struct Rollup {
     pub peer: String,
     pub production: &'static str,
     pub test: &'static str,
-    pub category: &'static str,
-    pub noun: &'static str,
+    pub report: DeliveryReport,
     pub accepted: &'static str,
     pub unsuccessful: &'static str,
     pub cancelled: &'static str,
@@ -21,62 +54,37 @@ pub(crate) struct Rollup {
 pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
     let (key, rows) = dimensions(w);
     let (
-        group,
+        report,
         source,
-        item,
         attempt,
         a,
         b,
         production,
         test,
-        category,
-        noun,
         accepted,
         cancelled,
         unsuccessful,
     ) = match w.partition {
         WorldPartition::CalibrationTrain => (
-            ["carrier_lanes", "lane_no", "lane_name"],
+            DeliveryReport::ParcelTransit,
             ["booking_sources", "booking_no", "booking_origin"],
-            [
-                "parcel_transits",
-                "parcel_no",
-                "arrived_utc",
-                "transit_minutes",
-                "exception_code",
-                "voided_utc",
-                "exclude_test",
-            ],
             ["scan_attempts", "scan_no", "scan_outcome"],
             "Air",
             "Rail",
             "dispatch_desk",
             "qa_booking",
-            "carrier lane",
-            "delivered parcels",
             "accepted",
             "cancelled",
             "awaiting_rescan",
         ),
         WorldPartition::HeldOutEval => (
-            ["message_routes", "route_key", "route_tag"],
+            DeliveryReport::CallbackDelivery,
             ["sender_profiles", "sender_key", "traffic_class"],
-            [
-                "callback_deliveries",
-                "delivery_key",
-                "delivered_utc",
-                "delivery_minutes",
-                "resolution_code",
-                "withdrawn_at",
-                "synthetic_flag",
-            ],
             ["delivery_attempts", "attempt_key", "delivery_result"],
             "Interactive",
             "Batch",
             "tenant",
             "load_generator",
-            "route",
-            "delivered callbacks",
             "confirmed",
             "withdrawn",
             "scheduled_for_retry",
@@ -84,16 +92,15 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
     };
     let (a, b) = if w.seed & 1 == 0 { (a, b) } else { (b, a) };
     Rollup {
-        group,
+        report,
+        group: report.group_columns(),
         source,
-        item,
+        item: report.item_columns(),
         attempt,
         slow: format!("{a}-{}", w.seed),
         peer: format!("{b}-{}", w.seed),
         production,
         test,
-        category,
-        noun,
         accepted,
         unsuccessful,
         cancelled,
