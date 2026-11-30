@@ -1,11 +1,6 @@
 //! A count, Boolean, or projection of actual scoped events can establish existence.
 use super::projections::Projection;
 use super::{integer, SqlScalar, TypedRelation};
-use sqlparser::{
-    ast::{Expr, SelectItem, SetExpr, Statement},
-    dialect::SQLiteDialect,
-    parser::Parser,
-};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -53,75 +48,28 @@ impl EventProof {
     }
 }
 
-/// An alias can rename an actual event attribute. An invented literal cannot supply one.
-pub(super) fn fields(sql: &str, published_columns: &[String]) -> Option<Vec<String>> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
-    let [Statement::Query(q)] = statements.as_slice() else {
-        return None;
-    };
-    let SetExpr::Select(select) = q.body.as_ref() else {
-        return None;
-    };
-    let mut direct = Vec::new();
-    let mut stars = Vec::new();
-    let mut aliases = BTreeMap::new();
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                stars.push(direct.len())
-            }
-            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
-                let field = match expr {
-                    Expr::Identifier(id) => id,
-                    Expr::CompoundIdentifier(ids) => ids.last()?,
-                    _ => return None,
-                };
-                if let SelectItem::ExprWithAlias { alias, .. } = item {
-                    if aliases
-                        .insert(alias.value.to_ascii_lowercase(), field.value.clone())
-                        .is_some()
-                    {
-                        return None;
-                    }
+/// SQLite retains base-column origins through wildcard expansion, nested CTEs and aliases.
+/// Expressions and unrelated tables cannot manufacture an attribute of the scoped event.
+pub(super) fn fields(
+    db: &portia_sql::SqlxMultiDbBackend,
+    submitted: &str,
+    events: &str,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let sources = super::read_tables(db, [events]).map_err(anyhow::Error::msg)?;
+    let mut origins = Vec::new();
+    for table in sources {
+        let fields = portia_sql::projected_origins(db, submitted, &table)?;
+        if origins.is_empty() {
+            origins = fields;
+        } else {
+            for (known, field) in origins.iter_mut().zip(fields) {
+                if known.is_none() {
+                    *known = field;
                 }
-                direct.push(field.value.clone());
             }
         }
     }
-    match stars.as_slice() {
-        [] => {}
-        [from] => {
-            let width = published_columns.len().checked_sub(direct.len())?;
-            direct.splice(
-                *from..*from,
-                published_columns.get(*from..*from + width)?.iter().cloned(),
-            );
-        }
-        _ => {
-            // SQLite expands each star before publishing its column names. An alias in that
-            // expansion must identify a single column before it can be traced back to its field.
-            for alias in aliases.keys() {
-                if published_columns
-                    .iter()
-                    .filter(|name| name.eq_ignore_ascii_case(alias))
-                    .count()
-                    != 1
-                {
-                    return None;
-                }
-            }
-            direct = published_columns
-                .iter()
-                .map(|name| {
-                    aliases
-                        .get(&name.to_ascii_lowercase())
-                        .unwrap_or(name)
-                        .clone()
-                })
-                .collect();
-        }
-    }
-    (direct.len() == published_columns.len()).then_some(direct)
+    Ok(origins.into_iter().collect())
 }
 
 fn physical_rows(selected: &TypedRelation, events: &TypedRelation, fields: &[String]) -> bool {

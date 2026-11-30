@@ -51,8 +51,12 @@ enum Endpoint {
 // has no declared lower/upper role if the query reorders them on a mutant.
 fn endpoint(label: &str) -> Option<Endpoint> {
     match label.trim().to_ascii_lowercase().as_str() {
-        "lo" | "lower" | "min" | "minimum" | "lower_bound" | "lower bound" => Some(Endpoint::Lower),
-        "hi" | "upper" | "max" | "maximum" | "upper_bound" | "upper bound" => Some(Endpoint::Upper),
+        "lo" | "low" | "lower" | "min" | "minimum" | "lower_bound" | "lower bound" => {
+            Some(Endpoint::Lower)
+        }
+        "hi" | "high" | "upper" | "max" | "maximum" | "upper_bound" | "upper bound" => {
+            Some(Endpoint::Upper)
+        }
         _ => None,
     }
 }
