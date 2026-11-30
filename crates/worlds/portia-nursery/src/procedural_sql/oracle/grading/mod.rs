@@ -436,6 +436,8 @@ fn grade(
     let check = OracleCheck::default()
         .downgrade_unless(
             matches!(node.task_kind, BranchTaskKind::SqlErrorSelfRepair(_))
+                || node.scenario.as_ref().is_some_and(|s| matches!(s.calibration_exercise,
+                    Some(crate::procedural_sql::CalibrationExercise::RecoverRead | crate::procedural_sql::CalibrationExercise::RecoverWrite)))
                 || matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
                 || steps.iter().all(|s| s.succeeded()),
             ClearanceCode::RecoveredSqlError,

@@ -6,7 +6,7 @@
 //!   fanout (`calibration_corpus`) and depth `1..=2` warm follow-up waves.
 //! - `portfolio.rs`: Stratified world builders, 3-Act evaluation portfolios, and `BranchTreeConfig`.
 
-mod calibration;
+pub mod calibration;
 mod calibration_warm;
 mod operational;
 mod portfolio;
@@ -212,11 +212,25 @@ impl ScenarioBranchNode {
                 anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
                 anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
                     "node {id} action or stance does not match its operational oracle");
-                anyhow::ensure!(!matches!(self.oracle,
+                use super::tasks::CalibrationExercise as Exercise;
+                if let Some(exercise) = turn.calibration_exercise {
+                    anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
+                        "node {id} training exercise in held-out world");
+                    anyhow::ensure!(match (exercise, &self.oracle) {
+                        (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
+                        (Exercise::MissingRecord { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
+                        | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
+                        | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
+                        | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
+                        | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
+                        (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
+                        _ => false,
+                    }, "node {id} training exercise and physical oracle disagree");
+                } else { anyhow::ensure!(!matches!(self.oracle,
                     NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk
                     | NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows
                         | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation, .. }
-                ), "node {id} oracle requires classic fixture roles unavailable in an operational world");
+                ), "node {id} oracle requires classic fixture roles unavailable in an operational world"); }
                 let schemas = world.operational_schemas().expect("causal state has a physical schema");
                 let has_table = |name: &str| schemas.iter().any(|table| table.table_name.eq_ignore_ascii_case(name));
                 let tables_exist = match &self.oracle {
