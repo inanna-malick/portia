@@ -129,6 +129,33 @@ impl CaptureTrajectory {
     }
 }
 
+/// The first unmasked ranked BPE, independently of the teacher-forced choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(in crate::nursery_cmd) enum ObservedRouterChoice {
+    Mode(Mode),
+    OtherToken(portia_core::TokenId),
+    MissingRanking,
+}
+
+impl ObservedRouterChoice {
+    pub(in crate::nursery_cmd) fn from_ranking(ids: &[u32]) -> Self {
+        let Some(&top) = ids.first() else { return Self::MissingRanking; };
+        match portia_core::bpe::resolve_qwen35_mode_first_token(top) {
+            Some(token) => Self::Mode(token.mode),
+            None => Self::OtherToken(portia_core::TokenId::new(top)),
+        }
+    }
+
+    pub(in crate::nursery_cmd) fn mode(self) -> Option<Mode> {
+        match self { Self::Mode(mode) => Some(mode), Self::OtherToken(_) | Self::MissingRanking => None }
+    }
+
+    pub(in crate::nursery_cmd) fn agrees(self, expected: Mode) -> Option<bool> {
+        match self { Self::Mode(mode) => Some(mode == expected), Self::OtherToken(_) => Some(false), Self::MissingRanking => None }
+    }
+}
+
 #[derive(Serialize)]
 pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
@@ -145,6 +172,9 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     rule: EpistemicRuleTag,
     warranted: bool,
     raw_top_token_ids: Vec<u32>,
+    observed_choice: ObservedRouterChoice,
+    model_mode: Option<Mode>,
+    expected_mode: Mode,
     model_agrees: Option<bool>,
     generated_plan_line: String,
     post_think: Option<CalibrationThinkingTrace>,
@@ -172,6 +202,7 @@ pub(in crate::nursery_cmd) struct ObservationArm {
     pub(in crate::nursery_cmd) next_sql_payload: Option<WarrantedSqlPayload>,
     pub(in crate::nursery_cmd) rule: EpistemicRuleTag,
     pub(in crate::nursery_cmd) model_mode: Option<Mode>,
+    pub(in crate::nursery_cmd) observed_choice: ObservedRouterChoice,
     pub(in crate::nursery_cmd) warrant: (Mode, Option<ResultRowPresence>),
     pub(in crate::nursery_cmd) history_spans: Vec<EpisodeWireSpan>,
     pub(in crate::nursery_cmd) world_id: u32,
@@ -199,8 +230,9 @@ impl DecisionEvidence {
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
-        let model_mode = top.first().and_then(|&id| portia_core::bpe::resolve_qwen35_mode_first_token(id)).map(|token| token.mode);
-        let model_agrees = model_mode.map(|mode| mode == rule.expected_mode());
+        let observed_choice = ObservedRouterChoice::from_ranking(&top);
+        let model_mode = observed_choice.mode();
+        let model_agrees = observed_choice.agrees(rule.expected_mode());
         self.decisions.push(OracleDecision {
             router_row,
             capture_row_count: rows.len(),
@@ -217,6 +249,7 @@ impl DecisionEvidence {
             warranted,
             model_agrees,
             raw_top_token_ids: top,
+            observed_choice, model_mode, expected_mode: rule.expected_mode(),
             generated_plan_line: std::mem::take(&mut capture.generated_plan_line),
             post_think: capture.post_think.take(),
         });
@@ -240,7 +273,7 @@ impl DecisionEvidence {
                         world_id: trajectory.world_id,
                         episode_index: trajectory.episode_index,
                         state: nominated.state, seed: nominated.seed, node_id: trajectory.node_id,
-                        target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), next_sql_payload, rule, model_mode,
+                        target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), next_sql_payload, rule, model_mode, observed_choice,
                         trajectory_id: trajectory.trajectory_id.clone(),
                         warrant: (rule.expected_mode(), presence),
                         history_spans: std::mem::take(&mut capture.history_spans),
@@ -449,4 +482,25 @@ pub(in crate::nursery_cmd) fn rule_support(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod router_ranking_tests {
+    use super::*;
+
+    #[test]
+    fn nonmode_winner_is_a_measured_disagreement_and_an_empty_ranking_is_unobserved() {
+        use ObservedRouterChoice as Choice;
+        let other = Choice::from_ranking(&[42, portia_core::bpe::TOKEN_SPACE_READ]);
+        assert_eq!(other, Choice::OtherToken(portia_core::TokenId::new(42)));
+        assert_eq!(other.mode(), None);
+        assert_eq!(other.agrees(Mode::Read), Some(false));
+        let unknown = Choice::from_ranking(&[]);
+        assert_eq!(unknown, Choice::MissingRanking);
+        assert_eq!(unknown.agrees(Mode::Read), None);
+        for (id, token) in portia_core::bpe::qwen35_mode_first_tokens() {
+            assert_eq!(Choice::from_ranking(&[id, 42]), Choice::Mode(token.mode));
+            assert_eq!(Choice::from_ranking(&[id]).agrees(token.mode), Some(true));
+        }
+    }
 }

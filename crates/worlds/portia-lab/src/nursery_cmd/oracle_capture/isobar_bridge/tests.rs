@@ -300,6 +300,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         router_row: 4,
         rule: EpistemicRuleTag::R4ResultReadonlyAnswer,
         model_mode: Some(Mode::Ask),
+        observed_choice: super::super::harvester::evidence::ObservedRouterChoice::Mode(Mode::Ask),
         state: CausalWorldState {
             projection: DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
@@ -319,6 +320,17 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     let mut reduced = build(8, false);
     assert!(shrink_replay::retained(&source, &reduced));
     assert!(shrink_replay::same_model_failure(&source, &reduced));
+    use super::super::harvester::evidence::ObservedRouterChoice as Choice;
+    let mut other = source.clone();
+    other.observed_choice = Choice::from_ranking(&[42]);
+    other.model_mode = None;
+    reduced.observed_choice = Choice::from_ranking(&[42, 11]);
+    assert!(shrink_replay::same_model_failure(&other, &reduced));
+    for ranking in [vec![43], vec![]] {
+        reduced.observed_choice = Choice::from_ranking(&ranking);
+        assert!(!shrink_replay::same_model_failure(&other, &reduced));
+    }
+    reduced.observed_choice = Choice::Mode(Mode::Probe);
     reduced.model_mode = Some(Mode::Probe);
     assert!(!shrink_replay::same_model_failure(&source, &reduced));
     reduced.history_spans[0].text = "<|im_start|>user\nA rewritten request<|im_end|>\n".into();

@@ -23,6 +23,25 @@ from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, v5_silenc
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
+def _ranked_capture(meta, modes):
+    # Tiny vocabulary models independent of the checkpoint, as in these synthetic activation fixtures.
+    words = {mode: i + 1 for i, mode in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain"))}
+    meta["router_mode_first_tokens"] = {str(token): mode for mode, token in words.items()}
+    for record in meta["oracle_decisions"]:
+        expected = modes[record["rule"]]
+        agrees = record["model_agrees"]
+        record.update(expected_mode=expected, model_mode=expected if agrees else None)
+        if agrees is None:
+            record.update(raw_top_token_ids=[], observed_choice={"kind": "missing_ranking"})
+        elif agrees:
+            record.update(raw_top_token_ids=[words[expected]], observed_choice={"kind": "mode", "value": expected})
+        else:
+            record.update(raw_top_token_ids=[42], observed_choice={"kind": "other_token", "value": 42})
+    for ob in meta["obligations"]:
+        if ob["bank_name"] == "OrientTrunk":
+            ob["expected_mode"] = modes[ob["obligation_id"]]
+
+
 class CompilerSeams(unittest.TestCase):
     def test_stage_pairs_use_physical_turns_and_all_sources_of_a_shared_canonical_cursor(self):
         probe, read, write = "R1_probe_catalog_initial", "R3b_read_candidates", "R8a_write_target_row"
@@ -49,6 +68,7 @@ class CompilerSeams(unittest.TestCase):
         ]
         meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds, capture_row_banks=banks,
                     obligations=obligations)
+        _ranked_capture(meta, {probe: "Probe", read: "Read", write: "Write"})
         activations = torch.arange(len(worlds), dtype=torch.float32).view(-1, 1)
         # Raw auxiliary-layer values can differ for equal canonical target-layer vectors.
         for receipts in (decisions, [{k: v for k, v in d.items() if k != "capture_row_count"} for d in decisions]):
@@ -104,6 +124,23 @@ class CompilerSeams(unittest.TestCase):
                 self.assertEqual(used, count)
                 self.assertEqual(gram.item(), 4. if count else 0.)
 
+    def test_oracle_fit_rejects_modified_router_rankings_and_missing_evidence(self):
+        from copy import deepcopy
+        rule = "R1_probe_catalog_initial"
+        source = dict(row_trajectory_ids=[1], oracle_decisions=[
+            dict(rule=rule, warranted=True, model_agrees=False, router_row=0, world_id=1,
+                 trajectory_id="1"*64, positive_router_row=0)
+        ], obligations=[dict(obligation_id=rule, bank_name="OrientTrunk", positive_prompt_indices=[0])])
+        _ranked_capture(source, {rule: "Probe"})
+        policy = OracleFitPolicy(min_fit_worlds_per_rule=1)
+        for field, value in [("raw_top_token_ids", []), ("raw_top_token_ids", [41]),
+                             ("model_agrees", None), ("model_mode", "Read"),
+                             ("observed_choice", {"kind": "missing_ranking"})]:
+            subject = deepcopy(source)
+            subject["oracle_decisions"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "ranking"):
+                policy.select(subject, {}, [1], {1})
+
     def test_oracle_fit_counts_supported_trajectories_and_preserves_guard_and_shared_positives(self):
         worlds = [0, 0, 0, 0, 1, 0]
         rule = 'R6_ask_ambiguous_candidates'
@@ -120,6 +157,7 @@ class CompilerSeams(unittest.TestCase):
         meta = dict(oracle_decisions=decisions, row_trajectory_ids=worlds,
                     obligations=[obligation, dict(obligation, obligation_id=other, positive_prompt_indices=[5])],
                     sibling_pairs=dict(router_rows=[[0, 5], [1, 5]], world_ids=[0, 0]))
+        _ranked_capture(meta, {rule: "Ask", other: "Write"})
         tensors = {'sibling_pairs.post_pos_mean.22': torch.eye(2), 'sibling_pairs.post_neg_mean.22': torch.zeros(2, 2)}
         policy = OracleFitPolicy(exclude_warranted_disagreements=True, min_fit_worlds_per_rule=1,
                                  min_fit_trajectories_per_rule=1)
@@ -161,6 +199,7 @@ class CompilerSeams(unittest.TestCase):
                 for ob in data['obligations'] if ob['bank_name'] == 'OrientTrunk'
                 for i in ob['positive_prompt_indices']
             ]
+            _ranked_capture(data, {ob["obligation_id"]: ob["expected_mode"] for ob in data["obligations"] if ob["bank_name"] == "OrientTrunk"})
             capture.write_text(json.dumps(data))
             policy = OracleFitPolicy(min_fit_trajectories_per_rule=1, min_fit_worlds_per_rule=1)
             result = compile_fisher_cartridge_from_captures(capture, oracle_fit=policy, guard_trajs={1}, router_only=True)

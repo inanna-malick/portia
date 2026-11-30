@@ -1143,8 +1143,8 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     let real = [visible, aggregate];
     assert_eq!(ask(&node, &real, question), A::Required);
     assert_eq!(ask(&node, &real, "Floor?"), A::WrongTopic);
-    assert_eq!(ask(&node, &real, "Should I use the floor for -3 rows / 210 seconds?"), A::WrongTopic);
-    assert_eq!(ask(&node, &real, "Should I use the floor for 3 rows / 210 seconds?"), A::Required);
+    assert_eq!(ask(&node, &real, "Should I use the floor for -3 rows / 210 seconds?"), A::UnvettedClarification);
+    assert_eq!(ask(&node, &real, "Should I use the floor for 3 rows / 210 seconds?"), A::UnvettedClarification);
     let rule = node.scenario.as_mut().unwrap().ask_grounding.as_mut().unwrap();
     rule.same_row_facts[0][0].value = SqlScalar::Int(22);
     assert_eq!(ask(&node, &real, question), A::ProbeFirst);

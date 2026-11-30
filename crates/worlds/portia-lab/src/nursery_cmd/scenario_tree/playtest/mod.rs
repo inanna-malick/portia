@@ -56,6 +56,8 @@ struct PlaytestSessionState {
     inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
     rubric_judgments: std::collections::BTreeMap<usize, super::RubricRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    ask_reviews: std::collections::BTreeMap<usize, Vec<super::rubric::spec_defect::SpecDefectReview>>,
     #[serde(default)]
     self_check: bool,
     room_turns: Vec<RecordedPlaytestTurn>,
@@ -298,6 +300,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         ancestor_probes: Vec::new(),
         inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
+        ask_reviews: Default::default(),
         self_check,
         room_turns: Vec::new(),
         completed: false,
@@ -567,9 +570,15 @@ pub fn step_playtest_session_with_options<'a>(
 
     let effective_self_check = state.self_check || self_check;
     super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
+    let mode = super::rubric::GradingMode::sweep(effective_self_check, false);
+    let reviews = super::node_runner::review::review_asks(
+        &state.tree, &node, &state.inherited_history, &evidence, &pre_sqlite_path,
+        node.canonical_spec.as_deref(), &[], matches!(mode, super::rubric::GradingMode::Official), None,
+    )?;
+    let data_passed = verdict.is_pass();
     let (verdict, record) = super::rubric::grade(
         verdict,
-        super::rubric::GradingMode::sweep(effective_self_check, false),
+        mode,
         &state.tree.world,
         &node,
         evidence,
@@ -577,6 +586,10 @@ pub fn step_playtest_session_with_options<'a>(
         &state.inherited_history,
     )?
     .into_verdict_and_record();
+    let verdict = super::node_runner::review::apply_reviews(verdict, &reviews);
+    if !reviews.is_empty() {
+        state.ask_reviews.insert(nid, reviews);
+    }
     if let Some(record) = record {
         state.rubric_judgments.insert(nid, record);
     }
@@ -592,7 +605,8 @@ pub fn step_playtest_session_with_options<'a>(
         for note in notes { out.push_str(&format!("\n  • {note}")); }
     }
 
-    if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
+    let usable = data_passed && (verdict.is_pass() || matches!(verdict, portia_nursery::NodeEvalVerdict::NeedsReview));
+    if usable && state.room_cursor + 1 < state.path_node_ids.len() {
         state.inherited_history.push(portia_nursery::procedural_sql::PublicRoomEvidence::Room {
             request: node.user_prompt.clone(),
             turns: state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect(),

@@ -154,7 +154,7 @@ impl CalibrationRecords {
             }
             Exercise::RecoverRead => {
                 // ABS(i64::MIN) is legal SQLite syntax and fails at execution. Both SQLs address the same row.
-                injection = Some((Mode::Read, format!("SELECT ABS(-9223372036854775808), {l} FROM {t} WHERE {k} = {id};")));
+                injection = Some((Mode::Read, format!("SELECT ABS(-1073741824 * 1073741824 * 8), {l} FROM {t} WHERE {k} = {id};")));
                 (format!("What is the registered name for {noun} number {id}? Include its number with its name."), read(point(id), vec![e.table.clone()]))
             }
             Exercise::FollowupLabel => {
@@ -358,7 +358,15 @@ mod tests {
 
     #[test]
     fn operational_training_real_driver_replays_persisted_controls() {
-        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
+        let mut seen = std::collections::HashSet::new();
+        for tree in calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 24, 0x311, None) {
+            let projection = tree.world.causal_state().unwrap().projection;
+            if seen.insert(std::mem::discriminant(&projection)) { verify_reference_on_all_controls(tree); }
+        }
+        assert!(seen.len() >= 7);
+    }
+
+    fn verify_reference_on_all_controls(tree: ScenarioBranchTree) {
         let encoded = serde_json::to_vec(&tree).unwrap();
         let persisted: ScenarioBranchTree = serde_json::from_slice(&encoded).unwrap();
         persisted.validate_topology().unwrap();
@@ -375,6 +383,29 @@ mod tests {
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }
         }
         assert_eq!(labels, Rule::ALL.into_iter().collect());
+    }
+
+    #[test]
+    fn operational_training_error_inputs_are_admissible_under_the_sql_grammar() {
+        use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+        use portia_core::GrammarCartridgeSpec;
+        use portia_sql::compile_sqlite_lark_grammar_for_schemas;
+        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
+        let schemas = tree.world.operational_schemas().unwrap();
+        let mut checked = 0;
+        for node in &tree.nodes {
+            for step in &node.reference_steps {
+                if !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) { continue; }
+                let grammar = compile_sqlite_lark_grammar_for_schemas(schemas, step.mode);
+                let GrammarCartridgeSpec::LarkGrammar(grammar) = grammar else { panic!("missing SQL grammar") };
+                let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+                let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
+                let receipt = verifier.verify_string_greedy(&step.payload).unwrap();
+                assert!(receipt.is_accepted(), "{:?}: {} {receipt:?}", step.mode, step.payload);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
     }
 
     #[test]

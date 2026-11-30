@@ -290,7 +290,7 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
     let arrival = format!("Which receipt produced the arrival acknowledgment for movement {}? I only need the delivery date.", t.movement());
     assert_eq!(
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),
-        CausalAskAssessment::WrongTopic
+        CausalAskAssessment::UnvettedClarification
     );
     let before_ledger = &prefix[..prefix
         .iter()
