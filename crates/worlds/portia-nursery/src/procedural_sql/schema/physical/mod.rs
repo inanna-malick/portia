@@ -269,3 +269,6 @@ impl DerefMut for ProceduralSqlWorld {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
