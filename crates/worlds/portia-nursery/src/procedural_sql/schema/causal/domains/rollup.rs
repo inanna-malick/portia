@@ -124,11 +124,9 @@ pub(super) fn seed(w: &OperationalSqlWorld, retries: bool) -> String {
     let unsuccessful = b.unsuccessful;
     let cancel = b.cancelled;
     let m = b.base_minutes;
-    let retry = if retries {
-        format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+1,'{good}'),({k}+{n}+31,{k}+{n}+1,'{unsuccessful}');")
-    } else {
-        String::new()
-    };
+    // Both logs contain the same number and kinds of receipts. Only the receipt's owner differs.
+    let repeated_item = if retries { 1 } else { 7 };
+    let retry = format!("INSERT INTO {a} VALUES ({k}+{n}+30,{k}+{n}+{repeated_item},'{good}'),({k}+{n}+31,{k}+{n}+{repeated_item},'{unsuccessful}');");
     format!("INSERT INTO {g} VALUES({k},'{}'),({k}+1,'{}');INSERT INTO {s} VALUES({k},'{}'),({k}+1,'{}');
 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n})
 INSERT INTO {i} SELECT {k}+x,{k}+(x%2),{k},'2026-10-20T12:00:00Z',{m}+(x%3),NULL,NULL,0 FROM seq;

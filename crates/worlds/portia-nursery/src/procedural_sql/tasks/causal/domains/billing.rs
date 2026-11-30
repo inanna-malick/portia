@@ -106,7 +106,7 @@ pub(super) fn node(
             ),
             mutant(
                 PredicateBoundary::MissingFilter,
-                format!("UPDATE {h} SET {from}='2026-09-01' WHERE {aid}={k}+1;"),
+                format!("UPDATE {h} SET {from}='2026-11-05' WHERE {aid}={k}+1 AND {to} IS NULL;"),
             ),
             mutant(
                 PredicateBoundary::MissingLineage,

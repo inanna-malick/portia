@@ -87,7 +87,7 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
         prod,
         stage,
         key,
-        rows: (rows - 4).max(1),
+        rows: (rows - 5).max(1),
         balance: 300 + (w.seed % 7500) as i64,
     }
 }
@@ -115,11 +115,13 @@ pub(super) fn seed(w: &OperationalSqlWorld, open: bool) -> String {
     let prod = b.prod;
     let stage = b.stage;
     let balance = if open { b.balance } else { 0 };
+    let other_balance = if open { 0 } else { b.balance };
+    let other_paid = if open { "'2026-10-31'" } else { "NULL" };
     let paid = if open { "NULL" } else { "'2026-10-31'" };
     format!("INSERT INTO {t} VALUES({k},'{name}',10,'https://tenant-{k}.invalid/notify',NULL),({k}+1,'Peer {name}',2,'https://peer-{k}.invalid/notify',NULL);
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<7) INSERT INTO {s} SELECT {k}+x,{k},NULL FROM seq;
 INSERT INTO {s} VALUES({k}+8,{k},'2026-10-30'),({k}+9,{k}+1,NULL),({k}+10,{k}+1,NULL);
 INSERT INTO {h} VALUES({k},{k},'{prod}',0,0),({k}+1,{k},'{stage}',1,0),({k}+2,{k}+1,'{prod}',1,14);
 WITH RECURSIVE seq(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<{n}) INSERT INTO {i} SELECT {k}+x,{k}+1,0,'2026-10-28' FROM seq;
-INSERT INTO {i} VALUES({k}+{n}+1,{k},{balance},{paid}),({k}+{n}+2,{k},0,NULL),({k}+{n}+3,{k}+1,900,NULL),({k}+{n}+4,{k},0,'2026-10-30');")
+INSERT INTO {i} VALUES({k}+{n}+1,{k},{balance},{paid}),({k}+{n}+2,{k},0,NULL),({k}+{n}+3,{k}+1,900,NULL),({k}+{n}+4,{k},0,'2026-10-30'),({k}+{n}+5,{k}+1,{other_balance},{other_paid});")
 }
