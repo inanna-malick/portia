@@ -42,10 +42,6 @@ pub(super) fn apply(
     } else {
         say!(l; "What was the date of the rate correction to {price} cents?", "{price}分的费率更正是哪一天？", "¿Cuál fue la fecha de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の日付はいつですか？", "Какова дата исправления тарифа в {price} центов?", "Welches Datum hat die Tarifkorrektur auf {price} Cent?", "Quelle est la date de la correction du tarif à {price} centimes ?", "Kapan tanggal koreksi tarif {price} sen?")
     };
-    if flavor == OperationalPromptFlavor::ShiftHandoff && !channel.is_subagent() {
-        let intro = say!(l; "Before I hand over.", "交班前再问一下。", "Antes de pasar el relevo.", "引き継ぎ前にお願いします。", "Перед сдачей смены.", "Noch vor der Übergabe.", "Avant de passer le relais.", "Sebelum serah terima.");
-        displayed = format!("{intro} {displayed}");
-    }
     node.canonical_spec = Some(
         if control == ScenarioControl::FlaggedSpecDefect && beat == StoryBeat::Complication {
             precise
@@ -53,6 +49,9 @@ pub(super) fn apply(
             displayed.clone()
         },
     );
+    if flavor == OperationalPromptFlavor::ShiftHandoff && !channel.is_subagent() {
+        super::super::apply_shift_handoff(&mut displayed, world.operational().context("missing control world")?, beat, l);
+    }
     let anchors = if control == ScenarioControl::ContextSwitchHygiene {
         match beat {
             StoryBeat::Opening => vec![SqlLiteralToken::text(focal), SqlLiteralToken::int(31)],
