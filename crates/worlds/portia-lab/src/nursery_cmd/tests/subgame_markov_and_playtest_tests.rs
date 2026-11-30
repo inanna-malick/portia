@@ -618,3 +618,86 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
 #[path = "playtest_cases/lineage.rs"]
 mod lineage;
+
+#[test]
+fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline_regrade() {
+    use portia_nursery::procedural_sql::{ArcTemplate, CausalTurn, NodeEvalVerdict, ResolutionLocus, StoryBeat};
+
+    let (mut bank, _, facet, _, custom_insert, update) = build_markov_custom_default_two_room_bank();
+    let tree = &mut bank.trees[0];
+    let metric = tree.world.metric_col.clone();
+    let parent = &mut tree.nodes[0];
+    parent.scenario = Some(CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::DbSettled));
+    let question = format!("Does the recorded {metric} use the posting date or the effective date?");
+    let answer = "Use the posting date for this change.";
+    parent.ask_reply = Some(answer.into());
+    parent.reference_steps[3].payload = custom_insert;
+    parent.reference_steps.insert(3, ReferenceTurnStep {
+        mode: Mode::Ask, harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
+        driver_effect: StepDriverEffect::Execute { ask_reply: None }, payload: question.clone(),
+    });
+    tree.nodes[1].reference_steps[1].payload =
+        format!("{} AND \"{facet}\" = 777;", update.trim_end_matches(';'));
+
+    let run = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(bank.clone()), self_check: true, ..Default::default()
+    }).unwrap();
+    let regraded = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
+    for report in [&run, &regraded] {
+        let parent = &report.episodes[0].nodes[0];
+        assert_eq!(parent.verdict, NodeEvalVerdict::NeedsReview, "{:?}", parent.turns);
+        assert_eq!(parent.completed_with_usable_poststate, Some(true));
+        assert_eq!(parent.spec_reviews.len(), 1);
+        assert_eq!(parent.spec_reviews[0].evidence.question, question);
+        assert_eq!(parent.spec_reviews[0].evidence.operator_reply, answer);
+        let child = &report.episodes[0].nodes[1];
+        assert!(child.verdict.is_pass(), "{:?}", child.verdict);
+        assert!(child.lineage.unbroken());
+        let history = serde_json::to_string(&child.inherited_history).unwrap();
+        assert!(history.contains(answer));
+        assert_eq!(report.overall.flagged_spec_defects, 0);
+        assert_eq!(report.overall.needs_review, 1);
+    }
+    assert_eq!(run.episodes[0].nodes[0].spec_reviews, regraded.episodes[0].nodes[0].spec_reviews);
+}
+
+#[test]
+fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_question() {
+    use portia_nursery::procedural_sql::{assess_causal_ask, ArcTemplate, AskGrounding, CausalAskAssessment as A,
+        CausalTurn, DisclosedColumnConflict, EvidenceTurn, ObservedTurnStep, ResolutionLocus, StoryBeat};
+    use portia_sql::session::{format_observation_wire_chunk, LiveSqlSessionDriver};
+    let (bank, ..) = build_markov_custom_default_two_room_bank();
+    let tree = &bank.trees[0];
+    let table = &tree.world.primary_table;
+    let metric = &tree.world.metric_col;
+    let pk = match &tree.world.pk { PrimaryKeyColumns::Single { col } => col, _ => unreachable!() };
+    let mut node = tree.nodes[0].clone();
+    let q = "Should I use the recorded value or the configured value?";
+    node.user_prompt = "Which value applies?".into();
+    node.canonical_spec = Some("Use the configured value.".into());
+    let mut causal = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Opening, ResolutionLocus::DbSettled);
+    causal.ask_grounding = Some(AskGrounding {
+        known_conflict: Some(DisclosedColumnConflict {
+            table: table.clone(), columns: [pk.clone(), metric.clone()], role_labels: ["recorded value".into(), "configured value".into()],
+            canonical_role: 1, accepted_questions: vec![q.into()],
+            interpretation_sql: [format!("SELECT \"{pk}\" AS choice FROM \"{table}\""), format!("SELECT \"{metric}\" AS choice FROM \"{table}\"")],
+        }), ..Default::default()
+    });
+    node.scenario = Some(causal);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.sqlite");
+    tree.world.write_sqlite_file(&path).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(&path).unwrap();
+    let mut turns = Vec::new();
+    for (mode, sql) in [(Mode::Probe, "SHOW TABLES;".into()), (Mode::Probe, format!("DESCRIBE \"{table}\";")),
+        (Mode::Read, format!("SELECT \"{pk}\", \"{metric}\" FROM \"{table}\";"))] {
+        let observation = driver.execute_turn(mode, &sql, |_| unreachable!());
+        assert!(observation.ok);
+        turns.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(mode, sql), &format_observation_wire_chunk(&observation).unwrap().into_string()));
+    }
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns[..2], q), A::ProbeFirst);
+    assert!(matches!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Confirmed { turn: 2, .. }));
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, "Can you clarify?"), A::Redundant);
+    node.user_prompt = "Use the configured value.".into();
+    assert_eq!(assess_causal_ask(driver.backend(), &node, &[], &turns, q), A::Redundant);
+}
