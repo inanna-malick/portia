@@ -194,6 +194,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         NurseryCommandMode::HarvestOracleCapture {
             progress_file,
             oracle_capture_out,
+            shrink_failures,
             save_bank_json,
             load_bank_json,
             channel,
@@ -275,6 +276,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
 
             let harvest_cfg = OracleCaptureHarvestConfig {
+                shrink_failures,
                 model_family: resolve_model_family(&model, launch_options.model_family.as_deref())
                     .ok()
                     .flatten()

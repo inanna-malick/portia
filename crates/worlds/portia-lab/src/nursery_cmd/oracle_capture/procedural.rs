@@ -385,7 +385,7 @@ pub(super) fn harvest_single_procedural_node(
     tree: &ScenarioBranchTree,
     node_id: usize,
 ) -> Result<()> {
-    harvester.active_trajectory_id = tree.episode_index as u32;
+    harvester.active_trajectory_id = u32::try_from(tree.episode_index)?;
     let lineage = tree.lineage_to(node_id)?;
     let Some((&target, ancestors)) = lineage.split_last() else {
         bail!("node_id {node_id} missing from calibration tree {}", tree.tree_id);
@@ -437,7 +437,8 @@ fn harvest_trajectory(
     history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
     validate_calibration_history(&history)?;
 
-    for step in steps {
+    let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant)?;
+    for (step_index, step) in steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
@@ -457,8 +458,15 @@ fn harvest_trajectory(
                         step.mode,
                     );
                 }
+                let warranted = if *rule == EpistemicRuleTag::R3aReadAfterPragma {
+                    use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
+                    let BoundSqlStatement::Read(read) = bind_sql_for_dialect(&step.payload, driver.dialect(), None)? else {
+                        bail!("R3a must be a read of disclosed relations");
+                    };
+                    read.referenced_tables.iter().all(|table| driver.probed_table_names().contains(table))
+                } else { true };
                 let turn = harvester
-                    .capture_rule_turn(&history, *rule, &step.payload)
+                    .capture_rule_turn(&history, *rule, &step.payload, Some((&trajectory, step_index, warranted)))
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",

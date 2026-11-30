@@ -1,10 +1,12 @@
 //! Minimal SQL failures in the product of stress coordinates and the modifier powerset.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroU16;
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::ModifierCard;
+use crate::procedural_sql::{CausalWorldState, ModifierCard};
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -131,9 +133,10 @@ impl StressCase {
         }
         let mut maximal = Vec::with_capacity(raw_caps.len());
         for (i, cap) in raw_caps.iter().enumerate() {
-            let dominated_by_other = raw_caps.iter().enumerate().any(|(j, other)| {
-                i != j && other.dominates(cap) && (other != cap || j < i)
-            });
+            let dominated_by_other = raw_caps
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && other.dominates(cap) && (other != cap || j < i));
             if !dominated_by_other {
                 maximal.push(cap.clone());
             }
@@ -156,6 +159,57 @@ pub struct MinimalFailure {
     pub passing_lower_covers: Vec<StressCase>,
 }
 
+/// Traverse lower product coordinates before their upper covers. An observed
+/// failure need not be monotone. A visitor can stop once its witness is minimal.
+fn visit_coordinates<S: Clone + Ord, B>(
+    initial: S,
+    mut visit: impl FnMut(&S, &mut VecDeque<S>) -> ControlFlow<B>,
+) -> Option<B> {
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::from([initial]);
+    while let Some(point) = queue.pop_front() {
+        if seen.insert(point.clone()) {
+            if let ControlFlow::Break(result) = visit(&point, &mut queue) {
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+/// Shrink both projections at the same coordinate, accepting only a pair
+/// whose replay returns a witness. Row count is the materialized stress axis
+/// in `CausalWorldState`; each arm retains its exact projection.
+pub fn smallest_reproducing_causal_pair<W, E>(
+    arms: [CausalWorldState; 2],
+    mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
+) -> Result<Option<([CausalWorldState; 2], W)>, E> {
+    let count = arms[0].operational_rows;
+    if count != arms[1].operational_rows
+        || !arms[0].projection.differs_on_one_axis(arms[1].projection)
+    {
+        return Ok(None);
+    }
+    let Some(original) = replay(arms)? else {
+        return Ok(None);
+    };
+    let smaller = visit_coordinates(NonZeroU16::MIN, |&rows, queue| {
+        if rows < count {
+            let candidate = arms.map(|arm| CausalWorldState {
+                operational_rows: rows,
+                ..arm
+            });
+            match replay(candidate) {
+                Ok(Some(witness)) => return ControlFlow::Break(Ok((candidate, witness))),
+                Err(error) => return ControlFlow::Break(Err(error)),
+                Ok(None) => queue.extend(rows.checked_add(1)),
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    smaller.unwrap_or(Ok((arms, original))).map(Some)
+}
+
 /// Return all Pareto-minimal failures below the supplied upper bound across primary dimensions,
 /// clamped sub-axes (`deprecated_decoy_columns`, `fk_chain_depth`), and `ModifierCard` subsets.
 pub fn shrink_failure_antichain(
@@ -163,24 +217,18 @@ pub fn shrink_failure_antichain(
     order: FailureOrder,
     mut fails: impl FnMut(&StressCase) -> bool,
 ) -> Vec<MinimalFailure> {
-    let mut seen = BTreeSet::new();
     let mut minima: BTreeSet<StressCase> = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(match order {
+    let initial = match order {
         FailureOrder::Arbitrary => upper.floor(),
         FailureOrder::UpwardClosed => upper.clone(),
-    });
-
-    while let Some(cap) = queue.pop_front() {
-        if !seen.insert(cap.clone()) {
-            continue;
-        }
+    };
+    visit_coordinates(initial, |cap, queue| {
         match order {
             FailureOrder::Arbitrary => {
                 if !minima.iter().any(|m| cap.dominates(m)) {
-                    if fails(&cap) {
-                        minima.retain(|m| !m.dominates(&cap));
-                        minima.insert(cap);
+                    if fails(cap) {
+                        minima.retain(|m| !m.dominates(cap));
+                        minima.insert(cap.clone());
                     } else {
                         queue.extend(cap.upper_covers(&upper));
                     }
@@ -189,14 +237,15 @@ pub fn shrink_failure_antichain(
             FailureOrder::UpwardClosed => {
                 if let Some(known) = minima.iter().find(|m| cap.dominates(m)) {
                     queue.extend(cap.excluding(known));
-                } else if fails(&cap) {
+                } else if fails(cap) {
                     let minimum = minimize_monotone(cap.clone(), &mut fails);
                     queue.extend(cap.excluding(&minimum));
                     minima.insert(minimum);
                 }
             }
         }
-    }
+        ControlFlow::<()>::Continue(())
+    });
 
     minima
         .into_iter()

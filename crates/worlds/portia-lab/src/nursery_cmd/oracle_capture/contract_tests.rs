@@ -562,12 +562,14 @@ for line in sys.stdin:
         &prefix,
         EpistemicRuleTag::R10ResultAfterVerify,
         r#"{"rows":[],"summary":"Updated 1 record."}"#,
+        None,
     )
     .expect("capture empty-rows R10");
     h.capture_rule_turn(
         &prefix,
         EpistemicRuleTag::R4ResultReadonlyAnswer,
         r#"{"rows":[{"id":7}],"summary":"Returned 1 matching row."}"#,
+        None,
     )
     .expect("capture nonempty-rows R4");
 

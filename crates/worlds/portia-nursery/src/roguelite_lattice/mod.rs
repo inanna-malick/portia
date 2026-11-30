@@ -3,7 +3,6 @@
 
 pub mod model;
 pub mod sampling;
-#[cfg(test)]
 mod shrinking;
 
 #[cfg(test)]
@@ -33,7 +32,7 @@ pub use shrinking::cliff_sweep::{
     find_exact_wipeout_cliff, find_multi_axis_ray_wipeout_cliff, interpolate_stress_ray,
     log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
 };
-#[cfg(test)]
 pub use shrinking::hylo_shrinker::{
-    shrink_failure_antichain, FailureOrder, MinimalFailure, StressCase,
+    shrink_failure_antichain, smallest_reproducing_causal_pair, FailureOrder, MinimalFailure,
+    StressCase,
 };

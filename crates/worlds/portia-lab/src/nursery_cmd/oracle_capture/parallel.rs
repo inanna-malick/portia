@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(super) struct HarvesterShard {
+    evidence: super::harvester::evidence::DecisionEvidence,
     turn_counter: usize,
     trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     aux_pre_rows: Vec<Vec<f64>>,
@@ -64,6 +65,7 @@ pub(super) fn execute_work_unit_into_shard(
     }
     harvester.reset_world_prefix_cache()?;
     Ok(HarvesterShard {
+        evidence: harvester.evidence,
         turn_counter: harvester.turn_counter,
         trajectory_counts: harvester.trajectory_counts,
         aux_pre_rows: harvester.aux_pre_rows,
@@ -93,6 +95,7 @@ pub(super) fn merge_shards_in_canonical_order(
 ) {
     for shard in shards {
         let base = target.pre_rows.len();
+        target.evidence.append(shard.evidence, base);
         target.turn_counter += shard.turn_counter;
         for (variant, count) in shard.trajectory_counts {
             *target.trajectory_counts.entry(variant).or_default() += count;

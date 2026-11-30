@@ -96,6 +96,7 @@ pub enum NurseryCommandMode {
     HarvestOracleCapture {
         progress_file: Option<PathBuf>,
         oracle_capture_out: PathBuf,
+        shrink_failures: bool,
         save_bank_json: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
         channel: InteractionChannel,
@@ -205,6 +206,7 @@ impl NurseryCommandMode {
             progress_file,
             from_report_json,
             oracle_capture_out,
+            shrink_failures,
             target_layer,
             jobs,
             playtest_dir,
@@ -407,6 +409,7 @@ impl NurseryCommandMode {
             return Ok(Self::HarvestOracleCapture {
                 progress_file,
                 oracle_capture_out: capture_out_path,
+                shrink_failures,
                 save_bank_json,
                 load_bank_json,
                 channel: parsed_channel,

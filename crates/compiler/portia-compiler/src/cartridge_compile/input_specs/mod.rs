@@ -31,6 +31,8 @@ pub enum CaptureStatus {
     #[default]
     Activations,
     PayloadActivations,
+    /// A targeted calibration receipt without the complete set of operational rules.
+    DiagnosticActivations,
 }
 
 /// JSON-RPC capture response mapping [`LayerIndex`] keys (`"22"` on the wire) to `d`-dimensional

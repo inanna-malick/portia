@@ -220,5 +220,9 @@ pub fn compile_cartridge_with_plan_validator(
     validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
+    anyhow::ensure!(
+        spec.status != CaptureStatus::DiagnosticActivations,
+        "targeted diagnostic capture lacks the complete SQL router rule coverage required for compilation"
+    );
     pipeline::compile_cartridge_input(spec, input_json, mutability, target_policy, out_json)
 }
