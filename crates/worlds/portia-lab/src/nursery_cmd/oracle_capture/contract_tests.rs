@@ -702,23 +702,58 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
 #[test]
 fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
     use super::procedural::build_procedural_work_units;
-    use portia_nursery::procedural_sql::{tree::calibration_observation_pair, InteractionChannel};
-    use std::num::NonZeroU16;
+    use portia_nursery::procedural_sql::{
+        tree::{calibration_observation_pair, try_operational_tree},
+        InteractionChannel, ProceduralSqlWorld, ScenarioBranchTree,
+    };
+
     let channel = InteractionChannel::HumanColleague;
-    let rows = NonZeroU16::new(10).unwrap();
-    let pair = calibration_observation_pair(channel, 16, 0, rows).unwrap();
-    let build = |trees: &[_]| build_procedural_work_units(channel, None, 1, 0, Some(trees), None, 1, false);
+    let seed = 16;
+    let pair = calibration_observation_pair(channel, seed, 0, 10u16.try_into().unwrap()).unwrap();
+    let build = |trees: &[_]| {
+        build_procedural_work_units(channel, None, 1, 0, Some(trees), None, 1, false)
+    };
     let (units, worlds, _) = build(&pair).unwrap();
     assert_eq!((units.len(), worlds), (2, 1));
-    let other = calibration_observation_pair(channel, 180_016, 2, rows).unwrap();
-    // Deliberately compare opposite observation branches, so their actual seed SQL differs.
-    let [miss, _] = pair;
-    let [_, observed] = other;
-    assert_ne!(miss.world.seed_sql(), observed.world.seed_sql());
-    let impostors = [miss, observed];
-    assert!(super::calibration_world_count(&impostors).is_err(), "sealed bank inventory also rejects clones");
-    let error = build(&impostors).err().unwrap();
-    assert!(error.to_string().contains("same physical SQL world"), "{error}");
+    let [no_miss, observed_miss] = pair;
+    let state = *no_miss.world.causal_state().unwrap();
+    // Two site cycles repeat the physical hub, hidden endpoint and operator policy.
+    // Hold the independent schema disturbances fixed when changing the fold seed.
+    let rebuild = |state| {
+        let world = ProceduralSqlWorld::try_from_causal(
+            no_miss.world.partition(), seed + 360_000, state,
+        ).unwrap();
+        try_operational_tree(world, channel, 2).unwrap()
+    };
+    let baseline = |tree: &ScenarioBranchTree| {
+        tree.world.operational().unwrap().calibration_baseline_sql()
+    };
+    let original_baseline = baseline(&no_miss);
+
+    for (same_arm, cloned_state) in [
+        (true, state),
+        (false, *observed_miss.world.causal_state().unwrap()),
+    ] {
+        let clone = rebuild(cloned_state);
+        assert_eq!(no_miss.world.ddl_sql(), clone.world.ddl_sql());
+        assert_eq!(no_miss.world.seed_sql() == clone.world.seed_sql(), same_arm);
+        assert_eq!(original_baseline, baseline(&clone));
+        let trees = [no_miss.clone(), clone];
+        let inventory_error = super::calibration_world_count(&trees).unwrap_err();
+        let worker_error = build(&trees).err().expect("cloned SQL world reached the worker");
+        for error in [inventory_error, worker_error] {
+            assert!(error.to_string().contains("same physical SQL world"), "{error}");
+        }
+    }
+
+    let mut changed = state;
+    changed.disturbances.nullable_facet = !state.disturbances.nullable_facet;
+    let distinct = rebuild(changed);
+    assert_ne!(no_miss.world.ddl_sql(), distinct.world.ddl_sql());
+    assert_ne!(original_baseline, baseline(&distinct));
+    let trees = [no_miss, distinct];
+    assert_eq!(super::calibration_world_count(&trees).unwrap(), 2);
+    assert_eq!(build(&trees).unwrap().1, 2);
 }
 
 #[test]
