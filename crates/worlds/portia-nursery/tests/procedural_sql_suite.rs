@@ -49,7 +49,34 @@ fn shared_eval_portfolio() -> &'static [ScenarioBranchTree] {
 
 fn explicit_classic_fanout() -> &'static [ScenarioBranchTree] {
     static FIXTURES: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
-    FIXTURES.get_or_init(|| (0..8).map(calibration::calibration_fixture).collect())
+    FIXTURES.get_or_init(|| {
+        let mut trees: Vec<_> = (0..8).map(calibration::calibration_fixture).collect();
+        for (id, topology) in RelationalTopology::ALL.into_iter().enumerate() {
+            let spec = ProceduralWorldSpec::new(
+                WorldPartition::CalibrationTrain,
+                id,
+                4,
+                12,
+                2,
+                PkStorageKind::CompositeTwoColWithoutRowid,
+                QuotingStyle::CleanSnakeCase,
+                true,
+                topology,
+                id as u64 + 121,
+            )
+            .with_act(NurseryAct::MainGame);
+            trees.push(
+                portia_nursery::procedural_sql::build_calibration_fanout_on_world(
+                    ProceduralSqlWorld::new(spec),
+                    id,
+                    id as u64,
+                    "classic_shape",
+                    Some(SchemaVisibility::BlindDomainConcepts),
+                ),
+            );
+        }
+        trees
+    })
 }
 
 fn ensure_shared_portfolio_audited() {
