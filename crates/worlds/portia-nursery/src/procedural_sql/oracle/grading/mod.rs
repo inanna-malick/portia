@@ -25,7 +25,15 @@ pub fn evaluate_node_submission(
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
 ) -> NodeEvalVerdict {
-    OracleCheck::verdict(grade(world, node, submission))
+    OracleCheck::verdict(grade(world, node, submission, None))
+}
+
+/// Grade chronological receipts using the bank's ordered root-to-parent ancestry.
+pub fn evaluate_node_submission_with_ancestry(
+    world: &ProceduralSqlWorld, node: &ScenarioBranchNode, submission: NodeSubmission<'_>,
+    ancestors: &[&ScenarioBranchNode],
+) -> NodeEvalVerdict {
+    OracleCheck::verdict(grade(world, node, submission, Some(ancestors)))
 }
 
 /// Shared deterministic `H = 0` prose substance & wire-safety validator used by both
@@ -93,6 +101,7 @@ fn grade(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
+    ancestors: Option<&[&ScenarioBranchNode]>,
 ) -> Check {
     if world.operational().is_some() {
         node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
@@ -206,7 +215,7 @@ fn grade(
         .discover_schemas_metadata()
         .map_err(|e| F::Evaluation(e.to_string()))?;
 
-    let mut ledger = archive::SessionEpistemicLedger::new(world, node, history, &db)?;
+    let mut ledger = archive::SessionEpistemicLedger::new_with_ancestry(world, node, history, &db, ancestors)?;
     let world_idents_lower = if is_trace && node.is_blind_schema() {
         world.identifier_inventory().all_identifiers_lower()
     } else {
@@ -330,7 +339,7 @@ fn grade(
                             .and_then(|wire| portia_sql::session::parse_sql_tool_response_wire(wire).ok());
                         if matches!(actual_reply, Some(portia_sql::session::ParsedSqlToolResponse::AskClarified { clarification })
                             if node.ask_reply.as_deref() == Some(clarification.as_str()) && !clarification.trim().is_empty())
-                            && ask::assess_causal_ask(&candidate, node, history, &turns[..index], question) == ask::CausalAskAssessment::Required {
+                            && ask::assess_with_receipts(&candidate, node, history, &turns[..index], question, ancestors.map(|_| ledger.prior_reads())) == ask::CausalAskAssessment::Required {
                             grounded_answer = true;
                         }
                     }
