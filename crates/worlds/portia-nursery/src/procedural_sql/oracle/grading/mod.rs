@@ -464,7 +464,7 @@ fn grade(
     // The operator's replacement floor is only commissioned if the agent asked. An
     // unrevised support-for-claim question can be answered by proving the sharp interval.
     let claim_bounds = if needs_grounded_answer && !grounded_answer
-        && matches!(last, ObservedTurnStep::Result { .. })
+        && matches!(last, ObservedTurnStep::Result { .. } | ObservedTurnStep::ResultFromLastRead { .. })
         && !steps.iter().any(|step| matches!(step, ObservedTurnStep::Ask { .. }))
         && crate::procedural_sql::BoundedAnswerEvidence::for_archived_claim(world, node).is_some()
     {
@@ -580,12 +580,29 @@ fn grade(
                 let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
                 let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
                 let mut turn = turn.with_transfer_read_boundaries(world);
-                let reference = if let Some(census) = claim_bounds {
-                    turn.to_mut().read_obligation = crate::procedural_sql::ReadObligation::SharpBound;
-                    std::borrow::Cow::Borrowed(census)
-                } else { reference };
-                kripke::fiber::check(&candidate, &turn, &ledger, (payload, *row_source),
-                    recorded.is_some(), &reference, (ordered, &[]))
+                let verify = |turn: &crate::procedural_sql::CausalTurn, reference: &str| {
+                    kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
+                        recorded.is_some(), reference, (ordered, &[]))
+                };
+                if let Some(census) = claim_bounds {
+                    use crate::procedural_sql::{ReadObligation, ThresholdComparison};
+                    let turn = turn.to_mut();
+                    let model = world.operational().ok_or_else(|| F::Evaluation("archive lacks its two-day world".into()))?;
+                    turn.mutants.extend(crate::procedural_sql::tasks::causal::domains::audience_claim_boundaries(model));
+                    // Two columns can be the complete interval or a decision paired with an endpoint.
+                    // More columns must go through the decision proof, which checks every context cell.
+                    let interval = if columns == Some(2) {
+                        turn.read_obligation = ReadObligation::SharpBound;
+                        verify(turn, census)
+                    } else { Err(F::ResultMismatch) };
+                    if matches!(interval, Err(F::ResultMismatch)) {
+                        turn.read_obligation = ReadObligation::ClaimJustification {
+                            comparison: ThresholdComparison::AtLeast, target: 100, bound_sql: census.to_owned(),
+                        };
+                        let census = census.trim_end().trim_end_matches(';');
+                        verify(turn, &format!("WITH claim_bounds(lower_bound,upper_bound) AS ({census}) SELECT lower_bound>=100 FROM claim_bounds"))
+                    } else { interval }
+                } else { verify(&turn, &reference) }
             } else {
                 grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
                     is_trace, reference_sql, *ordered, required_tables)

@@ -286,6 +286,8 @@ impl BoundedAnswerEvidence {
                 comparison: *comparison,
                 target: *target,
             },
+            (NodeOracleSpec::ReadQuery { .. }, ReadObligation::ClaimJustification { comparison, target, .. }) =>
+                BoundedQuestion::ClaimJustification { comparison: *comparison, target: *target },
             (NodeOracleSpec::ReadQuery { .. }, ReadObligation::SharpBound) => {
                 BoundedQuestion::SharpEndpoints
             }
