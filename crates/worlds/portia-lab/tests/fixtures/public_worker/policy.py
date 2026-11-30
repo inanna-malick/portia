@@ -17,7 +17,7 @@ def compile_decision(path, checksum):
     if hashlib.sha256(source).hexdigest() != checksum:
         raise ValueError("public policy source digest mismatch: " + path.name)
     names = ("abs all any bool dict enumerate filter float format int isinstance iter len list "
-             "map max min next range reversed round set sorted str sum tuple zip "
+             "map max min next range repr reversed round set sorted str sum tuple zip "
              "Exception ValueError TypeError KeyError IndexError AssertionError OverflowError StopIteration ZeroDivisionError NotImplementedError")
     permitted = {name: getattr(builtins, name) for name in names.split()}
     expressions = ("match search sub subn findall finditer compile escape fullmatch split IGNORECASE "

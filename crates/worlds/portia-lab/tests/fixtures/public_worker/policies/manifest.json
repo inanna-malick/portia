@@ -1,0 +1,109 @@
+[
+  {
+    "author_events_sha256": "27bcdbd2e3c33fe59de28b1af836fd9b0e601d7c62c94d1ed562f207c0b34edb",
+    "file": "audience.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "b1313f57effee00bff3d9a5491ddecd06179e356c2dea3be8f455069def6b250",
+    "sha256": "b70a33147e1a69cd04e639d99f3d50f5c041c98b273d16347646d6b0cc783e6d",
+    "tables": [
+      "assignment_registers",
+      "test_assignments",
+      "trial_day_rollups",
+      "trial_windows",
+      "trial_windows_meter_check_history"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "5ec0eca248ec8f6c29b42699ab64bf9f3e6720178b0f5a31c8b620d49ff79ca6",
+    "file": "billing.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "4956217c55760e77d46065fddb1fa3a22412e505e094dbe9614e6f1ddf5211b4",
+    "sha256": "4edc5719f2ac1d6a25c5b1c723948b9e00bdf248cd9d3b91bec42b5cc52d0e0d",
+    "tables": [
+      "compute_plans",
+      "hosting_subscribers",
+      "hosting_subscribers_statement_review_history",
+      "meter_price_cards",
+      "subscription_history",
+      "usage_invoices"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "6ec8c05e88f8d35743b45e43e57e44c15bbfa0792a2bb6bf363975fc7bdcba49",
+    "file": "dispatch.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "3f08720788a804b3ed953f496c74d244312864834162c2f3f3c0794c6783ef77",
+    "sha256": "8daada89f03f738bc3d90555685c5f95ee1592b910b4754615724d3a62d10f90",
+    "tables": [
+      "relay_events",
+      "relay_frontiers",
+      "relay_runs",
+      "relay_sites",
+      "relay_sites_handoff_history"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "f34971a028b2f58e0816c0e8344a9850bbdc69c6270ac62e975b9b18fdf84a53",
+    "file": "jobs.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "66945e3f9a73873bd2ef4e8e6cf2ce3e2aea6dda474257590540f753bcb77922",
+    "sha256": "75d95953e35fb746bd684411c65bfe0b683ab1916fe9c227b3512f5b1442d751",
+    "tables": [
+      "build_agents",
+      "deployments",
+      "deployments_equipment_check_history",
+      "pipeline_jobs",
+      "queue_leases"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "e1562b7621b291b0d108eef74b750543f5d51449b3ab3a3e0cfc2fd0db4df8f9",
+    "file": "receiving.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "954c5f9339d0c3cc38bd7dbe3ac72e43fa99fa441dd5e8ab1e84ddbf4969cc7b",
+    "sha256": "2d2be5559d4fb6cd69007d8f05909991f006440fff4360dbb83d3e0368d10e83",
+    "tables": [
+      "freight_bins",
+      "freight_bins_cycle_count_history",
+      "freight_movements",
+      "freight_orders",
+      "freight_receipts"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "b812ea24f130e7ef9623f0b22c014991c3152c44188b3315276bec995133b437",
+    "file": "rollup.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "b60ec16419ecf6480ecd24279ce506eeba7a4f9dd45e19cdeae71d81b5c183b6",
+    "sha256": "155e81a68a7097ff653236ec5df6a2e927e033c7580a96ed1895873c5f97dd99",
+    "tables": [
+      "callback_deliveries",
+      "delivery_attempts",
+      "message_routes",
+      "message_routes_transit_audit_history",
+      "route_statement_windows",
+      "sender_profiles"
+    ],
+    "tool_calls": 0
+  },
+  {
+    "author_events_sha256": "ca77c65a9b333661d559f408b86e504e5e6cd8d081285be59fc622ee5a8c76f3",
+    "file": "workspace.py",
+    "model": "gpt-6.1-sol",
+    "public_prompt_sha256": "203b76e5ed55588c2b4b791243b396b00c2a095b4dd2ef8b8b3eee6b35d30117",
+    "sha256": "d79fe6a3602edad7a752558baee3c10c209f412a3d6ef4ec7e501d1085f6dd81",
+    "tables": [
+      "account_invoices",
+      "client_workspaces",
+      "client_workspaces_access_review_history",
+      "seat_memberships",
+      "webhook_endpoints"
+    ],
+    "tool_calls": 0
+  }
+]
