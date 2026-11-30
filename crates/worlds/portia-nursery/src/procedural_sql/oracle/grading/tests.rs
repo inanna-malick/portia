@@ -1197,6 +1197,20 @@ fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
     assert_eq!(rejected.prior_reads()[0].history_coordinate, Some((1, 0)));
     assert!(archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, &forged, db, Some(&ancestors[..1])).is_err());
 
+    let legacy = [PublicRoomEvidence::LegacyObservation("<tool_response>OK</tool_response>".into())];
+    for legacy_history in [&[][..], legacy.as_slice()] {
+        assert!(archive::SessionEpistemicLedger::new_with_ancestry(&tree.world, &current, legacy_history,
+            db, Some(&ancestors)).is_err(), "operational ancestry must remain chronological");
+        let classic = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 12);
+        let mut classic_root = make_room(&classic, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
+        classic_root.coord = root.coord;
+        let mut classic_child = classic_root.clone();
+        classic_child.coord = next.coord;
+        let classic_db = classic.open_in_memory().unwrap();
+        assert!(archive::SessionEpistemicLedger::new_with_ancestry(&classic, &classic_child, legacy_history,
+            &classic_db, Some(&[&classic_root])).is_ok(), "classic legacy fallback lost");
+    }
+
     // A real agent commit changes the historical shadow only when its observed verb and row count agree.
     apply_turn_world_events(&mut driver, &root).unwrap();
     let commit = driver.execute_turn(Mode::Write, committed_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));

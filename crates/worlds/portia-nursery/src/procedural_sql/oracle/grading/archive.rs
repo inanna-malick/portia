@@ -47,14 +47,23 @@ impl<'a> SessionEpistemicLedger<'a> {
         ancestors: Option<&[&ScenarioBranchNode]>,
     ) -> Result<Self, F> {
         if let Some(path) = ancestors {
-            if path.len() != history.len() || path.len() != node.depth()
+            if path.len() != node.depth()
                 || path.iter().copied().chain(std::iter::once(node)).enumerate().any(|(i, room)|
                     room.depth() != i || room.parent_node_id() != i.checked_sub(1).map(|previous| path[previous].node_id()))
             {
-                return Err(F::Evaluation("recorded history lacks a matching registered ancestry".into()));
+                return Err(F::Evaluation("registered rooms do not form the target's ancestry".into()));
             }
-            if history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_))) {
-                return Err(F::Evaluation("an unstructured observation cannot authenticate a registered room".into()));
+        }
+        // Old classic rescue/playtest traces stored tool replies without room boundaries.
+        // Those keep the original conservative observation semantics. Operational banks always
+        // register room boundaries and the private chronology is mandatory for their callers.
+        let legacy_classic = world.classic().is_some() && ancestors.is_some_and(|path| !path.is_empty())
+            && history.iter().all(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_)));
+        let ancestors = ancestors.filter(|_| !legacy_classic);
+        if let Some(path) = ancestors {
+            if path.len() != history.len()
+                || history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_))) {
+                return Err(F::Evaluation("recorded history lacks a structured room for every registered ancestor".into()));
             }
         }
         let schemas = db
