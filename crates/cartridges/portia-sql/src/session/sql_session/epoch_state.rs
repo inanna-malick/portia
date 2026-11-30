@@ -67,6 +67,14 @@ impl LiveSqlSessionDriver {
         self.reconcile_external_epochs(false)
     }
 
+    /// Record an out-of-band transaction issued through this backend connection.
+    /// SQLite's data_version only counts commits by *other* connections.
+    pub fn observe_external_commit(&mut self) {
+        if !self.sync_external_mutations() {
+            self.invalidate_external_epochs(1);
+        }
+    }
+
     pub(super) fn reconcile_external_epochs(&mut self, local_file_commit: bool) -> bool {
         let current_dv = self.backend.sqlite_data_version();
         let current_fc = self.backend.sqlite_file_change_counter();
@@ -82,6 +90,12 @@ impl LiveSqlSessionDriver {
             self.last_sqlite_file_change_counter = current_fc;
         }
         if delta > 0 {
+            self.invalidate_external_epochs(delta);
+        }
+        delta > 0
+    }
+
+    fn invalidate_external_epochs(&mut self, delta: u64) {
             self.db_version += delta;
             self.task.observations.roll_to(self.db_version);
             if let Some(read) = self.task.last_read.take() {
@@ -102,10 +116,6 @@ impl LiveSqlSessionDriver {
                     *ver += delta;
                 }
             }
-            // Another connection changing a table cannot verify our pending write.
-            return true;
-        }
-        false
     }
 
     pub fn begin_new_task(&mut self) {
