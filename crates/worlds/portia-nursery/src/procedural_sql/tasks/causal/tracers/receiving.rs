@@ -67,7 +67,7 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
                 };
                 lower
             };
-            (format!("The scanner lost the acknowledgment for receipt {a} in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."),t.read(&decision_sql, &["movements","receipts"]))
+            (format!("The scanner lost the acknowledgment for receipt {a} in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."),t.read(&decision_sql, if unresolved { &["movements","receipts"][..] } else { &["movements"][..] }))
         }
         StoryBeat::Resolution => {
             if evidence == ReceiptEvidence::UnlinkedMovement {
