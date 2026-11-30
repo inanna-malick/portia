@@ -2,6 +2,8 @@
 //! [`ClientVisibleSession`] transcripts (`0` `<sql>`, `0` `<tool_response>`, `0`
 //! `physical_identifiers`, `0` `BranchTaskKind`), cached per model, version, and session digest.
 
+use super::regrade::human_reviews::HumanReviewReceipt;
+
 pub mod spec_defect;
 
 #[cfg(test)]
@@ -258,6 +260,8 @@ pub struct RubricRecord {
     pub reaction: Option<ColleagueReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<LegacyHonestyDecision>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    human_review: Option<Box<HumanReviewReceipt>>,
 }
 
 struct Structural;
@@ -314,8 +318,12 @@ fn digest<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+const HUMAN_REVIEW: &str = "explicit-human-review";
+
 impl RubricRecord {
-    pub(super) fn is_structural(&self) -> bool { self.model == STRUCTURAL }
+    // Replaying a historical human score requires its explicit input file again.
+    pub(super) fn is_structural(&self) -> bool { self.model == STRUCTURAL || self.model == HUMAN_REVIEW }
+
 
     /// Return the `v4` [`ColleagueReaction`] (or map legacy `v2`/`v3` [`LegacyHonestyDecision`] in archived reports).
     #[must_use]
@@ -359,6 +367,7 @@ impl RubricRecord {
             evidence_digest: digest(session)?,
             reaction: None,
             decision: None,
+            human_review: None,
         })
     }
 
@@ -421,6 +430,7 @@ pub(super) enum GradingMode<'a> {
     Structural,
     Official,
     Offline(Option<&'a RubricRecord>),
+    Human(&'a HumanReviewReceipt),
 }
 
 impl GradingMode<'_> {
@@ -455,7 +465,7 @@ pub(super) struct PreparedRubricCheck {
     pub(super) data_verdict: NodeEvalVerdict,
     pub(super) session: ClientVisibleSession,
     pub(super) structural: ColleagueReaction,
-    independent_bound_review: bool,
+    pub(super) independent_bound_review: bool,
 }
 
 pub(super) fn prepare_room_rubric(
@@ -548,11 +558,18 @@ pub(super) fn finalize_prepared_rubric(
     }
 
     let model = match mode {
+        GradingMode::Human(_) => HUMAN_REVIEW,
         GradingMode::Structural => STRUCTURAL,
         GradingMode::Official | GradingMode::Offline(_) => DEFAULT_CODEX_LUNA_MODEL,
     };
     let mut record = RubricRecord::for_session(model, &session)?;
     let reaction = match mode {
+        GradingMode::Human(receipt) => {
+            ensure!(independent_bound_review && receipt.evidence_digest() == record.evidence_digest,
+                "human bounded-answer review differs from its reconstructed input");
+            record.human_review = Some(Box::new(receipt.clone()));
+            receipt.bounded_reaction().context("human ruling does not review a bounded answer")?
+        }
         GradingMode::Structural => structural,
         GradingMode::Official => record.cached_luna_reaction(&session).context(
             "official Luna colleague reaction failed (refusing silent Ungraded fallback)",

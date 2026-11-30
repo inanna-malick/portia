@@ -1,4 +1,6 @@
 //! Script the worker's decisions and let the real relay, SQLite driver, and runner handle each turn.
+mod human_reviews;
+
 use crate::nursery_cmd::scenario_tree::*;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{

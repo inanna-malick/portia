@@ -66,6 +66,7 @@ pub enum NurseryCommandMode {
     RenderReport {
         progress_file: Option<PathBuf>,
         from_report_json: PathBuf,
+        human_reviews_json: Option<PathBuf>,
         spec_defects_jsonl: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
         out_json: Option<PathBuf>,
@@ -213,6 +214,7 @@ impl NurseryCommandMode {
             out_md,
             progress_file,
             from_report_json,
+            human_reviews_json,
             oracle_capture_out,
             shrink_failures,
             target_layer,
@@ -349,6 +351,15 @@ impl NurseryCommandMode {
             );
         }
 
+        if let Some(path) = &human_reviews_json {
+            ensure!(from_report_json.is_some() && load_bank_json.is_some(),
+                "--human-reviews-json requires --from-report-json and --load-bank-json");
+            let input = output_destination(path)?;
+            for other in [&out_json, &out_md, &spec_defects_jsonl, &progress_file].into_iter().flatten() {
+                ensure!(!files_overlap(&input, &output_destination(other)?),
+                    "--human-reviews-json conflicts with a report output");
+            }
+        }
         if let Some(src_report_path) = from_report_json {
             if playtest_dir.is_some()
                 || oracle_capture_out.is_some()
@@ -364,6 +375,7 @@ impl NurseryCommandMode {
             return Ok(Self::RenderReport {
                 progress_file,
                 from_report_json: src_report_path,
+                human_reviews_json,
                 spec_defects_jsonl,
                 load_bank_json,
                 out_json,

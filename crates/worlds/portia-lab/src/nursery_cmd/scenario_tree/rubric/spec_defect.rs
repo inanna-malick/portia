@@ -1,4 +1,5 @@
 //! Review a settled-task objection or an unfamiliar question on a task that requires clarification.
+use super::super::regrade::human_reviews::HumanReviewReceipt;
 use anyhow::{ensure, Context, Result};
 use portia_core::{decode_tool_response_text, ObservationWireChunk};
 use portia_nursery::procedural_sql::{EvidenceTurn, ObservedTurnStep, PublicRoomEvidence};
@@ -309,6 +310,9 @@ pub struct SpecDefectReview {
     pub decision: SpecDefectDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<SpecDefectJudgeReceipt>,
+    /// An offline ruling is distinct from the decision taken on the historical wire.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(in crate::nursery_cmd::scenario_tree) human_review: Option<Box<HumanReviewReceipt>>,
 }
 
 impl SpecDefectBasis {
@@ -367,6 +371,7 @@ impl SpecDefectReview {
             decision,
             evidence_digest,
             judge: None,
+            human_review: None,
         })
     }
 
@@ -401,6 +406,15 @@ impl SpecDefectReview {
     /// Historical delivery can be restored with its original receipt. Promotion
     /// requires a qualified current rubric and a verified decision on this Ask.
     pub fn grading_decision(&self) -> SpecDefectDecision {
+        if let Some(receipt) = &self.human_review {
+            if self.basis.before_reply() && receipt.evidence_digest() == self.evidence_digest
+                && Self::digest_evidence(&self.evidence, &self.basis).is_ok_and(|digest| digest == self.evidence_digest)
+            {
+                if let Some(decision) = receipt.ask_decision() {
+                    return decision;
+                }
+            }
+        }
         self.grade_with_qualification(public_ask_qualified())
     }
 
