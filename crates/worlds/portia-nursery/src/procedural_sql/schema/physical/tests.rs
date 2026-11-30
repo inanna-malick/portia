@@ -176,8 +176,9 @@ fn operational_identifiers_and_text_values_are_partition_disjoint() {
 fn inventory_distinguishes_typed_clocks_from_date_shaped_labels() {
     let db = SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup("CREATE TABLE schedule(at DATETIME, label TEXT); INSERT INTO schedule VALUES ('2026-11-01T06:59:59Z','2026-11-01'),('not-a-clock','carrier');").unwrap();
+    db.execute_raw_setup("CREATE VIEW visible_schedule AS SELECT label FROM schedule;").unwrap();
     let mut inventory = WorldIdentifierInventory::default();
-    inventory.extend_from_sqlite(&db).unwrap();
+    assert_eq!(inventory.extend_from_sqlite(&db).unwrap(), 2);
     assert_eq!(
         inventory.temporal_values_lower,
         ["2026-11-01t06:59:59z".into()].into()
@@ -202,4 +203,21 @@ async fn a_saved_operational_world_can_rehydrate_inside_a_single_thread_runtime(
     let decoded: ProceduralSqlWorld = serde_json::from_str(&encoded).unwrap();
     assert_eq!(world, decoded);
     decoded.verify_witnesses().unwrap();
+}
+
+
+#[test]
+fn physical_row_counts_measure_shrink_progress_after_materialization() {
+    let projection = DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false };
+    let count = |rows: u16| {
+        let state = CausalWorldState { projection, operational_rows: rows.try_into().unwrap() };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 8, state).unwrap();
+        let snapshot = TypedDbSnapshot::capture(&world.open_in_memory().unwrap()).unwrap();
+        let actual: usize = snapshot.tables.values().map(|table| table.rows.len()).sum();
+        assert_eq!(world.operational_physical_rows(), Some(actual));
+        actual
+    };
+    let floor = count(5);
+    for rows in 1..5 { assert_eq!(count(rows), floor); }
+    assert!(count(12) > floor);
 }

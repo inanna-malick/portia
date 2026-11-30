@@ -24,6 +24,7 @@ struct PhysicalCatalog {
     schema_trait: String,
     schemas: Vec<TableSchema>,
     inventory: WorldIdentifierInventory,
+    base_rows: usize,
     ddl: String,
     seeds: String,
 }
@@ -144,7 +145,7 @@ impl ProceduralSqlWorld {
             "operational SQL world {domain_slug} contains no relations"
         );
         let mut inventory = WorldIdentifierInventory::default();
-        inventory.extend_from_sqlite(&db)?;
+        let base_rows = inventory.extend_from_sqlite(&db)?;
         let family = serde_json::to_value(operational.state.projection.arc())?;
         let family = family
             .as_str()
@@ -160,6 +161,7 @@ impl ProceduralSqlWorld {
             schema_trait,
             schemas,
             inventory,
+            base_rows,
             ddl,
             seeds,
         });
@@ -209,6 +211,11 @@ impl ProceduralSqlWorld {
             WorldStorage::Operational { catalog, .. } => Some(catalog),
             WorldStorage::Classic(_) => None,
         }
+    }
+
+    /// Exact rows in seeded base tables; several requested sizes may materialize the same world.
+    pub fn operational_physical_rows(&self) -> Option<usize> {
+        self.physical_catalog().map(|catalog| catalog.base_rows)
     }
 
     pub fn operational_schemas(&self) -> Option<&[TableSchema]> {
