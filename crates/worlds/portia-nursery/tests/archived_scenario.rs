@@ -31,3 +31,34 @@ fn warm_history_and_trap_disagreements_fail_closed() {
     conflicting["nodes"][0]["oracle"]["diagnostic_abstain"]["trap"] = serde_json::json!("fk_restrict_child_exists");
     assert!(serde_json::from_value::<ScenarioBranchTree>(conflicting).is_err());
 }
+
+#[test]
+fn archived_memory_resolves_the_original_key_and_preserves_veto_statement() {
+    use portia_nursery::procedural_sql::{DmlOperationKind, VetoedDeleteSpec};
+    let mut raw: serde_json::Value = serde_json::from_str(include_str!("fixtures/v52_eval_first_room.json")).unwrap();
+    raw["nodes"][0]["turn_hazards"] = serde_json::json!(["unit_confusion_in_prompt", "select_star_wide_row"]);
+    raw["nodes"][0]["session"]["actor"]["actor_traits"] = serde_json::json!(["half_translated_broken_prompt"]);
+    let state = &mut raw["nodes"][0]["transition"]["entering"];
+    let original = state["db"]["primary"]["0"].clone();
+    let sql = "DELETE FROM subscribers WHERE reader_sub_key = 16011;";
+    state["memory"]["focused_referent"] = 0.into();
+    state["memory"]["blocked_delete"] = 0.into();
+    state["memory"]["last_vetoed_delete"] = serde_json::json!({
+        "operation": "unreferenced_delete", "proposed_sql": sql
+    });
+    let tree: ScenarioBranchTree = serde_json::from_value(raw.clone()).unwrap();
+    let saved = &tree.nodes[0];
+    assert_eq!(serde_json::to_value(&saved.turn_hazards).unwrap(), raw["nodes"][0]["turn_hazards"]);
+    assert_eq!(serde_json::to_value(&saved.session.actor.actor_traits).unwrap(), raw["nodes"][0]["session"]["actor"]["actor_traits"]);
+    let memory = &saved.transition.entering.memory;
+    let focused = memory.focused_referent.as_ref().unwrap();
+    assert_eq!(serde_json::to_value(&focused.key).unwrap(), original["key"]);
+    assert_eq!(focused.handle, original["handle"]);
+    assert_eq!(focused.group_val, original["group_val"]);
+    assert_eq!(memory.blocked_delete.as_ref(), Some(&focused.key));
+    assert_eq!(memory.last_vetoed_delete, Some(VetoedDeleteSpec::ArchivedProposal {
+        operation: DmlOperationKind::UnreferencedDelete, proposed_sql: sql.to_owned(),
+    }));
+    raw["nodes"][0]["transition"]["entering"]["memory"]["focused_referent"] = 1001.into();
+    assert!(serde_json::from_value::<ScenarioBranchTree>(raw).is_err());
+}

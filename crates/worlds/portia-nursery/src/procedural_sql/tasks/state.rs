@@ -153,6 +153,9 @@ pub enum VetoedDeleteSpec {
     PrimaryUnreferenced { target_key: PrimaryKeyValue },
     NullDriftBatch,
     VoidedZeroLeafLedger { mid_id: i64 },
+    /// Original v5.2 veto receipt, before the proposed statement was lowered into a key.
+    #[serde(untagged)]
+    ArchivedProposal { operation: super::DmlOperationKind, proposed_sql: String },
 }
 
 /// Conversational referent and agent schema-discovery memory carried across warm KV turns.
