@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -582,14 +583,9 @@ def _fit_sibling_pair_indices(tensors, meta, n_pairs, fit_trajs, diagnostics, ex
     return keep, used
 
 
-def _sidecar_header(raw):
-    header_size = int.from_bytes(raw[:8], "little")
-    return Field(parse_json(raw[8:8 + header_size], "safetensors header")).obj()
-
-
-def _load_capture_tensors(raw: bytes) -> Dict[str, torch.Tensor]:
-    return {key: torch.from_numpy(_pkg.np.asarray(arr, dtype=None if key in _PAIR_ID_KEYS else _pkg.np.float32))
-            for key, arr in _pkg.safetensors_load_bytes(raw).items()}
+def _digest_tensor_header(digest, name, shape, dtype):
+    for field in (name, str(tuple(shape)), str(dtype)):
+        digest.update(field.encode() + b"\x00")
 
 
 def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
@@ -597,9 +593,7 @@ def _compute_tensors_content_sha256(tensors: Dict[str, torch.Tensor]) -> str:
     h = _pkg.hashlib.sha256()
     for k in sorted(tensors.keys()):
         t = tensors[k].detach().cpu().contiguous()
-        h.update(k.encode("utf-8") + b"\x00")
-        h.update(str(tuple(t.shape)).encode("utf-8") + b"\x00")
-        h.update(str(t.dtype).encode() + b"\x00")
+        _digest_tensor_header(h, k, t.shape, t.dtype)
         h.update(t.numpy())
     return h.hexdigest()
 
@@ -612,6 +606,57 @@ def _is_valid_sha256_hex(val: Any) -> bool:
 
 def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
     """Load capture metadata + `.safetensors` sidecar (`R2-23` fail-closed on declared sidecar + raw SHA-256 witness)."""
+    return _read_capture_bundle(capture_json_path, keep_tensors=True)
+
+
+def _read_sidecar(path, expected_sha, keep_tensors):
+    """Bind both digests to one open file. Returned tensors own their storage."""
+    tensors = {}
+    logical_hash = _pkg.hashlib.sha256()
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        raw_hash = _pkg.hashlib.file_digest(source, "sha256").hexdigest()
+        if expected_sha and str(expected_sha).strip().lower() != raw_hash:
+            raise ValueError(f"Sidecar SHA-256 mismatch for {path}: expected {expected_sha}, got {raw_hash}")
+        source.seek(0)
+        header_bytes = int.from_bytes(source.read(8), "little")
+        if header_bytes > min(before.st_size - 8, 100_000_000):
+            raise ValueError(f"Invalid safetensors header length for {path}")
+        header = Field(parse_json(source.read(header_bytes), "safetensors header")).obj()
+
+        # A concurrent path replacement must never put a different inode under the tensor decoder.
+        fd_path = Path("/dev/fd") / str(source.fileno())
+        if fd_path.exists():
+            with _pkg.safe_open(fd_path, framework="pt", device="cpu") as archive:
+                for key in sorted(archive.keys()):
+                    mapped = archive.get_tensor(key)
+                    dtype = mapped.dtype if key in _PAIR_ID_KEYS else torch.float32
+                    _digest_tensor_header(logical_hash, key, mapped.shape, dtype)
+                    if keep_tensors or key in _PAIR_ID_KEYS:
+                        owned = mapped.to(dtype=dtype, copy=True)
+                        logical_hash.update(owned.numpy())
+                        tensors[key] = owned
+                    else:
+                        # Rechecking a preloaded bundle needs the digest, not a second copy of every layer.
+                        for block in mapped.reshape(-1).split(1 << 20):
+                            logical_hash.update(block.to(dtype=dtype).numpy())
+        else:
+            # Platforms without fd paths still decode exactly the bytes from the original handle.
+            source.seek(0)
+            for key, arr in sorted(_pkg.safetensors_load_bytes(source.read()).items()):
+                dtype = None if key in _PAIR_ID_KEYS else _pkg.np.float32
+                tensor = torch.from_numpy(_pkg.np.asarray(arr, dtype=dtype))
+                _digest_tensor_header(logical_hash, key, tensor.shape, tensor.dtype)
+                logical_hash.update(tensor.numpy())
+                if keep_tensors or key in _PAIR_ID_KEYS:
+                    tensors[key] = tensor
+        after = os.fstat(source.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError(f"Sidecar changed while reading {path}")
+    return tensors, header.get("__metadata__"), raw_hash, logical_hash.hexdigest()
+
+
+def _read_capture_bundle(capture_json_path, *, keep_tensors):
     cpath = _pkg.Path(capture_json_path)
     raw_capture = cpath.read_bytes()
     meta = Field(parse_json(raw_capture, cpath), f"{cpath}: $").obj()
@@ -636,21 +681,13 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
 
     tensors: Dict[str, torch.Tensor] = {}
     if st_path is not None:
-        raw_st_bytes = st_path.read_bytes()
-        opened_sha256 = _pkg.hashlib.sha256(raw_st_bytes).hexdigest()
-        if expected_sha and str(expected_sha).strip().lower() != opened_sha256.lower():
-            raise ValueError(
-                f"Sidecar SHA-256 mismatch for {st_path}: expected {expected_sha}, got {opened_sha256}"
-            )
-        header = _sidecar_header(raw_st_bytes)
-        tensors = _load_capture_tensors(raw_st_bytes)
-        del raw_st_bytes
-        ids = _pair_world_ids(meta, tensors, header.get("__metadata__"))
+        tensors, header_metadata, opened_sha256, tensor_digest = _read_sidecar(st_path, expected_sha, keep_tensors)
+        ids = _pair_world_ids(meta, tensors, header_metadata)
         if ids is not None:
             meta["pair_trajectory_ids"] = ids
         meta["_opened_sidecar_bytes_sha256"] = opened_sha256
         meta["_opened_sidecar_path"] = str(st_path.resolve())
-        meta["_opened_tensors_content_sha256"] = _pkg._compute_tensors_content_sha256(tensors)
+        meta["_opened_tensors_content_sha256"] = tensor_digest
     else:
         for key in ("_opened_sidecar_bytes_sha256", "_opened_sidecar_path", "_opened_tensors_content_sha256"):
             meta.pop(key, None)
@@ -675,8 +712,7 @@ def _verify_preloaded_bundle_provenance(
         )
     opened_sha = str(raw_opened_sha).strip().lower()
 
-    disk_meta, disk_tensors = load_capture_bundle(cpath)
-    del disk_tensors
+    disk_meta, _ = _read_capture_bundle(cpath, keep_tensors=False)
     if disk_meta.get("_opened_sidecar_bytes_sha256") != opened_sha:
         raise ValueError("preloaded_bundle sidecar SHA-256 mismatch with the current capture")
     opened_path = Path(disk_meta["_opened_sidecar_path"])

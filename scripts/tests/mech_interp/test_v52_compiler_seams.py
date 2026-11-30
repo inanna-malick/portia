@@ -482,6 +482,34 @@ class CompilerSeams(unittest.TestCase):
             _, count = fit_sibling_pair_g_pair_whitener(tensors, 22, 2, fit_trajs={ids[0]}, meta=meta)
             self.assertEqual(count, 1)
 
+    def test_large_sidecar_verify_replays_logical_digest_without_bulk_byte_load(self):
+        from mech_interp.fisher_compiler import _compute_tensors_content_sha256
+        from mech_interp.fisher_compiler.capture import _read_capture_bundle
+        if not Path("/dev/fd").is_dir():
+            self.skipTest("fd-addressable safetensors mapping is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.json"
+            sidecar = capture.with_suffix(".safetensors")
+            capture.write_text(json.dumps({"activations_safetensors": sidecar.name}))
+            values = torch.arange(1_048_579, dtype=torch.float64) / 17
+            ids = torch.tensor([2**24 + 1], dtype=torch.int64)
+            save_file({"acts": values, "sibling_pairs.world_ids": ids}, sidecar)
+            with patch("mech_interp.fisher_compiler.safetensors_load_bytes", side_effect=AssertionError("bulk load")):
+                meta, tensors = load_capture_bundle(capture)
+                verified, retained = _read_capture_bundle(capture, keep_tensors=False)
+            self.assertEqual(meta, verified)
+            self.assertEqual(set(retained), {"sibling_pairs.world_ids"})
+            self.assertEqual(meta["_opened_tensors_content_sha256"], _compute_tensors_content_sha256(
+                {"acts": values.float(), "sibling_pairs.world_ids": ids}))
+            torch.testing.assert_close(tensors["acts"], values.float(), rtol=0, atol=0)
+            # Independent storage survives an in-place replacement of the source values.
+            with sidecar.open("r+b") as f:
+                f.seek(-8, 2)
+                f.write(bytes(8))
+            self.assertEqual(tensors["sibling_pairs.world_ids"].item(), ids.item())
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                _verify_preloaded_bundle_provenance(capture, meta, tensors)
+
     def test_pair_ids_are_nullable_u32_across_metadata_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
