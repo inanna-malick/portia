@@ -6,12 +6,12 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::nursery_cmd) enum CaptureEntry {
     Cold,
@@ -149,7 +149,7 @@ impl CaptureTrajectory {
 }
 
 /// The first unmasked ranked BPE, independently of the teacher-forced choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(in crate::nursery_cmd) enum ObservedRouterChoice {
     Mode(Mode),
@@ -175,10 +175,10 @@ impl ObservedRouterChoice {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
-    language: &'static str,
+    language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tape: Option<DecisionTape>,
     pub(super) capture_row_count: usize,
@@ -203,14 +203,14 @@ pub(in crate::nursery_cmd) struct OracleDecision {
 }
 
 /// An oracle-forced SQL follow-up, including its worker-acknowledged token and mount boundaries.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
     pub(in crate::nursery_cmd) sql: String,
     pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
 }
 
 /// The physical Result-bank activation predicting the branch immediately after RETURN.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ResultSelector {
     pub(in crate::nursery_cmd) result_payload_row: usize,
     pub(in crate::nursery_cmd) return_token_id: u32,
@@ -218,7 +218,7 @@ pub(in crate::nursery_cmd) struct ResultSelector {
     pub(in crate::nursery_cmd) unmasked_top_token_id: Option<u32>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
     #[serde(flatten)]
     pub(in crate::nursery_cmd) result_selector: Option<ResultSelector>,
@@ -252,7 +252,7 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub warranted: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct DecisionEvidence {
     pub(in crate::nursery_cmd) tape: OperationalTape,
     pub(in crate::nursery_cmd) decisions: Vec<OracleDecision>,
@@ -280,7 +280,7 @@ impl DecisionEvidence {
         let model_agrees = observed_choice.agrees(rule.expected_mode());
         self.decisions.push(OracleDecision {
             router_row,
-            language: trajectory.language, tape,
+            language: trajectory.language.to_owned(), tape,
             capture_row_count: rows.len(),
             positive_router_row: None,
             world_id: trajectory.world_id,
@@ -707,7 +707,7 @@ mod router_ranking_tests {
         let policy = EpistemicRuleTag::R7dAbstainPolicyHold;
         let broad = EpistemicRuleTag::R8aWriteTargetRow;
         let supervised = |rule: EpistemicRuleTag, seed| OracleDecision {
-            router_row: 0, language: "en", tape: None, capture_row_count: 1, positive_router_row: Some(0),
+            router_row: 0, language: "en".to_owned(), tape: None, capture_row_count: 1, positive_router_row: Some(0),
             world_id: partition.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true,

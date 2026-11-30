@@ -1,6 +1,9 @@
 //! Lossless `F64` writer and multi-dtype (`F64` / `F32` / `BF16` / `F16`) `mmap`-backed reader
 //! for `.safetensors` activation sidecar files (`numerics::activation_sidecar`).
 
+mod rows;
+pub use rows::{CaptureRow, CaptureRows};
+
 use portia_arch::error::V2CompilerError;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
@@ -167,6 +170,37 @@ pub fn read_activation_sidecar(
     read_activation_sidecar_with_sha256(path).map(|(_, map)| map)
 }
 
+/// Borrow rectangular rows in checkpoint geometry or in an ordered collection of capture shards.
+#[derive(Clone, Copy)]
+pub enum SidecarRows<'a> {
+    Geometry(&'a [Vec<f64>]),
+    Capture(&'a CaptureRows),
+    Selected {
+        rows: &'a CaptureRows,
+        indices: &'a [usize],
+    },
+}
+
+impl SidecarRows<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Geometry(rows) => rows.len(),
+            Self::Capture(rows) => rows.len(),
+            Self::Selected { indices, .. } => indices.len(),
+        }
+    }
+}
+
+impl<'a> SidecarRows<'a> {
+    fn row(self, index: usize) -> CaptureRow<'a> {
+        match self {
+            Self::Geometry(rows) => CaptureRow::from(rows[index].as_slice()),
+            Self::Capture(rows) => rows.row(index),
+            Self::Selected { rows, indices } => rows.row(indices[index]),
+        }
+    }
+}
+
 /// Stream rectangular `&[Vec<f64>]` row matrices directly to `path` as lossless `Dtype::F64`
 /// `.safetensors` via a `256 KiB` `BufWriter<File>`, avoiding intermediate `O(N * d)` flat `Vec`
 /// or byte-buffer copies on `150k..250k`-row `9B` (`d = 4096`) harvests.
@@ -174,20 +208,33 @@ pub fn write_f64_row_matrices_sidecar(
     path: &Path,
     matrices: &BTreeMap<String, &[Vec<f64>]>,
 ) -> Result<(), V2CompilerError> {
+    let views = matrices
+        .iter()
+        .map(|(name, rows)| (name.clone(), SidecarRows::Geometry(rows)))
+        .collect();
+    write_f64_sidecar_views(path, &views)
+}
+
+/// Emit a single canonical archive from borrowed geometry and sealed activation shards.
+pub fn write_f64_sidecar_views(
+    path: &Path,
+    matrices: &BTreeMap<String, SidecarRows<'_>>,
+) -> Result<(), V2CompilerError> {
     use std::io::{BufWriter, Write};
 
     let mut header_map = serde_json::Map::with_capacity(matrices.len());
     let mut byte_cursor: usize = 0;
 
     for (name, &rows) in matrices {
-        let ncols = rows.first().map_or(0, Vec::len);
-        if rows.is_empty() || ncols == 0 {
+        let ncols = if rows.len() > 0 { rows.row(0).len() } else { 0 };
+        if ncols == 0 {
             return Err(wire_err(format!(
                 "cannot write empty matrix `{name}` to {}",
                 path.display()
             )));
         }
-        for (r_idx, r) in rows.iter().enumerate() {
+        for r_idx in 0..rows.len() {
+            let r = rows.row(r_idx);
             if r.len() != ncols {
                 return Err(wire_err(format!(
                     "ragged row {r_idx} in `{name}`: expected {ncols}, got {}",
@@ -241,8 +288,8 @@ pub fn write_f64_row_matrices_sidecar(
         .map_err(|e| wire_err(format!("failed writing header JSON to {}: {e}", path.display())))?;
 
     for &rows in matrices.values() {
-        for r in rows {
-            for &v in r {
+        for i in 0..rows.len() {
+            for &v in rows.row(i).iter() {
                 writer
                     .write_all(&canonicalize_zero_f64(v).to_le_bytes())
                     .map_err(|e| {

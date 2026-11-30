@@ -78,6 +78,7 @@ use std::time::Duration;
 /// `scripts/portia_inkling_stdio_worker.py` and implements [`WorkerTransport`].
 pub struct StdioQwenWorkerClient {
     child: Child,
+    launch_command: Option<Vec<String>>,
     stdin: ChildStdin,
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_log: Arc<Mutex<Vec<String>>>,
@@ -109,6 +110,13 @@ impl Drop for StdioQwenWorkerClient {
 mod connection;
 mod transport;
 impl StdioQwenWorkerClient {
+    /// Exact shell or argv invocation for linking a calibration checkpoint to its worker producer.
+    /// Clients built from an already-running child have no measured launch command.
+    #[must_use]
+    pub fn launch_command(&self) -> Option<&[String]> {
+        self.launch_command.as_deref()
+    }
+
     /// OS process ID of the live child worker subprocess.
     #[must_use]
     pub fn worker_pid(&self) -> u32 {
@@ -209,6 +217,7 @@ impl StdioQwenWorkerClient {
         let (rpc_timeout, rpc_timeout_explicit) = default_worker_rpc_timeout_with_flag();
         Ok(Self {
             child,
+            launch_command: None,
             stdin,
             stdout_rx: spawn_stdout_line_reader(stdout),
             stderr_log: spawn_stderr_drain(stderr),
@@ -258,6 +267,7 @@ impl StdioQwenWorkerClient {
         )?;
         client.own_process_group = cfg!(unix);
         client.is_remote = is_remote_worker_target(Some(cmd_line), None);
+        client.launch_command = Some(vec!["sh".into(), "-c".into(), cmd_line.into()]);
         Ok(client)
     }
 
@@ -297,6 +307,7 @@ impl StdioQwenWorkerClient {
             })?;
         let mut client =
             Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)?;
+        client.launch_command = Some(std::iter::once(resolved_program).chain(args.iter().cloned()).collect());
         client.own_process_group = cfg!(unix);
         Ok(client)
     }

@@ -16,18 +16,30 @@ use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
     StdioQwenWorkerClient,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Per-tree recording state. Four matrix files are authenticated and attached by the
+/// checkpoint store. Everything else required to rebase and finalize the tree lives here.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
+#[serde(deny_unknown_fields)]
 pub(super) struct HarvesterShard {
     evidence: super::harvester::evidence::DecisionEvidence,
     turn_counter: usize,
     trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
-    aux_pre_rows: Vec<Vec<f64>>,
-    aux_res_rows: Vec<Vec<f64>>,
-    pre_rows: Vec<Vec<f64>>,
-    res_rows: Vec<Vec<f64>>,
+    #[serde(skip)]
+    pub(super) aux_pre_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) aux_res_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) pre_rows: portia_compiler::CaptureRows,
+    #[serde(skip)]
+    pub(super) res_rows: portia_compiler::CaptureRows,
     row_trajectory_ids: Vec<u32>,
     row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
@@ -35,13 +47,76 @@ pub(super) struct HarvesterShard {
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     plan_probe_post_catalog_pos: Vec<usize>,
     plan_probe_post_catalog_neg: Vec<usize>,
-    payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
+    #[serde(serialize_with = "serialize_payload_groups", deserialize_with = "deserialize_payload_groups")]
+    payload_groups: PayloadGroups,
     payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     row_banks: Vec<WireBankKey>,
     row_token_ids: Vec<u32>,
     empty_result_pos2_indices: Vec<usize>,
     nonempty_result_pos2_indices: Vec<usize>,
     router_background_rows: Vec<usize>,
+}
+
+type PayloadGroups = BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>;
+
+fn serialize_payload_groups<S: serde::Serializer>(
+    groups: &PayloadGroups,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(groups.iter())
+}
+
+fn deserialize_payload_groups<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<PayloadGroups, D::Error> {
+    let entries = Vec::deserialize(deserializer)?;
+    let mut groups = PayloadGroups::new();
+    for (key, rows) in entries {
+        if groups.insert(key, rows).is_some() {
+            return Err(serde::de::Error::custom("duplicate payload group in capture shard"));
+        }
+    }
+    Ok(groups)
+}
+
+impl HarvesterShard {
+    pub(super) fn write_metadata(&self, dir: &Path) -> Result<()> {
+        let path = dir.join("metadata.json");
+        let mut output = BufWriter::new(File::create_new(&path)
+            .with_context(|| format!("creating shard metadata {}", path.display()))?);
+        serde_json::to_writer(&mut output, self)
+            .with_context(|| format!("serializing shard metadata {}", path.display()))?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        Ok(())
+    }
+
+    /// The recovery store verifies the committed file digests and attaches the matrix
+    /// files before canonical merge. A restored completed tree never resumes recording.
+    pub(super) fn read_metadata(dir: &Path) -> Result<Self> {
+        let path = dir.join("metadata.json");
+        let input = File::open(&path)
+            .with_context(|| format!("opening shard metadata {}", path.display()))?;
+        serde_json::from_reader(BufReader::new(input))
+            .with_context(|| format!("decoding shard metadata {}", path.display()))
+    }
+}
+
+#[test]
+fn roundtrip_preserves_compound_groups_and_excludes_matrix_bytes() -> Result<()> {
+    let mut shard = HarvesterShard::default();
+    shard.pre_rows.push(vec![0.5, -0.0]);
+    shard.row_token_ids.push(37);
+    shard.payload_groups.insert((Mode::Read, CaptureBoundary::CloseTag { subtoken_index: 2 }, 37), vec![(0, 4)]);
+    let dir = tempfile::tempdir()?;
+    shard.write_metadata(dir.path())?;
+    let restored = HarvesterShard::read_metadata(dir.path())?;
+    assert!(restored.pre_rows.is_empty());
+    assert_eq!(restored.row_token_ids, shard.row_token_ids);
+    assert_eq!(restored.payload_groups, shard.payload_groups);
+    assert_eq!(serde_json::to_vec(&restored)?, serde_json::to_vec(&shard)?);
+    assert!(shard.write_metadata(dir.path()).is_err());
+    Ok(())
 }
 
 pub(super) fn execute_work_unit_into_shard(
@@ -100,10 +175,10 @@ pub(super) fn merge_shards_in_canonical_order(
         for (variant, count) in shard.trajectory_counts {
             *target.trajectory_counts.entry(variant).or_default() += count;
         }
-        target.aux_pre_rows.extend(shard.aux_pre_rows);
-        target.aux_res_rows.extend(shard.aux_res_rows);
-        target.pre_rows.extend(shard.pre_rows);
-        target.res_rows.extend(shard.res_rows);
+        target.aux_pre_rows.append(shard.aux_pre_rows);
+        target.aux_res_rows.append(shard.aux_res_rows);
+        target.pre_rows.append(shard.pre_rows);
+        target.res_rows.append(shard.res_rows);
         target.row_trajectory_ids.extend(shard.row_trajectory_ids);
         target
             .row_trajectory_variants
@@ -206,10 +281,10 @@ where
     }
 
     let cfg_snapshot = config.clone();
-    let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
-        units.iter().cloned().enumerate().collect();
+    let capture_units = units.clone();
 
-    let (setup, ordered_shards, mut replay_worker) = run_on_lab_runtime(async move {
+    let output = output_path.to_path_buf();
+    let (setup, ordered_shards, mut replay_worker, checkpoints) = run_on_lab_runtime(async move {
         let mut workers = prewarm_workers(worker_count, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
@@ -217,6 +292,11 @@ where
             workers.iter_mut().map(|(_, worker)| worker),
             &cfg_snapshot,
         )?;
+        let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
+            &output, &setup, &cfg_snapshot, &capture_units,
+            workers.iter().map(|(_, worker)| worker))?);
+        let worker_checkpoints = Arc::clone(&checkpoints);
+        let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
         let (aux_l, layer, hidden_dim, max_plan) = (
             setup.aux_layer,
             setup.resolved_layer,
@@ -226,7 +306,7 @@ where
 
         let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan)
+                worker_checkpoints.run(idx, || execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
@@ -234,7 +314,7 @@ where
         // A requested joint replay uses one original worker. Release every other slot.
         let replay_worker = cfg_snapshot.shrink_failures.then(|| returned.pop()).flatten().map(|(_, worker)| worker);
         drop(returned);
-        Ok((setup, shards, replay_worker))
+        Ok((setup, shards, replay_worker, checkpoints))
     })?;
 
     let mut combined = OnPolicyOracleHarvester::new_merge_sink(
@@ -246,15 +326,17 @@ where
     .with_wire_style(setup.wire_style);
     combined.worker = replay_worker.as_mut();
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
-    super::finalize_oracle_capture_harvest(
+    let result = super::finalize_oracle_capture_harvest(
         combined,
         &setup,
         config,
         &units,
         train_episodes_harvested,
         branch_nodes_harvested,
-        output_path,
-    )
+        &checkpoints,
+    )?;
+    checkpoints.finish()?;
+    Ok(result)
 }
 
 pub fn run_oracle_capture_harvest_configured(

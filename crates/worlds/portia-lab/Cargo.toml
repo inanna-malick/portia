@@ -21,9 +21,11 @@ portia-sql = { workspace = true, features = ["default"] }
 portia-wsm.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
+safetensors-surgeon.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
+shlex.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -267,6 +267,7 @@ fn write_worker_command(
 }
 
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
+from pathlib import Path
 
 ROUTE_MAP, payloads, header_pieces, tokenizer_path = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
@@ -370,6 +371,12 @@ def payload_layer_state(idx):
     pre[74], res[75] = 2.0, 8.0
     return {"pre_mlp": pre, "residual": res}
 
+fixture_dir = Path(sys.argv[1]).parent
+router_log = fixture_dir / "router-prefixes.log"
+record_routers = router_log.is_file()
+stop_file = fixture_dir / "stop-after-tree"
+stop_parts = Path(stop_file.read_text()) if stop_file.is_file() else None
+
 kv_slots = {"default": b""}
 active_slot = "default"
 cur_mode, cur_write_dim, router_bg_step, plan_step = "READ", 76, 0, 0
@@ -427,11 +434,17 @@ for raw_line in sys.stdin:
         if cap_layers:
             lk = str(cap_layers[0])
             if session_text.endswith(OPEN_CURSOR):
+                digest = hashlib.sha256(kv_slots[active_slot]).digest()
+                if record_routers:
+                    if stop_parts and any(stop_parts.glob("run_*/tree_0000")):
+                        (fixture_dir / "interrupted-wire").write_bytes(kv_slots[active_slot])
+                        sys.exit("fixture interrupted after first committed tree")
+                    with router_log.open("a", encoding="ascii") as log:
+                        print(digest.hex(), file=log)
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
                 rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
                 if tokenizer:
                     top_ids = [18104]  # A fixed unmasked READ prediction supplies a reproducible routing mismatch.
-                digest = hashlib.sha256(session_text.encode("utf-8")).digest()
                 pre, res = [0.0] * D, [0.0] * D
                 for idx in rule_indices:
                     pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0

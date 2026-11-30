@@ -16,6 +16,7 @@ pub(in crate::nursery_cmd) use self::harvester::{
     execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
 };
 
+mod checkpoint;
 #[cfg(test)]
 mod contract_tests;
 pub(in crate::nursery_cmd) mod isobar_bridge;
@@ -40,7 +41,7 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_compiler::model_identity::{normalize_model_identifier, parse_recorded_model_family, RuntimeProvenance};
 use portia_compiler::{
-    find_latest_hf_snapshot, write_f64_row_matrices_sidecar, CheckpointGeometryOptions,
+    find_latest_hf_snapshot, write_f64_sidecar_views, CheckpointGeometryOptions, SidecarRows,
     Qwen35CheckpointConfig,
 };
 use portia_core::{Mode, ModelFamily};
@@ -212,16 +213,17 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     branch_nodes_harvested: usize,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
+    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [&*worker])?;
     let mut shards = Vec::with_capacity(units.len());
-    for unit in units {
-        shards.push(execute_work_unit_into_shard(
+    for (index, unit) in units.iter().enumerate() {
+        shards.push(checkpoints.run(index, || execute_work_unit_into_shard(
             worker,
             unit,
             setup.aux_layer,
             setup.resolved_layer,
             setup.expected_hidden_dim,
             config.max_plan_tokens,
-        )?);
+        ))?);
     }
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
         worker,
@@ -232,15 +234,17 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     )
     .with_wire_style(setup.wire_style);
     merge_shards_in_canonical_order(&mut harvester, shards);
-    finalize_oracle_capture_harvest(
+    let result = finalize_oracle_capture_harvest(
         harvester,
         setup,
         config,
         units,
         train_episodes_harvested,
         branch_nodes_harvested,
-        output_path,
-    )
+        &checkpoints,
+    )?;
+    checkpoints.finish()?;
+    Ok(result)
 }
 
 #[derive(serde::Serialize)]
@@ -305,15 +309,16 @@ fn capture_scope(
     scope
 }
 
-pub(super) fn finalize_oracle_capture_harvest(
+fn finalize_oracle_capture_harvest(
     mut harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
     units: &[procedural::ProceduralHarvestWorkUnit],
     train_episodes_harvested: usize,
     branch_nodes_harvested: usize,
-    output_path: &Path,
+    checkpoints: &checkpoint::Checkpoints,
 ) -> Result<OracleCaptureHarvestReceipt> {
+    let output_path = &checkpoints.output;
     let total_rows = harvester.pre_rows.len();
     anyhow::ensure!(
         harvester.row_token_ids.len() == total_rows,
@@ -343,7 +348,7 @@ pub(super) fn finalize_oracle_capture_harvest(
             setup.checkpoint_dir
         )
     })?;
-    let mut geom_matrices = weight_geometry.take_safetensors_matrices();
+    let geom_matrices = weight_geometry.take_safetensors_matrices();
     for decision in &mut harvester.evidence.decisions {
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
@@ -359,52 +364,52 @@ pub(super) fn finalize_oracle_capture_harvest(
         )?;
     }
     let verified_observation_pairs = sibling_pairs.records.len();
-    // Each lane contributes one observed pre-MLP vector at its post-observation
-    // routing cursor. Never create pair tensors for unverified or unmatched arms.
-    if verified_observation_pairs > 0 {
-        for (layer, rows) in std::iter::once((setup.resolved_layer, &harvester.pre_rows)).chain(
-            setup.aux_layer.filter(|_| harvester.aux_pre_rows.len() == total_rows)
-                .map(|layer| (layer, &harvester.aux_pre_rows)),
-        ) {
-            for (arm, tag) in ["pos", "neg"].into_iter().enumerate() {
-                let lanes = sibling_pairs.router_rows.iter().map(|indices| rows[indices[arm]].clone()).collect();
-                geom_matrices.insert(format!("sibling_pairs.post_{tag}_mean.{layer}"), lanes);
-            }
-        }
-    }
     let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
-    let sidecar_file_name = activation_sidecar_name(output_path)?;
-    let sidecar_path = output_path.with_file_name(&sidecar_file_name);
-    let mut sidecar_tensors: BTreeMap<String, &[Vec<f64>]> = BTreeMap::from([
+    let sidecar_path = checkpoints.pending_sidecar();
+    let mut sidecar_tensors: BTreeMap<String, SidecarRows<'_>> = BTreeMap::from([
         (
             format!("activations.{}", setup.resolved_layer),
-            harvester.pre_rows.as_slice(),
+            SidecarRows::Capture(&harvester.pre_rows),
         ),
         (
             format!("residuals.{}", setup.resolved_layer),
-            harvester.res_rows.as_slice(),
+            SidecarRows::Capture(&harvester.res_rows),
         ),
     ]);
     if let Some(aux_l) = setup.aux_layer {
         if !harvester.aux_pre_rows.is_empty() && harvester.aux_pre_rows.len() == total_rows {
             sidecar_tensors.insert(
                 format!("activations.{aux_l}"),
-                harvester.aux_pre_rows.as_slice(),
+                SidecarRows::Capture(&harvester.aux_pre_rows),
             );
             sidecar_tensors.insert(
                 format!("residuals.{aux_l}"),
-                harvester.aux_res_rows.as_slice(),
+                SidecarRows::Capture(&harvester.aux_res_rows),
             );
         }
     }
-    for (key, mat) in &geom_matrices {
-        sidecar_tensors.insert(key.clone(), mat.as_slice());
+    // Reuse the measured pre-MLP row for each verified arm, keeping only row indices
+    // while streaming optional pair tensors across both layers into the same archive.
+    let pair_indices = [0, 1].map(|arm| sibling_pairs.router_rows.iter().map(|pair| pair[arm]).collect::<Vec<_>>());
+    if verified_observation_pairs > 0 {
+        for (layer, rows) in std::iter::once((setup.resolved_layer, &harvester.pre_rows)).chain(
+            setup.aux_layer.filter(|_| harvester.aux_pre_rows.len() == total_rows)
+                .map(|layer| (layer, &harvester.aux_pre_rows)),
+        ) {
+            for (indices, tag) in pair_indices.iter().zip(["pos", "neg"]) {
+                sidecar_tensors.insert(format!("sibling_pairs.post_{tag}_mean.{layer}"), SidecarRows::Selected { rows, indices });
+            }
+        }
     }
-    write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_tensors)
+    for (key, mat) in &geom_matrices {
+        sidecar_tensors.insert(key.clone(), SidecarRows::Geometry(mat.as_slice()));
+    }
+    write_f64_sidecar_views(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
+    let sidecar_file_name = checkpoints.sidecar_name()?;
     let lowered_circuit_plan =
         portia_sql::recipes::elaborate_sql_scale_circuit_plan_with_wire_style(
             Some(&setup.model_family),
@@ -427,7 +432,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         compile_input: CompileCartridgeInputSpec {
             capture_scope: Some(scope),
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
-            activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
+            activations_safetensors: Some(PathBuf::from(&sidecar_file_name)),
             obligations: Some(assembled.obligations),
             required_payload_modes: Mode::ALL
                 .into_iter()
@@ -455,17 +460,8 @@ pub(super) fn finalize_oracle_capture_harvest(
         nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
     };
 
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create parent directory {parent:?}"))?;
-    }
-    let out_file = std::fs::File::create(output_path)
-        .with_context(|| format!("failed creating oracle capture bundle {output_path:?}"))?;
-    let mut writer = std::io::BufWriter::new(out_file);
-    serde_json::to_writer(&mut writer, &bundle_json)
-        .context("failed to stream CompileCartridgeInputSpec JSON")?;
-    std::io::Write::flush(&mut writer)
-        .with_context(|| format!("failed flushing oracle capture bundle to {output_path:?}"))?;
+    checkpoints.publish(&sidecar_file_name, &bundle_json)
+        .with_context(|| format!("publishing oracle capture bundle {}", output_path.display()))?;
 
     Ok(OracleCaptureHarvestReceipt {
         trajectory_counts: harvester.trajectory_counts,

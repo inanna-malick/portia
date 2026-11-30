@@ -6,13 +6,13 @@ use portia_sql::{
     bound_sql::{parse_normalized_probe_command_typed_for_dialect, NormalizedProbeCommand},
     session::{
         parse_sql_tool_response_wire, DriverObservation, LiveSqlSessionDriver,
-        ParsedSqlToolResponse,
+        ObservationOperation, ParsedSqlToolResponse,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ToolKind {
     Catalog,
@@ -24,13 +24,13 @@ enum ToolKind {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ToolOutcome {
     kind: ToolKind,
     rows_affected: usize,
     visible_rows: usize,
     complete: bool,
-    operation: Option<&'static str>,
+    operation: Option<ObservationOperation>,
     read_completeness: Option<ReadCompleteness>,
     pub(super) wire_sha256: String,
 }
@@ -89,7 +89,7 @@ impl ToolOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ToolReceipt {
     #[serde(flatten)]
     pub(super) outcome: ToolOutcome,
@@ -174,7 +174,7 @@ impl ToolReceipt {
                 rows_affected: obs.rows_affected,
                 visible_rows,
                 complete,
-                operation: obs.operation.map(|op| op.as_str()),
+                operation: obs.operation,
                 read_completeness: obs.read_completeness,
                 wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
             },
