@@ -23,6 +23,7 @@ mod trace;
 mod cluster_evidence;
 mod verdict;
 pub use grading::evaluate_node_submission;
+pub use grading::ask::{assess_causal_ask, CausalAskAssessment};
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
 pub use cluster_evidence::CandidateCluster;

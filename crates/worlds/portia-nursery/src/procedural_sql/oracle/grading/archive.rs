@@ -169,7 +169,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         Ok(())
     }
 
-    fn decode_verified_turn_read(
+    pub(super) fn decode_verified_turn_read(
         db: &SqlxMultiDbBackend,
         turn: &'a EvidenceTurn,
         earlier: &[SessionReadReceipt<'a>],

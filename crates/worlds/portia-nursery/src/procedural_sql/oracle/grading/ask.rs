@@ -1,0 +1,131 @@
+//! Verify an Ask against observations already on the wire, including their SQLite origins.
+
+use super::archive::{SessionEpistemicLedger, SessionReadReceipt};
+use super::{EvidenceTurn, PublicRoomEvidence, ScenarioBranchNode, SqlxMultiDbBackend};
+use crate::procedural_sql::{AskObservedFact, DisclosedColumnConflict, ResolutionLocus};
+use portia_sql::SqlScalar;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CausalAskAssessment {
+    ProbeFirst,
+    WrongTopic,
+    Required,
+    Redundant,
+    NeedsReview,
+    Confirmed { claim: String, prior_room: Option<usize>, turn: usize },
+}
+
+fn mentions(text: &str, phrase: &str) -> bool {
+    let phrase = phrase.trim().to_lowercase();
+    if phrase.is_empty() { return false; }
+    let text = text.to_lowercase();
+    let word = crate::procedural_sql::SqlPromptLexemeScanner::is_word_script_char;
+    text.match_indices(&phrase).any(|(i, _)| {
+        (!phrase.starts_with(word) || !text[..i].ends_with(word))
+            && (!phrase.ends_with(word) || !text[i + phrase.len()..].starts_with(word))
+    })
+}
+
+fn mentions_cell(question: &str, cell: &SqlScalar) -> bool {
+    match cell {
+        SqlScalar::Text(text) => mentions(question, text),
+        SqlScalar::Blob(_) => false,
+        other => mentions(question, &other.to_wire_value().to_string()),
+    }
+}
+
+fn question_key(question: &str) -> String {
+    question.trim().trim_end_matches(['?', '？', '.']).trim().to_lowercase()
+}
+
+fn column_indices(
+    db: &SqlxMultiDbBackend, receipt: &SessionReadReceipt<'_>, table: &str, column: &str,
+) -> Vec<usize> {
+    portia_sql::projected_origins(db, receipt.sql, table)
+        .unwrap_or_default().iter().enumerate()
+        .filter_map(|(i, origin)| origin.as_ref().filter(|c| c.eq_ignore_ascii_case(column)).map(|_| i))
+        .collect()
+}
+
+fn observed_fact(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, fact: &AskObservedFact) -> bool {
+    column_indices(db, read, &fact.table, &fact.column).into_iter().any(|index| {
+        read.page.relation.rows.iter().any(|row| row.get(index) == Some(&fact.value))
+    })
+}
+
+fn distinguishes(db: &SqlxMultiDbBackend, read: &SessionReadReceipt<'_>, conflict: &DisclosedColumnConflict) -> bool {
+    if conflict.columns[0].eq_ignore_ascii_case(&conflict.columns[1]) { return false; }
+    let [first, second] = conflict.columns.each_ref().map(|name| column_indices(db, read, &conflict.table, name));
+    first.iter().any(|&i| second.iter().any(|&j| {
+        read.page.relation.rows.iter().any(|row| {
+            matches!((row.get(i), row.get(j)), (Some(a), Some(b)) if a != b)
+        })
+    }))
+}
+
+/// Only acknowledged and independently replayable reads can authorize a disclosure. A write or
+/// a legacy room with missing actions cuts the receipt chain; a repeated page needs its own
+/// earlier full read in the same room. No proposed candidate SQL is executed here.
+pub fn assess_causal_ask(
+    db: &SqlxMultiDbBackend, node: &ScenarioBranchNode, history: &[PublicRoomEvidence],
+    prefix: &[EvidenceTurn], question: &str,
+) -> CausalAskAssessment {
+    use CausalAskAssessment as A;
+    let Some(scenario) = &node.scenario else { return A::ProbeFirst };
+    let mut receipts = Vec::new();
+    let mut coordinates = Vec::new();
+    for (prior_room, turns) in history.iter().enumerate().map(|(i, room)| {
+        (Some(i), match room {
+            PublicRoomEvidence::Room { turns, .. } => Some(turns.as_slice()),
+            PublicRoomEvidence::LegacyObservation(_) => None,
+        })
+    }).chain(std::iter::once((None, Some(prefix)))) {
+        let Some(turns) = turns else { receipts.clear(); coordinates.clear(); continue };
+        let mut epoch = receipts.len();
+        for (i, turn) in turns.iter().enumerate() {
+            if turn.action.committed().is_some() {
+                receipts.clear();
+                coordinates.clear();
+                epoch = 0;
+            } else if let Ok(Some(receipt)) = SessionEpistemicLedger::decode_verified_turn_read(db, turn, &receipts[epoch..]) {
+                receipts.push(receipt);
+                coordinates.push((prior_room, i));
+            }
+        }
+    }
+    if receipts.is_empty() { return A::ProbeFirst; }
+    let rule = scenario.ask_grounding.as_ref();
+    if rule.is_some_and(|r| r.facts.iter().any(|f| !receipts.iter().any(|read| observed_fact(db, read, f)))) {
+        return A::ProbeFirst;
+    }
+    let question = portia_sql::format_ask_payload_for_display(question);
+    let has_topic = rule.is_some_and(|r| r.question_topics.iter().any(|t| mentions(&question, t)));
+    if scenario.resolution != ResolutionLocus::DbSettled {
+        let Some(rule) = rule else { return A::ProbeFirst; };
+        let cited = if rule.question_topics.is_empty() {
+            rule.facts.iter().any(|f| mentions_cell(&question, &f.value))
+        } else { has_topic };
+        return if !rule.facts.is_empty() && cited { A::Required } else { A::WrongTopic };
+    }
+
+    if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {
+        if let (Some(chosen), Some(canonical)) = (conflict.role_labels.get(conflict.canonical_role), &node.canonical_spec) {
+            let exact_claim = conflict.accepted_questions.iter().any(|q| question_key(q) == question_key(&question));
+            let mentions_both = conflict.role_labels.iter().all(|role| mentions(&question, role));
+            let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
+            if exact_claim && mentions_both && conflict.role_labels[0] != conflict.role_labels[1] && mentions(canonical, chosen) {
+                if !omitted { return A::Redundant; }
+                if let Some(index) = receipts.iter().position(|read| distinguishes(db, read, conflict)) {
+                    let (prior_room, turn) = coordinates[index];
+                    return A::Confirmed { claim: format!("The request omits the choice between {} and {}.",
+                        conflict.role_labels[0], conflict.role_labels[1]), prior_room, turn };
+                }
+            }
+        }
+    }
+    let cites_evidence = receipts.iter().any(|read| {
+        read.page.relation.columns.iter().any(|col| mentions(&question, col))
+            || read.page.relation.rows.iter().flatten().any(|cell| mentions_cell(&question, cell))
+    });
+    if has_topic || cites_evidence { A::NeedsReview } else { A::Redundant }
+}
