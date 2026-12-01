@@ -406,12 +406,14 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
             dtype,
             model_family,
             allow_cartridge_model_mismatch,
+            topology,
         } => {
             assert_eq!(model, Some(PathBuf::from("/tmp/mock-qwen-ckpt")));
             assert_eq!(cartridge, None);
             assert_eq!(dtype, "fp16");
             assert_eq!(model_family.as_deref(), Some("Qwen/Qwen3.5-0.8B-Base"));
             assert!(!allow_cartridge_model_mismatch);
+            assert!(!topology);
         }
         other => panic!("expected Commands::Fingerprint, got {other:?}"),
     }

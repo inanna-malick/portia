@@ -239,6 +239,9 @@ pub enum Commands {
         model_family: Option<String>,
         #[arg(long, default_value_t = false)]
         allow_cartridge_model_mismatch: bool,
+        /// Emit the compiler topology witness for this checkpoint.
+        #[arg(long, requires = "model", conflicts_with = "cartridge")]
+        topology: bool,
     },
     /// Serve stateful multi-session newline-delimited `JSON-RPC 2.0` over `--stdio` or `--unix-socket <PATH>`.
     #[command(name = "rpc")]

@@ -89,12 +89,14 @@ fn main() -> Result<()> {
             dtype,
             model_family,
             allow_cartridge_model_mismatch,
+            topology,
         } => fingerprint_subcommand(
             model.as_deref(),
             cartridge.as_deref(),
             &dtype,
             model_family.as_deref(),
             allow_cartridge_model_mismatch,
+            topology,
         ),
         Commands::Rpc {
             stdio,
