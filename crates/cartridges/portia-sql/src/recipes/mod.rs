@@ -27,7 +27,7 @@ mod starter_tokens;
 use portia_sql_types::EpistemicRuleTag;
 pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecipeTokens};
 pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
-pub use export::{
+pub use export::{realize_sql_native_groups,
     check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
     sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, SqlPlanSource, SqlPlanTokenizer, SqlRecipeSnapshot,
 };
@@ -602,7 +602,7 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, SqlStanceRecipe,
+    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe,
     shared_payload_span_diode_plan,
 };
 #[cfg(test)]

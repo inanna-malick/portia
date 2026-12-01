@@ -253,7 +253,7 @@ pub fn sql_circuit_plan_from_capture_json(
     let mut plan = super::elaborate_sql_scale_circuit_plan(
         effective,
         &checkpoint.topology,
-        d_model,
+        (&checkpoint.config).into(),
         aux_layer,
         target_layer,
         None,
@@ -432,4 +432,20 @@ fn prevent_input_alias(out: &Path, input: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Realize the SQL capture's native groups at their already selected global sites.
+/// The same physical hydration and sidecar checks are used by other circuit domains.
+pub fn realize_sql_native_groups(input:&Path, prepared:&portia_compiler::cartridge_compile::gpu_fit::PreparedFit, groups:&std::collections::BTreeSet<usize>, installed:&Path)->Result<portia_compiler::cartridge_compile::category_v2::NativeRealization>{
+    use portia_compiler::cartridge_compile::category_v2::{realize_bound_native_groups,CategoryCompileOptions};
+    let source=std::fs::read_to_string(input)?;
+    let spec:CompileCartridgeInputSpec=serde_json::from_str(&source)?;
+    let raw=spec.lowered_circuit_plan.as_ref().context("missing SQL native circuit plan")?;
+    let plan=decode_recorded_plan(raw)?;
+    validate_measured_obligations(&plan,&spec,false)?;
+    let options=CategoryCompileOptions{slot_obligations:spec.slot_obligations,fit_evidence:spec.fit_evidence,checkpoint_revision:spec.checkpoint_revision,
+        model_family:spec.model_family,base_intermediate_size:spec.base_intermediate_size,widened_slots:spec.widened_slots,
+        activations_safetensors:spec.activations_safetensors,activations_safetensors_sha256:spec.activations_safetensors_sha256,
+        ..Default::default()};
+    realize_bound_native_groups(input,&source,plan.lowered(),&options,prepared,groups,installed)
 }

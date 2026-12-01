@@ -456,7 +456,7 @@ fn compile_cartridge_preserves_original_plan_capture_sha256() {
         serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
     fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 16, 8, 32);
     let checkpoint = SqlRecipeSnapshot::open(dir.path(), Some("Qwen/Qwen3.5-0.8B-Base")).unwrap();
-    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, 16, None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
+    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, (&checkpoint.config).into(), None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
     let mut wire = serde_json::to_value(plan).unwrap();
     wire["domain_spec"]["aux_layer"] = serde_json::Value::Null;
     wire["domain_spec"]["width_scale"] = serde_json::json!(1);
