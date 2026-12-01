@@ -243,6 +243,20 @@ pub(in crate::nursery_cmd) fn run_signed_wire_capture(
 #[test]
 #[ignore = "requires both complete 0.8B checkpoints and an explicit CPU release receipt directory"]
 fn release_signed_native_capture() -> Result<()> {
+    publish_signed_capture(false)
+}
+
+#[test]
+#[ignore = "runs both real 0.8B models on CPU through the three signed attendance rooms"]
+fn release_measured_signed_capture() -> Result<()> {
+    ensure!(
+        std::env::var("PORTIA_DEVICE").as_deref() == Ok("cpu"),
+        "set PORTIA_DEVICE=cpu"
+    );
+    publish_signed_capture(true)
+}
+
+fn publish_signed_capture(measured: bool) -> Result<()> {
     use super::super::{
         build_procedural_work_units, open_capture_tokenizer, prepare_harvest_geometry,
         run_oracle_capture_harvest_with_units, OracleCaptureHarvestConfig,
@@ -282,16 +296,36 @@ fn release_signed_native_capture() -> Result<()> {
         let tokenizer =
             PathBuf::from(std::env::var_os(variable).with_context(|| format!("set {variable}"))?);
         let dir = out.join(label);
-        let command = write_scripted_checkpoint_worker(&dir, &tokenizer, model, &turns)?;
-        let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
-        worker.handshake_runtime_metadata(model)?;
+        fs::create_dir_all(&dir)?;
+        ensure!(
+            !dir.join("capture.json").exists(),
+            "a signed capture is already published at {}",
+            dir.display()
+        );
+        let mut worker = if measured {
+            let snapshot = tokenizer.parent().context("missing checkpoint directory")?;
+            let options = portia_compiler::model_identity::WorkerLaunchOptions {
+                model_family: Some(model.to_owned()),
+                ..Default::default()
+            };
+            StdioQwenWorkerClient::spawn_default_with_options(
+                snapshot.to_str().context("checkpoint path must be UTF-8")?,
+                Some(Path::new("none")),
+                &options,
+            )?
+        } else {
+            let command = write_scripted_checkpoint_worker(&dir, &tokenizer, model, &turns)?;
+            let mut worker = StdioQwenWorkerClient::spawn_shell(&command)?;
+            worker.handshake_runtime_metadata(model)?;
+            worker
+        };
+        ensure!(worker.provenance.actual_model_loaded == measured);
         let cfg = OracleCaptureHarvestConfig {
             model_family: model.to_owned(),
             checkpoint_dir: tokenizer.parent().map(Path::to_owned),
             seed: bank.seed,
             channel: tree.channel,
             episodes: 1,
-            max_plan_tokens: 64,
             ..Default::default()
         };
         let (mut units, worlds, _) = build_procedural_work_units(
@@ -371,17 +405,21 @@ fn release_signed_native_capture() -> Result<()> {
                 let turn = &d["tape"]["turn"];
                 let thought = &spans[turn[0].as_u64().context("missing thought span")? as usize];
                 let router = &spans[turn[1].as_u64().context("missing router span")? as usize];
-                ensure!(thought.text.starts_with("<|im_start|>assistant\n<think>\n")
-                    && thought.text.ends_with("</think>") && thought.token_ids.last() == Some(&248069)
-                    && router.text.starts_with("\n\n[MODE:") && router.token_ids.starts_with(&[271, 58, 22098, 25]));
+                ensure!(
+                    thought.text.starts_with("<|im_start|>assistant\n<think>\n")
+                        && thought.text.ends_with("</think>")
+                        && thought.token_ids.last() == Some(&248069)
+                        && router.text.starts_with("\n\n[MODE:")
+                        && router.token_ids.starts_with(&[271, 58, 22098, 25])
+                );
             }
         }
         fs::write(
             dir.join("publication-receipt.json"),
             serde_json::to_vec_pretty(&json!({
                 "source_bank_sha256": bank_digest, "tree_id": tree.tree_id, "node_ids": units[0].node_ids,
-                "production_capture_published": true, "raw_verify_error": null, "model_choice_measured": false,
-                "capture_values": "synthetic_fixture_only", "checkpoint_geometry": "measured",
+                "production_capture_published": true, "raw_verify_error": null, "model_choice_measured": measured,
+                "capture_values": if measured { "measured" } else { "synthetic_fixture_only" }, "checkpoint_geometry": "measured",
                 "capture_json_sha256": hash_local_file_sha256(&published)?.0, "capture": receipt,
                 "effective_tokenizer_sha256": doc["effective_tokenizer_sha256"],
                 "activations_safetensors_sha256": doc["activations_safetensors_sha256"]
