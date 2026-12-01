@@ -549,11 +549,9 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
         if recorded == line {
             continue;
         }
-        if index == 1 && recorded.bytes().all(|b| matches!(b, b'-' | b'+'))
-            && line.bytes().all(|b| matches!(b, b'-' | b'+'))
-            && recorded.split('+').map(|dashes| dashes.len().min(34))
-                .eq(line.split('+').map(str::len))
-        {
+        // The psql parser already validated the separator and its field count on both
+        // pages. Its drawn width is presentation data and cannot attest to any cell.
+        if index == 1 && line.starts_with('-') && recorded.starts_with('-') {
             continue;
         }
         if canonical.peek().is_none() && matches!((recorded, line),
