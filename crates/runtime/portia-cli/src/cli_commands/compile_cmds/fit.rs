@@ -8,7 +8,7 @@ use portia_compiler::cartridge_compile::gpu_fit::{
     prepare_fit_at, publish_fit, write_json, FitSource, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
-use std::collections::{BTreeMap,BTreeSet};
+use std::collections::BTreeSet;
 use portia_compiler::lowering::StageEvidenceArchive;
 use portia_compiler::cartridge_compile::category_v2::NativeRealization;
 use std::{
@@ -103,7 +103,7 @@ fn prepare_for_stage(
                 widened_slots: raw.widened_slots(),
                 placement: None,
                 obligations: &[],
-                scoped_hosts: Default::default(),
+                scoped_gates: Default::default(),
             },
             mode,
             dir, &BTreeSet::new(), groups,replay.map(|(_,p)|p),
@@ -112,7 +112,7 @@ fn prepare_for_stage(
     if let Some(spec) = category {
         let plan = spec.plan.lowered();
         let options = &spec.options;
-        spec.validate_scoped_siblings(path)?;
+        let scoped_gates = spec.validate_scoped_siblings(path)?;
         let mut evidence=options.fit_evidence.clone();
         if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
         let native_leaves=options.slot_obligations.iter()
@@ -132,11 +132,7 @@ fn prepare_for_stage(
                     .context("missing measured intermediate width")?,
                 widened_slots: options.placement_capacity(&plan.placement)?,
                 placement: options.placement_measurements.as_ref(),
-                scoped_hosts: options
-                    .slot_obligations
-                    .iter()
-                    .map(|ob| (ob.obligation_id.as_str(), ob.layer_idx))
-                    .collect(),
+                scoped_gates,
                 obligations: &[],
             },
             mode,
@@ -167,7 +163,7 @@ fn prepare_for_stage(
                 .widened_slots
                 .context("missing physical slot capacity")?,
             placement: spec.placement_measurements.as_ref(),
-            scoped_hosts: BTreeMap::new(),
+            scoped_gates: Default::default(),
             obligations: spec.obligations.as_deref().unwrap_or(&[]),
         },
         mode,

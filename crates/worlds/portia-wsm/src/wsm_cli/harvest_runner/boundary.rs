@@ -496,6 +496,10 @@ for line in sys.stdin:
                 ("positive_residuals", &group.on_residuals), ("negative_residuals", &group.off_residuals)] {
                 mats.insert(format!("{}.{role}", mode.obligation()), rows.as_slice());
             }
+            if !group.on_block_outputs.is_empty() {
+                mats.insert(format!("{}.positive_post_mlp_residuals", mode.obligation()), group.on_block_outputs.as_slice());
+                mats.insert(format!("{}.negative_post_mlp_residuals", mode.obligation()), group.off_block_outputs.as_slice());
+            }
         }
         let sc = dir.path().join("observed.safetensors");
         write_sidecar_atomic(&sc, &mats).unwrap();
@@ -523,11 +527,31 @@ for line in sys.stdin:
         assert_eq!(seen[1].spans[0].token_ids, [101]);
         assert!(replay.rows["stochastic_rescue"].iter().all(Option::is_none));
         let capture_path = dir.path().join("harvest.json");
-        fs::write(&capture_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        let gate = &groups[&stochastic];
+        use portia_compiler::discovery::sibling_cov::GuardSideObservation;
+        let sibling_pairs = ["stochastic", "guard"].iter().enumerate().map(|(i,name)| {
+            let positive = gate.on[i].clone();
+            let negative = gate.off[i].clone();
+            SiblingPairObservation { pair_id: name.to_string(), layer_idx: Some(1), hook_point: Some(LayerHookPoint::PreMlpNormalized),
+                world_weight: 1.0, post_means: None, capture: if i == 0 {
+                    SiblingCapture::PreDecision(StrictPreDecisionPair { offset: 0, positive, negative })
+                } else {
+                    SiblingCapture::DevGuard { offset: Some(0), observations: GuardSideObservation::Both { positive, negative } }
+                }
+            }
+        }).collect();
+        let capture = CategoryV2CompileInputSpec {
+            plan: PlanInput::Nested { lowered_circuit_plan_v2: plan.clone() },
+            options: CategoryCompileOptions {
+                activations_safetensors: Some(sc.file_name().unwrap().to_str().unwrap().into()),
+                fit_evidence: evidence.clone(), sibling_pairs, slot_obligations: obligations.clone(), ..Default::default()
+            },
+        };
+        fs::write(&capture_path, serde_json::to_vec(&capture).unwrap()).unwrap();
         let source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
             plan: &plan, input: &capture_path, base_intermediate_size: 8, widened_slots: 4,
             checkpoint_revision: "fixture", evidence: &evidence, placement:None, obligations:&[],
-            scoped_hosts: obligations.iter().map(|o| (o.obligation_id.as_str(), o.layer_idx)).collect(),
+            scoped_gates: capture.validate_scoped_siblings(&capture_path).unwrap(),
         };
         let prepared = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(&source,
             portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, dir.path()).unwrap();
@@ -536,6 +560,25 @@ for line in sys.stdin:
         assert_eq!(prepared.packs.len(), 1);
         assert_eq!(prepared.packs["relevant_distractor"].fit.len(), 1);
         assert_eq!(prepared.packs["relevant_distractor"].guard.len(), 1);
+        let mut erased = evidence.clone();
+        erased.physical_histories.rows.remove("stochastic_rescue");
+        let lost = portia_compiler::cartridge_compile::gpu_fit::FitSource {
+            evidence: &erased, scoped_gates: capture.validate_scoped_siblings(&capture_path).unwrap(),
+            ..source
+        };
+        let error = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+            &lost, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, dir.path())
+            .err().expect("erased replay classification must fail");
+        assert!(format!("{error:#}").contains("missing replay classification"));
+        let mut mislabeled = evidence.clone();
+        for row in mislabeled.stages.get_mut("stochastic_rescue").unwrap() {
+            row.world_id = format!("other/{}", row.world_id);
+        }
+        let wrong = portia_compiler::cartridge_compile::gpu_fit::FitSource { evidence: &mislabeled, ..source };
+        let error = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+            &wrong, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, dir.path())
+            .err().expect("forged root must fail");
+        assert!(format!("{error:#}").contains("evidence label differs from the verified sibling cursor"));
         // The same measured root produces genuine per-family candidate leaves. Later
         // steps have physical predecessor groups and no borrowed first-step fit rows.
         for count in 2..=4 {
