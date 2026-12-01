@@ -1,5 +1,6 @@
 //! Physical lowering into the native Qwen3.5 recurrent state. The residual ports carry
 //! one-hot categorical signals. An inactive address or value has all coordinates zero.
+pub mod decimal;
 use crate::TensorVmError;
 use safetensors_surgeon::{
     OutputStrategy, Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness,
@@ -31,6 +32,11 @@ pub struct HouseholderRam {
 impl HouseholderRam {
     /// Add a single key head and its stock group of value heads. The first value
     /// head carries the registers, and all others in that group remain silent.
+    /// Equal L2 codeword norms require a calibrated, equal amplitude on each
+    /// active value input after the host layer input RMSNorm. Other positive
+    /// amplitudes scale both coordinates together and preserve the class
+    /// direction, but cannot certify an absolute stored norm. Inactive key
+    /// and query wires must be exactly zero under the supplied residual basis.
     pub fn lower(
         &self,
         geometry: &Qwen35GeometryWitness,

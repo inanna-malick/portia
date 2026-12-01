@@ -112,6 +112,7 @@ RAM_WRITE = ((0, 1, 2), (3, 4, 5))
 RAM_READ = (6, 7)
 RAM_HOLD = (8, 9)
 RAM_ANSWER = (10, 11, 12)
+RAM_WRITE_BACKGROUND = ((13, 14, 15), (16, 17, 18))
 
 
 @torch.inference_mode()
@@ -133,6 +134,14 @@ def prepare_ram(folder):
         for v, token in enumerate(row):
             embed[token].zero_()
             embed[token, a] = embed[token, 4 + v] = 1
+    # Same logical inputs, independently varied residual energy at write time.
+    for address, row in enumerate(RAM_WRITE_BACKGROUND):
+        for value, token in enumerate(row):
+            emb = embed[token]
+            emb.copy_(embed[RAM_WRITE[address][value]])
+            emb[15] = (1 + 2 * address + value) * 1.5
+    embed[RAM_HOLD[0], 15] = 0.25
+    embed[RAM_HOLD[1], 15] = 32
     for a, token in enumerate(RAM_READ):
         embed[token].zero_()
         embed[token, 2 + a] = embed[token, 15] = 1
@@ -160,8 +169,9 @@ def verify_ram(folder):
     group_start = base.config.linear_num_value_heads
     # Every class appears on both addresses. Identical reads after different
     # writes distinguish retrieved data from an instruction-specific answer.
-    for first, sibling, replacement in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
-        writes = [RAM_WRITE[0][first], RAM_WRITE[1][sibling], RAM_WRITE[0][replacement]]
+    for first, sibling, replacement, table in ((0, 1, 2, RAM_WRITE), (1, 2, 0, RAM_WRITE),
+            (2, 0, 1, RAM_WRITE), (0, 1, 2, RAM_WRITE_BACKGROUND)):
+        writes = [table[0][first], table[1][sibling], table[0][replacement]]
         def tokens(seq):
             return torch.tensor([seq])
         first_write = patched(tokens(writes[:1]), use_cache=True).cache
@@ -171,9 +181,12 @@ def verify_ram(folder):
         for address, value in enumerate((replacement, sibling)):
             expected = torch.zeros_like(stored[address])
             expected[value] = expected[3] = stored[address, value]
-            assert expected[value] > 1
+            assert expected[value] > 0.3
             torch.testing.assert_close(stored[address], expected, rtol=0, atol=1e-4)
-        torch.testing.assert_close(stored[0].norm(), stored[1].norm(), rtol=0, atol=1e-4)
+        if table == RAM_WRITE:
+            torch.testing.assert_close(stored[0].norm(), stored[1].norm(), rtol=0, atol=1e-4)
+        else:
+            assert abs(stored[0].norm().item() - stored[1].norm().item()) > 0.2
         disarmed = tokens(writes + holds)
         # Exercise both stock kernels. A single warm token takes the recurrent path.
         if first == 0:
@@ -194,8 +207,84 @@ def verify_ram(folder):
             assert output[0, -1].item() == RAM_ANSWER[value], (writes, address, value, output[0, -1])
             recoveries += 1
     assert max_drift < 1e-4 and max_leak < 1e-3, (max_drift, max_leak)
-    print(f"bf16 stock generate recoveries={recoveries}/6 max_state_drift={max_drift:g} "
+    print(f"bf16 stock generate recoveries={recoveries}/8 max_state_drift={max_drift:g} "
           f"after {len(holds)} holds, max_disarmed_logit_leak={max_leak:g}", flush=True)
+
+
+@torch.inference_mode()
+def prepare_decimal(folder):
+    import json
+    ports = json.loads((folder / "ports.json").read_text())
+    symbols = ports["symbols"]
+    config = Qwen3_5TextConfig(vocab_size=len(symbols), hidden_size=ports.get("width", 256), intermediate_size=16,
+        num_hidden_layers=ports.get("depth", 24), layer_types=(["linear_attention"]*3 + ["full_attention"])*(ports.get("depth", 24)//4),
+        num_attention_heads=1, num_key_value_heads=1, head_dim=16,
+        linear_num_key_heads=1, linear_num_value_heads=1, linear_key_head_dim=4,
+        linear_value_head_dim=32, linear_conv_kernel_dim=4, tie_word_embeddings=False, rms_norm_eps=ports["epsilon"],
+        eos_token_id=ports["stop"], pad_token_id=ports["stop"])
+    model = Qwen3_5ForCausalLM(config).eval()
+    # The synthetic base contributes a fixed stop preference. Only the four public
+    # readout directions in its unembedding can override it. The full workspace
+    # (including every arithmetic intermediate) is in the unembedding's kernel.
+    for name, tensor in model.named_parameters():
+        if name.endswith("linear_attn.norm.weight"):
+            tensor.fill_(1)
+        else:
+            tensor.zero_()
+    emb = model.get_input_embeddings().weight
+    emb[:, 18] = ports["constant"]
+    for token, symbol in enumerate(symbols):
+        if symbol is not None:
+            emb[token, symbol] = 1e-6
+    out = model.get_output_embeddings().weight
+    out[ports["stop"], 18] = 0.125/ports["constant"]
+    for digit, tid in enumerate(ports["digits"]):
+        out[tid,19] = 2*digit*1e6
+        out[tid,20] = (1-digit*digit)*1e6
+    out[ports["minus"],21] = out[ports["space"],22] = 1e6
+    model.save_pretrained(folder / "base")
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    vocab = {piece: i for i, piece in enumerate(ports["pieces"])}
+    merges = [(" ", op) for op in "+-*/=" if " "+op in vocab]
+    tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE(vocab, merges)),
+        eos_token=ports["pieces"][ports["stop"]], additional_special_tokens=["<|im_start|>", "<|im_end|>"])
+    tok.save_pretrained(folder / "base")
+
+
+@torch.inference_mode()
+def verify_decimal(folder):
+    import json
+    cases = json.loads((folder / "cases.json").read_text())
+    base = reload(folder / "base", torch.float32)
+    model = reload(folder / "alu", torch.float32)
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(folder / "alu", local_files_only=True)
+    for case in cases["valid"]:
+        prompt = tokenizer(case["text"], add_special_tokens=False, return_tensors="pt").input_ids
+        assert prompt[0].tolist() == case["prompt"]
+        out = model.generate(prompt, max_new_tokens=len(case["answer"])+1, do_sample=False)
+        got = out[0, prompt.shape[-1]:].tolist()
+        expected = case["answer"]+[model.config.eos_token_id]
+        assert got == expected, (case["text"], got, expected)
+    leak = 0.0
+    for seq in cases["disarmed"]:
+        prompt=torch.tensor([seq])
+        diff=(model(prompt).logits-base(prompt).logits).abs().max().item()
+        leak=max(leak,diff)
+    for seq in cases.get("wrong_prefixes", []):
+        prompt = torch.tensor([seq])
+        diff=(model(prompt).logits[:,-1]-base(prompt).logits[:,-1]).abs().max().item()
+        leak=max(leak,diff)
+    assert leak<1e-3, leak
+    if "carry" in cases:
+        proof=cases["carry"]
+        state=model(torch.tensor([proof["prefix"]]),use_cache=True).cache.get_recurrent_state(proof["layer"])[0,1,0]
+        assert state.argmax().item() in (proof["remainder"],9) and state[proof["remainder"]]>0.6, state
+        assert state[9]>0.6 and state[:9].sum()-state[proof["remainder"]]<1e-3, state
+        wrong=model(torch.tensor([proof["wrong"]])).logits[0,-1].argmax().item()
+        assert wrong==base.config.eos_token_id, (wrong,base.config.eos_token_id)
+    print(f"stock generate {len(cases['valid'])} integer emissions and terminal EOS match ReferenceTensorVm; disarmed leak={leak:g}", flush=True)
 
 
 if __name__ == "__main__":
@@ -211,5 +300,9 @@ if __name__ == "__main__":
         prepare_ram(Path(path))
     elif action == "verify_ram":
         verify_ram(Path(path))
+    elif action == "prepare_decimal":
+        prepare_decimal(Path(path))
+    elif action == "verify_decimal":
+        verify_decimal(Path(path))
     else:
         raise ValueError(action)
