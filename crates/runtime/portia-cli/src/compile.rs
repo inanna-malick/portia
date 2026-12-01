@@ -5,14 +5,14 @@ pub use portia_compiler::cartridge_compile::*;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant};
+use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand};
 use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, LoweredSqlCircuitPlan};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-const COMPILE_MODEL_HELP: &str = "pass a supported --model ID/alias (0.8b-base, 2b-base, 4b-base, or 9b-base), or fix the snapshot config.json";
+const COMPILE_MODEL_HELP: &str = "pass a supported dense Qwen3 or Qwen3.5 Base or post-trained family, or fix the snapshot config.json";
 
 pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
     ensure!(!raw.is_empty(), "empty --model; {COMPILE_MODEL_HELP}");
@@ -96,18 +96,11 @@ pub(crate) fn plan_for_model(
         family,
         ModelFamily::Qwen3_5 {
             scale: QwenScaleBand::B0_8 | QwenScaleBand::B2 | QwenScaleBand::B4 | QwenScaleBand::B9,
-            variant: QwenTuningVariant::Base
+            ..
         }
     );
     ensure!(
-        hybrid
-            || matches!(
-                family,
-                ModelFamily::Qwen3 {
-                    variant: QwenTuningVariant::Base,
-                    ..
-                }
-            ),
+        hybrid || family.is_qwen3(),
         "unsupported --model {id}; {COMPILE_MODEL_HELP}"
     );
     let local_dir = source
@@ -171,7 +164,7 @@ pub(crate) fn plan_for_model(
         None,
         config.resolve_router_layer(None)?,
         None,
-        portia_sql::recipes::resolve_recipe_wire_style(Some(&id)),
+        family.default_qwen_wire_style(),
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
     Ok((plan, tokenizer_path))

@@ -59,12 +59,15 @@ fn compile_standalone_sql_plans_from_catalog() {
         ("2b-base", 2048, 22),
         ("Qwen/Qwen3.5-4B-Base", 2560, 30),
         ("9b-base", 4096, 30),
+        ("Qwen/Qwen3.5-0.8B", 1024, 22),
     ] {
         run_compile(&out, &["--emit-circuit-plan", "--model", model]).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(json["domain_spec"]["d_model"], dim);
         assert_eq!(json["domain_spec"]["target_layer"], layer);
+        let framing = if model == "Qwen/Qwen3.5-0.8B" { "post_think_direct" } else { "pre_think_with_plan" };
+        assert_eq!(json["domain_spec"]["turn_framing"]["kind"], framing);
         let abstain = json["domain_spec"]["shared_induction_ledges"]
             .as_array()
             .unwrap()
@@ -96,6 +99,24 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let local = std::fs::read(&out).unwrap();
     run_compile(&out, &["--emit-circuit-plan", "--model", "4b-base"]).unwrap();
     assert_eq!(local, std::fs::read(&out).unwrap());
+}
+
+#[test]
+fn standalone_post_checkpoint_uses_the_family_turn_framing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let out = dir.path().join("plan.json");
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B", 1024, 24, 3584);
+    run_compile(&out, &["--emit-circuit-plan", "--model", path]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(json["domain_spec"]["turn_framing"]["kind"], "post_think_direct");
+    assert_eq!(json["domain_spec"]["d_model"], 1024);
+
+    let dense = serde_json::json!({"_name_or_path":"Qwen/Qwen3-0.6B","model_type":"qwen3","dtype":"bfloat16","hidden_size":32,"num_hidden_layers":3,"intermediate_size":64});
+    std::fs::write(dir.path().join("config.json"), dense.to_string()).unwrap();
+    run_compile(&out, &["--emit-circuit-plan", "--model", path]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(json["domain_spec"]["turn_framing"]["kind"], "post_think_direct");
 }
 
 #[test]
@@ -223,7 +244,7 @@ fn compile_without_capture_requires_both_flags_and_supported_model() {
         assert!(err.to_string().contains(missing), "{err}");
     }
     assert!(
-        run_compile(&out, &["--emit-circuit-plan", "--model", "Qwen/Qwen3.5-4B"])
+        run_compile(&out, &["--emit-circuit-plan", "--model", "different/unknown"])
             .unwrap_err()
             .to_string()
             .contains("unsupported --model")
