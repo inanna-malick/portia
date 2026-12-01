@@ -1,5 +1,4 @@
 use super::write_test_capture_json;
-use crate::*;
 use portia_compiler::cartridge_compile::{
     realize_native_leaves, verify_wire_cartridge_bisimulation, CaptureSource, CaptureStatus,
     CompileCartridgeInputSpec, CompileSessionMutability, MountTarget, ObligationSource,
