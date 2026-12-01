@@ -37,3 +37,5 @@ A marked installed checkpoint records its resident register inventory in `config
 
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail. The executable digest binds the installed substrate and each scoped native slot's actual coefficients. Independent stage receipts bind acquisition/fit provenance without feeding later observations back into a precursor identity.
+
+A sparse Rapid dynamic release records its original exhaustive bank policy, full allocation digest, and the explicit stage omissions for every whole bank projected to Base in `wire/deployment/rapid.rs`. The solver-free verifier checks that census against the fitted dispositions and signed group replay.

@@ -40,7 +40,8 @@ pub(in crate::cartridge_compile::gpu_fit) fn register(
         frame,
         probe_count,
         amplitude,
-        ..
+        installed_slot,
+        role,
     } = wire.wire.organ()
     else {
         anyhow::bail!("phase measurement attached to another organ")
@@ -54,20 +55,32 @@ pub(in crate::cartridge_compile::gpu_fit) fn register(
             && wire.inhibited_by.is_empty(),
         "{name}: phase carrier differs from measured dark frame"
     );
+    let slot = m
+        .rail
+        .baseline
+        .recurrent_host
+        .as_ref()
+        .and_then(|host| host.slots.iter().find(|s| s.slot == *installed_slot))
+        .context("phase transport baseline lacks its declared recurrent register")?;
+    ensure!(
+        slot.phase_roles.get(&phase) == Some(role),
+        "{name}: recorded phase is unauthorized on this installed register"
+    );
     let mut custody = BTreeMap::new();
     let mut signed = BTreeSet::new();
     let mut on = BTreeSet::new();
     let mut off = BTreeSet::new();
     for (row, h) in rows {
         let positive = row.role == EvidenceRole::Positive;
+        let requested = h
+            .spans
+            .last()
+            .context("phase carrier has no receiver cursor")?
+            .requested_bank;
         ensure!(
-            (h.spans
-                .last()
-                .context("phase carrier has no receiver cursor")?
-                .requested_bank
-                == phase)
-                == positive,
-            "{name}: registered phase differs from positive/control assignment"
+            (positive && requested == phase)
+                || (!positive && !slot.phase_roles.contains_key(&requested)),
+            "{name}: physical carrier control must come from a disarmed register phase"
         );
         let mut tokens = h
             .spans

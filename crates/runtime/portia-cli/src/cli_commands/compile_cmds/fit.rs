@@ -96,7 +96,7 @@ fn prepare_for_stage(
     mode: CompilationMode,
     dir: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
-    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, _installed:Option<&Path>,
+    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, installed:Option<&Path>,
 ) -> Result<PreparedFit> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
@@ -150,6 +150,7 @@ fn prepare_for_stage(
         );
     }
     let mut spec = portia_sql::recipes::read_sql_capture(path)?;
+    spec.hydrate_fit_readouts(path, installed)?;
     if let Some((archive,_))=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
     let raw = spec
         .lowered_circuit_plan
@@ -294,7 +295,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
-            if let Some(layout)=staged::layout(input,category.as_ref())? {
+            if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref())? {
                 return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
             }
             let req = saved.join("request.json");

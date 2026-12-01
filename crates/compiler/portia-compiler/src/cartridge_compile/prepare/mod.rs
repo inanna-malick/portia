@@ -2,6 +2,7 @@
 //! (`cartridge_compile::prepare`).
 
 pub(crate) mod obligations;
+mod readouts;
 pub(crate) mod sidecar_hydration;
 pub mod slot_mount;
 pub mod sources;
