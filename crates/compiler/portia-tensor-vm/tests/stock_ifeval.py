@@ -36,10 +36,10 @@ def prepare():
     for t, c in enumerate(abi["classes"]):
         embed[t, 0] = abi["ports"]["ballast"]
         embed[t, 1 + c] = abi["ports"]["unit"]
-        for bit in range(3):
-            lm[t, readout + bit] = -100 if abi["token_mask"][t] & (1 << bit) else 0
-    for t, score in [("Xx,", 4.), (",", 3.), ("ABC", 2.), ("abc", 1.), ("0", .5)]:
-        lm[tok.token_to_id(t), 0] = score / (h**.5)
+        for bit in range(abi["readouts"]):
+            lm[t, readout + bit] = -256 if abi["token_mask"][t] & (1 << bit) else 0
+    for i, t in enumerate(abi["ranking"]):
+        lm[t, 0] = (len(abi["ranking"]) - i) / (h**.5)
     model.save_pretrained(base)
 
 
@@ -62,10 +62,11 @@ def verify():
                 assert abs(actual[t] - base_logits[t]) < .03, (case["text"], t, actual[t], base_logits[t])
             else:
                 assert actual[t] < base_logits[t] - 4., (case["text"], t, actual[t], base_logits[t])
-        expected = base_logits.masked_fill(~allowed, -torch.inf).argmax().item()
+        expected = case["expected"]
+        assert expected[0] == base_logits.masked_fill(~allowed, -torch.inf).argmax().item()
         for use_cache in (True, False):
-            ids = patched.generate(x, attention_mask=torch.ones_like(x), do_sample=False, max_new_tokens=2, use_cache=use_cache)[0, -2:].tolist()
-            assert ids == [expected] * 2, (use_cache, case["text"], ids, expected)
+            generated = patched.generate(x, attention_mask=torch.ones_like(x), do_sample=False, max_new_tokens=2, use_cache=use_cache)[0, x.shape[1]:].tolist()
+            assert generated == expected, (use_cache, case["text"], generated, expected)
 
 
 if sys.argv[1] == "prepare":
