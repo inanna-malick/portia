@@ -78,3 +78,5 @@ Category gate inputs can select obligation-scoped positive/negative sidecar matr
 `lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
 
 The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered physical-vocabulary logit row per effective token at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
+
+`lowering/staged/calibration.rs` streams deferred target directions and margin readout vectors with the capture, and verifies identical readout coefficients, installed rail evidence and scalar thresholds between paired interventions.

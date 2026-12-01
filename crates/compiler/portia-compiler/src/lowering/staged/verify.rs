@@ -57,10 +57,36 @@ pub fn project_stage_manifest(
         match first.organ() {
             Organ::PinIntent { clipboard } => {
                 let canonical = symbols.published_clipboard(clipboard.clone())?;
-                if !manifest.pin_intents.contains(&canonical) {
-                    return Err(invalid("allocated clipboard is absent from the executable"));
+                use crate::wire::RailInitPolicy as Rail;
+                let mut realized = manifest.pin_intents.iter().filter(|p| {
+                    p.layer == canonical.layer
+                        && p.slots == canonical.slots
+                        && p.span_close == canonical.span_close
+                        && (p.rail_init == canonical.rail_init
+                            || match (&canonical.rail_init, &p.rail_init) {
+                                (Rail::Token0SwiGlu, Rail::CapturedToken0SwiGlu(_)) => true,
+                                (Rail::DirectNative, Rail::FittedSemantic(real)) => {
+                                    real.rail.is_none()
+                                }
+                                (Rail::Token0SwiGlu, Rail::FittedSemantic(real)) => {
+                                    real.rail.is_some()
+                                }
+                                (
+                                    Rail::CapturedToken0SwiGlu(original),
+                                    Rail::FittedSemantic(real),
+                                ) => real.rail.as_ref() == Some(original),
+                                _ => false,
+                            })
+                });
+                let pin = realized
+                    .next()
+                    .ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
+                if realized.next().is_some() {
+                    return Err(invalid(
+                        "ambiguous physical realization of an allocated clipboard",
+                    ));
                 }
-                projection.pin_intents.push(canonical);
+                projection.pin_intents.push(pin.clone());
             }
             Organ::DampHeadwind { .. } => {
                 let native = manifest
@@ -226,7 +252,7 @@ pub(super) fn measure_stage(
         (physical, replay),
         bound,
         groups,
-        allocation_sha256,
+        (allocation, allocation_sha256),
     )
 }
 

@@ -42,6 +42,9 @@ pub struct ArchivedStagePass {
     pub sidecar: SidecarBindingReceipt,
     /// In CaptureStageSpec::receiver_inputs order, as emitted in the physical fit request.
     pub inputs: Vec<ArchivedReceiverRows>,
+    /// Per-leaf scalar parameters and installed homogeneous-rail evidence. Vector ports are sidecar rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margin_calibration: BTreeMap<usize, serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +130,10 @@ impl ArchivedStagePass {
                 },
             });
         }
+        let calibration = super::calibration::Calibration::read(stage, allocation, registry)?;
+        for (name, row) in &calibration.rows {
+            views.insert(name.clone(), SidecarRows::Single(row));
+        }
         let temporary =
             tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
         let logical = write_f64_sidecar_views(temporary.path(), &views)?;
@@ -155,6 +162,7 @@ impl ArchivedStagePass {
                 logical_capture_sha256: logical,
             },
             inputs,
+            margin_calibration: calibration.margins,
         })
     }
 
@@ -185,7 +193,7 @@ impl ArchivedStagePass {
             Some(&self.sidecar.logical_capture_sha256),
         )?;
         let order = stage.receiver_inputs(allocation);
-        if order.len() != self.inputs.len() || tensors.len() != order.len() {
+        if order.len() != self.inputs.len() {
             return Err(invalid(
                 "stage sidecar does not exactly cover receiver matrices",
             ));
@@ -308,6 +316,13 @@ impl ArchivedStagePass {
                 )?,
             );
         }
+        super::calibration::Calibration::restore(
+            stage,
+            allocation,
+            &mut data,
+            tensors,
+            self.margin_calibration.clone(),
+        )?;
         Ok((
             data,
             StageReplay {
@@ -342,6 +357,8 @@ pub struct StagedFitRows {
     pub on: Vec<StagedFitRow>,
     pub off: Vec<StagedFitRow>,
     pub native: BTreeMap<ReceiverInput, Vec<StagedNativeRow>>,
+    pub measured_targets: BTreeMap<String, Vec<f64>>,
+    pub margin: Option<crate::solvers::mlp::margin::MarginAssistCapture>,
 }
 
 impl StageEvidenceArchive {
@@ -509,6 +526,21 @@ impl StageEvidenceArchive {
         }
         Ok(StagedFitRows {
             native,
+            measured_targets: group
+                .member_wire_indices
+                .iter()
+                .filter_map(|&i| {
+                    let label = &allocation.allocated_wires[i].label;
+                    registry
+                        .measured_directions
+                        .get(&(label.clone(), layer))
+                        .map(|v| (label.clone(), v.clone()))
+                })
+                .collect(),
+            margin: registry
+                .margin_assists
+                .get(&(group.trigger, layer))
+                .cloned(),
             on: pair(
                 ReceiverInput::On(trigger, layer),
                 ReceiverInput::Residual(trigger, layer),

@@ -10,6 +10,7 @@ use crate::ir::regalloc::{
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
 pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
+mod calibration;
 mod native;
 pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
 mod replay;
@@ -353,7 +354,7 @@ where
                 (isolated, reference),
                 bound,
                 groups,
-                &allocation_sha256,
+                (&reg_plan, &allocation_sha256),
             )?
         } else {
             let partial = build_partial_stage_manifest(|id| artifacts.get(&id), &groups, &symbols, geom)?;
@@ -386,7 +387,7 @@ where
                 (&physical, &observed),
                 bound,
                 groups,
-                &allocation_sha256,
+                (&reg_plan, &allocation_sha256),
             )?
         };
         checks.push(check);

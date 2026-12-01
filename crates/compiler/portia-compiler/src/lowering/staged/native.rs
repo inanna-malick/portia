@@ -167,7 +167,7 @@ mod tests {
             .drives(Organ::DampHeadwind {
                 layer,
                 passed_twin: passed,
-                wrong_minus_right: axis.clone(),
+                wrong_minus_right: Vec::new(),
                 max_channels: 1,
                 epsilon_bg: 0.01,
             })
@@ -189,6 +189,9 @@ mod tests {
             registry.bind_off_residuals(t.into(), layer, matrix(9.));
         }
         let world = |name: &str, v| vec![HeadwindWorldRow::measure(name.into(), matrix(v).row(0))];
+        registry
+            .bind_target_direction("brake", layer, axis.clone())
+            .unwrap();
         let source = HeadwindEvidence {
             wrong_minus_right_sha256: HeadwindWorldRow::digest(&axis),
             fit_failed: world("fit", 1.),
