@@ -1,0 +1,366 @@
+//! Hardware replay evidence for one grouped receiver pass.
+use crate::error::V2CompilerError;
+use crate::ir::regalloc::RegisterAllocationPlan;
+use crate::ir::{CaptureStageSpec, KeySpanLocus, TriggerHandle};
+use crate::lowering::tables::CaptureRegistry;
+use crate::numerics::StateMatrix;
+pub use portia_arch::wire::stage_replay::{StageInterferenceReceipt, StageInterferenceReport};
+use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagePass {
+    Predecessors,
+    Deployed,
+}
+
+/// Complete Rust-allocated mount offered to the backend. On the deployed pass the
+/// backend replays the exact cursor histories captured on the isolated intervention.
+#[derive(Debug)]
+pub struct StageCaptureRequest<'a> {
+    pub pass: StagePass,
+    pub stage: &'a CaptureStageSpec,
+    pub allocation: &'a RegisterAllocationPlan,
+    pub mounted_groups: &'a BTreeSet<usize>,
+    pub replay_histories: Option<&'a [InputHistories]>,
+}
+
+/// Contiguous tokens actually consumed under one bank, including the receiver cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureBankSpan {
+    pub bank: CartridgeBank,
+    pub token_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverInput {
+    On(TriggerHandle, LayerIndex),
+    Residual(TriggerHandle, LayerIndex),
+    Off(TriggerHandle, LayerIndex),
+    NaturalKey(KeySpanLocus, LayerIndex),
+    BackgroundKey(KeySpanLocus, LayerIndex),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputHistories {
+    pub input: ReceiverInput,
+    /// One physical token/bank history per matrix row, in capture order.
+    pub rows: Vec<Vec<CaptureBankSpan>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReplay {
+    /// Measured installed executable on the worker; None indicates the unmodified checkpoint.
+    pub executable_sha256: Option<String>,
+    pub histories: Vec<InputHistories>,
+}
+
+fn err(reason: impl Into<String>) -> V2CompilerError {
+    V2CompilerError::InvalidConfig {
+        context: "physical capture replay",
+        reason: reason.into(),
+    }
+}
+
+impl CaptureStageSpec {
+    /// Array selectors in physical group/leaf order, invariant under process-local symbol allocation.
+    pub fn receiver_inputs(&self, alloc: &RegisterAllocationPlan) -> Vec<ReceiverInput> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut record = |input| {
+            if seen.insert(input) {
+                out.push(input);
+            }
+        };
+        for &id in &self.receiver_groups {
+            let g = &alloc.coalesced_groups[id];
+            let layer = LayerIndex::new(g.host_mlp_layer);
+            let mut triggers = vec![(g.trigger, layer)];
+            // Resolve priority through authored occurrence order, never through transient symbol numbering.
+            triggers.extend(
+                alloc
+                    .allocated_wires
+                    .iter()
+                    .filter(|w| g.inhibited_by.iter().any(|r| r.label == w.label))
+                    .map(|w| (w.wire.trigger(), w.host_mlp_layer.into())),
+            );
+            for &i in &g.member_wire_indices {
+                match alloc.allocated_wires[i].wire.organ() {
+                    crate::ir::Organ::DampHeadwind { passed_twin, .. } => {
+                        triggers.push(((*passed_twin).into(), layer))
+                    }
+                    crate::ir::Organ::ReflexGateClamp {
+                        benign_contrast: Some(l),
+                        ..
+                    } => triggers.push(((*l).into(), layer)),
+                    crate::ir::Organ::SubmergedPointer {
+                        window,
+                        actuation: crate::ir::PointerActuation::AttendNaturalKeys { key_span, .. },
+                        ..
+                    } => {
+                        record(ReceiverInput::NaturalKey(*key_span, window.target_gqa()));
+                        record(ReceiverInput::BackgroundKey(*key_span, window.target_gqa()));
+                    }
+                    _ => (),
+                }
+            }
+            for (trig, l) in triggers {
+                record(ReceiverInput::On(trig, l));
+                record(ReceiverInput::Residual(trig, l));
+                record(ReceiverInput::Off(trig, l));
+            }
+        }
+        out
+    }
+    fn matrices<'a>(
+        &self,
+        registry: &'a CaptureRegistry,
+    ) -> Result<BTreeMap<ReceiverInput, &'a StateMatrix>, V2CompilerError> {
+        let mut out = BTreeMap::new();
+        let triggers = self
+            .triggers
+            .iter()
+            .copied()
+            .chain(self.benign_contrasts.iter().map(|&(l, ly)| (l.into(), ly)));
+        for (t, l) in triggers {
+            let c = registry.resolve(t, l)?;
+            out.insert(ReceiverInput::On(t, l), &c.on_cursor_pre_mlp);
+            out.insert(ReceiverInput::Residual(t, l), &c.pos_residuals);
+            out.insert(ReceiverInput::Off(t, l), &c.off_cursor_pre_mlp);
+        }
+        for &(key, win) in &self.key_spans {
+            let l = win.target_gqa();
+            let c = registry.resolve_key_span(key, l)?;
+            out.insert(ReceiverInput::NaturalKey(key, l), &c.target_key_residuals);
+            out.insert(
+                ReceiverInput::BackgroundKey(key, l),
+                &c.background_key_residuals,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn input_shapes(
+        &self,
+        registry: &CaptureRegistry,
+    ) -> Result<BTreeMap<ReceiverInput, usize>, V2CompilerError> {
+        Ok(self
+            .matrices(registry)?
+            .into_iter()
+            .map(|(k, m)| (k, m.nrows()))
+            .collect())
+    }
+}
+
+impl StageReplay {
+    pub(super) fn verify(
+        &mut self,
+        expected: Option<&str>,
+        stage: &CaptureStageSpec,
+        registry: &CaptureRegistry,
+        stages: &[CaptureStageSpec],
+        alloc: &RegisterAllocationPlan,
+    ) -> Result<(), V2CompilerError> {
+        if self.executable_sha256.as_deref() != expected {
+            return Err(err("worker used a different staged executable"));
+        }
+        let order = stage.receiver_inputs(alloc);
+        let ordinals: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        self.histories
+            .sort_by_key(|h| ordinals.get(&h.input).copied());
+        let shapes = stage.input_shapes(registry)?;
+        if self.histories.len() != shapes.len() || order.len() != shapes.len() {
+            return Err(err("incomplete receiver row histories"));
+        }
+        for (input, history) in order.iter().zip(&self.histories) {
+            if *input != history.input
+                || shapes.get(input) != Some(&history.rows.len())
+                || history.rows.is_empty()
+            {
+                return Err(err("missing or misidentified receiver rows"));
+            }
+            for row in &history.rows {
+                let Some(last) = row.last() else {
+                    return Err(err("empty replay history"));
+                };
+                if row.iter().any(|span| span.token_ids.is_empty())
+                    || row.windows(2).any(|p| p[0].bank == p[1].bank)
+                {
+                    return Err(err("bank history is empty or uncoalesced"));
+                }
+                // Natural key states are read at their own earlier cursor, potentially during a
+                // different prefill bank, before the downstream reader's predecessors have fired.
+                if matches!(
+                    input,
+                    ReceiverInput::NaturalKey(..) | ReceiverInput::BackgroundKey(..)
+                ) {
+                    continue;
+                }
+                if !stage
+                    .mount
+                    .co_mounted_with(MountPolicy::DynamicBank(last.bank))
+                {
+                    return Err(err("wrong receiver bank at the physical cursor"));
+                }
+                // Require a realizable history for every declared transition. Independent branches
+                // impose no relative order, while same-token predecessors already have strict depth.
+                let mut arrival = BTreeMap::new();
+                for s in stages {
+                    for &id in s.receiver_groups.intersection(&stage.predecessor_groups) {
+                        let from =
+                            s.predecessor_groups
+                                .iter()
+                                .map(|up| {
+                                    arrival.get(up).copied().ok_or_else(|| {
+                                        err("missing predecessor in replay schedule")
+                                    })
+                                })
+                                .collect::<Result<Vec<usize>, _>>()?
+                                .into_iter()
+                                .max()
+                                .unwrap_or(0);
+                        let mount = alloc.coalesced_groups[id].mount_policy;
+                        let pos = (from..row.len())
+                            .find(|&i| mount.co_mounted_with(MountPolicy::DynamicBank(row[i].bank)))
+                            .ok_or_else(|| err("ordered history omits a predecessor bank"))?;
+                        arrival.insert(id, pos);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Edits potentially visible at the receiver's hook. On earlier tokens, edits at later layers
+    /// can affect the KV/recurrent cache. A previous token in the current span counts too.
+    pub(super) fn deployed_groups(
+        &self,
+        stage: &CaptureStageSpec,
+        alloc: &RegisterAllocationPlan,
+    ) -> BTreeSet<usize> {
+        let mut groups = stage.predecessor_groups.clone();
+        for history in &self.histories {
+            let layer = match history.input {
+                ReceiverInput::On(_, l)
+                | ReceiverInput::Residual(_, l)
+                | ReceiverInput::Off(_, l)
+                | ReceiverInput::NaturalKey(_, l)
+                | ReceiverInput::BackgroundKey(_, l) => l.get(),
+            };
+            for row in &history.rows {
+                for (i, span) in row.iter().enumerate() {
+                    let earlier_token = i + 1 < row.len() || span.token_ids.len() > 1;
+                    groups.extend(
+                        alloc
+                            .coalesced_groups
+                            .iter()
+                            .filter(|g| {
+                                (earlier_token
+                                    || g.host_mlp_layer < layer
+                                    || (g.host_mlp_layer == layer
+                                        && g.member_wire_indices.iter().any(|&i| {
+                                            matches!(
+                                                alloc.allocated_wires[i].wire.organ(),
+                                                crate::ir::Organ::PinIntent { .. }
+                                            )
+                                        })))
+                                    && g.mount_policy
+                                        .co_mounted_with(MountPolicy::DynamicBank(span.bank))
+                            })
+                            .map(|g| g.group_id),
+                    );
+                }
+            }
+        }
+        groups
+    }
+}
+
+pub(super) fn compare(
+    stage: &CaptureStageSpec,
+    (isolated, reference): (&CaptureRegistry, &StageReplay),
+    (physical, deployed): (&CaptureRegistry, &StageReplay),
+    bound: f64,
+    groups: BTreeSet<usize>,
+    allocation_sha256: &str,
+) -> Result<StageInterferenceReceipt, V2CompilerError> {
+    if reference.histories != deployed.histories {
+        return Err(err(
+            "counterfactual replay used different token or bank histories",
+        ));
+    }
+    if !bound.is_finite() || bound < 0.0 {
+        return Err(err("invalid receiver interference bound"));
+    }
+    for &(trig, layer) in &stage.triggers {
+        if isolated.resolve(trig, layer)?.polarities != physical.resolve(trig, layer)?.polarities {
+            return Err(err("receiver polarity changed between counterfactuals"));
+        }
+    }
+    let mut hashes = [Sha256::new(), Sha256::new()];
+    let mut min_signed = f64::INFINITY;
+    let mut max_signed = f64::NEG_INFINITY;
+    let baseline = stage.matrices(isolated)?;
+    let deployed_matrices = stage.matrices(physical)?;
+    for (index, history) in reference.histories.iter().enumerate() {
+        let a = baseline[&history.input];
+        let b = deployed_matrices[&history.input];
+        if a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
+            return Err(err("counterfactual receiver shape mismatch"));
+        }
+        for h in &mut hashes {
+            serde_json::to_writer(&mut *h, &(index, a.nrows(), a.hidden_dim()))
+                .map_err(|e| err(e.to_string()))?;
+        }
+        for (&left, &right) in a.as_slice().iter().zip(b.as_slice()) {
+            let ab = half::bf16::from_f64(left);
+            let bb = half::bf16::from_f64(right);
+            if !ab.is_finite() || !bb.is_finite() {
+                return Err(err("non-finite BF16 receiver observation"));
+            }
+            hashes[0].update(ab.to_bits().to_le_bytes());
+            hashes[1].update(bb.to_bits().to_le_bytes());
+            let delta = bb.to_f64() - ab.to_f64();
+            min_signed = min_signed.min(delta);
+            max_signed = max_signed.max(delta);
+        }
+    }
+    let max_delta = min_signed.abs().max(max_signed.abs());
+    if !max_delta.is_finite() || max_delta > bound {
+        return Err(err(format!(
+            "co-active edits changed stage {} BF16 receiver by {max_delta}, exceeding {bound}",
+            stage.stage_index
+        )));
+    }
+    let mut history = Sha256::new();
+    serde_json::to_writer(
+        &mut history,
+        &reference
+            .histories
+            .iter()
+            .map(|h| &h.rows)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|e| err(e.to_string()))?;
+    let [a, b] = hashes;
+    Ok(StageInterferenceReceipt {
+        stage_index: stage.stage_index,
+        receiver_groups: stage.receiver_groups.clone(),
+        predecessor_groups: stage.predecessor_groups.clone(),
+        deployed_groups: groups,
+        allocation_sha256: allocation_sha256.into(),
+        predecessor_executable_sha256: reference.executable_sha256.clone(),
+        deployed_executable_sha256: deployed.executable_sha256.clone(),
+        history_sha256: format!("{:x}", history.finalize()),
+        predecessor_inputs_sha256: format!("{:x}", a.finalize()),
+        deployed_inputs_sha256: format!("{:x}", b.finalize()),
+        min_signed_bf16_input_delta: min_signed,
+        max_signed_bf16_input_delta: max_signed,
+        max_bf16_input_delta: max_delta,
+        receiver_bound: bound,
+    })
+}

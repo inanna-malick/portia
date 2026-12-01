@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub fn drive_single_relay_turn<W, G>(
     worker: &mut W,
     turn_index: usize,
-    max_tokens_per_turn: usize,
+    decode_policy: super::TurnDecodePolicy,
     grammar: &G,
     capture: &CaptureRequest,
     cancel_requested: Option<&AtomicBool>,
@@ -37,7 +37,7 @@ where
     drive_single_relay_turn_with_style(
         worker,
         turn_index,
-        max_tokens_per_turn,
+        decode_policy,
         wire_style,
         grammar,
         capture,
@@ -53,7 +53,7 @@ where
 pub fn drive_single_relay_turn_with_style<W, G>(
     worker: &mut W,
     turn_index: usize,
-    max_tokens_per_turn: usize,
+    decode_policy: super::TurnDecodePolicy,
     wire_style: QwenTurnWireStyle,
     grammar: &G,
     capture: &CaptureRequest,
@@ -71,7 +71,7 @@ where
         wire_style,
         thinking_tokens, portia_sql_types::lexer::sql_has_unclosed_quote
     );
-    let mut steps = 0usize;
+    let mut counts = super::TurnTokenCounts::default();
     let mut partial_text = String::new();
     let mut requested_banks = Vec::new();
     let mut step_captures: Vec<(LayerMap<CapturedLayerState>, SiteMap<CapturedLayerState>)> =
@@ -82,7 +82,7 @@ where
     while relay.phase() != RelayPhase::TurnComplete {
         if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err(SessionRunError::Cancelled {
-                tokens_generated: steps,
+                tokens_generated: counts.total(),
                 phase_at_cancel: format!("{:?}", relay.phase()),
             }
             .into());
@@ -125,6 +125,9 @@ where
                 on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
             }
         } else {
+            let phase = relay.phase();
+            let steps = counts.in_phase(phase);
+            let max_tokens_per_turn = decode_policy.limit(phase);
             if steps >= max_tokens_per_turn {
                 return Err(SessionRunError::TokenBudgetExceeded {
                     tokens_generated: steps,
@@ -139,7 +142,7 @@ where
                 && capture.is_empty()
                 && !raw_thinking_unsupported
             {
-                let base_bank = relay.resolve_bank(CartridgeBank::Base);
+                let thinking_bank = relay.resolve_bank(CartridgeBank::ThinkingStance);
                 let raw_budget = max_tokens_per_turn.saturating_sub(steps);
                 let active_slot = worker.active_kv_slot_id().to_string();
                 let raw_req = GenerateRawTokensRequest {
@@ -149,12 +152,12 @@ where
                     prefix_slot_id: Some(active_slot),
                     append_token_ids: Vec::new(),
                     max_new_tokens: raw_budget,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    min_p: 0.0,
+                    temperature: decode_policy.thinking_sampling.temperature(),
+                    top_p: decode_policy.thinking_sampling.top_p(),
+                    min_p: decode_policy.thinking_sampling.min_p(),
                     seed: None,
                     stop_token_ids: thinking_tokens.stop_ids(),
-                    bank: base_bank,
+                    bank: thinking_bank,
                     register_mux: None,
                     tensor_vm_bundle_dir: None,
                 };
@@ -189,7 +192,7 @@ where
                         )?;
                         let captures = if let Some(id) = close_id {
                             let out = worker.consume_token(
-                                base_bank,
+                                thinking_bank,
                                 PenOwner::PayloadPen,
                                 id,
                                 capture,
@@ -198,9 +201,9 @@ where
                         } else {
                             Default::default()
                         };
-                        steps += total;
+                        counts.add(phase, total);
                         partial_text.push_str(&span.text);
-                        requested_banks.push(CartridgeBank::Base);
+                        requested_banks.push(CartridgeBank::ThinkingStance);
                         step_captures.push(captures);
                         on_event(&RelayStreamEvent::TrunkTokenStepped {
                             phase_after: relay.phase(),
@@ -223,7 +226,7 @@ where
                 }
             }
 
-            steps += 1;
+            counts.add(phase, 1);
             let (phase, pen) = (relay.phase(), relay.active_pen());
             let mut span_cart = relay.active_span_cartridge(grammar);
             let producer_bank = span_cart.weight_bank;
@@ -242,10 +245,10 @@ where
             } else {
                 None
             };
-            let sampled = worker.sample_token(producer_bank, pen, phase, None, grammar_spec)?;
+            let sampled = worker.sample_token(producer_bank, pen, phase, None, grammar_spec, decode_policy.sampling(phase))?;
             if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 return Err(SessionRunError::Cancelled {
-                    tokens_generated: steps,
+                    tokens_generated: counts.total(),
                     phase_at_cancel: format!("{:?}", relay.phase()),
                 }
                 .into());

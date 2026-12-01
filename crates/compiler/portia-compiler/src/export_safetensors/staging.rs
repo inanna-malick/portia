@@ -38,7 +38,7 @@ pub fn export_zero_widen_checkpoint_with_family(
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
     let plan = MlpWidenPlan::zero_widen_identity(
         hf.layer_prefix,
@@ -82,6 +82,9 @@ pub fn export_zero_widen_checkpoint_with_family(
         emitted_banks: Vec::new(),
         source_compatibility,
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
+            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
+            .transpose()?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,
@@ -186,6 +189,7 @@ pub(super) fn export_inkling_3d_cartridge(
     hf: &HfMlpConfigSummary,
     prov: &RuntimeProvenance,
 ) -> Result<ExportSafetensorsReceipt> {
+    let placement_custody = receipt::checked_placement_custody(cart, checkpoint_dir, prov, include_banks, options)?;
     if let Some(ref p) = options.placement {
         bail!(
             "QwenExportPlacement ({}) applies to 2D Qwen checkpoints, not 3D Inkling MoE",
@@ -358,12 +362,15 @@ pub(super) fn export_inkling_3d_cartridge(
     write_exported_model_provenance(staged.stage_dir(), prov, added_experts, &emitted_banks)?;
     let mut export_receipt = ExportSafetensorsReceipt {
         clipboard_slots: Vec::new(),
-        placement_custody: None,
+        placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "inkling_moe_3d".to_string(),
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
+            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
+            .transpose()?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,

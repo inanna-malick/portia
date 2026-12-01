@@ -1,7 +1,5 @@
-use crate::bpe::{
-    canonical_mode_header_tokens_under_orient, QWEN3_IM_END, QWEN3_THINK_CLOSE,
-    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_THINK_CLOSE,
-};
+use crate::bpe::{QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PRO, TOKEN_SPACE_READ};
 use crate::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
 };
@@ -42,10 +40,10 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(relay.wire_style(), QwenTurnWireStyle::PostThinkDirect);
     assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
-    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::Base);
+    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::ThinkingStance);
     assert_eq!(
         relay.active_span_cartridge(&UnconstrainedGrammarCartridge),
-        SpanCartridge::unconstrained(CartridgeBank::Base)
+        SpanCartridge::unconstrained(CartridgeBank::ThinkingStance)
     );
 
     let open_span = relay
@@ -53,41 +51,41 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
         .unwrap()
         .unwrap();
     assert_eq!(open_span.text, POST_THINK_TURN_OPEN_PREFILL);
-    assert_eq!(open_span.consumer_bank, CartridgeBank::Base);
+    assert_eq!(open_span.consumer_bank, CartridgeBank::ThinkingStance);
     assert_eq!(
         open_span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
-        CartridgeBank::Base
+        CartridgeBank::ThinkingStance
     );
     assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
     assert_eq!(relay.active_pen(), PenOwner::PayloadPen);
-    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::Base);
+    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::ThinkingStance);
     assert_eq!(
         relay.active_span_cartridge(&UnconstrainedGrammarCartridge),
-        SpanCartridge::unconstrained(CartridgeBank::Base)
+        SpanCartridge::unconstrained(CartridgeBank::ThinkingStance)
     );
 
     let t1 = relay
         .plan_sampled_trunk_token(101, "Inspect schema first.\nSecond line with ] and Plan:.\n")
         .unwrap();
-    assert_eq!(t1.requested_producer_bank, CartridgeBank::Base);
-    assert_eq!(t1.producer_bank, CartridgeBank::Base);
-    assert_eq!(t1.requested_consume_bank, CartridgeBank::Base);
-    assert_eq!(t1.consume_bank, CartridgeBank::Base);
+    assert_eq!(t1.requested_producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.requested_consume_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.consume_bank, CartridgeBank::ThinkingStance);
     assert_eq!(t1.phase_after, RelayPhase::ThinkingBody);
 
     let t2 = relay
         .plan_sampled_trunk_token(TOKEN_THINK_CLOSE, "</think>")
         .unwrap();
-    assert_eq!(t2.requested_producer_bank, CartridgeBank::Base);
-    assert_eq!(t2.requested_consume_bank, CartridgeBank::Base);
+    assert_eq!(t2.requested_producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t2.requested_consume_bank, CartridgeBank::ThinkingStance);
     assert_eq!(t2.phase_after, RelayPhase::PostThinkingPrefill);
     assert_eq!(
         t2.span.requested_producer_bank(Mode::Read),
-        Some(CartridgeBank::Base)
+        Some(CartridgeBank::ThinkingStance)
     );
     assert_eq!(
         t2.span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
-        CartridgeBank::Base
+        CartridgeBank::ThinkingStance
     );
 
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
@@ -359,7 +357,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let TurnCoalgebraStep::Prefill { req: r0, cont: c0 } = step0 else {
         panic!("expected TurnOpenPrefill");
     };
-    assert_eq!(r0.requested_bank, CartridgeBank::Base);
+    assert_eq!(r0.requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(r0.chunk.as_str(), POST_THINK_TURN_OPEN_PREFILL);
 
     let step1 = c0
@@ -374,7 +372,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
         panic!("expected ThinkingBody SampleToken");
     };
     assert_eq!(r1.phase, RelayPhase::ThinkingBody);
-    assert_eq!(r1.requested_bank, CartridgeBank::Base);
+    assert_eq!(r1.requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(r1.grammar_spec, Some(GrammarCartridgeSpec::Unconstrained));
 
     let step2 = c1
@@ -387,7 +385,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let TurnCoalgebraStep::ConsumeToken { req: r2, cont: c2 } = step2 else {
         panic!("expected ThinkingBody ConsumeToken");
     };
-    assert_eq!(r2.requested_bank, CartridgeBank::Base);
+    assert_eq!(r2.requested_bank, CartridgeBank::ThinkingStance);
     let step3 = c2
         .resume(ConsumeTokenReply {
             token_ids: vec![TOKEN_THINK_CLOSE],
@@ -475,11 +473,10 @@ proptest! {
         let post_think = relay.flush_harness_prefill(|_| vec![2]).unwrap().unwrap();
         prop_assert_eq!(post_think.text.as_str(), POST_THINK_MODE_OPEN_FRAMING);
 
-        let header_ids = canonical_mode_header_tokens_under_orient(mode);
         let lead = if use_leading_space { " " } else { "" };
         let trail = if straddle_mode_nl { "\n" } else { "" };
         let mode_emit = format!("{lead}{}]{trail}", mode.as_str());
-        relay.step_trunk_token(header_ids[0], &mode_emit).unwrap();
+        relay.step_trunk_token(100, &mode_emit).unwrap();
         prop_assert_eq!(relay.phase(), RelayPhase::PostPlanPrefill);
 
         let post_plan = relay.flush_harness_prefill(|_| vec![3]).unwrap().unwrap();

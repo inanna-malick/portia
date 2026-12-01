@@ -122,6 +122,7 @@ fn verify_non_vacuous_inhibitions(
 
 type CoalesceKey = (
     Option<usize>,
+    Vec<usize>,
     TriggerHandle,
     String,
     usize,
@@ -182,12 +183,14 @@ pub(super) fn finalize_register_plan(
     let mut groups: Vec<AllocatedCoalescedGroup> = Vec::new();
     let mut allocated_wires = Vec::with_capacity(summary.wires.len());
 
+    let mut group_by_uid = BTreeMap::new();
     for (idx, (w, (label, span))) in summary.wires.into_iter().zip(labels_and_spans).enumerate() {
+        let predecessor_groups: BTreeSet<_> = w.upstream_uids.iter().map(|u| group_by_uid[u]).collect();
         let host_mlp_layer = w.host_layer.get();
         if matches!(w.wire.organ(), crate::ir::Organ::DampHeadwind { .. })
             && !damping_layers.insert(host_mlp_layer)
         {
-            return Err(V2CompilerError::WireIntegrity(format!("native headwind attribution for layer {host_mlp_layer} must be combined in one joint collateral audit")));
+            return Err(V2CompilerError::NativeHeadwindHostOccupied { layer: host_mlp_layer });
         }
         let wire_bank_key = span.mount.wire_key().to_string();
         let inhibited_by = resolve_inhib(span.mount, &w.inhibited_by_uids);
@@ -197,6 +200,7 @@ pub(super) fn finalize_register_plan(
             (w.wire.required_slot_span() == 0
                 || matches!(w.wire.organ(), crate::ir::Organ::MarginAssist { .. }))
             .then_some(w.uid),
+            predecessor_groups.iter().copied().collect(),
             w.wire.trigger(),
             wire_bank_key.clone(),
             host_mlp_layer,
@@ -211,6 +215,7 @@ pub(super) fn finalize_register_plan(
             group_index_by_key.insert(key, gid);
             groups.push(AllocatedCoalescedGroup {
                 group_id: gid,
+                predecessor_groups,
                 group_label: label.clone(),
                 trigger: w.wire.trigger(),
                 mount_policy: span.mount,
@@ -224,6 +229,7 @@ pub(super) fn finalize_register_plan(
             gid
         };
 
+        group_by_uid.insert(w.uid,group_id);
         allocated_wires.push(AllocatedWireLeaf {
             label,
             wire: w.wire,

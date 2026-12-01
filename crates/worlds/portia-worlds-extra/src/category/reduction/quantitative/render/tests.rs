@@ -151,12 +151,13 @@ fn postings_conversion_and_references_are_observable_one_at_a_time() {
             let words = vocabulary(domain, language);
             let (credit, debit) = domains::posting_labels(domain, language_index(language));
             for framing in Framing::ALL {
-                for dag in ComputationDag::ALL {
+                for (dag, skin) in ComputationDag::ALL.into_iter().flat_map(|dag| NarrativeSkin::ALL.map(|skin| (dag, skin))) {
                     let prompt = |debit_first, scaled, reference| {
                         render(
                             domain,
                             language,
                             framing,
+                            skin,
                             dag,
                             &n,
                             debit_first,
@@ -172,7 +173,7 @@ fn postings_conversion_and_references_are_observable_one_at_a_time() {
 
                     let scaled = prompt(false, true, None);
                     assert!(scaled.contains(words.unit));
-                    assert!(numbers(&scaled).contains(&(n.debit * conversion_factor(domain))));
+                    assert!(numbers(&scaled).contains(&(n.debit * domain.conversion_factor())));
                     assert!(!numbers(&scaled).contains(&n.debit));
                     assert!(numbers(&normal).contains(&n.debit));
                     assert!(!normal.contains(words.reference));
@@ -183,6 +184,21 @@ fn postings_conversion_and_references_are_observable_one_at_a_time() {
                     assert_eq!(numbers(&normal), noisy_numbers);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn both_registers_omit_a_zero_opening_but_disclose_a_measured_opening() {
+    let n = Operands { opening: 91, credit: 8, debit: 3, extra: 2, inbound_count: 4,
+        outbound_count: 2, divisor: 2, percent: 25 };
+    for language in Language::ALL {
+        for skin in NarrativeSkin::ALL {
+            let prompt = |n| render(Domain::CloudUsageAndBilling, language, Framing::Report,
+                skin, ComputationDag::Accumulation, n, false, false, None);
+            assert!(numbers(&prompt(&n)).contains(&91));
+            let zero = Operands { opening: 0, ..n };
+            assert!(!numbers(&prompt(&zero)).contains(&0));
         }
     }
 }

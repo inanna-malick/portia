@@ -427,7 +427,7 @@ impl WireProtocol for QwenChatMlProtocol {
             return Some(CartridgeBank::Base);
         }
         match last.phase {
-            RelayPhase::ThinkingBody => Some(CartridgeBank::Base),
+            RelayPhase::ThinkingBody => Some(CartridgeBank::ThinkingStance),
             RelayPhase::ModeLabel => Some(state.selected_mode.map_or(CartridgeBank::OrientTrunk, |mode| {
                 state.wire_style.mode_label_consumer(mode, &last.text)
             })),

@@ -5,6 +5,7 @@
 pub mod category_v2;
 pub(crate) mod elaborate;
 pub mod input_specs;
+pub mod gpu_fit;
 pub(crate) mod pipeline;
 pub mod prepare;
 #[cfg(test)]
@@ -128,10 +129,14 @@ pub struct CaptureScope {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileCartridgeInputSpec {
+    #[serde(default, skip_serializing_if = "gpu_fit::FitEvidence::is_empty")]
+    pub fit_evidence: gpu_fit::FitEvidence,
     #[serde(default)]
     pub status: CaptureStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_scope: Option<CaptureScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_measurements: Option<crate::wire::placement::PlacementMeasurements>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activations_safetensors: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

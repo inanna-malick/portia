@@ -25,6 +25,7 @@ pub fn compile_cartridge_input(
     let prep = prepare::prepare_compile_inputs(spec, input_json, mutability, target_policy)?;
 
     let mut elaborated = elaborate::elaborate_circuit_and_geometry(&prep)?;
+    elaborated.registry.selected_placement=prep.placement_profile.clone();
     let compiled = compile_circuit(&elaborated.circuit, &elaborated.registry, &elaborated.geom)
         .context("portia-compiler compile_circuit failed")?;
 
@@ -46,7 +47,6 @@ pub fn compile_cartridge_input(
 
     let resolved_target_dirs = compiled.resolved_target_dirs;
     let mut cartridge = compiled.manifest;
-    cartridge.placement_profile = prep.placement_profile.clone();
     // Schema-agnostic dynamic cartridges pair with a turn-time `PayloadGrammarAutomaton`
     // (`SpanGrammarSource::TurnStatefulAutomaton`, e.g. `EpistemicSqlGrammarCartridge`) so the
     // compiled weight manifest works across arbitrary databases without embedding one static schema.

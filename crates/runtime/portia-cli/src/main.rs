@@ -96,6 +96,8 @@ fn main() -> Result<()> {
             model_family,
             allow_cartridge_model_mismatch,
             topology,
+            placement_evidence,
+            placement_evidence_sha256,
         } => fingerprint_subcommand(
             model.as_deref(),
             cartridge.as_deref(),
@@ -103,6 +105,7 @@ fn main() -> Result<()> {
             model_family.as_deref(),
             allow_cartridge_model_mismatch,
             topology,
+            placement_evidence.as_deref().zip(placement_evidence_sha256.as_deref()),
         ),
         Commands::Rpc {
             stdio,

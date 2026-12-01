@@ -12,7 +12,8 @@ pub mod tables;
 pub use audit::chordal::min_positive_chordal_push_cosine;
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
-pub use staged::{compile_circuit_staged, compile_circuit_staged_with_profile};
+pub use staged::{ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, InputHistories,
+    ReceiverInput, StagePass, StageReplay, StageCaptureRequest, StageInterferenceReceipt, StageInterferenceReport};
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
     KeySpanCapture, LocusCapture, ModelGeometryTables, RuleCaptureData,
@@ -79,11 +80,11 @@ pub(crate) fn verify_group_triggers_linked(
     Ok(())
 }
 
-pub(crate) fn assemble_compiled_circuit(
+pub(crate) fn assemble_compiled_circuit<'a>(
     mut plan: RegisterAllocationPlan,
     artifacts: Vec<CompiledGroupArtifact>,
     bus_meta: PrebuiltBusMap,
-    registry: &CaptureRegistry,
+    resolve: impl Fn(usize,TriggerHandle,LayerIndex)->Result<&'a RuleCaptureData,V2CompilerError>,
     geom: &ModelGeometryTables,
     leak_ceiling: f64,
     placement_profile: Option<crate::ir::PlacementProfileReceipt>,
@@ -93,6 +94,9 @@ pub(crate) fn assemble_compiled_circuit(
             context: "assemble_compiled_circuit(leak_ceiling)",
             reason: format!("leak_ceiling must be finite and > 0, got {leak_ceiling}"),
         });
+    }
+    if let Some(receipt)=&placement_profile {
+        staged::verify_compiled_placement(receipt,&plan,&artifacts,geom)?;
     }
     let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
@@ -187,7 +191,7 @@ pub(crate) fn assemble_compiled_circuit(
         max_post_bf16_forb_rad = max_post_bf16_forb_rad.max(art.post_bf16_forbidden_leak_rad);
         max_post_bf16_forb_tan = max_post_bf16_forb_tan.max(art.post_bf16_forbidden_leak_tan);
         let layer_key = LayerIndex::new(art.host_mlp_layer);
-        let cap = registry.resolve(art.trigger, layer_key)?;
+        let cap = resolve(gid,art.trigger, layer_key)?;
         let mut rule_cos = min_positive_chordal_push_cosine(
             &entry,
             &cap.polarities,
@@ -305,6 +309,7 @@ pub(crate) fn assemble_compiled_circuit(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        compilation: None,
         placement_study: None,
         placement_profile,
         base_intermediate_size: geom.base_intermediate_size,
@@ -315,6 +320,7 @@ pub(crate) fn assemble_compiled_circuit(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };
@@ -326,6 +332,7 @@ pub(crate) fn assemble_compiled_circuit(
     }
 
     Ok(CompiledProgramV2 {
+        stage_interference: None,
         allocated: plan.allocated_wires,
         coalesced_groups: plan.coalesced_groups,
         epistemic_bridges,
@@ -344,8 +351,6 @@ fn compile_circuit_with_leak_ceiling(
     leak_ceiling: f64,
     build_concolic_lenses: bool,
 ) -> Result<CompiledCircuit, V2CompilerError> {
-    let (physical, receipt) = circuit.physical_for_compile(registry.placement.as_ref())?;
-    let circuit = physical.as_ref();
     for g in geom.gqa_layers.values() {
         g.validate()?;
     }
@@ -354,6 +359,12 @@ fn compile_circuit_with_leak_ceiling(
         .iter()
         .map(|(&ly, g)| (ly, g.kv_group_size()))
         .collect();
+    let (physical, receipt) = circuit.physical_for_compile(registry.placement.as_ref(),geom.widened_slot_capacity,Some(&kv_groups))?;
+    if receipt.is_some() && registry.selected_placement.is_some() {
+        return Err(V2CompilerError::WireIntegrity("a selected placement cannot override a placement computed from measurements".into()));
+    }
+    let receipt=receipt.or_else(||registry.selected_placement.clone());
+    let circuit = physical.as_ref();
     let plan = allocate_neural_registers_with_kv_groups(
         circuit,
         geom.widened_slot_capacity,
@@ -377,7 +388,7 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling, receipt)
+    assemble_compiled_circuit(plan, artifacts, bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt)
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].

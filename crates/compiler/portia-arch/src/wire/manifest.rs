@@ -74,6 +74,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_record: Option<ArtifactProvenanceRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compilation: Option<super::fitting::CompilationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_study: Option<super::placement::PlacementIntervention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_profile: Option<super::placement::PlacementProfileReceipt>,
@@ -95,6 +97,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub softcapped_swiglu: Option<WireSoftcapSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_release: Option<super::deployment::DynamicBankRelease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +112,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             model_id: None,
             checkpoint_compatibility: None,
             provenance_record: None,
+            compilation: None,
             placement_study: None,
             placement_profile: None,
             base_intermediate_size: 0,
@@ -118,6 +123,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             permanent_static: BTreeMap::new(),
             vocab_patches: Vec::new(),
             softcapped_swiglu: None,
+            bank_release: None,
             mode_grammars: BTreeMap::new(),
             bisimulation_receipt: None,
         }
@@ -154,6 +160,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
+            compilation: layer_manifest.compilation.clone(),
             placement_study: layer_manifest.placement_study,
             placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
@@ -164,6 +171,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             permanent_static,
             vocab_patches: layer_manifest.vocab_patches.clone(),
             softcapped_swiglu: layer_manifest.softcapped_swiglu,
+            bank_release: layer_manifest.bank_release.clone(),
             mode_grammars: layer_manifest.mode_grammars.clone(),
             bisimulation_receipt: layer_manifest.bisimulation_receipt.clone(),
         }
@@ -240,6 +248,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             model_id: self.model_id.clone(),
             checkpoint_compatibility: self.checkpoint_compatibility.clone(),
             provenance_record: self.provenance_record.clone(),
+            compilation: self.compilation.clone(),
             placement_study: self.placement_study,
             placement_profile: self.placement_profile.clone(),
             base_intermediate_size: self.base_intermediate_size,
@@ -250,6 +259,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             permanent_static,
             vocab_patches: self.vocab_patches.clone(),
             softcapped_swiglu: self.softcapped_swiglu,
+            bank_release: self.bank_release.clone(),
             mode_grammars: self.mode_grammars.clone(),
             bisimulation_receipt: self.bisimulation_receipt.clone(),
         })
@@ -260,7 +270,16 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         require_slots: bool,
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
+        if let Some(receipt) = &self.compilation {
+            receipt.validate()?;
+            if receipt.executable_sha256 != self.physical_executable_sha256()? {
+                return Err(V2CompilerError::InvalidConfig { context: "CompilationReceipt", reason: "fit receipt does not cover these executable coefficients".into() });
+            }
+        }
+
+
         self.verify_physical_executable()?;
+        self.verify_dynamic_bank_release()?;
         if let Some(receipt) = &self.placement_profile {
             receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
             for leaf in &receipt.leaves {
@@ -312,6 +331,13 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         if let Some(sc) = &self.softcapped_swiglu {
             sc.verify()?;
         }
+        let grammar_only = self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty())
+            && self.compilation.as_ref().is_some_and(|r| r.mode == super::fitting::CompilationMode::ReleaseSealed
+                && r.stages.len() == 1 && matches!(r.stages.values().next(), Some(super::fitting::FitDisposition::GrammarOnly { .. })))
+            && self.widened_slots == 0 && self.permanent_static.is_empty() && self.bisimulation_receipt.is_none();
+        if self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty()) && !grammar_only {
+            return Err(V2CompilerError::WireIntegrity("a passthrough-only release requires the explicit grammar-only publication".into()));
+        }
         let requires_no_widened_mlp = (!self.vocab_patches.is_empty()
             || !self.native_slot_replacements.is_empty()
             || !self.pin_intents.is_empty())
@@ -319,7 +345,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             && self.permanent_static.is_empty();
         if self.base_intermediate_size == 0
             || self.widened_slots > MAX_WIDENED_SLOTS
-            || (self.widened_slots == 0 && !requires_no_widened_mlp)
+            || (self.widened_slots == 0 && !requires_no_widened_mlp && !grammar_only)
         {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on manifests without widened MLP slots) and base_intermediate_size ({}) must be > 0",
@@ -505,6 +531,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         let receipt_requires_slots =
             self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
         if (require_slots || receipt_requires_slots)
+            && !grammar_only
             && total_slot_entries == 0
             && self.native_slot_replacements.is_empty()
             && self.pin_intents.is_empty()

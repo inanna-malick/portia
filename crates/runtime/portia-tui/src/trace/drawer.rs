@@ -5,7 +5,7 @@ use super::tokens::build_inline_control_token_line_spans;
 use crate::state::{ContextSpanKind, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, Mode};
+use portia_core::CartridgeBank;
 use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
 
 /// Build styled [`MixedTextContent`] lines for `SidebarMode::RawTokenTrace` (`PANE 2: CONTEXT WINDOW`).
@@ -56,6 +56,9 @@ pub fn build_right_context_window_lines(
                 "──[>> LOADED Base W_0 ({}) @ tok {:04}: {safe_reason}]──",
                 scale.format_base_trunk_descriptor(false),
                 ep.token_start,
+            ),
+            (Some(from), CartridgeBank::ThinkingStance) => format!(
+                "──[>> SWAPPED {from:?} ──> ThinkingStance @ tok {:04}: {safe_reason}]──", ep.token_start
             ),
             (Some(from), CartridgeBank::OrientTrunk) => format!(
                 "──[>> SWAPPED {from:?} ──> OrientTrunk ({}) @ tok {:04}: {safe_reason}]──",
@@ -116,10 +119,9 @@ pub fn build_right_context_window_lines(
                     ..
                 }
             ) {
-                if let Some(m) = Mode::parse_flexible(span.raw_text.trim().trim_end_matches(']')) {
+                if let Some(tid) = span.token_ids.first().filter(|_| router_note.is_none()) {
                     router_note = Some(format!(
-                        "  <-- (RouterPen: first_tok={} | ']'=60)",
-                        m.qwen35_first_token_id()
+                        "  <-- (RouterPen: first recorded token {tid})"
                     ));
                 }
             }

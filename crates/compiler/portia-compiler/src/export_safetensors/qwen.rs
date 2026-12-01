@@ -59,9 +59,6 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         if !options.native_slot_edits.is_empty() || !site_cart.native_slot_replacements.is_empty() {
             bail!("native SwiGLU slot replacements require a dense Qwen checkpoint");
         }
-        if site_cart.placement_profile.as_ref().is_some_and(|p|p.uses_measured_sites()) || site_cart.placement_study.is_some() || !matches!(options.placement_evidence, PlacementExportUse::RequireEvidence) {
-            bail!("physical placement evidence for this recurrent checkpoint is unavailable");
-        }
         if !site_cart.pin_intents.is_empty() {
             bail!("PinIntent requires a Qwen3.5 DeltaNet checkpoint");
         }
@@ -192,7 +189,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
 
     let mut emitted_banks: Vec<String> = Vec::new();
@@ -626,6 +623,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
+            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
+            .transpose()?,
         physical_targets,
         qwen3_fim_rows_sha256_before: fim_before_opt,
         qwen3_fim_rows_sha256_after: fim_after_opt,

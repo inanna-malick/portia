@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 
 fn build_obligation_solver_options(
     spec: &CategoryCompileOptions,
@@ -187,13 +188,31 @@ pub(in super::super) fn compile_obligation_records(
 
     for (ord, ob) in obligations.iter().enumerate() {
         let l = ob.layer_idx;
+        use super::super::spec::GateRowSource;
+        let (scoped, selected) = match &ob.gate_rows {
+            GateRowSource::Inherited => (None, None),
+            GateRowSource::ScopedSidecar { sibling_pair_ids } => {
+                anyhow::ensure!(ob.positive_activations.is_empty() && ob.negative_activations.is_empty(),
+                    "obligation {} declares both inline and scoped gate rows", ob.obligation_id);
+                let rows = |suffix| sc_mats.and_then(|m| m.get(&format!("{}.{suffix}", ob.obligation_id)))
+                    .with_context(|| format!("missing {}.{suffix}", ob.obligation_id));
+                let on = rows("positive_activations")?;
+                let off = rows("negative_activations")?;
+                anyhow::ensure!(!on.is_empty() && on.len() == off.len(), "unpaired scoped rows in {}", ob.obligation_id);
+                (Some((on, off)), Some(sibling_pair_ids))
+            }
+        };
         let ob_pairs: Vec<SiblingPairObservation> = spec
             .sibling_pairs
             .iter()
-            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l))
+            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l) && selected.is_none_or(|ids| ids.contains(&p.pair_id)))
             .cloned()
             .collect();
-        if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
+        if let Some(ids) = selected {
+            let actual: std::collections::BTreeSet<_> = ob_pairs.iter().map(|p| p.pair_id.clone()).collect();
+            anyhow::ensure!(&actual == ids && actual.len() == ob_pairs.len(),
+                "invalid scoped sibling IDs for {}", ob.obligation_id);
+        } else if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
             bail!(
                 "sibling_pairs supplied ({} total), but 0 match obligation `{}` at layer_idx={l}",
                 spec.sibling_pairs.len(),
@@ -243,7 +262,7 @@ pub(in super::super) fn compile_obligation_records(
         let dev_neg_mat = (!ob_dev_neg_rows.is_empty())
             .then(|| StateMatrix::from_rows("dev_guard_neg", &ob_dev_neg_rows))
             .transpose()?;
-        let pre_div = if spec.use_strict_pre_divergence_cursors {
+        let pre_div = if scoped.is_none() && spec.use_strict_pre_divergence_cursors {
             if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
                 return Err(V2CompilerError::InvalidConfig {
                     context: "compile_category_v2_bundle",
@@ -266,7 +285,7 @@ pub(in super::super) fn compile_obligation_records(
             None
         };
 
-        let pos_r = if !ob.positive_activations.is_empty() {
+        let pos_r = if let Some((on, _)) = scoped { on.clone() } else if !ob.positive_activations.is_empty() {
             ob.positive_activations.clone()
         } else if let Some((ref pc, _)) = pre_div {
             (0..pc.nrows()).map(|i| pc.row(i).to_vec()).collect()
@@ -309,7 +328,7 @@ pub(in super::super) fn compile_obligation_records(
         if spec.pos0_is_off_state {
             off_r.extend(p0_r.iter().cloned());
         }
-        if !ob.negative_activations.is_empty() {
+        if let Some((_, off)) = scoped { off_r.extend(off.iter().cloned()); } else if !ob.negative_activations.is_empty() {
             off_r.extend(ob.negative_activations.iter().cloned());
         } else if let Some((_, ref nc)) = pre_div {
             off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));
@@ -369,8 +388,8 @@ pub(in super::super) fn compile_obligation_records(
             .norm_gram_whiten_lambda
             .or(spec.norm_gram_whiten_lambda);
         let scaled: Vec<f64> = match (geom.norm_scale_by_layer.get(&l).or(geom.norm_scale.as_ref()), whiten_lam) {
-            // Stance vectors are measured residual directions, already in the write basis.
-            _ if ob.contrastive_stance.is_some() => unscaled,
+            // Both sources measure their readout in the residual write basis.
+            _ if ob.contrastive_stance.is_some() || matches!(ob.gate_rows, GateRowSource::ScopedSidecar { .. }) => unscaled,
             (Some(sc), Some(lam)) => whiten_readout_against_norm_weight(&unscaled, sc, lam)?,
             (Some(sc), None) => unscaled.iter().zip(sc).map(|(u, s)| u * s).collect(),
             (None, _) => unscaled,

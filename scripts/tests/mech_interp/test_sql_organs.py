@@ -22,7 +22,6 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from mech_interp.sql_organs import diagnostics_and_rails as rails
-from mech_interp.v6_compiler import compile_v6_cartridge as compiler
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from tests.mech_interp.fixtures import wire
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
@@ -596,34 +595,14 @@ class GateTests(unittest.TestCase):
                             torch.testing.assert_close(erased[:, 0], torch.zeros(1))
                             torch.testing.assert_close(ambig @ child[0], witness)
                             torch.testing.assert_close((query @ child[0])[0], received)
-                    layers[1].post_attention_layernorm = None
-                    layers.append(SimpleNamespace(input_layernorm=None, self_attn=SimpleNamespace(
-                        q_proj=weight(basis[80:84]), v_proj=weight(basis[84:86]),
-                        o_proj=weight(basis[86:88].T), q_norm=weight(torch.ones(2)))))
-                    def samples(axis):
-                        return 20 * basis[axis].repeat(8, 1)
-                    rows = ([samples(axis) for axis in range(4)], samples(4), samples(5), samples(6), samples(7), basis[91:92])
-                    meta = dict(row_trajectory_ids=[0] * 24, obligations=[dict(expected_mode=mode, bank_name='OrientTrunk',
-                        positive_prompt_indices=list(indices), background_prompt_indices=[16])
-                        for mode, indices in [('Result', range(8)), ('Read', range(8, 16))]])
-                    tensors = {'activations.1': torch.cat([samples(axis) for axis in (8, 9, 10)])}
-                    def capture(*args, eye_rows=None, **kwargs):
-                        for group in (eye_rows or {}).values():
-                            group.append(samples(9)[:1])
-                        return rows
-                    guard_rows = {}
-                    with patch.object(machine1, '_capture_machine1_rows', side_effect=capture), \
-                            patch.object(machine1, '_extract_top_vocab_basis', return_value=basis[92:93]):
-                        manifest = {'banks': {'OrientTrunk': {'1': [dict(w_gate=basis[65:66].tolist())]}}}
-                        _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
-                            meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows,
-                            tapes=[SimpleNamespace(world_id=0, decision=dict(warranted=True, rule="R0_chitchat_ask"))])
-                    deployed = torch.tensor(recv[0]['w_down'])[:, 0]
+                    # The physical receiver must also open every z half-space after projection
+                    # away from an already-deployed router gate at coordinate 65.
+                    constrained = machine1.build_cgs2_deltanet_nerve_vectors(
+                        model, tokenizer, 1, extra_recv_forb_basis=basis[65:66]
+                    )
+                    deployed = constrained["u_recv"].bfloat16().float()
                     self.assertLess(abs(deployed[65].item()), 1e-7)
                     self.assertTrue((z_rows[:3] @ deployed > 0).all())
-                    self.assertEqual((len(obs), len(recv), len(eyelid)), (4, 1, 1))
-                    self.assertEqual(guard_rows[f"negative_rows.OrientTrunk.1.{eyelid[0]['guard_organ']}"].shape[0], 8 + 3)
-                    self.assertNotIn('off_target_boundary_grazing_count', metrics)
 
     def test_receiver_opens_near_opposed_rows_after_projection(self):
         query = torch.tensor([0., 0., 1.])
@@ -775,25 +754,12 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(json.loads(output.read_bytes()), fresh)
                         self.assertEqual(rails._unwrap_sql_circuit_plan(json.loads(output.read_bytes())), frozen)
 
-    def test_cli_reserves_tag_before_writing_or_loading(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(compiler, '_run_v6_pipeline') as compile_rungs:
-            root = Path(directory)
-            def run(tag):
-                with patch.object(sys, 'argv', ['compile', '--tag', tag, '--out-root', directory, '--captures', 'unused']):
-                    compiler.main()
-            with compiler._reserve_tag(root, '2b'):
-                with self.assertRaisesRegex(FileExistsError, 'active SQL compilation'):
-                    run('2b')
-                compile_rungs.assert_not_called()
-                run('08b')
-            run('2b')
-            self.assertEqual([call.args[0].tag for call in compile_rungs.call_args_list], ['08b', '2b'])
 
     def test_module_help_from_repository_scripts(self):
         env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
         env.pop('PORTIA_SCRIPTS', None)
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run([sys.executable, '-m', 'mech_interp.v6_compiler.compile_v6_cartridge', '--help'],
+            result = subprocess.run([sys.executable, '-m', 'mech_interp.circuit_gpu_fitter', '--help'],
                                     cwd=directory, env=env, capture_output=True, text=True, check=True)
-        for option in ('--captures', '--tag', '--out-root', '--plan-source', '--skip-static-fusion'):
+        for option in ('--request', '--response', '--device', '--checkpoint'):
             self.assertIn(option, result.stdout)

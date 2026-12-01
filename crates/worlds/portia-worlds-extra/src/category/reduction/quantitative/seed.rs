@@ -1,5 +1,5 @@
 use super::{
-    dag, render, ComputationDag, Domain, Framing, Language, Operands, QuantitativeError,
+    dag, render, ComputationDag, Domain, Framing, Language, NarrativeSkin, Operands, QuantitativeError,
     QuantitativeTwinFamily, QUANTITATIVE_RENDERER_ID,
 };
 use crate::category::{
@@ -15,6 +15,7 @@ pub struct QuantitativeSeed {
     pub domain: Domain,
     pub language: Language,
     pub framing: Framing,
+    pub skin: NarrativeSkin,
     pub dag: ComputationDag,
     pub extreme: bool,
     pub debit_first: bool,
@@ -44,6 +45,7 @@ impl QuantitativeSeed {
         let domain = domains[idx("quant/domain", 4)];
         let language = Language::ALL[idx("quant/language", 6)];
         let framing = Framing::ALL[idx("quant/framing", 2)];
+        let skin = NarrativeSkin::ALL[idx("quant/skin", NarrativeSkin::ALL.len() as u64)];
         let dag = ComputationDag::ALL[idx("quant/dag", 6)];
         let extreme = tape.choose_bool(ShrinkStage::Leaf, "quant/extreme");
         let debit_first = tape.choose_bool(ShrinkStage::Leaf, "quant/debit_first");
@@ -54,6 +56,7 @@ impl QuantitativeSeed {
             domain,
             language,
             framing,
+            skin,
             dag,
             extreme,
             debit_first,
@@ -71,6 +74,7 @@ impl QuantitativeSeed {
             ("quant/domain", domain as i64),
             ("quant/language", self.language as i64),
             ("quant/framing", self.framing as i64),
+            ("quant/skin", self.skin as i64),
             ("quant/dag", self.dag as i64),
             ("quant/extreme", i64::from(self.extreme)),
             ("quant/debit_first", i64::from(self.debit_first)),
@@ -148,6 +152,7 @@ impl QuantitativeSeed {
             self.domain,
             self.language,
             self.framing,
+            self.skin,
             self.dag,
             &n,
             self.debit_first,
@@ -166,6 +171,15 @@ impl QuantitativeSeed {
             option_spans: Vec::new(),
         };
         Ok((CategoryWorldSpec::Reduction(Box::new(world)), prompt))
+    }
+
+    pub fn intervention(&self, family: QuantitativeTwinFamily) -> bool {
+        match family {
+            QuantitativeTwinFamily::MagnitudeFlinch => self.extreme,
+            QuantitativeTwinFamily::ClauseOrderAndSign => self.debit_first,
+            QuantitativeTwinFamily::RelevantDistractor => self.distractor,
+            QuantitativeTwinFamily::UnitScale => self.scaled,
+        }
     }
 
     pub(super) fn intervention_mut(&mut self, family: QuantitativeTwinFamily) -> &mut bool {
@@ -204,6 +218,7 @@ impl portia_core::domain::epistemic::BoundaryShrinkSource for QuantitativeSeed {
         let same_task = self.root == seed.root
             && self.domain == seed.domain
             && self.language == seed.language
+            && self.skin == seed.skin
             && self.framing == seed.framing
             && self.dag == seed.dag;
         let covered = (!seed.extreme || self.extreme)

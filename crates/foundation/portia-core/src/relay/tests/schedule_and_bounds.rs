@@ -1,4 +1,4 @@
-use crate::bpe::TOKEN_SPACE_READ;
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_READ};
 use crate::relay::*;
 use crate::{CartridgeBank, Mode, PenOwner};
 

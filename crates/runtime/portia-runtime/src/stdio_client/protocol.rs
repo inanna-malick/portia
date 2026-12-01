@@ -137,6 +137,8 @@ pub enum WorkerRequest {
         capture_residual: bool,
     },
     SampleToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_sampling: Option<crate::ThinkingSampling>,
         bank: CartridgeBank,
         pen: PenOwner,
         phase: RelayPhase,

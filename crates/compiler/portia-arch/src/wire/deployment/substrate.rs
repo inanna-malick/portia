@@ -1,0 +1,132 @@
+//! Full content identity of the native checkpoint beneath a phase-switched cartridge.
+use super::{hash_record, invalid};
+use crate::error::V2CompilerError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::Path;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledSubstrate {
+    pub base_intermediate_size: usize,
+    pub files: BTreeMap<String, String>,
+    pub sha256: String,
+}
+
+impl InstalledSubstrate {
+    /// Identify the index and all shards actually opened by the checkpoint loader.
+    /// The configured expert width on Inkling and the dense width on Qwen address
+    /// different physical MLPs.
+    pub fn read(dir: &Path) -> Result<Self, V2CompilerError> {
+        Self::inspect(dir, None)
+    }
+
+    /// Take the already streamed shard hashes from the surgeon while the staging directory is private.
+    pub fn from_staged(
+        dir: &Path,
+        patch: &safetensors_surgeon::PatchReceipt,
+    ) -> Result<Self, V2CompilerError> {
+        let hashes = patch
+            .shards
+            .iter()
+            .map(|s| (s.filename.clone(), s.sha256.clone()))
+            .collect();
+        Self::inspect(dir, Some(hashes))
+    }
+
+    fn inspect(
+        dir: &Path,
+        shard_hashes: Option<BTreeMap<String, String>>,
+    ) -> Result<Self, V2CompilerError> {
+        let discovered = safetensors_surgeon::discover_checkpoint_shards(dir).map_err(invalid)?;
+        let mut names = discovered.shard_filenames;
+        if let Some(hashes) = &shard_hashes {
+            if !names.iter().eq(hashes.keys()) {
+                return Err(invalid(
+                    "surgeon receipt does not cover installed checkpoint shards",
+                ));
+            }
+        }
+        names.extend(["config.json".to_owned(), "tokenizer.json".to_owned()]);
+        if discovered.index_json.is_some() {
+            names.insert("model.safetensors.index.json".to_owned());
+        }
+        for name in [
+            "generation_config.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "chat_template.jinja",
+        ] {
+            if dir.join(name).try_exists().map_err(invalid)? {
+                names.insert(name.to_owned());
+            }
+        }
+        let mut files = BTreeMap::new();
+        for name in names {
+            if let Some(digest) = shard_hashes.as_ref().and_then(|hashes| hashes.get(&name)) {
+                files.insert(name, digest.clone());
+                continue;
+            }
+            let path = dir.join(&name);
+            let mut input =
+                File::open(&path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut input, &mut hash).map_err(invalid)?;
+            files.insert(name, format!("{:x}", hash.finalize()));
+        }
+        let config_bytes = std::fs::read(dir.join("config.json")).map_err(invalid)?;
+        if format!("{:x}", Sha256::digest(&config_bytes)) != files["config.json"] {
+            return Err(invalid(
+                "checkpoint config changed during substrate inspection",
+            ));
+        }
+        let config: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(invalid)?;
+        let text = config.get("text_config").unwrap_or(&config);
+        let base_intermediate_size = text
+            .get("moe_intermediate_size")
+            .or_else(|| text.get("intermediate_size"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| invalid("installed substrate lacks physical intermediate size"))?;
+        let sha256 = hash_record(
+            b"portia.installed_substrate.v1",
+            &(base_intermediate_size, &files),
+        )?;
+        Ok(Self {
+            base_intermediate_size,
+            files,
+            sha256,
+        })
+    }
+
+    pub(super) fn validate(&self) -> Result<(), V2CompilerError> {
+        if self.base_intermediate_size == 0
+            || !self.files.contains_key("config.json")
+            || !self.files.contains_key("tokenizer.json")
+            || !self.files.keys().any(|n| n.ends_with(".safetensors"))
+            || self
+                .files
+                .values()
+                .any(|s| !portia_core::provenance::is_valid_sha256_hex(s))
+            || self.sha256
+                != hash_record(
+                    b"portia.installed_substrate.v1",
+                    &(self.base_intermediate_size, &self.files),
+                )?
+        {
+            return Err(invalid("invalid installed substrate content receipt"));
+        }
+        Ok(())
+    }
+
+    pub fn verify_at(&self, dir: &Path) -> Result<(), V2CompilerError> {
+        if &Self::read(dir)? != self {
+            return Err(invalid("installed substrate differs from bank release"));
+        }
+        Ok(())
+    }
+}

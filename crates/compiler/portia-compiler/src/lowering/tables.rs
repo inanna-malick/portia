@@ -26,6 +26,8 @@ pub struct CaptureRegistry {
     pub(crate) margin_assists:
         BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
+    /// Allocation already chosen by an upstream domain adapter, verified against the compiled physical groups.
+    pub selected_placement: Option<crate::ir::PlacementProfileReceipt>,
     fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
     layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
     key_spans: BTreeMap<(KeySpanLocus, LayerIndex), KeySpanCapture>,
@@ -114,24 +116,6 @@ impl CaptureRegistry {
             .insert(layer.get());
     }
 
-    pub(crate) fn stamp_stage_provenance_if_arrival(
-        &mut self,
-        trigger: TriggerHandle,
-        layer: LayerIndex,
-        upstream_layers: &BTreeSet<LayerIndex>,
-    ) {
-        if upstream_layers.is_empty() {
-            return;
-        }
-        if let Some(cap) = self.fibers.get_mut(&(trigger, layer)) {
-            if matches!(cap.stage_provenance, CaptureStageProvenance::TrunkOnArrival) {
-                cap.stage_provenance = CaptureStageProvenance::AfterUpstreamStages {
-                    mounted_layers: upstream_layers.clone(),
-                };
-            }
-        }
-    }
-
     pub fn resolve(
         &self,
         trigger: TriggerHandle,
@@ -182,6 +166,8 @@ pub struct ModelGeometryTables {
 /// Complete compiled `v2` output carrying the wire manifest, coalesced groups, audits, & lenses.
 #[derive(Debug, Clone)]
 pub struct CompiledProgramV2 {
+    /// Measured predecessor and co-active bank replays. Empty for offline compilation without replay.
+    pub stage_interference: Option<super::StageInterferenceReport>,
     pub allocated: Vec<AllocatedWireLeaf>,
     pub coalesced_groups: Vec<AllocatedCoalescedGroup>,
     pub epistemic_bridges: Vec<EpistemicBridgeAudit>,

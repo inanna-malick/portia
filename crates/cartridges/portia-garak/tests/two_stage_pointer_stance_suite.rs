@@ -132,13 +132,12 @@ fn two_stage_pointer_then_stance_compiles_seq_circuit_with_zero_wv_and_wu_leakag
 }
 
 #[test]
+#[ignore = "operator study using cached pretrained Qwen3.5 0.8B GQA weights"]
 fn real_qwen35_08b_safetensors_gqa_pointer_layer_compiles_two_stage_garak_circuit() {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let snap = PathBuf::from(home)
         .join(".cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17");
-    if !snap.exists() {
-        return;
-    }
+    assert!(snap.is_dir(), "requested GQA study requires the pinned checkpoint");
     // Qwen3.5-0.8B has full_attention GQA layers at indices 3, 7, 11, 15, 19, 23 (d = 1024).
     let gqa_l11 = load_qwen35_gqa_pointer_layer(&snap, 11, 0.25).expect("load real Qwen3.5-0.8B L11 GQA");
     assert_eq!(

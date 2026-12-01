@@ -22,7 +22,7 @@ pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
 pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
     is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryCompileOptions,
-    CategoryNativeMlpBlockSpec, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
+    CategoryNativeMlpBlockSpec, GateRowSource, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 
 use crate::cartridge_compile::MountTarget;
@@ -80,6 +80,7 @@ fn emit_zero_widen_identity_bundle(
             )
         })?;
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
@@ -309,6 +310,7 @@ fn emit_widened_or_dynamic_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
@@ -381,16 +383,15 @@ pub fn compile_category_v2_bundle(
     let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
     let mut bound_plan = plan.lowered().clone();
     let placement_profile = if let Some(m) = &spec.placement_measurements {
-        if let Some(source) = &m.source {
-            anyhow::ensure!(spec.checkpoint_revision.as_ref() == Some(&source.checkpoint_revision),
-                "placement measurements belong to a different checkpoint revision");
-        }
+        anyhow::ensure!(spec.checkpoint_revision.as_ref() == Some(&m.source.checkpoint_revision),
+            "placement measurements belong to a different checkpoint revision");
         crate::wire::placement::validate_topology(m.topology).map_err(anyhow::Error::msg)?;
         if bound_plan.topology.as_ref().is_some_and(|t| t.layer_attention_kinds.len() != m.topology.total_physical_layers()) {
             bail!("measurement topology differs from checkpoint layer count");
         }
         let c = bound_plan.circuit.as_ref().context("placement measurements require a circuit")?;
-        let (bound,receipt) = c.place(m)?;
+        let capacity=spec.placement_capacity(&bound_plan.placement)?;
+        let (bound,receipt) = c.place_with_resources(m, capacity, None)?;
         let physical = bound.into_physical()?;
         let capture = physical.capture_plan()?;
         if !bound_plan.capture_stages.is_empty() && bound_plan.capture_stages != capture.stages {
@@ -409,7 +410,7 @@ pub fn compile_category_v2_bundle(
         Some(receipt)
     } else {
         if let Some(circuit) = &bound_plan.circuit {
-            if let std::borrow::Cow::Owned(bound) = circuit.physical_for_compile(None)?.0 {
+            if let std::borrow::Cow::Owned(bound) = circuit.physical_for_compile(None, 0, None)?.0 {
                 bound_plan.circuit = Some(bound);
             }
         }
@@ -446,6 +447,7 @@ pub fn compile_category_v2_bundle(
         static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
     } = &plan.placement
     {
+        anyhow::ensure!(placement_profile.is_none(),"identity output cannot realize a measured placement allocation");
         return emit_zero_widen_identity_bundle(
             placement_profile.as_ref(),
             &spec,
@@ -494,6 +496,7 @@ pub fn compile_category_v2_bundle(
     {
         bail!("physical captures require a declared circuit");
     }
+    anyhow::ensure!(placement_profile.is_none(), "measured circuit placement requires physical slot-group captures; the single-slot category fitter cannot realize that allocation");
     let mut obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
     let mut scaffold_guard_outcomes = BTreeMap::new();
     for ob in &mut obligations {

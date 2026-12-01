@@ -524,6 +524,8 @@ fn category_v2_input_detection_and_validation_guards() {
         angle: ChordalAngleRad::new(0.28),
     });
     let plan_no_topo = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -683,6 +685,8 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         angle: ChordalAngleRad::new(0.24),
     });
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 2 },
@@ -870,6 +874,8 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
 
     let run_convention = |topo: PlanTopologyWitness, conv: RmsNormWeightConvention, tag: &str| {
         let p = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -950,30 +956,48 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     // candidates and verify the same decision accompanies every emitted control.
     let mut measured = spec_val.clone();
     let topology = json!({"prelude_layers": 2, "loop_layers": 0, "loop_passes": 1, "coda_layers": 0});
-    let mut curves = serde_json::Map::new();
-    for (i,role) in ["readability","causal_leverage"].into_iter().enumerate() {
+    measured["widened_slots"] = json!(4);
+    measured["lowered_circuit_plan_v2"]["placement"]["static_mode"]["widened_slots"] = json!(4);
+    measured["checkpoint_revision"] = json!("placement-fixture");
+    for (i,role) in ["readability","actuator_transmission"].into_iter().enumerate() {
         let name = format!("profile_{i}");
         let w = &mut measured["lowered_circuit_plan_v2"]["circuit"]["Parallel"][i]["Wire"];
         w["leaf_name"] = json!(name);
         w["organ"]["ResidualRotation"]["layer"] = json!(0);
         w["placement"] = json!({"kind":"profile_guided","role":role,"constraint":{"topology":topology,"first":0,"last":1}});
-        curves.insert(name, json!([{"site":"0","readability":-1.0,"causal_leverage":-2.0},{"site":"1","readability":2.0,"causal_leverage":3.0}]));
     }
-    measured["placement_measurements"] = json!({"topology":topology, "curves":curves});
+    let circuit: portia_compiler::Circuit = serde_json::from_value(measured["lowered_circuit_plan_v2"]["circuit"].clone()).unwrap();
+    let requests = circuit.placement_measurement_requests(serde_json::from_value(topology.clone()).unwrap(), 4, None).unwrap();
+    let observations: Vec<_> = requests.probes.into_iter().map(|probe| {
+        let measurement = match probe.role {
+            portia_compiler::ir::OrganRole::Readability => {
+                let row=json!({"positive_projection": if probe.site.layer.get()==0 {-1.0} else {2.0}, "negative_projection":0.0});
+                json!({"kind":"readability","readout_sha256":"d".repeat(64),"worlds":{"fit":row,"guard":row}})
+            }
+            portia_compiler::ir::OrganRole::ActuatorTransmission => {
+                let row=json!({"stock_margin":0.0,"turn_margin":if probe.site.layer.get()==0 {-2.0} else {3.0},"sham_margin":0.0});
+                json!({"kind":"actuator_transmission","angle_rad":4.0_f64.to_radians(),"promote_token":2,"suppress_token":1,
+                    "readout_sha256":"e".repeat(64),"motor_executable_sha256":"f".repeat(64),"worlds":{"fit":row,"guard":row}})
+            }
+        };
+        json!({"probe":probe,"upstream_executable_sha256":null,"measurement":measurement})
+    }).collect();
+    measured["placement_measurements"] = json!({"topology":topology, "observations":observations,
+        "source":{"checkpoint_revision":"placement-fixture","hook":"pre_mlp_normalized","registration_sha256":"a".repeat(64),
+            "worlds_sha256":"b".repeat(64),"fit_worlds":["fit"],"guard_worlds":["guard"]}});
+
     let mpath=tmp.path().join("profile.json");
     std::fs::write(&mpath,serde_json::to_vec(&measured).unwrap()).unwrap();
-    let resolved=compile_category_v2_bundle(&mpath,false,&active_out).unwrap();
-    let receipt=resolved.manifest.placement_profile.as_ref().unwrap();
-    assert_eq!(receipt.total_score, 5.0);
-    assert!(receipt.leaves.iter().all(|leaf| leaf.chosen.layer.get()==1));
-    assert!(resolved.manifest.permanent_static.contains_key(&LayerIndex::new(1)));
-    for path in [&sham_out, &perm_out].into_iter().chain(resolved.slot_ablation_out_jsons.iter()) {
-        let emitted: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(parse_manifest_or_nested(&emitted).placement_profile.as_ref(), Some(receipt));
-    }
+    let err=compile_category_v2_bundle(&mpath,false,&active_out).unwrap_err();
+    assert!(format!("{err:#}").contains("requires physical slot-group captures"));
 
-    // The two selected hosts now differ. Each uses its own RMSNorm and decision captures.
-    measured["placement_measurements"]["curves"]["profile_0"][0]["readability"] = json!(4.0);
+    // Ordinary single-slot controls still consume layer-specific RMSNorm and decision captures.
+    measured.as_object_mut().unwrap().remove("placement_measurements");
+    for i in 0..2 {
+        let wire=&mut measured["lowered_circuit_plan_v2"]["circuit"]["Parallel"][i]["Wire"];
+        wire["organ"]["ResidualRotation"]["layer"]=json!(i);
+        wire.as_object_mut().unwrap().remove("placement");
+    }
     let options = measured.as_object_mut().unwrap();
     for key in ["activations_safetensors", "activations_safetensors_sha256", "activations_logical_sha256",
                 "emit_sham_c1_out", "emit_label_permuted_out", "emit_slot_ablations_dir",
@@ -1036,6 +1060,8 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
         read_shard_bf16_bits_and_f64(&ckpt_dir, "model.embed_tokens.weight");
 
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,

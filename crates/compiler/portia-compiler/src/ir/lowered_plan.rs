@@ -96,6 +96,8 @@ impl PlanTopologyWitness {
 /// Versioned domain-parametric lowered circuit plan (`v2`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
+    pub fitting: Option<crate::cartridge_compile::gpu_fit::FitProgram>,
+    pub bank_routing: Option<portia_arch::wire::deployment::BankRoutingPlan>,
     pub schema_version: String,
     pub placement: CircuitPlacementKind,
     pub topology: Option<PlanTopologyWitness>,
@@ -115,6 +117,10 @@ pub struct PlanSymbolRef<T: portia_arch::ir_id::IrTag> {
 
 #[derive(Serialize, Deserialize)]
 struct WirePlan<D> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fitting: Option<crate::cartridge_compile::gpu_fit::FitProgram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bank_routing: Option<portia_arch::wire::deployment::BankRoutingPlan>,
     schema_version: String,
     placement: CircuitPlacementKind,
     topology: Option<PlanTopologyWitness>,
@@ -133,6 +139,8 @@ impl<D> LoweredCircuitPlan<D> {
         let mut stages = self.capture_stages.clone();
         doc.encode_parts(c.as_mut(), &mut stages)?;
         Ok(WirePlan {
+            fitting: self.fitting.clone(),
+            bank_routing: self.bank_routing.clone(),
             schema_version: self.schema_version.clone(),
             placement: self.placement.clone(),
             topology: self.topology.clone(),
@@ -160,6 +168,8 @@ impl<'de, D: Deserialize<'de>> Deserialize<'de> for LoweredCircuitPlan<D> {
             .decode_parts(circuit.as_mut(), &mut stages)
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
+            fitting: raw.fitting,
+            bank_routing: raw.bank_routing,
             schema_version: raw.schema_version,
             placement: raw.placement,
             topology: raw.topology,
@@ -690,6 +700,8 @@ mod tests {
             angle,
         });
         let dn_plan = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 8 },
@@ -708,7 +720,7 @@ mod tests {
         let band = crate::ir::StageBand::new(topology, portia_core::VisitStepIndex::new(3), portia_core::VisitStepIndex::new(5)).unwrap();
         profiled.circuit = Some(Circuit::wire(WireLeaf::new(loc.into(), Organ::ResidualRotation {
             layer: LayerIndex::new(9), target_dir: vec![1.0], angle,
-        }).with_placement(crate::ir::StagePlacement::ProfileGuided { role: crate::ir::OrganRole::CausalLeverage, constraint: band })));
+        }).with_placement(crate::ir::StagePlacement::ProfileGuided { role: crate::ir::OrganRole::ActuatorTransmission, constraint: band })));
         profiled.validate_topology_and_placement().unwrap();
         profiled.topology = Some(qwen3_dense_topology(7, 0));
         assert!(profiled.validate_topology_and_placement().is_err());
@@ -832,6 +844,8 @@ mod tests {
 
         // [control]: ZeroWidenIdentity (> 0) succeeds without topology or circuit.
         let zw_ok = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots: 8 },
@@ -858,6 +872,8 @@ mod tests {
 
         // [witness 1]: Non-ZeroWidenIdentity without topology fails closed unless allow_synth=true.
         let no_topo = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 4 },

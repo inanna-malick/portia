@@ -151,6 +151,7 @@ impl CartridgeTopologyProbe {
                 match bank {
                     CartridgeBank::ExoRole(_) => consider_map(site_map, &mut best),
                     CartridgeBank::Base
+                    | CartridgeBank::ThinkingStance
                     | CartridgeBank::OrientTrunk
                     | CartridgeBank::ModePlan(_)
                     | CartridgeBank::ModePayload(_)
@@ -193,6 +194,7 @@ impl CartridgeTopologyProbe {
                     }
                 }
                 CartridgeBank::Base
+                | CartridgeBank::ThinkingStance
                 | CartridgeBank::OrientTrunk
                 | CartridgeBank::ExoRole(_)
                 | CartridgeBank::PrefillSegment(_) => continue,

@@ -65,6 +65,8 @@ impl TryFrom<SqlPlanEnvelope> for LoweredSqlCircuitPlan {
 impl LoweredSqlCircuitPlan {
     pub(super) fn new(recipe: SqlRecipe, topology: PlanTopologyWitness) -> Result<Self, V2CompilerError> {
         Self::try_from(LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             placement: CircuitPlacementKind::DynamicRuntimeSpan,
             topology: Some(topology),
@@ -74,6 +76,8 @@ impl LoweredSqlCircuitPlan {
             sidecar_bindings: Vec::new(),
         })
     }
+
+    pub fn lowered(&self) -> &LoweredCircuitPlan<SqlPlanDomain> { &self.0 }
 
     pub fn topology(&self) -> &PlanTopologyWitness {
         self.0.topology.as_ref().expect("SQL construction validates checkpoint topology")

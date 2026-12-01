@@ -9,14 +9,14 @@ pub mod placement;
 use crate::discovery::gqa_bus::EpistemicAxis;
 use crate::error::V2CompilerError;
 use crate::ir::bus::EpistemicBus;
+use crate::ir::gqa::pointer_actuation::PointerActuation;
 use crate::ir::gqa::GqaWindow;
 use crate::ir::handles::{KeySpanLocus, Locus, TriggerHandle};
 use crate::ir::organ::Organ;
-use crate::ir::gqa::pointer_actuation::PointerActuation;
 use crate::ir::regalloc::allocate_neural_registers;
 use crate::ir::{Circuit, CircuitFrame};
 use portia_core::hylo::CollapsibleExt;
-use portia_core::LayerIndex;
+use portia_core::{LayerIndex, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use portia_arch::ir_id::EpistemicBusId;
@@ -25,6 +25,11 @@ use portia_arch::ir_id::EpistemicBusId;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureStageSpec {
     pub stage_index: usize,
+    /// IDs in the allocation for this circuit. A merged physical group is indivisible.
+    pub receiver_groups: BTreeSet<usize>,
+    pub predecessor_groups: BTreeSet<usize>,
+    /// Runtime bank at this cursor, or permanently resident on every bank.
+    pub mount: MountPolicy,
     /// Upstream host MLP layers that MUST be compiled and mounted before capturing this stage.
     pub upstream_mounted_layers: BTreeSet<LayerIndex>,
     pub triggers: BTreeSet<(TriggerHandle, LayerIndex)>,
@@ -64,25 +69,45 @@ struct StageLeafReq {
     layer: LayerIndex,
     key_span: Option<(KeySpanLocus, GqaWindow)>,
     benign_contrast: Option<(Locus, LayerIndex)>,
-    upstream_layers: BTreeSet<LayerIndex>,
 }
 
 pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2CompilerError> {
     let candidates = placement::capture(circuit, None)?;
     let needs_binding = circuit.collapse_frames(|frame: CircuitFrame<bool>| match frame {
         CircuitFrame::Wire(w) => w.host_mlp_layer().is_err(),
-        CircuitFrame::Parallel(a,b) | CircuitFrame::Seq(a,b) | CircuitFrame::Inhibit {high:a,low:b} => a || b,
-        CircuitFrame::Mounted{inner,..} | CircuitFrame::Scoped{inner,..} => inner,
+        CircuitFrame::Parallel(a, b)
+        | CircuitFrame::Seq(a, b)
+        | CircuitFrame::Inhibit { high: a, low: b } => a || b,
+        CircuitFrame::Mounted { inner, .. } | CircuitFrame::Scoped { inner, .. } => inner,
     });
     if needs_binding {
-        let all_triggers = candidates.iter().flat_map(|c|c.sites.iter().filter(|s|s.visit.get()==0).map(|s|(c.trigger,s.layer))).collect();
-        let causal_depth=circuit.collapse_frames(|f:CircuitFrame<usize>| match f {
-            CircuitFrame::Wire(_)=>1,
-            CircuitFrame::Seq(a,b)=>a+b,
-            CircuitFrame::Parallel(a,b)|CircuitFrame::Inhibit{high:a,low:b}=>a.max(b),
-            CircuitFrame::Scoped{inner,..}|CircuitFrame::Mounted{inner,..}=>inner
+        let all_triggers = candidates
+            .iter()
+            .flat_map(|c| {
+                c.sites
+                    .iter()
+                    .filter(|s| s.visit.get() == 0)
+                    .map(|s| (c.trigger, s.layer))
+            })
+            .collect();
+        let causal_depth = circuit.collapse_frames(|f: CircuitFrame<usize>| match f {
+            CircuitFrame::Wire(_) => 1,
+            CircuitFrame::Seq(a, b) => a + b,
+            CircuitFrame::Parallel(a, b) | CircuitFrame::Inhibit { high: a, low: b } => a.max(b),
+            CircuitFrame::Scoped { inner, .. } | CircuitFrame::Mounted { inner, .. } => inner,
         });
-        return Ok(CapturePlan { candidates, requires_binding: true, causal_depth, stages: Vec::new(), all_triggers, key_spans: BTreeSet::new(), benign_contrasts: BTreeSet::new(), epistemic_buses: Vec::new(), coalesced_slot_groups: 0, max_widened_slots_used: 0 });
+        return Ok(CapturePlan {
+            candidates,
+            requires_binding: true,
+            causal_depth,
+            stages: Vec::new(),
+            all_triggers,
+            key_spans: BTreeSet::new(),
+            benign_contrasts: BTreeSet::new(),
+            epistemic_buses: Vec::new(),
+            coalesced_slot_groups: 0,
+            max_widened_slots_used: 0,
+        });
     }
     let reg_plan = allocate_neural_registers(circuit, usize::MAX)?;
 
@@ -134,7 +159,6 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                     layer,
                     key_span,
                     benign_contrast,
-                    upstream_layers: BTreeSet::new(),
                 }])
             }
             CircuitFrame::Mounted { inner, .. } => inner,
@@ -156,7 +180,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
             }
             CircuitFrame::Seq(upstream_res, downstream_res) => {
                 let up = upstream_res?;
-                let mut down = downstream_res?;
+                let down = downstream_res?;
                 for u in &up {
                     for d in &down {
                         if u.layer >= d.layer {
@@ -169,86 +193,79 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                         }
                     }
                 }
-                let up_layers: BTreeSet<LayerIndex> = up.iter().map(|u| u.layer).collect();
-                for d in &mut down {
-                    d.upstream_layers.extend(up_layers.iter().copied());
-                }
                 let mut combined = up;
                 combined.extend(down);
                 Ok(combined)
             }
         },
     );
-    let mut leaves = leaves_res?;
-
-    // Propagate stage requirements across inhibitors so co-mounted inhibitors are captured on time:
-    let mut upstream_by_trig_layer: BTreeMap<(TriggerHandle, LayerIndex), BTreeSet<LayerIndex>> =
-        BTreeMap::new();
-    for lf in &leaves {
-        upstream_by_trig_layer
-            .entry((lf.trigger, lf.layer))
-            .or_default()
-            .extend(lf.upstream_layers.iter().copied());
-    }
-    for alloc in &reg_plan.allocated_wires {
-        let low_key = (alloc.wire.trigger(), LayerIndex::new(alloc.host_mlp_layer));
-        let low_up = upstream_by_trig_layer
-            .get(&low_key)
-            .cloned()
-            .unwrap_or_default();
-        for inh in &alloc.inhibited_by {
-            upstream_by_trig_layer
-                .entry((inh.trigger, inh.layer))
-                .or_default()
-                .extend(low_up.iter().copied());
-        }
-    }
-    for lf in &mut leaves {
-        if let Some(merged) = upstream_by_trig_layer.get(&(lf.trigger, lf.layer)) {
-            lf.upstream_layers = merged.clone();
-        }
-    }
-
-    type StageSortKey = (usize, usize, BTreeSet<LayerIndex>);
-    let mut stage_buckets: BTreeMap<StageSortKey, CaptureStageSpec> = BTreeMap::new();
+    let leaves = leaves_res?;
+    // Both the allocator and the syntax fold preserve left-to-right occurrence order.
+    // Use occurrences here: a trigger and even a host layer can be shared by different banks.
+    let mut buckets = BTreeMap::new();
     let mut all_triggers = BTreeSet::new();
     let mut key_spans = BTreeSet::new();
     let mut benign_contrasts = BTreeSet::new();
-
-    for (key_pair, up_set) in &upstream_by_trig_layer {
-        let max_up = up_set.iter().next_back().map_or(0, |l| l.get() + 1);
-        let skey = (up_set.len(), max_up, up_set.clone());
-        let bucket = stage_buckets.entry(skey).or_insert_with(|| CaptureStageSpec {
-            stage_index: 0,
-            upstream_mounted_layers: up_set.clone(),
-            triggers: BTreeSet::new(),
-            key_spans: BTreeSet::new(),
-            benign_contrasts: BTreeSet::new(),
-        });
-        bucket.triggers.insert(*key_pair);
-        all_triggers.insert(*key_pair);
-    }
-
-    for lf in &leaves {
-        let max_up = lf.upstream_layers.iter().next_back().map_or(0, |l| l.get() + 1);
-        let skey = (lf.upstream_layers.len(), max_up, lf.upstream_layers.clone());
-        let bucket = stage_buckets.get_mut(&skey).expect("trigger stage exists");
-        if let Some(ks) = lf.key_span {
-            bucket.key_spans.insert(ks);
-            key_spans.insert(ks);
+    let mut depth_by_group = BTreeMap::new();
+    let mut ordered_groups: Vec<_> = reg_plan.coalesced_groups.iter().collect();
+    ordered_groups.sort_by_key(|g| g.host_mlp_layer);
+    for group in ordered_groups {
+        let upstream = group.predecessor_groups.clone();
+        let depth = 1 + upstream
+            .iter()
+            .map(|id| depth_by_group[id])
+            .max()
+            .unwrap_or(0);
+        depth_by_group.insert(group.group_id, depth);
+        let layer = LayerIndex::new(group.host_mlp_layer);
+        let upstream_layers = upstream
+            .iter()
+            .map(|&id| LayerIndex::new(reg_plan.coalesced_groups[id].host_mlp_layer))
+            .collect();
+        let bound = group
+            .member_wire_indices
+            .iter()
+            .map(|&i| f64::from(reg_plan.allocated_wires[i].wire.receiver_input_bound))
+            .fold(f64::INFINITY, f64::min);
+        let stage = buckets
+            .entry((depth, upstream.clone(), group.mount_policy, bound.to_bits()))
+            .or_insert_with(|| CaptureStageSpec {
+                stage_index: 0,
+                receiver_groups: BTreeSet::new(),
+                predecessor_groups: upstream,
+                mount: group.mount_policy,
+                upstream_mounted_layers: upstream_layers,
+                triggers: BTreeSet::new(),
+                key_spans: BTreeSet::new(),
+                benign_contrasts: BTreeSet::new(),
+            });
+        stage.receiver_groups.insert(group.group_id);
+        stage.triggers.insert((group.trigger, layer));
+        stage.triggers.extend(
+            group
+                .inhibited_by
+                .iter()
+                .map(|inh| (inh.trigger, inh.layer)),
+        );
+        all_triggers.extend(stage.triggers.iter().copied());
+        for &i in &group.member_wire_indices {
+            debug_assert_eq!(group.trigger, leaves[i].trigger);
+            if let Some(ks) = leaves[i].key_span {
+                stage.key_spans.insert(ks);
+                key_spans.insert(ks);
+            }
+            if let Some(bc) = leaves[i].benign_contrast {
+                stage.benign_contrasts.insert(bc);
+                benign_contrasts.insert(bc);
+            }
         }
-        if let Some(bc) = lf.benign_contrast {
-            bucket.benign_contrasts.insert(bc);
-            benign_contrasts.insert(bc);
-        }
     }
-
-    let stages: Vec<CaptureStageSpec> = stage_buckets
+    let stages = buckets
         .into_values()
         .enumerate()
-        .map(|(idx, mut st)| {
-            st.stage_index = idx;
-            st
+        .map(|(i, mut stage)| {
+            stage.stage_index = i;
+            stage
         })
         .collect();
 
@@ -284,7 +301,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
     Ok(CapturePlan {
         candidates,
         requires_binding: false,
-        causal_depth: stages.len(),
+        causal_depth: depth_by_group.values().copied().max().unwrap_or(0),
         stages,
         all_triggers,
         key_spans,

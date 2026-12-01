@@ -13,9 +13,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
-from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
-from mech_interp.fisher_compiler.capture import verify_sql_plan_selection
-from mech_interp.fisher_compiler.router import project_auxiliary_rows
+from mech_interp.circuit_gpu_fitter.fisher import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.circuit_gpu_fitter.fisher.capture import verify_sql_plan_selection
+from mech_interp.circuit_gpu_fitter.fisher.router import project_auxiliary_rows
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
 from portia_schemas.capture_and_plan import resolved_sidecar_sha256
@@ -350,7 +350,7 @@ def verify_published_router(rails, model, manifest, plan, obligations, guard_tap
         rails['status'] = 'failed'
         return
 
-    from mech_interp.fisher_compiler.guard import evaluate_slot_entries_on_rows
+    from mech_interp.circuit_gpu_fitter.fisher.guard import evaluate_slot_entries_on_rows
     from mech_interp.model_hooks import _get_layers
 
     def world(row):

@@ -45,6 +45,8 @@ fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_templ
     let norm_weight = vec![1.0_f64; d];
 
     let base_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -187,6 +189,8 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
 
     let d = 16usize;
     let base_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -548,6 +552,8 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
     ];
     let spec = CategoryV2CompileInputSpec {
         plan: PlanInput::Inline(LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: "portia-circuit-plan-v2".into(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },

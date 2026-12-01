@@ -90,6 +90,16 @@ pub struct CategoryNativeMlpBlockSpec {
     pub max_allowed_ablation_delta_l2: f64,
 }
 
+/// Where this obligation obtains its paired gate observations. Explicit selection
+/// prevents a multi-subcone fit from silently using unrelated global examples.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum GateRowSource {
+    #[default]
+    Inherited,
+    ScopedSidecar { sibling_pair_ids: std::collections::BTreeSet<String> },
+}
+
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategorySlotObligationSpec {
@@ -102,6 +112,8 @@ pub struct CategorySlotObligationSpec {
     #[serde(skip)]
     pub declared_target_dir: Vec<f64>,
     pub obligation_id: String,
+    #[serde(default)]
+    pub gate_rows: GateRowSource,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<MountTarget>,
@@ -161,6 +173,7 @@ impl Default for CategorySlotObligationSpec {
             protected_stance_rows: Vec::new(),
             declared_target_dir: Vec::new(),
             obligation_id: String::new(),
+            gate_rows: GateRowSource::Inherited,
             layer_idx: 0,
             mount: None,
             stratum: None,
@@ -232,6 +245,10 @@ impl<'de> Deserialize<'de> for PlanInput {
             #[serde(deserialize_with = "present")]
             lowered_circuit_plan_v2: Option<LoweredCircuitPlan>,
             #[serde(deserialize_with = "present")]
+            fitting: Option<Option<crate::cartridge_compile::gpu_fit::FitProgram>>,
+            #[serde(deserialize_with = "present")]
+            bank_routing: Option<Option<portia_arch::wire::deployment::BankRoutingPlan>>,
+            #[serde(deserialize_with = "present")]
             schema_version: Option<String>,
             #[serde(deserialize_with = "present")]
             placement: Option<CircuitPlacementKind>,
@@ -256,6 +273,8 @@ impl<'de> Deserialize<'de> for PlanInput {
                 ("topology", fields.topology.is_some()),
                 ("domain_spec", fields.domain_spec.is_some()),
                 ("circuit", fields.circuit.is_some()),
+                ("fitting", fields.fitting.is_some()),
+                ("bank_routing", fields.bank_routing.is_some()),
                 ("capture_stages", fields.capture_stages.is_some()),
                 ("sidecar_bindings", fields.sidecar_bindings.is_some()),
             ] {
@@ -269,6 +288,8 @@ impl<'de> Deserialize<'de> for PlanInput {
             let mut capture_stages = fields.capture_stages.unwrap_or_default();
             crate::ir::IrDocument::new().decode_parts(circuit.as_mut(), &mut capture_stages).map_err(D::Error::custom)?;
             Ok(Self::Inline(LoweredCircuitPlan {
+                fitting: fields.fitting.flatten(),
+                bank_routing: fields.bank_routing.flatten(),
                 schema_version: fields.schema_version.ok_or_else(|| D::Error::missing_field("schema_version"))?,
                 placement: fields.placement.ok_or_else(|| D::Error::missing_field("placement"))?,
                 topology: fields.topology.flatten(),
@@ -300,6 +321,8 @@ fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
+    #[serde(default, skip_serializing_if = "crate::cartridge_compile::gpu_fit::FitEvidence::is_empty")]
+    pub fit_evidence: crate::cartridge_compile::gpu_fit::FitEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_study: Option<crate::wire::placement::PlacementIntervention>,
     #[serde(default)]
@@ -426,6 +449,15 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
 }
 
 impl CategoryCompileOptions {
+    /// Physical register budget used by both the probe scheduler and category compiler.
+    pub fn placement_capacity(&self, placement:&crate::ir::CircuitPlacementKind)->anyhow::Result<usize>{
+        use crate::ir::{CircuitPlacementKind,StaticPlacementMode};
+        match placement {
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::WidenedMlp { widened_slots } | StaticPlacementMode::ZeroWidenIdentity { widened_slots } } => Ok(*widened_slots),
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::NativeSlotReplace | StaticPlacementMode::ProjectedDenseAndVocab } => Ok(0),
+            CircuitPlacementKind::FixedTensorExecutor{..}|CircuitPlacementKind::DynamicRuntimeSpan => self.widened_slots.ok_or_else(||anyhow::anyhow!("a measured placement needs the declared physical slot capacity")),
+        }
+    }
     pub(super) fn twin_groups_at(&self, layer: usize) -> &[TwinFamilyFitGroup] {
         self.twin_family_groups_by_layer.get(&portia_core::LayerIndex::new(layer)).unwrap_or(&self.twin_family_groups)
     }
@@ -1057,7 +1089,7 @@ pub(super) fn hydrate_top_level_geometry(
 
     let convention = resolve_rmsnorm_convention(spec, plan, model_family)?;
     let hosts: std::collections::BTreeSet<_> = obligations.iter().map(|ob| ob.layer_idx).collect();
-    let layer_specific = spec.placement_measurements.is_some() && hosts.len() > 1;
+    let layer_specific = hosts.len() > 1;
     let mut norm_scale_by_layer = BTreeMap::new();
     for &layer in &hosts {
         let raw = spec.norm_weight_by_layer.get(&portia_core::LayerIndex::new(layer))

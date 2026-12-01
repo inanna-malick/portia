@@ -8,9 +8,9 @@ use super::mount_state::{
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
 use super::StdioQwenWorkerClient;
 use crate::episode::drive_single_relay_turn;
-use crate::error::{Result, RuntimeError, WorkerLaunchError};
-use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family, WorkerLaunchOptions};
-use portia_arch::model_identity::{inspect_cartridge, verify_measured_worker_hello, InspectedCartridge};
+use crate::error::{Result, WorkerLaunchError};
+use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family};
+use portia_arch::model_identity::{verify_measured_worker_hello, InspectedCartridge};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
@@ -111,30 +111,7 @@ impl StdioQwenWorkerClient {
             })?;
         }
         provenance.requested_model = requested_model.to_string();
-        let was_shell_temp = matches!(
-            self.mounted_cartridge,
-            MountedCartridgeState::ShellWorkerAllBanks
-        );
-        if was_shell_temp {
-            if !available_banks.is_empty() {
-                self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-            } else {
-                let unpatched = provenance
-                    .cartridge_path
-                    .as_deref()
-                    .is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
-                    && provenance.cartridge_sha256.is_none()
-                    && !provenance.cartridge_mounted;
-                if unpatched {
-                    self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-                } else {
-                    self.mounted_cartridge =
-                        MountedCartridgeState::LoadedManifest { available_banks };
-                }
-            }
-        } else if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
-            self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-        }
+        self.mounted_cartridge = self.mounted_cartridge.observe(&provenance, available_banks)?;
         self.executable_ready = executable_ready;
         self.provenance = provenance;
         Ok(())
@@ -200,6 +177,7 @@ impl StdioQwenWorkerClient {
                 self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
                 self.manifest_mode_grammars.clear();
                 self.provenance.cartridge_mounted = false;
+                self.provenance.bank_release = None;
                 self.provenance.cartridge_sha256 = None;
                 self.provenance.cartridge_path = None;
                 self.expected_handshake_cartridge = Some((false, None));
@@ -215,64 +193,18 @@ impl StdioQwenWorkerClient {
                         WorkerLaunchError::CartridgeNotRegularFile { path: resolved }.into(),
                     );
                 }
-                let opts = WorkerLaunchOptions {
-                    allow_cartridge_model_mismatch: true,
-                    ..Default::default()
-                };
-                let inspected = inspect_cartridge("unverified", Some(&resolved), &opts).map_err(|e| {
-                    RuntimeError::from(WorkerLaunchError::InvalidCartridgeManifest {
-                        path: resolved.clone(),
-                        detail: format!("{e:#}"),
-                    })
-                })?;
-                let (grammars, banks, mounted, sha) = match inspected {
-                    InspectedCartridge::UnpatchedBase { .. } => {
-                        (std::collections::BTreeMap::new(), BTreeSet::new(), false, None)
-                    }
-                    InspectedCartridge::Layer {
-                        provenance,
-                        manifest,
-                    } => {
-                        let mounted =
-                            !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
-                        let banks = manifest
-                            .banks
-                            .keys()
-                            .map(|k| k.bank())
-                            .filter(|b| *b != CartridgeBank::Base)
-                            .collect();
-                        (
-                            manifest.mode_grammars,
-                            banks,
-                            mounted,
-                            provenance.cartridge_sha256,
-                        )
-                    }
-                    InspectedCartridge::Site {
-                        provenance,
-                        manifest,
-                    } => {
-                        let mounted = !manifest.banks.is_empty()
-                            || !manifest.permanent_static.is_empty()
-                            || !manifest.vocab_patches.is_empty();
-                        let banks = manifest
-                            .banks
-                            .keys()
-                            .map(|k| k.bank())
-                            .filter(|b| *b != CartridgeBank::Base)
-                            .collect();
-                        (
-                            manifest.mode_grammars,
-                            banks,
-                            mounted,
-                            provenance.cartridge_sha256,
-                        )
-                    }
+                let inspected = super::pipes::load_inspected_manifest(&resolved)?;
+                let mount = MountedCartridgeState::from_inspected(&inspected);
+                let sha = inspected.provenance().cartridge_sha256.clone();
+                let release = inspected.provenance().bank_release.clone();
+                let (grammars, mounted) = match inspected {
+                    InspectedCartridge::UnpatchedBase { .. } => (Default::default(), false),
+                    InspectedCartridge::Layer { manifest, .. } => (manifest.mode_grammars, release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty()),
+                    InspectedCartridge::Site { manifest, .. } => (manifest.mode_grammars, release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty() || !manifest.vocab_patches.is_empty()),
                 };
                 self.manifest_mode_grammars = grammars;
-                self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
-                    available_banks: banks,
-                };
+                self.mounted_cartridge = mount;
+                self.provenance.bank_release = release;
                 self.provenance.cartridge_mounted = mounted;
                 self.provenance.cartridge_sha256 = sha.clone();
                 self.provenance.cartridge_path = Some(resolved.display().to_string());
@@ -339,6 +271,7 @@ impl StdioQwenWorkerClient {
         let inferred_mode = match bank {
             CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
             CartridgeBank::Base
+            | CartridgeBank::ThinkingStance
             | CartridgeBank::OrientTrunk
             | CartridgeBank::ExoRole(_)
             | CartridgeBank::ExoPlan(_)
@@ -363,7 +296,7 @@ impl StdioQwenWorkerClient {
         pen: PenOwner,
         phase: RelayPhase,
     ) -> Result<(u32, String)> {
-        let out = <Self as WorkerTransport>::sample_token(self, bank, pen, phase, None, None)?;
+        let out = <Self as WorkerTransport>::sample_token(self, bank, pen, phase, None, None, None)?;
         for &tid in &out.token_ids {
             let _ = <Self as WorkerTransport>::consume_token(
                 self,
@@ -378,7 +311,7 @@ impl StdioQwenWorkerClient {
 
     pub fn generate_turn_streaming_with_grammar_cancellable<G: PayloadGrammarAutomaton + ?Sized>(
         &mut self,
-        max_tokens_per_turn: usize,
+        decode_policy: crate::TurnDecodePolicy,
         grammar: &G,
         cancel_requested: Option<&AtomicBool>,
         on_event: impl FnMut(&RelayStreamEvent),
@@ -387,7 +320,7 @@ impl StdioQwenWorkerClient {
         let (completed, _) = drive_single_relay_turn(
             self,
             0,
-            max_tokens_per_turn,
+            decode_policy,
             grammar,
             &capture,
             cancel_requested,
@@ -398,12 +331,12 @@ impl StdioQwenWorkerClient {
 
     pub fn generate_turn_streaming_with_grammar<G: PayloadGrammarAutomaton + ?Sized>(
         &mut self,
-        max_tokens_per_turn: usize,
+        decode_policy: crate::TurnDecodePolicy,
         grammar: &G,
         on_event: impl FnMut(&RelayStreamEvent),
     ) -> Result<CompletedRelayTurn<QwenChatMlProtocol>> {
         self.generate_turn_streaming_with_grammar_cancellable(
-            max_tokens_per_turn,
+            decode_policy,
             grammar,
             None,
             on_event,

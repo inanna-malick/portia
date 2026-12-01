@@ -54,11 +54,27 @@ use portia_core::{LayerIndex, LoopSiteCoord};
 use serde::{Deserialize, Serialize};
 use std::ops::{BitAnd, BitOr, Shr};
 
+/// Maximum absolute displacement of a deployed BF16 receiver coordinate on matched replay rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from="f64", into="f64")]
+pub struct ReceiverInputBound(f64);
+
+impl TryFrom<f64> for ReceiverInputBound {
+    type Error = &'static str;
+    fn try_from(x:f64) -> Result<Self,Self::Error> {
+        if x.is_finite() && x>=0.0 { Ok(Self(x)) } else {Err("receiver input bound must be finite and nonnegative")}
+    }
+}
+impl From<ReceiverInputBound> for f64 {
+    fn from(x:ReceiverInputBound) -> Self {x.0}
+}
+
 /// Single-locus 2-slot `SO(d)` wire (`trigger` + `organ` + optional leaf name).
 /// Both `Locus` (`0 / +θ`) and `Axis` (`-θ / 0 / +θ`) drive any `Organ` uniformly!
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireLeaf<P = StagePlacement> {
     pub placement: P,
+    pub receiver_input_bound: ReceiverInputBound,
     pub trigger: TriggerHandle,
     pub organ: Organ,
     pub leaf_name: Option<String>,
@@ -68,7 +84,8 @@ impl<P> Serialize for WireLeaf<P> where P: Serialize + PartialEq + From<LoopSite
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let canonical = P::from(self.organ.host_mlp_layer().into());
-        let mut state = serializer.serialize_struct("WireLeaf", 2 + usize::from(self.placement != canonical) + usize::from(self.leaf_name.is_some()))?;
+        let mut state = serializer.serialize_struct("WireLeaf", 2 + usize::from(self.receiver_input_bound.0 != 0.) + usize::from(self.placement != canonical) + usize::from(self.leaf_name.is_some()))?;
+        if self.receiver_input_bound.0!=0. { state.serialize_field("receiver_input_bound",&self.receiver_input_bound)?; }
         state.serialize_field("trigger", &self.trigger)?;
         state.serialize_field("organ", &self.organ)?;
         if let Some(name) = &self.leaf_name { state.serialize_field("leaf_name", name)?; }
@@ -80,10 +97,10 @@ impl<P> Serialize for WireLeaf<P> where P: Serialize + PartialEq + From<LoopSite
 impl<'de,P: Deserialize<'de> + From<LoopSiteCoord>> Deserialize<'de> for WireLeaf<P> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self,D::Error> {
         #[derive(Deserialize)]
-        struct Raw<P> { trigger: TriggerHandle, organ: Organ, leaf_name: Option<String>, placement: Option<P> }
+        struct Raw<P> { #[serde(default)] receiver_input_bound: ReceiverInputBound, trigger: TriggerHandle, organ: Organ, leaf_name: Option<String>, placement: Option<P> }
         let raw = Raw::<P>::deserialize(d)?;
         let placement = raw.placement.unwrap_or_else(|| P::from(raw.organ.host_mlp_layer().into()));
-        Ok(Self { placement, trigger: raw.trigger, organ: raw.organ, leaf_name: raw.leaf_name })
+        Ok(Self { placement, receiver_input_bound:raw.receiver_input_bound, trigger: raw.trigger, organ: raw.organ, leaf_name: raw.leaf_name })
     }
 }
 
@@ -92,6 +109,7 @@ impl WireLeaf {
     pub const fn new(trigger: TriggerHandle, organ: Organ) -> Self {
         Self {
             placement: StagePlacement::Fixed {site: LoopSiteCoord::from_layer(organ.host_mlp_layer())},
+            receiver_input_bound: ReceiverInputBound(0.),
             trigger,
             organ,
             leaf_name: None,
@@ -290,7 +308,7 @@ impl Circuit<LoopSiteCoord> {
         self.map_wires(&mut |w| {
             let site = w.placement;
             if site.visit.get() != 0 { return Err(placement::error("physical layer manifest cannot address a nonzero loop visit")); }
-            Ok(WireLeaf { placement: StagePlacement::Fixed {site}, trigger: w.trigger, organ: w.organ.at_layer(site.layer)?, leaf_name: w.leaf_name.clone() })
+            Ok(WireLeaf { placement: StagePlacement::Fixed {site}, receiver_input_bound:w.receiver_input_bound, trigger: w.trigger, organ: w.organ.at_layer(site.layer)?, leaf_name: w.leaf_name.clone() })
         })
     }
 }

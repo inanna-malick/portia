@@ -298,7 +298,7 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
             {"placement_profile": {"leaves": [{"requested": {"kind": "profile_guided"}}]}},
             {"placement_profile": {**fixed, "source": {"guard_pass": True}}},
         ):
-            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "static export"):
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "requires verification"):
                 require_dynamic_mountable(manifest)
 
     def test_unexported_native_payload_is_rejected_by_worker_mount(self) -> None:

@@ -276,7 +276,7 @@ impl CalibrationTurnTokens {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalibrationPlanMode {
     OnPolicy {
-        max_plan_tokens: usize,
+        decode_policy: crate::TurnDecodePolicy,
     },
     TeacherForced {
         plan_line: String,
