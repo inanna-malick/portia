@@ -12,7 +12,7 @@ pub mod fitting;
 pub use portia_core::wire_layer as layer;
 mod dark_frame;
 pub mod manifest;
-pub use dark_frame::{CoactiveFrameOperand,RailFramePlan,RailFrameRequest,DarkReadoutClaim, DarkWireId, OmegaDarkFrame, RailCapturePlan, RailCaptureRequest, RailConsumerWitness};
+pub use dark_frame::{CoactiveFrameOperand,RailFramePlan,RailFrameRequest,DarkReadoutClaim, DarkWireId, OmegaDarkFrame, RailGuard, RailCapturePlan, RailCaptureRequest, RailConsumerWitness};
 mod pin_intent;
 pub use pin_intent::{FittedPinReceiver, FittedPinSlot, PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
 pub mod receipt;

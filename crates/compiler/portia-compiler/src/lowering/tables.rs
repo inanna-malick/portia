@@ -139,6 +139,7 @@ impl CaptureRegistry {
     }
 
     pub(crate) fn installed_margin_reader(checkpoint:&std::path::Path,layer:LayerIndex,witness:&portia_arch::wire::RailConsumerWitness)->Result<Vec<f32>,V2CompilerError> {
+        if !witness.guard.admits(None) {return Err(V2CompilerError::WireIntegrity("a margin rail requires whole-model disarmed output evidence".into()));}
         crate::export_safetensors::verify_installed_rail_producer(checkpoint,witness).map_err(|err|V2CompilerError::WireIntegrity(format!("installed margin rail: {err:#}")))?;
         if layer.get()==0 {return Err(V2CompilerError::WireIntegrity("pre-MLP margin reader must follow the native rail producer".into()));}
         let (shape,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(checkpoint,&format!("model.layers.{}.post_attention_layernorm.weight",layer.get()))?;

@@ -31,7 +31,7 @@ def _checked_request(raw: bytes, path: Path) -> dict:
     members(f, {
         "schema_version", "baseline", "producer", "layer", "effective_vocab", "physical_vocab",
         "hidden_size", "guard_input_ids", "consumer_prefixes", "frame", "producer_slot_lo",
-        "probe_count", "amplitude",
+        "probe_count", "amplitude", "guard",
     })
     f.get("schema_version").one_of(["portia-rail-capture-v1"])
     vocab = f.get("effective_vocab").uint(2**32)
@@ -40,6 +40,11 @@ def _checked_request(raw: bytes, path: Path) -> dict:
     if not f.get("layer").uint() or not f.get("probe_count").uint() or f.get("amplitude").number() <= 0:
         raise ValueError("invalid rail layer, probe count or gain")
     f.get("producer_slot_lo").uint()
+    guard = f.get("guard")
+    kind = guard.get("kind").one_of(["whole_model", "disarm_installed_readout"])
+    members(guard, {"kind"} if kind == "whole_model" else {"kind", "slot"})
+    if kind == "disarm_installed_readout":
+        guard.get("slot").text()
     f.get("frame").obj()
     prefixes = [tuple(t.uint(vocab - 1) for t in p.items()) for p in f.get("consumer_prefixes").items()]
     if len(prefixes) < 2 or prefixes[0] or len(set(prefixes)) != len(prefixes):
@@ -94,6 +99,16 @@ def _measure(checkpoint, device, request, arrays, *, producer):
         captured.append(out[:, -1, :])
 
     hook = receiver.register_forward_hook(capture_last) if producer else None
+    guard = request["guard"]
+    disarmed = None
+    if guard["kind"] == "disarm_installed_readout":
+        host = request["baseline"].get("recurrent_host")
+        if not host or host != request["producer"].get("recurrent_host"):
+            raise ValueError("rail control lacks the same installed native host on both arms")
+        slots = [s for s in host["slots"] if s["slot"] == guard["slot"] and s["layer"] == request["layer"]]
+        if len(slots) != 1:
+            raise ValueError("rail control requires exactly the nominated private readout")
+        disarmed = slots[0]
     guards = request["guard_input_ids"]
     registered = set(guards)
     # Run identical guard batches on both models; other IDs only supply the
@@ -109,12 +124,20 @@ def _measure(checkpoint, device, request, arrays, *, producer):
                     batch = ids[start:start + 16]
                     tokens = torch.tensor([prefix + [t] for t in batch], dtype=torch.long, device=device)
                     captured.clear()
-                    output = model(input_ids=tokens, use_cache=False, logits_to_keep=1)
+                    if producer or disarmed is None:
+                        output = model(input_ids=tokens, use_cache=False, logits_to_keep=1)
                     if producer:
                         if len(captured) != 1:
                             raise ValueError("stock consumer normalization did not fire exactly once")
                         arrays["consumer"][prefix_index, batch] = _bf16_rows(captured[0], len(batch), hidden)
                     if is_guard:
+                        if disarmed is not None:
+                            from ..stage_forward.shutter import suppress_recurrent_output
+                            # Measure the carrier's unintended output on both arms.
+                            # Full control activations above and sealed signed
+                            # shutter responses use the unmodified target head.
+                            with suppress_recurrent_output(model, disarmed):
+                                output = model(input_ids=tokens, use_cache=False, logits_to_keep=1)
                         row = prefix_index * len(guards) + start
                         logits[row:row + len(batch)] = _bf16_rows(output.logits[:, -1, :], len(batch), vocab)
                     del output
@@ -157,6 +180,7 @@ def capture_rail(request_path: Path, response_path: Path, *, baseline: Path, pro
     }
     request_sha = hashlib.sha256(raw).hexdigest()
     metadata = {
+        "guard": _json(request["guard"]),
         "producer_sha256": request["producer"]["sha256"],
         "baseline_sha256": request["baseline"]["sha256"],
         "prefixes": _json(prefixes), "consumer_layer": str(request["layer"]),
@@ -193,7 +217,7 @@ def capture_rail(request_path: Path, response_path: Path, *, baseline: Path, pro
             stream.seek(0)
             capture_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         sidecar = response_path.with_name(f"{response_path.stem}.{capture_sha}.safetensors")
-        witness = {key: request[key] for key in ("frame", "producer_slot_lo", "probe_count", "amplitude", "consumer_prefixes")}
+        witness = {key: request[key] for key in ("guard", "frame", "producer_slot_lo", "probe_count", "amplitude", "consumer_prefixes")}
         witness.update(producer=request["producer"], baseline=request["baseline"], request_sha256=request_sha,
                        capture_file=sidecar.name, capture_sha256=capture_sha)
         receipt = Path(temp) / "receipt"

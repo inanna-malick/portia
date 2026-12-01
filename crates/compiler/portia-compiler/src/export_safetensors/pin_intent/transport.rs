@@ -21,6 +21,26 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sum.finalize()))
 }
 
+fn validate_guard_target(
+    guard: portia_arch::wire::RailGuard,
+    baseline: &portia_arch::wire::deployment::InstalledSubstrate,
+    producer: &portia_arch::wire::deployment::InstalledSubstrate,
+    layer: usize,
+) -> Result<()> {
+    if let portia_arch::wire::RailGuard::DisarmInstalledReadout { slot } = guard {
+        let registered = baseline
+            .recurrent_host
+            .as_ref()
+            .and_then(|host| host.slots.iter().find(|s| s.slot == slot))
+            .context("disarmed rail guard must name a registered native slot")?;
+        ensure!(
+            producer.recurrent_host == baseline.recurrent_host && registered.layer.get() == layer,
+            "disarmed rail guard must retain the same native host and target receiver layer"
+        );
+    }
+    Ok(())
+}
+
 struct RegisteredRailCapture {
     path: PathBuf,
     layer: portia_core::LayerIndex,
@@ -33,11 +53,15 @@ impl RegisteredRailCapture {
             "invalid consumer capture filename");
         let base = dir.canonicalize()?;
         let path = base.join(name).canonicalize()?;
-        ensure!(path.starts_with(&base) && hash_file(&path)? == witness.capture_sha256,
-            "physical rail capture escaped custody or changed");
+        ensure!(path.starts_with(&base), "physical rail capture escaped custody");
+        ensure!(hash_file(&path)? == witness.capture_sha256, "native receiver capture digest mismatch");
 
         let (_, header) = read_safetensors_header(&path)?;
         let metadata = header.metadata().as_ref().context("missing physical consumer provenance")?;
+        let captured_guard: portia_arch::wire::RailGuard = serde_json::from_str(
+            metadata.get("guard").context("missing physical rail guard scope")?
+        )?;
+        ensure!(captured_guard == witness.guard, "rail guard scope differs from its capture");
         witness.producer.validate()?;
         witness.baseline.validate()?;
         ensure!(metadata.get("producer_sha256") == Some(&witness.producer.sha256)
@@ -49,6 +73,7 @@ impl RegisteredRailCapture {
         let prefixes: Vec<Vec<u32>> = serde_json::from_str(metadata.get("prefixes").context("capture prefix evidence missing")?)?;
         ensure!(prefixes == witness.consumer_prefixes, "capture prefix/layer custody mismatch");
         let layer = metadata.get("consumer_layer").context("missing physical rail layer")?.parse()?;
+        validate_guard_target(witness.guard, &witness.baseline, &witness.producer, layer)?;
         Ok(Self { path, layer: portia_core::LayerIndex::new(layer) })
     }
 }
@@ -128,6 +153,7 @@ pub fn prepare_rail_capture(
         baseline.sha256 != producer.sha256,
         "rail gain must be compared against a distinct baseline"
     );
+    validate_guard_target(plan.guard, &baseline, &producer, plan.layer)?;
     check_producer_rows(
         &source,
         &plan.frame,
@@ -137,6 +163,7 @@ pub fn prepare_rail_capture(
         &installed,
     )?;
     Ok(RailCaptureRequest {
+        guard: plan.guard,
         schema_version: "portia-rail-capture-v1",
         baseline,
         producer,
@@ -553,6 +580,18 @@ fn check_readout(
 }
 
 pub(super) fn receiver(
+    source: &Path,
+    evidence_dir: &Path,
+    w: &RailConsumerWitness,
+    layer: usize,
+    g: &Qwen35GeometryWitness,
+    vocab: usize,
+) -> Result<LexicalReceiver> {
+    ensure!(w.guard.admits(None), "a native input rail requires whole-model disarmed outputs");
+    receiver_rows(source, evidence_dir, w, layer, g, vocab)
+}
+
+pub(super) fn receiver_rows(
     source: &Path,
     evidence_dir: &Path,
     w: &RailConsumerWitness,

@@ -349,7 +349,7 @@ mod tests {
             recurrent_host: None,
             sha256: String::new(),
         };
-        let reference=RailConsumerWitness{frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
+        let reference=RailConsumerWitness{guard: Default::default(), frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
             rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline:substrate.clone(),request_sha256:String::new(),producer:substrate,capture_file:String::new(),capture_sha256:String::new()};
         let envelope=MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
             native_margin_readout:vec![0.,1.,0.,0.],commitment_readout:vec![0.,0.,1.,0.],target_margin:1.,saturation_deficit:1.};

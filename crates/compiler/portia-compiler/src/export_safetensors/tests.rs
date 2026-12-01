@@ -1044,7 +1044,7 @@ fn verify_transport_case(prepare: &str) {
     };
     export(&manifest, "base", "producer").unwrap();
     let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
-        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        guard: Default::default(), baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
         layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
