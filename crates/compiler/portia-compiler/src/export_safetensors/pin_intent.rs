@@ -1,53 +1,61 @@
 use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{model_identity::EffectiveTokenizer, wire::PinIntentSpec};
-use portia_tensor_vm::in_weight::RamHeadWeights;
-use safetensors_surgeon::{
-    read_checkpoint_tensor_f64, CheckpointPatchPlan, Qwen35AttentionPayload, Qwen35GeometryWitness,
-    Qwen35HybridWidenPlan, Qwen35LayerType,
+use portia_tensor_vm::in_weight::{
+    ports::{LexicalCommands, LexicalReceiver},
+    RamHeadWeights,
 };
+use safetensors_surgeon::{
+    read_checkpoint_tensor_f64, resolve_checkpoint_tensor_shard, CheckpointPatchPlan,
+    Qwen35AttentionPayload, Qwen35GeometryWitness, Qwen35HybridWidenPlan, Qwen35LayerType,
+};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
-/// Verify both the source and the fully composed checkpoint: vocabulary patches and
-/// upstream native/dense edits can change a command even when its layout remains valid.
-pub(super) fn verify_signals(checkpoint: &Path, specs: &[PinIntentSpec]) -> Result<()> {
+fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
+    let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
+    let (path, _, base, info) = resolve_checkpoint_tensor_shard(checkpoint, &names)?;
+    let mut stream = File::open(path)?;
+    stream.seek(SeekFrom::Start(
+        base.checked_add(info.data_offsets.0 as u64)
+            .context("tensor offset overflow")?,
+    ))?;
+    let mut sha = Sha256::new();
+    sha.update(format!("{:?}{:?}", info.dtype, info.shape));
+    let bytes = info.data_offsets.1 - info.data_offsets.0;
+    ensure!(
+        std::io::copy(&mut stream.take(bytes as u64), &mut sha)? == bytes as u64,
+        "truncated source for native clipboard"
+    );
+    Ok(sha.finalize().into())
+}
+
+pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpec]) -> Result<()> {
     if specs.is_empty() {
         return Ok(());
     }
-    let g = Qwen35GeometryWitness::read(checkpoint)?;
-    let tokenizer = EffectiveTokenizer::read(checkpoint)?;
-    let mut layers = BTreeMap::<usize, BTreeMap<usize, BTreeSet<u32>>>::new();
-    for s in specs {
-        s.validate(g.hidden_size())?;
-        let controls = layers.entry(s.layer.get()).or_default();
-        for p in s.ports() {
-            for (piece, &id) in &p.tokens {
-                ensure!(
-                    tokenizer.token_id(piece) == Some(id),
-                    "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
-                );
-            }
-            let triggers = p.tokens.values().copied().collect::<BTreeSet<_>>();
-            ensure!(
-                controls.get(&p.wire).is_none_or(|old| old == &triggers),
-                "PinIntent residual {} has inconsistent signals across clipboards",
-                p.wire
-            );
-            controls.insert(p.wire, triggers);
-        }
+    // A lexical first-layer reader is completely determined by these source
+    // tensors and the effective token table. Never re-fit to a changed stage.
+    for name in [
+        "embed_tokens.weight",
+        "layers.0.input_layernorm.weight",
+        "layers.0.linear_attn.norm.weight",
+    ] {
+        ensure!(
+            digest_tensor(source, name)? == digest_tensor(staged, name)?,
+            "staging changed the certified physical operand {name}"
+        );
     }
-    for (layer, controls) in layers {
-        portia_tensor_vm::in_weight::ports::verify_token_pulse_ports(
-            checkpoint,
-            &g,
-            layer,
-            tokenizer.effective_vocab_size(),
-            &controls,
-        )?;
-    }
+    let expected = EffectiveTokenizer::read(source)?;
+    let actual = EffectiveTokenizer::read(staged)?;
+    ensure!(
+        expected == actual,
+        "staging changed native clipboard tokenizer"
+    );
     Ok(())
 }
 
@@ -56,72 +64,76 @@ pub(super) fn lower(
     specs: &[PinIntentSpec],
     plan: CheckpointPatchPlan,
 ) -> Result<(CheckpointPatchPlan, Vec<ClipboardSlotPlacement>)> {
-    verify_signals(checkpoint, specs).context("verifying source PinIntent control signals")?;
     let g = Qwen35GeometryWitness::read(checkpoint)?;
-    let eps = g.rms_norm_eps();
-    let mut layers = BTreeMap::<usize, Vec<_>>::new();
-    for (_, (spec, slot)) in PinIntentSpec::slots_by_id(specs)? {
-        let layer = spec.layer.get();
+    let tokenizer = EffectiveTokenizer::read(checkpoint)?;
+    let mut commands = Vec::new();
+    let mut slots = Vec::new();
+    for spec in specs {
+        spec.validate(g.hidden_size())?;
         ensure!(
-            g.layer_type(layer) == Some(Qwen35LayerType::LinearAttention),
-            "PinIntent requires a DeltaNet layer, got {layer}"
+            spec.layer.get() == 0,
+            "a downstream register requires consumer evidence after the bootstrapped rail"
         );
-        layers
-            .entry(layer)
-            .or_default()
-            .push((spec.span_close.wire, slot));
+        ensure!(
+            g.layer_type(0) == Some(Qwen35LayerType::LinearAttention),
+            "native lexical register requires input-layer DeltaNet"
+        );
+        for p in spec.ports() {
+            for (piece, &id) in &p.tokens {
+                ensure!(
+                    tokenizer.token_id(piece) == Some(id),
+                    "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
+                );
+            }
+        }
     }
-    let heads = layers
-        .values()
-        .map(Vec::len)
-        .max()
-        .context("no PinIntent slots")?;
-    let mut hybrid = Qwen35HybridWidenPlan::zero_widen_identity(heads, 0, 0, plan.output_strategy);
+    for (_, (spec, slot)) in PinIntentSpec::slots_by_id(specs)? {
+            commands.push(LexicalCommands {
+                latch: slot.latch.tokens.values().copied().collect(),
+                clear: spec
+                    .span_close
+                    .tokens
+                    .values()
+                    .chain(slot.discharge.tokens.values())
+                    .copied()
+                    .collect(),
+                read: slot.read.tokens.values().copied().collect(),
+            });
+            slots.push(slot);
+    }
+    let receiver = LexicalReceiver::open(checkpoint, &g, tokenizer.effective_vocab_size())?;
+    let controls = receiver.cards(&commands)?;
+    let (shape, gains) = read_checkpoint_tensor_f64(
+        checkpoint,
+        &[
+            "model.layers.0.linear_attn.norm.weight",
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            "model.llm.layers.0.linear_attn.norm.weight",
+        ],
+    )?;
+    ensure!(
+        shape == [g.linear_value_head_dim()],
+        "invalid shared DeltaNet RMSNorm gain"
+    );
+    let gains: Vec<_> = gains.into_iter().map(|v| v as f32).collect();
+    let mut weights = RamHeadWeights::new(&g, slots.len())?;
     let mut placements = Vec::new();
     let values_per_key = g.linear_num_value_heads() / g.linear_num_key_heads();
-    for (layer, slots) in layers {
-        let names = [
-            "model.layers",
-            "model.language_model.layers",
-            "model.llm.layers",
-        ]
-        .map(|p| format!("{p}.{layer}.linear_attn.norm.weight"));
-        let (shape, norm) = read_checkpoint_tensor_f64(checkpoint, &names)?;
-        ensure!(
-            shape == [g.linear_value_head_dim()],
-            "invalid shared DeltaNet RMSNorm on layer {layer}"
-        );
-        let mut weights = RamHeadWeights::new(&g, heads)?;
-        for (head, (close, slot)) in slots.into_iter().enumerate() {
-            weights.pin_intent(
-                head,
-                slot.latch.wire,
-                slot.discharge.wire,
-                close,
-                slot.read.wire,
-                &slot.readout,
-                norm[0] as f32,
-                eps,
-            )?;
-            let key_head = g
-                .linear_num_key_heads()
-                .checked_add(head)
-                .context("clipboard key head overflow")?;
-            let value_head = key_head
-                .checked_mul(values_per_key)
-                .context("clipboard value head overflow")?;
-            placements.push(ClipboardSlotPlacement {
-                id: slot.id,
-                layer: portia_core::LayerIndex::new(layer),
-                key_head,
-                value_head,
-                address: 0,
-            });
-        }
-        hybrid.attention_payloads.insert(
-            layer,
-            Qwen35AttentionPayload::Delta(weights.into_payload()?),
-        );
+    for (head, (slot, card)) in slots.iter().zip(&controls).enumerate() {
+        weights.pin_intent(head, card, &slot.readout, &gains)?;
+        let key_head = g.linear_num_key_heads().checked_add(head).context("clipboard key head overflow")?;
+        placements.push(ClipboardSlotPlacement {
+            id: slot.id,
+            layer: portia_core::LayerIndex::new(0),
+            key_head,
+            value_head: key_head.checked_mul(values_per_key).context("clipboard value head overflow")?,
+            address: 0,
+        });
     }
+    let mut hybrid =
+        Qwen35HybridWidenPlan::zero_widen_identity(slots.len(), 0, 0, plan.output_strategy);
+    hybrid
+        .attention_payloads
+        .insert(0, Qwen35AttentionPayload::Delta(weights.into_payload()?));
     Ok((hybrid.append_attention_to(checkpoint, plan)?, placements))
 }

@@ -63,3 +63,5 @@
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p safetensors-surgeon --all-targets -- -D warnings"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon"
 ```
+
+`tests/hf_dark_pin.py` exercises the compiler-installed native clipboard against stock tied BF16 Qwen3.5, including disarmed vocabulary logits, two independent register readouts, and 1,000-token hold drift.
