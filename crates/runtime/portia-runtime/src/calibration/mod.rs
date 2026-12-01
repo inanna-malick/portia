@@ -260,6 +260,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         plan_token_start,
         router_top_token_ids,
         post_think: None,
+        thinking_entry_layers: Default::default(),
         oracle_mode,
         generated_plan_line,
         router_decision_layers,
@@ -292,8 +293,10 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let requested_bank = CartridgeBank::ThinkingStance;
     let resolved_bank = policy.resolve(requested_bank);
     let mut unconsumed_sample = None;
-    let result = step_post_think_untraced_thinking(
+    let mut thinking_entry_layers = Default::default();
+    let result = step_post_think_body(
         worker, resolved_bank, plan_mode, &mut span0_tids, &mut model_emission, &mut unconsumed_sample,
+        capture, &mut thinking_entry_layers,
     );
     let generated_plan_line = match result {
         Ok(body) => body,
@@ -436,6 +439,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         history_spans,
         plan_token_start: None,
         router_top_token_ids,
+        thinking_entry_layers,
         post_think: Some(CalibrationThinkingTrace {
             text: spans[0].text.clone(),
             token_ids: spans[0].token_ids.clone(),
@@ -455,13 +459,16 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     })
 }
 
-fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
+#[allow(clippy::too_many_arguments)]
+fn step_post_think_body<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     thinking_bank: CartridgeBank,
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
     model_emission: &mut Option<CalibrationThoughtEmission>,
     unconsumed_sample: &mut Option<(u32, String)>,
+    capture: &CaptureRequest,
+    entry_layers: &mut portia_core::LayerMap<portia_core::CapturedLayerState>,
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
@@ -506,7 +513,13 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             Ok(acc)
         }
         CalibrationPlanMode::OnPolicy { decode_policy } => {
-            span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
+            let opening = worker.prefill(
+                thinking_bank, PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope(POST_THINK_TURN_OPEN_PREFILL),
+                KvPrefillDisposition::AppendIntraTurnKv, capture,
+            )?;
+            span0_tids.extend(recorded_prefill_ids(opening.token_ids)?);
+            *entry_layers = opening.captured_layers;
             let emission_start = span0_tids.len();
             let max_plan_tokens = decode_policy.max_thinking_tokens;
             if max_plan_tokens == 0 {

@@ -24,6 +24,9 @@ pub enum SqlMeasurementDuty {
     Decision {
         rule: EpistemicRuleTag,
     },
+    ColdUninspectedHeadwind,
+    WarmPriorThoughtHeadwind,
+    PrecommitmentHabit { habit: portia_core::domain::epistemic::CognitiveHabit },
     RunawayThought,
     CompletedThought,
     EmitThoughtClose {
@@ -100,6 +103,11 @@ impl SqlRecipe {
         }
         if let Some(stance) = &self.stance {
             if let Some(token) = stance.thinking_close {
+                declared.insert("cold_uninspected_headwind".into(), D::ColdUninspectedHeadwind);
+                declared.insert("warm_prior_thought_headwind".into(), D::WarmPriorThoughtHeadwind);
+                for (habit, name) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT {
+                    declared.insert(name.into(), D::PrecommitmentHabit { habit });
+                }
                 for turn in 0..stance.motor.turns {
                     declared.insert(
                         format!("emit_think_close/turn_{turn}"),

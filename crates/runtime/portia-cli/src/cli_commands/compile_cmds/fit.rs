@@ -156,7 +156,7 @@ fn prepare_for_stage(
         .as_ref()
         .context("missing authored SQL plan")?;
     let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
-    let native_leaves=spec.slot_obligations.iter().filter(|ob|ob.physical_capture.is_some()).map(|ob|ob.obligation_id.clone()).collect();
+    let native_leaves=spec.slot_obligations.iter().filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some()).map(|ob|ob.obligation_id.clone()).collect();
     prepare_fit_at(
         &FitSource {
             plan: plan.lowered(),
