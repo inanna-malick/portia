@@ -14,6 +14,8 @@ import tempfile
 from types import SimpleNamespace
 from typing import Any, Iterator
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from unittest.mock import patch
 
 import matplotlib.axes
@@ -180,7 +182,7 @@ def _tiny_qwen35() -> Qwen3_5ForCausalLM:
     return Qwen3_5ForCausalLM(cfg).eval()
 
 
-def _sql_v1_plan(
+def _sql_recipe(
     *,
     aux_layer: int | None = None,
     with_coaxial_wire: bool = False,
@@ -191,7 +193,6 @@ def _sql_v1_plan(
         else []
     )
     return {
-        "schema_version": "portia-sql-circuit-plan-v1",
         "scale_tier": "sub1_b",
         "target_layer": 1,
         "aux_layer": aux_layer,
@@ -285,7 +286,8 @@ def _coaxial_bundle(
         vec[(i + 3) % d] = 1.0
         named[k] = vec.tolist()
 
-    plan = plan_override if plan_override is not None else _sql_v1_plan(aux_layer=0, with_coaxial_wire=True)
+    plan = plan_override if plan_override is not None else as_sql_plan(
+        _sql_recipe(aux_layer=0, with_coaxial_wire=True), family="Qwen/Qwen3-0.6B")
     meta = {
         "status": "activations",
         "model_family": "Qwen/Qwen3-0.6B",
@@ -582,70 +584,19 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
             compile_fisher_cartridge_from_captures,
         )
 
-        v1_plan = _sql_v1_plan(aux_layer=None, with_coaxial_wire=False)
-        self.assertEqual(_unwrap_sql_circuit_plan(v1_plan)["ribbon_bridge"], v1_plan["ribbon_bridge"])
-
-        # Category v2 plans (without legacy_sql_plan / ribbon_bridge) must raise actionable ValueError (never KeyError):
-        for dom_tag in ("category_discourse", "category_reduction"):
-            cat_v2 = {
-                "schema_version": "portia-circuit-plan-v2",
-                "placement": {
-                    "placement_kind": "static_hf_safetensors",
-                    "static_mode": {"static_mode": "widened_mlp", "widened_slots": 8},
-                },
-                "domain_spec": {
-                    "domain": dom_tag,
-                    "stratum_filter": None,
-                    "require_exact_bf16_zero": True,
-                },
-            }
-            with self.assertRaisesRegex(
-                ValueError,
-                r"portia-circuit-plan-v2.*portia-cli compile.*SQL v1",
-            ):
-                _unwrap_sql_circuit_plan(cat_v2)
-
-        # SQL v2 wrapper must unwrap legacy_sql_plan cleanly and compile identically to SQL v1:
-        sql_v2 = {
-            "schema_version": "portia-circuit-plan-v2",
-            "placement": {"placement_kind": "dynamic_runtime_span"},
-            "domain_spec": {
-                "domain": "sql",
-                "legacy_sql_plan": v1_plan,
-            },
-        }
-        unwrapped = _unwrap_sql_circuit_plan(sql_v2)
-        self.assertEqual(unwrapped["ribbon_bridge"], v1_plan["ribbon_bridge"])
-        self.assertEqual(unwrapped["orient_router"], v1_plan["orient_router"])
+        recipe = _sql_recipe(aux_layer=None, with_coaxial_wire=False)
+        envelope = as_sql_plan(recipe, family="Qwen/Qwen3-0.6B")
+        self.assertEqual(_unwrap_sql_circuit_plan(envelope), {"domain": "sql", **recipe})
 
         with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            cap_cat, _ = _coaxial_bundle(
-                td_p,
-                "cat_v2",
-                plan_override={
-                    "schema_version": "portia-circuit-plan-v2",
-                    "placement": {"placement_kind": "dynamic_runtime_span"},
-                    "domain_spec": {
-                        "domain": "category_discourse",
-                        "stratum_filter": None,
-                        "require_exact_bf16_zero": True,
-                    },
-                },
-            )
-            with self.assertRaisesRegex(
-                ValueError,
-                r"portia-circuit-plan-v2.*portia-cli compile.*SQL v1",
-            ):
-                compile_fisher_cartridge_from_captures(cap_cat, router_only=True, include_mode_plan=False)
-
-            cap_v1, _ = _coaxial_bundle(td_p, "sql_v1", plan_override=v1_plan)
-            cap_v2_sql, _ = _coaxial_bundle(td_p, "sql_v2", plan_override=sql_v2)
-            res_v1 = compile_fisher_cartridge_from_captures(cap_v1, router_only=True, include_mode_plan=False)
-            res_v2 = compile_fisher_cartridge_from_captures(cap_v2_sql, router_only=True, include_mode_plan=False)
-            wg_v1 = torch.tensor(res_v1["manifest"]["banks"]["OrientTrunk"]["1"][0]["w_gate"])
-            wg_v2 = torch.tensor(res_v2["manifest"]["banks"]["OrientTrunk"]["1"][0]["w_gate"])
-            self.assertTrue(torch.allclose(wg_v1, wg_v2, atol=1e-6))
+            for domain in ("category_discourse", "category_reduction"):
+                foreign = dict(envelope, domain_spec={"domain": domain, "require_exact_bf16_zero": True})
+                path, _ = _coaxial_bundle(Path(td), domain, plan_override=foreign)
+                with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, "domain_spec.domain"):
+                    compile_fisher_cartridge_from_captures(path, router_only=True, include_mode_plan=False)
+            path, _ = _coaxial_bundle(Path(td), "sql", plan_override=envelope)
+            compiled = compile_fisher_cartridge_from_captures(path, router_only=True, include_mode_plan=False)
+            self.assertTrue(compiled["manifest"]["banks"]["OrientTrunk"]["1"][0]["w_gate"])
 
     def test_g_sib_pair_retained(self) -> None:
         import mech_interp.fisher_compiler as fc

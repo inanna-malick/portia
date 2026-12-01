@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from types import SimpleNamespace
 
 from safetensors.torch import save_file
@@ -53,7 +55,7 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
     def test_enabled_payload_without_positive_fit_rows_fails(self) -> None:
         obligation = {"bank_name": "ModePayload:Read", "obligation_id": "read_opener",
                       "positive_prompt_indices": [0], "negative_prompt_indices": [], "background_prompt_indices": []}
-        state = SimpleNamespace(period_plan={"promote_token_id": 198, "newline_family_token_ids": [198]}, payload_plan={}, meta={"obligations": [obligation]},
+        state = SimpleNamespace(turn_framing={"kind": "post_think_direct"}, payload_plan={"close_token_id": 198}, meta={"obligations": [obligation]},
                                 fit_trajs={1}, traj_ids=[0], router_only=False, non_orient_obs_by_bank={})
         with self.assertRaisesRegex(ValueError, "read_opener.*no positive fit rows"):
             _SolveObligations.solve_payload(state)
@@ -337,7 +339,7 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             cpath = Path(td) / "v2_plan_bundle.json"
-            v2_plan = {"schema_version": "portia-circuit-plan-v2", "target_layer": 18}
+            v2_plan = as_sql_plan({"target_layer": 18})
             meta = {"lowered_circuit_plan": v2_plan}
             cpath.write_text(json.dumps(meta), encoding="utf-8")
             resolved = resolve_lowered_circuit_plan(cpath, meta)

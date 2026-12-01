@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from unittest.mock import patch
 
 from safetensors.torch import save_file
@@ -328,19 +330,16 @@ class CompilerSeams(unittest.TestCase):
             save_file({'activations.22': torch.ones(1, 2)}, sidecar)
             digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
             other = 'a' * 64
-            matching = dict(sidecar_rel_path='./acts.st', raw_safetensors_sha256=digest)
-            receipts = [dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256=other), matching]
-            legacy = dict(ribbon_bridge={}, activations_safetensors_sha256=digest.upper())
-            plan = dict(schema_version='portia-circuit-plan-v2', domain_spec=dict(domain='sql', legacy_sql_plan=legacy),
-                        sidecar_bindings=receipts)
+            matching = dict(sidecar_rel_path='./acts.st', raw_safetensors_sha256=digest, logical_capture_sha256='c' * 64)
+            receipts = [dict(matching, sidecar_rel_path='other/acts.st', raw_safetensors_sha256=other), matching]
+            plan = as_sql_plan(dict(ribbon_bridge={}), sidecar_bindings=receipts)
             data = dict(activations_safetensors=sidecar.name, sidecar_bytes_sha256=digest, lowered_circuit_plan=plan)
             capture.write_text(json.dumps(data))
             meta, tensors = load_capture_bundle(capture)
             self.assertEqual(meta['_opened_sidecar_bytes_sha256'], digest)
             self.assertEqual(_unwrap_sql_circuit_plan(plan, opened_sidecar=sidecar, base_dir=root)
                              ['activations_safetensors_sha256'], digest)
-            for changed in (dict(activations_safetensors_sha256=other),
-                            dict(sidecar_bindings=[*receipts, dict(matching, raw_safetensors_sha256=other)]),
+            for changed in (dict(sidecar_bindings=[*receipts, dict(matching, raw_safetensors_sha256=other)]),
                             dict(sidecar_bindings=receipts[:1])):
                 with self.subTest(changed=changed):
                     bad_plan = dict(plan, **changed)
@@ -354,15 +353,6 @@ class CompilerSeams(unittest.TestCase):
             capture.write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 _verify_preloaded_bundle_provenance(capture, dict(meta, activations_safetensors_sha256=other), tensors)
-
-    def test_sql_domain_normalization_cannot_hide_inner_digest(self):
-        inner = dict(ribbon_bridge={}, activations_safetensors_sha256='a' * 64)
-        for key in ('domain_spec', 'domain'):
-            plan = dict(schema_version='portia-circuit-plan-v2', sidecar_bytes_sha256='a' * 64,
-                        **{key: dict(domain=' SQL ', legacy_sql_plan=inner)})
-            self.assertEqual(_unwrap_sql_circuit_plan(plan), inner)
-            with self.assertRaisesRegex(ValueError, 'conflicts'):
-                _unwrap_sql_circuit_plan(dict(plan, sidecar_bytes_sha256='b' * 64))
 
     def test_path_aware_capture_readers_agree_on_second_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -425,7 +415,8 @@ class CompilerSeams(unittest.TestCase):
                       for layer, rows in data.pop(kind).items()}
             save_file(arrays, sidecar)
             digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-            plan['sidecar_bindings'] = [dict(sidecar_rel_path=sidecar.name, raw_safetensors_sha256=digest)]
+            plan['sidecar_bindings'] = [dict(sidecar_rel_path=sidecar.name, raw_safetensors_sha256=digest,
+                                            logical_capture_sha256='d' * 64)]
             data.update(activations_safetensors=sidecar.name, lowered_circuit_plan=plan)
             capture.write_text(json.dumps(data))
             meta, tensors = load_capture_bundle(capture)
@@ -647,7 +638,6 @@ class CompilerSeams(unittest.TestCase):
                 save_file(rows, sidecar)
                 digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
                 meta["sidecar_bytes_sha256"] = digest
-                meta["lowered_circuit_plan"]["activations_safetensors_sha256"] = digest
                 meta["activations_safetensors"] = sidecar.name
                 capture.write_text(json.dumps(meta))
                 return compile_fisher_cartridge_from_captures(capture, fit_trajs={0}, guard_trajs={1})
@@ -745,12 +735,13 @@ class CompilerSeams(unittest.TestCase):
             width = 32
             meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
             capture.write_text(json.dumps(meta))
-            plan = resolve_lowered_circuit_plan(capture, meta)
+            envelope = resolve_lowered_circuit_plan(capture, meta)
+            plan = envelope['domain_spec']
             diode = plan['payload_diodes']['result_array_open_diode']
             named = meta['compiler_weight_geometry']['named_token_unembeddings']
             named[str(diode['promote_token_id'])] = named['Result']
             named[str(diode['suppress_token_ids'][0])] = named['Ask']
-            meta['lowered_circuit_plan'] = plan
+            meta['lowered_circuit_plan'] = envelope
             rows = torch.tensor(meta.pop('activations')['22'])
             meta.pop('residuals')
             meta['capture_row_token_ids'] = [0] * len(rows)
@@ -813,7 +804,8 @@ class CompilerSeams(unittest.TestCase):
             width = 32
             meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-2B-Base', 6144)
             capture.write_text(json.dumps(meta))
-            plan = resolve_lowered_circuit_plan(capture, meta)
+            envelope = resolve_lowered_circuit_plan(capture, meta)
+            plan = envelope['domain_spec']
             newline = plan["payload_diodes"]["close_token_id"]
             named = meta['compiler_weight_geometry']['named_token_unembeddings']
             for ledge in plan['shared_induction_ledges'] + plan["turn_framing"]['step_zero_induction_ledges']:
@@ -821,7 +813,7 @@ class CompilerSeams(unittest.TestCase):
                 for tid in ledge['suppress_token_ids']:
                     named[str(tid)] = named['Read']
             named[str(plan["turn_framing"]['sentence_period_diode']['promote_token_id'])] = named['Result']
-            meta['lowered_circuit_plan'] = plan
+            meta['lowered_circuit_plan'] = envelope
 
             rows = torch.tensor(meta.pop('activations')['22'])
             meta.pop('residuals')

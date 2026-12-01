@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from unittest.mock import patch
 
 import torch
@@ -84,8 +86,7 @@ class WireTests(unittest.TestCase):
             tapes = load_operational_tapes(meta, tokenizer)
             fork = dict(fork_token_offset=1, promote_token_id=257, suppress_token_ids=[258], return_prefix_token_ids=[256])
             refusal = dict(name='payload_abstain_refusal_step0', promote_token_id=7, suppress_token_ids=[6])
-            meta['lowered_circuit_plan'] = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={},
-                                                shared_induction_ledges=[refusal])
+            meta['lowered_circuit_plan'] = as_sql_plan(dict(ribbon_bridge={}, shared_induction_ledges=[refusal]))
             from mech_interp.workbench import probe_result_and_abstain_cursor_shadowing
             with (patch.object(rails, 'CartridgeBankMounter'),
                   patch('mech_interp.sql_organs.wire_templates.result_contract', return_value=fork),
@@ -726,22 +727,24 @@ class GateTests(unittest.TestCase):
                 rails._count_grazing(torch.tensor(values))
 
     def test_embedded_plan_never_silently_replaced(self):
-        original = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=22)
+        original = as_sql_plan(dict(ribbon_bridge={}, target_layer=22))
         with tempfile.TemporaryDirectory() as directory, patch.object(rails, 'resolve_portia_cli_binary') as binary:
             output = Path(directory) / 'frozen.json'
             for _ in range(2):
                 plan = rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original), output)
-                self.assertEqual(plan, original)
+                self.assertEqual(plan, original['domain_spec'])
             with self.assertRaisesRegex(ValueError, 'frozen plan differs'):
-                rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=original | dict(target_layer=30)), output)
+                rails.freeze_plan('embedded', None, dict(lowered_circuit_plan=as_sql_plan(dict(ribbon_bridge={}, target_layer=30))), output)
             self.assertEqual(json.loads(output.read_bytes()), original)
             binary.assert_not_called()
 
     def test_fresh_plan_freezes_new_recipe_only_on_compatible_capture(self):
         digest = 'ab' * 32
-        original = dict(schema_version='portia-sql-circuit-plan-v1', scale_tier='mid2b',
-                        d_model=2048, target_layer=22, aux_layer=15, turn_framing={'kind': 'post_think_direct'}, ribbon_bridge={'wires': []})
-        fresh = dict(original, ribbon_bridge={'wires': ['new']})
+        recipe = dict(scale_tier='mid2b', d_model=2048, target_layer=22, aux_layer=15,
+                      turn_framing={'kind': 'post_think_direct'}, ribbon_bridge={'wires': []})
+        original = as_sql_plan(recipe)
+        binding = dict(sidecar_rel_path='rows.st', raw_safetensors_sha256=digest, logical_capture_sha256='34' * 32)
+        fresh = as_sql_plan(dict(recipe, ribbon_bridge={'wires': ['new']}), sidecar_bindings=[binding])
         meta = dict(lowered_circuit_plan=original, _opened_sidecar_bytes_sha256=digest)
         def emit(args, **_):
             Path(args[-1]).write_text(json.dumps(emitted))
@@ -750,12 +753,13 @@ class GateTests(unittest.TestCase):
             root = Path(tmp)
             for index, (emitted, capture_meta, error) in enumerate([
                 (fresh, meta, None),
-                (dict(fresh, activations_safetensors_sha256=digest.upper()), meta, None),
-                (fresh, dict(lowered_circuit_plan=dict(original, activations_safetensors_sha256=digest)), None),
+                (fresh, dict(lowered_circuit_plan=dict(original, sidecar_bindings=[binding])), None),
                 (fresh, dict(lowered_circuit_plan=original), 'verified'),
-                (dict(fresh, activations_safetensors_sha256='00' * 32), meta, 'SHA-256'),
+                (dict(fresh, sidecar_bindings=[]), meta, 'SHA-256'),
+                (dict(fresh, sidecar_bindings=[dict(binding, raw_safetensors_sha256='00' * 32)]), meta, 'SHA-256'),
                 (dict(fresh, schema_version='unknown'), meta, 'schema_version'),
-                *((dict(fresh, **{key: val}), meta, key) for key, val in
+                (dict(fresh, topology=dict(fresh['topology'], tie_word_embeddings=False)), meta, 'topology'),
+                *((dict(fresh, domain_spec=dict(fresh['domain_spec'], **{key: val})), meta, key) for key, val in
                   [('scale_tier', 'sub1b'), ('d_model', 1024), ('target_layer', 30), ('aux_layer', None)]),
             ]):
                 output = root / f'frozen{index}.json'
@@ -766,7 +770,8 @@ class GateTests(unittest.TestCase):
                         self.assertFalse(output.exists())
                     else:
                         frozen = rails.freeze_plan('fresh', root / 'capture.json', capture_meta, output)
-                        self.assertEqual(frozen, dict(fresh, activations_safetensors_sha256=digest))
+                        self.assertEqual(frozen, dict(fresh['domain_spec'], activations_safetensors_sha256=digest))
+                        self.assertEqual(json.loads(output.read_bytes()), fresh)
                         self.assertEqual(rails._unwrap_sql_circuit_plan(json.loads(output.read_bytes())), frozen)
 
     def test_cli_reserves_tag_before_writing_or_loading(self):

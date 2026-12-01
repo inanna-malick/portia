@@ -75,7 +75,9 @@ def freeze_plan(source, capture, meta, path):
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
             raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
-        for key in ('schema_version', 'scale_tier', 'd_model', 'target_layer', 'aux_layer'):
+        if raw["topology"] != embedded["topology"]:
+            raise ValueError("fresh Rust plan checkpoint topology differs from harvest")
+        for key in ('scale_tier', 'd_model', 'target_layer', 'aux_layer'):
             expected, actual = original.get(key), fresh.get(key)
             if (key != 'aux_layer' and expected is None) or type(actual) is not type(expected) or actual != expected:
                 raise ValueError(f'fresh Rust plan {key} differs from harvest: {actual!r} vs {expected!r}')
@@ -88,10 +90,9 @@ def freeze_plan(source, capture, meta, path):
         if not digest:
             raise ValueError('fresh Rust plan requires a verified capture sidecar SHA-256')
         fresh_digest = (fresh.get('activations_safetensors_sha256') or '').strip()
-        if fresh_digest and fresh_digest != digest:
+        if not fresh_digest or fresh_digest != digest:
             raise ValueError('fresh Rust plan sidecar SHA-256 differs from capture')
-        raw = dict(raw, activations_safetensors_sha256=digest)
-        selected = _unwrap_sql_circuit_plan(raw, **sidecar)
+        selected = fresh
     elif source != 'embedded':
         raise ValueError(f'unknown plan source: {source}')
     path.parent.mkdir(parents=True, exist_ok=True)

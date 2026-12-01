@@ -1,6 +1,5 @@
 """Cross-language seam tests: Rust emits the plan and the full live nursery receipt."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,9 +11,12 @@ from scripts.portia_schemas import (
 )
 
 
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
+from scripts.worker_common.checkpoint.cli_binary import try_resolve_portia_cli_binary
+
 ROOT = Path(__file__).resolve().parents[3]
-CLI = Path(os.environ.get("PORTIA_CLI_BIN") or
-           "/home/inanna/dev/argon-experiments/worktrees/wt-sqlx-multi-db/target/release/portia-cli")
+
+CLI = try_resolve_portia_cli_binary() or ROOT / "target/debug/portia-cli"
 
 
 def report_with(verdict):
@@ -138,7 +140,7 @@ class CompilerBoundaryTests(unittest.TestCase):
             self.assertIs(typed.lookup_diode_or_ledge(ledge.name), ledge)
             diode = typed.lookup_diode_or_ledge("result_array_open_diode")
             self.assertIs(diode, typed.payload_diodes.result_array_open_diode)
-            self.assertEqual(diode.promote_token_id, json.loads(plan.read_text())["payload_diodes"]["result_array_open_diode"]["promote_token_id"])
+            self.assertEqual(diode.promote_token_id, json.loads(plan.read_text())["domain_spec"]["payload_diodes"]["result_array_open_diode"]["promote_token_id"])
             self.assertIsNone(typed.lookup_diode_or_ledge("does_not_exist"))
 
     def test_counterfactual_arms_share_physical_fold(self):
@@ -159,9 +161,9 @@ class CompilerBoundaryTests(unittest.TestCase):
         row = {"obligation_id": "orient", "bank_name": "OrientTrunk", "layer": 22,
                "positive_prompt_indices": [0], "negative_prompt_indices": [1]}
         for declarations in ({"activations_safetensors_sha256": digest}, {"sidecar_bytes_sha256": digest},
-                             {"lowered_circuit_plan": {"activations_safetensors_sha256": digest}},
-                             {"lowered_circuit_plan": {"sidecar_bindings": [{"raw_safetensors_sha256": digest,
-                                                                           "logical_capture_sha256": "f"*64}]}}):
+                             {"lowered_circuit_plan": as_sql_plan({}, sidecar_bindings=[{
+                                 "sidecar_rel_path": "rows.st", "raw_safetensors_sha256": digest,
+                                 "logical_capture_sha256": "f"*64}])}):
             with self.subTest(declarations=declarations):
                 meta = CaptureMetadata.from_dict({**declarations, "model_family": "qwen", "checkpoint_revision": "rev",
                                                   "obligations": [row], "row_trajectory_ids": [3, 5]})
@@ -174,7 +176,8 @@ class CompilerBoundaryTests(unittest.TestCase):
 
     def test_capture_reader_rejects_conflicts_and_corruption(self):
         declarations = {"activations_safetensors_sha256": "1"*64,
-                        "lowered_circuit_plan": {"sidecar_bindings": [{"raw_safetensors_sha256": "2"*64}]}}
+                        "lowered_circuit_plan": as_sql_plan({}, sidecar_bindings=[{"sidecar_rel_path": "rows.st",
+                        "raw_safetensors_sha256": "2"*64, "logical_capture_sha256": "f"*64}])}
         with self.assertRaises(ValueError) as caught:
             CaptureMetadata.from_dict(declarations)
         for path in ("$.activations_safetensors_sha256", "$.lowered_circuit_plan.sidecar_bindings[0].raw_safetensors_sha256"):
@@ -195,10 +198,10 @@ class CompilerBoundaryTests(unittest.TestCase):
 
     def test_plan_requires_finite_floats_and_u32_tokens(self):
         diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0, "base_amp": 2}
-        plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 22,
+        plan = {"target_layer": 22,
                 "turn_framing": {"kind": "post_think_direct"},
                 "payload_diodes": {"close_token_id": 7, "include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
-        self.assertEqual(LoweredCircuitPlan.from_dict(plan).payload_diodes.result_array_open_diode.suppress_token_ids,
+        self.assertEqual(LoweredCircuitPlan.from_dict(as_sql_plan(plan)).payload_diodes.result_array_open_diode.suppress_token_ids,
                          (0xFFFF_FFFF,))
         for field, values, suffix in [
             ("suppress_weight", [float("nan"), float("inf"), float("-inf"), 10**400], ""),
@@ -208,18 +211,18 @@ class CompilerBoundaryTests(unittest.TestCase):
             for value in values:
                 plan["payload_diodes"]["result_array_open_diode"] = {**diode, field: value}
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(
-                    ValueError, r"\$\.payload_diodes\.result_array_open_diode\." + field + suffix + ":"
+                    ValueError, r"\$\.domain_spec\.payload_diodes\.result_array_open_diode\." + field + suffix + ":"
                 ):
-                    LoweredCircuitPlan.from_dict(plan)
+                    LoweredCircuitPlan.from_dict(as_sql_plan(plan))
 
     def test_postthink_framing_rejects_foreign_plan_fields(self):
-        plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 0,
+        plan = {"target_layer": 0,
                 "turn_framing": {"kind": "post_think_direct"},
                 "payload_diodes": {"close_token_id": 9, "include_closers": False, "base_payload_beta": 1}}
-        self.assertIsNone(LoweredCircuitPlan.from_dict(plan).lookup_diode_or_ledge("readonly_plan_step0_diode"))
+        self.assertIsNone(LoweredCircuitPlan.from_dict(as_sql_plan(plan)).lookup_diode_or_ledge("readonly_plan_step0_diode"))
         plan["turn_framing"]["step_zero_induction_ledges"] = []
         with self.assertRaisesRegex(ValueError, "post_think_direct cannot contain"):
-            LoweredCircuitPlan.from_dict(plan)
+            LoweredCircuitPlan.from_dict(as_sql_plan(plan))
 
     def test_manifest_bank_keys_match_canonical_worker_spellings(self):
         from scripts.worker_common import banks as worker

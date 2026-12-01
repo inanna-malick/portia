@@ -9,6 +9,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, recorded_turns
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -278,6 +280,13 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
             ("R10_result_after_verify", "Result", verified),
         ]
         n_rows = len(row_banks)
+        world_ids = [0] * n_rows
+        tokens = [0] * n_rows
+        selectors = {}
+        for router, payload, presence, token in ((readonly, readonly_payload, "non_empty", 64331),
+                                                 (verified, verified_payload, "empty", 8631)):
+            tokens[payload[0]:payload[2] + 1] = [1, 2, token]
+            selectors[router] = (payload[2], presence, [1, 2], token)
         x_mat = rng.normal(0.0, 1.0, size=(n_rows, d)).round(5).tolist()
         r_mat = (rng.normal(0.0, 0.02, size=(n_rows, d))).round(5).tolist()  # tiny residual norm so `rms_norm_eps` matters!
 
@@ -287,7 +296,6 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
             # Strong negative suppressor columns so anti-echo triggers on tiny residuals and depends on `rms_norm_eps`:
             ae_wd = (-4.0 * np.ones((d, 8), dtype=np.float32)).round(5).tolist()
             plan = {
-                "schema_version": "portia-circuit-plan-v2",
                 "scale_tier": "sub1_b",
                 "target_layer": 1,
                 "aux_layer": None,
@@ -329,6 +337,8 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                         }
                     ],
                     "readonly_plan_step0_diode": {
+                        "fork_token_offset": 0,
+                        "min_span_tokens": 3,
                         "promote_token_id": 763,
                         "suppress_token_ids": [3301],
                         "suppress_weight": 0.88,
@@ -340,6 +350,8 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                     "base_payload_beta": 1.0,
                     "include_closers": True,
                     "result_array_open_diode": {
+                        "fork_token_offset": 2,
+                        "min_span_tokens": 8,
                         "promote_token_id": 64331,
                         "suppress_token_ids": [8631],
                         "suppress_weight": 0.85,
@@ -355,11 +367,13 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "widened_slots": 64,
                 "activations": {"1": x_mat},
                 "residuals": {"1": r_mat},
-                "row_trajectory_ids": [0] * n_rows,
+                "row_trajectory_ids": world_ids,
+                "oracle_decisions": recorded_turns(router_turns, world_ids, selectors),
+                "capture_row_token_ids": tokens,
                 "capture_row_banks": row_banks,
                 "nonempty_result_fork_rows": [readonly_payload[2]],
                 "empty_result_fork_rows": [verified_payload[2]],
-                "lowered_circuit_plan": plan,
+                "lowered_circuit_plan": as_sql_plan(plan, family=fam),
                 "compiler_weight_geometry": {
                     "norm_weight": norm_w,
                     "named_token_unembeddings": named,
