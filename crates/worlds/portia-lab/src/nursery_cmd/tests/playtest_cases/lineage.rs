@@ -127,9 +127,9 @@ for line in sys.stdin:
             replayed.extend(batches.into_iter().flatten());
         }
     }
-    // The scripted worker acknowledges each text span with [1, 2] and consumes one
-    // token for each generated mode (1), plan (2), and greeting payload (3).
-    assert_eq!(replayed, [1, 2, 1, 2, 1, 1, 2, 2, 1, 2, 3, 1, 2]);
+    // The cold socket, user, and assistant opening each contributed [1, 2] to the parent KV.
+    // Its generated mode (1), plan (2), and greeting payload (3) follow in order.
+    assert_eq!(replayed, [1, 2, 1, 2, 1, 2, 1, 1, 2, 2, 1, 2, 3, 1, 2]);
 
     // Now test Failed Room 0 -> Checkpoint-Rescued Anaphoric Room 1:
     let (rescue_bank, _tbl2, _f2, rescue_read_sql, _ins2, rescue_update_sql) =

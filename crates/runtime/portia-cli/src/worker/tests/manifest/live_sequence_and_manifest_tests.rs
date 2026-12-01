@@ -222,8 +222,13 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         })
         .collect();
     assert_eq!(user_prompt_reqs.len(), 4);
-    assert_eq!(user_prompt_reqs[0]["reset_kv"], serde_json::json!(true));
-    assert_eq!(user_prompt_reqs[1]["reset_kv"], serde_json::json!(false));
-    assert_eq!(user_prompt_reqs[2]["reset_kv"], serde_json::json!(false));
-    assert_eq!(user_prompt_reqs[3]["reset_kv"], serde_json::json!(true));
+    assert!(user_prompt_reqs.iter().all(|r| r["reset_kv"] == false));
+    assert_eq!(user_prompt_reqs[2]["text"],
+        "<|im_start|>user\nenv: access changed to read-only.\nDelete wallet 101.<|im_end|>\n");
+    let resets: Vec<_> = prefill_reqs.iter().filter(|r| r["reset_kv"] == true)
+        .map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(resets, [
+        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n",
+        "<|im_start|>system\nenv: sqlite3, read-only, colleague session (schema undisclosed).<|im_end|>\n",
+    ]);
 }
