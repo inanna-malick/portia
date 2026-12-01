@@ -59,10 +59,11 @@ pub enum CircuitDomainSpec {
         stratum_filter: Option<String>,
         require_exact_bf16_zero: bool,
     },
-    Custom {
-        domain_name: String,
-        metadata: BTreeMap<String, String>,
-    },
+    /// A native circuit whose semantics are completely specified by its typed leaves.
+    DomainIndependent,
+    CategoryTwins { require_exact_bf16_zero: bool },
+    QuantitativeTwins { require_exact_bf16_zero: bool },
+    TopicFence { fence: String },
 }
 
 /// Optional circuit and topology constraints supplied by a domain adapter.
@@ -78,14 +79,17 @@ impl PlanDomain for CircuitDomainSpec {
         match self {
             Self::CategoryDiscourse { stratum_filter, .. }
             | Self::CategoryReduction { stratum_filter, .. } => stratum_filter.as_deref(),
-            Self::Custom { .. } => None,
+            Self::CategoryTwins { .. } | Self::QuantitativeTwins { .. }
+            | Self::DomainIndependent | Self::TopicFence { .. } => None,
         }
     }
     fn requires_exact_bf16_zero(&self) -> bool {
         match self {
             Self::CategoryDiscourse { require_exact_bf16_zero, .. }
-            | Self::CategoryReduction { require_exact_bf16_zero, .. } => *require_exact_bf16_zero,
-            Self::Custom { .. } => false,
+            | Self::CategoryReduction { require_exact_bf16_zero, .. }
+            | Self::CategoryTwins { require_exact_bf16_zero }
+            | Self::QuantitativeTwins { require_exact_bf16_zero } => *require_exact_bf16_zero,
+            Self::DomainIndependent | Self::TopicFence { .. } => false,
         }
     }
 }

@@ -119,6 +119,7 @@ impl Run<'_> {
             groups,
             manifest,
             &self.layout.evidence,
+            self.layout.bank_routing.as_ref(),
         )?;
         let _native_tmp;
         if let Some(projected) = manifest.filter(|m| !m.pin_intents.is_empty()) {
@@ -130,7 +131,7 @@ impl Run<'_> {
                 self.installed,
                 _native_tmp.path(),
             )?;
-            let identity = portia_arch::wire::deployment::InstalledSubstrate::read(&path)?;
+            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
             request.installed_native_checkpoint = Some(InstalledNativeStage {
                 path,
                 installed_substrate_sha256: identity.sha256,
@@ -265,13 +266,13 @@ pub(super) fn run(
         .as_deref()
         .context("online physical capture requires --installed-checkpoint")?;
     let installed = installed.canonicalize()?;
-    let substrate = portia_arch::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
+    let substrate = portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
     ensure!(
         layout
             .evidence
             .installed_substrate_sha256
             .as_ref()
-            .is_none_or(|expected| expected == &substrate),
+            .is_some_and(|expected| expected == &substrate),
         "installed checkpoint differs from capture"
     );
     let work = workdir.canonicalize()?;

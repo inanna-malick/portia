@@ -66,16 +66,21 @@ pub fn project_stage_manifest(
                             || match (&canonical.rail_init, &p.rail_init, canonical.layer.get()) {
                                 (Rail::Token0SwiGlu, Rail::CapturedToken0SwiGlu(_), 1..) => true,
                                 (Rail::DirectNative, Rail::FittedSemantic(real), 0) => {
-                                    g.mount_policy == MountPolicy::PermanentStatic && real.rail.is_none()
+                                    g.mount_policy == MountPolicy::PermanentStatic
+                                        && real.rail.is_none()
                                 }
                                 (Rail::Token0SwiGlu, Rail::FittedSemantic(real), 1..) => {
-                                    g.mount_policy == MountPolicy::PermanentStatic && real.rail.is_some()
+                                    g.mount_policy == MountPolicy::PermanentStatic
+                                        && real.rail.is_some()
                                 }
                                 (
                                     Rail::CapturedToken0SwiGlu(original),
                                     Rail::FittedSemantic(real),
                                     1..,
-                                ) => g.mount_policy == MountPolicy::PermanentStatic && real.rail.as_ref() == Some(original),
+                                ) => {
+                                    g.mount_policy == MountPolicy::PermanentStatic
+                                        && real.rail.as_ref() == Some(original)
+                                }
                                 _ => false,
                             })
                 });
@@ -223,16 +228,38 @@ pub(super) fn measure_stage(
 ) -> Result<super::StageInterferenceReceipt, V2CompilerError> {
     let (source, tape) = obs.predecessor;
     let mut original = tape.clone();
-    let isolated_sha = projected_executable(manifest, allocation, &stage.predecessor_groups)?;
-    original.verify(isolated_sha.as_deref(), stage, source, stages, allocation)?;
+    let isolated_mount = project_stage_manifest(manifest, allocation, &stage.predecessor_groups)?;
+    let isolated_sha = isolated_mount
+        .as_ref()
+        .map(|m| m.physical_executable_sha256())
+        .transpose()?;
+    original.verify(
+        isolated_sha.as_deref(),
+        &replay::installed_banks(isolated_mount.as_ref()),
+        stage,
+        source,
+        stages,
+        allocation,
+    )?;
     let groups = original.deployed_groups(stage, allocation);
     let mut deployed;
     let (physical, replay) = match (groups == stage.predecessor_groups, obs.deployed) {
         (true, None) => (source, &original),
         (false, Some((rows, replay))) => {
             deployed = replay.clone();
-            let sha = projected_executable(manifest, allocation, &groups)?;
-            deployed.verify(sha.as_deref(), stage, rows, stages, allocation)?;
+            let mount = project_stage_manifest(manifest, allocation, &groups)?;
+            let sha = mount
+                .as_ref()
+                .map(|m| m.physical_executable_sha256())
+                .transpose()?;
+            deployed.verify(
+                sha.as_deref(),
+                &replay::installed_banks(mount.as_ref()),
+                stage,
+                rows,
+                stages,
+                allocation,
+            )?;
             (rows, &deployed)
         }
         _ => {

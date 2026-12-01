@@ -69,8 +69,9 @@ pub struct WsmHarvestMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantitative_boundaries: Vec<QuantitativeBoundaryReceipt>,
     pub divergent_pairs_count: usize,
-    #[serde(default)]
-    pub measured_capture_dtype: String,
+    pub measured_capture_dtype: ComputeDtype,
+    pub world_source: crate::category::WsmWorldSource,
+    pub magnitude_band: portia_worlds_extra::category::reduction::quantitative::MagnitudeProfile,
     pub supervision: Vec<super::harvest_runner::supervision::HarvestSupervision>,
     #[serde(default)]
     pub exact_bf16_zero: bool,

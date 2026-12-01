@@ -122,7 +122,12 @@ pub(in crate::recipes) fn sql_fit_program(
             name.clone_from(&leaf.scoped);
         }
     }
+    let required_stages = recipe.circuit.capture_plan()?.candidates.into_iter()
+        .map(|candidate| candidate.rule)
+        .chain(kernels.iter().map(|kernel| kernel.key.clone()))
+        .collect();
     Ok(FitProgram {
+        required_stages,
         required_packs: ["original", "logbook", "journal", "docket"]
             .map(str::to_owned)
             .into(),
