@@ -2911,7 +2911,7 @@ fn arb_runtime_grammar_spec() -> BoxedStrategy<GrammarCartridgeSpec> {
         Just(r#"start: "{\"pat\":\"x\"}""#.to_string()),
         Just("start: /[a-z0-9_]+/\n".to_string()),
     ]
-    .prop_map(GrammarCartridgeSpec::LarkGrammar);
+    .prop_map(GrammarCartridgeSpec::lark);
     let schema = Just(GrammarCartridgeSpec::JsonSchema(serde_json::json!({
         "type": "object",
         "properties": {"cmd": {"type": "string"}},
