@@ -436,7 +436,15 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
-            if registered==Some(None){continue;}
+            if registered == Some(None) {
+                ensure!(mode == CompilationMode::WindTunnelRapid,
+                    "release stage {key} lacks the physical intervention history for {} row {}", r.world_id, r.row);
+                // A deflated lane still has measured static operands. Replaying its
+                // tokens through stock weights cannot reconstruct its intervention.
+                if physical_rows.is_some() || !group.predecessor_groups.is_empty() {
+                    continue;
+                }
+            }
             applied_rows.push(r.clone());
             ensure!(
                 known.insert((r.role, r.row)),
