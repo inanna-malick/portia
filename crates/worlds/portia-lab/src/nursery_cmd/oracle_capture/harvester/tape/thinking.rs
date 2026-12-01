@@ -67,9 +67,21 @@ impl OperationalTape {
         &'a self, current: &ThoughtEntry<'_>, lineage: &ThoughtLineage<'a>, close: TokenId,
     ) -> Result<Option<ThoughtEntry<'a>>> {
         let ancestry = self.ancestry(Some(current.turn.history))?;
-        let Some(prefix) = ancestry.iter().rev().map(|&i| &self.prefixes[i]).find(|p| {
-            matches!(self.spans[p.span].kind, EpisodeSpanKind::AssistantCollapsedSpan{collapsed_index:0,..})
-        }) else {return Ok(None)};
+        let mut spans=ancestry.iter().rev().map(|&i| &self.prefixes[i]);
+        let mut most_recent=None;
+        let prefix=loop {
+            let Some(p)=spans.next() else {return Ok(None)};
+            match self.spans[p.span].kind {
+                EpisodeSpanKind::AssistantCollapsedSpan{turn_index,collapsed_index}=>{
+                    if *most_recent.get_or_insert(turn_index)!=turn_index {return Ok(None);}
+                    if collapsed_index==0 {break p;}
+                }
+                // A raw relay attempt has no acknowledged on-policy emission range.
+                // Its presence prevents an older completed turn from standing in for it.
+                EpisodeSpanKind::AssistantRelaySpan{..} => return Ok(None),
+                _=>(),
+            }
+        };
         let mut previous: Option<ThoughtEntry<'a>> = None;
         let Some(parent)=prefix.parent else {return Ok(None)};
         for &decision in lineage.0.get(&(prefix.span,parent)).into_iter().flatten() {
@@ -111,7 +123,7 @@ impl OperationalTape {
         let prior = self.preceding_thought(&current, lineage, close)?;
         let cold = decision.cold_probe_at_entry() && self.ancestry(Some(current.turn.history))?.into_iter().all(|i| {
             let prefix = &self.prefixes[i];
-            prefix.observation.is_none() && !matches!(self.spans[prefix.span].kind, EpisodeSpanKind::AssistantCollapsedSpan{..})
+            prefix.observation.is_none() && matches!(self.spans[prefix.span].kind, EpisodeSpanKind::EnvironmentSocket{..} | EpisodeSpanKind::UserPromptSegment{..})
         });
         let previous = prior.as_ref().map(|p| p.decision.expected_mode);
         let expected = decision.expected_mode;
