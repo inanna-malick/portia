@@ -412,6 +412,7 @@ impl<
         let segment = match initial_prefill.requested_bank {
             CartridgeBank::PrefillSegment(seg) => seg,
             CartridgeBank::Base
+            | CartridgeBank::ThinkingStance
             | CartridgeBank::OrientTrunk
             | CartridgeBank::ModePlan(_)
             | CartridgeBank::ModePayload(_)

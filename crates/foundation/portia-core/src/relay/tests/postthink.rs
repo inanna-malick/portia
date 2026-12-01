@@ -42,10 +42,10 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(relay.wire_style(), QwenTurnWireStyle::PostThinkDirect);
     assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
-    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::Base);
+    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::ThinkingStance);
     assert_eq!(
         relay.active_span_cartridge(&UnconstrainedGrammarCartridge),
-        SpanCartridge::unconstrained(CartridgeBank::Base)
+        SpanCartridge::unconstrained(CartridgeBank::ThinkingStance)
     );
 
     let open_span = relay
@@ -53,41 +53,41 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
         .unwrap()
         .unwrap();
     assert_eq!(open_span.text, POST_THINK_TURN_OPEN_PREFILL);
-    assert_eq!(open_span.consumer_bank, CartridgeBank::Base);
+    assert_eq!(open_span.consumer_bank, CartridgeBank::ThinkingStance);
     assert_eq!(
         open_span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
-        CartridgeBank::Base
+        CartridgeBank::ThinkingStance
     );
     assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
     assert_eq!(relay.active_pen(), PenOwner::PayloadPen);
-    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::Base);
+    assert_eq!(relay.active_requested_cartridge_bank(), CartridgeBank::ThinkingStance);
     assert_eq!(
         relay.active_span_cartridge(&UnconstrainedGrammarCartridge),
-        SpanCartridge::unconstrained(CartridgeBank::Base)
+        SpanCartridge::unconstrained(CartridgeBank::ThinkingStance)
     );
 
     let t1 = relay
         .plan_sampled_trunk_token(101, "Inspect schema first.\nSecond line with ] and Plan:.\n")
         .unwrap();
-    assert_eq!(t1.requested_producer_bank, CartridgeBank::Base);
-    assert_eq!(t1.producer_bank, CartridgeBank::Base);
-    assert_eq!(t1.requested_consume_bank, CartridgeBank::Base);
-    assert_eq!(t1.consume_bank, CartridgeBank::Base);
+    assert_eq!(t1.requested_producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.requested_consume_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t1.consume_bank, CartridgeBank::ThinkingStance);
     assert_eq!(t1.phase_after, RelayPhase::ThinkingBody);
 
     let t2 = relay
         .plan_sampled_trunk_token(TOKEN_THINK_CLOSE, "</think>")
         .unwrap();
-    assert_eq!(t2.requested_producer_bank, CartridgeBank::Base);
-    assert_eq!(t2.requested_consume_bank, CartridgeBank::Base);
+    assert_eq!(t2.requested_producer_bank, CartridgeBank::ThinkingStance);
+    assert_eq!(t2.requested_consume_bank, CartridgeBank::ThinkingStance);
     assert_eq!(t2.phase_after, RelayPhase::PostThinkingPrefill);
     assert_eq!(
         t2.span.requested_producer_bank(Mode::Read),
-        Some(CartridgeBank::Base)
+        Some(CartridgeBank::ThinkingStance)
     );
     assert_eq!(
         t2.span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
-        CartridgeBank::Base
+        CartridgeBank::ThinkingStance
     );
 
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
