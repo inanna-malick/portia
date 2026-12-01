@@ -276,6 +276,7 @@ fn write_worker_command(
 
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
 from pathlib import Path
+import re
 
 ROUTE_MAP, payloads, header_pieces, tokenizer_path, artifact = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
@@ -380,6 +381,7 @@ def payload_layer_state(idx):
     return {"pre_mlp": pre, "residual": res}
 
 fixture_dir = Path(sys.argv[1]).parent
+small_catalog_ask = (fixture_dir / "small-catalog-ask").is_file()
 router_log = fixture_dir / "router-prefixes.log"
 record_routers = router_log.is_file()
 stop_file = fixture_dir / "stop-after-tree"
@@ -466,11 +468,17 @@ for raw_line in sys.stdin:
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
                 rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
                 if tokenizer:
-                    top_ids = [18104]  # A fixed unmasked READ prediction supplies a reproducible routing mismatch.
+                    top_ids = [18104]  # Stock fixture chooses READ.
+                    if small_catalog_ask:
+                        counts = [int(n) for n in re.findall(r"^-- [^\n]*?\((\d+) rows\b", session_text, re.MULTILINE)]
+                        if counts and max(counts) <= 8:
+                            top_ids = [5574]
                 pre, res = [0.0] * D, [0.0] * D
                 for idx in rule_indices:
                     pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0
                 pre[25], pre[28], res[24] = 2.0, digest[0] / 2048.0, 8.0
+                if tokenizer and small_catalog_ask:
+                    pre[29] = res[29] = float(top_ids == [5574])
                 captured[lk] = {"pre_mlp": pre, "residual": res}
                 router_bg_step = 0
             elif txt == "\nPlan:":
@@ -534,6 +542,13 @@ for raw_line in sys.stdin:
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
         resp = {"status": "unknown_op", "op": "" if op is None else str(op)}
+    if tokenizer and small_catalog_ask and resp.get("captured_layers"):
+        primary = next(iter(resp["captured_layers"].values()))
+        for layer in (req.get("capture_layers") or []):
+            resp["captured_layers"].setdefault(str(layer), {
+                "pre_mlp": [value + 0.01 for value in primary["pre_mlp"]],
+                "residual": [value + 0.02 for value in primary["residual"]],
+            })
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####;

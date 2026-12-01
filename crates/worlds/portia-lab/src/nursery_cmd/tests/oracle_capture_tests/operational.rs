@@ -204,6 +204,37 @@ fn assert_capture(
             assert_eq!(agrees, arms[arm]["warrant"][0] == "Read");
             assert_eq!(shrunk["arms"][arm]["original_failure_reproduced"], !agrees);
             agreements.insert(agrees);
+            let boundary = &pair["boundaries"][arm];
+            if !agrees {
+                assert_eq!(boundary["flipped_axis"], "row_budget");
+                let pass = &boundary["pass"];
+                let fail = &boundary["fail"];
+                assert_eq!(pass["seed"]["operational_rows"].as_u64().unwrap() + 1,
+                    fail["seed"]["operational_rows"].as_u64().unwrap());
+                assert_eq!(pass["evidence"]["rule"], fail["evidence"]["rule"]);
+                assert_eq!(pass["evidence"]["warrant"], fail["evidence"]["warrant"]);
+                assert_eq!(pass["seed"]["projection"], fail["seed"]["projection"]);
+                assert_ne!(pass["evidence"]["history_sha256"], fail["evidence"]["history_sha256"]);
+                assert_ne!(pass["evidence"]["observed"], fail["evidence"]["observed"]);
+                let pass_row = pass["evidence"]["activation_row"].as_u64().unwrap() as usize;
+                let fail_row = fail["evidence"]["activation_row"].as_u64().unwrap() as usize;
+                assert_eq!(pass_row, fail_row);
+                for grade in ["pass", "fail"] {
+                    for hook in ["activations", "residuals"] {
+                        let primary = &matrices[&format!("boundary.{grade}.{hook}.22")][pass_row];
+                        let auxiliary = &matrices[&format!("boundary.{grade}.{hook}.15")][pass_row];
+                        assert_eq!(primary.len(), matrices["activations.22"][row].len());
+                        assert_eq!(primary.len(), auxiliary.len());
+                        let expected = if grade == "pass" { 1.0 } else { 0.0 };
+                        assert_eq!(primary[29], expected);
+                        let offset = if hook == "activations" { 0.01 } else { 0.02 };
+                        assert!((auxiliary[29] - expected - offset).abs() < 1e-5);
+                    }
+                }
+            } else {
+                assert!(boundary.is_null());
+            }
+
             let lanes = &matrices[&format!("sibling_pairs.post_{sign}_mean.22")];
             assert_eq!(lanes.len(), records.len());
             assert_eq!(lanes[index], matrices["activations.22"][row]);
@@ -250,6 +281,9 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         &tokenizer_path,
         tokenizer.tok_env().tok_trie().vocab_size(),
     );
+    // Inject a measured, one-row decision boundary in this fixture's actual public wire.
+    // The worker sees only catalog sizes. Its label changes at 8 observed rows.
+    fs::write(checkpoint.join("small-catalog-ask"), []).unwrap();
     let seed = 5851;
     for (channel, slug) in [
         (InteractionChannel::HumanColleague, "human"),

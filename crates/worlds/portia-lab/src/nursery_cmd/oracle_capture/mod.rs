@@ -384,7 +384,7 @@ fn finalize_oracle_capture_harvest(
             worker, setup, config, units, &harvester.evidence.candidates, &mut sibling_pairs,
         )?;
     }
-    let boundary_matrices = isobar_bridge::take_boundary_matrices(&mut sibling_pairs);
+    let boundary_matrices = isobar_bridge::take_boundary_matrices(&mut sibling_pairs)?;
     let verified_observation_pairs = sibling_pairs.records.len();
     let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
