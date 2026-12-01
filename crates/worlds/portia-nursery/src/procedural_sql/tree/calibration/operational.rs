@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn operational_training_production_corpus_covers_rules_on_independent_worlds() {
         for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
-            let corpus = calibration_corpus_for_channel(channel, None, 24, 0x9982, None);
+            let corpus = calibration_corpus_for_channel(channel, None, 24, 0xCA11_B000_2026_1116, None);
             let mut inventory: BTreeMap<Rule, BTreeSet<u64>> = BTreeMap::new();
             let mut warm = [0; 2];
             let mut total = [0; 2];
