@@ -29,7 +29,7 @@ fn synth_hello(
         head_dim: 128,
         vocab_size,
         resident_pin_sha256: None,
-        resident_pin_sha256: None,
+        recurrent_shutter_sha256: None,
         mounted_banks_sha256: None,
         eos_token_ids,
         capabilities: BTreeSet::from(["generate_raw_tokens".to_string()]),

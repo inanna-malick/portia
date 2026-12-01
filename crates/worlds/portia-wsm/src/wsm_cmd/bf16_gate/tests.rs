@@ -879,6 +879,7 @@ for line in sys.stdin:
             head_dim: 4,
             vocab_size: 128,
             resident_pin_sha256: None,
+            recurrent_shutter_sha256: None,
             mounted_banks_sha256: None,
             eos_token_ids: vec![0],
             capabilities: BTreeSet::new(),

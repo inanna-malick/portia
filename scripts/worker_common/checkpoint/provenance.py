@@ -71,6 +71,7 @@ def compute_measured_worker_hello(
     base_intermediate_size_override: int | None = None,
     extended_intermediate_size_override: int | None = None,
     mounted_banks_sha256: str | None = None,
+    verified_release=None,
     capabilities: list[str] | tuple[str, ...] | set[str] | None = None,
     allow_mismatch: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -374,6 +375,13 @@ def compute_measured_worker_hello(
     resident = recurrent_host(sdir, cfg)
     if resident is not None:
         measured_hello["resident_pin_sha256"] = resident["pin_executable_sha256"]
+    if verified_release is not None:
+        if mounted_banks_sha256 != verified_release.replay_sha256:
+            raise ValueError("Measured bank mount differs from the verified release")
+        if verified_release.recurrent_shutter_sha256 is not None:
+            if resident is None:
+                raise ValueError("Measured shutter requires its installed resident register")
+            measured_hello["recurrent_shutter_sha256"] = verified_release.recurrent_shutter_sha256
     if isinstance(mounted_banks_sha256, str) and len(mounted_banks_sha256) == 64:
         measured_hello["mounted_banks_sha256"] = mounted_banks_sha256.lower()
     generation_stops = _pkg._extract_eos_ids(cfg, text_cfg, tokenizer, generation=getattr(model, "generation_config", None))
