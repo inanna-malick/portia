@@ -90,12 +90,12 @@ pub(crate) fn extract_leaf_generator(
             ))
         }
         Organ::ResidualRotation {
-            layer,
+            layer: _,
             target_dir,
             angle,
         } => {
             let (safe_dir, q_anti_opt) =
-                if let Some(ds_block) = geom.downstream_mlps.get(&(layer.get() + 1)) {
+                if let Some(ds_block) = geom.downstream_mlps.get(&(host_layer.get() + 1)) {
                     let (u_safe, q_anti, _) = discover_and_project_anti_echo(
                         name,
                         ds_block,

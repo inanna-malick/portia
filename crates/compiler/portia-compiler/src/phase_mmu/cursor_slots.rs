@@ -339,6 +339,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots: 2,
         banks,

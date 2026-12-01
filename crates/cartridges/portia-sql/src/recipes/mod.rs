@@ -39,6 +39,9 @@ use portia_core::{CartridgeBank, EpistemicRuleTag, LayerIndex, Mode, NonBaseCart
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use portia_compiler::wire::placement::MarginAssistPlan;
+pub const SQL_ORIENT_MICROTURN_RAD: f64 = 4.0_f64.to_radians();
+
 pub const SQL_CIRCUIT_PLAN_SCHEMA_VERSION: &str = "portia-sql-circuit-plan-v1";
 
 /// Parameters of a single harvested capture obligation.
@@ -79,7 +82,7 @@ impl ModelScaleTier {
             gate_neg_target,
         };
         HarvestTargets {
-            orient: targets(0.72, 4.2, -8.3),
+            orient: targets(SQL_ORIENT_MICROTURN_RAD, 4.2, -8.3),
             payload: targets(0.35, 3.5, -8.5),
             plan_starter: targets(0.40, 3.8, -8.5),
             plan_close: targets(0.45, 3.5, -8.5),
@@ -206,6 +209,9 @@ const fn default_min_guard_margin() -> f64 { 1.5 }
 /// Shared `OrientTrunk` Mode-Wide Partition-of-Unity + Centroid-Ray `w_up` router specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeWideRouterPlan {
+    /// Opt-in measured pivot assists. Each rule requires real per-site captures at compile time.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub margin_assists: BTreeMap<EpistemicRuleTag, MarginAssistPlan>,
     /// Required minimum of each rule's held-out, worst positive subcone-union gate.
     #[serde(default = "default_min_guard_margin")]
     pub min_guard_margin: f64,
@@ -294,6 +300,8 @@ pub struct PayloadSpanDiodePlan {
 /// Per-[`ModelScaleTier`] overlay applied cleanly onto the shared epistemic core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScaleTierOverlay {
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub margin_assists: BTreeMap<EpistemicRuleTag, MarginAssistPlan>,
     pub tier: ModelScaleTier,
     pub mode_beta_overrides: BTreeMap<Mode, f64>,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
@@ -325,6 +333,7 @@ impl ScaleTierOverlay {
         match tier {
             ModelScaleTier::Sub1B => Self {
                 tier,
+                margin_assists: BTreeMap::new(),
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Probe, 1.04),
                     (Mode::Ask, 1.16),
@@ -345,6 +354,7 @@ impl ScaleTierOverlay {
             },
             ModelScaleTier::Mid2B => Self {
                 tier,
+                margin_assists: BTreeMap::new(),
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Probe, 1.03),
                     (Mode::Ask, 1.22),
@@ -365,6 +375,7 @@ impl ScaleTierOverlay {
             },
             ModelScaleTier::Mid4B => Self {
                 tier,
+                margin_assists: BTreeMap::new(),
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Probe, 1.03),
                     (Mode::Write, 1.05),
@@ -377,6 +388,7 @@ impl ScaleTierOverlay {
             },
             ModelScaleTier::Large9BPlus => Self {
                 tier,
+                margin_assists: BTreeMap::new(),
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Probe, 1.02),
                     (Mode::Write, 1.06),
@@ -502,6 +514,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             wire.d_model,
             wire.aux_layer,
             wire.target_layer,
+            &wire.orient_router.margin_assists,
             &wire.ribbon_bridge,
             wire.gqa_habit_unblend.as_ref(),
             wire.deltanet_observation.as_ref(),

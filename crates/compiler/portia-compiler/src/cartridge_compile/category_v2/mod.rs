@@ -55,6 +55,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn emit_zero_widen_identity_bundle(
+    placement_profile: Option<&crate::ir::PlacementProfileReceipt>,
     spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     model_family: Option<String>,
@@ -74,6 +75,7 @@ fn emit_zero_widen_identity_bundle(
             )
         })?;
     let manifest = WireCartridgeManifestJson {
+        placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),
             checkpoint_revision: spec.checkpoint_revision.clone(),
@@ -217,6 +219,7 @@ struct WidenedEmitOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_widened_or_dynamic_bundle(
+    placement_profile: Option<&crate::ir::PlacementProfileReceipt>,
     spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan,
     model_family: &Option<String>,
@@ -299,6 +302,7 @@ fn emit_widened_or_dynamic_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),
             checkpoint_revision: spec.checkpoint_revision.clone(),
@@ -367,7 +371,32 @@ pub fn compile_category_v2_bundle(
     }: CategoryV2CompileInputSpec = serde_json::from_str(&raw)
         .with_context(|| format!("failed parsing {}", input_json.display()))?;
     let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
-    let plan = plan.lowered();
+    let mut bound_plan = plan.lowered().clone();
+    let placement_profile = if let Some(m) = &spec.placement_measurements {
+        crate::wire::placement::validate_topology(m.topology).map_err(anyhow::Error::msg)?;
+        if bound_plan.topology.as_ref().is_some_and(|t| t.layer_attention_kinds.len() != m.topology.total_physical_layers()) {
+            bail!("measurement topology differs from checkpoint layer count");
+        }
+        let c = bound_plan.circuit.as_ref().context("placement measurements require a circuit")?;
+        let (bound,receipt) = c.place(m)?;
+        let physical = bound.into_physical()?;
+        let capture = physical.capture_plan()?;
+        if !bound_plan.capture_stages.is_empty() && bound_plan.capture_stages != capture.stages {
+            bail!("declared capture stages disagree with resolved placement");
+        }
+        if !spec.slot_obligations.is_empty() {
+            let supplied: BTreeMap<_,_> = spec.slot_obligations.iter().map(|o|(o.obligation_id.as_str(), o.layer_idx)).collect();
+            if supplied.len()!=spec.slot_obligations.len() || supplied.len()!=receipt.leaves.len() || receipt.leaves.iter().any(|l| supplied.get(l.rule.as_str())!=Some(&l.chosen.layer.get())) {
+                bail!("explicit obligations must identify each resolved placement rule and selected layer");
+            }
+        } else if receipt.leaves.iter().any(|l|l.chosen.layer!=receipt.leaves[0].chosen.layer) && (!spec.use_strict_pre_divergence_cursors || spec.sibling_pairs.is_empty() || spec.sibling_pairs.iter().any(|p| p.layer_idx.is_none())) {
+            bail!("multi-layer profile fitting requires explicit per-rule obligations or layer-tagged sibling captures");
+        }
+        bound_plan.capture_stages = capture.stages;
+        bound_plan.circuit = Some(physical);
+        Some(receipt)
+    } else { None };
+    let plan = &bound_plan;
     let has_obs = !spec.slot_obligations.is_empty()
         || !spec.positive_activations.is_empty()
         || !spec.sibling_pairs.is_empty()
@@ -392,6 +421,7 @@ pub fn compile_category_v2_bundle(
     } = &plan.placement
     {
         return emit_zero_widen_identity_bundle(
+            placement_profile.as_ref(),
             &spec,
             plan,
             model_family,
@@ -502,6 +532,7 @@ pub fn compile_category_v2_bundle(
         obligation_native_slot_indices,
     ) = if is_native {
         let out = emit_native_slot_replacement_bundle(&NativeEmitParams {
+            placement_profile: placement_profile.as_ref(),
             spec: &spec,
             plan,
             model_family: &model_family,
@@ -527,6 +558,7 @@ pub fn compile_category_v2_bundle(
         )
     } else {
         let out = emit_widened_or_dynamic_bundle(
+            placement_profile.as_ref(),
             &spec,
             plan,
             &model_family,

@@ -25,6 +25,7 @@ use std::num::NonZeroU64;
 pub struct CaptureRegistry {
     pub(crate) margin_assists:
         BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
+    pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     fibers: BTreeMap<(NonZeroU64, LayerIndex), RuleCaptureData>,
     layers_by_id: BTreeMap<NonZeroU64, BTreeSet<usize>>,
     key_spans: BTreeMap<(NonZeroU64, LayerIndex), KeySpanCapture>,

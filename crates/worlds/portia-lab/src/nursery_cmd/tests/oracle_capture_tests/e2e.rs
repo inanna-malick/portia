@@ -226,7 +226,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         assert_eq!(ob["layer"], 22);
         assert_eq!(hi - lo, 2);
         assert!((lo..hi).all(|slot| slots.insert(slot)));
-        assert_eq!(ob["theta_rad"].as_f64(), Some(0.72));
+        assert_eq!(ob["theta_rad"].as_f64(), Some(portia_sql::recipes::SQL_ORIENT_MICROTURN_RAD));
         assert_eq!(ob["gate_target"].as_f64(), Some(4.2));
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }

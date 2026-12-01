@@ -5,6 +5,7 @@ use crate::wire::audit::bridge::EpistemicBridgeAudit;
 use crate::wire::audit::deltanet::DeltaNetControlAudit;
 use crate::wire::audit::reflex::ReflexClampAudit;
 pub mod audit;
+pub mod placement;
 pub use portia_core::wire_layer as layer;
 pub mod manifest;
 mod pin_intent;

@@ -16,6 +16,7 @@ Paired stance captures use the category-v2 `slot_obligations[].contrastive_stanc
 
 - `src/ir/` — Declarative circuit DSL:
   - `mod.rs`, `organ.rs`, `scope_types.rs` — `Circuit` (`then` / `>>`, `all` / `|`, `inhibits` / `&`, `subcone_union`, `mounted_on`), `HostSpan` (`HostSpan::to_span_cartridge`), 6-variant `Organ` (`ResidualRotation`, `SubmergedPointer`, `EpistemicStamp`, `EpistemicRead`, `DeltaNetControl`, `ReflexGateClamp`), `Locus`, `Axis`, `KeySpanLocus`.
+  - `capture_plan/placement.rs` expands candidate visits before allocation and binds `Circuit<StagePlacement>` to `Circuit<LoopSiteCoord>` by exact interval dynamic programming. The solver respects sequence, co-mounted inhibition and shared bus geometry.
   - `lowered_plan.rs` — Generic `LoweredCircuitPlan<D>` validates circuits, placements, and domain-supplied topology requirements. The SQL adapter and scale recipes live in `portia-sql/src/recipes/`.
   - `handles/`, `bus/`, `gqa/`, `regalloc/`, `capture_plan.rs` — Symbol tables, epistemic bus plans, and `so(d)` slot register allocation (`allocate_neural_registers`).
 - Stance programs sequence a native headwind release, measured readers and a downstream handoff. `solvers/mlp/headwind.rs` ranks native channels on same-hook failed/passed twins and rejects collateral writes on background controls. `solvers/mlp/margin.rs` realizes a saturated native-margin deficit with two deployed SwiGLU hinges and verifies clear, deficient and released rows.
@@ -58,3 +59,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 ```
 
 `export_safetensors/pin_intent.rs` maps the manifest clipboard onto head groups in a stock Qwen3.5 DeltaNet layer and composes the result with the other checkpoint edits.
+
+- `cartridge_compile/input_specs/margin_assist.rs` resolves a measured one-token assist into consecutive physical obligations before capture hydration is consumed. It requires per-site direction, native margin, commitment, and upstream mount evidence.

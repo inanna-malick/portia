@@ -244,6 +244,33 @@ impl Organ {
         }
     }
 
+    pub(crate) fn upstream_of(&self) -> Option<LayerIndex> {
+        match self {
+            Self::DampHeadwind{..} | Self::PinIntent{..} | Self::MarginAssist{..} | Self::ResidualRotation { .. } => None,
+            Self::SubmergedPointer { window, .. } => Some(window.target_gqa()),
+            Self::EpistemicStamp {bus,..} | Self::EpistemicRead {bus,..} => Some(bus.window().target_gqa()),
+            Self::DeltaNetControl {window,..} => Some(window.target_deltanet()),
+            Self::ReflexGateClamp {target,..} => Some(target.target_mlp()),
+        }
+    }
+
+    pub(crate) fn at_layer(&self, host: LayerIndex) -> Result<Self, V2CompilerError> {
+        let mut organ = self.clone();
+        match &mut organ {
+            Self::DampHeadwind{layer,..} | Self::MarginAssist{layer,..} | Self::ResidualRotation { layer, .. } => *layer = host,
+            Self::PinIntent { clipboard } => {
+                if host != clipboard.layer {
+                    return Err(V2CompilerError::WireIntegrity("PinIntent calibration names its physical DeltaNet host".into()));
+                }
+            }
+            Self::SubmergedPointer { window, .. } => *window = super::GqaWindow::new(host, window.target_gqa())?,
+            Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => *bus = bus.with_upstream(host)?,
+            Self::DeltaNetControl { window, .. } => *window = DeltaNetWindow::new(host, window.target_deltanet())?,
+            Self::ReflexGateClamp { target, .. } => *target = DownstreamMlpTarget::new(host, target.target_mlp())?,
+        }
+        Ok(organ)
+    }
+
     /// Geodesic chordal rotation angle $\theta \in (0, 1.40]$ of this organ leaf.
     #[inline]
     #[must_use]

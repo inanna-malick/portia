@@ -285,6 +285,7 @@ pub fn compile_garak_organ_recipe(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots,
         banks: BTreeMap::new(),

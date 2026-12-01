@@ -279,6 +279,8 @@ fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_measurements: Option<crate::wire::placement::PlacementMeasurements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_revision: Option<String>,
@@ -411,15 +413,16 @@ pub(super) fn collect_rot_obs(
     c: &Circuit,
     span: &HostSpan,
     out: &mut Vec<CategorySlotObligationSpec>,
-) {
+) -> Result<()> {
     match c {
         Circuit::Wire(leaf) => {
             if let Organ::ResidualRotation {
-                layer,
+                layer: _,
                 target_dir,
                 angle,
             } = leaf.organ()
             {
+                let layer = leaf.host_mlp_layer()?;
                 out.push(CategorySlotObligationSpec {
                     obligation_id: format!("circuit_rot_l{}_{}", layer.get(), out.len()),
                     layer_idx: layer.get(),
@@ -431,16 +434,17 @@ pub(super) fn collect_rot_obs(
             }
         }
         Circuit::Parallel(a, b) | Circuit::Seq(a, b) => {
-            collect_rot_obs(a, span, out);
-            collect_rot_obs(b, span, out);
+            collect_rot_obs(a, span, out)?;
+            collect_rot_obs(b, span, out)?;
         }
         Circuit::Inhibit { high, low } => {
-            collect_rot_obs(high, span, out);
-            collect_rot_obs(low, span, out);
+            collect_rot_obs(high, span, out)?;
+            collect_rot_obs(low, span, out)?;
         }
-        Circuit::Mounted { span: s, inner } => collect_rot_obs(inner, s, out),
-        Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out),
+        Circuit::Mounted { span: s, inner } => collect_rot_obs(inner, s, out)?,
+        Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out)?,
     }
+    Ok(())
 }
 
 pub(super) fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<()> {
@@ -697,7 +701,7 @@ pub(super) fn resolve_filtered_obligations(
         spec.slot_obligations.clone()
     } else if let Some(ref c) = plan.circuit {
         let mut ex = Vec::new();
-        collect_rot_obs(c, &HostSpan::permanent_static(), &mut ex);
+        collect_rot_obs(c, &HostSpan::permanent_static(), &mut ex)?;
         if ex.is_empty() {
             bail!("plan.circuit contains no ResidualRotation organs and `slot_obligations` is empty");
         }

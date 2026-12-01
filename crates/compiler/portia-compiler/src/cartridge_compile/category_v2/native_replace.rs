@@ -272,6 +272,7 @@ pub(super) fn resolve_exact_native_slot_ablation(
 }
 
 pub(super) struct NativeEmitParams<'a> {
+    pub placement_profile: Option<&'a crate::ir::PlacementProfileReceipt>,
     pub spec: &'a CategoryCompileOptions,
     pub plan: &'a LoweredCircuitPlan,
     pub model_family: &'a Option<String>,
@@ -462,6 +463,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        placement_profile: params.placement_profile.cloned(),
         header: params.model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),
             checkpoint_revision: spec.checkpoint_revision.clone(),

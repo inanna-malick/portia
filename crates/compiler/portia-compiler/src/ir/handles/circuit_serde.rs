@@ -5,28 +5,29 @@ use crate::ir::{Circuit, HostSpan, WireLeaf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Serialize, Deserialize)]
-enum RawCircuit {
-    Wire(Box<WireLeaf>),
-    Parallel(Box<RawCircuit>, Box<RawCircuit>),
-    Seq(Box<RawCircuit>, Box<RawCircuit>),
+#[serde(bound(serialize = "P: Serialize + PartialEq + From<portia_core::LoopSiteCoord>", deserialize = "P: Deserialize<'de> + From<portia_core::LoopSiteCoord>"))]
+enum RawCircuit<P> {
+    Wire(Box<WireLeaf<P>>),
+    Parallel(Box<Self>, Box<Self>),
+    Seq(Box<Self>, Box<Self>),
     Inhibit {
-        high: Box<RawCircuit>,
-        low: Box<RawCircuit>,
+        high: Box<Self>,
+        low: Box<Self>,
     },
     Mounted {
         span: HostSpan,
-        inner: Box<RawCircuit>,
+        inner: Box<Self>,
     },
     #[serde(alias = "Named")]
     Scoped {
         #[serde(alias = "label")]
         segment: String,
-        inner: Box<RawCircuit>,
+        inner: Box<Self>,
     },
 }
 
-impl From<&Circuit> for RawCircuit {
-    fn from(c: &Circuit) -> Self {
+impl<P: Clone> From<&Circuit<P>> for RawCircuit<P> {
+    fn from(c: &Circuit<P>) -> Self {
         match c {
             Circuit::Wire(w) => Self::Wire(w.clone()),
             Circuit::Parallel(a, b) => {
@@ -51,8 +52,8 @@ impl From<&Circuit> for RawCircuit {
     }
 }
 
-impl From<RawCircuit> for Circuit {
-    fn from(r: RawCircuit) -> Self {
+impl<P> From<RawCircuit<P>> for Circuit<P> {
+    fn from(r: RawCircuit<P>) -> Self {
         match r {
             RawCircuit::Wire(w) => Self::Wire(w),
             RawCircuit::Parallel(a, b) => Self::Parallel(Box::new((*a).into()), Box::new((*b).into())),
@@ -73,13 +74,13 @@ impl From<RawCircuit> for Circuit {
     }
 }
 
-impl Serialize for Circuit {
+impl<P: Serialize + PartialEq + Clone + From<portia_core::LoopSiteCoord>> Serialize for Circuit<P> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         with_ephemeral_symbol_table_if_unset(|| RawCircuit::from(self).serialize(serializer))
     }
 }
 
-impl<'de> Deserialize<'de> for Circuit {
+impl<'de, P: Deserialize<'de> + From<portia_core::LoopSiteCoord>> Deserialize<'de> for Circuit<P> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         with_ephemeral_symbol_table_if_unset(|| RawCircuit::deserialize(deserializer).map(Into::into))
     }
