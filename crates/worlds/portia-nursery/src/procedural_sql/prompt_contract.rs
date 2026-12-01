@@ -399,15 +399,58 @@ impl SqlPromptLexemeScanner {
         }
     }
 
+    fn public_numeric_atoms(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | ':' | '.' | '/' | ',' | '%')))
+            .map(|s|s.trim_matches(['.', ',', ':']))
+            .filter(|s|s.bytes().any(|b|b.is_ascii_digit()))
+            .map(|s| {
+                // A hyphen joining an amount to its spelled-out unit does not change
+                // the value. Lexical business codes such as PAL-123 or X-041 stay whole.
+                if let Some((number,unit)) = s.rsplit_once('-') {
+                    if !number.is_empty() && number.chars().all(|c|c.is_ascii_digit() || matches!(c,'-'|'+'|'.'|','))
+                        && matches!(unit, "cent"|"cents"|"dollar"|"dollars"|"second"|"seconds"|"minute"|"minutes"|"hour"|"hours"|"day"|"days"|"unit"|"units") { return number; }
+                }
+                s
+            }).collect()
+    }
+
+    /// Bind visible physical values using their actual source spelling. The complete
+    /// inventory is local; the model only sees the previously authored public request.
+    pub fn verify_visible_value_spellings<'a>(values: impl Iterator<Item=&'a String>, source:&str, candidate:&str) -> Result<(),String> {
+        let mut folded = String::new();
+        let mut offsets = std::collections::BTreeMap::new();
+        for (i,c) in source.char_indices() {
+            offsets.insert(folded.len(),i);
+            folded.extend(c.to_lowercase());
+        }
+        offsets.insert(folded.len(),source.len());
+        for value in values.filter(|v|!v.is_empty()) {
+            for (i,_) in folded.match_indices(value.as_str()) {
+                let Some((&lo,&hi))=offsets.get(&i).zip(offsets.get(&(i+value.len()))) else {continue};
+                if source[..lo].chars().next_back().is_some_and(Self::is_word_script_char) ||
+                    source[hi..].chars().next().is_some_and(Self::is_word_script_char) { continue; }
+                if !candidate.contains(&source[lo..hi]) {return Err("previously disclosed public value spelling changed".into());}
+            }
+        }
+        Ok(())
+    }
+
+    /// Authored alternatives may put the scope first or repeat a reference. All
+    /// public quantities, dates, clocks and coded handles must still name the same values.
+    pub fn verify_authored_surface_values(source: &str, alternative: &str) -> Result<(),String> {
+        let left: BTreeSet<_> = Self::public_numeric_atoms(source).into_iter().collect();
+        let right: BTreeSet<_> = Self::public_numeric_atoms(alternative).into_iter().collect();
+        if left != right { return Err(format!("public values differ: {left:?} / {right:?}")); }
+        for (_,value) in QuotedSpans::scan(source,true).values {
+            if !alternative.contains(&value) { return Err(format!("authored surface changed quoted value {value:?}")); }
+        }
+        Ok(())
+    }
+
     /// Compares exact public values, including signed decimals, embedded customer codes,
     /// dates and clock separators. The operational sealer also constrains their scope.
     pub fn verify_surface_literals(contract: &PromptContract, source: &str, candidate: &str) -> Result<(), String> {
-        fn numeric_atoms(text: &str) -> Vec<&str> {
-            let chunks = text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | ':' | '.' | '/' | ',' | '%')));
-            chunks.map(|s| s.trim_matches(['.', ',', ':']))
-                .filter(|s| s.bytes().any(|b| b.is_ascii_digit())).collect()
-        }
-        if numeric_atoms(source) != numeric_atoms(candidate) {
+        if Self::public_numeric_atoms(source) != Self::public_numeric_atoms(candidate) {
             return Err("signed numeric, date, clock or identifier spelling changed".into());
         }
         for value in contract.required_literals.iter().filter_map(|v| match v {
@@ -533,6 +576,21 @@ impl SqlPromptLexemeScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_preserves_literal_spelling_dates_clock_and_magnitude() {
+        let facts = PromptContract { required_literals:vec![SqlLiteralToken::text("North"),
+            SqlLiteralToken::real_str("-2.50")], ..Default::default() };
+        let source = "For 'North' on 2026-01-12 at 06:00 use -2.50 for job X-041.";
+        assert!(SqlPromptLexemeScanner::verify_surface_literals(&facts,source,source).is_ok());
+        for invalid in [
+            source.replace("North","north"), source.replace("2026-01-12","2026-12-01"),
+            source.replace("2026-01-12","2026 - 01 - 12"), source.replace("06:00","6:00"),
+            source.replace("-2.50","2.50"), source.replace("-2.50","-2.5"),source.replace("X-041","X-41"),
+        ] {
+            assert!(SqlPromptLexemeScanner::verify_surface_literals(&facts,source,&invalid).is_err(),"{invalid}");
+        }
+    }
 
     #[test]
     fn cjk_and_accented_european_boundaries_scan_cleanly() {

@@ -92,7 +92,7 @@ fn verify_twins(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
                     && same_twin_task(&node.task_kind, &peer.task_kind)
-                    && node.canonical_spec == peer.canonical_spec
+                    && node.authored_task_spec() == peer.authored_task_spec()
                     && (tree.world.operational().is_none()
                         || (node.oracle == peer.oracle
                             && node.transition == peer.transition

@@ -1,6 +1,6 @@
 //! Immutable language-specific bank surfaces and resumable, public-input-only Luna authoring.
 use super::{
-    register::{persona_prompt, register, same_commission},
+    register::{applicable_edits, distinct_body, register, same_commission},
     *,
 };
 use crate::synth_user::{ChatCompletionRequest, ChatMessage, DEFAULT_CODEX_LUNA_MODEL};
@@ -9,7 +9,7 @@ use portia_nursery::procedural_sql::{PersonaCard, SqlPromptLexemeScanner};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-const PROTOCOL: &str = "sql-localized-commission-v1";
+const PROTOCOL: &str = "sql-localized-commission-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,12 +52,98 @@ struct Commission {
     language: ScenarioLanguage,
     persona: PersonaCard,
     canonical: String,
+    equivalent_bodies: Vec<String>,
+    allowed_edits: BTreeMap<usize, Vec<(String, Vec<String>)>>,
 }
 
 impl Commission {
     fn id(&self) -> Result<String> {
         digest(&(PROTOCOL, DEFAULT_CODEX_LUNA_MODEL, self))
     }
+
+    fn from_node(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> Result<Self> {
+        let mut basis = node.clone();
+        basis.restore_public_commission_source();
+        let alternatives =
+            portia_nursery::procedural_sql::prompts::operational_commission_variants(
+                &tree.world,
+                &basis,
+            )?;
+        ensure!(
+            alternatives.first() == Some(&basis.user_prompt),
+            "missing original localized commissioning source"
+        );
+        let canonical = node
+            .canonical_spec
+            .clone()
+            .context("missing authored canonical spec")?;
+        ensure!(
+            alternatives.contains(&canonical),
+            "canonical spec outside authored alternatives"
+        );
+        let allowed_edits: BTreeMap<usize, Vec<(String, Vec<String>)>> = alternatives
+            .iter()
+            .enumerate()
+            .map(|(n, form)| {
+                (
+                    n,
+                    applicable_edits(form, node.language())
+                        .into_iter()
+                        .map(|(phrase, replacements)| {
+                            (
+                                phrase.to_owned(),
+                                replacements.into_iter().map(str::to_owned).collect(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        ensure!(
+            allowed_edits
+                .values()
+                .any(|edits: &Vec<(String, Vec<String>)>| !edits.is_empty()),
+            "no applicable substantive body edits for tree {} node {}",
+            tree.tree_id,
+            node.node_id()
+        );
+        Ok(Self {
+            language: node.language(),
+            persona: node.persona(),
+            canonical,
+            equivalent_bodies: alternatives,
+            allowed_edits,
+        })
+    }
+}
+
+/// Equal public prefixes may precede different hidden physical results. The choice
+/// of body and the entire editable inventory must also be identical at that cursor.
+fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
+    let mut seen = BTreeMap::<String, String>::new();
+    for tree in trees {
+        let mut prefixes = BTreeMap::new();
+        for node in &tree.nodes {
+            let basis = node
+                .public_commission_source
+                .as_ref()
+                .context("missing localized authoring source")?;
+            let parent = node
+                .parent_node_id()
+                .map(|p| prefixes.get(&p).context("missing parent prefix"))
+                .transpose()?;
+            let prefix = digest(&(parent, node.language(), &basis.prompt))?;
+            let request = Commission::from_node(tree, node)?.id()?;
+            if let Some(previous) = seen.insert(prefix.clone(), request.clone()) {
+                ensure!(
+                    previous == request,
+                    "two identical public prefixes disagree on their commissioning options"
+                );
+            }
+            prefixes.insert(node.node_id(), prefix);
+        }
+    }
+    Ok(())
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -71,27 +157,114 @@ fn digest(value: &impl Serialize) -> Result<String> {
 pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
     trees: &mut [ScenarioBranchTree],
 ) -> Result<()> {
+    // Balance the complete standard portfolio across distinct public session openings.
+    // Duplicate public openings count only once; neither evidence nor hidden operator
+    // decisions participate in selection. Other portfolios use stable public hashes.
+    let mut standard_openings = BTreeMap::<_, BTreeSet<_>>::new();
+    for tree in trees.iter().filter(|t| {
+        t.world.operational().is_some_and(|w| {
+            w.purpose == portia_nursery::procedural_sql::OperationalWorldPurpose::Standard
+        })
+    }) {
+        let family = tree
+            .world
+            .operational()
+            .expect("filtered operational world")
+            .story_arc();
+        for n in tree.nodes.iter().filter(|n| n.parent_node_id().is_none()) {
+            let source = n
+                .public_commission_source
+                .as_ref()
+                .map_or(&n.user_prompt, |s| &s.prompt);
+            standard_openings
+                .entry(family)
+                .or_default()
+                .insert((n.language(), source.clone()));
+        }
+    }
+    let balanced: BTreeMap<_, _> = standard_openings
+        .into_iter()
+        .filter(|(_, openings)| openings.len() >= 6)
+        .flat_map(|(family, openings)| {
+            openings
+                .into_iter()
+                .enumerate()
+                .map(move |(rank, opening)| ((family, opening), rank))
+        })
+        .collect();
     for tree in trees {
-        if tree.channel.is_subagent() || tree.world.operational().is_none() {
+        if tree.world.operational().is_none() {
             continue;
         }
         let mut personas = BTreeMap::new();
         for node in &mut tree.nodes {
+            node.restore_public_commission_source();
+            let original = node.user_prompt.clone();
+            if tree.channel.is_subagent() {
+                node.public_commission_source = Some(
+                    portia_nursery::procedural_sql::tree::PublicCommissionSource {
+                        prompt: original.clone(),
+                        task_spec: node.canonical_spec.replace(original),
+                    },
+                );
+                continue;
+            }
+
             let lang = node.language();
-            let reg = register(lang);
-            let body = super::register::remove_frame(&node.user_prompt, &reg);
-            let card = if let Some(parent) = node.parent_node_id() {
+            let rank = if let Some(parent) = node.parent_node_id() {
                 *personas.get(&parent).context("missing parent persona")?
             } else {
-                let compatible: Vec<_> = PersonaCard::ALL
-                    .into_iter()
-                    .filter(|c| c.is_compatible_with_language(lang))
-                    .collect();
-                compatible[Sha256::digest(body.as_bytes())[0] as usize % compatible.len()]
+                let family = tree
+                    .world
+                    .operational()
+                    .context("missing operational world")?
+                    .story_arc();
+                balanced
+                    .get(&(family, (lang, original.clone())))
+                    .copied()
+                    .unwrap_or_else(|| usize::from(Sha256::digest(original.as_bytes())[0]))
             };
-            personas.insert(node.node_id(), card);
+            personas.insert(node.node_id(), rank);
+            let compatible: Vec<_> = PersonaCard::ALL
+                .into_iter()
+                .filter(|c| c.is_compatible_with_language(lang))
+                .collect();
+            let card = compatible[rank % compatible.len()];
+            let variants =
+                portia_nursery::procedural_sql::prompts::operational_commission_variants(
+                    &tree.world,
+                    node,
+                )?;
+            ensure!(
+                variants.first() == Some(&original) && variants.len() >= 6,
+                "incomplete canonical variants in tree {} node {}",
+                tree.tree_id,
+                node.node_id()
+            );
+            for (index, candidate) in variants.iter().enumerate() {
+                validate_rewritten_utterance(&tree.world, node, candidate)
+                    .and_then(|()| {
+                        SqlPromptLexemeScanner::verify_authored_surface_values(&original, candidate)
+                            .map_err(anyhow::Error::msg)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "authored variant {index} in tree {} node {}",
+                            tree.tree_id,
+                            node.node_id()
+                        )
+                    })?;
+            }
+            node.public_commission_source = Some(
+                portia_nursery::procedural_sql::tree::PublicCommissionSource {
+                    prompt: original,
+                    task_spec: node.canonical_spec.take(),
+                },
+            );
             node.session.actor.persona = card;
-            node.user_prompt = persona_prompt(body, lang, card);
+            node.user_prompt
+                .clone_from(&variants[rank % variants.len()]);
+            node.canonical_spec = Some(node.user_prompt.clone());
         }
     }
     Ok(())
@@ -103,15 +276,32 @@ fn validate_pair(
     canonical: &str,
     natural: &str,
 ) -> Result<()> {
-    ensure!(natural != canonical, "Luna copied the canonical surface");
+    let commission = Commission::from_node(tree, node)?;
     ensure!(
-        same_commission(canonical, natural, node.language()),
-        "commission scope, polarity, facts or semantic operators changed"
+        commission.canonical == canonical,
+        "different canonical commission"
     );
+    ensure!(commission.equivalent_bodies.iter().all(|v| distinct_body(v,natural,node.language())),
+        "Luna must author a body beyond copying an existing body or changing its greeting or punctuation");
+    let matched = commission
+        .equivalent_bodies
+        .iter()
+        .find(|v| same_commission(v, natural, node.language()))
+        .context("commission scope, polarity, facts or semantic operators changed")?;
     for s in [canonical, natural] {
         validate_rewritten_utterance(&tree.world, node, s)?;
     }
-    SqlPromptLexemeScanner::verify_surface_literals(&node.prompt_contract, canonical, natural)
+    let inventory = tree.world.identifier_inventory();
+    SqlPromptLexemeScanner::verify_visible_value_spellings(
+        inventory
+            .slugs_lower
+            .iter()
+            .chain(&inventory.temporal_values_lower),
+        matched,
+        natural,
+    )
+    .map_err(anyhow::Error::msg)?;
+    SqlPromptLexemeScanner::verify_surface_literals(&node.prompt_contract, matched, natural)
         .map_err(anyhow::Error::msg)?;
     Ok(())
 }
@@ -126,7 +316,7 @@ fn batch_request(
         let r = register(lang);
         rules.insert(lang.iso_code(), serde_json::json!({"openings":r.openings,"closings":r.closings,"equivalent_phrases":r.equivalents}));
     }
-    let system = format!("You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Rephrase the public commission using equivalent expressions from the locale's phrase groups; if applicable, rewrite the body, not only its salutation. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {}. {feedback}", serde_json::to_string(&rules)?);
+    let system = format!("You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {}. {feedback}", serde_json::to_string(&rules)?);
     Ok(ChatCompletionRequest {
         model: DEFAULT_CODEX_LUNA_MODEL.to_owned(),
         messages: vec![
@@ -145,9 +335,10 @@ fn schema() -> serde_json::Value {
 }
 
 fn batch_answers(batch: &BatchTranscript) -> Result<BTreeMap<String, String>> {
-    let raw: serde_json::Value = portia_core::exo::tml_v0::deserialize_strict_json_value(
-        &mut serde_json::Deserializer::from_str(batch.raw_response.trim()),
-    )?;
+    let mut raw_json = serde_json::Deserializer::from_str(batch.raw_response.trim());
+    let raw: serde_json::Value =
+        portia_core::exo::tml_v0::deserialize_strict_json_value(&mut raw_json)?;
+    raw_json.end()?;
     let answers: Answers = serde_json::from_value(raw)?;
     let mut outputs = BTreeMap::new();
     for response in answers.answers {
@@ -191,6 +382,7 @@ fn cache_dir() -> Result<PathBuf> {
         .join(PROTOCOL);
     std::fs::create_dir_all(cache.join("batches"))?;
     std::fs::create_dir_all(cache.join("accepted"))?;
+    std::fs::create_dir_all(cache.join("rejected"))?;
     Ok(cache)
 }
 
@@ -222,7 +414,7 @@ fn submit_batch(
     let mut accepted = Vec::new();
     let mut feedback = String::new();
     let mut chat = transport.spawn_instance();
-    for _ in 0..4 {
+    for attempt in 0..5 {
         let request = batch_request(&inputs, &feedback)?;
         let raw_response = chat.complete_chat_with_schema(&request, Some(&schema()))?;
         let batch = BatchTranscript {
@@ -237,12 +429,19 @@ fn submit_batch(
         let answers = match batch_answers(&batch) {
             Ok(answers) => answers,
             Err(err) => {
-                feedback = format!("Last response rejected: {err}");
+                crate::write_json_atomic_persist(
+                    &cache.join("rejected").join(format!("{hash}.json")),
+                    &err.to_string(),
+                )?;
+                feedback =
+                    "Match the required JSON schema and return every submitted id exactly once."
+                        .into();
                 continue;
             }
         };
         feedback.clear();
         let mut ok = BTreeMap::new();
+        let mut rejected = BTreeMap::new();
         for (id, natural) in answers {
             match verify_answer(trees, coordinates, &id, &natural) {
                 Ok(()) => {
@@ -255,9 +454,30 @@ fn submit_batch(
                 }
                 Err(err) => {
                     use std::fmt::Write;
-                    writeln!(feedback, "{id}: {err:#}")?;
+                    rejected.insert(id.clone(), format!("{err:#}"));
+                    let job = &inputs[&id];
+                    if let Some((n, edits)) = job
+                        .allowed_edits
+                        .iter()
+                        .filter(|(_, edits)| !edits.is_empty())
+                        .max_by_key(|(_, edits)| edits.len())
+                    {
+                        let exemplars = edits
+                            .iter()
+                            .cycle()
+                            .skip(attempt)
+                            .take(edits.len().min(3))
+                            .collect::<Vec<_>>();
+                        writeln!(feedback, "{id}: Start from body index {n}. Eligible phrase changes include {}. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.", serde_json::to_string(&exemplars)?)?;
+                    }
                 }
             }
+        }
+        if !rejected.is_empty() {
+            crate::write_json_atomic_persist(
+                &cache.join("rejected").join(format!("{hash}.json")),
+                &rejected,
+            )?;
         }
         if !ok.is_empty() {
             accepted.push((batch, ok));
@@ -267,7 +487,7 @@ fn submit_batch(
         }
     }
     anyhow::bail!(
-        "Luna seal rejected after four attempts; raw batches retained at {}: {feedback}",
+        "Luna seal rejected after five attempts; raw batches retained at {}: {feedback}",
         cache.display()
     )
 }
@@ -281,6 +501,7 @@ pub(super) fn seal_luna_bank(
     concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     author_personas(&mut trees)?;
+    check_public_prefixes(&trees)?;
     let cache = cache_dir()?;
     // Different bank processes may share public commissions. Serialize the cache fill
     // while each process submits independent model batches concurrently.
@@ -297,11 +518,7 @@ pub(super) fn seal_luna_bank(
     for (t, tree) in trees.iter().enumerate() {
         let mut requests = BTreeMap::new();
         for (n, node) in tree.nodes.iter().enumerate() {
-            let commission = Commission {
-                language: node.language(),
-                persona: node.persona(),
-                canonical: node.user_prompt.clone(),
-            };
+            let commission = Commission::from_node(tree, node)?;
             let id = commission.id()?;
             coordinates.entry(id.clone()).or_default().push((t, n));
             jobs.insert(id, commission);
@@ -349,25 +566,56 @@ pub(super) fn seal_luna_bank(
         pending.len(),
         batches.len()
     );
-    let results: Vec<_> = std::thread::scope(|scope| -> Result<Vec<_>> {
-        // The transport already limits concurrent Codex subprocesses. Use bounded threads
-        // since a Codex call itself enters the shared lab Tokio runtime.
-        let mut all = Vec::new();
-        for chunk in batches.chunks(concurrency.clamp(1, 8)) {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|batch| {
-                    scope.spawn(|| submit_batch(rw, batch.clone(), &trees, &coordinates, &cache))
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::thread::scope(|scope| -> Result<Vec<_>> {
+        // Replies from independent batches become durable immediately. A rejection in one
+        // commission does not prevent authoring the remainder of the corpus.
+        let handles: Vec<_> = (0..concurrency.clamp(1, 8).min(batches.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(inputs) = batches.get(i) else {
+                            break;
+                        };
+                        let result = submit_batch(rw, inputs.clone(), &trees, &coordinates, &cache);
+                        eprintln!(
+                            "Luna batch {}/{}: {}",
+                            i + 1,
+                            batches.len(),
+                            if result.is_ok() {
+                                "accepted"
+                            } else {
+                                "rejected; evidence retained"
+                            }
+                        );
+                        results.push(result);
+                    }
+                    results
                 })
-                .collect();
-            for handle in handles {
-                all.extend(
-                    handle
-                        .join()
-                        .map_err(|_| anyhow!("Luna batch worker panicked"))??,
-                );
+            })
+            .collect();
+        let mut all = Vec::new();
+        let mut failures = Vec::new();
+        for handle in handles {
+            for result in handle
+                .join()
+                .map_err(|_| anyhow!("Luna batch worker panicked"))?
+            {
+                match result {
+                    Ok(batch) => all.extend(batch),
+                    Err(error) => failures.push(format!("{error:#}")),
+                }
             }
         }
+        ensure!(
+            failures.is_empty(),
+            "{} Luna batches failed; evidence retained at {}: {}",
+            failures.len(),
+            cache.display(),
+            failures.join("\n")
+        );
         Ok(all)
     })?;
     for (batch, answers) in results {
@@ -405,6 +653,7 @@ impl LunaSeal {
                 && !bank.channel.is_subagent(),
             "invalid bank Luna seal"
         );
+        check_public_prefixes(&bank.trees)?;
         let mut answers = BTreeMap::new();
         for (hash, batch) in &self.batches {
             ensure!(digest(batch)? == *hash, "Luna transcript digest mismatch");
@@ -420,12 +669,7 @@ impl LunaSeal {
                 let source = canonical
                     .get(&node.node_id())
                     .context("missing node canonical surface")?;
-                let id = Commission {
-                    language: node.language(),
-                    persona: node.persona(),
-                    canonical: source.clone(),
-                }
-                .id()?;
+                let id = Commission::from_node(tree, node)?.id()?;
                 let hash = self
                     .accepted
                     .get(&id)
@@ -475,7 +719,33 @@ mod tests {
                     let utterance = if invalid {
                         format!("{} Assume the answer is yes.", c.canonical)
                     } else {
-                        format!("{} {}", c.canonical, register(c.language).closings[0])
+                        let mut authored = None;
+                        for (index, edits) in &c.allowed_edits {
+                            let body = &c.equivalent_bodies[*index];
+                            for (from, replacements) in edits {
+                                if let Some(start) = body.to_ascii_lowercase().find(from) {
+                                    for replacement in replacements {
+                                        let mut new = body.clone();
+                                        new.replace_range(start..start + from.len(), replacement);
+                                        if c.equivalent_bodies
+                                            .iter()
+                                            .all(|v| distinct_body(v, &new, c.language))
+                                            && same_commission(body, &new, c.language)
+                                        {
+                                            authored = Some(new);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if authored.is_some() {
+                                    break;
+                                }
+                            }
+                            if authored.is_some() {
+                                break;
+                            }
+                        }
+                        authored.expect("fixture offers a substantive body edit")
                     };
                     Answer { id, utterance }
                 })
@@ -497,18 +767,14 @@ mod tests {
         let mut coords = Coordinates::new();
         let mut canonical = BTreeMap::new();
         for (n, node) in tree.nodes.iter().enumerate() {
-            let c = Commission {
-                language: node.language(),
-                persona: node.persona(),
-                canonical: node.user_prompt.clone(),
-            };
+            let c = Commission::from_node(tree, node)?;
             let id = c.id()?;
             jobs.insert(id.clone(), c);
             coords.entry(id).or_default().push((0, n));
             canonical.insert(n, node.user_prompt.clone());
         }
         let cache = tempfile::tempdir()?;
-        for sub in ["accepted", "batches"] {
+        for sub in ["accepted", "batches", "rejected"] {
             std::fs::create_dir(cache.path().join(sub))?;
         }
         let calls = Arc::new(AtomicUsize::new(0));

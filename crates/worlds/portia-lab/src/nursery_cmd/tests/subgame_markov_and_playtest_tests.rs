@@ -124,6 +124,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         subagent_brief_style: None,
         user_prompt: format!("Insert record 9001 ({ins_pk}) into {tbl} with its target metric."),
         canonical_spec: None,
+        public_commission_source: None,
         prompt_contract: Default::default(),
         colleague_interrupt: None,
         ask_reply: None,
