@@ -6,7 +6,7 @@ use portia_compiler::{
     discovery::sibling_cov::SiblingObservationSplit,
 };
 use portia_core::domain::epistemic::{
-    BoundaryEndpoint, BoundaryGrade, BoundaryShrinkSource, EpistemicEvidence, MinimalBoundaryTwin,
+    BoundaryEndpoint, BoundaryGrade, EpistemicEvidence, MinimalBoundaryTwin,
 };
 use portia_core::relay::protocol::sibling_deflation::GenerateRawTokensRequest;
 use portia_worlds_extra::category::reduction::quantitative::QuantitativeSeed;
@@ -159,14 +159,23 @@ impl HarvestCapture<'_> {
                     collector,
                 )?;
             }
-            let twin = seed.mine_boundary(seed.clone(), |candidate| {
+            let portia_worlds_extra::category::TwinMorphism::Reduction(
+                portia_worlds_extra::category::ReductionTwinKind::Quantitative { family, .. }
+            ) = pair.morphism else { bail!("quantitative pair lacks a family intervention") };
+            let source = portia_worlds_extra::category::reduction::quantitative::QuantitativeFamilyBoundary::new(family);
+            let mut initial_verdict = None;
+            let twin = source.mine(seed, |candidate| {
                 let (world, prompt) = candidate.instantiate()?;
                 let (evidence, state) =
                     self.quantitative_probe(worker, candidate, &world, &prompt.user_prompt, false)?;
                 let activation = state.pre_mlp;
                 Ok::<_, anyhow::Error>(match evidence {
                     BoundaryGrade::Pass(e) => BoundaryGrade::Pass((e, activation)),
-                    BoundaryGrade::Fail(e) => BoundaryGrade::Fail((e, activation)),
+                    BoundaryGrade::Fail(e) => {
+                        let original = initial_verdict.get_or_insert_with(|| e.verdict.clone());
+                        if original == &e.verdict { BoundaryGrade::Fail((e, activation)) }
+                        else { BoundaryGrade::Inapplicable }
+                    }
                     BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
                 })
             }, |(fail, _), (pass, _)| fail.prompt_token_ids != pass.prompt_token_ids)?;

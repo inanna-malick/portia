@@ -168,6 +168,15 @@ impl QuantitativeSeed {
         Ok((CategoryWorldSpec::Reduction(Box::new(world)), prompt))
     }
 
+    pub fn intervention(&self, family: QuantitativeTwinFamily) -> bool {
+        match family {
+            QuantitativeTwinFamily::MagnitudeFlinch => self.extreme,
+            QuantitativeTwinFamily::ClauseOrderAndSign => self.debit_first,
+            QuantitativeTwinFamily::RelevantDistractor => self.distractor,
+            QuantitativeTwinFamily::UnitScale => self.scaled,
+        }
+    }
+
     pub(super) fn intervention_mut(&mut self, family: QuantitativeTwinFamily) -> &mut bool {
         match family {
             QuantitativeTwinFamily::MagnitudeFlinch => &mut self.extreme,

@@ -6,6 +6,7 @@ pub use evidence::QuantitativeEvidence;
 mod render;
 mod seed;
 mod shrinking;
+pub use shrinking::QuantitativeFamilyBoundary;
 #[cfg(test)]
 mod tests;
 pub(crate) use shrinking::{shrink_pair, shrink_world};

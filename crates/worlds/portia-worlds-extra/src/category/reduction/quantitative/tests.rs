@@ -308,3 +308,28 @@ fn shrink_and_projection_keep_replayable_native_evidence() {
         .habits
         .contains(&CognitiveHabit::IsolateDistractors));
 }
+
+#[test]
+fn target_boundary_requires_the_authored_grade_flip_after_nuisance_removal() {
+    use portia_core::domain::epistemic::BoundaryGrade;
+    use QuantitativeTwinFamily::{RelevantDistractor, UnitScale};
+    let mut seed = example(CategoryPartition::CalibrationFit, Domain::WarehouseAndFreight,
+        Language::De, ComputationDag::RateScaling, Framing::Question);
+    seed.extreme = true;
+    seed.distractor = true;
+    seed.scaled = true;
+    let mine = |family, fails: fn(&QuantitativeSeed) -> bool| {
+        QuantitativeFamilyBoundary::new(family).mine(seed.clone(), |s| {
+            Ok::<_, ()>(if fails(s) { BoundaryGrade::Fail(s.clone()) } else { BoundaryGrade::Pass(s.clone()) })
+        }, |fail, pass| fail != pass).unwrap()
+    };
+    let edge = mine(UnitScale, |s| s.scaled).unwrap();
+    assert_eq!(edge.flipped_axis, UnitScale);
+    assert!(!edge.fail.seed.extreme && !edge.fail.seed.distractor && edge.fail.seed.scaled);
+    assert!(!edge.pass.seed.scaled);
+    assert!(mine(UnitScale, |s| s.distractor).is_none());
+    assert!(mine(UnitScale, |s| s.scaled && s.extreme).is_none());
+    let distractor = mine(RelevantDistractor, |s| s.distractor).unwrap();
+    assert!(distractor.fail.seed.distractor && !distractor.pass.seed.distractor);
+    assert!(distractor.fail.seed.scaled && !distractor.fail.seed.extreme);
+}
