@@ -426,6 +426,8 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
     let verifier = build_sql_verifier(grammar);
     for (sql, valid) in [
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches ORDER BY dispatches.id DESC,dispatches.dispatches_only ASC LIMIT 1);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches ORDER BY dispatches.id DESC,freight_bins.id ASC LIMIT 1);", false),
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE ABS(dispatches.id) > 0 AND dispatches.id = shipments.id);", true),
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = freight_bins.id);", false),
         ("SELECT s.id FROM shipments s WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", false),
