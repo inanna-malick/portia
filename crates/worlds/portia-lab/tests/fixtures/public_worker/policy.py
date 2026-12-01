@@ -4,13 +4,14 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from catalog import bindings, describe
 
 
 def q(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def compile_decision(path, checksum):
+def compile_decision(path, checksum, symbols):
     import builtins
     from types import SimpleNamespace
     source = path.read_bytes()
@@ -34,6 +35,15 @@ def compile_decision(path, checksum):
             raise ValueError(f"{path.name}: disallowed name {node.id}")
         if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             raise ValueError(f"{path.name}: disallowed attribute {node.attr}")
+    class BindIdentifiers(ast.NodeTransformer):
+        def visit_Constant(self, node):
+            if isinstance(node.value, str):
+                # Bind only explicit policy parameters, before the function sees
+                # any user prompt, observation, value literal or prior action.
+                node.value = re.sub(r"\$\{([a-z_]+)\}", lambda m: symbols[m[1]], node.value)
+            return node
+
+    tree = BindIdentifiers().visit(tree)
     exec(compile(tree, str(path), "exec"), env)
     return env["decide"]
 
@@ -41,19 +51,34 @@ def compile_decision(path, checksum):
 class Agent:
     def __init__(self, directory):
         manifest = json.loads((directory / "manifest.json").read_bytes())
-        self.functions = []
+        self.policies = []
+        self.cache = {}
         for policy in manifest:
             path = directory / policy["file"]
             if path.parent != directory:
                 raise ValueError("invalid local policy name")
-            self.functions.append((frozenset(policy["tables"]),
-                                   compile_decision(path, policy["sha256"])))
+            self.policies.append((policy, path))
 
     def decide(self, state):
-        observed = frozenset(state["catalog"])
-        matches = [(len(observed & tables), fn) for tables, fn in self.functions]
-        best = max((n for n, _ in matches), default=0)
-        winners = [fn for n, fn in matches if n == best]
-        if best < 2 or len(winners) != 1:
-            raise ValueError("no unique policy for the disclosed catalog " + repr(sorted(observed)))
-        return winners[0](state)
+        key = tuple(sorted(state["catalog"].items()))
+        if key not in self.cache:
+            observed = [describe(name, block) for name, block in key]
+            matches = [(policy, path, symbols) for policy, path in self.policies
+                       for symbols in bindings(policy["relations"], observed)]
+            if len(matches) != 1:
+                raise ValueError(f"public DDL admits {len(matches)} policy bindings")
+            policy, path, symbols = matches[0]
+            self.cache[key] = compile_decision(path, policy["sha256"], symbols)
+
+        def decision_turn(turn):
+            if turn["mode"] in ("Read", "Write"):
+                return {**turn, "payload": turn["payload"].removesuffix(";")}
+            return turn
+
+        def room(view):
+            return {**view, "turns": [decision_turn(t) for t in view["turns"]]}
+
+        action = self.cache[key]({**room(state), "history": [room(h) for h in state["history"]]})
+        if action[0] == "Write" and state.get("environment", {}).get("access") == "read-only":
+            return "Abstain", "The connection is read-only. Use a writable connection to apply the requested change."
+        return action

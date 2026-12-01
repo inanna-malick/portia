@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession
-from worker import FIRST_BYTE, restore, store_room, token_for_span
+from worker import restore, store_room
 
 
 def user(body):
@@ -50,13 +50,33 @@ class PublicProjection(unittest.TestCase):
                 consume(session, [(HARNESS, user("Request from another room"))])
                 response = observation(self.listing)
                 consume(session, [*probe("SHOW TABLES;"), (HARNESS, response[:46]), (HARNESS, response[46:])])
-                self.assertEqual(("Probe", "DESCRIBE orders;"), session.discover())
+                self.assertEqual(("Probe", "DESCRIBE orders, people;"), session.discover())
                 consume(session, [*probe('DESCRIBE "orders";'), (HARNESS, observation(self.schema))])
                 self.assertEqual(("Probe", "DESCRIBE people;"), session.discover())
                 session.begin_task()
                 session.prefill(HARNESS, user("Check these orders."))
                 self.assertEqual(session.state(), {"prompt": "Check these orders.", "catalog": {"orders": self.schema},
                                                    "turns": [], "history": []})
+
+    def test_access_notice_updates_the_physical_session_once(self):
+        session = PublicSession()
+        session.prefill(HARNESS, "<|im_start|>system\nenv: sqlite3, read-write, colleague session "
+                                 "(schema undisclosed).<|im_end|>\n")
+        session.prefill(HARNESS, user("Inspect the due count."))
+        self.assertEqual(session.state()["environment"]["access"], "read-write")
+        session.begin_task()
+        session.prefill(HARNESS, user("env: access changed to read-only.\nApply the change."))
+        self.assertEqual(session.state()["prompt"], "Apply the change.")
+        self.assertEqual(session.state()["environment"]["access"], "read-only")
+
+    def test_batch_discloses_only_matching_table_blocks(self):
+        session = PublicSession()
+        schemas = self.schema + "\n\n" + self.schema.replace("orders", "people").replace("(2 rows)", "(3000 rows) (sampled 2000 rows)")
+        consume(session, [*checkpoint("SHOW TABLES;"), (HARNESS, observation(self.listing)),
+                          *checkpoint('DESCRIBE "orders", people;'), (HARNESS, observation(schemas))])
+        self.assertIsNone(session.discover())
+        self.assertEqual(sorted(session.catalog), ["orders", "people"])
+        self.assertIn("(sampled 2000 rows)", session.catalog["people"])
 
     def test_catalog_rejects_wrong_origin_or_unrelated_observation(self):
         sql = 'DESCRIBE "orders";'
@@ -83,6 +103,35 @@ class PublicProjection(unittest.TestCase):
                 self.assertEqual([], session.history)
                 self.assertEqual([], session.turns)
 
+    def test_policy_selects_by_disclosed_fk_graph_after_opaque_rename(self):
+        from policy import Agent
+
+        def ddl(name, fields):
+            return f"-- table: {name} (10 rows)\nCREATE TABLE {name} (\n  " + ",\n  ".join(fields) + "\n);"
+
+        agent = Agent(Path(__file__).parent / "policies")
+        for prefix in ("alpha", "beta"):
+            table = lambda index: prefix + str(index)
+            catalog = {
+                table(1): ddl(table(1), ["a INTEGER PRIMARY KEY"]),
+                table(2): ddl(table(2), ["b INTEGER PRIMARY KEY", "c TEXT", "d INTEGER"]),
+                table(3): ddl(table(3), ["e INTEGER PRIMARY KEY", "f INTEGER", "g INTEGER", "h INTEGER",
+                                         f"FOREIGN KEY (f) REFERENCES {table(4)}(f)"]),
+                table(4): ddl(table(4), ["f INTEGER PRIMARY KEY", "a INTEGER", "b INTEGER",
+                                         f"FOREIGN KEY (a) REFERENCES {table(1)}(a)",
+                                         f"FOREIGN KEY (b) REFERENCES {table(2)}(b)"]),
+            }
+            state = {"prompt": "Show completed jobs on Build Fixture.", "history": [], "turns": [], "catalog": catalog}
+            mode, sql, memo = agent.decide(state)
+            self.assertEqual((mode, memo), ("Read", "scope"))
+            self.assertIn("FROM " + table(2), sql)
+            self.assertIn("lower(c)", sql)
+            self.assertNotIn("/*", sql)
+            # Two unrelated relations fitting the release shape are insufficient:
+            # only the FK-connected candidate can supply the binding.
+            catalog[table(5)] = ddl(table(5), ["x INTEGER PRIMARY KEY", "y TEXT", "z INTEGER"])
+            self.assertEqual(agent.decide(state), (mode, sql, memo))
+
     def test_only_candidate_originated_wire_can_restore_an_ancestor(self):
         request = user("What is the approved count?")
         answer = observation("count\n-----\n 2\n(1 rows)")
@@ -91,8 +140,12 @@ class PublicProjection(unittest.TestCase):
         result = "RETURN rows\nSummary: Two approved.\n</result>"
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory)
-            vocabulary = archive / "vocabulary"
-            vocabulary.mkdir()
+            class Bytes:
+                @staticmethod
+                def decode(ids):
+                    return bytes(ids).decode()
+
+            checkpoint_vocab = Bytes()
             parent = PublicSession()
             parent.prefill(HARNESS, request)
             parent.send("Read", sql.split("\n", 1)[0])
@@ -101,30 +154,31 @@ class PublicProjection(unittest.TestCase):
             parent.prefill(HARNESS, answer)
             parent.send("Result", result.removesuffix("\n</result>"))
             parent.prefill(PAYLOAD, result)
+            frames = [(HARNESS, list(request.encode())), (PAYLOAD, list(plan.encode())),
+                      (PAYLOAD, list(sql.encode())), (HARNESS, list(answer.encode())),
+                      (PAYLOAD, list(result.encode()))]
+            for pen, tokens in frames:
+                parent.track_public_ids(pen, tokens)
             store_room(parent, archive)
-            public_bytes = lambda text: [FIRST_BYTE + b for b in text.encode()]
-            sample = lambda text: [token_for_span(text, vocabulary)]
-            frames = [(HARNESS, public_bytes(request)), (PAYLOAD, sample(plan)), (PAYLOAD, sample(sql)),
-                      (HARNESS, public_bytes(answer)), (PAYLOAD, sample(result))]
 
             def replay(frames):
                 session = PublicSession()
                 for pen, tokens in frames:
-                    restore(session, pen, [tokens], archive, vocabulary)
+                    restore(session, pen, [tokens], archive, checkpoint_vocab)
                 return session
 
             self.assertEqual(2, replay(frames).history[0]["turns"][0]["rows"][0][0])
             for i, replacement in (
-                (0, (HARNESS, public_bytes(user("A different request")))),
-                (1, (PAYLOAD, sample("Different plan.\n"))),
-                (2, (ROUTER, sample(sql))),
-                (3, (HARNESS, public_bytes(answer.replace(" 2", " 1")))),
-                (4, (PAYLOAD, public_bytes(result))),
+                (0, (HARNESS, list(user("A different request").encode()))),
+                (1, (PAYLOAD, list(b"Different plan.\n"))),
+                (2, (ROUTER, list(sql.encode()))),
+                (3, (HARNESS, list(answer.replace(" 2", " 1").encode()))),
+                (4, (HARNESS, list(result.encode()))),
             ):
                 with self.subTest(position=i):
                     self.assertEqual([], replay([*frames[:i], replacement, *frames[i+1:]]).history)
-            with self.assertRaisesRegex(ValueError, "unrecognized token"):
-                replay([(HARNESS, frames[0][1] + [0]), *frames[1:]])
+            with self.assertRaises(ValueError):
+                replay([(HARNESS, frames[0][1] + [256]), *frames[1:]])
             snapshot = next(archive.glob("*.json"))
             snapshot.write_text(json.dumps({"forged": True}))
             with self.assertRaisesRegex(ValueError, "digest mismatch"):

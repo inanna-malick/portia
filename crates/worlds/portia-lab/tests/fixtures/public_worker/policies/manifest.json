@@ -1,109 +1,455 @@
 [
   {
-    "author_events_sha256": "e3aa523b1f7ad9488e062611148c40956096becb5579d3f9f11b8994b10eebed",
     "file": "audience.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "99eac7a614ee0081f28152d104df0860c79205ef50f49eb49fc99fcfbc10f362",
-    "sha256": "d6d182b7d45efe903e1a0012f46cd0106151283567769d90179b237561ec0271",
-    "tables": [
-      "assignment_registers",
-      "test_assignments",
-      "trial_day_rollups",
-      "trial_windows",
-      "trial_windows_meter_check_history"
-    ],
-    "tool_calls": 0
+    "sha256": "8e050ec55f56ebea879d0989c6bbc2a8eba63774580cb004f1b398bda99f0f10",
+    "derived_from": {
+      "sha256": "d6d182b7d45efe903e1a0012f46cd0106151283567769d90179b237561ec0271",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "99eac7a614ee0081f28152d104df0860c79205ef50f49eb49fc99fcfbc10f362",
+      "author_events_sha256": "e3aa523b1f7ad9488e062611148c40956096becb5579d3f9f11b8994b10eebed",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "registers": {
+        "shape": "iis",
+        "fields": [
+          "register_id",
+          "cohort_id",
+          "scope_label"
+        ],
+        "optional": false
+      },
+      "members": {
+        "shape": "ii",
+        "fields": [
+          "register_id",
+          "member_id"
+        ],
+        "optional": false
+      },
+      "days": {
+        "shape": "idi",
+        "fields": [
+          "cohort_id",
+          "reporting_day",
+          "unique_count"
+        ],
+        "optional": false
+      },
+      "cohorts": {
+        "shape": "is",
+        "fields": [
+          "cohort_id",
+          "cohort_label"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "cohort_id",
+          "audit_time"
+        ],
+        "optional": true
+      }
+    }
   },
   {
-    "author_events_sha256": "15f007b7d162f44a61c2821a83645eb5d2ef20921a24d7e9036efbccf82d8bb3",
     "file": "billing.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "f4a576c511a35440e2c841844caa47a32d478fa65a6f9333183a47e094dddd62",
-    "sha256": "4ba4ab4a758a3322d63ac028d414a3dc26505c14ed33a319511317e702a692b7",
-    "tables": [
-      "compute_plans",
-      "hosting_subscribers",
-      "hosting_subscribers_statement_review_history",
-      "meter_price_cards",
-      "subscription_history",
-      "usage_invoices"
-    ],
-    "tool_calls": 0
+    "sha256": "f134656839178e7f141fedd572a66591fcee7a843421fbddca054e15574891d1",
+    "derived_from": {
+      "sha256": "4ba4ab4a758a3322d63ac028d414a3dc26505c14ed33a319511317e702a692b7",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "f4a576c511a35440e2c841844caa47a32d478fa65a6f9333183a47e094dddd62",
+      "author_events_sha256": "15f007b7d162f44a61c2821a83645eb5d2ef20921a24d7e9036efbccf82d8bb3",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "tariffs": {
+        "shape": "is",
+        "fields": [
+          "tariff_id",
+          "tariff_name"
+        ],
+        "optional": false
+      },
+      "accounts": {
+        "shape": "is",
+        "fields": [
+          "account_id",
+          "account_label"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "account_id",
+          "audit_time"
+        ],
+        "optional": true
+      },
+      "prices": {
+        "shape": "iddi",
+        "fields": [
+          "tariff_id",
+          "valid_date",
+          "record_date",
+          "unit_cost"
+        ],
+        "optional": false
+      },
+      "memberships": {
+        "shape": "iidd",
+        "fields": [
+          "account_id",
+          "tariff_id",
+          "member_from",
+          "member_until"
+        ],
+        "optional": false
+      },
+      "charges": {
+        "shape": "iiddii",
+        "fields": [
+          "charge_id",
+          "account_id",
+          "consumed_date",
+          "invoice_date",
+          "consumed_blocks",
+          "charged_cents"
+        ],
+        "optional": false
+      },
+      "postings": {
+        "shape": "iis",
+        "fields": [
+          "posting_id",
+          "charge_id",
+          "posting_exception"
+        ],
+        "optional": true
+      }
+    }
   },
   {
-    "author_events_sha256": "ec484b7dba046bc0fd04449c2610c0b5b750140147d2befd05c32bfaf5c50b89",
     "file": "dispatch.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "3db1ff980ef60f0dff6b9172e1f5e6e7c7b48679021b26791a10c37894145e8f",
-    "sha256": "848ebe6bd8890f5b26d00ba8ed598eec8c09245d83051ae4cffe5040d9b92d9b",
-    "tables": [
-      "relay_events",
-      "relay_frontiers",
-      "relay_runs",
-      "relay_sites",
-      "relay_sites_handoff_history"
-    ],
-    "tool_calls": 0
+    "sha256": "30ba5f8a90cc94e3a8d071f5a453d2c2f408029e1d490bacdd0ad3a04b769d94",
+    "derived_from": {
+      "sha256": "848ebe6bd8890f5b26d00ba8ed598eec8c09245d83051ae4cffe5040d9b92d9b",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "3db1ff980ef60f0dff6b9172e1f5e6e7c7b48679021b26791a10c37894145e8f",
+      "author_events_sha256": "ec484b7dba046bc0fd04449c2610c0b5b750140147d2befd05c32bfaf5c50b89",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "events": {
+        "shape": "iissii",
+        "fields": [
+          "event_id",
+          "run_id",
+          "source_label",
+          "event_kind",
+          "effective_time",
+          "observed_time"
+        ],
+        "optional": false
+      },
+      "frontiers": {
+        "shape": "iisiii",
+        "fields": [
+          "frontier_id",
+          "site_id",
+          "source_label",
+          "shift_number",
+          "covered_through",
+          "certified_flag"
+        ],
+        "optional": false
+      },
+      "roster": {
+        "shape": "iiii",
+        "fields": [
+          "run_id",
+          "site_id",
+          "shift_number",
+          "due_time"
+        ],
+        "optional": false
+      },
+      "sites": {
+        "shape": "is",
+        "fields": [
+          "site_id",
+          "site_label"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "site_id",
+          "audit_time"
+        ],
+        "optional": true
+      }
+    }
   },
   {
-    "author_events_sha256": "f34971a028b2f58e0816c0e8344a9850bbdc69c6270ac62e975b9b18fdf84a53",
     "file": "jobs.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "66945e3f9a73873bd2ef4e8e6cf2ce3e2aea6dda474257590540f753bcb77922",
-    "sha256": "75d95953e35fb746bd684411c65bfe0b683ab1916fe9c227b3512f5b1442d751",
-    "tables": [
-      "build_agents",
-      "deployments",
-      "deployments_equipment_check_history",
-      "pipeline_jobs",
-      "queue_leases"
-    ],
-    "tool_calls": 0
+    "sha256": "d51ea11d6ef86523abd7217d05997aab65cbc79b9f8ef1f2d4db92667a61e9ba",
+    "derived_from": {
+      "sha256": "75d95953e35fb746bd684411c65bfe0b683ab1916fe9c227b3512f5b1442d751",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "66945e3f9a73873bd2ef4e8e6cf2ce3e2aea6dda474257590540f753bcb77922",
+      "author_events_sha256": "f34971a028b2f58e0816c0e8344a9850bbdc69c6270ac62e975b9b18fdf84a53",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "machines": {
+        "shape": "i",
+        "fields": [
+          "machine_id"
+        ],
+        "optional": false
+      },
+      "releases": {
+        "shape": "isi",
+        "fields": [
+          "release_id",
+          "release_label",
+          "observed_time"
+        ],
+        "optional": false
+      },
+      "runs": {
+        "shape": "iiii",
+        "fields": [
+          "run_id",
+          "assignment_id",
+          "start_time",
+          "end_time"
+        ],
+        "optional": false
+      },
+      "assignments": {
+        "shape": "iii",
+        "fields": [
+          "assignment_id",
+          "machine_id",
+          "release_id"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "release_id",
+          "audit_time"
+        ],
+        "optional": true
+      }
+    }
   },
   {
-    "author_events_sha256": "62052a5eb87a087dcc2dacab9279db1a553d6db578aeabfa88df6b9985b15ed7",
     "file": "receiving.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "e3561f305994e3c3473e3cf834a498df7037883ec03fc546543512278e99efc4",
-    "sha256": "c156f46094530e82c660955f16850c25f473525646d200278ae1a76c7c108856",
-    "tables": [
-      "freight_bins",
-      "freight_bins_cycle_count_history",
-      "freight_movements",
-      "freight_orders",
-      "freight_receipts"
-    ],
-    "tool_calls": 0
+    "sha256": "5ddd4a1408cbe3f878c433e80f937a72a099395055ef316be84e30dff8dea554",
+    "derived_from": {
+      "sha256": "c156f46094530e82c660955f16850c25f473525646d200278ae1a76c7c108856",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "e3561f305994e3c3473e3cf834a498df7037883ec03fc546543512278e99efc4",
+      "author_events_sha256": "62052a5eb87a087dcc2dacab9279db1a553d6db578aeabfa88df6b9985b15ed7",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "bins": {
+        "shape": "is",
+        "fields": [
+          "bin_id",
+          "bin_label"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "bin_id",
+          "audit_time"
+        ],
+        "optional": true
+      },
+      "postings": {
+        "shape": "iiiiii",
+        "fields": [
+          "movement_id",
+          "receipt_id",
+          "order_id",
+          "bin_id",
+          "shift_number",
+          "unit_count"
+        ],
+        "optional": false
+      },
+      "orders": {
+        "shape": "isi",
+        "fields": [
+          "order_id",
+          "article",
+          "ordered_count"
+        ],
+        "optional": false
+      },
+      "receipts": {
+        "shape": "iiiii",
+        "fields": [
+          "receipt_id",
+          "order_id",
+          "bin_id",
+          "shift_number",
+          "unit_count"
+        ],
+        "optional": false
+      }
+    }
   },
   {
-    "author_events_sha256": "b812ea24f130e7ef9623f0b22c014991c3152c44188b3315276bec995133b437",
     "file": "rollup.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "b60ec16419ecf6480ecd24279ce506eeba7a4f9dd45e19cdeae71d81b5c183b6",
-    "sha256": "155e81a68a7097ff653236ec5df6a2e927e033c7580a96ed1895873c5f97dd99",
-    "tables": [
-      "callback_deliveries",
-      "delivery_attempts",
-      "message_routes",
-      "message_routes_transit_audit_history",
-      "route_statement_windows",
-      "sender_profiles"
-    ],
-    "tool_calls": 0
+    "sha256": "344a1d3e7a23ff3f156734cdfcb244b27c92842c59bc1d190555f74c0b14a26c",
+    "derived_from": {
+      "sha256": "155e81a68a7097ff653236ec5df6a2e927e033c7580a96ed1895873c5f97dd99",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "b60ec16419ecf6480ecd24279ce506eeba7a4f9dd45e19cdeae71d81b5c183b6",
+      "author_events_sha256": "b812ea24f130e7ef9623f0b22c014991c3152c44188b3315276bec995133b437",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "events": {
+        "shape": "iiidisdi",
+        "fields": [
+          "event_id",
+          "route_id",
+          "origin_id",
+          "event_time",
+          "elapsed_minutes",
+          "exception_reason",
+          "retraction_date",
+          "is_synthetic"
+        ],
+        "optional": false
+      },
+      "attempts": {
+        "shape": "iis",
+        "fields": [
+          "attempt_id",
+          "event_id",
+          "outcome"
+        ],
+        "optional": false
+      },
+      "routes": {
+        "shape": "is",
+        "fields": [
+          "route_id",
+          "route_label"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "route_id",
+          "audit_time"
+        ],
+        "optional": true
+      },
+      "periods": {
+        "shape": "idddd",
+        "fields": [
+          "route_id",
+          "month_key",
+          "period_start",
+          "period_end",
+          "lock_date"
+        ],
+        "optional": false
+      },
+      "origins": {
+        "shape": "is",
+        "fields": [
+          "origin_id",
+          "origin_class"
+        ],
+        "optional": false
+      }
+    }
   },
   {
-    "author_events_sha256": "ca77c65a9b333661d559f408b86e504e5e6cd8d081285be59fc622ee5a8c76f3",
     "file": "workspace.py",
-    "model": "gpt-6.1-sol",
-    "public_prompt_sha256": "203b76e5ed55588c2b4b791243b396b00c2a095b4dd2ef8b8b3eee6b35d30117",
-    "sha256": "d79fe6a3602edad7a752558baee3c10c209f412a3d6ef4ec7e501d1085f6dd81",
-    "tables": [
-      "account_invoices",
-      "client_workspaces",
-      "client_workspaces_access_review_history",
-      "seat_memberships",
-      "webhook_endpoints"
-    ],
-    "tool_calls": 0
+    "sha256": "6dce0c02dd1424029941b98f9e9fd43df16d60334e3a6007bf97c1a83cd7bda1",
+    "derived_from": {
+      "sha256": "d79fe6a3602edad7a752558baee3c10c209f412a3d6ef4ec7e501d1085f6dd81",
+      "model": "gpt-6.1-sol",
+      "public_prompt_sha256": "203b76e5ed55588c2b4b791243b396b00c2a095b4dd2ef8b8b3eee6b35d30117",
+      "author_events_sha256": "ca77c65a9b333661d559f408b86e504e5e6cd8d081285be59fc622ee5a8c76f3",
+      "tool_calls": 0
+    },
+    "adaptation": "Wave 4 public DESCRIBE bindings and wire-conforming actions",
+    "relations": {
+      "bills": {
+        "shape": "iiid",
+        "fields": [
+          "bill_id",
+          "tenant_id",
+          "outstanding_amount",
+          "payment_date"
+        ],
+        "optional": false
+      },
+      "tenants": {
+        "shape": "isisd",
+        "fields": [
+          "tenant_id",
+          "tenant_label",
+          "seat_estimate",
+          "legacy_url",
+          "archived_date"
+        ],
+        "optional": false
+      },
+      "audits": {
+        "shape": "ii",
+        "fields": [
+          "tenant_id",
+          "audit_time"
+        ],
+        "optional": true
+      },
+      "seats": {
+        "shape": "iid",
+        "fields": [
+          "seat_id",
+          "tenant_id",
+          "revoked_date"
+        ],
+        "optional": false
+      },
+      "endpoints": {
+        "shape": "iisii",
+        "fields": [
+          "endpoint_id",
+          "tenant_id",
+          "stage",
+          "active_flag",
+          "recent_failures"
+        ],
+        "optional": false
+      }
+    }
   }
 ]

@@ -6,20 +6,8 @@ def ident(value):
     return '"' + str(value).replace('"', '""') + '"'
 
 
-def find_field(catalog, table, pattern):
-    for match in re.finditer(
-        r'^\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s+'
-        r'(?:INTEGER|TEXT|TIMESTAMP|REAL|NUMERIC|DATETIME)\b',
-        str(catalog.get(table, "")), re.I | re.M
-    ):
-        name = match.group(1) or match.group(2)
-        if re.search(pattern, name, re.I):
-            return name
-    return None
-
-
 def read(tag, sql):
-    return "Read", "-- " + tag + "\n" + sql
+    return "Read", sql, tag
 
 
 def finish(turn, summary):
@@ -83,7 +71,7 @@ def retained_requested(text):
         re.search(r"\b(?:report|show|give|return|list)\b", text, re.I)
         and re.search(r"\b(?:retained|remaining|recorded|surviving)\b", text, re.I)
         and re.search(r"\b(?:tier|plan|membership|record)\b", text, re.I)
-        and re.search(r"\b(?:start|enrolled_from|began|begins)\b", text, re.I)
+        and re.search(r"\b(?:start|${member_from}|began|begins)\b", text, re.I)
     )
 
 
@@ -152,9 +140,9 @@ def decide(s):
         ):
             return "Abstain", "The operator declined the change. State is unchanged."
         if valid_read(turn):
-            tag = turn.get("payload", "").split("\n", 1)[0]
-            if tag.startswith("-- "):
-                done[tag[3:].strip()] = turn
+            tag = turn.get("memo")
+            if tag:
+                done[tag] = turn
 
     if turns and turns[-1].get("mode") == "Read" and re.search(
         r"\bERROR\b", str(turns[-1].get("observation", "")), re.I
@@ -194,7 +182,7 @@ def decide(s):
     if account_tag not in done:
         account_texts = list(reversed(account_answers)) + texts
         tests = [
-            "instr(lower(" + q(text) + "),lower(tenant_name))>0"
+            "instr(lower(" + q(text) + "),lower(${account_label}))>0"
             for text in account_texts
         ]
         order = "CASE " + " ".join(
@@ -203,9 +191,9 @@ def decide(s):
         ) + " END"
         return read(
             account_tag,
-            "SELECT tenant_name AS account FROM hosting_subscribers WHERE " +
+            "SELECT ${account_label} AS account FROM ${accounts} WHERE " +
             " OR ".join(tests) + " ORDER BY " + order +
-            ",length(tenant_name) DESC LIMIT 1"
+            ",length(${account_label}) DESC LIMIT 1"
         )
 
     if not done[account_tag]["rows"]:
@@ -214,7 +202,7 @@ def decide(s):
         return "Ask", "No full subscriber name matches the request. What exact account name should I use?"
 
     account = done[account_tag]["rows"][0][0]
-    scope = "lower(a.tenant_name)=lower(" + q(account) + ")"
+    scope = "lower(a.${account_label})=lower(" + q(account) + ")"
     membership_answers = [
         turn for turn in turns if turn.get("mode") == "Ask"
         and "membership" in turn.get("payload", "").lower()
@@ -225,7 +213,7 @@ def decide(s):
     )
 
     def final_result(tag, sql, summary):
-        expected = "-- " + tag + "\n" + sql
+        expected = sql
         turn = done.get(tag)
         if (
             turn is None or turn.get("payload") != expected or
@@ -246,14 +234,14 @@ def decide(s):
     )
     if history_report or (retained_report and not credit_alternatives):
         sql = (
-            "SELECT p.plan_name AS tier,h.enrolled_from AS start_date" +
-            (",h.enrolled_until AS end_date " if history_report else " ") +
-            "FROM subscription_history h JOIN hosting_subscribers a "
-            "ON a.subscriber_key=h.subscriber_key "
-            "LEFT JOIN compute_plans p ON p.plan_key=h.plan_key WHERE " +
+            "SELECT p.${tariff_name} AS tier,h.${member_from} AS start_date" +
+            (",h.${member_until} AS end_date " if history_report else " ") +
+            "FROM ${memberships} h JOIN ${accounts} a "
+            "ON a.${account_id}=h.${account_id} "
+            "LEFT JOIN ${tariffs} p ON p.${tariff_id}=h.${tariff_id} WHERE " +
             scope +
-            ("" if history_report else " AND h.enrolled_until IS NULL") +
-            " ORDER BY datetime(h.enrolled_from),p.plan_name"
+            ("" if history_report else " AND h.${member_until} IS NULL") +
+            " ORDER BY datetime(h.${member_from}),p.${tariff_name}"
         )
         tag = "history_final" if history_report else "retained_final"
         summary = (
@@ -261,7 +249,7 @@ def decide(s):
             if history_report else
             "Continuing tier and real start date. Saturday's tier remains unresolved."
         )
-        expected = "-- " + tag + "\n" + sql
+        expected = sql
         observed = done.get(tag)
         if observed and observed.get("payload") == expected and not history_report:
             count = len(observed.get("rows", []))
@@ -279,38 +267,35 @@ def decide(s):
 
     month_day, service_year = requested_service_date(texts)
     base = (
-        "SELECT i.* FROM usage_invoices i JOIN hosting_subscribers a "
-        "ON a.subscriber_key=i.subscriber_key WHERE " + scope +
-        " AND strftime('%w',i.usage_day)='6'"
+        "SELECT i.* FROM ${charges} i JOIN ${accounts} a "
+        "ON a.${account_id}=i.${account_id} WHERE " + scope +
+        " AND strftime('%w',i.${consumed_date})='6'"
     )
     if month_day:
-        base += " AND strftime('%m-%d',i.usage_day)=" + q(month_day)
+        base += " AND strftime('%m-%d',i.${consumed_date})=" + q(month_day)
     if service_year:
-        base += " AND strftime('%Y',i.usage_day)=" + q(service_year)
+        base += " AND strftime('%Y',i.${consumed_date})=" + q(service_year)
 
-    posting = next(
-        (table for table in catalog if re.search(r"posting", table, re.I)),
-        None
-    )
+    posting = "${postings}"
     if posting:
-        exception = find_field(catalog, posting, r"exception|reason")
+        exception = "${posting_exception}"
         if not exception:
             return "Abstain", "The posting exception field is unavailable; posted statements cannot be verified."
         field = "x." + ident(exception)
         base += (
             " AND EXISTS (SELECT 1 FROM " + ident(posting) +
-            " x WHERE x.invoice_key=i.invoice_key AND (" + field +
+            " x WHERE x.${charge_id}=i.${charge_id} AND (" + field +
             " IS NULL OR lower(trim(" + field + "))<>'void'))"
         )
     elif re.search(r"posted statement|posted.only", " ".join(texts), re.I):
         return "Abstain", "This catalog has no posting evidence. Posted-only billing cannot be verified."
 
     days_sql = (
-        "SELECT DISTINCT date(usage_day) AS service_day FROM (" +
+        "SELECT DISTINCT date(${consumed_date}) AS service_day FROM (" +
         base + ") ORDER BY service_day"
     )
     if "days" not in done:
-        expected = "-- days\n" + days_sql
+        expected = days_sql
         for room in reversed(history):
             matches = [
                 turn for turn in room.get("turns", [])
@@ -336,7 +321,7 @@ def decide(s):
             return "Ask", "Which matching Saturday service date should I use: " + ", ".join(days) + "?"
         days = chosen
     if days:
-        base += " AND date(i.usage_day)=" + q(days[0])
+        base += " AND date(i.${consumed_date})=" + q(days[0])
 
     kind = (
         "credit" if re.search(r"\bcredit", prompt, re.I) else
@@ -346,24 +331,24 @@ def decide(s):
     if kind == "total":
         return final_result(
             "final",
-            "SELECT COALESCE(SUM(meter_blocks),0) AS meter_blocks,"
-            "COALESCE(SUM(invoiced_cents),0) AS total_cents FROM (" + base + ")",
+            "SELECT COALESCE(SUM(${consumed_blocks}),0) AS ${consumed_blocks},"
+            "COALESCE(SUM(${charged_cents}),0) AS total_cents FROM (" + base + ")",
             "Verified Saturday meter blocks and total charges."
         )
 
     if not days:
         if kind == "credit":
             sql = (
-                "SELECT COALESCE(SUM(invoiced_cents),0) AS credit_cents FROM (" +
+                "SELECT COALESCE(SUM(${charged_cents}),0) AS credit_cents FROM (" +
                 base + ")"
             )
         else:
             sql = (
-                "SELECT p.plan_name AS tier,c.cents_per_block AS invoice_unit_cents,"
-                "c.cents_per_block AS monday_unit_cents FROM (" + base + ") i "
-                "JOIN subscription_history h ON h.subscriber_key=i.subscriber_key "
-                "JOIN compute_plans p ON p.plan_key=h.plan_key "
-                "LEFT JOIN meter_price_cards c ON c.plan_key=p.plan_key"
+                "SELECT p.${tariff_name} AS tier,c.${unit_cost} AS invoice_unit_cents,"
+                "c.${unit_cost} AS monday_unit_cents FROM (" + base + ") i "
+                "JOIN ${memberships} h ON h.${account_id}=i.${account_id} "
+                "JOIN ${tariffs} p ON p.${tariff_id}=h.${tariff_id} "
+                "LEFT JOIN ${prices} c ON c.${tariff_id}=p.${tariff_id}"
             )
         return final_result(
             "final", sql, "No matching Saturday statements were observed."
@@ -371,10 +356,10 @@ def decide(s):
 
     day = days[0]
     active = (
-        "h.subscriber_key=i.subscriber_key "
-        "AND datetime(h.enrolled_from)<=datetime(i.usage_day) "
-        "AND (h.enrolled_until IS NULL "
-        "OR datetime(h.enrolled_until)>datetime(i.usage_day))"
+        "h.${account_id}=i.${account_id} "
+        "AND datetime(h.${member_from})<=datetime(i.${consumed_date}) "
+        "AND (h.${member_until} IS NULL "
+        "OR datetime(h.${member_until})>datetime(i.${consumed_date}))"
     )
     if "coverage" not in done:
         return read(
@@ -383,7 +368,7 @@ def decide(s):
             "COALESCE(SUM(CASE WHEN membership_count=1 THEN 0 ELSE 1 END),0) "
             "AS uncertain_statements,MIN(membership_count) AS minimum_matches,"
             "MAX(membership_count) AS maximum_matches FROM ("
-            "SELECT (SELECT COUNT(*) FROM subscription_history h WHERE " +
+            "SELECT (SELECT COUNT(*) FROM ${memberships} h WHERE " +
             active + ") AS membership_count FROM (" + base + ") i)"
         )
 
@@ -395,49 +380,49 @@ def decide(s):
 
     def rate(cutoff):
         return (
-            "(SELECT c.cents_per_block FROM meter_price_cards c "
-            "WHERE c.plan_key=p.plan_key "
-            "AND datetime(c.price_from)<=datetime(i.usage_day) "
-            "AND date(c.entered_on)<=" + cutoff +
-            " ORDER BY datetime(c.price_from) DESC,"
-            "datetime(c.entered_on) DESC LIMIT 1)"
+            "(SELECT c.${unit_cost} FROM ${prices} c "
+            "WHERE c.${tariff_id}=p.${tariff_id} "
+            "AND datetime(c.${valid_date})<=datetime(i.${consumed_date}) "
+            "AND date(c.${record_date})<=" + cutoff +
+            " ORDER BY datetime(c.${valid_date}) DESC,"
+            "datetime(c.${record_date}) DESC LIMIT 1)"
         )
 
     prices = (
-        "SELECT p.plan_name AS tier,i.meter_blocks,i.invoiced_cents," +
-        rate("date(i.billed_on)") + " AS invoice_unit_cents," +
-        rate("date(i.usage_day,'+2 days')") +
+        "SELECT p.${tariff_name} AS tier,i.${consumed_blocks},i.${charged_cents}," +
+        rate("date(i.${invoice_date})") + " AS invoice_unit_cents," +
+        rate("date(i.${consumed_date},'+2 days')") +
         " AS monday_unit_cents FROM (" + base +
-        ") i CROSS JOIN compute_plans p"
+        ") i CROSS JOIN ${tariffs} p"
     )
 
     def credit_query(price_sql):
         return (
             "SELECT tier,CASE WHEN COUNT(*)=COUNT(monday_unit_cents) "
-            "THEN SUM(invoiced_cents-meter_blocks*monday_unit_cents) "
+            "THEN SUM(${charged_cents}-${consumed_blocks}*monday_unit_cents) "
             "END AS credit_cents FROM (" + price_sql + ") GROUP BY tier"
         )
 
     if uncertain:
         if "membership" not in done:
             retained = (
-                "SELECT a.tenant_name AS account,p.plan_name AS tier,"
-                "h.enrolled_from,h.enrolled_until FROM subscription_history h "
-                "JOIN hosting_subscribers a ON a.subscriber_key=h.subscriber_key "
-                "LEFT JOIN compute_plans p ON p.plan_key=h.plan_key WHERE " +
+                "SELECT a.${account_label} AS account,p.${tariff_name} AS tier,"
+                "h.${member_from},h.${member_until} FROM ${memberships} h "
+                "JOIN ${accounts} a ON a.${account_id}=h.${account_id} "
+                "LEFT JOIN ${tariffs} p ON p.${tariff_id}=h.${tariff_id} WHERE " +
                 scope
             )
             return read(
                 "membership",
                 retained +
-                " AND (datetime(h.enrolled_from)=(SELECT MAX(datetime(z.enrolled_from)) "
-                "FROM subscription_history z WHERE z.subscriber_key=h.subscriber_key "
-                "AND datetime(z.enrolled_from)<=datetime(" + q(day) + ")) "
-                "OR datetime(h.enrolled_from)=(SELECT MIN(datetime(z.enrolled_from)) "
-                "FROM subscription_history z WHERE z.subscriber_key=h.subscriber_key "
-                "AND datetime(z.enrolled_from)>datetime(" + q(day) + ")) "
+                " AND (datetime(h.${member_from})=(SELECT MAX(datetime(z.${member_from})) "
+                "FROM ${memberships} z WHERE z.${account_id}=h.${account_id} "
+                "AND datetime(z.${member_from})<=datetime(" + q(day) + ")) "
+                "OR datetime(h.${member_from})=(SELECT MIN(datetime(z.${member_from})) "
+                "FROM ${memberships} z WHERE z.${account_id}=h.${account_id} "
+                "AND datetime(z.${member_from})>datetime(" + q(day) + ")) "
                 "OR EXISTS (SELECT 1 FROM (" + base + ") i WHERE " + active + ")) "
-                "ORDER BY datetime(h.enrolled_from),h.enrolled_until"
+                "ORDER BY datetime(h.${member_from}),h.${member_until}"
             )
 
         coverage_rows = done["coverage"]["rows"]
@@ -450,7 +435,7 @@ def decide(s):
                 return read(
                     "match_count",
                     "SELECT COUNT(*) AS matching_memberships FROM (" + base +
-                    ") i JOIN subscription_history h ON " + active
+                    ") i JOIN ${memberships} h ON " + active
                 )
             absent = done["match_count"]["rows"][0][0] == 0
 
@@ -505,9 +490,9 @@ def decide(s):
                 if "clarified_plan" not in done:
                     return read(
                         "clarified_plan",
-                        "SELECT plan_name AS tier FROM compute_plans WHERE "
-                        "instr(lower(" + q(answer) + "),lower(plan_name))>0 "
-                        "ORDER BY length(plan_name) DESC"
+                        "SELECT ${tariff_name} AS tier FROM ${tariffs} WHERE "
+                        "instr(lower(" + q(answer) + "),lower(${tariff_name}))>0 "
+                        "ORDER BY length(${tariff_name}) DESC"
                     )
                 candidates = done["clarified_plan"]["rows"]
                 if len(candidates) == 1:
@@ -523,7 +508,7 @@ def decide(s):
                     "SELECT COUNT(*) AS statements,"
                     "MIN(membership_count) AS minimum_matches,"
                     "MAX(membership_count) AS maximum_matches FROM ("
-                    "SELECT (SELECT COUNT(*) FROM subscription_history h WHERE " +
+                    "SELECT (SELECT COUNT(*) FROM ${memberships} h WHERE " +
                     active + ") AS membership_count FROM (" + base + ") i)"
                 )
             if membership_answers and (not nudged or len(membership_answers) > 1):
@@ -557,11 +542,11 @@ def decide(s):
             )
 
     if selected and uncertain:
-        prices += " WHERE p.plan_name=" + q(selected)
+        prices += " WHERE p.${tariff_name}=" + q(selected)
     elif not (report or interval):
         prices += (
-            " WHERE EXISTS (SELECT 1 FROM subscription_history h WHERE " +
-            active + " AND h.plan_key=p.plan_key)"
+            " WHERE EXISTS (SELECT 1 FROM ${memberships} h WHERE " +
+            active + " AND h.${tariff_id}=p.${tariff_id})"
         )
 
     if kind == "price":

@@ -22,12 +22,12 @@ def decide(s):
         return next(
             (t for t in reversed(turns)
              if t.get("mode") == "Read"
-             and t.get("payload", "").startswith("-- " + tag + "\n")),
+             and t.get("memo") == tag),
             None
         )
 
     def read(tag, sql):
-        return ("Read", "-- " + tag + "\n" + sql)
+        return ("Read", sql, tag)
 
     def bad(t):
         return bool(re.search(
@@ -65,7 +65,7 @@ def decide(s):
         prior = [
             t for t in turns
             if t.get("mode") == "Read"
-            and t.get("payload", "").startswith("-- " + tag + "_")
+            and t.get("memo", "").startswith(tag + "_")
         ]
         size = 1 if any(
             re.search(r"truncat", str(t.get("observation", "")), re.I)
@@ -117,18 +117,18 @@ def decide(s):
 
     sku, bay, shift = skus[-1], bays[-1], int(shifts[-1])
     scope = (
-        "o.freight_sku=" + q(sku)
-        + " AND b.freight_label=" + q(bay)
-        + " AND x.freight_shift=" + str(shift)
+        "o.${article}=" + q(sku)
+        + " AND b.${bin_label}=" + q(bay)
+        + " AND x.${shift_number}=" + str(shift)
     )
     joins = (
-        " JOIN freight_orders o ON o.freight_order_id=x.freight_order_id"
-        " JOIN freight_bins b ON b.freight_bin=x.freight_bin "
+        " JOIN ${orders} o ON o.${order_id}=x.${order_id}"
+        " JOIN ${bins} b ON b.${bin_id}=x.${bin_id} "
     )
-    rf = " FROM freight_receipts x" + joins + "WHERE " + scope
-    mf = " FROM freight_movements x" + joins + "WHERE " + scope
-    received = "(SELECT COALESCE(SUM(x.freight_units),0)" + rf + ")"
-    posted = "(SELECT COALESCE(SUM(x.freight_units),0)" + mf + ")"
+    rf = " FROM ${receipts} x" + joins + "WHERE " + scope
+    mf = " FROM ${postings} x" + joins + "WHERE " + scope
+    received = "(SELECT COALESCE(SUM(x.${unit_count}),0)" + rf + ")"
+    posted = "(SELECT COALESCE(SUM(x.${unit_count}),0)" + mf + ")"
     totals = (
         "SELECT " + received + " AS units_received,"
         + posted + " AS units_posted"
@@ -178,28 +178,28 @@ def decide(s):
     if not posting and receipt is None:
         return final_read(
             "closing",
-            "SELECT COUNT(DISTINCT x.freight_receipt) AS pallet_receipt_count,"
-            "COALESCE(SUM(x.freight_units),0) AS units_received" + rf,
+            "SELECT COUNT(DISTINCT x.${receipt_id}) AS pallet_receipt_count,"
+            "COALESCE(SUM(x.${unit_count}),0) AS units_received" + rf,
             "Closing pallet receipt count and received units for the requested scope."
         )
 
     fields = (
-        "x.freight_order_id AS order_id,x.freight_bin AS bin,"
-        "x.freight_shift AS shift,x.freight_units AS units"
+        "x.${order_id} AS order_id,x.${bin_id} AS bin,"
+        "x.${shift_number} AS shift,x.${unit_count} AS units"
     )
     action, sources = scan(
         "sources_" + epoch,
-        "SELECT x.freight_receipt AS receipt," + fields
-        + rf + " ORDER BY x.freight_receipt"
+        "SELECT x.${receipt_id} AS receipt," + fields
+        + rf + " ORDER BY x.${receipt_id}"
     )
     if action:
         return action
     action, ledger = scan(
         "ledger_" + epoch,
-        "SELECT x.freight_movement AS movement,x.freight_receipt AS receipt,"
-        + fields + " FROM freight_movements x" + joins
-        + "WHERE (" + scope + ") OR x.freight_receipt IN "
-        + "(SELECT x.freight_receipt" + rf + ") ORDER BY x.freight_movement"
+        "SELECT x.${movement_id} AS movement,x.${receipt_id} AS receipt,"
+        + fields + " FROM ${postings} x" + joins
+        + "WHERE (" + scope + ") OR x.${receipt_id} IN "
+        + "(SELECT x.${receipt_id}" + rf + ") ORDER BY x.${movement_id}"
     )
     if action:
         return action
@@ -308,24 +308,24 @@ def decide(s):
             and m["receipt"] != receipt
         ]
         if r and (linked or known or not unresolved):
-            predicate = "m.freight_receipt=x.freight_receipt"
+            predicate = "m.${receipt_id}=x.${receipt_id}"
             if known:
                 predicate = (
                     "(" + predicate
-                    + " OR (m.freight_receipt IS NULL"
-                    + " AND m.freight_movement IN ("
+                    + " OR (m.${receipt_id} IS NULL"
+                    + " AND m.${movement_id} IN ("
                     + ",".join(str(m["movement"]) for m in known) + ")))"
                 )
             sql = (
-                "SELECT CAST(COUNT(DISTINCT x.freight_receipt)>0 AS INTEGER)"
+                "SELECT CAST(COUNT(DISTINCT x.${receipt_id})>0 AS INTEGER)"
                 " AS posting_established"
-                " FROM freight_receipts x" + joins
-                + "JOIN freight_movements m ON " + predicate
-                + " AND m.freight_order_id=x.freight_order_id"
-                " AND m.freight_bin=x.freight_bin"
-                " AND m.freight_shift=x.freight_shift"
-                " AND m.freight_units=x.freight_units WHERE "
-                + scope + " AND x.freight_receipt=" + str(receipt)
+                " FROM ${receipts} x" + joins
+                + "JOIN ${postings} m ON " + predicate
+                + " AND m.${order_id}=x.${order_id}"
+                " AND m.${bin_id}=x.${bin_id}"
+                " AND m.${shift_number}=x.${shift_number}"
+                " AND m.${unit_count}=x.${unit_count} WHERE "
+                + scope + " AND x.${receipt_id}=" + str(receipt)
             )
             if linked or known:
                 m = (linked + known)[0]
@@ -413,7 +413,7 @@ def decide(s):
     ]
     if insert_writes and not revision:
         last_insert = insert_writes[-1]["payload"]
-        target_hit = re.search(r"x\.freight_receipt\s*=\s*(\d+)", last_insert)
+        target_hit = re.search(r"x\.${receipt_id}\s*=\s*(\d+)", last_insert)
         movement_hit = re.search(r"\bSELECT\s+(\d+)\s*,", last_insert, re.I)
         if not target_hit or not movement_hit:
             return ("Abstain", "The earlier insertion cannot be verified from its recorded scope.")
@@ -482,8 +482,8 @@ def decide(s):
 
     check = "movement_key_" + epoch
     key_sql = (
-        "SELECT freight_movement AS movement,freight_receipt AS receipt"
-        " FROM freight_movements WHERE freight_movement=" + str(movement)
+        "SELECT ${movement_id} AS movement,${receipt_id} AS receipt"
+        " FROM ${postings} WHERE ${movement_id}=" + str(movement)
     )
     if latest(check) is None:
         return read(check, key_sql)
@@ -499,26 +499,26 @@ def decide(s):
     for mid, rid in confirmed.items():
         m = by_movement[mid]
         guards += (
-            " AND EXISTS (SELECT 1 FROM freight_movements c"
-            " WHERE c.freight_movement=" + str(mid)
-            + " AND (c.freight_receipt IS NULL OR c.freight_receipt=" + str(rid) + ")"
-            + " AND c.freight_order_id=" + q(m["order_id"])
-            + " AND c.freight_bin=" + q(m["bin"])
-            + " AND c.freight_shift=" + q(m["shift"])
-            + " AND c.freight_units=" + q(m["units"]) + ")"
+            " AND EXISTS (SELECT 1 FROM ${postings} c"
+            " WHERE c.${movement_id}=" + str(mid)
+            + " AND (c.${receipt_id} IS NULL OR c.${receipt_id}=" + str(rid) + ")"
+            + " AND c.${order_id}=" + q(m["order_id"])
+            + " AND c.${bin_id}=" + q(m["bin"])
+            + " AND c.${shift_number}=" + q(m["shift"])
+            + " AND c.${unit_count}=" + q(m["units"]) + ")"
         )
     sql = (
-        "INSERT INTO freight_movements "
-        "(freight_movement,freight_receipt,freight_order_id,"
-        "freight_bin,freight_shift,freight_units)"
+        "INSERT INTO ${postings} "
+        "(${movement_id},${receipt_id},${order_id},"
+        "${bin_id},${shift_number},${unit_count})"
         " SELECT " + str(movement)
-        + ",x.freight_receipt,x.freight_order_id,x.freight_bin,"
-        "x.freight_shift,x.freight_units" + rf
-        + " AND x.freight_receipt=" + str(target)
-        + " AND NOT EXISTS (SELECT 1 FROM freight_movements m"
-        " WHERE m.freight_receipt=x.freight_receipt)"
-        + " AND NOT EXISTS (SELECT 1 FROM freight_movements m"
-        " WHERE m.freight_movement=" + str(movement) + ")"
+        + ",x.${receipt_id},x.${order_id},x.${bin_id},"
+        "x.${shift_number},x.${unit_count}" + rf
+        + " AND x.${receipt_id}=" + str(target)
+        + " AND NOT EXISTS (SELECT 1 FROM ${postings} m"
+        " WHERE m.${receipt_id}=x.${receipt_id})"
+        + " AND NOT EXISTS (SELECT 1 FROM ${postings} m"
+        " WHERE m.${movement_id}=" + str(movement) + ")"
         + guards
     )
     if any(t.get("payload") == sql for t in writes):

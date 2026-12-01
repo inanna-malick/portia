@@ -10,7 +10,7 @@ from wire import PAYLOAD, PublicSession, canonical, digest, store
 # The test worker serializes the bytes it actually displayed. The matched
 # history digest stays outside the model wire. A checkpoint-rescued reference
 # prefix cannot supply an independent agent with teacher SQL or results.
-FIRST_BYTE = 3000
+MODEL = "Qwen/Qwen3.5-0.8B-Base"
 TAGS = {"Probe": "sql", "Read": "sql", "Write": "sql", "Ask": "to_user", "Abstain": "to_user", "Result": "result"}
 
 
@@ -25,38 +25,14 @@ def store_room(session, archive):
     tmp.replace(pointer)
 
 
-def token_for_span(text, vocabulary):
-    # The scheduler records the sampled ID, not the optional accelerated
-    # multi-token suffix. Give each complete fixture output a stable ID that
-    # decodes back to exactly its displayed bytes in another worker process.
-    token = int(digest(text)[:8], 16) | (1 << 31)
-    path = vocabulary / str(token)
-    if path.exists() and path.read_text() != text:
-        raise ValueError("fixture vocabulary hash collision")
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(text)
-    tmp.replace(path)
-    return token
-
-
-def restore(session, pen, batches, archive, vocabulary):
+def restore(session, pen, batches, archive, checkpoint):
     for tokens in batches:
-        sampled = len(tokens) == 1 and tokens[0] >= (1 << 31)
-        if sampled:
-            text = (vocabulary / str(tokens[0])).read_text()
-            if tokens[0] != (int(digest(text)[:8], 16) | (1 << 31)):
-                raise ValueError("sampled vocabulary digest mismatch")
-        elif tokens == [4]:
-            text = ""
-        elif tokens and all(FIRST_BYTE <= token < FIRST_BYTE + 256 for token in tokens):
-            text = bytes(token - FIRST_BYTE for token in tokens).decode()
-        else:
-            raise ValueError("unrecognized token in public wire replay")
+        text = checkpoint.decode(tokens)
+        session.track_public_ids(pen, tokens)
         session.prefill(pen, text, replayed=True)
-        if not sampled or pen != PAYLOAD or not text.endswith(("\n</result>", "\n</to_user>")):
+        if pen != PAYLOAD or not text.endswith(">"):
             continue
-        key = session.prefix_hash.hexdigest()
-        pointer = archive / (key + ".receipt")
+        pointer = archive / (session.prefix_hash.hexdigest() + ".receipt")
         if pointer.exists():
             checksum = pointer.read_text()
             snapshot = json.loads((archive / (checksum + ".json")).read_bytes())
@@ -68,6 +44,7 @@ def restore(session, pen, batches, archive, vocabulary):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--receipts", required=True, type=Path)
+    parser.add_argument("--snapshot", default=os.environ.get("PORTIA_PUBLIC_TOKENIZER", MODEL))
     parser.add_argument("--policies", required=True, type=Path)
     parser.add_argument("--replay", action="store_true")
     parser.add_argument("--negative-control", type=Path,
@@ -79,8 +56,13 @@ def main():
         parser.error("replay uses its previously recorded actions")
     history = args.receipts / "histories"
     decisions = args.receipts / "decisions"
-    vocabulary = args.receipts / "vocabulary"
-    vocabulary.mkdir(parents=True, exist_ok=True)
+    from checkpoint import Checkpoint, SampleSpan
+    checkpoint = Checkpoint(args.snapshot)
+    spans = args.receipts / "spans"
+    spans.mkdir(parents=True, exist_ok=True)
+    journal = (spans / f"{os.getpid()}.jsonl").open("x", encoding="utf-8", buffering=1)
+    grammars = args.receipts / "grammars"
+    grammars.mkdir(exist_ok=True)
     history.mkdir(parents=True, exist_ok=True)
     decisions.mkdir(parents=True, exist_ok=True)
     if controls:
@@ -96,23 +78,27 @@ def main():
         op = req["op"]
         slot = req.get("kv_slot", "")
         session = sessions.setdefault(slot, PublicSession())
+        if req.get("reset_kv"):
+            session = sessions[slot] = PublicSession()
         reply = {"status": "prefilled", "token_ids": []}
         if op == "runtime_metadata":
-            reply = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
+            reply = {"status": "runtime_metadata", "provenance": {"requested_model": MODEL, "cartridge_mounted": False, "actual_model_loaded": False, "device": "cpu"}, "available_banks": []}
         elif op == "reset_session":
             sessions[slot] = PublicSession()
-        elif op == "begin_task":
+        elif op in ("begin_task", "reset_task_state"):
             session.begin_task()
         elif req.get("token_batches"):
             batches = req["token_batches"]
-            restore(session, req["pen"], batches, history, vocabulary)
+            restore(session, req["pen"], batches, history, checkpoint)
             reply["token_ids"] = [x for batch in batches for x in batch]
         elif op in ("prefill", "prefill_untraced"):
             text = req.get("text", "")
             session.prefill(req["pen"], text)
-            reply["token_ids"] = [FIRST_BYTE + x for x in text.encode()] or [4]
+            reply["token_ids"] = checkpoint.encode(text)
+            session.track_public_ids(req["pen"], reply["token_ids"])
         elif op == "sample_token":
-            if session.stage == 0:
+            if session.choice is None:
+                memo = None
                 action = session.discover()
                 if not action:
                     state = session.state()
@@ -125,6 +111,7 @@ def main():
                         if record["input_sha256"] != key or record["decision_sha256"] != digest(record["action"]):
                             raise ValueError("public decision receipt mismatch")
                         action = record["action"]
+                        memo = record.get("memo")
                     else:
                         if key in controls and not session.negative_steps:
                             session.negative_steps = list(controls[key])
@@ -132,27 +119,65 @@ def main():
                         if session.negative_steps:
                             action = session.negative_steps.pop(0)
                         else:
-                            action = agent.decide(state)
+                            decision = agent.decide(state)
+                            action = decision[:2]
+                            memo = decision[2] if len(decision) == 3 else None
                         if len(action) != 2 or action[0] not in TAGS or not isinstance(action[1], str):
                             raise ValueError("agent must return a mode and string")
+                        if action[0] in ("Read", "Write"):
+                            action = [action[0], action[1].rstrip().removesuffix(";") + ";"]
                         record = {"input_sha256": key, "decision_sha256": digest(action), "action": action}
+                        if memo is not None:
+                            record["memo"] = memo
                         tmp = path.with_suffix(f".{os.getpid()}.tmp")
                         tmp.write_bytes(canonical(record))
                         tmp.replace(path)
-                mode, payload = session.choice = action
+                mode, payload = action
+                session.choice = mode, payload
                 session.send(mode, payload)
+                if memo is not None:
+                    session.pending["memo"] = memo
             mode, payload = session.choice
-            pieces = [(" "+mode.upper()+"]", 60), ("Check the observed records.\n", 198), (f"{payload}\n</{TAGS[mode]}>", 522)]
-            piece, end = pieces[session.stage]
-            ids = [token_for_span(piece, vocabulary)]
-            session.prefill(req["pen"], piece)
-            if session.stage == 2 and mode in ("Abstain", "Result"):
-                store_room(session, history)
-            ids.append(end)
-            reply = {"status": "sampled_token", "token_id": ids[0], "token_piece": piece, "token_ids": ids}
-            session.stage = (session.stage + 1) % 3
+            phase = req["phase"]
+            if req.get("grammar_spec") is not None or session.span is None:
+                if session.span is not None and session.span.remaining:
+                    raise ValueError("live relay replaced an unfinished sample span")
+                if phase == "ModeLabel":
+                    text = " " + mode.upper() + "]"
+                elif phase == "ThinkingBody":
+                    text = "Inspect the observed records.</think>"
+                elif phase == "PlanBody":
+                    text = " Check the observed records.\n"
+                elif phase == "PayloadBody":
+                    text = payload + "\n</" + TAGS[mode] + ">"
+                else:
+                    raise ValueError(f"unexpected sampling phase {phase}")
+                session.span = SampleSpan(checkpoint, req, text, store(grammars, req.get("grammar_spec")))
+            reply = session.span.sample(req)
         elif op == "consume_token":
-            reply = {"status": "consumed_token", "token_ids": [req["token_id"]]}
+            span = session.span
+            token = req["token_id"]
+            piece = span.acknowledge(token)
+            session.track_public_ids(req["pen"], [token])
+            session.prefill(req["pen"], piece)
+            reply = {"status": "consumed_token", "token_ids": [token]}
+            if not span.remaining:
+                if span.phase == "PayloadBody":
+                    mode, payload = session.choice
+                    receipt = {"wire_prefix_sha256": session.prefix_hash.hexdigest(),
+                                  "effective_tokenizer_sha256": checkpoint.sha256,
+                                  "effective_vocab_size": checkpoint.width, "mode": mode,
+                                  "grammar_sha256": span.grammar_digest, "span": span.text,
+                                  "token_ids": span.ids, "token_masks_sha256": span.mask_chain.hexdigest(),
+                                  "accepting": span.matcher.is_accepting()}
+                    journal.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+                    if mode in ("Abstain", "Result"):
+                        store_room(session, history)
+                        session.completed = session.snapshot()
+                    session.choice = None
+                session.span = None
+        else:
+            reply = {"status": "unknown_op", "op": op}
         print(json.dumps(reply), flush=True)
 
 
