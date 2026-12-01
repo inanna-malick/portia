@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import io
 import json
 import os
@@ -31,6 +32,33 @@ def _make_slot_entry(slot_lo: int = 8, slot_hi: int = 9, d_model: int = 8) -> di
 
 
 class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
+    def test_same_slot_prefix_receipt_is_constant_size_and_tracks_last_bank_refresh(self) -> None:
+        from qwen_worker.kv_slot import _KvSlotState
+        from worker_common.banks import token_pair_wire_bytes
+
+        engine = object.__new__(worker_mod.LiveQwen35Engine)
+        slot = _KvSlotState(past_key_values=object(), last_logits=object(), kv_banks_sha256="mounted")
+        engine._mounted_banks_sha256 = "mounted"
+        engine._kv_slots = {"default": slot}
+        slot.record_tokens([42] * 8192, "Base")
+        req = {"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "default"}
+        with patch("qwen_worker.kv_slot.token_pair_wire_bytes", wraps=token_pair_wire_bytes) as encode:
+            receipt = worker_mod.handle_worker_request(engine, req)
+            self.assertEqual(encode.call_count, 1)
+        self.assertFalse(receipt["reprefilled"])
+        self.assertEqual(receipt["prefix_sha256"], hashlib.sha256(b"Base\t42\n" * 8192).hexdigest())
+        slot.session_token_banks[-1] = slot.last_logits_bank = "OrientTrunk"
+        changed = worker_mod.handle_worker_request(engine, req)
+        self.assertEqual(changed["prefix_sha256"], hashlib.sha256(b"Base\t42\n" * 8191 + b"OrientTrunk\t42\n").hexdigest())
+        engine._mounted_banks_sha256 = "reloaded"
+        self.assertIsNone(worker_mod.handle_worker_request(engine, req)["prefix_sha256"])
+        slot.session_token_ids.clear()
+        slot.session_token_banks.clear()
+        slot.record_tokens([99], "Base")
+        slot.last_logits_bank = "Base"
+        engine._mounted_banks_sha256 = "mounted"
+        self.assertEqual(worker_mod.handle_worker_request(engine, req)["prefix_sha256"], hashlib.sha256(b"Base\t99\n").hexdigest())
+
     def test_multi_layer_capture_and_top_token_ids_match_portia_runtime_wire_schema(self) -> None:
         import torch
 
@@ -605,6 +633,9 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "existed": True,
                 "reprefilled": False,
                 "seq_len": trunk_seq_len,
+                "prefix_sha256": hashlib.sha256(b"".join(
+                    f"Base\t{tid}\n".encode() for tid in eng._kv_slots["trunk"].session_token_ids
+                )).hexdigest(),
             },
         )
         missing_src_resp = worker_mod.handle_worker_request(

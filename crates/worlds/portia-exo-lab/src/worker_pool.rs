@@ -4,11 +4,12 @@
 
 use anyhow::{anyhow, Context, Result};
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
+use futures::FutureExt;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 fn shared_lab_runtime() -> Result<&'static tokio::runtime::Runtime> {
     static LAB_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
@@ -34,9 +35,7 @@ where
     F: Future<Output = Result<T>>,
 {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle)
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-        {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(fut))
         }
         _ => Ok(shared_lab_runtime()?.block_on(fut)?),
@@ -45,11 +44,7 @@ where
 
 /// Derive a per-slot `--trace-jsonl` path (`<stem>.worker<slot>.<ext>`) when `jobs > 1` so
 /// concurrent worker processes never interleave writes to the same JSONL file.
-pub fn worker_slot_trace_jsonl(
-    base: Option<&Path>,
-    slot: usize,
-    jobs: usize,
-) -> Option<PathBuf> {
+pub fn worker_slot_trace_jsonl(base: Option<&Path>, slot: usize, jobs: usize) -> Option<PathBuf> {
     let base = base?;
     if jobs <= 1 {
         return Some(base.to_path_buf());
@@ -64,23 +59,20 @@ pub fn worker_slot_trace_jsonl(
 
 struct CheckedOutWorker<W: Send + 'static> {
     entry: Option<(usize, W)>,
-    return_tx: mpsc::UnboundedSender<(usize, W)>,
+    return_tx: Option<oneshot::Sender<(usize, W)>>,
 }
 
 impl<W: Send + 'static> Drop for CheckedOutWorker<W> {
     fn drop(&mut self) {
-        if let Some(entry) = self.entry.take() {
-            let _ = self.return_tx.send(entry);
+        if let (Some(entry), Some(tx)) = (self.entry.take(), self.return_tx.take()) {
+            let _ = tx.send(entry);
         }
     }
 }
 
 /// Pre-warm `jobs` worker slots concurrently (`0..jobs`) in exact slot order, failing fast if any
 /// worker fails initialization before episode execution begins.
-pub async fn prewarm_workers<W, Spawn>(
-    jobs: usize,
-    spawn_slot: Spawn,
-) -> Result<Vec<(usize, W)>>
+pub async fn prewarm_workers<W, Spawn>(jobs: usize, spawn_slot: Spawn) -> Result<Vec<(usize, W)>>
 where
     W: Send + 'static,
     Spawn: Fn(usize, usize) -> Result<W> + Send + Sync + 'static,
@@ -112,6 +104,7 @@ where
 pub async fn run_with_ready_workers<W, In, Out>(
     workers: Vec<(usize, W)>,
     mut ready: VecDeque<In>,
+    affinity: Option<fn(&In, usize, &W) -> bool>,
     work_fn: impl Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
     mut on_complete: impl FnMut(usize, Result<Out>, &mut VecDeque<In>) -> Result<()>,
 ) -> Result<Vec<(usize, W)>>
@@ -124,23 +117,32 @@ where
     if jobs == 0 || ready.is_empty() {
         return Ok(workers);
     }
-    let (tx, mut idle) = mpsc::unbounded_channel();
-    for entry in workers {
-        tx.send(entry)
-            .map_err(|_| anyhow!("worker pool closed during initialization"))?;
-    }
+    let mut available = VecDeque::from(workers);
     let work_fn = Arc::new(work_fn);
     let mut pending = FuturesUnordered::new();
     let mut dispatch_index = 0;
     loop {
-        while pending.len() < jobs {
-            let Some(item) = ready.pop_front() else { break };
-            let entry = idle
-                .try_recv()
+        while pending.len() < jobs && !ready.is_empty() {
+            // Match across all ready items and idle leases before spending a resident
+            // worker on unrelated work. When no match is possible keep both FIFO orders.
+            let (job, lease) = affinity
+                .and_then(|matches| {
+                    ready.iter().enumerate().find_map(|(job, item)| {
+                        available
+                            .iter()
+                            .position(|(slot, worker)| matches(item, *slot, worker))
+                            .map(|lease| (job, lease))
+                    })
+                })
+                .unwrap_or((0, 0));
+            let item = ready.remove(job).context("missing ready job")?;
+            let entry = available
+                .remove(lease)
                 .context("completed worker did not return its slot")?;
+            let (tx, returned) = oneshot::channel();
             let mut lease = CheckedOutWorker {
                 entry: Some(entry),
-                return_tx: tx.clone(),
+                return_tx: Some(tx),
             };
             let execute = Arc::clone(&work_fn);
             let index = dispatch_index;
@@ -156,19 +158,27 @@ where
                         .await
                         .context("worker execution task panicked")
                         .and_then(|r| r),
+                    returned.await,
                 )
             });
         }
 
-        let Some((index, result)) = pending.next().await else {
+        let Some(mut completion) = pending.next().await else {
             break;
         };
-        on_complete(index, result, &mut ready)?;
+        // Release the descendants and the exact worker that produced them together.
+        // Drain already-finished peers before matching leases to newly ready jobs.
+        loop {
+            let (index, result, entry) = completion;
+            available.push_back(entry.context("completed worker did not return its lease")?);
+            on_complete(index, result, &mut ready)?;
+            let Some(next) = pending.next().now_or_never().flatten() else {
+                break;
+            };
+            completion = next;
+        }
     }
-    let mut returned = Vec::with_capacity(jobs);
-    while let Ok(entry) = idle.try_recv() {
-        returned.push(entry);
-    }
+    let mut returned: Vec<_> = available.into();
     returned.sort_by_key(|(slot, _)| *slot);
     Ok(returned)
 }
@@ -186,11 +196,12 @@ where
     WorkFn: Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
 {
     let mut outputs = Vec::with_capacity(items.len());
-    let workers = run_with_ready_workers(workers, items.into(), work_fn, |index, result, _| {
-        outputs.push((index, result?));
-        Ok(())
-    })
-    .await?;
+    let workers =
+        run_with_ready_workers(workers, items.into(), None, work_fn, |index, result, _| {
+            outputs.push((index, result?));
+            Ok(())
+        })
+        .await?;
     outputs.sort_unstable_by_key(|(index, _)| *index);
     Ok((
         outputs.into_iter().map(|(_, output)| output).collect(),
@@ -213,12 +224,13 @@ where
     OnComplete: FnMut(usize, &Result<Out>) -> Result<()>,
 {
     let mut outputs = Vec::with_capacity(items.len());
-    let workers = run_with_ready_workers(workers, items.into(), work_fn, |index, result, _| {
-        on_item_complete(index, &result)?;
-        outputs.push((index, result));
-        Ok(())
-    })
-    .await?;
+    let workers =
+        run_with_ready_workers(workers, items.into(), None, work_fn, |index, result, _| {
+            on_item_complete(index, &result)?;
+            outputs.push((index, result));
+            Ok(())
+        })
+        .await?;
     outputs.sort_unstable_by_key(|(index, _)| *index);
     Ok((outputs, workers))
 }
@@ -286,6 +298,29 @@ mod tests {
         .unwrap();
         assert_eq!(outputs, [0, 1, 2, 3]);
         assert_eq!(workers, [(0, vec![0]), (1, vec![1, 2, 3])]);
+    }
+
+    #[test]
+    fn affinity_claims_a_resident_lease_even_behind_unrelated_ready_work() {
+        let mut done = Vec::new();
+        run_on_lab_runtime(run_with_ready_workers(
+            vec![(0, Some(10)), (1, Some(11))],
+            [None, Some(11), Some(10)].into(),
+            Some(|parent, _, resident| parent.is_some() && parent == resident),
+            |resident, slot, parent| {
+                let old = resident.take();
+                Ok((slot, parent, old))
+            },
+            |index, result, _| {
+                done.push((index, result?));
+                Ok(())
+            },
+        ))
+        .unwrap();
+        done.sort_by_key(|(index, _)| *index);
+        assert_eq!(done[0].1, (1, Some(11), Some(11)));
+        assert_eq!(done[1].1, (0, Some(10), Some(10)));
+        assert!(done[2].1 .1.is_none());
     }
 
     #[test]

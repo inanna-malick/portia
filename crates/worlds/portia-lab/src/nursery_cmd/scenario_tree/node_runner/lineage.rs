@@ -21,7 +21,10 @@ use portia_runtime::wire::{
 };
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
+use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(in crate::nursery_cmd) struct ExecutedNodeOutcome {
     pub(in crate::nursery_cmd) receipt: ScenarioNodeReceipt,
@@ -57,12 +60,138 @@ pub(super) fn is_unavoidable_worker_fatal_error(err: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<portia_runtime::WorkerFatalError>())
 }
 
+/// Immutable per-room wire segments. A branch only hashes and stores the newly emitted room.
+#[derive(Clone, Debug)]
+pub(in crate::nursery_cmd) struct BranchWireHistory {
+    latest: Option<Arc<RoomWire>>,
+    digest: Option<Sha256>,
+    token_count: usize,
+    pub(super) has_tool_obs: bool,
+}
+
+#[derive(Debug)]
+struct RoomWire {
+    parent: Option<Arc<RoomWire>>,
+    spans: Vec<EpisodeWireSpan>,
+}
+
+impl Default for BranchWireHistory {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            digest: Some(Sha256::new()),
+            token_count: 0,
+            has_tool_obs: false,
+        }
+    }
+}
+
+impl BranchWireHistory {
+    pub(in crate::nursery_cmd) fn is_empty(&self) -> bool {
+        self.latest.is_none()
+    }
+
+    pub(super) fn extend(&mut self, spans: Vec<EpisodeWireSpan>) {
+        if spans.is_empty() {
+            return;
+        }
+        for span in &spans {
+            self.has_tool_obs |= matches!(
+                span.kind,
+                portia_runtime::EpisodeSpanKind::ToolObservation { .. }
+            ) || matches!(
+                span.requested_bank,
+                portia_core::CartridgeBank::PrefillSegment(
+                    portia_core::PrefillSegmentKind::ToolObs
+                )
+            ) || span.text.contains("<tool_response>");
+            if span.token_ids.is_empty() && !span.text.is_empty() {
+                self.digest = None;
+            }
+            if let Some(digest) = self.digest.as_mut() {
+                for token in &span.token_ids {
+                    writeln!(digest, "{}\t{}", span.resolved_bank.wire_key(), token)
+                        .expect("SHA-256 accepts arbitrary bytes");
+                }
+                self.token_count += span.token_ids.len();
+            }
+        }
+        self.latest = Some(Arc::new(RoomWire {
+            parent: self.latest.take(),
+            spans,
+        }));
+    }
+
+    pub(super) fn segments(&self) -> impl Iterator<Item = &[EpisodeWireSpan]> {
+        let mut rooms = Vec::new();
+        let mut current = self.latest.as_deref();
+        while let Some(room) = current {
+            rooms.push(room.spans.as_slice());
+            current = room.parent.as_deref();
+        }
+        rooms.into_iter().rev()
+    }
+
+    #[cfg(test)]
+    pub(in crate::nursery_cmd) fn iter(&self) -> impl Iterator<Item = &EpisodeWireSpan> {
+        self.segments().flatten()
+    }
+
+    pub(super) fn restore(
+        &self,
+        worker: &mut impl portia_runtime::WorkerTransport,
+        candidate_slot: Option<&str>,
+    ) -> portia_runtime::Result<super::super::ParentKvEntry> {
+        use super::super::ParentKvEntry;
+        if self.is_empty() {
+            return Ok(ParentKvEntry::Cold);
+        }
+        if let Some(slot) = candidate_slot {
+            let checked = worker.clone_kv_slot_with_role(slot, slot, None, Vec::new())?;
+            if self.matches(&checked) {
+                return Ok(ParentKvEntry::Resident);
+            }
+        }
+
+        worker.reset_session()?;
+        let mut disposition = KvPrefillDisposition::ResetSessionKv;
+        for room in self.segments() {
+            portia_runtime::replay_wire_spans_into_worker(worker, room, disposition)?;
+            disposition = KvPrefillDisposition::AppendIntraTurnKv;
+        }
+        Ok(ParentKvEntry::Replayed)
+    }
+
+    pub(super) fn matches(&self, receipt: &portia_runtime::ClonedKvSlotOutcome) -> bool {
+        receipt.existed
+            && !receipt.reprefilled
+            && self.token_count > 0
+            && receipt.seq_len == self.token_count
+            && self.digest.as_ref().is_some_and(|hash| {
+                receipt
+                    .prefix_sha256
+                    .as_ref()
+                    .is_some_and(|actual| actual == &format!("{:x}", hash.clone().finalize()))
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::nursery_cmd) struct ResidentWorker {
+    pub(super) pool_slot: usize,
+    pub(super) process: u32,
+    pub(super) mount_sha256: Option<String>,
+}
+
 /// Inherited state passed from a parent node to each of its child branch nodes.
 #[derive(Debug, Clone)]
 pub(in crate::nursery_cmd) struct NodeParentFrontier {
     pub(in crate::nursery_cmd) sqlite_path: Option<PathBuf>,
+    pub(in crate::nursery_cmd) write_ledger: Option<Arc<portia_sql::session::SessionDbWriteLedger>>,
     pub(in crate::nursery_cmd) lineage: LineageContinuity,
-    pub(in crate::nursery_cmd) wire_history: Vec<EpisodeWireSpan>,
+    pub(in crate::nursery_cmd) wire_history: BranchWireHistory,
+    /// Exclusive physical worker process and pool slot that produced this room.
+    pub(in crate::nursery_cmd) resident_prefix: Option<ResidentWorker>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
     pub(in crate::nursery_cmd::scenario_tree) inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
@@ -72,8 +201,10 @@ impl NodeParentFrontier {
     pub(in crate::nursery_cmd) fn root() -> Self {
         Self {
             sqlite_path: None,
+            write_ledger: None,
             lineage: LineageContinuity::Unbroken,
-            wire_history: Vec::new(),
+            wire_history: BranchWireHistory::default(),
+            resident_prefix: None,
             ancestor_probes: Vec::new(),
             inherited_history: Vec::new(),
             ancestor_waves: Vec::new(),
@@ -316,10 +447,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             &frontier.inherited_history, Default::default(),
         )?;
         if wire_style.is_post_think() {
-            let mut has_obs = frontier
-                .wire_history
-                .iter()
-                .any(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. }));
+            let mut has_obs = frontier.wire_history.has_tool_obs;
             for ev in &mut anc_events {
                 ev.plan = wire_style.synthetic_plan(&ev.plan, has_obs).into_owned();
                 if ev.continues_with_tool_observation() {
@@ -360,6 +488,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             turns,
         });
     }
+    frontier.write_ledger = Some(Arc::new(temp_driver.write_ledger().clone()));
     if let Some(path) = snapshot {
         // Historical rooms declare their canonical checkpoint in entering.committed_dml_history.
         // External beats instead need the replayed epoch, including each intervening operator event.
@@ -429,12 +558,12 @@ pub(in crate::nursery_cmd::scenario_tree) fn warm_driver_for_node(
 }
 
 #[cfg(test)]
-mod fail_fast_tests {
+mod tests {
     use super::super::run_live_worker_node;
-    use super::is_unavoidable_worker_fatal_error;
+    use super::{is_unavoidable_worker_fatal_error, BranchWireHistory};
     use portia_core::relay::{BankResolutionPolicy, RelayPhase};
     use portia_core::{
-        CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,
+        CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
         PenOwner,
     };
     use portia_nursery::procedural_sql::{build_act_eval_suite, NurseryAct};
@@ -443,9 +572,15 @@ mod fail_fast_tests {
         SampledTokenOutcome, SessionRunError, WorkerFatalError, WorkerTransport,
     };
 
-    struct CrashingWorker;
+    #[derive(Default)]
+    struct TestWorker {
+        resets: usize,
+        checks: usize,
+        replayed: Vec<(CartridgeBank, u32)>,
+        receipt: portia_runtime::ClonedKvSlotOutcome,
+    }
 
-    impl WorkerTransport for CrashingWorker {
+    impl WorkerTransport for TestWorker {
         fn bank_resolution_policy(&self) -> BankResolutionPolicy {
             BankResolutionPolicy::UnpatchedBaseTrunk
         }
@@ -456,6 +591,31 @@ mod fail_fast_tests {
             RuntimeProvenance::default()
         }
         fn reset_session(&mut self) -> portia_runtime::Result<()> {
+            self.resets += 1;
+            self.replayed.clear();
+            Ok(())
+        }
+        fn clone_kv_slot_with_role(
+            &mut self,
+            src: &str,
+            dst: &str,
+            role: Option<CartridgeBank>,
+            spans: Vec<portia_core::exo::ReplaySuffixSpan>,
+        ) -> portia_runtime::Result<portia_runtime::ClonedKvSlotOutcome> {
+            assert_eq!(src, dst);
+            assert!(role.is_none() && spans.is_empty());
+            self.checks += 1;
+            Ok(self.receipt.clone())
+        }
+        fn prefill_token_batches(
+            &mut self,
+            bank: CartridgeBank,
+            _: PenOwner,
+            batches: &[Vec<u32>],
+            _: KvPrefillDisposition,
+        ) -> portia_runtime::Result<()> {
+            self.replayed
+                .extend(batches.iter().flatten().map(|token| (bank, *token)));
             Ok(())
         }
         fn reset_task_state(&mut self) -> portia_runtime::Result<()> {
@@ -496,19 +656,85 @@ mod fail_fast_tests {
     }
 
     #[test]
+    fn resident_checks_transmit_no_parent_tokens_and_stale_or_moved_slots_replay_exact_history() {
+        use super::super::super::ParentKvEntry;
+        use portia_runtime::{ClonedKvSlotOutcome, EpisodeSpanKind, EpisodeWireSpan};
+        use sha2::{Digest, Sha256};
+
+        let mut history = BranchWireHistory::default();
+        let mut worker = TestWorker::default();
+        assert_eq!(
+            history.restore(&mut worker, None).unwrap(),
+            ParentKvEntry::Cold
+        );
+        for size in [1, 8192] {
+            let span = EpisodeWireSpan {
+                kind: EpisodeSpanKind::AssistantCollapsedSpan {
+                    turn_index: 0,
+                    collapsed_index: 0,
+                },
+                pen: PenOwner::HarnessPen,
+                requested_bank: CartridgeBank::Base,
+                resolved_bank: CartridgeBank::Base,
+                producer_bank: None,
+                inferred_mode: None,
+                text: "recorded".into(),
+                token_ids: vec![5; size],
+                captured_layers: Default::default(),
+                captured_sites: Default::default(),
+            };
+            history.extend(vec![span]);
+            let length = history.token_count;
+            worker.receipt = ClonedKvSlotOutcome {
+                existed: true,
+                seq_len: length,
+                prefix_sha256: Some(format!("{:x}", Sha256::digest("Base\t5\n".repeat(length)))),
+                ..Default::default()
+            };
+            worker.replayed.clear();
+            let before = (worker.resets, worker.checks);
+            assert_eq!(
+                history.restore(&mut worker, Some("default")).unwrap(),
+                ParentKvEntry::Resident
+            );
+            assert_eq!((worker.resets, worker.checks), (before.0, before.1 + 1));
+            assert!(worker.replayed.is_empty());
+
+            // Identical IDs and length under a different effective weight bank.
+            worker.receipt.prefix_sha256 = Some(format!(
+                "{:x}",
+                Sha256::digest("OrientTrunk\t5\n".repeat(length))
+            ));
+            assert_eq!(
+                history.restore(&mut worker, Some("default")).unwrap(),
+                ParentKvEntry::Replayed
+            );
+            assert_eq!(worker.replayed, vec![(CartridgeBank::Base, 5); length]);
+            let checks = worker.checks;
+            assert_eq!(
+                history.restore(&mut worker, None).unwrap(),
+                ParentKvEntry::Replayed
+            );
+            assert_eq!(worker.checks, checks);
+            assert_eq!(worker.replayed, vec![(CartridgeBank::Base, 5); length]);
+        }
+    }
+
+    #[test]
     fn worker_fatal_errors_propagate_fail_fast_instead_of_masking_as_room_aborts() {
         let tree = &build_act_eval_suite(NurseryAct::EarlyGame, 5, 42, None)[0];
         let node = &tree.nodes[0];
         let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-        let mut crashing = CrashingWorker;
+        let mut crashing = TestWorker::default();
         let err = match run_live_worker_node(
             tree,
             &mut driver,
             &mut crashing,
             node,
+            &BranchWireHistory::default(),
             &[],
-            &[],
-            8, Default::default(),
+            8,
+            Default::default(),
         ) {
             Ok(_) => panic!("expected WorkerFatalError to fail fast"),
             Err(e) => e,

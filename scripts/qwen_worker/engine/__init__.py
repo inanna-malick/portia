@@ -44,6 +44,7 @@ _QWEN_PHASE_LEASED: str = "leased"
 _QWEN_PHASE_POISONED: str = "poisoned"
 _QWEN_CAPABILITIES: tuple[str, ...] = (
     "clone_kv_slot",
+    "resident_prefix_sha256",
     "generate_deflated_siblings",
     "generate_raw_tokens",
     "inspect_bf16_forward",

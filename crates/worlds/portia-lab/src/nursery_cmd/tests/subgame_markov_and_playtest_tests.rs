@@ -488,6 +488,8 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         out1.receipt.verdict.failure_reason()
     );
     assert!(out1.receipt.lineage.unbroken());
+    assert_eq!(out0.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 1);
+    assert_eq!(out1.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 2);
 
     // A wrong write in Room 1 produces a ForensicFailurePacket whose `table_diff` preserves `777` on
     // `facet_col` in both expected and actual rows (zero phantom diff against static default `0`):

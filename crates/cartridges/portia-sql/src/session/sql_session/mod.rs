@@ -378,6 +378,14 @@ impl LiveSqlSessionDriver {
         &self.write_ledger
     }
 
+    /// Restore the session obligations paired with this newly opened database snapshot.
+    pub fn restore_write_ledger(&mut self, ledger: SessionDbWriteLedger) -> Result<()> {
+        anyhow::ensure!(self.write_ledger == SessionDbWriteLedger::default(),
+            "cannot overwrite a live write ledger");
+        self.write_ledger = ledger;
+        Ok(())
+    }
+
     #[must_use]
     pub const fn session_writes_committed(&self) -> u64 {
         self.write_ledger.session_writes_committed

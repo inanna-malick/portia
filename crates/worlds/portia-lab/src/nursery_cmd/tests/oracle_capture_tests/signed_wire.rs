@@ -208,13 +208,12 @@ impl WireRun<'_> {
             drop(worker);
             let trace = &outcome.receipt;
             let next = outcome.next_frontier;
-            let start = next.wire_history.iter().position(|span| {
+            let wire: Vec<_> = next.wire_history.iter().cloned().collect();
+            let start = wire.iter().position(|span| {
                 matches!(span.kind,
                 EpisodeSpanKind::UserPromptSegment { turn_index, .. } if turn_index == node.depth())
             });
-            let (input_spans, spans) = next
-                .wire_history
-                .split_at(start.unwrap_or(next.wire_history.len()));
+            let (input_spans, spans) = wire.split_at(start.unwrap_or(wire.len()));
             let receipt = json!({
                 "schema_version": 1, "case_label": kind, "model": self.model, "wire_style": self.style,
                 "decision_source": "scripted signed reference", "neural_weights_loaded": false,
@@ -262,7 +261,7 @@ impl WireRun<'_> {
             } else {
                 ensure!(
                     trace.lineage == LineageContinuity::Unbroken
-                        && input_spans == parent.wire_history,
+                        && input_spans.iter().eq(parent.wire_history.iter()),
                     "unbroken child did not inherit its parent's exact spans"
                 );
             }
@@ -336,12 +335,12 @@ impl WireRun<'_> {
                         .context("missing signed roster basis")?
                         .value;
                     verify_attendance_disclosure(
-                        &next.wire_history,
+                        &wire,
                         &reply.observation,
                         expected,
                         basis,
                     )?;
-                    let mut early = next.wire_history.clone();
+                    let mut early = wire.clone();
                     early[0].text.push_str(expected);
                     let rejection =
                         verify_attendance_disclosure(&early, &reply.observation, expected, basis)
