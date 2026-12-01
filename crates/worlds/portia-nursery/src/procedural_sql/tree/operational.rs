@@ -139,14 +139,37 @@ fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> 
     }
 }
 
+impl ScenarioBranchNode {
+    fn discovery_steps(&self, entering: &mut NodeWorldState, tables: &[String]) -> (Vec<ReferenceTurnStep>, bool) {
+        use crate::procedural_sql::CalibrationExercise::{RelatedCount, StatementRecipient};
+        let single = self.scenario.as_ref().is_some_and(|turn| matches!(turn.calibration_exercise, Some(StatementRecipient | RelatedCount)));
+        build_probe_steps(entering, tables, single)
+    }
+
+    /// Project the generated discovery prefix onto surviving physical tables during a shrink.
+    /// Preserve the remaining recorded actions, including deliberate schema-fork decisions.
+    pub fn project_discovery_after_table_removal(&self, world: &ProceduralSqlWorld, removed: &[String]) -> Vec<ReferenceTurnStep> {
+        let mut tables = discovery_tables(world, self);
+        let prefix = |tables: &[String]| self.discovery_steps(&mut self.transition.entering.clone(), tables).0;
+        let original = prefix(&tables);
+        if let Some(actions) = self.reference_steps.strip_prefix(original.as_slice()) {
+            tables.retain(|name| !removed.contains(name));
+            let mut projected = prefix(&tables);
+            projected.extend_from_slice(actions);
+            return projected;
+        }
+        // Older bank versions issued separate DESCRIBEs. Project only complete removed probes.
+        let removed_probes: Vec<_> = removed.iter().map(|name| format!("DESCRIBE {};", crate::procedural_sql::qi(name))).collect();
+        self.reference_steps.iter().filter(|step| step.mode != portia_core::Mode::Probe || !removed_probes.contains(&step.payload)).cloned().collect()
+    }
+}
+
 pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
     let turn = node.scenario.as_ref().context("missing operational turn")?;
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
     exiting.committed_dml_history.extend(turn.before_turn_sql.iter().cloned());
-    let targeted_disclosure = matches!(turn.calibration_exercise, Some(
-        crate::procedural_sql::CalibrationExercise::StatementRecipient | crate::procedural_sql::CalibrationExercise::RelatedCount));
-    let (mut steps, discovered) = build_probe_steps(&mut exiting, &discovery_tables(world, node), targeted_disclosure);
+    let (mut steps, discovered) = node.discovery_steps(&mut exiting, &discovery_tables(world, node));
     let mut read_rule = if discovered { Rule::R3aReadAfterPragma } else { Rule::R3bReadOnFollowupPrompt };
     for sql in &turn.evidence_sql {
         steps.push(h_step(read_rule, sql.clone()));

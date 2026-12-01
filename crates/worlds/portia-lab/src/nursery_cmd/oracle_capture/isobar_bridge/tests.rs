@@ -370,7 +370,7 @@ fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
     };
     assert!(shrink_replay::retain_displayed_surfaces(
         &displayed,
-        &mut replay, &[]
+        &mut replay, &displayed.reference_steps
     ));
     assert_eq!(displayed.reference_steps[idx], replay.reference_steps[idx]);
     displayed.reference_steps[idx].driver_effect = StepDriverEffect::Execute {
@@ -378,6 +378,6 @@ fn clarified_text_can_be_rewritten_only_under_the_original_driver_choice() {
     };
     assert!(!shrink_replay::retain_displayed_surfaces(
         &displayed,
-        &mut replay, &[]
+        &mut replay, &displayed.reference_steps
     ));
 }
