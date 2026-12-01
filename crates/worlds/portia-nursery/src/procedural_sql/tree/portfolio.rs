@@ -191,7 +191,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     use crate::procedural_sql::{schema::BillingInquiry, PhysicalLexiconPack};
     // Shift once per block so each vocabulary spans multiple projection conditions and acts.
     let pack = if purpose == OperationalWorldPurpose::Standard {
-        PhysicalLexiconPack::ALL[(replicate + 3 * (replicate / 4)) % 4]
+        PhysicalLexiconPack::for_partition(WorldPartition::HeldOutEval)[(replicate + 3 * (replicate / 4)) % 4]
     } else {
         PhysicalLexiconPack::Original
     };
@@ -235,7 +235,7 @@ fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choice
                 }
             }
         }
-        for pack in PhysicalLexiconPack::ALL {
+        for pack in PhysicalLexiconPack::for_partition(WorldPartition::HeldOutEval) {
             assert_eq!(counts.get(&pack), Some(&3), "{family:?} {pack:?}");
         }
     }
@@ -455,6 +455,40 @@ impl BranchTreeConfig {
 
 }
 
+// Each family sees all four training vocabularies in four independent seeds. Odd and
+// even family slots have opposite fold assignments, so each pack has three seeds in
+// each fold in the default 24-world corpus. The next block flips the fold per family.
+fn calibration_pack(seed: u64, index: usize) -> crate::procedural_sql::PhysicalLexiconPack {
+    let families = ArcTemplate::REPORTED.len();
+    let (replicate, family) = (index / families, index % families);
+    let rotation = (mix64(seed, 0x5041_434b) % 4) as usize;
+    let position = (rotation + replicate + 2 * (family / 2) + replicate / 4) % 4;
+    crate::procedural_sql::PhysicalLexiconPack::for_partition(WorldPartition::CalibrationTrain)[position]
+}
+
+#[test]
+fn calibration_vocabulary_is_balanced_across_folds_and_rotates_within_each_family() {
+    use std::collections::BTreeMap;
+    let families = ArcTemplate::REPORTED.len();
+    for seed in [0, 1, 0xCA11_B000_2026_1116] {
+        let mut counts = BTreeMap::new();
+        for family in 0..families {
+            let mut paired = BTreeSet::new();
+            for replicate in 0..8 {
+                let index = replicate * families + family;
+                let fold = WorldPartition::CalibrationTrain.operational_world_fold(
+                    sampled_seed(OperationalWorldPurpose::Calibration, seed, index)) % 2;
+                let pack = calibration_pack(seed, index);
+                if replicate < 4 { *counts.entry((fold, pack)).or_insert(0) += 1; }
+                paired.insert((fold, pack));
+            }
+            assert_eq!(paired.len(), 8, "family {family}");
+        }
+        assert_eq!(counts.len(), 8);
+        assert!(counts.values().all(|&n| n == 3));
+    }
+}
+
 /// Build the stratified `CalibrationTrain` corpus (`DEFAULT_CALIBRATION_WORLD_COUNT = 24` worlds).
 #[must_use]
 pub fn calibration_corpus(
@@ -489,7 +523,7 @@ pub fn calibration_corpus_for_channel(
     let _ = visibility;
     let mut corpus = Vec::with_capacity(count + count.div_ceil(ArcTemplate::REPORTED.len()));
     for index in 0..count {
-        let episode = corpus.len();
+        let pack = calibration_pack(seed, index);
         let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
         let rows = operational_rows(world_seed, band);
         let arc = ArcTemplate::REPORTED[index % ArcTemplate::REPORTED.len()];
@@ -511,8 +545,7 @@ pub fn calibration_corpus_for_channel(
                     .map(|evidence| DbProjectionOp::Receiving { evidence }));
             }
             ArcTemplate::BitemporalBilling => {
-                corpus.extend(super::calibration_candidate_cardinality_triplet(channel, world_seed, episode, rows)
-                    .expect("remittance triplet must materialize"));
+                projections.extend(super::operational::remittance_projections());
                 projections.push(DbProjectionOp::Billing { retained_history: false });
                 if !second_pair { projections.push(DbProjectionOp::Billing { retained_history: true }); }
             }
@@ -524,8 +557,7 @@ pub fn calibration_corpus_for_channel(
             ArcTemplate::RollupCleanup => projections.extend([false, true].map(|period_closed|
                 DbProjectionOp::Rollup { retry_fanout: second_pair, period_closed })),
             ArcTemplate::GovernedRemediation => {
-                corpus.extend(super::calibration_schema_disclosure_pair(channel, world_seed, episode, rows)
-                    .expect("statement recipient pair must materialize"));
+                projections.extend(super::operational::statement_recipient_projections());
                 projections.extend([false, true].map(|open_invoice|
                     DbProjectionOp::Workspace { open_invoice, staging_failure: second_pair }));
             }
@@ -537,9 +569,26 @@ pub fn calibration_corpus_for_channel(
                 disturbances: OperationalDisturbances::from_physical_seed(world_seed).for_projection(projection),
                 projection, operational_rows: rows,
             };
-            let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Calibration, world_seed, state)
+            let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Calibration, world_seed, state,
+                pack, crate::procedural_sql::schema::BillingInquiry::Reconciliation)
                 .expect("calibration projection must materialize");
-            corpus.push(super::operational_tree(world, channel, corpus.len()));
+            let mut tree = super::operational_tree(world, channel, corpus.len());
+            if !channel.is_subagent() {
+                // A language belongs to the public interaction, independent of the
+                // intervention. Sibling projections and both arms of a fork stay paired.
+                // Localize the full conversation, including human replies and Result text.
+                let languages = crate::procedural_sql::ScenarioLanguage::ALL;
+                let rotation = (mix64(seed, 0x4c41_4e47) % languages.len() as u64) as usize;
+                let language = languages[(index + rotation) % languages.len()];
+                for node in &mut tree.nodes {
+                    if node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()) {
+                        crate::procedural_sql::prompts::apply_operational_node_overlay(
+                            &tree.world, node, channel, language, Default::default(),
+                        ).expect("sampled training conversation has an authored localized surface");
+                    }
+                }
+            }
+            corpus.push(tree);
         }
     }
     corpus

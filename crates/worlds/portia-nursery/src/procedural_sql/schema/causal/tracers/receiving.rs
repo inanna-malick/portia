@@ -2,21 +2,21 @@ use super::{DbProjectionOp, ReceiptEvidence, ReceiptHistory, Tracer};
 use std::fmt::Write;
 
 /// Authored physical identifiers for the registry, ledger, and service vocabularies.
-pub(super) fn identifiers(role: &str) -> Option<[&'static str; 3]> {
+pub(super) fn identifiers(role: &str) -> Option<[[&'static str; 3]; 2]> {
     Some(match role {
-        "bins" => ["unloading_bays", "intake_stations", "receiving_locations"],
-        "bin" => ["unloading_bay_id", "intake_station_no", "location_ref"],
-        "label" => ["bay_title", "intake_caption", "receiving_label"],
-        "orders" => ["inbound_manifests", "purchase_dockets", "delivery_advices"],
-        "order_id" => ["manifest_id", "docket_no", "advice_ref"],
-        "sku" => ["manifest_sku", "article_code", "advised_sku"],
-        "expected_units" => ["manifested_qty", "ordered_qty", "advised_qty"],
-        "receipts" => ["unloading_tickets", "intake_entries", "received_loads"],
-        "receipt" => ["unloading_ticket_id", "intake_entry_no", "received_load_ref"],
-        "movements" => ["stock_postings", "warehouse_transfers", "putaway_journal"],
-        "movement" => ["stock_post_id", "transfer_line_no", "putaway_ref"],
-        "shift" => ["warehouse_shift", "receiving_rotation", "unloading_period"],
-        "units" => ["stock_qty", "transfer_qty", "load_qty"],
+        "bins" => [["cargo_platforms", "goods_docks", "unload_stands"], ["unloading_bays", "intake_stations", "receiving_locations"]],
+        "bin" => [["platform_id", "goods_dock_no", "unload_stand_code"], ["unloading_bay_id", "intake_station_no", "location_ref"]],
+        "label" => [["platform_name", "dock_description", "stand_caption"], ["bay_title", "intake_caption", "receiving_label"]],
+        "orders" => [["cargo_papers", "goods_requisitions", "consignment_advices"], ["inbound_manifests", "purchase_dockets", "delivery_advices"]],
+        "order_id" => [["cargo_paper_id", "requisition_no", "consignment_advice_code"], ["manifest_id", "docket_no", "advice_ref"]],
+        "sku" => [["paper_article", "goods_sku", "consignment_item"], ["manifest_sku", "article_code", "advised_sku"]],
+        "expected_units" => [["paper_quantity", "requested_pieces", "advised_pieces"], ["manifested_qty", "ordered_qty", "advised_qty"]],
+        "receipts" => [["platform_tallies", "dock_landings", "unloading_slips"], ["unloading_tickets", "intake_entries", "received_loads"]],
+        "receipt" => [["platform_tally_id", "landing_no", "unloading_slip_code"], ["unloading_ticket_id", "intake_entry_no", "received_load_ref"]],
+        "movements" => [["cargo_stock_moves", "goods_postings", "consignment_entries"], ["stock_postings", "warehouse_transfers", "putaway_journal"]],
+        "movement" => [["stock_move_id", "goods_posting_no", "consignment_entry_code"], ["stock_post_id", "transfer_line_no", "putaway_ref"]],
+        "shift" => [["platform_watch", "dock_rota", "unloading_watch"], ["warehouse_shift", "receiving_rotation", "unloading_period"]],
+        "units" => [["tallied_pieces", "landed_pieces", "consignment_pieces"], ["stock_qty", "transfer_qty", "load_qty"]],
         _ => return None,
     })
 }

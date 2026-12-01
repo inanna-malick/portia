@@ -65,21 +65,37 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
     let clock = 1_790_000_000 + (w.seed % 90_000) as i64;
     Jobs {
         release: w.physical_pack.select(release, [
+            ["screening_reels", "reel_id", "cut_label", "survey_tick"],
+            ["transcode_projects", "project_ref", "assembly_title", "sampled_tick"],
+            ["compositing_sequences", "seq_code", "sequence_name", "clock_at_review"],
+        ], [
             ["rollout_manifests", "rollout_id", "rollout_title", "sampled_through_sec"],
             ["delivery_batches", "delivery_batch_no", "batch_caption", "measured_through_sec"],
             ["release_waves", "wave_ref", "wave_label", "observed_at_epoch"],
         ]),
         machine: w.physical_pack.select(machine, [
+            ["render_nodes", "node_tag"],
+            ["video_processors", "codec_id"],
+            ["compositing_hosts", "workstation_code"],
+        ], [
             ["execution_workers", "worker_id"],
             ["runner_instances", "instance_no"],
             ["build_executors", "executor_ref"],
         ]),
         lease: w.physical_pack.select(lease, [
+            ["encoder_bookings", "booking_ticket"],
+            ["codec_reservations", "slot_ticket"],
+            ["render_allocations", "render_slot_code"],
+        ], [
             ["worker_reservations", "reservation_id"],
             ["runner_assignments", "assignment_no"],
             ["executor_claims", "claim_ref"],
         ]),
         run: w.physical_pack.select(run, [
+            ["frame_passes", "render_pass_tag", "submitted_tick", "saved_tick"],
+            ["transcode_tasks", "encode_ref", "encoding_start", "encoding_end"],
+            ["compositing_takes", "take_code", "render_in", "render_out"],
+        ], [
             ["build_executions", "execution_id", "queued_start_sec", "execution_end_sec"],
             ["ci_task_log", "task_no", "invoked_at_sec", "exited_at_sec"],
             ["pipeline_invocations", "invocation_ref", "begun_epoch", "completed_epoch"],

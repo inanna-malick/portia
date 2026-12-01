@@ -49,15 +49,26 @@ pub enum PhysicalLexiconPack {
     Registry,
     Ledger,
     Service,
+    Logbook,
+    Journal,
+    Docket,
 }
 
 impl PhysicalLexiconPack {
-    pub(crate) const ALL: [Self; 4] = [Self::Original, Self::Registry, Self::Ledger, Self::Service];
+    pub(crate) const fn for_partition(partition: WorldPartition) -> [Self; 4] {
+        match partition {
+            WorldPartition::CalibrationTrain => [Self::Original, Self::Logbook, Self::Journal, Self::Docket],
+            WorldPartition::HeldOutEval => [Self::Original, Self::Registry, Self::Ledger, Self::Service],
+        }
+    }
     fn is_original(&self) -> bool { *self == Self::Original }
 
-    pub(crate) fn select<T>(self, original: T, [registry, ledger, service]: [T; 3]) -> T {
+    pub(crate) fn select<T>(self, original: T, [logbook, journal, docket]: [T; 3], [registry, ledger, service]: [T; 3]) -> T {
         match self {
             Self::Original => original,
+            Self::Logbook => logbook,
+            Self::Journal => journal,
+            Self::Docket => docket,
             Self::Registry => registry,
             Self::Ledger => ledger,
             Self::Service => service,
@@ -334,8 +345,10 @@ impl ProceduralSqlWorld {
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
-        ensure!(operational.physical_pack.is_original() || operational.purpose == OperationalWorldPurpose::Standard,
-            "alternate vocabularies belong to the standard held-out stratum");
+        ensure!(operational.physical_pack.is_original() || (
+            matches!(operational.purpose, OperationalWorldPurpose::Calibration | OperationalWorldPurpose::Standard)
+            && PhysicalLexiconPack::for_partition(operational.partition).contains(&operational.physical_pack)
+        ), "physical vocabulary is outside the sampled world's partition");
         ensure!(operational.billing_inquiry.is_default() || operational.purpose == OperationalWorldPurpose::Standard,
             "sampled billing commissions belong to standard worlds");
         if let Some(control) = operational.control_script() {
