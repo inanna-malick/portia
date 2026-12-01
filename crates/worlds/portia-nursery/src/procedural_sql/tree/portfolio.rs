@@ -189,7 +189,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
         operational_rows: operational_rows(seed, band),
     };
     use crate::procedural_sql::{schema::BillingInquiry, PhysicalLexiconPack};
-    // Shift the vocabulary once per block so projection, act and pack vary independently.
+    // Shift once per block so each vocabulary spans multiple projection conditions and acts.
     let pack = if purpose == OperationalWorldPurpose::Standard {
         PhysicalLexiconPack::ALL[(replicate + 3 * (replicate / 4)) % 4]
     } else {
@@ -197,7 +197,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     };
     let inquiry = if purpose == OperationalWorldPurpose::Standard
         && matches!(projection, DbProjectionOp::Billing { retained_history: true })
-        && matches!(replicate, 4 | 10)
+        && replicate % 6 == 4
     {
         BillingInquiry::CorrectionDate
     } else {
