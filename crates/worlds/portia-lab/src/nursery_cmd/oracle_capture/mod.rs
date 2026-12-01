@@ -469,6 +469,7 @@ fn finalize_oracle_capture_harvest(
         compile_input: CompileCartridgeInputSpec {
             fit_evidence: procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations)?,
             capture_scope: Some(scope),
+            placement_measurements: None,
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
             activations_safetensors: Some(PathBuf::from(&sidecar_file_name)),
             activations_safetensors_sha256: Some(sidecar_digest),

@@ -14,6 +14,7 @@ use portia_compiler::ir::{
 };
 use portia_compiler::lowering::{
     compile_circuit, compile_circuit_staged_with_profile, AxisCapture, CaptureRegistry, KeySpanCapture,
+    CaptureBankSpan, InputHistories, StageReplay, StagePass,
     ModelGeometryTables, RuleCaptureData,
 };
 use portia_compiler::numerics::sod::{ChordalAngleRad, SubmergedFiberFrame};
@@ -38,6 +39,18 @@ fn basis_vec(d: usize, idx: usize, val: f64) -> Vec<f64> {
     let mut v = vec![0.0; d];
     v[idx] = val;
     v
+}
+
+fn stage_replay(stage:&portia_compiler::ir::CaptureStageSpec, manifest:Option<&WireCartridgeManifestJson>,
+    registry:&CaptureRegistry, tokens:&[(CartridgeBank,u32)]) -> StageReplay {
+    let mut spans:Vec<CaptureBankSpan>=Vec::new();
+    for &(bank,id) in tokens {
+        if let Some(last)=spans.last_mut().filter(|last| last.bank==bank) {last.token_ids.push(id);}
+        else {spans.push(CaptureBankSpan{bank,token_ids:vec![id]});}
+    }
+    StageReplay{executable_sha256:manifest.map(|p|p.physical_executable_sha256().unwrap()),
+        histories:stage.input_shapes(registry).unwrap().into_iter()
+            .map(|(input,n)| InputHistories{input,rows:vec![spans.clone();n]}).collect()}
 }
 
 fn prng(seed: u64, r: usize, c: usize) -> f64 {
@@ -692,19 +705,26 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     let placed = Circuit::wire(portia_compiler::ir::WireLeaf::new(l1.into(), Organ::ResidualRotation {
         layer: LayerIndex::new(9), target_dir: basis_vec(d, 130, 1.0), angle: ChordalAngleRad::new(0.25),
     }).with_name("leaf_a").with_placement(portia_compiler::ir::StagePlacement::ProfileGuided {
-        role: portia_compiler::ir::OrganRole::CausalLeverage, constraint: band,
+        role: portia_compiler::ir::OrganRole::ActuatorTransmission, constraint: band,
     })).then(l2.drives(Organ::ResidualRotation {
         layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25),
     }).named("leaf_b")).scoped("pkg");
-    let profile = portia_compiler::wire::placement::PlacementMeasurements {
-        source: None,
-        topology: topo,
-        curves: std::collections::BTreeMap::from([("pkg/leaf_a".into(), vec![
-            portia_compiler::wire::placement::StageScore { site: LayerIndex::new(9).into(), readability: 3., causal_leverage: 1. },
-            portia_compiler::wire::placement::StageScore { site: LayerIndex::new(10).into(), readability: 1., causal_leverage: 2. },
-        ])]),
+    use portia_compiler::wire::placement::{PlacementMeasurements, PlacementMeasurementSource, PlacementObservation, PhysicalPlacementMeasurement, MotorContrast};
+    let requests=placed.placement_measurement_requests(topo,geom.widened_slot_capacity,None).unwrap();
+    let profile=PlacementMeasurements {
+        topology:topo,
+        source:PlacementMeasurementSource{checkpoint_revision:"fixture".into(),hook:portia_core::LayerHookPoint::PreMlpNormalized,
+            registration_sha256:"a".repeat(64),worlds_sha256:"b".repeat(64),fit_worlds:vec!["fit".into()],guard_worlds:vec!["guard".into()]},
+        observations:requests.probes.into_iter().map(|probe|{
+            let response=MotorContrast{stock_margin:0.,sham_margin:0.,turn_margin:(probe.site.layer.get()-8) as f64};
+            PlacementObservation{probe,upstream_executable_sha256:None,
+            measurement:PhysicalPlacementMeasurement::ActuatorTransmission{readout_sha256:"c".repeat(64),motor_executable_sha256:"d".repeat(64),
+                angle_rad:4.0_f64.to_radians(),promote_token:1,suppress_token:2,worlds:[("fit".into(),response.clone()),("guard".into(),response)].into()}}
+        }).collect(),
     };
-    let staged = compile_circuit_staged_with_profile(&placed, &geom, Some(&profile), |stage, partial, r_acc| {
+    let staged = compile_circuit_staged_with_profile(&placed, &geom, Some(&profile), |request, partial, r_acc| {
+        let stage=request.stage;
+        assert_eq!(request.pass,StagePass::Predecessors);
         if let Some(manifest) = partial {
             assert_eq!(manifest.placement_profile.as_ref().unwrap().total_score, 2.0);
         }
@@ -724,7 +744,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         } else {
             r_acc.bind_locus_slice(l2, LayerIndex::new(22), mk(122, &[LayerIndex::new(10)]));
         }
-        Ok(())
+        Ok(stage_replay(stage,partial,r_acc,&[(CartridgeBank::Base,1)]))
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
@@ -1102,4 +1122,71 @@ fn capture_registry_links_each_trigger_kind_and_namespace_to_its_own_rows() {
             .polarities,
         [CursorPolarity::PlusOne]
     );
+}
+
+#[test]
+fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes() {
+    use portia_compiler::ir::regalloc::allocate_neural_registers;
+    use portia_compiler::lowering::compile_circuit_staged;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let orient = CartridgeBank::OrientTrunk;
+    let write = CartridgeBank::ModePayload(Mode::Write);
+    let base = CartridgeBank::Base;
+    let d=24;
+    let mut gs=ModelGeometryTables::default();
+    gs.model_id="fixture".into();
+    gs.widened_slot_capacity=32;
+    gs.base_intermediate_size=64;
+    let handles:Vec<_>=(0..6).map(|_|Locus::new()).collect();
+    let leaf = |i:usize,layer:usize,name:&str| {
+        handles[i].drives(Organ::ResidualRotation{layer:layer.into(),target_dir:basis_vec(d,12+i,1.),angle:ChordalAngleRad::new(0.15)}).named(name)
+    };
+    for reverse in [false,true] {
+        let read=leaf(0,2,"reader").then(leaf(1,6,"orient_exit")).mounted_on(HostSpan::dynamic_bank(orient));
+        let other=leaf(2,2,"write_reader").then(leaf(3,7,"write_exit")).mounted_on(HostSpan::dynamic_bank(write));
+        let permanent=leaf(4,3,"resident");
+        let independent=leaf(5,4,"coactive").mounted_on(HostSpan::dynamic_bank(orient));
+        let circuit=if reverse {independent.and(permanent).and(other).and(read)} else {read.and(other).and(permanent).and(independent)};
+        let alloc=allocate_neural_registers(&circuit,32).unwrap();
+        let id:BTreeMap<_,_>=alloc.allocated_wires.iter().map(|w|(w.label.as_str(),w.coalesce_group_id)).collect();
+        let run=|interfere:bool,forge:bool| compile_circuit_staged(&circuit,&gs,|request,manifest,registry| {
+            let (pass,stage)=(request.pass,request.stage);
+            assert_eq!(request.replay_histories.is_some(),pass==StagePass::Deployed);
+            let bank=match stage.mount {portia_core::MountPolicy::DynamicBank(b)=>b,portia_core::MountPolicy::PermanentStatic=>base};
+            if pass==StagePass::Predecessors {
+                for (name,up,active) in [("orient_exit","reader",orient),("write_exit","write_reader",write)] {
+                    if stage.receiver_groups.contains(&id[name]) {
+                        let m=manifest.unwrap();
+                        assert_eq!(stage.predecessor_groups,BTreeSet::from([id[up]]));
+                        assert_eq!(m.banks.len(),1);
+                        assert!(m.banks[&WireBankKey(active)].contains_key(&LayerIndex::new(2)));
+                        assert!(m.permanent_static.is_empty());
+                    }
+                }
+            }
+            for &(trigger,layer) in &stage.triggers {
+                let index=handles.iter().position(|&h|portia_compiler::ir::TriggerHandle::from(h)==trigger).unwrap();
+                let mut x=basis_vec(d,index,4.5);
+                // The intended reader edit is present on both arms. An unrelated same-bank edit
+                // only reaches this receiver in the deployed intervention.
+                if index==1 || index==3 {x[8]=1.;}
+                if interfere && index==1 && manifest.is_some_and(|m|m.banks.get(&WireBankKey(orient)).is_some_and(|b|b.contains_key(&LayerIndex::new(4)))) {x[9]=0.25;}
+                registry.bind_locus_slice(handles[index],layer,RuleCaptureData::standard_positive(
+                    StateMatrix::from_rows("on",&[x]).unwrap(),StateMatrix::from_rows("res",&[basis_vec(d,19,20.)]).unwrap(),
+                    StateMatrix::from_rows("off",&[basis_vec(d,20,3.5)]).unwrap(),V2SolverConfig::default()));
+            }
+            let mut receipt=stage_replay(stage,manifest,registry,&[(bank,11)]);
+            if forge && pass==StagePass::Deployed {receipt.executable_sha256=Some("0".repeat(64));}
+            Ok(receipt)
+        });
+        let out=run(false,false).unwrap();
+        let at=|name:&str|out.stage_interference.as_ref().unwrap().stages.iter().find(|s|s.receiver_groups.contains(&id[name])).unwrap();
+        assert_eq!(at("orient_exit").deployed_groups,BTreeSet::from([id["reader"],id["resident"],id["coactive"]]));
+        assert_eq!(at("write_exit").deployed_groups,BTreeSet::from([id["write_reader"],id["resident"]]));
+        assert_ne!(at("orient_exit").deployed_executable_sha256,at("orient_exit").predecessor_executable_sha256);
+        assert_eq!(at("orient_exit").max_bf16_input_delta,0.);
+        assert!(run(true,false).unwrap_err().to_string().contains("exceeding"));
+        assert!(run(false,true).unwrap_err().to_string().contains("different staged executable"));
+    }
 }

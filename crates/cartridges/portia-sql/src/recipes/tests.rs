@@ -182,7 +182,8 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         legacy["domain_spec"]["orient_router"]["min_guard_margin"] = 0.into();
         assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy).is_err());
         let cap_plan = decoded.circuit.capture_plan().unwrap();
-        assert_eq!(cap_plan.stages.len(), 2);
+        assert_eq!(cap_plan.causal_depth, 2);
+        assert!(cap_plan.stages.len() >= cap_plan.causal_depth);
         assert_eq!(cap_plan.epistemic_buses.len(), 1);
         assert_eq!(cap_plan.epistemic_buses[0].reader_count, 1);
         assert!(p_2b.deltanet_observation.as_ref().unwrap().enabled);
@@ -228,7 +229,7 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
     let roundtrip: LoweredSqlCircuitPlan =
         serde_json::from_str(&json).expect("reconstruct LoweredSqlCircuitPlan");
     assert_eq!(roundtrip, plan);
-    assert_eq!(roundtrip.circuit.capture_plan().unwrap().stages.len(), 2);
+    assert_eq!(roundtrip.circuit.capture_plan().unwrap().causal_depth, 2);
 }
 
 #[test]
