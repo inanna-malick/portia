@@ -45,6 +45,7 @@ pub(super) struct CalibrationWorldFingerprint {
 /// Freeze the same native room identity across all its OODA turns and paired branches.
 pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
+    decision_evidence: &super::evidence::DecisionEvidence,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
@@ -57,18 +58,35 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         }
     }
     let mut evidence = FitEvidence::default();
+    let origins = decision_evidence.tape.stage_row_origins(&decision_evidence.decisions)?;
+    // Every global row belongs to one physical world. A failed receiver can
+    // also be a different leaf's background, so role is part of this key.
+    let mut interned = std::collections::BTreeMap::new();
     for ob in obligations {
         let mut selected = Vec::new();
+        let mut histories = Vec::new();
         for (role, indices) in [(EvidenceRole::Positive,&ob.positive_prompt_indices),
             (EvidenceRole::Negative,&ob.negative_prompt_indices), (EvidenceRole::Background,&ob.background_prompt_indices)] {
             for &row in indices {
                 let trajectory = rows.get(row).context("obligation references a missing trajectory row")?;
                 let (world_id,pack) = worlds.get(trajectory).context("trajectory has no physical world")?;
                 let fold = if trajectory % 2 == 0 {EvidenceFold::Fit} else {EvidenceFold::Guard};
+                let history = match interned.entry((row, role)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
+                        let index = evidence.physical_histories.tapes.len();
+                        evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory {
+                            world_id:world_id.clone(), pack:pack.clone(), fold, role, spans,
+                        });
+                        index
+                    })),
+                };
+                histories.push(history);
                 selected.push(EvidenceRow {world_id:world_id.clone(),pack:pack.clone(),fold,role,row});
             }
         }
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
+        evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
     Ok(evidence)
 }
