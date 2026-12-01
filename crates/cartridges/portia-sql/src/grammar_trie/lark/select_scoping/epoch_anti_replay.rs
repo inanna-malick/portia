@@ -24,9 +24,16 @@ pub(crate) struct EpochReadScope {
 }
 
 impl EpochReadScope {
-    pub(crate) fn new(reads: &[String], dialect: SqlDialectKind, required_unread_tables: Option<BTreeSet<TableName>>) -> Self {
+    pub(crate) fn new(
+        reads: &[String],
+        dialect: SqlDialectKind,
+        required_unread_tables: Option<BTreeSet<TableName>>,
+    ) -> Self {
         Self {
-            unscoped_wildcard_tables: reads.iter().filter_map(|sql| extract_unscoped_wildcard_read_table(sql, dialect)).collect(),
+            unscoped_wildcard_tables: reads
+                .iter()
+                .filter_map(|sql| extract_unscoped_wildcard_read_table(sql, dialect))
+                .collect(),
             required_unread_tables,
         }
     }

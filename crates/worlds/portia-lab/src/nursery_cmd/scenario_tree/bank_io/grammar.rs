@@ -111,7 +111,8 @@ mod tests {
         let banks = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../artifacts/nursery_bank");
         use sha2::{Digest, Sha256};
-        let mask_dir = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
+        let mask_dir =
+            std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
         if let Some(dir) = &mask_dir {
             std::fs::create_dir_all(dir)?;
         }
@@ -121,7 +122,9 @@ mod tests {
         for &(file, wanted, label) in cases {
             let bank = match loaded_banks.entry(file) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(super::super::load_scenario_bank_json(&banks.join(file))?),
+                Entry::Vacant(entry) => {
+                    entry.insert(super::super::load_scenario_bank_json(&banks.join(file))?)
+                }
             };
             let tree = bank
                 .trees
@@ -134,14 +137,24 @@ mod tests {
             };
             let mut strict_sources = BTreeMap::new();
             let mut n_reads = 0usize;
-            for node in tree.nodes.iter().filter(|node| nodes.is_empty() || nodes.contains(&node.node_id())) {
+            for node in tree
+                .nodes
+                .iter()
+                .filter(|node| nodes.is_empty() || nodes.contains(&node.node_id()))
+            {
                 let mut first_read = true;
                 replay_lineage_checking_target_steps(
                     tree,
                     node.node_id(),
                     |driver, index, step| {
                         let read = step.mode == portia_core::Mode::Read;
-                        if !read && !(include_probe_and_write && matches!(step.mode, portia_core::Mode::Probe | portia_core::Mode::Write)) {
+                        if !(read
+                            || include_probe_and_write
+                                && matches!(
+                                    step.mode,
+                                    portia_core::Mode::Probe | portia_core::Mode::Write
+                                ))
+                        {
                             return Ok(());
                         }
                         n_reads += usize::from(read);
@@ -153,22 +166,38 @@ mod tests {
                         let warm = driver.payload_grammar_spec(step.mode)?;
                         let warm_us = warm_start.elapsed().as_micros() as u64;
                         ensure!(warm == mounted, "repeated lookup changed mounted grammar");
-                        let cold_on_fresh_driver = read && std::mem::replace(&mut first_read, false);
-                        let mounted_tier = if read { "mounted_analytical" } else { "mounted" };
+                        let cold_on_fresh_driver =
+                            read && std::mem::replace(&mut first_read, false);
+                        let mounted_tier = if read {
+                            "mounted_analytical"
+                        } else {
+                            "mounted"
+                        };
                         let mut tiers = vec![(mounted_tier, mounted, mounted_us, Some(warm_us))];
                         if read && matches!(wanted, DbProjectionOp::CohortRollup { .. }) {
                             let started = std::time::Instant::now();
-                            let schema_sha: [u8; 32] = Sha256::digest(serde_json::to_vec(&schemas)?).into();
-                            let strict = strict_sources.entry(schema_sha).or_insert_with(|| specialize_portable_lark_for_schemas_with_tier(
-                                    &schemas,
-                                    "start: select_stmt \";\\n</sql>\"",
-                                    step.mode,
-                                    portia_sql::SqlDialectKind::Sqlite,
-                                    &[],
-                                    None,
-                                    ReadGrammarTier::StrictContextFree,
-                                )).clone();
-                            tiers.push(("strict_disclosed", strict, started.elapsed().as_micros() as u64, None));
+                            let schema_sha: [u8; 32] =
+                                Sha256::digest(serde_json::to_vec(&schemas)?).into();
+                            let strict = strict_sources
+                                .entry(schema_sha)
+                                .or_insert_with(|| {
+                                    specialize_portable_lark_for_schemas_with_tier(
+                                        &schemas,
+                                        "start: select_stmt \";\\n</sql>\"",
+                                        step.mode,
+                                        portia_sql::SqlDialectKind::Sqlite,
+                                        &[],
+                                        None,
+                                        ReadGrammarTier::StrictContextFree,
+                                    )
+                                })
+                                .clone();
+                            tiers.push((
+                                "strict_disclosed",
+                                strict,
+                                started.elapsed().as_micros() as u64,
+                                None,
+                            ));
                         }
                         let (_, close) = portia_core::relay::format_assistant_turn_payload_framing(
                             "", step.mode, "",
@@ -182,7 +211,10 @@ mod tests {
                             let grammar_sha256 = if let Some(dir) = &mask_dir {
                                 let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
                                 if saved_masks.insert(sha.clone()) {
-                                    std::fs::write(dir.join(format!("{sha}.lark")), source.as_bytes())?;
+                                    std::fs::write(
+                                        dir.join(format!("{sha}.lark")),
+                                        source.as_bytes(),
+                                    )?;
                                 }
                                 Some(sha)
                             } else {
@@ -289,27 +321,56 @@ mod tests {
                     "sakila_edit",
                 ),
             ],
-            &[], true,
+            &[],
+            true,
         )
     }
 
     #[test]
     #[ignore = "requires a local Qwen checkpoint tokenizer"]
     fn checkpoint_masks_replay_public_transfer_blueprints() -> Result<()> {
-        use portia_nursery::procedural_sql::{ExternalTransferCase::CatalogB, ExternalTransferFixture::*};
+        use portia_nursery::procedural_sql::{
+            ExternalTransferCase::CatalogB, ExternalTransferFixture::*,
+        };
         let bank = "eval_transfer_colleague_36n.json";
-        check_checkpoint_reference_cases(&[
-            (bank, DbProjectionOp::Transfer {fixture: Chinook, case: CatalogB}, "chinook_invoice"),
-            (bank, DbProjectionOp::Transfer {fixture: Sakila, case: CatalogB}, "sakila_open_loans"),
-        ], &[], true)
+        check_checkpoint_reference_cases(
+            &[
+                (
+                    bank,
+                    DbProjectionOp::Transfer {
+                        fixture: Chinook,
+                        case: CatalogB,
+                    },
+                    "chinook_invoice",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Transfer {
+                        fixture: Sakila,
+                        case: CatalogB,
+                    },
+                    "sakila_open_loans",
+                ),
+            ],
+            &[],
+            true,
+        )
     }
 
     #[test]
     #[ignore = "requires a local Qwen checkpoint tokenizer"]
     fn checkpoint_masks_replay_calibration_capped_audience() -> Result<()> {
-        check_checkpoint_reference_cases(&[
-            ("calibration_operational_24w_colleague.json", DbProjectionOp::CohortRollup {window_scoped_cap:true}, "calibration_cohort")
-        ], &[1, 2], false)
+        check_checkpoint_reference_cases(
+            &[(
+                "calibration_operational_24w_colleague.json",
+                DbProjectionOp::CohortRollup {
+                    window_scoped_cap: true,
+                },
+                "calibration_cohort",
+            )],
+            &[1, 2],
+            false,
+        )
     }
 
     #[test]
@@ -364,7 +425,8 @@ mod tests {
                     "heldout_workspace",
                 ),
             ],
-            &[0], true,
+            &[0],
+            true,
         )
     }
 

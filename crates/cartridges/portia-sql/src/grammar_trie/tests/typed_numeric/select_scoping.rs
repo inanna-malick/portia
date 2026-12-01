@@ -109,16 +109,29 @@ fn multi_operand_physical_projection_qwen_masks() {
             TableSchema::new(name, columns)
         })
         .collect();
-    let ddl: String = schemas.iter().map(|table| {
-        let cols: Vec<_> = table.columns.iter().map(|c| {
-            let constraint = if c.constraint.is_primary_key() { "PRIMARY KEY" } else { "NOT NULL" };
-            format!("{} {} {constraint}", c.name, c.col_type)
-        }).collect();
-        format!("CREATE TABLE {}({});",table.table_name, cols.join(","))
-    }).collect();
+    let ddl: String = schemas
+        .iter()
+        .map(|table| {
+            let cols: Vec<_> = table
+                .columns
+                .iter()
+                .map(|c| {
+                    let constraint = if c.constraint.is_primary_key() {
+                        "PRIMARY KEY"
+                    } else {
+                        "NOT NULL"
+                    };
+                    format!("{} {} {constraint}", c.name, c.col_type)
+                })
+                .collect();
+            format!("CREATE TABLE {}({});", table.table_name, cols.join(","))
+        })
+        .collect();
     let mut session = crate::LiveSqlSessionDriver::from_setup_sql(
-        &ddl, portia_core::SessionWritePolicy::ConfirmWrites,
-    ).unwrap();
+        &ddl,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )
+    .unwrap();
     session.mark_all_tables_probed().unwrap();
     let started = std::time::Instant::now();
     let mounted = session.payload_grammar_spec(Mode::Read).unwrap();
