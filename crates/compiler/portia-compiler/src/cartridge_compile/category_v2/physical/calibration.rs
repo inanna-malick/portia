@@ -105,6 +105,7 @@ pub fn bind_stage_calibration(
             .unwrap_or_default();
         sql_owned = CategoryCompileOptions {
             slot_obligations: source.slot_obligations,
+            checkpoint_revision: source.checkpoint_revision,
             activations_safetensors: source.activations_safetensors,
             activations_safetensors_sha256: source.activations_safetensors_sha256,
             ..Default::default()
@@ -115,7 +116,7 @@ pub fn bind_stage_calibration(
     for ob in options
         .slot_obligations
         .iter()
-        .filter(|o| o.physical_capture.is_some())
+        .filter(|o| o.physical_capture.is_some() || o.contrastive_stance.is_some())
     {
         ensure!(
             declared.insert(&ob.obligation_id, ob).is_none(),
@@ -213,6 +214,25 @@ pub fn bind_stage_calibration(
             }
             continue;
         };
+        if let Some(stance) = &ob.contrastive_stance {
+            let mount = ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, super::super::MountTarget::policy);
+            ensure!(ob.physical_capture.is_none() && ob.layer_idx == layer.get() && mount == leaf.span.mount,
+                "stance calibration differs from its allocated layer or mount");
+            if mount == MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) {
+                let super::super::stance_capture::StanceCaptureInput::CalibrationFiles(files) = stance else {
+                    bail!("thought-entry stage requires registered fragments");
+                };
+                ensure!(evidence.physical_histories.precommitment.get(&leaf.label) == Some(&files.fragment_sha256),
+                    "stance calibration differs from registered fragment identities");
+                let habit = super::super::stance_capture::precommitment::entry_habit(&leaf.label)?;
+                let revision = options.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
+                let (fit, _) = stance.resolve(input.parent().unwrap_or(Path::new(".")), &Default::default(), revision, layer.get(), Some(habit))?;
+                state.bind_target_direction(&leaf.label, layer, fit.direction)?;
+            }
+            let width = registry.resolve(leaf.wire.trigger(), layer)?.on_cursor_pre_mlp.hidden_dim();
+            state.target_direction(&leaf.label, layer, declared_axis.context("stance requires a rotation target")?, width)?;
+            continue;
+        }
         let ev = ob
             .physical_capture
             .as_ref()

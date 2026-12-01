@@ -451,16 +451,27 @@ pub fn realize_fitted_coefficients(
     })
 }
 
-fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fitted:crate::wire::WireBisimulationReceipt) -> Result<crate::wire::WireBisimulationReceipt>{
+pub(in crate::cartridge_compile) fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fitted:crate::wire::WireBisimulationReceipt) -> Result<crate::wire::WireBisimulationReceipt>{
     if let Some(n)=native {
         ensure!(n.bisimulation_holds()&&fitted.bisimulation_holds(),"cannot join failed physical group audits");
         fitted.total_leaves_verified+=n.total_leaves_verified;
         fitted.positive_rows_checked+=n.positive_rows_checked;
         fitted.negative_rows_checked+=n.negative_rows_checked;
-        fitted.min_positive_gate_pre_silu=fitted.min_positive_gate_pre_silu.min(n.min_positive_gate_pre_silu);
-        fitted.max_negative_gate_pre_silu=fitted.max_negative_gate_pre_silu.max(n.max_negative_gate_pre_silu);
+        // Physical-only audits measure the turn or headwind effect, not a signed DC gate.
+        use crate::wire::ResidualSource::PhysicalStanceAudit;
+        if n.residual_source != PhysicalStanceAudit {
+            if fitted.residual_source == PhysicalStanceAudit {
+                fitted.residual_source = n.residual_source;
+                fitted.min_positive_gate_pre_silu = n.min_positive_gate_pre_silu;
+                fitted.max_negative_gate_pre_silu = n.max_negative_gate_pre_silu;
+                fitted.min_positive_chordal_cosine = n.min_positive_chordal_cosine;
+            } else {
+                fitted.min_positive_gate_pre_silu = fitted.min_positive_gate_pre_silu.min(n.min_positive_gate_pre_silu);
+                fitted.max_negative_gate_pre_silu = fitted.max_negative_gate_pre_silu.max(n.max_negative_gate_pre_silu);
+                fitted.min_positive_chordal_cosine = fitted.min_positive_chordal_cosine.min(n.min_positive_chordal_cosine);
+            }
+        }
         fitted.max_negative_swiglu_leak_l2=fitted.max_negative_swiglu_leak_l2.max(n.max_negative_swiglu_leak_l2);
-        fitted.min_positive_chordal_cosine=fitted.min_positive_chordal_cosine.min(n.min_positive_chordal_cosine);
         fitted.leak_ceiling=fitted.leak_ceiling.min(n.leak_ceiling);
         fitted.post_bf16_forbidden_leak_tan=Option::into_iter(fitted.post_bf16_forbidden_leak_tan).chain(n.post_bf16_forbidden_leak_tan).reduce(f64::max);
         fitted.post_bf16_forbidden_leak_rad=Option::into_iter(fitted.post_bf16_forbidden_leak_rad).chain(n.post_bf16_forbidden_leak_rad).reduce(f64::max);
