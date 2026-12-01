@@ -83,6 +83,113 @@ fn publish(tensors: &BTreeMap<String, Tensor>, output: &Path) -> Result<TensorFi
     })
 }
 
+pub(super) fn record_native_origins(
+    plan: &LoweredSqlCircuitPlan,
+    evidence: &mut FitEvidence,
+    decisions: &super::super::evidence::DecisionEvidence,
+    worlds: &BTreeMap<u32, (String, String)>,
+    row_worlds: &[u32],
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, RelationalCursors};
+    use portia_compiler::lowering::CaptureHistory;
+    use sha2::{Digest, Sha256};
+    fn digest(h: &CaptureHistory) -> Result<[u8; 32]> {
+        let mut sha = Sha256::new();
+        serde_json::to_writer(&mut sha, h)?;
+        Ok(sha.finalize().into())
+    }
+    let physical = &mut evidence.physical_histories;
+    let mut known = BTreeMap::new();
+    for (i, h) in physical.tapes.iter().enumerate() {
+        known.insert(digest(h)?, i);
+    }
+    let duties = plan.native_measurement_duties();
+    let close = plan.stance.as_ref().and_then(|s| s.thinking_close);
+    let operations = plan
+        .lowered()
+        .fitting
+        .iter()
+        .flat_map(|f| &f.kernels)
+        .filter(|k| matches!(k.kernel, FitKernel::NopeRelationalBridge { .. }))
+        .collect::<Vec<_>>();
+    for decision in &decisions.decisions {
+        let world = row_worlds
+            .get(decision.router_row)
+            .context("SQL native origin has no physical trajectory")?;
+        let (world_id, pack) = worlds
+            .get(world)
+            .context("SQL native origin is outside its captured world")?;
+        let fold = if world % 2 == 0 {
+            EvidenceFold::Fit
+        } else {
+            EvidenceFold::Guard
+        };
+        let mut intern = |role, spans| -> Result<usize> {
+            let h = CaptureHistory {
+                world_id: world_id.clone(),
+                pack: pack.clone(),
+                fold,
+                role,
+                spans,
+            };
+            let hash = digest(&h)?;
+            if let Some(&i) = known.get(&hash) {
+                ensure!(physical.tapes[i] == h, "SQL history digest collision");
+                Ok(i)
+            } else {
+                let i = physical.tapes.len();
+                physical.tapes.push(h);
+                known.insert(hash, i);
+                Ok(i)
+            }
+        };
+        let measured: super::super::harvester::tape::NativeCursorSet =
+            decisions.tape.native_cursors(decision, &duties, close)?;
+        for e in measured.events {
+            let mut labels = duties
+                .iter()
+                .filter(|d| d.duty.as_ref() == Some(&e.duty))
+                .peekable();
+            if labels.peek().is_none() {
+                continue;
+            }
+            let i = intern(e.role, e.spans)?;
+            for d in labels {
+                let ids = physical.native_cursors.entry(d.scoped.clone()).or_default();
+                if !ids.contains(&i) {
+                    ids.push(i)
+                }
+            }
+        }
+        if operations.is_empty() {
+            continue;
+        }
+        for pair in measured.pairs {
+            let endpoints = RelationalCursors {
+                table: pair.table,
+                column: pair.column,
+                key: intern(EvidenceRole::Positive, pair.key)?,
+                query: intern(EvidenceRole::Positive, pair.query)?,
+                decoys: pair
+                    .decoys
+                    .into_iter()
+                    .map(|s| intern(EvidenceRole::Negative, s))
+                    .collect::<Result<_>>()?,
+                key_off: intern(EvidenceRole::Negative, pair.key_off)?,
+                query_off: intern(EvidenceRole::Negative, pair.query_off)?,
+                background: intern(EvidenceRole::Background, pair.background)?,
+            };
+            for op in &operations {
+                let edges = physical.relational.entry(op.key.clone()).or_default();
+                if !edges.contains(&endpoints) {
+                    edges.push(endpoints.clone())
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind(
     plan: &LoweredSqlCircuitPlan,
     evidence: &mut FitEvidence,

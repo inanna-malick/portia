@@ -47,6 +47,7 @@ pub(super) struct CalibrationWorldFingerprint {
 pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     decision_evidence: &super::evidence::DecisionEvidence,
+    plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
@@ -89,6 +90,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
+    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows)?;
     Ok(evidence)
 }
 
