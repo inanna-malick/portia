@@ -68,32 +68,40 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
     let source = std::fs::read_to_string(input)?;
     ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == prepared.request.source_sha256, "native and numerical inputs differ");
     let spec: super::CategoryV2CompileInputSpec = serde_json::from_str(&source)?;
-    let mut plan = spec.plan.lowered().clone();
-    super::verify_installed_category(&spec.options, &plan, installed)?;
+    realize_bound_native_groups(input,&source,spec.plan.lowered(),&spec.options,prepared,group_ids,installed)
+}
+
+/// Domain-independent physical realization, using the exact allocation computed
+/// by the numerical frontend and the archive bound by the same signed plan.
+#[allow(clippy::too_many_arguments)]
+pub fn realize_bound_native_groups<D:Clone>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
+    ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
+    let mut plan=plan.clone();
+    super::verify_installed_category(options, &plan, installed)?;
     let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
     ensure!(topology.compatibility == prepared.request.checkpoint.compatibility
-        && spec.options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
+        && options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
         "mixed numerical and native checkpoint identities differ");
     let model_family = Some(topology.compatibility.canonical_model_family().to_owned());
-    let capture = super::bind_sidecar_if_present(input, &spec.options, &plan)?.context("missing native physical sidecar")?;
+    let capture = super::bind_sidecar_if_present(input, options, &plan)?.context("missing native physical sidecar")?;
     ensure!(capture.receipt.logical_capture_sha256 == prepared.request.capture.logical_sha256
         && capture.receipt.raw_safetensors_sha256 == prepared.request.capture.sha256,
         "native and numerical sidecar bindings differ");
     plan.circuit = Some(prepared.circuit.clone());
-    let mut candidate = emit(&source, &plan, &spec.options, Some(&capture), None, model_family, Some((&prepared.allocation, group_ids)))?;
+    let mut candidate = emit(&source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, group_ids,installed)))?;
     candidate.source_sha256.clone_from(&prepared.request.source_sha256);
     candidate.installed = true;
     Ok(candidate)
 }
 
-pub(super) fn emit(
+pub(super) fn emit<D>(
     source: &str,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
     capture: Option<&BoundCapture>,
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
-    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>)>,
+    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
 ) -> Result<NativeRealization> {
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
@@ -126,14 +134,14 @@ pub(super) fn emit(
         "declared capture stages disagree with physical circuit"
     );
     let computed;
-    let allocations = if let Some((allocation, _)) = selected {
+    let allocations = if let Some((allocation, _,_)) = selected {
         allocation
     } else {
         computed = crate::ir::regalloc::allocate_neural_registers(circuit, usize::MAX)?;
         &computed
     };
     let selected_leaves = || stages.candidates.iter().zip(&allocations.allocated_wires)
-        .filter(|(_, a)| selected.is_none_or(|(_, groups)| groups.contains(&a.coalesce_group_id)));
+        .filter(|(_, a)| selected.is_none_or(|(_, groups,_)| groups.contains(&a.coalesce_group_id)));
     let supplied: BTreeMap<_, _> = options
         .slot_obligations
         .iter()
@@ -322,9 +330,12 @@ pub(super) fn emit(
                 if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
                     ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
                 }
-                registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;
+                if let Some((_,_,dir))=selected.filter(|_|envelope.homogeneous_rail.is_some()) {
+                    registry.bind_installed_margin_assist(alloc.wire.trigger(),layer,envelope.clone(),dir)?;
+                } else {registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;}
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
+            Organ::EpistemicStamp{..}|Organ::EpistemicRead{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..},..}|Organ::DeltaNetControl{..} if selected.is_some()=>{}
             other => bail!(
                 "physical category leaf {} needs {} checkpoint geometry that is absent from the category capture",
                 leaf.rule, organ_tag(other)
@@ -339,7 +350,7 @@ pub(super) fn emit(
         width.context("empty physical circuit")?,
         convention,
     )?;
-    let geometry = ModelGeometryTables {
+    let mut geometry = ModelGeometryTables {
         model_id: model_family
             .clone()
             .context("physical circuit requires model family")?,
@@ -348,9 +359,29 @@ pub(super) fn emit(
         downstream_mlps: blocks.into_iter().map(|(l, b)| (l, b.block)).collect(),
         ..Default::default()
     };
+    if let Some((_,_,dir))=selected {
+        use crate::numerics::checkpoint::{io,qwen_config::QwenCheckpointConfig,wu_svd};
+        let config=QwenCheckpointConfig::from_checkpoint_dir(dir)?;
+        let layout=io::resolve_checkpoint_layout(dir,&config)?;
+        let mut mlps=BTreeSet::new();let mut gqas=BTreeSet::new();let mut deltas=BTreeSet::new();
+        for (_,alloc) in selected_leaves(){match alloc.wire.organ(){
+            Organ::DampHeadwind{layer,..}=>{mlps.insert(layer.get());},
+            Organ::SubmergedPointer{window,..}=>{gqas.insert(window.target_gqa().get());},
+            Organ::EpistemicStamp{bus,..}|Organ::EpistemicRead{bus,..}=>{gqas.insert(bus.window().target_gqa().get());},
+            Organ::DeltaNetControl{window,..}=>{deltas.insert(window.target_deltanet().get());},
+            _=>{}
+        }}
+        if !gqas.is_empty() || !deltas.is_empty(){geometry.w_u_top_basis=Some(wu_svd::load_w_u_top_singular_subspace_with_layout(dir,96,&layout,convention)?);}
+        for layer in mlps{
+            let native=io::load_downstream_swiglu_block_with_convention(dir,&layout.layer_prefix,layer,convention)?;
+            if let Some(raw)=geometry.downstream_mlps.insert(layer,native.clone()){ensure!(raw.w_gate.as_slice()==native.w_gate.as_slice() && raw.w_up.as_slice()==native.w_up.as_slice() && raw.w_down_cols.as_slice()==native.w_down_cols.as_slice() && raw.post_attn_norm_scale==native.post_attn_norm_scale,"native fit source conflicts with installed MLP {layer}");}
+        }
+        for layer in gqas{geometry.gqa_layers.insert(layer,io::load_qwen35_gqa_pointer_layer(dir,layer,config.partial_rotary_factor)?);}
+        for layer in deltas{geometry.deltanet_layers.insert(layer,io::load_qwen35_deltanet_layer(dir,layer)?);}
+    }
     registry.selected_placement=profile;
     let mut manifest = match selected {
-        Some((plan, groups)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
+        Some((plan, groups,_)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
         None => compile_circuit(circuit, &registry, &geometry)?,
     }.manifest;
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
@@ -391,7 +422,7 @@ pub(super) fn emit(
         native_replaced_slots,
         source_sha256: String::new(),
         installed: false,
-        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids)| ids.clone()),
+        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids,_)| ids.clone()),
         annotations,
         controls: vec![],
         bisimulation_holds,

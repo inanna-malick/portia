@@ -11,7 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub mod topic_fence;
-pub use physical::{realize_native_groups, CategoryCircuitEvidence};
+pub use physical::{realize_native_groups,realize_bound_native_groups, CategoryCircuitEvidence};
 mod slot_fit;
 mod spec;
 
@@ -366,7 +366,7 @@ fn emit_widened_or_dynamic_bundle(
     })
 }
 
-fn verify_installed_category(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan, dir: &Path) -> Result<()> {
+fn verify_installed_category<D>(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan<D>, dir: &Path) -> Result<()> {
     let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
     let topology = plan.topology.as_ref().context("missing native checkpoint topology")?;
     anyhow::ensure!(installed.files["config.json"] == topology.compatibility.checkpoint_config_sha256()
