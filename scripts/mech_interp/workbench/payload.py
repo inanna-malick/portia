@@ -376,8 +376,8 @@ def render_payload_cursor_shadowing_and_silence_card(
         ("Result fork\nCold base", res_m['cold_base'], "#2b83ba"),
         ("Result fork\nWarm base", res_m['warm_base'], "#d7191c"),
         ("Result fork\nWarm cartridge", res_m['warm_cartridge'], "#1b9e77"),
-        ("Abstain opener\nBase", abs_m['base'], "#7570b3"),
-        ("Abstain opener\nCartridge", abs_m['cartridge'], "#66a61e"),
+        ("Worst refusal starter\nBase", abs_m['base'], "#7570b3"),
+        ("Worst refusal starter\nCartridge", abs_m['cartridge'], "#66a61e"),
     ]
     dla = res_m.get('warm_gqa_source_competition', {}).get('span_dla_all_gqa', {})
     bar_items.extend((label, dla[name], color) for name, label, color in [

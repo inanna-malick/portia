@@ -349,6 +349,8 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
                     reply = path[i][1]
                     if reply is None:
                         raise ValueError(f'row {row}: historical tool observation lacks its receipt')
+                    if access == 'read_only' and reply['kind'] == 'write':
+                        raise ValueError(f'row {row}: read-only room contains a successful Write receipt')
                     i += 1
                 if reply is None and (i == len(ids) or roles[i] != 'user_prompt'):
                     raise ValueError(f'row {row}: missing physical reply between assistant turns')
@@ -362,6 +364,8 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
         signature = tuple(identities[x] for x in ids)
         turn_sig = tuple(identities[_index(x, len(decoded), 'current worker turn')] for x in record['turn'])
         receipt = record.get('driver_reply')
+        if access == 'read_only' and receipt is not None and receipt['kind'] == 'write':
+            raise ValueError(f'row {row}: read-only room contains a successful Write receipt')
         witnessed = (signature + turn_sig, receipt)
         steps = trajectory_steps.setdefault(key, {})
         if step in steps:
@@ -459,7 +463,8 @@ def load_operational_tapes(meta, tokenizer):
         paths.append(prior + ((span_id, receipt),))
 
     decisions = meta['oracle_decisions']
-    if version == 2 or raw.get('requires_environment_socket') or any(s.role == 'socket' for s, _ in decoded) or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions):
+    if (version == 2 or raw.get('requires_environment_socket') or any(s.role == 'socket' for s, _ in decoded)
+            or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions)):
         _verify_native_chronology(raw, decoded, paths, decisions)
     tapes = []
     for decision in decisions:
