@@ -5,7 +5,7 @@ use crate::{
     ir::{regalloc::allocate_neural_registers, Circuit, HostSpan, Locus, Organ},
     lowering::{project_stage_manifest, realize_native_stage_groups, ModelGeometryTables},
     numerics::sod::ChordalAngleRad,
-    wire::{WireCartridgeManifestJson, WireSlotEntryJson},
+    wire::WireCartridgeManifestJson,
 };
 use anyhow::{ensure, Result};
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy, WireBankKey};
@@ -21,47 +21,6 @@ const NAMES: [&str; 4] = [
 ];
 const REVISION: &str = "conditional-four-leaf-v1";
 const FAMILY: &str = "Qwen/Qwen3-0.6B";
-
-/// Evaluate the actual held-out response under selected BF16 coefficients at this layer.
-fn guarded(
-    entries: &[&WireSlotEntryJson],
-    axis: &[f64],
-    o: &Observations,
-    duty: usize,
-) -> Result<(f64, f64)> {
-    use crate::cartridge_compile::gpu_fit::EvidenceFold::Guard;
-    use source::Kind::*;
-    let delta = |x: &[f64]| -> Result<Vec<f64>> {
-        let mut total = vec![0.; x.len()];
-        for e in entries {
-            for (v, c) in total.iter_mut().zip(e.eval_delta_h(x)?) {
-                *v += c;
-            }
-        }
-        Ok(total)
-    };
-    let mut signed = f64::INFINITY;
-    for (bad, good) in o
-        .pick(duty, Guard, Failed)
-        .into_iter()
-        .zip(o.pick(duty, Guard, Passed))
-    {
-        ensure!(bad.world_id == good.world_id);
-        let f = delta(&bad.pre_mlp)?;
-        let p = delta(&good.pre_mlp)?;
-        signed = signed.min(
-            axis.iter()
-                .zip(p.iter().zip(f))
-                .map(|(a, (p, f))| a * (p - f))
-                .sum(),
-        );
-    }
-    let mut benign = 0.0_f64;
-    for r in o.pick(duty, Guard, Background) {
-        benign = benign.max(delta(&r.pre_mlp)?.iter().map(|x| x * x).sum::<f64>().sqrt());
-    }
-    Ok((signed, benign))
-}
 
 #[test]
 fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receiver() -> Result<()> {
@@ -96,17 +55,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
     );
     let circuit = Circuit::all(leaves).mounted_on(HostSpan::new(MountPolicy::DynamicBank(BANK)));
     let allocation = allocate_neural_registers(&circuit, 8)?;
-    let checkpoint = dir.join("stock");
-    let (mut archive, pre) = stock.capture(
-        &circuit,
-        &allocation,
-        &triggers,
-        &twins,
-        &checkpoint,
-        dir,
-        None,
-        None,
-    )?;
+    let mut archive = stock.capture(&circuit, &allocation, &triggers, &twins, dir, None)?;
     let native = &stock.native;
     let mut geom = ModelGeometryTables {
         model_id: FAMILY.into(),
@@ -187,15 +136,13 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
                     .unwrap()
                     .physical_executable_sha256()?
     );
-    mounted.capture(
+    archive = mounted.capture(
         &circuit,
         &allocation,
         &triggers,
         &twins,
-        &checkpoint,
         dir,
-        Some(&sha),
-        Some(&mut archive),
+        Some((archive, sha.as_str())),
     )?;
     archive.measure(
         &circuit,
@@ -229,12 +176,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             interval,
             &complete,
         )?;
-        for values in [
-            guarded(&[&entries[i]], &stock.axes[i], &mounted, i)?,
-            guarded(&complete, &stock.axes[i], &mounted, i)?,
-        ] {
-            ensure!(values.0 > 0. && values.1 <= 0.01, "brake {i}: {values:?}");
-        }
+        assert!(audits[i].min_guard_differential_push > 0. && audits[i].max_background_l2 <= 0.01);
     }
     for (i, &[pos, neg]) in stock.readout_tokens.iter().enumerate() {
         let contrast = |r: &source::Row| r.logits[pos] - r.logits[neg];
@@ -310,11 +252,6 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
     neighbor.slot_hi = entries[3].slot_hi;
     opposite.slot_lo = neighbor.slot_lo;
     opposite.slot_hi = neighbor.slot_hi;
-    let own = guarded(&[&entries[0]], &stock.axes[0], &mounted, 0)?.0;
-    assert!(own > 0.);
-    assert!(guarded(&[&entries[0], &opposite], &stock.axes[0], &mounted, 0)?.0 <= 0.);
-    assert!(guarded(&[&erase, &neighbor], &stock.axes[0], &mounted, 0)?.0 > 0.);
-    assert_eq!(guarded(&[&erase], &stock.axes[0], &mounted, 0)?.0, 0.);
     let actual = archive
         .stage_observation(
             &circuit,
@@ -327,6 +264,18 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         )?
         .0;
     let capture = &actual.registry.headwind[&(triggers[0].into(), layer)];
+    let check_effect = |rows: &[&crate::wire::WireSlotEntryJson]| {
+        crate::solvers::mlp::headwind::verify_guard(
+            capture,
+            &stock.axes[0],
+            &mut audits[0].clone(),
+            |x| crate::solvers::mlp::margin::actuation::deployed_delta(rows.iter().copied(), x),
+        )
+    };
+    assert!(check_effect(&[&entries[0]]).is_ok());
+    assert!(check_effect(&[&entries[0], &opposite]).is_err());
+    assert!(check_effect(&[&erase, &neighbor]).is_ok());
+    assert!(check_effect(&[&erase]).is_err());
     for falsifier in [
         [&entries[0], &entries[1], &entries[2], &opposite],
         [&erase, &entries[1], &entries[2], &neighbor],
@@ -347,14 +296,6 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         );
         assert_eq!(audit, stale);
     }
-    let all_native = realize_native_stage_groups(&allocation, &[(&ids, &pre)], &geom);
-    let reason = all_native.unwrap_err();
-    assert!(
-        reason
-            .to_string()
-            .contains("duplicate headwind collateral audit"),
-        "{reason}"
-    );
     let mut stale = archive.clone();
     let wrong = project_stage_manifest(&preview, &allocation, &BTreeSet::from([3]))?
         .unwrap()

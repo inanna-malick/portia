@@ -128,18 +128,15 @@ impl Observations {
             .filter(|r| r.duty == duty && r.fold == fold && r.kind == kind)
             .collect()
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn capture(
         &self,
         circuit: &Circuit,
         alloc: &RegisterAllocationPlan,
         triggers: &[Locus; 4],
         twins: &[Locus; 3],
-        checkpoint: &Path,
         dir: &Path,
-        sha: Option<&str>,
-        mount: Option<&mut StageEvidenceArchive>,
-    ) -> Result<(StageEvidenceArchive, CaptureRegistry)> {
+        mount: Option<(StageEvidenceArchive, &str)>,
+    ) -> Result<StageEvidenceArchive> {
         use EvidenceFold::{Fit, Guard};
         use Kind::{Background, Failed, Passed};
         let layer = LayerIndex::new(0);
@@ -237,24 +234,27 @@ impl Observations {
                 )?,
             );
         }
-        let mut archive = if let Some(a) = mount.as_deref() {
-            a.clone()
+        let (mut archive, sha) = if let Some((archive, digest)) = mount {
+            (archive, Some(digest))
         } else {
-            let plan = self.plan(dir, circuit, checkpoint)?;
-            StageEvidenceArchive {
-                plan_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&plan)?)),
-                checkpoint_config_sha256: plan
-                    .topology
-                    .as_ref()
-                    .unwrap()
-                    .compatibility
-                    .checkpoint_config_sha256()
-                    .into(),
-                allocation_sha256: alloc.physical_sha256()?,
-                retained_groups: None,
-                histories: vec![],
-                stages: vec![],
-            }
+            let plan = self.plan(dir, circuit, &dir.join("stock"))?;
+            (
+                StageEvidenceArchive {
+                    plan_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&plan)?)),
+                    checkpoint_config_sha256: plan
+                        .topology
+                        .as_ref()
+                        .unwrap()
+                        .compatibility
+                        .checkpoint_config_sha256()
+                        .into(),
+                    allocation_sha256: alloc.physical_sha256()?,
+                    retained_groups: None,
+                    histories: vec![],
+                    stages: vec![],
+                },
+                None,
+            )
         };
         for stage in circuit.capture_plan()?.stages {
             let histories = stage
@@ -293,10 +293,7 @@ impl Observations {
                 });
             }
         }
-        if let Some(a) = mount {
-            *a = archive.clone();
-        }
-        Ok((archive, registry))
+        Ok(archive)
     }
     fn plan(
         &self,
