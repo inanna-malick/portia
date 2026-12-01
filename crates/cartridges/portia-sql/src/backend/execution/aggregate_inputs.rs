@@ -232,7 +232,7 @@ impl InputWitness {
             .as_c_str();
         let marker = format!("portia_collation_{:016x}", RandomState::new().hash_one(()));
         enum Rewrite {
-            Argument(Expr),
+            Argument(Box<Expr>),
             Filter,
         }
         let mut replacements = Vec::new();
@@ -280,7 +280,7 @@ impl InputWitness {
             else {
                 return Ok(None);
             };
-            replacements.push(Rewrite::Argument(parsed));
+            replacements.push(Rewrite::Argument(Box::new(parsed)));
         }
         let mut replacements = replacements.into_iter();
         let _: ControlFlow<()> = visit_expressions_mut(query, |expr| {
@@ -288,7 +288,7 @@ impl InputWitness {
                 return ControlFlow::Continue(());
             };
             match replacements.next().expect("same AST traversal") {
-                Rewrite::Argument(observed) => *arg = observed,
+                Rewrite::Argument(observed) => *arg = *observed,
                 Rewrite::Filter => {
                     let observed = format!("{}({arg})", function.to_str().expect("ASCII"));
                     let Expr::Function(f) = expr else {
