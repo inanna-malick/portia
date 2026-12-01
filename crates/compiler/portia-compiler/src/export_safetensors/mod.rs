@@ -15,6 +15,7 @@
 
 mod hf_config;
 mod pin_intent;
+pub use pin_intent::verify_installed_rail_producer;
 pub mod receipt;
 
 pub use receipt::{

@@ -1,6 +1,11 @@
 //! Native Qwen3.5 Householder registers. Each private key head owns a protected
 //! address (0) and an unqueried parking address (the last coordinate).
 pub mod ports;
+mod semantic;
+pub use semantic::{
+    certify_semantic_controls, control_sha256, SemanticControlEvidence, SemanticFoldMargins,
+    VerifiedSemanticControls,
+};
 
 use crate::TensorVmError;
 use safetensors_surgeon::{Qwen35DeltaPayload, Qwen35GeometryWitness};

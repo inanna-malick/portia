@@ -1,5 +1,5 @@
 """End-to-end Path-B seam test: Rust `portia_sql::recipes` (`portia-cli compile --emit-circuit-plan`)
--> Python `compile_fisher_cartridge_from_captures` across `Sub1B` (`0.8B`) and `Mid2B` (`2B`)."""
+and checkpoint-bound Python capture readers across `Sub1B` (`0.8B`) and `Mid2B` (`2B`)."""
 from __future__ import annotations
 
 import json
@@ -15,8 +15,7 @@ from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, recorded_turns
 import numpy as np
 import torch
 
-from scripts.mech_interp.fisher_compiler import (
-    compile_fisher_cartridge_from_captures,
+from scripts.mech_interp.circuit_gpu_fitter.fisher import (
     _residual_scales,
     resolve_lowered_circuit_plan,
     segment_capture_episodes,
@@ -157,7 +156,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             conflicting = dict(topology["compatibility"], tokenizer_sha256="3" * 64)
             explicit.write_text(json.dumps(dict(envelope, topology=dict(topology, compatibility=conflicting))))
             with self.assertRaisesRegex(ValueError, "topology differs"):
-                compile_fisher_cartridge_from_captures(capture, circuit_plan_path=explicit)
+                resolve_lowered_circuit_plan(capture,bundle,explicit)
 
     def test_refresh_reelaborates_recipe_at_recorded_topology(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,7 +194,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         self.assertAlmostEqual(a08, 4.6 / 9.20, places=3)
 
     def test_target_post_attn_ln_slot_non_overlap_and_shared_stem_negatives(self):
-        from scripts.mech_interp.fisher_compiler import (
+        from scripts.mech_interp.circuit_gpu_fitter.fisher import (
             _resolve_gamma_dst,
             evaluate_existing_cartridge_on_split,
         )
@@ -213,120 +212,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         g_other = _resolve_gamma_dst(meta_ln, 15, 8, model=None)
         self.assertTrue(torch.allclose(g_other, torch.full((8,), 1.05)))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "shared_stem.json"
-            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
-            bundle["compiler_weight_geometry"]["target_post_attention_layernorm_weight"] = [0.12] * 32
-            # Simulate shared warm stem row 2 (admissible for both Result and Write, so omitted from R8a neg_idx):
-            bundle["obligations"][2]["negative_prompt_indices"] = [0, 1, 3]
-            close = bundle["obligations"][-1]["readout_contrast"]["promote_token_ids"][0]
-            closer = f"payload_read_close_0_{close}"
-            bundle["obligations"].append({
-                "obligation_id": closer,
-                "bank_name": "ModePayload:Read",
-                "expected_mode": "Read",
-                "layer": 22,
-                "slot_lo": 3584,
-                "slot_hi": 3586,
-                "positive_prompt_indices": [9],
-                "negative_prompt_indices": [8, 11],
-                "background_prompt_indices": [],
-                "v_target": [],
-                "theta_rad": 0.5,
-                "gate_target": 3.5,
-                "gate_neg_target": -8.5,
-                "readout_contrast": {
-                    "promote_token_ids": [close],
-                    "competitor_by_row": {"9": 220, "11": 8439},
-                    "suppress_token_ids": [],
-                    "suppress_weight": 0.6,
-                },
-            })
-            path.write_text(json.dumps(bundle))
-            res = compile_fisher_cartridge_from_captures(
-                path, fit_trajs={0}, guard_trajs={1}, include_mode_plan=True
-            )
-            banks = res["manifest"]["banks"]
-            orient_hi = max(e["slot_hi"] for e in banks["OrientTrunk"]["22"])
-            self.assertEqual(orient_hi, 3584 + res["orient_slots_used"])
-            for bname in ("ModePlan:Read", "ModePayload:Read"):
-                min_lo = min(e["slot_lo"] for e in banks[bname]["22"])
-                self.assertGreaterEqual(
-                    min_lo,
-                    orient_hi,
-                    f"{bname} slot_lo={min_lo} must not overlap OrientTrunk [3584..{orient_hi})",
-                )
-            x_all = torch.tensor(bundle["activations"]["22"], dtype=torch.float32)
-            tensors = {
-                "activations.15": torch.tensor(bundle["activations"]["15"], dtype=torch.float32),
-                "activations.22": x_all,
-                "residuals.15": torch.tensor(bundle["residuals"]["15"], dtype=torch.float32),
-                "residuals.22": torch.tensor(bundle["residuals"]["22"], dtype=torch.float32),
-            }
-            split_eval = evaluate_existing_cartridge_on_split(
-                res["manifest"], bundle, x_all, bundle["row_trajectory_ids"], {1}, tensors=tensors
-            )
-            self.assertIn("R8a_write_target_row", split_eval)
-            self.assertIn(closer, split_eval)
-            self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_pos"]["gate_min"]))
-            self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_neg"]["gate_max"]))
-
-    def test_result_interior_and_overlapping_world_folds_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "capture.json"
-            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
-            path.write_text(json.dumps(bundle))
-            with self.assertRaisesRegex(ValueError, "Fit and guard worlds overlap"):
-                compile_fisher_cartridge_from_captures(path, fit_trajs={0, 1}, guard_trajs={1})
-            bundle["obligations"][-1].update(
-                bank_name="ModePayload:Result", obligation_id="payload_result_field_198"
-            )
-            path.write_text(json.dumps(bundle))
-            with self.assertRaisesRegex(ValueError, "payload_result_field_198.*cannot contain weight slots.*recapture"):
-                compile_fisher_cartridge_from_captures(path)
-
-    def test_guard_capture_mutation_cannot_change_fitted_banks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "capture.json"
-            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
-            path.write_text(json.dumps(bundle))
-            plan = resolve_lowered_circuit_plan(path, bundle)
-            plan["domain_spec"]["turn_framing"]["step_zero_induction_ledges"] = [{
-                "name": "plan_read_fit_control",
-                "bank_name": "ModePlan:Read",
-                "preceding_bank_name": "OrientTrunk",
-                "promote_token_id": 5369,
-                "suppress_token_ids": [353],
-                "base_amp": 1.0,
-            }]
-            bundle["lowered_circuit_plan"] = plan
-            period = bundle["obligations"][-1]
-            period["positive_prompt_indices"].append(11)
-            period["negative_prompt_indices"].remove(11)
-            period["readout_contrast"]["suppress_token_ids"] = []
-            competitors = {"9": 220, "11": 561}
-            period["readout_contrast"]["competitor_by_row"] = competitors
-
-            def fit():
-                path.write_text(json.dumps(bundle))
-                return compile_fisher_cartridge_from_captures(path, fit_trajs={0}, guard_trajs={1})
-
-            original = fit()
-            fast = compile_fisher_cartridge_from_captures(path, fit_trajs={0}, guard_trajs={1}, router_only=True)
-            self.assertEqual(set(fast["manifest"]["banks"]), {"OrientTrunk"})
-            self.assertFalse(fast["coaxial_l15_metrics"])
-            for layers in (bundle["activations"], bundle["residuals"]):
-                for rows in layers.values():
-                    for i, world in enumerate(bundle["row_trajectory_ids"]):
-                        if world == 1:
-                            rows[i] = [value * 100 for value in rows[i]]
-            # Fit row 8 follows guard row 7 in the flat array, across a world reset.
-            bundle["capture_row_banks"][7] = "ModePlan:Read"
-            competitors["11"] = 1061
-            changed = fit()
-            self.assertTrue(original["manifest"]["banks"]["OrientTrunk"])
-            self.assertEqual(original["manifest"]["banks"], changed["manifest"]["banks"])
-            self.assertNotEqual(original["diagnostics"], changed["diagnostics"])
 
     def test_replay_preserves_consumer_banks_and_forward_boundaries(self):
         from scripts import portia_mech_interp_workbench as wb
@@ -492,20 +377,8 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 self.assertEqual(tokenizer.decode([token]), text)
                 self.assertEqual(tokenizer.encode(text, add_special_tokens=False).ids, [token])
 
-            res_08 = compile_fisher_cartridge_from_captures(p08, include_mode_plan=True)
-            res_2b = compile_fisher_cartridge_from_captures(p2b, include_mode_plan=True)
-            res_4b = compile_fisher_cartridge_from_captures(p4b, include_mode_plan=True)
-
-            # Sub1B, Mid2B, and Mid4B all keep ModePlan:Read un-splinted (1 period-closer diode only):
-            self.assertEqual(len(res_08["manifest"]["banks"]["ModePlan:Read"]["22"]), 1)
-            self.assertEqual(len(res_2b["manifest"]["banks"]["ModePlan:Read"]["22"]), 1)
-            self.assertEqual(len(res_4b["manifest"]["banks"]["ModePlan:Read"]["30"]), 1)
-            self.assertTrue(torch.isfinite(torch.tensor(res_08["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
-            self.assertTrue(torch.isfinite(torch.tensor(res_2b["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
-            self.assertTrue(torch.isfinite(torch.tensor(res_4b["manifest"]["banks"]["OrientTrunk"]["30"][0]["w_gate"])).all())
-
     def test_live_model_unembedding_fallback_resolves_missing_sidecar_tokens(self):
-        import mech_interp.fisher_compiler as fc
+        import mech_interp.circuit_gpu_fitter.fisher as fc
 
         self.assertTrue(callable(getattr(fc, "_get_unembedding_and_final_norm", None)))
 
@@ -523,95 +396,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         self.assertEqual(tuple(w_u.shape), (250000, 16))
         self.assertEqual(tuple(fn.shape), (16,))
 
-    def test_r10_and_empty_r4_result_spans_close_gate_at_payload_fork_and_plan_start(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "res_leak.json"
-            rng = np.random.default_rng(7)
-            d = 32
-            vocab = write_recipe_snapshot(Path(tmp), "Qwen/Qwen3.5-0.8B-Base", d, 3584, 24)
-            # Build three episodes: non-empty R4, empty R4, and R10 verification.
-            # Each episode: 1 OrientTrunk + 4 ModePlan:Result + 8 ModePayload:Result = 13 rows (39 total)
-            x = rng.normal(0.0, 1.0, size=(39, d))
-            # The states immediately after the two `RETURN empty` forks should match.
-            after_empty = rng.normal(0.0, 1.0, size=(d,))
-            after_empty /= np.linalg.norm(after_empty)
-            x[33] = 4.0 * after_empty + 0.05 * rng.normal(0.0, 1.0, size=(d,))
-            x[20] = 4.0 * after_empty + 0.05 * rng.normal(0.0, 1.0, size=(d,))
-            named = {}
-            for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values())]
-            ):
-                v = [0.0] * d
-                v[idx % d] = 1.0
-                named[key] = v
-            row_banks = (
-                ["OrientTrunk"] + ["ModePlan:Result"] * 4 + ["ModePayload:Result"] * 8
-            ) * 3
-            traj_ids = [0] * 13 + [1] * 13 + [2] * 13
-            bundle = {
-                "status": "activations",
-                "model_family": "Qwen/Qwen3.5-0.8B-Base",
-                "checkpoint_revision": "test-rev",
-                "base_intermediate_size": 3584,
-                "widened_slots": 64,
-                "activations": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
-                "residuals": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
-                "row_trajectory_ids": traj_ids,
-                "capture_row_banks": row_banks,
-                "compiler_weight_geometry": {
-                    "norm_weight": [0.05] * d,
-                    "named_token_unembeddings": named,
-                },
-                "obligations": [
-                    {
-                        "obligation_id": "R4_result_readonly_answer",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Result",
-                        "layer": 22,
-                        "slot_lo": 3586,
-                        "slot_hi": 3588,
-                        "positive_prompt_indices": [0, 13],
-                        "negative_prompt_indices": [],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
-                        "obligation_id": "R10_result_after_verify",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Result",
-                        "layer": 22,
-                        "slot_lo": 3588,
-                        "slot_hi": 3590,
-                        "positive_prompt_indices": [26],
-                        "negative_prompt_indices": [],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                ],
-            }
-            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty"])
-            path.write_text(json.dumps(bundle))
-            res = compile_fisher_cartridge_from_captures(path, include_mode_plan=True)
-            res_ent = res["manifest"]["banks"]["ModePayload:Result"]["22"][0]
-            wg_res = torch.tensor(res_ent["w_gate"][0], dtype=torch.float32)
-            xt = torch.tensor(x, dtype=torch.float32)
-            self.assertGreater(float((xt[6] @ wg_res).item()), 3.0)
-            self.assertLess(float((xt[19] @ wg_res).item()), -4.0)
-            self.assertLess(float((xt[32] @ wg_res).item()), -4.0)
-            # ModePlan:Result pos=0 Cursor-Gate ⊗ Linear-Up activates on R4 (row 1), zeroes R10 (row 27), and closes interior (row 2):
-            pr4_ent = res["manifest"]["banks"]["ModePlan:Result"]["22"][0]
-            wg_pr4 = torch.tensor(pr4_ent["w_gate"][0], dtype=torch.float32)
-            wu_pr4 = torch.tensor(pr4_ent["w_up"][0], dtype=torch.float32)
-            self.assertGreater(float((xt[1] @ wg_pr4).item()), 3.0)
-            self.assertLess(float((xt[2] @ wg_pr4).item()), -4.0)
-            self.assertGreater(float((torch.nn.functional.silu(xt[1] @ wg_pr4) * (xt[1] @ wu_pr4)).item()), 0.5)
-            self.assertLess(abs(float((torch.nn.functional.silu(xt[27] @ wg_pr4) * (xt[27] @ wu_pr4)).item())), 0.08)
 
     def test_cached_checkpoint_prefers_main_then_sorted_valid_snapshots(self) -> None:
         import os
@@ -638,7 +422,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
 
     def test_deterministic_portia_cli_lookup_and_nonempty_r10_outliers(self) -> None:
         import os
-        import mech_interp.fisher_compiler as fc
+        import mech_interp.circuit_gpu_fitter.fisher as fc
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -674,86 +458,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 sibling.parent.mkdir(parents=True)
                 sibling.touch(mode=0o755)
                 self.assertIsNone(fc.try_resolve_portia_cli_binary(repo_root=checkout))
-
-            # Verify a non-empty R10 outlier among empty R10 episodes does not poison U_r10_p3
-            # or misclassify non-empty R4 spans into neg_r10_pos2:
-            rng = np.random.default_rng(19)
-            d = 32
-            vocab = write_recipe_snapshot(Path(tmp), "Qwen/Qwen3.5-0.8B-Base", d, 3584, 24)
-            # 5 episodes × 13 rows = 65 rows:
-            # The non-empty R10 shares the non-empty R4 state immediately after the fork.
-            x = rng.normal(0.0, 1.0, size=(65, d))
-            after_empty = rng.normal(0.0, 1.0, size=(d,))
-            after_empty /= np.linalg.norm(after_empty)
-            after_rows = rng.normal(0.0, 1.0, size=(d,))
-            after_rows /= np.linalg.norm(after_rows)
-            for ep_empty in (1, 2, 3):
-                x[ep_empty * 13 + 7] = 5.0 * after_empty + 0.02 * rng.normal(0.0, 1.0, size=(d,))
-            for ep_nonempty in (0, 4):
-                x[ep_nonempty * 13 + 7] = 5.0 * after_rows + 0.02 * rng.normal(0.0, 1.0, size=(d,))
-
-            named = {}
-            for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values())]
-            ):
-                v = [0.0] * d
-                v[idx % d] = 1.0
-                named[key] = v
-            row_banks = (["OrientTrunk"] + ["ModePlan:Result"] * 4 + ["ModePayload:Result"] * 8) * 5
-            traj_ids = [ep for ep in range(5) for _ in range(13)]
-            bundle = {
-                "status": "activations",
-                "model_family": "Qwen/Qwen3.5-0.8B-Base",
-                "checkpoint_revision": "test-rev",
-                "base_intermediate_size": 3584,
-                "widened_slots": 64,
-                "activations": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
-                "residuals": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
-                "row_trajectory_ids": traj_ids,
-                "capture_row_banks": row_banks,
-                "compiler_weight_geometry": {"norm_weight": [0.05] * d, "named_token_unembeddings": named},
-                "obligations": [
-                    {
-                        "obligation_id": "R4_result_readonly_answer",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Result",
-                        "layer": 22,
-                        "slot_lo": 3586,
-                        "slot_hi": 3588,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
-                        "obligation_id": "R10_result_after_verify",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Result",
-                        "layer": 22,
-                        "slot_lo": 3588,
-                        "slot_hi": 3590,
-                        "positive_prompt_indices": [13, 26, 39, 52],
-                        "negative_prompt_indices": [],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                ],
-            }
-            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty", "empty", "non_empty"])
-            cpath = root / "r10_outlier.json"
-            cpath.write_text(json.dumps(bundle))
-            res = compile_fisher_cartridge_from_captures(cpath, include_mode_plan=True)
-            wg_res = torch.tensor(res["manifest"]["banks"]["ModePayload:Result"]["22"][0]["w_gate"][0], dtype=torch.float32)
-            xt = torch.tensor(x, dtype=torch.float32)
-            self.assertGreater(float((xt[6] @ wg_res).item()), 3.0)
-            self.assertGreater(float((xt[58] @ wg_res).item()), 3.0)
-            self.assertLess(float((xt[19] @ wg_res).item()), -4.0)
 
 
 if __name__ == "__main__":

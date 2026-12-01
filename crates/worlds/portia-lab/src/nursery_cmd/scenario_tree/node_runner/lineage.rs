@@ -143,7 +143,7 @@ impl BranchWireHistory {
         }
         if let Some(slot) = candidate_slot {
             let checked = worker.clone_kv_slot_with_role(slot, slot, None, Vec::new())?;
-            if self.matches(&checked) {
+            if self.matches(&checked, &worker.bank_resolution_policy()) {
                 return Ok(ParentKvEntry::Resident);
             }
         }
@@ -157,7 +157,7 @@ impl BranchWireHistory {
         Ok(ParentKvEntry::Replayed)
     }
 
-    pub(super) fn matches(&self, receipt: &portia_runtime::ClonedKvSlotOutcome) -> bool {
+    pub(super) fn matches(&self, receipt: &portia_runtime::ClonedKvSlotOutcome, policy: &portia_core::relay::BankResolutionPolicy) -> bool {
         receipt.existed
             && !receipt.reprefilled
             && self.token_count > 0
@@ -166,7 +166,7 @@ impl BranchWireHistory {
                 receipt
                     .prefix_sha256
                     .as_ref()
-                    .is_some_and(|actual| actual == &format!("{:x}", hash.clone().finalize()))
+                    .is_some_and(|actual| actual == &policy.bind_prefix_digest(format!("{:x}", hash.clone().finalize())))
             })
     }
 }

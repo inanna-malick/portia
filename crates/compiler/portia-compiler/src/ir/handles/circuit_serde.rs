@@ -79,7 +79,14 @@ impl<P> From<RawCircuit<P>> for Circuit<P> {
     }
 }
 
-impl<P: Serialize + PartialEq + Clone + From<portia_core::LoopSiteCoord>> Serialize for Circuit<P> {
+impl<
+        P: super::document::PlacementSymbols
+            + Serialize
+            + PartialEq
+            + Clone
+            + From<portia_core::LoopSiteCoord>,
+    > Serialize for Circuit<P>
+{
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut canonical = self.clone();
         IrDocument::new().encode_circuit(&mut canonical);
@@ -87,7 +94,11 @@ impl<P: Serialize + PartialEq + Clone + From<portia_core::LoopSiteCoord>> Serial
     }
 }
 
-impl<'de, P: Deserialize<'de> + From<portia_core::LoopSiteCoord>> Deserialize<'de> for Circuit<P> {
+impl<
+        'de,
+        P: super::document::PlacementSymbols + Deserialize<'de> + From<portia_core::LoopSiteCoord>,
+    > Deserialize<'de> for Circuit<P>
+{
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut circuit = RawCircuit::deserialize(deserializer)?.into();
         IrDocument::new().decode_circuit(&mut circuit);

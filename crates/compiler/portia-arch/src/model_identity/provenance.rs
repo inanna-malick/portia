@@ -111,6 +111,8 @@ pub struct RuntimeProvenance {
     pub cartridge_path: Option<String>,
     pub model_mismatch_override: bool,
     pub cartridge_mounted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_release: Option<Box<crate::wire::deployment::DynamicBankRelease>>,
     pub actual_model_loaded: bool,
     pub checkpoint_revision: Option<String>,
     /// SHA-256 of the loaded HF backend tokenizer's exact serialized UTF-8 bytes.

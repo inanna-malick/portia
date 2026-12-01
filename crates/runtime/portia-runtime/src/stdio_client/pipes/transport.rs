@@ -3,13 +3,13 @@ use crate::error::RuntimeError;
 
 impl WorkerTransport for SharedStdioWorkerHandle {
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.mounted_cartridge.bank_resolution_policy()
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().bank_resolution_policy()
     }
     fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
-        self.manifest_mode_grammars.get(&mode).cloned()
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).manifest_mode_grammars().get(&mode).cloned()
     }
     fn provenance(&self) -> RuntimeProvenance {
-        self.provenance.clone()
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone()
     }
 
     fn reset_session(&mut self) -> Result<()> {

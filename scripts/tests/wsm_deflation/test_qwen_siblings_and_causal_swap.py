@@ -229,6 +229,19 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             self.assertIn("prompt_end.1", sc_tensors)
             self.assertEqual(tuple(sc_tensors["prompt_end.1"].shape), (5, 32))
 
+            # The serial response returns raw hook values inline. Verify both physical
+            # lanes in every observed pair, including the prompt-end divergence.
+            self.assertEqual(sc_tensors["prompt_end_residual.1"].shape, sc_tensors["prompt_end.1"].shape)
+            pairs = [p["pre_divergence_cursor"] for p in resp_serial["pairwise_cursors"]
+                     if p["verdict"] != "identical_no_divergence"]
+            self.assertTrue(pairs)
+            measured = sc_tensors["pre_divergence_residual.1"]
+            self.assertEqual(tuple(measured.shape), (2 * len(pairs), 32))
+            for index, cursor in enumerate(pairs):
+                for offset, lane in enumerate(("lane_a_layers", "lane_b_layers")):
+                    expected = torch.tensor(cursor[lane]["1"]["residual"])
+                    torch.testing.assert_close(measured[2 * index + offset], expected, atol=2e-6, rtol=1e-5)
+
             for pw in resp_batched["pairwise_cursors"]:
                 self.assertIn(pw["verdict"], ("diverged", "strict_prefix", "identical_no_divergence"))
                 if pw["verdict"] != "identical_no_divergence":

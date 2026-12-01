@@ -28,3 +28,5 @@ the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
 
 The native lexical receiver streams every effective BF16 embedding row. It resolves a positive homogeneous reference and signed read/write projections at the real first-layer input RMSNorm. The native card parks dormant keys at the last, unqueried address, calibrates each read channel against its checkpoint gain, and checks staged operand and tokenizer identity. The stock oracle compares tied BF16 logits, FP32-cloned cache drift after 1,000 cached and chunked holds, and stock greedy token recovery.
+
+`in_weight/semantic.rs` independently checks fitted write/state/read/rail controls against BF16 post-input-RMSNorm pairs, split IDs and the observed frame, before the native heads consume the returned directions.

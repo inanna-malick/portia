@@ -1,0 +1,552 @@
+use super::*;
+use portia_compiler::discovery::gqa_bus::EpistemicAxis;
+use portia_compiler::ir::bus::EpistemicBus;
+use portia_compiler::ir::gqa::{GqaWindow, NonEmptyHeads, PointerActuation};
+use portia_compiler::ir::organ::{DeltaNetActuation, DeltaNetWindow};
+use portia_core::PrefillSegmentKind;
+use std::num::NonZeroU64;
+
+mod stance;
+pub use stance::SqlStanceRecipe;
+
+fn fold_parallel(mut parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
+    let Some(first) = parts.drain(..1).next() else {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "scale_recipe::fold_parallel",
+            reason: "cannot fold an empty parallel circuit group".to_string(),
+        });
+    };
+    Ok(parts.into_iter().fold(first, |acc, next| acc & next))
+}
+
+/// Elaborate and statically verify (`circuit.capture_plan()`) the composed
+/// `SharedEpistemicCore + ScaleTierOverlay` [`Circuit`] and its [`LoweredSqlCircuitPlan`].
+pub fn elaborate_sql_scale_circuit_plan(
+    tokenizer: &tokenizers::Tokenizer,
+    topology: &portia_compiler::ir::PlanTopologyWitness,
+    d_model: usize,
+    aux_layer: Option<usize>,
+    target_layer: usize,
+    custom_overlay: Option<ScaleTierOverlay>,
+    wire_style: portia_core::QwenTurnWireStyle,
+) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
+    let invalid = |reason: String| V2CompilerError::InvalidConfig {
+        context: "elaborate_sql_scale_circuit_plan",
+        reason,
+    };
+    let kinds = &topology.layer_attention_kinds;
+    if d_model == 0
+        || target_layer >= kinds.len()
+        || aux_layer.is_some_and(|aux| aux >= target_layer)
+    {
+        return Err(invalid(format!("invalid SQL plan geometry: width {d_model}, aux {aux_layer:?}, target {target_layer}, {} layers", kinds.len())));
+    }
+    use portia_core::LayerAttentionKind::{FullGqa, GatedDeltaNet};
+    // A caller-supplied auxiliary layer represents an observed checkpoint site. Without
+    // one, derive the earlier of the final two usable relay blocks from the actual
+    // schedule; the signed R/T experiment chooses the stance sensor and actuator.
+    let eff_aux = aux_layer.or_else(|| (0..target_layer.saturating_sub(2))
+        .rev().filter(|&layer| kinds[layer]==FullGqa).find(|&layer|kinds[layer+1..=target_layer].contains(&FullGqa)));
+    let stance = SqlStanceRecipe::from_checkpoint(topology,target_layer,eff_aux,wire_style,tokenizer)?;
+    let next =
+        |kind| eff_aux.and_then(|aux| (aux + 1..=target_layer).find(|&layer| kinds[layer] == kind));
+    let relay_layers = SqlRelayLayers {
+        next_gqa: next(FullGqa),
+        next_deltanet: next(GatedDeltaNet),
+    };
+    let gated_gqa = relay_layers.next_gqa.is_some()
+        && topology.query_layout == portia_core::QueryLayout::InterleavedOutputGate
+        && topology.passthrough_rotary_dim > 0;
+    let tokens = SqlRecipeTokens::resolve(tokenizer).map_err(|err| invalid(format!("{err:#}")))?;
+    let scale_tier = ModelScaleTier::resolve(
+        Some(topology.compatibility.canonical_model_family()),
+        d_model,
+    );
+    let overlay = custom_overlay.unwrap_or_else(|| ScaleTierOverlay::for_tier(scale_tier, &tokens));
+    let width_scale = ((d_model.max(1024) as f64) / 1024.0).sqrt();
+
+    let ribbon_bridge = shared_ribbon_bridge_plan();
+    let gqa_habit_unblend = gated_gqa.then(|| shared_gqa_habit_unblend_plan(scale_tier));
+    let deltanet_observation = relay_layers
+        .next_deltanet
+        .map(|_| shared_deltanet_observation_plan());
+    let relational_epistemic_bridge =
+        gated_gqa.then(|| shared_relational_epistemic_bridge_plan(scale_tier));
+    let mut orient_router = shared_orient_router_plan();
+    orient_router.margin_assists = overlay.margin_assists;
+    if let Some(s)=&stance {
+        if s.clipboard.is_some() {
+            orient_router.margin_assists.entry(EpistemicRuleTag::R8aWriteTargetRow).or_insert(s.motor);
+        }
+    }
+    for (m_key, beta_override) in &overlay.mode_beta_overrides {
+        orient_router
+            .mode_prior_betas
+            .insert(*m_key, *beta_override);
+    }
+    let mut shared_induction_ledges =
+        shared_abstain_induction_ledges_for_tier_and_style(scale_tier, wire_style, &tokens);
+    let payload_diodes = shared_payload_span_diode_plan(&tokens);
+    let (plan_ledges, payload_ledges): (Vec<_>, Vec<_>) = overlay
+        .step_zero_induction_ledges
+        .into_iter()
+        .partition(|ledge| matches!(ledge.bank, NonBaseCartridgeBank::ModePlan(_)));
+    shared_induction_ledges.extend(payload_ledges);
+    let turn_framing = match wire_style {
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan => {
+            TurnFramingRecipe::PreThinkWithPlan(PlanSpanRecipe {
+                step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
+                step_zero_induction_ledges: plan_ledges,
+                sentence_period_diode: shared_sentence_period_diode_plan(&tokens),
+                readonly_plan_step0_diode: overlay.enable_readonly_plan_step0_diode.then(|| {
+                    ResultArrayOpenDiodeSpec {
+                        fork_token_offset: 0,
+                        min_span_tokens: 3,
+                        promote_token_id: tokens.readonly_return.promote,
+                        suppress_token_ids: tokens.readonly_return.suppress.clone(),
+                        suppress_weight: 0.88,
+                        base_amp: 2.35,
+                    }
+                }),
+            })
+        }
+        portia_core::QwenTurnWireStyle::PostThinkDirect => TurnFramingRecipe::PostThinkDirect {},
+    };
+
+    let (circuit, causal_stage_count) = build_sql_scale_circuit(
+        scale_tier,
+        &turn_framing,
+        d_model,
+        eff_aux,
+        target_layer,
+        &orient_router.margin_assists,
+        stance.as_ref(),
+        relay_layers,
+        &ribbon_bridge,
+        gqa_habit_unblend.as_ref(),
+        deltanet_observation.as_ref(),
+        relational_epistemic_bridge.as_ref(),
+        &shared_induction_ledges,
+        &payload_diodes,
+    )?;
+
+    let recipe = SqlRecipe {
+        turn_framing,
+        scale_tier,
+        harvest_targets: scale_tier.harvest_targets(),
+        d_model,
+        width_scale,
+        aux_layer: eff_aux,
+        relay_layers: Some(relay_layers),
+        target_layer,
+        causal_stage_count,
+        circuit,
+        stance,
+        ribbon_bridge,
+        gqa_habit_unblend,
+        deltanet_observation,
+        relational_epistemic_bridge,
+        orient_router,
+        shared_induction_ledges,
+        payload_diodes,
+    };
+    let plan = LoweredSqlCircuitPlan::new(recipe, topology.clone())?;
+    starter_tokens::check_starter_texts(&plan, tokenizer)
+        .map_err(|err| invalid(format!("{err:#}")))?;
+    Ok(plan)
+}
+
+pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
+    DeltaNetObservationPlan {
+        enabled: true,
+        flush_heads: vec![0, 1, 2, 3],
+        lock_heads: vec![4, 5, 6, 7],
+    }
+}
+
+pub fn shared_relational_epistemic_bridge_plan(
+    scale_tier: ModelScaleTier,
+) -> RelationalEpistemicBridgePlan {
+    let rank_r = match scale_tier {
+        ModelScaleTier::Sub1B => 3,
+        ModelScaleTier::Mid2B | ModelScaleTier::Mid4B | ModelScaleTier::Large9BPlus => 4,
+    };
+    RelationalEpistemicBridgePlan {
+        enabled: true,
+        rank_r,
+        copy_head_count: 3,
+        full_select_span_from_pos0: true,
+        suppress_think_verification_weight: 0.5,
+    }
+}
+
+pub(super) fn shared_abstain_induction_ledges_for_tier_and_style(
+    scale_tier: ModelScaleTier,
+    wire_style: portia_core::QwenTurnWireStyle,
+    tokens: &SqlRecipeTokens,
+) -> Vec<StepZeroInductionLedgeSpec> {
+    let base_amp = match scale_tier {
+        ModelScaleTier::Sub1B => 2.85,
+        ModelScaleTier::Mid2B => 1.65,
+        ModelScaleTier::Mid4B => 0.85,
+        ModelScaleTier::Large9BPlus => 0.65,
+    };
+    let preceding_bank = if wire_style.is_post_think() {
+        CartridgeBank::OrientTrunk
+    } else {
+        CartridgeBank::ModePlan(Mode::Abstain)
+    };
+    vec![StepZeroInductionLedgeSpec {
+        name: "payload_abstain_refusal_step0".to_string(),
+        bank: NonBaseCartridgeBank::ModePayload(Mode::Abstain),
+        preceding_bank,
+        promote_token_id: tokens.payload_abstain.promote,
+        suppress_token_ids: tokens.payload_abstain.suppress.clone(),
+        suppress_weight: 0.88,
+        base_amp,
+    }]
+}
+
+pub fn shared_payload_span_diode_plan(tokens: &SqlRecipeTokens) -> PayloadSpanDiodePlan {
+    PayloadSpanDiodePlan {
+        include_closers: true,
+        close_token_id: tokens.newlines[0],
+        write_openers: tokens.write_openers.to_vec(),
+        base_payload_beta: 1.45,
+        result_array_open_diode: Some(ResultArrayOpenDiodeSpec {
+            fork_token_offset: tokens.result_fork_offset,
+            min_span_tokens: 6,
+            promote_token_id: tokens.result_rows.promote,
+            suppress_token_ids: tokens.result_rows.suppress.clone(),
+            suppress_weight: 0.88,
+            base_amp: 2.25,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_sql_scale_circuit(
+    scale_tier: ModelScaleTier,
+    turn_framing: &TurnFramingRecipe,
+    d_model: usize,
+    eff_aux: Option<usize>,
+    target_layer: usize,
+    margin_assists: &BTreeMap<EpistemicRuleTag,MarginAssistPlan>,
+    stance: Option<&SqlStanceRecipe>,
+    relay_layers: SqlRelayLayers,
+    ribbon_bridge: &DarkRibbonBridgePlan,
+    gqa_habit_unblend: Option<&GqaHabitGateUnblendPlan>,
+    deltanet_observation: Option<&DeltaNetObservationPlan>,
+    relational_epistemic_bridge: Option<&RelationalEpistemicBridgePlan>,
+    shared_induction_ledges: &[StepZeroInductionLedgeSpec],
+    payload_diodes: &PayloadSpanDiodePlan,
+) -> Result<(Circuit, usize), V2CompilerError> {
+    if d_model == 0 {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "build_sql_scale_circuit",
+            reason: "d_model must be > 0".to_string(),
+        });
+    }
+    let theta_orient = ChordalAngleRad::try_new(SQL_ORIENT_MICROTURN_RAD)?;
+    let theta_ribbon = theta_orient;
+    let theta_diode = theta_orient;
+    if let Some(s)=stance{s.validate(turn_framing.plan().is_none(),target_layer)?;}
+
+    let next_local_id = std::cell::Cell::new(1_u64);
+    let mint_det_locus = || -> Locus {
+        let cur = next_local_id.get();
+        let id = NonZeroU64::new(cur).expect("non-zero local locus id");
+        next_local_id.set(cur + 1);
+        Locus::deterministic_wire(id)
+    };
+    let mk_leaf = |org: Organ, name: String| -> Circuit {
+        let loc = mint_det_locus();
+        Circuit::Wire(Box::new(
+            WireLeaf::new(TriggerHandle::Locus(loc), org).with_name(name),
+        ))
+    };
+
+    // Optional shared `EpistemicBus` (`aux_layer -> penultimate_gqa`) bridging `Prefill:ToolObs`
+    // schema `Provenance` and `OrientTrunk` `<think>` `Verification` into `ModePayload:Read`:
+    let sql_epistemic_bus = if let (Some(src_idx), Some(bridge)) =
+        (eff_aux, relational_epistemic_bridge.filter(|b| b.enabled))
+    {
+        let src_l = LayerIndex::new(src_idx);
+        let penult_gqa = relay_layers.gqa()?;
+        let gqa_win = GqaWindow::new(src_l, penult_gqa)?;
+        let copy_heads = NonEmptyHeads::try_new(0..bridge.copy_head_count.max(1))?;
+        Some((
+            EpistemicBus::deterministic_bus(
+                NonZeroU64::new(1).expect("non-zero bus id"),
+                gqa_win,
+                copy_heads,
+            ),
+            bridge.suppress_think_verification_weight,
+        ))
+    } else {
+        None
+    };
+
+    // 1. Build `OrientTrunk` (`aux_layer >> target_layer` when coaxial dark ribbon is active):
+    let dst_l = LayerIndex::new(target_layer);
+    let mut orient_l22_leaves = Vec::new();
+    for (i, rule) in EpistemicRuleTag::ALL.iter().enumerate() {
+        if let Some(&assist) = margin_assists.get(rule) {
+            let band=assist.band;
+            if band.topology.loop_layers!=0 || band.steps().end()>&target_layer || eff_aux.is_some_and(|l| *band.steps().start()<=l) {
+                return Err(V2CompilerError::InvalidConfig{context:"SQL margin assist",reason:format!("{rule}: physical band must follow the auxiliary reader and end by the mode pivot")});
+            }
+            let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
+            let handoff = portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
+                assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),mint_det_locus(),rule.as_str())?;
+            orient_l22_leaves.push(handoff);
+        } else {
+            let org=Organ::ResidualRotation{layer:dst_l,target_dir:Vec::new(),angle:theta_orient};
+            orient_l22_leaves.push(mk_leaf(org,rule.to_string()));
+        }
+    }
+    let orient_l22 = fold_parallel(orient_l22_leaves)?.scoped("shared_orient_router");
+
+    let mut toolobs_leaves: Vec<Circuit> = Vec::new();
+    let decision_reader=stance.filter(|_|margin_assists.contains_key(&EpistemicRuleTag::R8aWriteTargetRow)).map(SqlStanceRecipe::decision_reader);
+    let orient_branch = if let Some(src_idx) = eff_aux {
+        let src_l = LayerIndex::new(src_idx);
+        let mut ribbon_leaves: Vec<Circuit> = ribbon_bridge
+            .wires
+            .iter()
+            .map(|wire| {
+                let org = Organ::ResidualRotation {
+                    layer: src_l,
+                    target_dir: Vec::new(),
+                    angle: theta_ribbon,
+                };
+                mk_leaf(org, format!("ribbon_{}", wire.rule))
+            })
+            .collect();
+        if let Some(unblend) = gqa_habit_unblend.filter(|u| u.enabled) {
+            let eyelid_org = Organ::SubmergedPointer {
+                window: GqaWindow::new(src_l, relay_layers.gqa()?)?,
+                actuation: PointerActuation::FocusHeadGates {
+                    boost_symbolic_copy_heads: Vec::new(),
+                    squelch_broad_semantic_heads: NonEmptyHeads::try_new(
+                        0..unblend.max_habit_heads.max(1),
+                    )?,
+                },
+                angle: theta_ribbon,
+            };
+            ribbon_leaves.push(mk_leaf(eyelid_org, "gqa_habit_eyelid_unblend".to_string()));
+        }
+        if let Some((ref bus, _)) = sql_epistemic_bus {
+            ribbon_leaves.push(
+                bus.stamp(EpistemicAxis::Verification, mint_det_locus(), theta_ribbon)
+                    .named("stamp_think_verification"),
+            );
+            toolobs_leaves.push(
+                bus.stamp(EpistemicAxis::Provenance, mint_det_locus(), theta_ribbon)
+                    .named("stamp_toolobs_schema_provenance"),
+            );
+        }
+        if let Some(dn) = deltanet_observation.filter(|d| d.enabled) {
+            let dn_org = Organ::DeltaNetControl {
+                window: DeltaNetWindow::new(src_l, relay_layers.deltanet()?)?,
+                actuation: DeltaNetActuation::DecayScrub {
+                    flush_heads: dn.flush_heads.clone(),
+                    lock_heads: dn.lock_heads.clone(),
+                },
+                angle: theta_ribbon,
+            };
+            toolobs_leaves.push(mk_leaf(dn_org, "toolobs_deltanet_decay_scrub".to_string()));
+        }
+        let l15_ribbon = fold_parallel(ribbon_leaves)?.scoped("shared_dark_ribbon");
+        let readers=match decision_reader {Some(r)=>l15_ribbon & r,None=>l15_ribbon};
+        (readers >> orient_l22).mounted_on(HostSpan::orient_trunk())
+    } else {
+        match decision_reader {Some(r)=>r >> orient_l22,None=>orient_l22}.mounted_on(HostSpan::orient_trunk())
+    };
+
+    // 2. Build `Prefill:ToolObs` + `ModePlan:*`:
+    let mut top_branches = vec![orient_branch];
+    if let Some(st)=stance{
+        if let Some(thinking)=st.thinking()?{top_branches.push(thinking);}
+        if let Some(memory)=st.memory(){top_branches.push(memory);}
+    }
+    if !toolobs_leaves.is_empty() {
+        top_branches.push(
+            fold_parallel(toolobs_leaves)?
+                .scoped("toolobs_epistemic_and_deltanet")
+                .mounted_on(HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)),
+        );
+    }
+    for ledge in shared_induction_ledges {
+        if !matches!(ledge.bank, NonBaseCartridgeBank::ModePayload(_))
+            || turn_framing.plan().is_none()
+                && matches!(ledge.preceding_bank, CartridgeBank::ModePlan(_))
+        {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "shared SQL ledge",
+                reason: format!(
+                    "{} has an invalid payload bank or omitted preceding bank {:?}",
+                    ledge.name, ledge.preceding_bank
+                ),
+            });
+        }
+    }
+    if let Some(plan) = turn_framing.plan() {
+        if plan
+            .step_zero_obligation_diodes
+            .iter()
+            .any(|spec| !matches!(spec.bank, NonBaseCartridgeBank::ModePlan(_)))
+            || plan
+                .step_zero_induction_ledges
+                .iter()
+                .any(|spec| !matches!(spec.bank, NonBaseCartridgeBank::ModePlan(_)))
+        {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "SQL Plan span recipe",
+                reason: "expected a ModePlan bank for each Plan diode and ledge".into(),
+            });
+        }
+        for mode in Mode::ALL {
+            let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
+            let mut plan_leaves = Vec::new();
+            for ob_diode in &plan.step_zero_obligation_diodes {
+                if ob_diode.bank == target_plan_bank {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: Vec::new(),
+                        angle: theta_diode,
+                    };
+                    plan_leaves.push(
+                        mk_leaf(org, ob_diode.obligation_id.clone())
+                            .scoped("tier_overlay_prosthetic"),
+                    );
+                }
+            }
+            for ledge in &plan.step_zero_induction_ledges {
+                if ledge.bank == target_plan_bank {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: Vec::new(),
+                        angle: theta_diode,
+                    };
+                    plan_leaves.push(
+                        mk_leaf(org, ledge.name.clone()).scoped("tier_overlay_induction_ledge"),
+                    );
+                }
+            }
+            if mode == Mode::Result {
+                if let Some(ref plan_r4) = plan.readonly_plan_step0_diode {
+                    let org = Organ::ResidualRotation {
+                        layer: dst_l,
+                        target_dir: Vec::new(),
+                        angle: theta_diode,
+                    };
+                    plan_leaves.push(
+                        mk_leaf(
+                            org,
+                            format!("plan_result_readonly_step0_{}", plan_r4.promote_token_id),
+                        )
+                        .scoped("shared_r4_plan_diode"),
+                    );
+                }
+            }
+            let close_org = Organ::ResidualRotation {
+                layer: dst_l,
+                target_dir: Vec::new(),
+                angle: theta_diode,
+            };
+            plan_leaves.push(
+                mk_leaf(
+                    close_org,
+                    format!(
+                        "plan_{}_close_0_{}",
+                        mode.as_str().to_lowercase(),
+                        plan.sentence_period_diode.promote_token_id
+                    ),
+                )
+                .scoped("shared_period_diode"),
+            );
+            top_branches.push(fold_parallel(plan_leaves)?.mounted_on(HostSpan::mode_plan(mode)));
+        }
+    }
+
+    // 3. Build `ModePayload:*` (`Shared` span closers, `Result` array commitment, `Abstain` refusal, & `Write` openers):
+    for mode in Mode::ALL {
+        let target_pay_bank = NonBaseCartridgeBank::ModePayload(mode);
+        let mut pay_leaves = Vec::new();
+        for ledge in shared_induction_ledges {
+            if ledge.bank == target_pay_bank {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: Vec::new(),
+                    angle: theta_diode,
+                };
+                pay_leaves
+                    .push(mk_leaf(org, ledge.name.clone()).scoped("shared_or_tier_payload_ledge"));
+            }
+        }
+        if mode == Mode::Write {
+            for opener in &payload_diodes.write_openers {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: Vec::new(),
+                    angle: theta_diode,
+                };
+                pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{}", opener)));
+            }
+        }
+        if mode == Mode::Result {
+            if let Some(ref res_diode) = payload_diodes.result_array_open_diode {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: Vec::new(),
+                    angle: theta_diode,
+                };
+                pay_leaves.push(mk_leaf(
+                    org,
+                    format!("payload_result_array_open_{}", res_diode.promote_token_id),
+                ));
+            }
+        }
+        if mode != Mode::Result && payload_diodes.include_closers {
+            let org = Organ::ResidualRotation {
+                layer: dst_l,
+                target_dir: Vec::new(),
+                angle: theta_diode,
+            };
+            pay_leaves.push(mk_leaf(
+                org,
+                format!(
+                    "payload_{}_close_0_{}",
+                    mode.as_str().to_lowercase(),
+                    payload_diodes.close_token_id
+                ),
+            ));
+        }
+        if !pay_leaves.is_empty() {
+            let pay_l22 = fold_parallel(pay_leaves)?;
+            let pay_branch = if mode == Mode::Read {
+                if let Some((ref bus, verif_w)) = sql_epistemic_bus {
+                    let read_bus_leaf = bus
+                        .try_read(
+                            EpistemicAxis::Provenance - verif_w * EpistemicAxis::Verification,
+                            mint_det_locus(),
+                            theta_ribbon,
+                        )?
+                        .named("read_full_select_schema_epistemic_bus");
+                    read_bus_leaf >> pay_l22
+                } else {
+                    pay_l22
+                }
+            } else {
+                pay_l22
+            };
+            top_branches.push(pay_branch.mounted_on(HostSpan::mode_payload(mode)));
+        }
+    }
+
+    let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));
+    // Statically prove causal `aux_layer < target_layer` staging and neural register allocation!
+    let cap_plan = circuit.capture_plan()?;
+    Ok((circuit, cap_plan.causal_depth))
+}

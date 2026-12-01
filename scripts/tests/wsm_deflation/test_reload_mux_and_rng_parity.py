@@ -20,7 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from mech_interp.fisher_compiler import fit_sibling_pair_g_pair_whitener  # noqa: E402
+from mech_interp.circuit_gpu_fitter.fisher import fit_sibling_pair_g_pair_whitener  # noqa: E402
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
 from qwen_worker.siblings import _count_recursive_hooks, derive_lane_seed  # noqa: E402
@@ -977,7 +977,7 @@ class TestReloadMuxAndRngParity(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(pos_1).all().item()))
             self.assertTrue(bool(torch.isfinite(neg_1).all().item()))
 
-            # Verify direct consumer compatibility with `fisher_compiler.py:393`:
+            # Verify the numerical fitter consumes the same G_pair covariance:
             g_pair, n_pairs = fit_sibling_pair_g_pair_whitener(sc_tensors, layer=1, d=d_model)
             self.assertIsNotNone(g_pair)
             assert g_pair is not None

@@ -331,6 +331,13 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         if let Some(sc) = &self.softcapped_swiglu {
             sc.verify()?;
         }
+        let grammar_only = self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty())
+            && self.compilation.as_ref().is_some_and(|r| r.mode == super::fitting::CompilationMode::ReleaseSealed
+                && r.stages.len() == 1 && matches!(r.stages.values().next(), Some(super::fitting::FitDisposition::GrammarOnly { .. })))
+            && self.widened_slots == 0 && self.permanent_static.is_empty() && self.bisimulation_receipt.is_none();
+        if self.bank_release.as_ref().is_some_and(|r| r.routing.steered_banks.is_empty()) && !grammar_only {
+            return Err(V2CompilerError::WireIntegrity("a passthrough-only release requires the explicit grammar-only publication".into()));
+        }
         let requires_no_widened_mlp = (!self.vocab_patches.is_empty()
             || !self.native_slot_replacements.is_empty()
             || !self.pin_intents.is_empty())
@@ -338,7 +345,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             && self.permanent_static.is_empty();
         if self.base_intermediate_size == 0
             || self.widened_slots > MAX_WIDENED_SLOTS
-            || (self.widened_slots == 0 && !requires_no_widened_mlp)
+            || (self.widened_slots == 0 && !requires_no_widened_mlp && !grammar_only)
         {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on manifests without widened MLP slots) and base_intermediate_size ({}) must be > 0",
@@ -513,6 +520,10 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         for spec in &self.pin_intents {
             if inferred_d.is_none(){inferred_d=spec.physical_width();}
             spec.validate(inferred_d.unwrap_or_default())?;
+            if let super::RailInitPolicy::FittedSemantic(fit)= &spec.rail_init {
+                let receipt=self.compilation.as_ref().ok_or_else(|| V2CompilerError::WireIntegrity("semantic clipboard requires a signed fitter transaction".into()))?;
+                fit.validate_receipt(receipt)?;
+            }
         }
         let mut seen_vocab_ids = BTreeSet::new();
         for vp in &self.vocab_patches {
@@ -524,6 +535,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         let receipt_requires_slots =
             self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
         if (require_slots || receipt_requires_slots)
+            && !grammar_only
             && total_slot_entries == 0
             && self.native_slot_replacements.is_empty()
             && self.pin_intents.is_empty()

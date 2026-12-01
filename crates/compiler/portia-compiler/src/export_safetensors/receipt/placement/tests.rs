@@ -1,255 +1,164 @@
 use super::*;
+use crate::wire::{
+    placement::{OrganRole, StageBand, StagePlacement},
+    WireCartridgeManifestJson,
+};
+use portia_core::{LayerIndex, LoopSiteCoord, RecurrentLoopTopology, VisitStepIndex};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-fn put(dir: &Path, name: &str, value: &Value) -> String {
+fn write(dir: &Path, name: &str, value: &Value) -> String {
     let bytes = serde_json::to_vec(value).unwrap();
     fs::write(dir.join(name), &bytes).unwrap();
     digest(&bytes)
 }
-
 struct Fixture {
     dir: TempDir,
     manifest: WireCartridgeManifestJson,
     source: RuntimeProvenance,
-    candidate: String,
-    tokens: BTreeMap<Mode, u32>,
+    evidence: Value,
 }
-
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = digest(b"test config");
-        let tok = digest(b"test tokenizer");
-        let orig = digest(b"fit and retro");
+        let d = dir.path();
         let key = CheckpointCompatibilityKey::new(
-            "qwen3.5-0.8b-base",
-            &cfg,
-            &tok,
+            "qwen3.5-4b",
+            &digest(b"checkpoint"),
+            &digest(b"tokenizer"),
             portia_core::ComputeDtype::Bfloat16,
             None,
         )
         .unwrap();
-        let rev = "1234567890abcdef1234567890abcdef12345678";
-        let candidate = digest(b"tested writer");
+        let revision = "local-fixture";
+        let candidate = digest(b"inspected installed writer");
         let source = RuntimeProvenance {
             compatibility_key: Some(Box::new(key.clone())),
-            checkpoint_revision: Some(rev.into()),
+            checkpoint_revision: Some(revision.into()),
             cartridge_sha256: Some(candidate.clone()),
             ..Default::default()
         };
-        let mut manifest = WireCartridgeManifestJson {
-            compilation: None,
-            placement_study: Some(PlacementIntervention::StaticWriter),
+        let mut m = WireCartridgeManifestJson {
             checkpoint_compatibility: Some(key.clone()),
             header: Some(portia_core::WireCartridgeHeader {
-                model_family: "qwen3.5-0.8b-base".into(),
-                checkpoint_revision: Some(rev.into()),
+                model_family: "qwen3.5-4b".into(),
+                checkpoint_revision: Some(revision.into()),
                 capture_sha256: None,
             }),
             ..Default::default()
         };
-        for layer in [0, 1] {
-            let slot = serde_json::from_value(
-                json!({"slot_lo":4,"slot_hi":5,"w_up":[[1.]],"w_gate":[[1.]],"w_down":[[1.]]}),
-            )
-            .unwrap();
-            manifest
-                .permanent_static
-                .insert(LayerIndex::new(layer), vec![slot]);
-        }
-        let tokens: BTreeMap<_, _> = Mode::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| (m, i as u32 + 1))
-            .collect();
-        let d = dir.path();
-        let primary = put(
+        let topo = RecurrentLoopTopology::feed_forward(2);
+        let site = LoopSiteCoord::from(LayerIndex::new(1));
+        let role = OrganRole::Readability;
+        let requested = StagePlacement::ProfileGuided {
+            role,
+            constraint: StageBand::new(topo, VisitStepIndex::new(1), VisitStepIndex::new(1))
+                .unwrap(),
+        };
+        let fit: Vec<_> = (0..12).map(|i| format!("quant.fit.{i}")).collect();
+        let guard: Vec<_> = (0..13).map(|i| format!("quant.guard.{i}")).collect();
+        let worlds = json!({"fit":fit,"guard":guard});
+        let corpus = digest(b"quantitative worlds");
+        let target = json!({"kind":"habit","habit":"isolate_distractors"});
+        let rule = "scene/outlier";
+        let stage = "raw.locus.24";
+        let reg = write(
             d,
             "registration.json",
-            &json!({"schema":"portia.sql.compiled_sensor_writer.v1","source_worlds_sha256":orig,
-            "checkpoint_revision":rev,"reader_layer":0,"candidate_writer_layers":[1,2],"confirmation_worlds":12}),
+            &json!({"schema":"portia.placement.registration.v2","checkpoint_compatibility":key,"checkpoint_revision":revision,
+            "worlds_sha256":corpus,"hook":"resid_post","stages":{rule:{"fit_stage_key":stage,"role":role,"targets":[target],"min_mean_signed_gain":0.15,"max_background_drift":0.1}}}),
         );
-        let transfer = put(
+        let alloc = digest(b"allocated site");
+        let observations: BTreeMap<_, _> = fit
+            .iter()
+            .chain(&guard)
+            .map(|w| {
+                (
+                    w,
+                    json!({"positive_projection":2.,"negative_projection":0.}),
+                )
+            })
+            .collect();
+        let profile = json!({"measurements":{"source":{"checkpoint_revision":revision,"hook":"resid_post","registration_sha256":reg,"worlds_sha256":corpus,"fit_worlds":fit,"guard_worlds":guard},"topology":topo,
+            "observations":[{"probe":{"rule":rule,"site":site,"role":role,"allocation_sha256":alloc,"predecessor_groups":[]},"upstream_executable_sha256":null,"measurement":{"kind":"readability","readout_sha256":digest(b"reader"),"worlds":observations}}]},
+            "leaves":[{"rule":rule,"chosen":site,"requested":requested}],"feasible":[{"allocation_sha256":alloc,"sites":[site],"probes":[0]}],"selected":0,"total_score":2.,"guard_score":2.});
+        m.placement_profile = Some(serde_json::from_value(profile).unwrap());
+        write(
             d,
-            "mode_transfer_registration.json",
-            &json!({"schema":"portia.sql.compiled_writer.mode_transfer.v1","primary_registration_sha256":primary}),
+            "tokenizer.json",
+            &json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"},"added_tokens":[]}),
         );
-        let ids = |label: &str| (0..12).map(|i| format!("{label}-{i}")).collect::<Vec<_>>();
-        let controls =
-            json!({"reader":digest(b"reader"),"writer":digest(b"actuator"),"sham":digest(b"sham")});
-        let archive = |name: &str| {
-            json!({"worlds_sha256":if name.starts_with("fresh"){digest(name.as_bytes())}else{orig.clone()},
-            "generator_revision":rev,"captures":{"capture":digest(name.as_bytes())},"effective_tokenizer_sha256":digest(b"tokenizer"),
-            "operator_custody_sha256":digest(b"custody"),"checkpoint_compatibility":key})
-        };
-        let fit_wires:BTreeMap<_,_>=ids("fit").into_iter().map(|id|(id.clone(),json!({"open":digest(id.as_bytes()),"closed":digest(id.as_bytes()),"background":digest(id.as_bytes())}))).collect();
-        let sel = put(
-            d,
-            "selection.json",
-            &json!({"registration_sha256":primary,"transfer_registration_sha256":transfer,"original_worlds_sha256":orig,
-            "checkpoint_revision":rev,"compatibility":key,"hook":"post_attention_layernorm","scope":"permanent_static","closed_target":"ABSTAIN","open_target":"WRITE",
-            "mode_first_token_ids":tokens,"reader_layer":0,"chosen_layer":1,"curve":{"1":0.5,"2":0.25},"fit_world_ids":ids("fit"),"fit_wire_sha256":fit_wires,"fit_archive":archive("original"),
-            "artifacts":{"full":{"sha256":candidate},"reader":{"sha256":controls["reader"]},"sham":{"sha256":controls["sham"]},"writer":{"sha256":controls["writer"]}}}),
-        );
-        let mut cohorts = json!({});
-        for name in ["fit", "retro", "fresh", "fresh_count"] {
-            let worlds = ids(if name == "fresh_count" { "fresh" } else { name });
-            let cases:Vec<_>=worlds.iter().map(|id|json!({"world_id":id,
-                "arms":{"closed":{"initial":"READ","final":"ABSTAIN","gain":1.,"sham":0.01},"open":{"initial":"READ","final":"WRITE","gain":1.,"sham":0.01}},
-                "background_drift":0.02,"background_unchanged":true,"reader_only_net":0.1,"writer_only_net":0.1})).collect();
-            let decisions: Vec<_> = worlds
-                .iter()
-                .map(|id| {
-                    json!({"world_id":id,"arms":{
-                "closed":{"target":"ABSTAIN","legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"ABSTAIN"}},
-                "open":{"target":"WRITE","legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"WRITE"}},
-                "background":{"target":null,"legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"READ"}}}})
-                })
-                .collect();
-            let count_rows:BTreeMap<_,_>=worlds.iter().map(|id|(id,json!({"byte":{"position":3,"length":12,"closed":48,"open":49},"token":{"position":1,"length":8,"closed":12,"open":13}}))).collect();
-            cohorts[name] = json!(put(
-                d,
-                &format!("{name}_confirmation.json"),
-                &json!({
-                "worlds_sha256":if name.starts_with("fresh"){digest(name.as_bytes())}else{orig.clone()},
-                "matched_count_wires":count_rows,"fit_world_ids":ids("fit"),"fit_wire_sha256":fit_wires,"native_archive":archive(if name.starts_with("fresh"){name}else{"original"}),"cases":cases,"operational":{"cases":decisions},
-                "physical_identity":{"manifest_sha256":candidate,"checkpoint_revision":rev,"checkpoint_config_sha256":cfg,"transfer_registration_sha256":transfer,"control_manifests":controls}})
-            ));
-        }
-        put(
-            d,
-            "result.json",
-            &json!({"registration_sha256":primary,"matched_count_registration_sha256":transfer,"selection_sha256":sel,
-            "cohorts":cohorts,"confirmed_physical_writer":true}),
-        );
+        write(d, "config.json", &json!({"intermediate_size":4}));
+        let data =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![1], &[0]).unwrap();
+        let tensors = safetensors::tensor::serialize([("weight", data)], None).unwrap();
+        fs::write(d.join("model.safetensors"), tensors).unwrap();
+        let substrate = portia_arch::wire::deployment::InstalledSubstrate::read(d).unwrap();
+        let plan = digest(b"plan");
+        let request = digest(b"request");
+        m.compilation=Some(serde_json::from_value(json!({"mode":"release_sealed","plan_sha256":plan,"capture_sha256":digest(b"capture"),"request_sha256":request,
+            "response_sha256":digest(b"response"),"coefficients_sha256":digest(b"arrays"),"executable_sha256":m.physical_executable_sha256().unwrap(),"required_packs":["math"],"packs":{"math":worlds},"stages":{stage:{"status":"fitted","worlds":worlds}}})).unwrap());
+        let rows:BTreeMap<_,_>=guard.iter().map(|id|(id,json!({"background":{"cursor_sha256":digest(format!("{id}.background").as_bytes()),"stock":0.1,"installed":0.1,"stock_outcome":"pass","installed_outcome":"pass"},
+            "trials":[{"cursor_sha256":digest(id.as_bytes()),"target":target,"stock_margin":0.,"installed_margin":2.,"ablated_margin":0.,"sham_margin":0.,"grade":{"kind":"habit","scorer_sha256":digest(b"typed grader"),"stock_pass":false,"installed_pass":true}}]}))).collect();
+        let evidence = json!({"schema":"portia.placement.confirmation.v2","candidate_sha256":candidate,"registration_sha256":reg,"checkpoint_revision":revision,
+            "checkpoint_compatibility":key,"installed_substrate_sha256":substrate.sha256,"plan_sha256":plan,"request_sha256":request,"allocation_sha256":alloc,"mount":{"kind":"static_export","banks":[]},"sham_manifest_sha256":digest(b"sham"),"ablated_manifest_sha256":digest(b"ablated"),"stages":{rule:rows}});
         Self {
             dir,
-            manifest,
+            manifest: m,
             source,
-            candidate,
-            tokens,
+            evidence,
         }
     }
-    fn verify(&self) -> Result<PlacementCustody> {
-        verify_physical_writer(
-            &self.dir.path().join("result.json"),
-            &digest(&fs::read(self.dir.path().join("result.json"))?),
-            &self.candidate,
+    fn check(&self) -> Result<PlacementCustody> {
+        let expected = write(self.dir.path(), "confirmation.json", &self.evidence);
+        verify_placement(
+            &self.dir.path().join("confirmation.json"),
+            &expected,
             &self.manifest,
+            self.dir.path(),
             &self.source,
-            &self.tokens,
-        )
-    }
-    fn change(&self, file: &str, update: impl FnOnce(&mut Value), commit: bool) {
-        let d = self.dir.path();
-        let mut doc: Value = serde_json::from_slice(&fs::read(d.join(file)).unwrap()).unwrap();
-        update(&mut doc);
-        let sha = put(d, file, &doc);
-        if commit {
-            let mut result: Value =
-                serde_json::from_slice(&fs::read(d.join("result.json")).unwrap()).unwrap();
-            result["cohorts"][file.strip_suffix("_confirmation.json").unwrap()] = json!(sha);
-            put(d, "result.json", &result);
-        }
-    }
-}
-
-#[test]
-fn diagnostic_capsule_and_independent_static_approval_are_distinct() {
-    let fixture = Fixture::new();
-    let mut vocab = serde_json::Map::from_iter([("[UNK]".into(), json!(0))]);
-    for (&mode, &id) in &fixture.tokens {
-        vocab.insert(format!(" {}", mode.as_str()), json!(id));
-    }
-    put(
-        fixture.dir.path(),
-        "tokenizer.json",
-        &json!({"version":"1.0","model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"},"added_tokens":[]}),
-    );
-    let check = |use_| {
-        checked_placement_custody(
-            &fixture.manifest,
-            fixture.dir.path(),
-            &fixture.source,
-            &[],
-            &ExportSafetensorsOptions {
-                placement_evidence: use_,
-                ..Default::default()
+            PlacementMount::StaticExport {
+                banks: BTreeSet::new(),
             },
         )
-    };
-    assert!(check(PlacementExportUse::RequireEvidence).is_err());
-    let result = fixture.dir.path().join("result.json");
-    let expected_sha256 = digest(&fs::read(&result).unwrap());
-    assert!(matches!(
-        check(PlacementExportUse::Verify {
-            result: result.clone(),
-            expected_sha256
-        }),
-        Ok(Some(PlacementCustody::VerifiedStaticWriter {
-            fresh_worlds: 12,
-            ..
-        }))
-    ));
-    assert!(check(PlacementExportUse::Verify {
-        result,
-        expected_sha256: digest(b"different operator result")
-    })
-    .is_err());
-    assert!(matches!(
-        check(PlacementExportUse::Diagnostic).unwrap(),
-        Some(PlacementCustody::Diagnostic { .. })
-    ));
-    assert!(matches!(
-        fixture.verify().unwrap(),
-        PlacementCustody::VerifiedStaticWriter {
-            fresh_worlds: 12,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn guards_are_recomputed_and_bound_to_the_observed_intervention() {
-    for (field, change) in [
-        ("cases", 0),
-        ("cases", 1),
-        ("cases", 2),
-        ("operational", 0),
-        ("physical_identity", 0),
-    ] {
-        let f = Fixture::new();
-        f.change(
-            "fresh_count_confirmation.json",
-            |doc| match (field, change) {
-                ("cases", 0) => doc[field][0]["arms"]["open"]["gain"] = json!(-20.),
-                ("cases", 1) => doc[field][0]["writer_only_net"] = json!(30.),
-                ("cases", 2) => doc[field][0]["world_id"] = json!("retro-1"),
-                ("operational", _) => {
-                    doc[field]["cases"][0]["arms"]["open"]["votes"] =
-                        json!({"stock":"WRITE","full":"READ"})
-                }
-                _ => doc[field]["control_manifests"]["sham"] = json!(digest(b"wrong sham")),
-            },
-            true,
-        );
-        assert!(f.verify().is_err(), "{field} {change}");
     }
-    let f = Fixture::new();
-    f.change(
-        "fresh_confirmation.json",
-        |d| d["claimed_pass"] = json!(true),
-        false,
-    );
-    assert!(f
-        .verify()
-        .unwrap_err()
-        .to_string()
-        .contains("digest mismatch"));
+}
+#[test]
+fn independent_habit_guards_follow_the_registered_checkpoint_and_physical_intervention() {
     let mut f = Fixture::new();
-    f.tokens.insert(Mode::Write, 90);
-    assert!(f.verify().is_err());
-    fs::remove_file(f.dir.path().join("selection.json")).unwrap();
-    assert!(f.verify().is_err());
+    assert!(matches!(
+        f.check().unwrap(),
+        PlacementCustody::VerifiedPlacement {
+            fit_worlds: 12,
+            guard_worlds: 13,
+            ..
+        }
+    ));
+    let original = f.evidence.clone();
+    for mutation in 0..7 {
+        f.evidence = original.clone();
+        match mutation {
+            0 => {
+                f.evidence["mount"] = json!({"kind":"dynamic_banks","banks":["OrientTrunk"],"replay_sha256":digest(b"replay")})
+            }
+            1 => f.evidence["candidate_sha256"] = json!(digest(b"other cartridge")),
+            2 => f.evidence["allocation_sha256"] = json!(digest(b"another solve")),
+            3 => {
+                f.evidence["stages"]["scene/outlier"]["quant.guard.1"]["trials"][0]["grade"]
+                    ["scorer_sha256"] = json!("invalid")
+            }
+            4 => {
+                f.evidence["stages"]["scene/outlier"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("quant.guard.1");
+            }
+            5 => f.evidence["request_sha256"] = json!(digest(b"different physical fit")),
+            _ => {
+                f.evidence["stages"]["scene/outlier"]["quant.guard.1"]["background"]
+                    ["installed_outcome"] = json!("failed")
+            }
+        }
+        assert!(f.check().is_err(), "mutation {mutation}");
+    }
 }

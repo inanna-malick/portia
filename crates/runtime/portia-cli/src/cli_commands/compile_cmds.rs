@@ -1,5 +1,8 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
+mod placement;
+mod fit;
+
 use crate::compile::{
     compile_cartridge_for_target, compile_model_source, plan_for_model, TargetReadoutPolicy,
 };
@@ -92,6 +95,10 @@ pub struct CartridgeFingerprintSummary {
     pub permanent_static_coordinates: Vec<String>,
     pub vocab_patches_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_custody: Option<portia_compiler::export_safetensors::receipt::PlacementCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_release_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
 }
 
@@ -117,6 +124,8 @@ pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
 
 #[derive(Debug, clap::Args)]
 pub struct CompileArgs {
+    #[command(flatten)]
+    pub fitting: fit::FitArgs,
     /// Capture JSON. Omit only with both --emit-circuit-plan and --model.
     #[arg(long, required_unless_present = "model")]
     pub input_json: Option<PathBuf>,
@@ -135,6 +144,9 @@ pub struct CompileArgs {
     /// Write the lowered SQL circuit plan instead of compiling a cartridge.
     #[arg(long)]
     pub emit_circuit_plan: bool,
+    /// Enumerate physical probe sites and causal predecessor allocations before fitting.
+    #[arg(long, requires="input_json", conflicts_with_all=["emit_circuit_plan","emit_fit_request","fit_response"])]
+    pub emit_placement_request: bool,
     /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
     #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
     pub refresh_sql_recipe: bool,
@@ -218,6 +230,10 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     }
     let input_json = input
         .context("--input-json is required unless --emit-circuit-plan and --model are supplied")?;
+    if args.emit_placement_request { return placement::emit(input_json,out_json); }
+    if let Some(mode)=args.fitting.compilation_mode {
+        return fit::compile(input_json,out_json,&args.fitting,mode);
+    }
     if portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)? {
         let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
             input_json,
@@ -441,6 +457,21 @@ pub fn run_fingerprint(
     model_family: Option<&str>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<FingerprintReceipt> {
+    fingerprint_with_evidence(model, cartridge, dtype, model_family, allow_cartridge_model_mismatch, None)
+}
+
+fn fingerprint_with_evidence(
+    model: Option<&Path>,
+    cartridge: Option<&Path>,
+    dtype: &str,
+    model_family: Option<&str>,
+    allow_cartridge_model_mismatch: bool,
+    proof: Option<(&Path, &str)>,
+) -> Result<FingerprintReceipt> {
+    if proof.is_some() {
+        anyhow::ensure!(model.is_some_and(Path::is_dir) && cartridge.is_some_and(Path::is_file) && !allow_cartridge_model_mismatch,
+            "dynamic placement evidence requires an installed local checkpoint and explicit candidate");
+    }
     let compute_dtype = parse_fingerprint_dtype(dtype)?;
     let model_looks_like_cartridge = model.is_some_and(|p| {
         p.is_file()
@@ -476,9 +507,20 @@ pub fn run_fingerprint(
             }
             (None, None) => inspect_manifest_directly(manifest, allow_cartridge_model_mismatch)?,
         };
+        let placement_custody = if let Some((proof_path, sha)) = proof {
+            use portia_compiler::export_safetensors::receipt::verify_dynamic_placement;
+            let local = explicit_model.context("dynamic placement requires a local checkpoint")?;
+            Some(match &inspected {
+                InspectedCartridge::Layer { provenance, manifest } => verify_dynamic_placement(proof_path, sha, manifest, local, provenance)?,
+                InspectedCartridge::Site { provenance, manifest } => verify_dynamic_placement(proof_path, sha, manifest, local, provenance)?,
+                InspectedCartridge::UnpatchedBase { .. } => bail!("placement proof requires an installed candidate"),
+            })
+        } else { None };
         let summary = match inspected {
             InspectedCartridge::UnpatchedBase { provenance } => CartridgeFingerprintSummary {
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
+                placement_custody,
+                bank_release_sha256: None,
                 checkpoint_compatibility: provenance.compatibility_key.as_deref().cloned(),
                 provenance,
                 base_intermediate_size: 0,
@@ -501,6 +543,8 @@ pub fn run_fingerprint(
                     manifest.permanent_static.keys().copied().collect();
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
+                    placement_custody,
+                    bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
@@ -527,6 +571,8 @@ pub fn run_fingerprint(
                     manifest.permanent_static.keys().copied().collect();
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
+                    placement_custody,
+                    bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
@@ -558,13 +604,15 @@ pub fn fingerprint_subcommand(
     model_family: Option<&str>,
     allow_cartridge_model_mismatch: bool,
     topology: bool,
+    proof: Option<(&Path, &str)>,
 ) -> Result<()> {
-    let receipt = run_fingerprint(
+    let receipt = fingerprint_with_evidence(
         model,
         cartridge,
         dtype,
         model_family,
         allow_cartridge_model_mismatch,
+        proof,
     )?;
     if topology {
         let FingerprintReceipt::Snapshot(key) = receipt else {

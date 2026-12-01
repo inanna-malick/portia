@@ -17,6 +17,8 @@ pub(super) struct BoundaryRows {
     pub receipts: Vec<QuantitativeBoundaryReceipt>,
     pub passes: Vec<Vec<f64>>,
     pub failures: Vec<Vec<f64>>,
+    pub pass_residuals: Vec<Vec<f64>>,
+    pub fail_residuals: Vec<Vec<f64>>,
 }
 
 impl BoundaryRows {
@@ -27,7 +29,9 @@ impl BoundaryRows {
         let distinct = if exact_bf16_zero { rows_bf16_separable(on, off) } else { rows_l2_distinct(on, off) };
         if distinct {
             let mode = HarvestSupervisionMode::from_boundary(edge);
-            groups.entry(mode).or_default().push(on.clone(), off.clone(),
+            groups.entry(mode).or_default().push(
+                GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone() },
+                GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone() },
                 &edge.fail.seed.root, HarvestFitWitness::Quantitative { boundary_row: i });
         }
     }
@@ -182,8 +186,8 @@ impl HarvestCapture<'_> {
             let twin = source.mine(seed, |candidate| {
                 let (world, prompt) = candidate.instantiate()?;
                 let (evidence, state) =
-                    self.quantitative_probe(worker, candidate, &world, &prompt.user_prompt, false)?;
-                let activation = state.pre_mlp;
+                    self.quantitative_probe(worker, candidate, &world, &prompt.user_prompt, true)?;
+                let activation = GateActivation::captured(&state).context("quantitative probe omitted the paired residual")?;
                 Ok::<_, anyhow::Error>(match evidence {
                     BoundaryGrade::Pass(e) => BoundaryGrade::Pass((e, activation)),
                     BoundaryGrade::Fail(e) => {
@@ -196,9 +200,11 @@ impl HarvestCapture<'_> {
             }, |(fail, _), (pass, _)| fail.prompt_token_ids != pass.prompt_token_ids)?;
             if let Some(twin) = twin {
                 let (pass, activation) = twin.pass.evidence;
-                boundaries.passes.push(activation);
+                boundaries.passes.push(activation.pre_mlp);
+                boundaries.pass_residuals.push(activation.residual);
                 let (fail, activation) = twin.fail.evidence;
-                boundaries.failures.push(activation);
+                boundaries.failures.push(activation.pre_mlp);
+                boundaries.fail_residuals.push(activation.residual);
                 boundaries.receipts.push(MinimalBoundaryTwin {
                     pass: BoundaryEndpoint {
                         seed: twin.pass.seed,
@@ -445,10 +451,10 @@ for line in sys.stdin:
         // One stochastic split must not consume the independent greedy label.
         let stochastic = HarvestSupervisionMode::StochasticRescue;
         let mut groups = BTreeMap::<_, GateRows>::new();
-        groups.entry(stochastic).or_default().push(vec![-4.0], vec![2.0], &pair.root_id,
+        groups.entry(stochastic).or_default().push(GateActivation {pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id,
             HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
         measurements.add_gate_rows(&mut groups, false);
-        let (circuit, obligations) = supervision::declare_subcones(&groups, 1, 1, false, false).unwrap();
+        let (circuit, obligations) = supervision::declare_subcones(&groups, supervision::HarvestHosts {inspect:1, sequence:None}, 1, false, false).unwrap();
         let stages = circuit.capture_plan().unwrap().stages;
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].triggers.len(), 2);
@@ -456,6 +462,25 @@ for line in sys.stdin:
         for (name, expected) in [("isolate_distractors", -1.0), ("stochastic_rescue", 1.0)] {
             assert_eq!(obligations.iter().find(|o| o.obligation_id == name).unwrap().target_readout_vector, [expected]);
         }
+        // The same measured root produces genuine per-family candidate leaves. Later
+        // steps have physical predecessor groups and no borrowed first-step fit rows.
+        for count in 2..=4 {
+            let hosts = supervision::HarvestHosts::new(WsmWorldSource::Quantitative, 8, 1, Some(count)).unwrap();
+            let (declared, observed) = supervision::declare_subcones(&groups, hosts, 1, false, false).unwrap();
+            let topo = hosts.sequence.unwrap().0.topology;
+            let req = declared.placement_measurement_requests(topo, 2 * groups.len(), None).unwrap();
+            assert_eq!(req.feasible.len(), 1);
+            assert_eq!(req.probes.len(), usize::from(count) * groups.len());
+            for p in req.probes {
+                let measured = observed.iter().any(|o| o.obligation_id == p.rule);
+                assert_eq!(p.site.layer.get() == 1, measured);
+                assert_eq!(p.predecessor_groups.is_empty(), measured);
+                assert_eq!(p.role, portia_compiler::ir::OrganRole::ActuatorTransmission);
+                assert_eq!(supervision::fit_evidence(&groups).stages.contains_key(&p.rule), measured);
+            }
+            assert!(observed.iter().all(|o| o.write_scale == 4f64.to_radians()));
+        }
+        assert!(supervision::HarvestHosts::new(WsmWorldSource::Quantitative, 3, 2, Some(2)).is_err());
         let greedy = groups.remove(&HarvestSupervisionMode::IsolateDistractor).unwrap();
         assert_eq!(greedy.on, measurements.failures);
         assert_eq!(greedy.off, measurements.passes);

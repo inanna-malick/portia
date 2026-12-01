@@ -94,6 +94,7 @@ pub(crate) fn extract_leaf_generator(
             target_dir,
             angle,
         } => {
+            let target_dir = registry.target_direction(name, host_layer, target_dir, cap.on_cursor_pre_mlp.hidden_dim())?;
             let (safe_dir, q_anti_opt) =
                 if let Some(ds_block) = geom.downstream_mlps.get(&(host_layer.get() + 1)) {
                     let (u_safe, q_anti, _) = discover_and_project_anti_echo(
@@ -106,7 +107,7 @@ pub(crate) fn extract_leaf_generator(
                     )?;
                     (u_safe, Some(q_anti))
                 } else {
-                    (target_dir.clone(), None)
+                    (target_dir.to_vec(), None)
                 };
             let unit_dir = normalize_unit_vec(&safe_dir).ok_or_else(|| {
                 V2CompilerError::DegenerateProjectedTarget {

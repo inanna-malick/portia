@@ -70,7 +70,7 @@ pub fn compute_resolved_spans_prefix_sha256(
             remaining -= 1;
         }
     }
-    hex::encode(hasher.finalize())
+    bank_resolution.bind_prefix_digest(hex::encode(hasher.finalize()))
 }
 
 /// Compute the canonical 64-char lowercase hex SHA-256 over the first `prefix_unchanged_tokens`
