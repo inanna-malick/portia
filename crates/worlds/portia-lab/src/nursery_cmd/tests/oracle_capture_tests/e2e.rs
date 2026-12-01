@@ -187,8 +187,8 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     assert!(history_span_count > prefixes.len() * 2);
     assert_eq!(next_row, receipt.total_captured_states);
     assert!(receipt.rule_support.values().all(|r| r.worlds > 0 && r.trajectories >= r.worlds));
-    assert!(raw_cap["empty_result_pos2_indices"].is_array());
-    assert!(raw_cap["nonempty_result_pos2_indices"].is_array());
+    assert!(raw_cap["empty_result_fork_rows"].is_array());
+    assert!(raw_cap["nonempty_result_fork_rows"].is_array());
     assert!(raw_cap["lowered_circuit_plan"].get("circuit").is_none());
     assert!(
         serde_json::to_string(&raw_cap["lowered_circuit_plan"])

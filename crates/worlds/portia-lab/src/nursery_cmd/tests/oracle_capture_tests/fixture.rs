@@ -267,8 +267,11 @@ fn write_worker_command(
 ) -> String {
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
-    let header_pieces: BTreeMap<_, _> = Mode::ALL.into_iter()
-        .flat_map(|mode| portia_runtime::canonical_mode_header_tokens_with_pieces(mode, None)).collect();
+    let header_pieces = BTreeMap::from([
+        (5140, " PRO"), (11261, "BE"), (18104, " READ"), (5574, " AS"), (42, "K"),
+        (37272, " WRITE"), (27604, " RESULT"), (13732, " AB"), (784, "ST"),
+        (6836, "AIN"), (60, "]"),
+    ]);
     std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer, artifact)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("python3 {:?} {:?}", py_path, map_path)
@@ -332,6 +335,13 @@ def fixture_payload(mode, target):
             result.append((by_bytes[raw], chunk, state, top))
     return result
 
+for word in (" Abst", " I", " The", " Proceed", " Set", " Update", " Confirm", "The", "SELECT",
+             " Return", " Verify", " Ins", " Check", "\n\n", " \n", "RETURN", " rows", " empty"):
+    raw = word.encode()
+    if raw not in by_bytes:
+        tid = next(available)
+        pieces[tid] = raw
+        by_bytes[raw] = tid
 for mode, payload in payloads:
     fixture_payload(mode, payload)
 for mode, close in zip(MODES, ("sql", "sql", "to_user", "sql", "result", "to_user")):
@@ -342,13 +352,16 @@ if len(sys.argv) == 3:
     direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     chars = {byte: chr(byte) for byte in direct}
     chars.update({byte: chr(256 + index) for index, byte in enumerate(b for b in range(256) if b not in direct)})
-    vocab = {"".join(chars[b] for b in raw): tid for tid, raw in pieces.items()}
+    vocab = {(raw.decode() if len(raw) > 1 else chars[raw[0]]): tid for tid, raw in pieces.items()}
     vocab.update({f"fixture-unused-{i}": i for i in range(38000) if i not in pieces and i != 4})
     vocab["<eos>"] = 4
     with open(sys.argv[2], "w", encoding="utf-8") as f:
         json.dump(dict(version="1.0", decoder=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
                        pre_tokenizer=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
-                       added_tokens=[dict(id=4, content="<eos>", single_word=False, lstrip=False, rstrip=False,
+                       added_tokens=[dict(id=tid, content=raw.decode(), single_word=False, lstrip=False, rstrip=False,
+                                          normalized=False, special=False) for tid, raw in pieces.items()
+                                     if len(raw) > 1]
+                                     + [dict(id=4, content="<eos>", single_word=False, lstrip=False, rstrip=False,
                                           normalized=False, special=True)], model=dict(type="BPE", vocab=vocab, merges=[])), f)
     sys.exit(0)
 
@@ -389,6 +402,7 @@ kv_slots = {"default": b""}
 active_slot = "default"
 cur_mode, cur_write_dim, router_bg_step, plan_step = "READ", 76, 0, 0
 lit_queue, cur_next_idx, cur_next_top = [], 60, [200]
+forced_body = None
 
 def norm_slot(raw):
     s = "" if raw is None else str(raw).strip()
@@ -406,7 +420,7 @@ for raw_line in sys.stdin:
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
             f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
-                "provenance": {"effective_tokenizer_sha256": exported_sha}}
+                "provenance": {"effective_tokenizer_sha256": exported_sha, "dtype": "float32"}}
         print(json.dumps(resp), flush=True)
         continue
     if op == "effective_tokenizer_chunk":
@@ -477,12 +491,15 @@ for raw_line in sys.stdin:
                 plan_step = 0
                 captured[lk], top_ids = payload_layer_state(65), [200]
             elif txt.startswith("</think>\n<"):
+                forced_body = b""
                 mode_idx = MODES.index(cur_mode)
                 if cur_mode == "WRITE":
                     captured[lk] = payload_layer_state(cur_write_dim)
                     top_ids = [200, 220, 221, 222]
                 else:
                     captured[lk], top_ids = payload_layer_state(35 + mode_idx), [200]
+        if captured:
+            captured = {str(layer): captured[str(cap_layers[0])] for layer in cap_layers}
         resp = {"status": "prefilled", "token_ids": tids, "captured_layers": captured, "top_token_ids": top_ids}
     elif op == "sample_token":
         phase = req.get("phase")
@@ -524,13 +541,27 @@ for raw_line in sys.stdin:
         kv_slots[active_slot] += token_bytes(tid)
         captured, top_ids = {}, []
         if pen == "RouterPen":
-            cur_mode = FIRST_TIDS.get(tid, cur_mode)
+            if kv_slots[active_slot].endswith(b"]"):
+                cur_mode = kv_slots[active_slot].rsplit(b"[MODE:", 1)[1][:-1].strip().decode()
+                assert cur_mode in MODES
             if cap_layers:
                 bg_dim = min(61 + router_bg_step, 64)
                 router_bg_step += 1
                 captured[str(cap_layers[0])] = {"pre_mlp": unit_vec(bg_dim, 6.0), "residual": unit_vec(bg_dim, 6.0)}
         elif pen == "PayloadPen" and cap_layers:
+            if forced_body is not None:
+                piece = token_bytes(tid)
+                forced_body += piece
+                cur_next_idx, cur_next_top = 28 + MODES.index(cur_mode), [200]
+                if cur_mode == "READ" and forced_body == b"SELECT":
+                    cur_next_idx, cur_next_top = 68, [219, 218]
+                elif cur_mode == "WRITE" and len(forced_body) == 6:
+                    cur_next_idx = 69
+                if forced_body.endswith((b"</sql>", b"</to_user>", b"</result>")):
+                    forced_body = None
             captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
+        if captured:
+            captured = {str(layer): captured[str(cap_layers[0])] for layer in cap_layers}
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
         resp = {"status": "unknown_op", "op": "" if op is None else str(op)}
