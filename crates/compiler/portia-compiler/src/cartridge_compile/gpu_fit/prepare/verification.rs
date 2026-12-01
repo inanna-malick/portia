@@ -115,4 +115,47 @@ mod tests {
             .contains("conflicting world"));
         assert_eq!(rows.activations[&layer].len(), 4);
     }
+    #[test]
+    fn leaf_roles_can_differ_but_registered_physical_histories_must_agree() {
+        use portia_core::CartridgeBank;
+        let layer = LayerIndex::new(0);
+        let positive = EvidenceRow {
+            row: 0,
+            world_id: "world".into(),
+            pack: "pack".into(),
+            fold: EvidenceFold::Guard,
+            role: EvidenceRole::Positive,
+        };
+        let negative = EvidenceRow {
+            role: EvidenceRole::Negative,
+            ..positive.clone()
+        };
+        let history: CaptureHistory = serde_json::from_value(serde_json::json!({
+            "world_id": "world", "pack": "pack", "fold": "guard", "role": "positive",
+            "spans": [{"requested_bank": CartridgeBank::ThinkingStance, "bank": CartridgeBank::Base, "token_ids": [4]}],
+        })).unwrap();
+        let opposing = CaptureHistory {
+            role: EvidenceRole::Negative,
+            ..history.clone()
+        };
+        let mut different_phase = opposing.clone();
+        different_phase.spans[0].requested_bank = CartridgeBank::Base;
+        let mut different_weights = opposing.clone();
+        different_weights.spans[0].bank = CartridgeBank::ThinkingStance;
+        let mut different_tokens = opposing.clone();
+        different_tokens.spans[0].token_ids = vec![5];
+        let mut rows = VerificationRows::default();
+        let mut visit =
+            |source, history| rows.insert(layer, &[2.], &[1.], Some((source, Some(history))));
+        assert_eq!(
+            visit(&positive, &history).unwrap(),
+            visit(&negative, &opposing).unwrap()
+        );
+        for wrong in [&different_phase, &different_weights, &different_tokens] {
+            assert!(visit(&negative, wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting physical history"));
+        }
+    }
 }

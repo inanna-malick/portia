@@ -500,7 +500,9 @@ fn typed_static_writers_flip_both_completed_modes_on_reloaded_hf() -> anyhow::Re
     // cursors have no sibling positive at the same source addresses, so composition on
     // those cursors must remain quiet. It genuinely fails when the other writer fires.
     let mut disjoint: serde_json::Value = serde_json::from_slice(&std::fs::read(&input)?)?;
-    let write = disjoint["fit_evidence"]["stages"]["toward_write"].as_array_mut().unwrap();
+    let write = disjoint["fit_evidence"]["stages"]["toward_write"]
+        .as_array_mut()
+        .unwrap();
     for row in write {
         row["row"] = json!(row["row"].as_u64().unwrap() + 2);
         row["world_id"] = json!("independent-opposed-cursors");
@@ -509,7 +511,13 @@ fn typed_static_writers_flip_both_completed_modes_on_reloaded_hf() -> anyhow::Re
     let rejected_path = dir.join("disjoint.json");
     let rejected = compile(&input, &rejected_path, "wind-tunnel-rapid", &[]);
     let err = String::from_utf8_lossy(&rejected.stderr);
-    ensure!(!rejected.status.success() && err.contains("forward bf16 SwiGLU bisimulation failed"), "{err}");
-    ensure!(!rejected_path.exists(), "published a writer without its co-mounted positive support");
+    ensure!(
+        !rejected.status.success() && err.contains("forward bf16 SwiGLU bisimulation failed"),
+        "{err}"
+    );
+    ensure!(
+        !rejected_path.exists(),
+        "published a writer without its co-mounted positive support"
+    );
     Ok(())
 }
