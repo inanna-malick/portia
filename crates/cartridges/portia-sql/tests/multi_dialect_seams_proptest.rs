@@ -126,7 +126,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
 
     assert_eq!(
         driver.write_ledger().pending_write_verifications,
-        vec![TableName::from("routers")]
+        ["flap_audit", "flap_events", "routers"].map(TableName::from).to_vec()
     );
     let cand = driver.execute_turn(
         Mode::Read,
@@ -138,11 +138,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
     assert!(driver.has_unverified_writes());
-    for (verify_tbl, purpose) in [
-        ("flap_events", ReadPurpose::Candidate),
-        ("flap_audit", ReadPurpose::Candidate),
-        ("routers", ReadPurpose::Verification),
-    ] {
+    for verify_tbl in ["flap_events", "flap_audit", "routers"] {
         let v_obs = driver.execute_turn(
             Mode::Read,
             &format!("SELECT * FROM {verify_tbl};"),
@@ -150,7 +146,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         );
         assert_eq!(
             v_obs.operation,
-            Some(ObservationOperation::SqlRead(purpose)),
+            Some(ObservationOperation::SqlRead(ReadPurpose::Verification)),
             "incorrect purpose for `{verify_tbl}`"
         );
         assert_eq!(driver.has_unverified_writes(), verify_tbl != "routers");
@@ -461,6 +457,69 @@ fn q1_column_generation_policy_enforces_dialect_invariant_lark_and_binder_rules(
                 bind_sql_for_dialect(bad_dml, dialect, Some(&schemas)).is_err(),
                 "bound_sql must reject `{bad_dml}` on {dialect:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn q1_values_only_insert_targets_coexist_with_select_sources() {
+    use portia_sql::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+    let generated = ColumnSchema::new("id", "INTEGER", ColumnConstraint::PrimaryKey)
+        .with_generation(ColumnGenerationPolicy::GeneratedAlwaysIdentity);
+    let schemas = [
+        TableSchema::new("generated_ids", vec![generated]),
+        TableSchema::new("open_table", vec![]),
+        TableSchema::new(
+            "manual_ids",
+            vec![
+                ColumnSchema::new("id", "INTEGER", ColumnConstraint::PrimaryKey)
+                    .with_generation(ColumnGenerationPolicy::None),
+            ],
+        ),
+    ];
+    for dialect in [
+        SqlDialectKind::Sqlite,
+        SqlDialectKind::Postgres,
+        SqlDialectKind::MySql,
+    ] {
+        for tier in [
+            ReadGrammarTier::StrictContextFree,
+            ReadGrammarTier::AnalyticalWithCteAndAliases,
+        ] {
+            let GrammarCartridgeSpec::LarkGrammar(source) =
+                specialize_portable_lark_for_schemas_with_tier(
+                    &schemas,
+                    "start: (update_stmt | insert_stmt | delete_stmt) \";\"",
+                    Mode::Write,
+                    dialect,
+                    &[],
+                    None,
+                    tier,
+                )
+            else {
+                panic!("expected Write Lark")
+            };
+            let verifier = GrammarVerifier::new(
+                synthetic_tokenizer(),
+                GrammarUnderTest::Lark(Arc::unwrap_or_clone(source)),
+            )
+            .unwrap();
+            let analytical = tier == ReadGrammarTier::AnalyticalWithCteAndAliases;
+            for (sql, valid) in [
+                ("INSERT INTO generated_ids VALUES (DEFAULT);", dialect != SqlDialectKind::Sqlite),
+                ("INSERT INTO generated_ids VALUES (1);", false),
+                ("INSERT INTO generated_ids SELECT id FROM manual_ids;", false),
+                ("INSERT INTO open_table (x, y) VALUES (1, 2), (3, 4);", true),
+                ("INSERT INTO open_table SELECT id FROM manual_ids;", analytical),
+                ("INSERT INTO manual_ids (id) VALUES (1);", true),
+                ("INSERT INTO manual_ids (id) SELECT id FROM manual_ids;", analytical),
+                ("WITH ids AS (SELECT id FROM manual_ids) INSERT INTO manual_ids (id) SELECT id FROM ids;", analytical && dialect != SqlDialectKind::MySql),
+                ("WITH ids AS (SELECT id FROM manual_ids) INSERT INTO generated_ids VALUES (DEFAULT);", analytical && dialect == SqlDialectKind::Postgres),
+            ] {
+                let trace = verifier.verify_string_greedy(sql).unwrap();
+                assert_eq!(trace.is_accepted(), valid, "{dialect:?} {tier:?} {sql}: {trace:?}");
+            }
         }
     }
 }

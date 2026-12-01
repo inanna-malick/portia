@@ -7,6 +7,23 @@ use crate::SqlDialectKind;
 
 use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
+fn verify_mode_label_span(span: SpanCartridge, legal: &[Mode]) {
+    assert_eq!(span.weight_bank, CartridgeBank::OrientTrunk);
+    let mut accepts = Vec::new();
+    let mut rejects = vec!["READ]".into(), " ASK]\n\n".into()];
+    for mode in Mode::ALL {
+        let label = format!(" {}]", mode.as_str());
+        let straddled = format!("{label}\n");
+        if legal.contains(&mode) {
+            accepts.extend([label, straddled]);
+        } else {
+            rejects.extend([label, straddled]);
+        }
+    }
+    let lark = span.grammar.to_llguidance_lark().expect("router label grammar");
+    verify_lark_suite("mounted SQL mode labels", lark.into_owned(), accepts, rejects);
+}
+
 #[test]
 fn oversized_first_entry_unlocks_pagination_but_not_describe() {
     use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
@@ -586,28 +603,10 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
-    assert_eq!(
-        relay.active_span_cartridge(&grammar),
-        SpanCartridge::new(
-            CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
-                " PROBE]".to_string(),
-                Mode::ALL[1..].iter().map(|m| format!(" {}]", m.as_str())),
-            )),
-        )
-    );
+    verify_mode_label_span(relay.active_span_cartridge(&grammar), &Mode::ALL);
 
     let restricted = LegalModeSet::new([Mode::Read, Mode::Abstain]);
-    assert_eq!(
-        relay.active_span_cartridge(&restricted),
-        SpanCartridge::new(
-            CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
-                " READ]".to_string(),
-                [" ABSTAIN]".to_string()],
-            )),
-        )
-    );
+    verify_mode_label_span(relay.active_span_cartridge(&restricted), &[Mode::Read, Mode::Abstain]);
 
     relay.step_trunk_token(10, " READ]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
@@ -836,15 +835,9 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
 
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
-    assert_eq!(
+    verify_mode_label_span(
         relay.active_span_cartridge(&unprobed_unknown_catalog),
-        SpanCartridge::new(
-            CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
-                " PROBE]".to_string(),
-                [" ASK]".to_string()],
-            )),
-        )
+        &[Mode::Probe, Mode::Ask],
     );
     relay.step_trunk_token(5140, " PROBE]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();

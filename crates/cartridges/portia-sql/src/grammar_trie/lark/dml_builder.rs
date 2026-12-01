@@ -94,6 +94,21 @@ enum TableInsertSpec {
     },
 }
 
+impl TableInsertSpec {
+    fn accepts_select(&self) -> bool {
+        match self {
+            Self::Sealed => false,
+            Self::UntypedAny => true,
+            Self::Typed { explicit_cols, positional_slots, .. } => {
+                explicit_cols.is_some()
+                    || positional_slots.as_deref().is_some_and(|slots| {
+                        !slots.contains(&PositionalSlotKind::DefaultOnly)
+                    })
+            }
+        }
+    }
+}
+
 struct CompiledTableDmlSpec {
     tbl_term_name: String,
     tbl_term_def: String,
@@ -335,7 +350,7 @@ fn emit_required_pk_insert_dfa(
     terminal_defs: &mut Vec<String>,
     i: usize,
     col_count: usize,
-    exact_cap: usize,
+    param: &str,
     col_term_name: &str,
     req_pk: &RequiredPkInsertTerms,
 ) -> bool {
@@ -345,6 +360,7 @@ fn emit_required_pk_insert_dfa(
     if let Some((_, ref def)) = req_pk.other_term {
         terminal_defs.push(def.clone());
     }
+    let exact_cap = col_count.min(MAX_EXACT_EXPLICIT_INSERT_ARITY);
     let k_bits = req_pk.pk_bit_terms.len();
     let all_mask: usize = (1usize << k_bits) - 1;
     let has_overflow = col_count > exact_cap;
@@ -377,9 +393,9 @@ fn emit_required_pk_insert_dfa(
                 continue;
             }
             let lhs = if n == 1 && mask == 0 {
-                format!("insert_open_1_t{i}::_")
+                format!("insert_open_1_t{i}{param}")
             } else {
-                format!("insert_open_m{mask}_{n}_t{i}::_")
+                format!("insert_open_m{mask}_{n}_t{i}{param}")
             };
             let mut branches = Vec::with_capacity(k_bits + 1);
 
@@ -391,16 +407,16 @@ fn emit_required_pk_insert_dfa(
                 let can_close = next_mask == all_mask;
                 let can_cont = can_advance_to(next_n, next_mask);
                 let next_nt = if n < exact_cap {
-                    format!("insert_open_m{next_mask}_{next_n}_t{i}::_")
+                    format!("insert_open_m{next_mask}_{next_n}_t{i}{param}")
                 } else {
-                    format!("insert_open_ov_m{next_mask}_t{i}::_")
+                    format!("insert_open_ov_m{next_mask}_t{i}{param}")
                 };
                 match (can_close, can_cont) {
                     (true, true) => branches.push(format!(
-                        "{pk_term} ( \")\" insert_after_cols_{n}::_ | \",\" {next_nt} )"
+                        "{pk_term} ( \")\" insert_after_cols_{n}{param} | \",\" {next_nt} )"
                     )),
                     (true, false) => {
-                        branches.push(format!("{pk_term} \")\" insert_after_cols_{n}::_"))
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_{n}{param}"))
                     }
                     (false, true) => branches.push(format!("{pk_term} \",\" {next_nt}")),
                     (false, false) => {}
@@ -420,15 +436,15 @@ fn emit_required_pk_insert_dfa(
                 let can_close = mask == all_mask;
                 let can_cont = can_advance_to(next_n, mask);
                 let next_nt = if n < exact_cap {
-                    format!("insert_open_m{mask}_{next_n}_t{i}::_")
+                    format!("insert_open_m{mask}_{next_n}_t{i}{param}")
                 } else {
-                    format!("insert_open_ov_m{mask}_t{i}::_")
+                    format!("insert_open_ov_m{mask}_t{i}{param}")
                 };
                 match (can_close, can_cont) {
                     (true, true) => branches.push(format!(
-                        "{ft} ( \")\" insert_after_cols_{n}::_ | \",\" {next_nt} )"
+                        "{ft} ( \")\" insert_after_cols_{n}{param} | \",\" {next_nt} )"
                     )),
-                    (true, false) => branches.push(format!("{ft} \")\" insert_after_cols_{n}::_")),
+                    (true, false) => branches.push(format!("{ft} \")\" insert_after_cols_{n}{param}")),
                     (false, true) => branches.push(format!("{ft} \",\" {next_nt}")),
                     (false, false) => {}
                 }
@@ -445,21 +461,21 @@ fn emit_required_pk_insert_dfa(
             if !can_advance_to(exact_cap + 1, mask) {
                 continue;
             }
-            let lhs = format!("insert_open_ov_m{mask}_t{i}::_");
+            let lhs = format!("insert_open_ov_m{mask}_t{i}{param}");
             let mut branches = Vec::with_capacity(k_bits + 1);
             for (bit, (pk_term, _)) in req_pk.pk_bit_terms.iter().enumerate() {
                 if (mask & (1 << bit)) != 0 {
                     continue;
                 }
                 let next_mask = mask | (1 << bit);
-                let next_nt = format!("insert_open_ov_m{next_mask}_t{i}::_");
+                let next_nt = format!("insert_open_ov_m{next_mask}_t{i}{param}");
                 if next_mask == all_mask {
                     if filler_term_after_set.is_some() {
                         branches.push(format!(
-                            "{pk_term} ( \")\" insert_after_cols_overflow::_ | \",\" {next_nt} )"
+                            "{pk_term} ( \")\" insert_after_cols_overflow{param} | \",\" {next_nt} )"
                         ));
                     } else {
-                        branches.push(format!("{pk_term} \")\" insert_after_cols_overflow::_"));
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_overflow{param}"));
                     }
                 } else {
                     branches.push(format!("{pk_term} \",\" {next_nt}"));
@@ -475,10 +491,10 @@ fn emit_required_pk_insert_dfa(
                     .or((!req_pk.exact_one_col_per_bit).then_some(col_term_name))
             };
             if let Some(ft) = filler_opt {
-                let self_nt = format!("insert_open_ov_m{mask}_t{i}::_");
+                let self_nt = format!("insert_open_ov_m{mask}_t{i}{param}");
                 if mask == all_mask {
                     branches.push(format!(
-                        "{ft} ( \")\" insert_after_cols_overflow::_ | \",\" {self_nt} )"
+                        "{ft} ( \")\" insert_after_cols_overflow{param} | \",\" {self_nt} )"
                     ));
                 } else {
                     branches.push(format!("{ft} \",\" {self_nt}"));
@@ -545,6 +561,16 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
         .map(|(i, _)| i)
         .collect();
 
+    // Only INSERT ... SELECT reads the bit that distinguishes a WITH-bound
+    // source from a standalone source. VALUES-only targets have no parameter.
+    let insert_arg = |i: usize, arg: &'static str| {
+        if analytical && dml_specs[i].insert_spec.accepts_select() {
+            arg
+        } else {
+            ""
+        }
+    };
+    let param = if analytical { "::_" } else { "" };
     if !updatable_indices.is_empty() {
         let rhs = updatable_indices
             .iter()
@@ -556,7 +582,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
     if !insertable_indices.is_empty() {
         let rhs = insertable_indices
             .iter()
-            .map(|i| format!("insert_t{i}::0"))
+            .map(|&i| format!("insert_t{i}{}", insert_arg(i, "::0")))
             .collect::<Vec<_>>()
             .join(" | ");
         let _ = writeln!(out, "insert_stmt\t: {rhs}");
@@ -592,7 +618,9 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             .map(|i| format!("cte_update_t{i}"))
             .collect();
         if dialect != SqlDialectKind::MySql {
-            cte_targets.extend(insertable_indices.iter().map(|i| format!("insert_t{i}::1")));
+            cte_targets.extend(
+                insertable_indices.iter().map(|&i| format!("insert_t{i}{}", insert_arg(i, "::1"))),
+            );
         }
         cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
         let _ = writeln!(
@@ -737,7 +765,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             TableInsertSpec::UntypedAny => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}::_\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES untyped_val_tuple ( \",\" \"(\" untyped_val_tuple )*{select_source} )"
+                    "insert_t{i}{param}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES untyped_val_tuple ( \",\" \"(\" untyped_val_tuple )*{select_source} )"
                 );
             }
             TableInsertSpec::Typed {
@@ -779,7 +807,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                 }
                 if let Some((col_term_name, col_term_def, col_count)) = explicit_cols {
                     terminal_defs.push(col_term_def.clone());
-                    tail_branches.push(format!("\"(\" insert_open_1_t{i}::_"));
+                    tail_branches.push(format!("\"(\" insert_open_1_t{i}{param}"));
 
                     let exact_cap = (*col_count).min(MAX_EXACT_EXPLICIT_INSERT_ARITY);
                     max_exact_arity = max_exact_arity.max(exact_cap);
@@ -790,7 +818,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                             terminal_defs,
                             i,
                             *col_count,
-                            exact_cap,
+                            param,
                             col_term_name,
                             req_pk,
                         ) {
@@ -801,7 +829,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                             let next = n + 1;
                             let _ = writeln!(
                                 out,
-                                "insert_open_{n}_t{i}::_\t: {col_term_name} ( \")\" insert_after_cols_{n}::_ | \",\" insert_open_{next}_t{i}::_ )"
+                                "insert_open_{n}_t{i}{param}\t: {col_term_name} ( \")\" insert_after_cols_{n}{param} | \",\" insert_open_{next}_t{i}{param} )"
                             );
                         }
                         if *col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
@@ -809,26 +837,28 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                             let _ = writeln!(
                                 out,
                                 concat!(
-                                    "insert_open_{cap}_t{i}::_\t: {col} ( \")\" insert_after_cols_{cap}::_ | \",\" insert_open_ov_t{i}::_ )\n",
-                                    "insert_open_ov_t{i}::_\t: {col} ( \")\" insert_open_ov_t{i}::_ | \")\" insert_after_cols_overflow::_ )"
+                                    "insert_open_{cap}_t{i}{param}\t: {col} ( \")\" insert_after_cols_{cap}{param} | \",\" insert_open_ov_t{i}{param} )\n",
+                                    "insert_open_ov_t{i}{param}\t: {col} ( \")\" insert_open_ov_t{i}{param} | \")\" insert_after_cols_overflow{param} )"
                                 ),
                                 cap = exact_cap,
+                                param = param,
                                 i = i,
                                 col = col_term_name,
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "insert_open_{exact_cap}_t{i}::_\t: {col_term_name} \")\" insert_after_cols_{exact_cap}::_"
+                                "insert_open_{exact_cap}_t{i}{param}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}{param}"
                             );
                         }
                     }
                 }
+                let param = insert_arg(i, param);
                 let _ = writeln!(
                     out,
-                    "insert_t{i}::_\t: K_INSERT K_INTO {tbl} insert_tail_t{i}::_"
+                    "insert_t{i}{param}\t: K_INSERT K_INTO {tbl} insert_tail_t{i}{param}"
                 );
-                let _ = writeln!(out, "insert_tail_t{i}::_\t: {}", tail_branches.join(" | "));
+                let _ = writeln!(out, "insert_tail_t{i}{param}\t: {}", tail_branches.join(" | "));
             }
         }
         let _ = writeln!(
@@ -851,9 +881,9 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
                 out,
                 concat!(
                     "insert_tuple_{n}\t: insert_val_chain_{n}\n",
-                    "insert_after_cols_{n}::_\t: K_VALUES insert_tuple_{n} ( \",\" \"(\" insert_tuple_{n} )*{select_source}"
+                    "insert_after_cols_{n}{param}\t: K_VALUES insert_tuple_{n} ( \",\" \"(\" insert_tuple_{n} )*{select_source}"
                 ),
-                n = n, select_source = select_source,
+                n = n, param = param, select_source = select_source,
             );
         }
     }
@@ -863,9 +893,9 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             concat!(
                 "insert_val_overflow_plus\t: insert_any_slot \",\" ( insert_val_chain_{cap} | insert_val_overflow_plus )\n",
                 "insert_tuple_overflow\t: insert_val_overflow_plus\n",
-                "insert_after_cols_overflow::_\t: K_VALUES insert_tuple_overflow ( \",\" \"(\" insert_tuple_overflow )*{select_source}"
+                "insert_after_cols_overflow{param}\t: K_VALUES insert_tuple_overflow ( \",\" \"(\" insert_tuple_overflow )*{select_source}"
             ),
-            cap = MAX_EXACT_EXPLICIT_INSERT_ARITY, select_source = select_source,
+            cap = MAX_EXACT_EXPLICIT_INSERT_ARITY, param = param, select_source = select_source,
         );
     }
 }
