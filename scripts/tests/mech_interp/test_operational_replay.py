@@ -57,7 +57,7 @@ def native_capture(post):
                 oracle_decisions=[decision], capture_row_banks=banks + ['ModePayload:Abstain'] * 2)
 
 
-def captured_forks(post):
+def captured_forks(post, *, extra_refusal=False):
     """Address both selector and refusal logits from measured token partitions."""
     import copy
     data = native_capture(post)
@@ -95,7 +95,7 @@ def captured_forks(post):
     # These are physically recorded English answers in the held-out shadow fixtures.
     abstain = data['oracle_decisions'][0]
     original = raw['spans'][abstain['tape']['payload']['span']]
-    for i, word in enumerate(('The', 'Entry')):
+    for i, word in enumerate(('The', 'Entry') if extra_refusal else ('The',)):
         span = copy.deepcopy(original)
         span['text'] = span['text'].replace('不明', word)
         span['token_ids'] = list(span['text'].encode())

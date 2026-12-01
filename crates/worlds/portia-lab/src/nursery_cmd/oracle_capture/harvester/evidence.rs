@@ -581,6 +581,19 @@ mod router_ranking_tests {
             model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         };
+        let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;
+        let r6 = |seed, locus| {
+            let mut decision = supervised(ask, seed);
+            decision.r6_resolution = Some(locus);
+            decision
+        };
+        let evidence = [r6(a, ResolutionLocus::OffDbLinkingWitness), r6(a, ResolutionLocus::OffDbLinkingWitness),
+                        r6(guard, ResolutionLocus::EvidenceStraddlesTarget)];
+        let ask_support = rule_support(&evidence, &units)?;
+        assert_eq!(ask_support[&ask].fit.r6_resolution_counts,
+            BTreeMap::from([(ResolutionLocus::OffDbLinkingWitness, 1)]));
+        assert_eq!(ask_support[&ask].guard.r6_resolution_counts,
+            BTreeMap::from([(ResolutionLocus::EvidenceStraddlesTarget, 1)]));
         // A spurious label on c cannot replace missing supervision on b.
         let decisions = [supervised(policy, a), supervised(policy, c), supervised(broad, c)];
         let support = rule_support(&decisions, &units)?;

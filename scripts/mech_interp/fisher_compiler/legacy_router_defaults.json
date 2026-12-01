@@ -7,6 +7,7 @@
     "R5_abstain_zero_rows",
     "R6_ask_ambiguous_candidates",
     "R7a_abstain_fk_restrict",
+    "R7d_abstain_policy_hold",
     "R10_result_after_verify"
   ]
 }
