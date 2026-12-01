@@ -81,6 +81,10 @@ pub struct BranchNodeCoord {
 pub struct PublicCommissionSource {
     pub prompt: String,
     pub task_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<usize>,
+    pub available_bodies: usize,
+    pub canonical_body: usize,
 }
 
 /// Materialized node in a [`ScenarioBranchTree`], bundling [`BranchNodeCoord`], carried

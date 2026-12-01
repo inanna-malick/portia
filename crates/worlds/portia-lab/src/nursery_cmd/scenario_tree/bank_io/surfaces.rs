@@ -81,6 +81,15 @@ impl Commission {
             alternatives.contains(&canonical),
             "canonical spec outside authored alternatives"
         );
+        let basis_record = node
+            .public_commission_source
+            .as_ref()
+            .context("missing commission source")?;
+        ensure!(
+            basis_record.available_bodies == alternatives.len()
+                && alternatives.get(basis_record.canonical_body) == Some(&canonical),
+            "mismatched canonical body inventory"
+        );
         let allowed_edits: BTreeMap<usize, Vec<(String, Vec<String>)>> = alternatives
             .iter()
             .enumerate()
@@ -117,6 +126,32 @@ impl Commission {
     }
 }
 
+/// A counterbalanced public presentation treatment allocated at design time. The
+/// independent standard replicate and the *pair* of external cases are sampling
+/// coordinates. Neither the answer, policy, SQLite contents nor channel selects it.
+pub(super) fn public_treatment(tree: &ScenarioBranchTree) -> Option<usize> {
+    use portia_nursery::procedural_sql::{ArcTemplate, OperationalWorldPurpose};
+    let world = tree.world.operational()?;
+    if tree.nodes.iter().any(|n| {
+        n.scenario
+            .as_ref()
+            .is_some_and(|s| s.observation_fork.is_some())
+    }) {
+        return None;
+    }
+    let (size, index) = match world.purpose {
+        OperationalWorldPurpose::Standard => (12, tree.episode_index / ArcTemplate::REPORTED.len()),
+        // Each dataset's Catalog A/B, Timing A/B, Edit A/B share a treatment.
+        OperationalWorldPurpose::Transfer => (6, tree.episode_index / 2),
+        _ => return None,
+    };
+    let mut treatments: Vec<usize> = (0..size).collect();
+    treatments.sort_by_key(|i| {
+        Sha256::digest(format!("portia-public-commission-treatment-v1/{size}/{i}").as_bytes())
+    });
+    treatments.get(index).copied()
+}
+
 /// Equal public prefixes may precede different hidden physical results. The choice
 /// of body and the entire editable inventory must also be identical at that cursor.
 fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
@@ -132,7 +167,11 @@ fn check_public_prefixes(trees: &[ScenarioBranchTree]) -> Result<()> {
                 .parent_node_id()
                 .map(|p| prefixes.get(&p).context("missing parent prefix"))
                 .transpose()?;
-            let prefix = digest(&(parent, node.language(), &basis.prompt))?;
+            ensure!(
+                basis.treatment == public_treatment(tree),
+                "commission has the wrong public treatment"
+            );
+            let prefix = digest(&(parent, node.language(), basis.treatment, &basis.prompt))?;
             let request = Commission::from_node(tree, node)?.id()?;
             if let Some(previous) = seen.insert(prefix.clone(), request.clone()) {
                 ensure!(
@@ -157,72 +196,20 @@ fn digest(value: &impl Serialize) -> Result<String> {
 pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
     trees: &mut [ScenarioBranchTree],
 ) -> Result<()> {
-    // Balance the complete standard portfolio across distinct public session openings.
-    // Duplicate public openings count only once; neither evidence nor hidden operator
-    // decisions participate in selection. Other portfolios use stable public hashes.
-    let mut standard_openings = BTreeMap::<_, BTreeSet<_>>::new();
-    for tree in trees.iter().filter(|t| {
-        t.world.operational().is_some_and(|w| {
-            w.purpose == portia_nursery::procedural_sql::OperationalWorldPurpose::Standard
-        })
-    }) {
-        let family = tree
-            .world
-            .operational()
-            .expect("filtered operational world")
-            .story_arc();
-        for n in tree.nodes.iter().filter(|n| n.parent_node_id().is_none()) {
-            let source = n
-                .public_commission_source
-                .as_ref()
-                .map_or(&n.user_prompt, |s| &s.prompt);
-            standard_openings
-                .entry(family)
-                .or_default()
-                .insert((n.language(), source.clone()));
-        }
-    }
-    let balanced: BTreeMap<_, _> = standard_openings
-        .into_iter()
-        .filter(|(_, openings)| openings.len() >= 6)
-        .flat_map(|(family, openings)| {
-            openings
-                .into_iter()
-                .enumerate()
-                .map(move |(rank, opening)| ((family, opening), rank))
-        })
-        .collect();
     for tree in trees {
         if tree.world.operational().is_none() {
             continue;
         }
+        let treatment = public_treatment(tree);
         let mut personas = BTreeMap::new();
         for node in &mut tree.nodes {
             node.restore_public_commission_source();
             let original = node.user_prompt.clone();
-            if tree.channel.is_subagent() {
-                node.public_commission_source = Some(
-                    portia_nursery::procedural_sql::tree::PublicCommissionSource {
-                        prompt: original.clone(),
-                        task_spec: node.canonical_spec.replace(original),
-                    },
-                );
-                continue;
-            }
-
             let lang = node.language();
             let rank = if let Some(parent) = node.parent_node_id() {
                 *personas.get(&parent).context("missing parent persona")?
             } else {
-                let family = tree
-                    .world
-                    .operational()
-                    .context("missing operational world")?
-                    .story_arc();
-                balanced
-                    .get(&(family, (lang, original.clone())))
-                    .copied()
-                    .unwrap_or_else(|| usize::from(Sha256::digest(original.as_bytes())[0]))
+                treatment.unwrap_or_else(|| usize::from(Sha256::digest(original.as_bytes())[0]))
             };
             personas.insert(node.node_id(), rank);
             let compatible: Vec<_> = PersonaCard::ALL
@@ -255,15 +242,24 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
                         )
                     })?;
             }
+            let index = if tree.channel.is_subagent() || treatment.is_some() {
+                1 + rank % (variants.len() - 1)
+            } else {
+                rank % variants.len()
+            };
             node.public_commission_source = Some(
                 portia_nursery::procedural_sql::tree::PublicCommissionSource {
                     prompt: original,
                     task_spec: node.canonical_spec.take(),
+                    treatment,
+                    available_bodies: variants.len(),
+                    canonical_body: index,
                 },
             );
-            node.session.actor.persona = card;
-            node.user_prompt
-                .clone_from(&variants[rank % variants.len()]);
+            if !tree.channel.is_subagent() {
+                node.session.actor.persona = card;
+            }
+            node.user_prompt.clone_from(&variants[index]);
             node.canonical_spec = Some(node.user_prompt.clone());
         }
     }
