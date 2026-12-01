@@ -1,5 +1,7 @@
 //! An exhaustive phase-bank routing contract for one installed native checkpoint.
 mod substrate;
+#[cfg(test)]
+mod tests;
 use super::manifest::{ManifestCoordKey, WireCartridgeManifest};
 use crate::error::V2CompilerError;
 use portia_core::exo::ExoChannel;
@@ -108,7 +110,10 @@ impl BankRoutingPlan {
 pub struct DynamicBankRelease {
     #[serde(flatten)]
     pub routing: BankRoutingPlan,
+    pub mode: super::fitting::CompilationMode,
+    pub compute_dtype: portia_core::ComputeDtype,
     pub installed_substrate: InstalledSubstrate,
+    pub widened_slots: usize,
     pub bank_payloads_sha256: String,
     pub replay_sha256: String,
 }
@@ -135,6 +140,9 @@ impl DynamicBankRelease {
             b"portia.dynamic_release.v1",
             &(
                 self.routing.protocol,
+                self.widened_slots,
+                self.mode,
+                self.compute_dtype,
                 &self.routing.steered_banks,
                 &self.routing.declared_base_passthrough_banks,
                 &self.installed_substrate.sha256,
@@ -143,27 +151,46 @@ impl DynamicBankRelease {
         )
     }
 
+    /// Verify the worker-reported content commitment before admitting a remote mount.
+    pub fn verify_commitment(&self) -> Result<(), V2CompilerError> {
+        self.routing.validate()?;
+        self.installed_substrate.validate()?;
+        if !portia_core::provenance::is_valid_sha256_hex(&self.bank_payloads_sha256)
+            || self.replay_digest()? != self.replay_sha256 {
+            return Err(invalid("invalid dynamic bank release replay commitment"));
+        }
+        Ok(())
+    }
+
     fn validate<K: ManifestCoordKey>(
         &self,
         cart: &WireCartridgeManifest<K>,
     ) -> Result<(), V2CompilerError> {
-        self.installed_substrate.validate()?;
+        self.verify_commitment()?;
+        let receipt = cart.compilation.as_ref().ok_or_else(|| invalid("a dynamic bank release requires its compilation receipt"))?;
+        let grammar_only = receipt.stages.len() == 1 && matches!(receipt.stages.values().next(), Some(super::fitting::FitDisposition::GrammarOnly { .. }));
+        if cart.checkpoint_compatibility.as_ref().map_or(portia_core::ComputeDtype::Bfloat16, |k| k.compute_dtype()) != self.compute_dtype
+            || receipt.mode != self.mode || (self.routing.steered_banks.is_empty() != grammar_only)
+            || (grammar_only && self.mode != super::fitting::CompilationMode::ReleaseSealed) {
+            return Err(invalid("bank routing does not implement the declared fitted or grammar-only disposition"));
+        }
         let available: BTreeSet<_> = cart.banks.keys().map(|k| k.bank()).collect();
-        self.routing.validate()?;
         if self.routing.steered_banks != available
             || cart.banks.values().any(|l| l.values().all(Vec::is_empty))
         {
             return Err(invalid("release bank payloads and declared passthrough must partition every reachable phase"));
         }
         if !cart.native_slot_replacements.is_empty()
+            || !cart.permanent_static.is_empty()
             || !cart.pin_intents.is_empty()
             || !cart.vocab_patches.is_empty()
         {
             return Err(invalid("install native, recurrent and vocabulary edits in the checkpoint before sealing a dynamic release"));
         }
         if cart.base_intermediate_size != self.installed_substrate.base_intermediate_size
+            || self.widened_slots != cart.widened_slots
             || cart.physical_executable_sha256()? != self.bank_payloads_sha256
-            || self.replay_digest()? != self.replay_sha256
+
         {
             return Err(invalid(
                 "dynamic bank release width, executable or replay digest changed",
@@ -190,7 +217,10 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
     ) -> Result<(), V2CompilerError> {
         let mut release = DynamicBankRelease {
             routing: routing.clone(),
+            compute_dtype: self.checkpoint_compatibility.as_ref().map_or(portia_core::ComputeDtype::Bfloat16, |k| k.compute_dtype()),
+            mode: self.compilation.as_ref().ok_or_else(||invalid("bind compilation receipt before bank routing"))?.mode,
             installed_substrate,
+            widened_slots: self.widened_slots,
             bank_payloads_sha256: self.physical_executable_sha256()?,
             replay_sha256: String::new(),
         };

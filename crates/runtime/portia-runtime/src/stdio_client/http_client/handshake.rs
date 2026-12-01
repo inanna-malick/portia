@@ -21,11 +21,12 @@ impl HttpInklingWorkerClient {
         };
         let resolved =
             crate::stdio_client::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
-        let (grammars, banks) =
-            crate::stdio_client::pipes::load_manifest_mode_grammars_and_banks(&resolved)?;
-        self.manifest_mode_grammars = grammars;
-        self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
-            available_banks: banks,
+        let inspected = crate::stdio_client::pipes::load_inspected_manifest(&resolved)?;
+        self.mounted_cartridge = MountedCartridgeState::from_inspected(&inspected);
+        self.manifest_mode_grammars = match inspected {
+            portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. } => Default::default(),
+            portia_arch::model_identity::InspectedCartridge::Layer { manifest, .. } => manifest.mode_grammars,
+            portia_arch::model_identity::InspectedCartridge::Site { manifest, .. } => manifest.mode_grammars,
         };
         Ok(())
     }
@@ -82,30 +83,7 @@ impl HttpInklingWorkerClient {
         }
         self.verify_measured_hello_if_present(requested_model, &provenance)?;
         provenance.requested_model = requested_model.to_string();
-        let was_shell_temp = matches!(
-            self.mounted_cartridge,
-            MountedCartridgeState::ShellWorkerAllBanks
-        );
-        if was_shell_temp {
-            if !available_banks.is_empty() {
-                self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-            } else {
-                let unpatched = provenance
-                    .cartridge_path
-                    .as_deref()
-                    .is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
-                    && provenance.cartridge_sha256.is_none()
-                    && !provenance.cartridge_mounted;
-                if unpatched {
-                    self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-                } else {
-                    self.mounted_cartridge =
-                        MountedCartridgeState::LoadedManifest { available_banks };
-                }
-            }
-        } else if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
-            self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-        }
+        self.mounted_cartridge = self.mounted_cartridge.observe(&provenance, available_banks)?;
         self.executable_ready = executable_ready;
         self.provenance = provenance;
         Ok(())
@@ -186,8 +164,10 @@ impl HttpInklingWorkerClient {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
                     self.manifest_mode_grammars.clear();
                 } else {
-                    self.mounted_cartridge =
-                        MountedCartridgeState::LoadedManifest { available_banks };
+                    if provenance.cartridge_sha256 != cartridge_blob_sha256 {
+                        return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+                    }
+                    self.mounted_cartridge = self.mounted_cartridge.observe(&provenance, available_banks)?;
                 }
                 self.executable_ready = executable_ready;
                 self.provenance = provenance;
@@ -245,7 +225,9 @@ impl HttpInklingWorkerClient {
                     .core
                     .blob_client
                     .compute_cached_file_sha256(&resolved)?;
-                if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
+                if self.provenance.cartridge_sha256.as_deref() == Some(local_sha.as_str()) {
+                    self.handshake_runtime_metadata(requested_model)?;
+                } else {
                     let uploaded_sha = self.ensure_blob_uploaded(&resolved)?;
                     debug_assert_eq!(uploaded_sha, local_sha);
                     self.reload_cartridge_bundle(requested_model, Some(local_sha.clone()))?;

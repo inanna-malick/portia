@@ -3426,6 +3426,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                     measured_hello,
                 ),
             )| RuntimeProvenance {
+                bank_release: None,
                 requested_model,
                 resolved_model_family,
                 cartridge_model_family,

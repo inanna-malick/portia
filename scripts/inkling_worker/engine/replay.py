@@ -27,7 +27,13 @@ class _SnapshotReplay:
         raw_sha = expected_prefix_sha256 if expected_prefix_sha256 is not None else req.get("expected_prefix_sha256")
         expected_sha: str | None = _pkg.validate_sha256_hex(str(raw_sha)) if raw_sha is not None else None
 
+        eff_sb = self.resolve_slot_sidecar_bank(slot, req=req, mutate_slot=False)
+        release = getattr(eff_sb, "verified_release", None)
         stored_snap = slot.snapshots.get(snapshot_id)
+        if release is not None:
+            for state in (stored_snap, slot):
+                if state is not None and state.session_token_ids and state.compiled_overlay_sha != release.replay_sha256:
+                    raise ValueError("snapshot_prefix_sha256_mismatch: bank release changed")
         snap_pairs: list[tuple[str, int]] = []
         old_pairs: list[tuple[str, int]] = []
         if stored_snap is not None:
@@ -43,7 +49,7 @@ class _SnapshotReplay:
             )
             snap_pairs = list(zip(snap_banks, stored_snap.session_token_ids))
             if expected_sha is not None:
-                actual_sha = _pkg.compute_token_pair_prefix_sha256(snap_pairs[:expected_prefix])
+                actual_sha = _pkg.compute_token_pair_prefix_sha256(snap_pairs[:expected_prefix], release)
                 if actual_sha != expected_sha:
                     raise ValueError(
                         f"snapshot_prefix_sha256_mismatch: snapshot {snapshot_id!r} prefix[0:{expected_prefix}] "
@@ -52,7 +58,7 @@ class _SnapshotReplay:
         elif was_poisoned:
             if raw_expected is not None and int(raw_expected) == 0:
                 if expected_sha is not None:
-                    empty_sha = _pkg.compute_token_pair_prefix_sha256([])
+                    empty_sha = _pkg.compute_token_pair_prefix_sha256([], release)
                     if empty_sha != expected_sha:
                         raise ValueError(
                             f"snapshot_evicted_or_prefix_diverged: snapshot {snapshot_id!r} evicted/missing and "
@@ -76,7 +82,7 @@ class _SnapshotReplay:
                     f"expected_prefix_sha256={'present' if expected_sha is not None else 'missing'})"
                 )
             expected_prefix = int(raw_expected)
-            actual_old_sha = _pkg.compute_token_pair_prefix_sha256(old_pairs[:expected_prefix])
+            actual_old_sha = _pkg.compute_token_pair_prefix_sha256(old_pairs[:expected_prefix], release)
             if actual_old_sha != expected_sha:
                 raise ValueError(
                     f"snapshot_evicted_or_prefix_diverged: snapshot {snapshot_id!r} evicted/missing and live "
