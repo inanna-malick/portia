@@ -33,6 +33,60 @@ struct Channel {
     background: Vec<f64>,
 }
 
+/// Add the calibrated sibling-midpoint covariance to the gate QP. The QP divides
+/// the stacked nuisance-row Gram matrix by row count; preserve both independent
+/// covariance coefficients when combining it with any transported nuisance rows.
+pub(crate) fn conditional_solver_config(
+    config: &crate::solvers::V2SolverConfig,
+    failed: &StateMatrix,
+    passed: &StateMatrix,
+) -> Result<crate::solvers::V2SolverConfig, V2CompilerError> {
+    if !config.gamma_within_cov.is_finite()
+        || config.gamma_within_cov <= 0.0
+        || !config.gamma_nuisance.is_finite()
+        || config.gamma_nuisance < 0.0
+    {
+        return Err(invalid(
+            "conditional headwind damping requires positive twin covariance precision",
+        ));
+    }
+    let count = failed.nrows();
+    let midpoints: Vec<_> = (0..count)
+        .map(|i| {
+            (
+                1.,
+                failed
+                    .row(i)
+                    .iter()
+                    .zip(passed.row(i))
+                    .map(|(f, p)| 0.5 * (f + p))
+                    .collect(),
+            )
+        })
+        .collect();
+    let centered = crate::discovery::sibling_cov::build_weighted_centered_rows(
+        &midpoints,
+        failed.hidden_dim(),
+        count as f64,
+        None,
+    )?;
+    let mut fitted = config.clone();
+    if !fitted.nuisance_cov_rows.is_empty() {
+        let scale = (config.gamma_nuisance / fitted.nuisance_cov_rows.len() as f64).sqrt();
+        for value in fitted.nuisance_cov_rows.iter_mut().flatten() {
+            *value *= scale;
+        }
+    }
+    let scale = config.gamma_within_cov.sqrt();
+    for i in 0..count {
+        fitted
+            .nuisance_cov_rows
+            .push(centered.row(i).iter().map(|v| scale * v).collect());
+    }
+    fitted.gamma_nuisance = fitted.nuisance_cov_rows.len() as f64;
+    Ok(fitted)
+}
+
 pub(crate) fn fit_damping(
     native: &DownstreamSwigluBlock,
     failed: &StateMatrix,

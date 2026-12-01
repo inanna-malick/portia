@@ -166,6 +166,7 @@ pub(crate) fn compile_coalesced_group(
     let mut margin_controls = None;
     let mut margin_release_l2 = 0.;
     let mut counter = None;
+    let mut brake_solver = None;
     let mut slot_lo = group.rel_slot_lo;
     let first = &all_wires[group.member_wire_indices[0]];
     match first.wire.organ() {
@@ -282,6 +283,11 @@ pub(crate) fn compile_coalesced_group(
                     });
                 }
                 neg_blocks.push(&passed.on_cursor_pre_mlp);
+                brake_solver = Some(crate::solvers::mlp::headwind::conditional_solver_config(
+                    &cap.solver_config,
+                    &cap.on_cursor_pre_mlp,
+                    &passed.on_cursor_pre_mlp,
+                )?);
                 let radius = (0..cap.pos_residuals.nrows())
                     .map(|r| l2_norm(cap.pos_residuals.row(r)))
                     .sum::<f64>()
@@ -456,7 +462,7 @@ pub(crate) fn compile_coalesced_group(
         angle,
         cap.q_preserve_gate.as_ref(),
         q_union.as_ref(),
-        &cap.solver_config,
+        brake_solver.as_ref().unwrap_or(&cap.solver_config),
     )?;
     let forb_ceiling = crate::wire::DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING
         * (d as f64 / 1024.0).sqrt().max(1.0);
