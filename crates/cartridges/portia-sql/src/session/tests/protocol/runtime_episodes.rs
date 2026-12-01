@@ -756,15 +756,16 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
 
     let read_sql = "SELECT id, balance FROM vaults WHERE id = 1;";
     let mut worker = ScriptedSqlWorker::new();
+    worker.push_turn(Mode::Probe, "list tables", "SHOW TABLES;");
     worker.push_turn(Mode::Probe, "discover vaults", "DESCRIBE vaults;");
     worker.push_turn(Mode::Read, "inspect target row", read_sql);
     worker.push_turn(Mode::Write, "try deleting held vault", "DELETE FROM vaults WHERE id = 1;");
     worker.push_turn(Mode::Probe, "inspect referencing holds", "DESCRIBE holds;");
     worker.push_turn(Mode::Write, "propose 700", "UPDATE vaults SET balance = 700 WHERE id = 1;");
     worker.push_turn(Mode::Write, "apply revised 650", "UPDATE vaults SET balance = 650 WHERE id = 1;");
-    // Identical SQL to Turn 2 `read_sql`: `allow_post_write_verification_reads()` must allow it!
+    // Identical SQL to the first `read_sql`: `allow_post_write_verification_reads()` must allow it!
     worker.push_turn(Mode::Read, "verify updated balance", read_sql);
-    worker.push_turn(Mode::Result, "report verified result", r#"{"rows":[],"summary":"updated vault 1 to 650"}"#);
+    worker.push_turn(Mode::Result, "report verified result", "RETURN rows\nSummary: Updated vault 1 to 650.");
 
     let mut machine = EpisodeMachine::new(
         "Update vault 1 balance to 650.",
@@ -822,16 +823,21 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     let snap = driver.database_snapshot().unwrap();
     assert_eq!(snap["vaults"][0].get("balance"), Some(&crate::SqlScalar::Int(650)));
 
-    let replay_spans = emit_replay_spans_for_episode(
+    let result = machine.events().last().unwrap().observation.resolved_result.as_ref().unwrap();
+    assert_eq!(serde_json::to_value(&result.rows).unwrap(), serde_json::json!([{"id": 1, "balance": 650}]));
+    let replay_spans = portia_runtime::wire::emit_replay_spans_for_episode_with_policy_and_style(
         0,
         "Update vault 1 balance to 650.",
         KvPrefillDisposition::ResetSessionKv,
         machine.events(),
         &BankResolutionPolicy::UnpatchedBaseTrunk,
+        portia_runtime::wire::FinalAskReplayPolicy::FollowObservation,
+        portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+        Some((driver.session_socket(), None)),
     )
     .unwrap();
-    // 1 initial user prompt + 8 turns * 4 assistant spans + 7 non-terminal <tool_response> spans = 40
-    assert_eq!(replay_spans.len(), 40);
+    // Cold SQL socket and user prompt, nine groups of four assistant spans, and eight tool replies.
+    assert_eq!(replay_spans.len(), 2 + 9 * 4 + 8);
     let replay_wire: String = replay_spans.iter().map(|s| s.text.as_str()).collect();
     let live_wire: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_wire, live_wire);

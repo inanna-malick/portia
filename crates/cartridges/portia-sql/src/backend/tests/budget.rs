@@ -12,7 +12,7 @@ use portia_core::{GrammarCartridgeSpec, Mode, WriteConfirmState};
 use crate::schema::ColumnConstraint;
 
 use crate::engine::{QualifiedTableRef, SqlWriteOp};
-use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;
+use crate::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;
 use crate::relational_ast::{ColumnSchema, TableSchema};
 
 use crate::backend::discovery::append_view_schemas;
@@ -236,11 +236,22 @@ fn pg_xact_deltas_mixed_case_views_and_short_secret_url_scrubber() {
     let mut both = vec![base];
     append_view_schemas(&mut both, view_rows, SqlDialectKind::Postgres);
     let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_portable_lark_grammar_for_schemas(&both, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&both, Mode::Read, SqlDialectKind::Postgres)
     else {
         panic!("expected LarkGrammar");
     };
-    assert!(lark.contains("\\\"(?:Items|items)\\\"") && lark.contains("(?:items|ITEMS)"));
+    use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+    let tokens = TokenizerHarness::synthetic_byte_bpe(&[b" FROM ".to_vec()], b"<eos>").unwrap();
+    let verifier = GrammarVerifier::new(tokens, GrammarUnderTest::Lark(lark)).unwrap();
+    for (sql, valid) in [
+        (r#"SELECT "ID" FROM "Items";"#, true),
+        (r#"SELECT "id" FROM "items";"#, true),
+        ("SELECT ID FROM ITEMS;", true),
+        (r#"SELECT "ID" FROM items;"#, false),
+        (r#"SELECT "id" FROM "Items";"#, false),
+    ] {
+        assert_eq!(verifier.verify_string_greedy(sql).unwrap().is_accepted(), valid, "{sql}");
+    }
 
     let raw_url = "postgres://postgres:a@127.0.0.1:5432/app";
     let err = anyhow!(

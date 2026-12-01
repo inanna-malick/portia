@@ -131,12 +131,22 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
     assert_eq!(app_wire, yolo_wire);
     assert_eq!(drv_confirm.database_snapshot().unwrap(), drv_yolo.database_snapshot().unwrap());
 
-    // 3. Veto executes 0 SQL statements, latches OperatorVetoed, seals Write/Ask/Result:
-    let veto_obs = drv_confirm.execute_turn(
-        Mode::Write,
-        "UPDATE accounts SET balance = 0 WHERE account_id = 102;",
-        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
+    // A second proposal to this target cannot reach the operator until its first commit is verified.
+    let next = "UPDATE accounts SET balance = 0 WHERE account_id = 102;";
+    assert!(!drv_confirm.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    let blocked = drv_confirm.execute_turn(Mode::Write, next, |_| panic!("unverified target reached confirmation"));
+    assert!(!blocked.ok && blocked.error.as_deref().is_some_and(|e| e.contains("verification")));
+    let verified = drv_confirm.execute_turn(
+        Mode::Read,
+        "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
+        |_| unreachable!(),
     );
+    assert!(verified.ok);
+    assert_eq!(verified.rows, vec![vec![serde_json::json!(101), serde_json::json!(550)]]);
+    assert!(drv_confirm.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+
+    // Veto the now-eligible proposal and retain the previous verified result.
+    let veto_obs = drv_confirm.execute_turn(Mode::Write, next, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
     assert!(veto_obs.ok);
     assert_eq!(veto_obs.rows_affected, 0);
     assert_eq!(
@@ -152,19 +162,6 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
         veto_wire.contains("WRITE 0 (REJECTED_BY_OPERATOR)"),
         "{veto_wire}"
     );
-    // Because Write #1 (`app_obs`) already committed and is awaiting `Mode::Read` verification,
-    // `Mode::Abstain` is sealed (`[Mode::Read]`), and once verified `Mode::Result` opens cleanly:
-    assert_eq!(
-        drv_confirm.legal_modes().unwrap().as_slice(),
-        &[Mode::Read]
-    );
-    assert!(drv_confirm
-        .execute_turn(
-            Mode::Read,
-            "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
-            |_| unreachable!()
-        )
-        .ok);
     assert_eq!(
         drv_confirm.legal_modes().unwrap().as_slice(),
         &[Mode::Result]
