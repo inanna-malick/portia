@@ -54,7 +54,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         if !options.native_slot_edits.is_empty() || !site_cart.native_slot_replacements.is_empty() {
             bail!("native SwiGLU slot replacements require a dense Qwen checkpoint");
         }
-        if site_cart.placement_profile.is_some() || site_cart.placement_study.is_some() || !matches!(options.placement_evidence, PlacementExportUse::RequireEvidence) {
+        if site_cart.placement_profile.as_ref().is_some_and(|p|p.uses_measured_sites()) || site_cart.placement_study.is_some() || !matches!(options.placement_evidence, PlacementExportUse::RequireEvidence) {
             bail!("physical placement evidence for this recurrent checkpoint is unavailable");
         }
         if !site_cart.pin_intents.is_empty() {

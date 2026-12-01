@@ -288,6 +288,19 @@ def _record_forward_calls(model: torch.nn.Module) -> tuple[list[list[int]], Any]
 
 
 class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
+    def test_dynamic_mount_requires_scope_matched_placement_evidence(self) -> None:
+        from worker_common.banks import require_dynamic_mountable
+
+        fixed = {"leaves": [{"requested": {"kind": "fixed"}}]}
+        require_dynamic_mountable({"placement_profile": fixed})
+        for manifest in (
+            {"placement_study": "static_writer"},
+            {"placement_profile": {"leaves": [{"requested": {"kind": "profile_guided"}}]}},
+            {"placement_profile": {**fixed, "source": {"guard_pass": True}}},
+        ):
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "static export"):
+                require_dynamic_mountable(manifest)
+
     def test_unexported_native_payload_is_rejected_by_worker_mount(self) -> None:
         from worker_common.banks import validate_mlp_bundle_tensors
 

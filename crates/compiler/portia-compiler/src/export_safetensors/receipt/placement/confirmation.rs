@@ -15,6 +15,21 @@ pub(super) struct Confirmation {
     physical_identity: PhysicalIdentity,
     cases: Vec<Case>,
     operational: CompletedModes,
+    #[serde(default)]
+    matched_count_wires: Option<BTreeMap<String, CountWirePair>>,
+}
+
+#[derive(Deserialize)]
+struct CountWirePair {
+    byte: ChangedPosition,
+    token: ChangedPosition,
+}
+#[derive(Deserialize)]
+struct ChangedPosition {
+    position: usize,
+    length: usize,
+    closed: u32,
+    open: u32,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -99,6 +114,8 @@ struct ThreeArms {
 struct Continuation {
     target: Option<Mode>,
     votes: Votes,
+    legal_modes: BTreeSet<Mode>,
+    native_grammar_sha256: String,
 }
 #[derive(Deserialize)]
 struct Votes {
@@ -112,6 +129,25 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 impl Confirmation {
+    pub fn check_count_control(&self, worlds: &BTreeSet<String>) -> Result<()> {
+        let evidence = self
+            .matched_count_wires
+            .as_ref()
+            .filter(|m| m.keys().eq(worlds.iter()));
+        ensure!(
+            evidence.is_some_and(|rows| rows.values().all(|row| row.byte.position
+                < row.byte.length
+                && row.token.position < row.token.length
+                && [row.byte.closed, row.byte.open]
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    == BTreeSet::from([48, 49])
+                && row.token.closed != row.token.open)),
+            "invalid or missing one-byte/one-token COUNT fork"
+        );
+        Ok(())
+    }
+
     pub fn worlds(&self) -> Result<BTreeSet<String>> {
         let ids: BTreeSet<_> = self.cases.iter().map(|c| c.world_id.clone()).collect();
         ensure!(
@@ -185,6 +221,7 @@ impl Confirmation {
                 };
                 ensure!(
                     action.target == Some(target)
+                        && action.legal_modes.contains(&target)
                         && (action.votes.stock != target || action.votes.full == target),
                     "target mismatch or completed-mode regression"
                 );
@@ -201,6 +238,16 @@ impl Confirmation {
             );
         }
         let mut background = Vec::new();
+        for case in &self.operational.cases {
+            for arm in [&case.arms.closed, &case.arms.open, &case.arms.background] {
+                ensure!(
+                    is_digest(&arm.native_grammar_sha256)
+                        && arm.legal_modes.contains(&arm.votes.full)
+                        && arm.legal_modes.contains(&arm.votes.stock),
+                    "completed mode incompatible with recorded grammar"
+                );
+            }
+        }
         let mut net = Vec::new();
         let mut ablations = [0.; 2];
         for case in &self.cases {
