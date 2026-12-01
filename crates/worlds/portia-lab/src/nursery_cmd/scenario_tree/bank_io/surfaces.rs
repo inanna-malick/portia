@@ -58,7 +58,14 @@ struct Commission {
 
 impl Commission {
     fn id(&self) -> Result<String> {
-        digest(&(PROTOCOL, DEFAULT_CODEX_LUNA_MODEL, self))
+        digest(&(
+            PROTOCOL,
+            DEFAULT_CODEX_LUNA_MODEL,
+            self.language,
+            self.persona,
+            &self.canonical,
+            &self.equivalent_bodies,
+        ))
     }
 
     fn from_node(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> Result<Self> {
@@ -355,14 +362,30 @@ fn batch_answers(batch: &BatchTranscript) -> Result<BTreeMap<String, String>> {
         inputs.keys().eq(outputs.keys()),
         "Luna response does not cover the complete submitted batch"
     );
+    let mut answers_by_commission = BTreeMap::new();
     for (id, commission) in inputs {
-        ensure!(commission.id()? == id, "stale Luna request digest");
+        let semantic_id = commission.id()?;
+        // Earlier authenticated requests included the revision of their editing aids
+        // in this ID. The transcript fingerprint still covers those instructions.
+        ensure!(
+            semantic_id == id || digest(&(PROTOCOL, DEFAULT_CODEX_LUNA_MODEL, &commission))? == id,
+            "stale Luna request digest"
+        );
+        ensure!(
+            answers_by_commission
+                .insert(
+                    semantic_id,
+                    outputs.remove(&id).context("missing Luna answer")?
+                )
+                .is_none(),
+            "duplicate submitted public commission"
+        );
     }
     ensure!(
         batch.request.model == DEFAULT_CODEX_LUNA_MODEL,
         "unexpected Luna model"
     );
-    Ok(outputs)
+    Ok(answers_by_commission)
 }
 
 fn cache_dir() -> Result<PathBuf> {
@@ -528,24 +551,73 @@ pub(super) fn seal_luna_bank(
         accepted: BTreeMap::new(),
     };
     let mut outputs = BTreeMap::new();
-    let mut pending = Vec::new();
-    for (id, job) in jobs {
+    // Revalidate genuine past attempts against the current verifier. A verifier bug
+    // fix can admit a previously rejected response without commissioning Luna again.
+    // An altered byte invalidates the entire transcript, even when a cache index exists.
+    let mut transcripts = Vec::new();
+    for entry in std::fs::read_dir(cache.join("batches"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            transcripts.push(path);
+        }
+    }
+    transcripts.sort_by_key(|path| {
+        (
+            path.metadata().and_then(|m| m.modified()).ok(),
+            path.clone(),
+        )
+    });
+    let mut accepted_indexes = BTreeMap::new();
+    for id in jobs.keys() {
         let path = cache.join("accepted").join(format!("{id}.json"));
         if path.try_exists()? {
-            let hash: String = serde_json::from_slice(&std::fs::read(path)?)?;
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid cached batch digest"
+            accepted_indexes.insert(
+                id.clone(),
+                serde_json::from_slice::<String>(&std::fs::read(path)?)?,
             );
-            let batch: BatchTranscript = serde_json::from_slice(&std::fs::read(
-                cache.join("batches").join(format!("{hash}.json")),
-            )?)?;
-            ensure!(digest(&batch)? == hash, "cached Luna batch digest mismatch");
-            let natural = batch_answers(&batch)?
-                .remove(&id)
-                .context("cached batch lacks expected commission")?;
-            verify_answer(&trees, &coordinates, &id, &natural)?;
-            seal.batches.insert(hash.clone(), batch);
+        }
+    }
+    let mut candidates = BTreeMap::<String, Vec<(String, String)>>::new();
+    let mut raw_batches = BTreeMap::new();
+    for path in transcripts {
+        let batch: BatchTranscript = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let hash = digest(&batch)?;
+        ensure!(
+            path.file_stem().and_then(|s| s.to_str()) == Some(&hash),
+            "cached Luna batch digest mismatch"
+        );
+        let Ok(answers) = batch_answers(&batch) else {
+            continue;
+        };
+        let mut relevant = false;
+        for (id, natural) in answers {
+            if jobs.contains_key(&id) {
+                candidates
+                    .entry(id)
+                    .or_default()
+                    .push((hash.clone(), natural));
+                relevant = true;
+            }
+        }
+        if relevant {
+            raw_batches.insert(hash, batch);
+        }
+    }
+    let mut pending = Vec::new();
+    for (id, job) in jobs {
+        let mut previous = candidates.remove(&id).unwrap_or_default();
+        previous.sort_by_key(|(hash, _)| accepted_indexes.get(&id) != Some(hash));
+        if let Some((hash, natural)) = previous
+            .into_iter()
+            .find(|(_, s)| verify_answer(&trees, &coordinates, &id, s).is_ok())
+        {
+            crate::write_json_atomic_persist(
+                &cache.join("accepted").join(format!("{id}.json")),
+                &hash,
+            )?;
+            seal.batches
+                .entry(hash.clone())
+                .or_insert_with(|| raw_batches[&hash].clone());
             seal.accepted.insert(id.clone(), hash);
             outputs.insert(id, natural);
         } else {
@@ -651,9 +723,24 @@ impl LunaSeal {
         );
         check_public_prefixes(&bank.trees)?;
         let mut answers = BTreeMap::new();
+        let mut submitted_ids = BTreeMap::<String, BTreeSet<String>>::new();
         for (hash, batch) in &self.batches {
             ensure!(digest(batch)? == *hash, "Luna transcript digest mismatch");
             answers.insert(hash, batch_answers(batch)?);
+            let submitted: BTreeMap<String, Commission> = serde_json::from_str(
+                &batch
+                    .request
+                    .messages
+                    .last()
+                    .context("missing Luna request")?
+                    .content,
+            )?;
+            for (original, commission) in submitted {
+                submitted_ids
+                    .entry(commission.id()?)
+                    .or_default()
+                    .insert(original);
+            }
         }
         let mut used = BTreeSet::new();
         for tree in &bank.trees {
@@ -666,9 +753,14 @@ impl LunaSeal {
                     .get(&node.node_id())
                     .context("missing node canonical surface")?;
                 let id = Commission::from_node(tree, node)?.id()?;
-                let hash = self
+                let (receipt, hash) = self
                     .accepted
-                    .get(&id)
+                    .get_key_value(&id)
+                    .or_else(|| {
+                        submitted_ids.get(&id).and_then(|keys| {
+                            keys.iter().find_map(|k| self.accepted.get_key_value(k))
+                        })
+                    })
                     .context("missing accepted Luna receipt")?;
                 let expected = answers
                     .get(hash)
@@ -679,7 +771,7 @@ impl LunaSeal {
                     "issued Luna prompt differs from raw response"
                 );
                 validate_pair(tree, node, source, expected)?;
-                used.insert(id);
+                used.insert(receipt.clone());
             }
         }
         ensure!(
