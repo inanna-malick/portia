@@ -150,9 +150,35 @@ impl TryFrom<RawDownstreamMlpTarget> for DownstreamMlpTarget {
     }
 }
 
+/// Register file addressed by a leaf before optional collateral-qualified spare-lane fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotFootprint {
+    WidenedPair,
+    InPlaceNative,
+    RecurrentClipboard,
+}
+
 /// All-isometric 2-slot `SO(d)` 6-Organ hardware mechanism algebra (`OneSlotOrgan` eliminated).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Organ {
+    /// Release 2–8 native false-alarm channels using paired, same-hook twins.
+    DampHeadwind {
+        layer: LayerIndex,
+        passed_twin: Locus,
+        wrong_minus_right: Vec<f64>,
+        max_channels: u8,
+        epsilon_bg: f64,
+    },
+    /// Widen dedicated DeltaNet registers for clause obligations.
+    PinIntent {
+        clipboard: crate::wire::PinIntentSpec,
+    },
+    /// A 3–5 degree, one-token assist proportional to a calibrated native margin deficit.
+    MarginAssist {
+        layer: LayerIndex,
+        target_dir: Vec<f64>,
+        angle: ChordalAngleRad,
+    },
     /// 1. 2-slot `SO(d)` residual tangent rotation (`0 / +θ` on `Locus`; `-θ / 0 / +θ` on `Axis`).
     #[serde(alias = "SignedTernaryFork")]
     ResidualRotation {
@@ -205,7 +231,10 @@ impl Organ {
     #[must_use]
     pub const fn host_mlp_layer(&self) -> LayerIndex {
         match self {
-            Self::ResidualRotation { layer, .. } => *layer,
+            Self::MarginAssist { layer, .. }
+            | Self::ResidualRotation { layer, .. }
+            | Self::DampHeadwind { layer, .. } => *layer,
+            Self::PinIntent { clipboard } => clipboard.layer,
             Self::SubmergedPointer { window, .. } => window.upstream_mlp(),
             Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => {
                 bus.host_mlp_layer()
@@ -215,17 +244,46 @@ impl Organ {
         }
     }
 
+    pub(crate) fn upstream_of(&self) -> Option<LayerIndex> {
+        match self {
+            Self::DampHeadwind{..} | Self::PinIntent{..} | Self::MarginAssist{..} | Self::ResidualRotation { .. } => None,
+            Self::SubmergedPointer { window, .. } => Some(window.target_gqa()),
+            Self::EpistemicStamp {bus,..} | Self::EpistemicRead {bus,..} => Some(bus.window().target_gqa()),
+            Self::DeltaNetControl {window,..} => Some(window.target_deltanet()),
+            Self::ReflexGateClamp {target,..} => Some(target.target_mlp()),
+        }
+    }
+
+    pub(crate) fn at_layer(&self, host: LayerIndex) -> Result<Self, V2CompilerError> {
+        let mut organ = self.clone();
+        match &mut organ {
+            Self::DampHeadwind{layer,..} | Self::MarginAssist{layer,..} | Self::ResidualRotation { layer, .. } => *layer = host,
+            Self::PinIntent { clipboard } => {
+                if host != clipboard.layer {
+                    return Err(V2CompilerError::WireIntegrity("PinIntent calibration names its physical DeltaNet host".into()));
+                }
+            }
+            Self::SubmergedPointer { window, .. } => *window = super::GqaWindow::new(host, window.target_gqa())?,
+            Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => *bus = bus.with_upstream(host)?,
+            Self::DeltaNetControl { window, .. } => *window = DeltaNetWindow::new(host, window.target_deltanet())?,
+            Self::ReflexGateClamp { target, .. } => *target = DownstreamMlpTarget::new(host, target.target_mlp())?,
+        }
+        Ok(organ)
+    }
+
     /// Geodesic chordal rotation angle $\theta \in (0, 1.40]$ of this organ leaf.
     #[inline]
     #[must_use]
-    pub const fn angle(&self) -> ChordalAngleRad {
+    pub const fn angle(&self) -> Option<ChordalAngleRad> {
         match self {
-            Self::ResidualRotation { angle, .. }
+            Self::MarginAssist { angle, .. }
+            | Self::ResidualRotation { angle, .. }
             | Self::SubmergedPointer { angle, .. }
             | Self::EpistemicStamp { angle, .. }
             | Self::EpistemicRead { angle, .. }
             | Self::DeltaNetControl { angle, .. }
-            | Self::ReflexGateClamp { angle, .. } => *angle,
+            | Self::ReflexGateClamp { angle, .. } => Some(*angle),
+            Self::DampHeadwind { .. } | Self::PinIntent { .. } => None,
         }
     }
 
@@ -233,7 +291,18 @@ impl Organ {
     #[inline]
     #[must_use]
     pub const fn required_slot_span(&self) -> usize {
-        2
+        match self.footprint() {
+            SlotFootprint::WidenedPair => 2,
+            SlotFootprint::InPlaceNative | SlotFootprint::RecurrentClipboard => 0,
+        }
+    }
+
+    pub const fn footprint(&self) -> SlotFootprint {
+        match self {
+            Self::DampHeadwind { .. } => SlotFootprint::InPlaceNative,
+            Self::PinIntent { .. } => SlotFootprint::RecurrentClipboard,
+            _ => SlotFootprint::WidenedPair,
+        }
     }
 
     /// Drive this [`Organ`] across a piecewise-linear OR-union of distinct unimodal [`Locus`]

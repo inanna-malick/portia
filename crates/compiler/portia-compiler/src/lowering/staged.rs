@@ -51,6 +51,9 @@ pub(crate) fn prebuild_bus_codebooks(
             Organ::ResidualRotation { .. }
             | Organ::SubmergedPointer { .. }
             | Organ::DeltaNetControl { .. }
+            | Organ::DampHeadwind { .. }
+            | Organ::PinIntent { .. }
+            | Organ::MarginAssist { .. }
             | Organ::ReflexGateClamp { .. } => {}
         }
     }
@@ -139,8 +142,17 @@ fn build_partial_stage_manifest(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
+        native_slot_replacements: cached_arts
+            .values()
+            .filter_map(|a| a.native_replacement.clone())
+            .collect(),
+        pin_intents: cached_arts
+            .values()
+            .filter_map(|a| a.pin_intent.clone())
+            .collect(),
         banks,
         permanent_static,
         vocab_patches: Vec::new(),

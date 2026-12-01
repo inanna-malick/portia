@@ -4,6 +4,7 @@
 mod anti_echo;
 mod geometry;
 mod matched_lanes;
+pub mod margin_assist;
 mod qk_vectors;
 mod weights;
 pub mod wire_maps;
@@ -173,6 +174,9 @@ pub struct TokenReadoutContrastSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExplicitObligationOrgan {
+    ProfiledMarginAssist { profile: Box<margin_assist::MarginAssistProfile> },
+    #[serde(skip_deserializing)]
+    MarginAssist { envelope: Box<crate::solvers::mlp::margin::MarginAssistCapture>, captured_after_layers: std::collections::BTreeSet<LayerIndex> },
     ResidualRotation,
     DeltaNetControl {
         target_deltanet_layer: usize,

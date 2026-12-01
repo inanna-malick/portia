@@ -11,6 +11,7 @@
 pub mod alu;
 pub mod automaton;
 pub mod bundle;
+pub mod in_weight;
 pub mod lexer;
 pub mod vm;
 
@@ -47,6 +48,9 @@ use thiserror::Error;
 /// Exhaustive error type for `tensor_vm` compilation, serialization, and verification.
 #[derive(Debug, Error)]
 pub enum TensorVmError {
+    #[error(transparent)]
+    Checkpoint(#[from] safetensors_surgeon::SurgeonError),
+
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,

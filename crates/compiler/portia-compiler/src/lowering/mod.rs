@@ -80,7 +80,7 @@ pub(crate) fn verify_group_triggers_linked(
 }
 
 pub(crate) fn assemble_compiled_circuit(
-    plan: RegisterAllocationPlan,
+    mut plan: RegisterAllocationPlan,
     artifacts: Vec<CompiledGroupArtifact>,
     bus_meta: PrebuiltBusMap,
     registry: &CaptureRegistry,
@@ -113,7 +113,23 @@ pub(crate) fn assemble_compiled_circuit(
     let mut min_pos_cos = f64::INFINITY;
     let mut any_active_entry = false;
 
-    for art in artifacts {
+    let mut headwind_audits = Vec::new();
+    let mut margin_assists = Vec::new();
+    let mut native_slot_replacements = Vec::new();
+    let mut pin_intents = Vec::new();
+    for (gid, art) in artifacts.into_iter().enumerate() {
+        if let (Some(_), Some(entry)) = (&art.headwind_audit, &art.entry) {
+            let group = &mut plan.coalesced_groups[gid];
+            group.rel_slot_lo = entry.slot_lo - geom.base_intermediate_size;
+            group.rel_slot_hi = entry.slot_hi - geom.base_intermediate_size;
+            for &i in &group.member_wire_indices {
+                plan.allocated_wires[i].rel_slot_lo = group.rel_slot_lo;
+                plan.allocated_wires[i].rel_slot_hi = group.rel_slot_hi;
+            }
+        }
+        headwind_audits.extend(art.headwind_audit);
+        native_slot_replacements.extend(art.native_replacement);
+        pin_intents.extend(art.pin_intent);
         total_leaves_verified += art.member_labels.len();
         for (mode_key, grammar) in art.mode_grammar_entries {
             if let Some(prev) = mode_grammars.get(&mode_key) {
@@ -141,6 +157,22 @@ pub(crate) fn assemble_compiled_circuit(
         let Some(entry) = art.entry else {
             continue;
         };
+        if let Some(audit) = art.margin_assist {
+            margin_assists.push(audit);
+            let layer = LayerIndex::new(art.host_mlp_layer);
+            match art.mount_policy {
+                MountPolicy::PermanentStatic => {
+                    permanent_static.entry(layer).or_default().push(entry)
+                }
+                MountPolicy::DynamicBank(bank) => banks
+                    .entry(WireBankKey(bank))
+                    .or_default()
+                    .entry(layer)
+                    .or_default()
+                    .push(entry),
+            }
+            continue;
+        }
         any_active_entry = true;
         min_pos_gate = min_pos_gate.min(art.min_pos_gate);
         max_neg_gate = max_neg_gate.max(art.max_neg_gate);
@@ -220,14 +252,20 @@ pub(crate) fn assemble_compiled_circuit(
         });
     }
 
+    let exclusively_stance =
+        !any_active_entry && (!headwind_audits.is_empty() || !margin_assists.is_empty());
     let (eff_min_pos, eff_max_neg, eff_min_cos) = if any_active_entry {
         let cos = if min_pos_cos.is_finite() { min_pos_cos } else { 0.0 };
         (min_pos_gate, max_neg_gate, cos)
+    } else if exclusively_stance {
+        (0., 0., 0.)
     } else {
         (1.0, -10.0, 1.0)
     };
 
     let receipt = WireBisimulationReceipt {
+        headwind_audits,
+        margin_assists,
         total_leaves_verified,
         positive_rows_checked: total_pos_checked,
         negative_rows_checked: total_neg_checked,
@@ -237,7 +275,11 @@ pub(crate) fn assemble_compiled_circuit(
         leak_ceiling,
         min_positive_chordal_cosine: eff_min_cos,
         mode_decode: ModeDecodeAudit::Unchecked,
-        residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
+        residual_source: if exclusively_stance {
+            ResidualSource::PhysicalStanceAudit
+        } else {
+            ResidualSource::SolverPostFitGateAndPushAudit
+        },
         post_bf16_forbidden_leak_rad: Some(max_post_bf16_forb_rad),
         post_bf16_forbidden_leak_tan: Some(max_post_bf16_forb_tan),
         epistemic_bridges: epistemic_bridges.clone(),
@@ -254,8 +296,11 @@ pub(crate) fn assemble_compiled_circuit(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
+        native_slot_replacements,
+        pin_intents,
         banks,
         permanent_static,
         vocab_patches: Vec::new(),
@@ -288,6 +333,9 @@ fn compile_circuit_with_leak_ceiling(
     leak_ceiling: f64,
     build_concolic_lenses: bool,
 ) -> Result<CompiledCircuit, V2CompilerError> {
+    let bound = registry.placement.as_ref().map(|m| circuit.place(m)).transpose()?;
+    let physical = bound.as_ref().map(|(c,_)| c.into_physical()).transpose()?;
+    let circuit = physical.as_ref().unwrap_or(circuit);
     for g in geom.gqa_layers.values() {
         g.validate()?;
     }
@@ -319,7 +367,10 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)
+    let mut result = assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
+    result.manifest.placement_profile = bound.map(|(_,r)| r);
+    result.manifest.verify_schema_integrity()?;
+    Ok(result)
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].

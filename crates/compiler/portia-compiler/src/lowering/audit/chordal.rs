@@ -100,7 +100,7 @@ pub(crate) fn verify_seq_causality_and_provenance(
     let res: Result<Vec<LeafNode>, V2CompilerError> = circuit.collapse_frames(
         |frame: CircuitFrame<Result<Vec<LeafNode>, V2CompilerError>>| match frame {
             CircuitFrame::Wire(w) => {
-                let l = w.host_mlp_layer();
+                let l = w.host_mlp_layer()?;
                 let name = w
                     .leaf_name
                     .clone()

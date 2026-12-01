@@ -5,8 +5,11 @@ use crate::wire::audit::bridge::EpistemicBridgeAudit;
 use crate::wire::audit::deltanet::DeltaNetControlAudit;
 use crate::wire::audit::reflex::ReflexClampAudit;
 pub mod audit;
+pub mod placement;
 pub use portia_core::wire_layer as layer;
 pub mod manifest;
+mod pin_intent;
+pub use pin_intent::{PinIntentSlot, PinIntentSpec};
 pub mod receipt;
 
 pub use self::layer::{
@@ -26,6 +29,75 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub use portia_core::{WireCartridgeHeader, TOTAL_RESERVED_SLOTS};
+
+use safetensors_surgeon::LayerNativeMlpReplaceSpec;
+
+/// Serde wire representation of [`LayerNativeMlpReplaceSpec`] serialized under
+/// `"native_slot_replacements"` in native-width category v2 cartridge manifests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireNativeMlpReplaceSpecJson {
+    #[serde(alias = "layer_idx")]
+    pub layer_index: usize,
+    pub slot_indices: Vec<usize>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub gate_rows: Vec<f32>,
+    /// Shape `[slot_indices.len(), hidden_size]` row-major.
+    pub up_rows: Vec<f32>,
+    /// Shape `[hidden_size, slot_indices.len()]` row-major.
+    pub down_cols: Vec<f32>,
+    /// SHA-256 witness over the pre-edit `(gate_row, up_row, down_col)` triplets on the host checkpoint (`Astra B11`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_base_triplet_sha256: String,
+}
+
+impl From<WireNativeMlpReplaceSpecJson> for LayerNativeMlpReplaceSpec {
+    fn from(wire: WireNativeMlpReplaceSpecJson) -> Self {
+        Self {
+            layer_index: wire.layer_index,
+            slot_indices: wire.slot_indices,
+            gate_rows: wire.gate_rows,
+            up_rows: wire.up_rows,
+            down_cols: wire.down_cols,
+        }
+    }
+}
+
+impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
+    fn from(spec: &LayerNativeMlpReplaceSpec) -> Self {
+        Self {
+            layer_index: spec.layer_index,
+            slot_indices: spec.slot_indices.clone(),
+            gate_rows: spec.gate_rows.clone(),
+            up_rows: spec.up_rows.clone(),
+            down_cols: spec.down_cols.clone(),
+            expected_base_triplet_sha256: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeadwindAudit {
+    pub native_projection: bool,
+    pub layer: usize,
+    pub channels: Vec<usize>,
+    pub twin_count: usize,
+    pub background_count: usize,
+    pub differential_push: f64,
+    pub max_background_l2: f64,
+    pub epsilon_bg: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarginAssistAudit {
+    pub layer: usize,
+    pub slot_lo: usize,
+    pub microturn_degrees: f64,
+    pub clear_pivots: usize,
+    pub deficient_pivots: usize,
+    pub released_rows: usize,
+    pub max_relative_pivot_error: f64,
+    pub max_relative_release: f64,
+}
 
 /// Hard runtime ceiling on widened MLP slots per layer (`128`).
 pub const MAX_WIDENED_SLOTS: usize = TOTAL_RESERVED_SLOTS;
@@ -527,6 +599,8 @@ impl WireSlotEntryJson {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireBisimulationReceipt {
+    pub headwind_audits: Vec<HeadwindAudit>,
+    pub margin_assists: Vec<MarginAssistAudit>,
     pub total_leaves_verified: usize,
     pub positive_rows_checked: usize,
     pub negative_rows_checked: usize,

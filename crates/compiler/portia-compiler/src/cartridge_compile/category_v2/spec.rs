@@ -84,6 +84,8 @@ pub struct CategoryNativeMlpBlockSpec {
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategorySlotObligationSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrastive_stance: Option<super::stance_capture::StanceCaptureInput>,
     pub obligation_id: String,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +141,7 @@ pub struct CategorySlotObligationSpec {
 impl Default for CategorySlotObligationSpec {
     fn default() -> Self {
         Self {
+            contrastive_stance: None,
             obligation_id: String::new(),
             layer_idx: 0,
             mount: None,
@@ -276,6 +279,8 @@ fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_measurements: Option<crate::wire::placement::PlacementMeasurements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_revision: Option<String>,
@@ -408,15 +413,16 @@ pub(super) fn collect_rot_obs(
     c: &Circuit,
     span: &HostSpan,
     out: &mut Vec<CategorySlotObligationSpec>,
-) {
+) -> Result<()> {
     match c {
         Circuit::Wire(leaf) => {
             if let Organ::ResidualRotation {
-                layer,
+                layer: _,
                 target_dir,
                 angle,
             } = leaf.organ()
             {
+                let layer = leaf.host_mlp_layer()?;
                 out.push(CategorySlotObligationSpec {
                     obligation_id: format!("circuit_rot_l{}_{}", layer.get(), out.len()),
                     layer_idx: layer.get(),
@@ -428,16 +434,17 @@ pub(super) fn collect_rot_obs(
             }
         }
         Circuit::Parallel(a, b) | Circuit::Seq(a, b) => {
-            collect_rot_obs(a, span, out);
-            collect_rot_obs(b, span, out);
+            collect_rot_obs(a, span, out)?;
+            collect_rot_obs(b, span, out)?;
         }
         Circuit::Inhibit { high, low } => {
-            collect_rot_obs(high, span, out);
-            collect_rot_obs(low, span, out);
+            collect_rot_obs(high, span, out)?;
+            collect_rot_obs(low, span, out)?;
         }
-        Circuit::Mounted { span: s, inner } => collect_rot_obs(inner, s, out),
-        Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out),
+        Circuit::Mounted { span: s, inner } => collect_rot_obs(inner, s, out)?,
+        Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out)?,
     }
+    Ok(())
 }
 
 pub(super) fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<()> {
@@ -643,6 +650,12 @@ pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         hasher.update((ob.obligation_id.len() as u64).to_le_bytes());
         hasher.update(ob.obligation_id.as_bytes());
         hasher.update((ob.layer_idx as u64).to_le_bytes());
+        if let Some(stance) = &ob.contrastive_stance {
+            let bound = serde_json::to_vec(stance)?;
+            hasher.update(b"contrastive_stance_v1");
+            hasher.update((bound.len() as u64).to_le_bytes());
+            hasher.update(bound);
+        }
         for (label, rows) in [
             ("pos0_activations", &ob.pos0_activations),
             ("positive_activations", &ob.positive_activations),
@@ -688,7 +701,7 @@ pub(super) fn resolve_filtered_obligations(
         spec.slot_obligations.clone()
     } else if let Some(ref c) = plan.circuit {
         let mut ex = Vec::new();
-        collect_rot_obs(c, &HostSpan::permanent_static(), &mut ex);
+        collect_rot_obs(c, &HostSpan::permanent_static(), &mut ex)?;
         if ex.is_empty() {
             bail!("plan.circuit contains no ResidualRotation organs and `slot_obligations` is empty");
         }

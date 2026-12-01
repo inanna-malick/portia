@@ -72,8 +72,14 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_record: Option<ArtifactProvenanceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_profile: Option<super::placement::PlacementProfileReceipt>,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_intents: Vec<super::PinIntentSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_slot_replacements: Vec<super::WireNativeMlpReplaceSpecJson>,
     #[serde(default, with = "crate::wire::layer::banks_keyed_by_coord")]
     pub banks: BTreeMap<WireBankKey, BTreeMap<K, Vec<WireSlotEntryJson>>>,
     #[serde(
@@ -99,8 +105,11 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             model_id: None,
             checkpoint_compatibility: None,
             provenance_record: None,
+            placement_profile: None,
             base_intermediate_size: 0,
             widened_slots: 0,
+            pin_intents: Vec::new(),
+            native_slot_replacements: Vec::new(),
             banks: BTreeMap::new(),
             permanent_static: BTreeMap::new(),
             vocab_patches: Vec::new(),
@@ -141,8 +150,11 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
+            placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
             widened_slots: layer_manifest.widened_slots,
+            pin_intents: layer_manifest.pin_intents.clone(),
+            native_slot_replacements: layer_manifest.native_slot_replacements.clone(),
             banks,
             permanent_static,
             vocab_patches: layer_manifest.vocab_patches.clone(),
@@ -223,8 +235,11 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             model_id: self.model_id.clone(),
             checkpoint_compatibility: self.checkpoint_compatibility.clone(),
             provenance_record: self.provenance_record.clone(),
+            placement_profile: self.placement_profile.clone(),
             base_intermediate_size: self.base_intermediate_size,
             widened_slots: self.widened_slots,
+            pin_intents: self.pin_intents.clone(),
+            native_slot_replacements: self.native_slot_replacements.clone(),
             banks,
             permanent_static,
             vocab_patches: self.vocab_patches.clone(),
@@ -239,6 +254,13 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         require_slots: bool,
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
+        if let Some(receipt) = &self.placement_profile {
+            receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
+            for leaf in &receipt.leaves {
+                K::parse_canonical_wire_key(&leaf.chosen.to_wire_key())
+                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            }
+        }
         let noun = K::COORD_NOUN;
         let declared_family = self.model_family()?;
         let is_qwen3 = declared_family.is_some_and(is_qwen3_manifest_family)
@@ -283,15 +305,17 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         if let Some(sc) = &self.softcapped_swiglu {
             sc.verify()?;
         }
-        let is_vocab_only = !self.vocab_patches.is_empty()
+        let requires_no_widened_mlp = (!self.vocab_patches.is_empty()
+            || !self.native_slot_replacements.is_empty()
+            || !self.pin_intents.is_empty())
             && self.banks.is_empty()
             && self.permanent_static.is_empty();
         if self.base_intermediate_size == 0
             || self.widened_slots > MAX_WIDENED_SLOTS
-            || (self.widened_slots == 0 && !is_vocab_only)
+            || (self.widened_slots == 0 && !requires_no_widened_mlp)
         {
             return Err(V2CompilerError::WireIntegrity(format!(
-                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on vocab-only manifests) and base_intermediate_size ({}) must be > 0",
+                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on manifests without widened MLP slots) and base_intermediate_size ({}) must be > 0",
                 self.widened_slots, self.base_intermediate_size
             )));
         }
@@ -368,6 +392,58 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 }
             }
         }
+        let mut edited_native = BTreeSet::new();
+        for edit in &self.native_slot_replacements {
+            let k = edit.slot_indices.len();
+            if k == 0 || edit.gate_rows.is_empty() || !edit.gate_rows.len().is_multiple_of(k) {
+                return Err(V2CompilerError::WireIntegrity(
+                    "invalid native replacement width".into(),
+                ));
+            }
+            let d = *inferred_d.get_or_insert(edit.gate_rows.len() / k);
+            if edit.gate_rows.len() != k * d
+                || edit.up_rows.len() != k * d
+                || edit.down_cols.len() != k * d
+                || edit
+                    .slot_indices
+                    .iter()
+                    .any(|&j| j >= base_m || !edited_native.insert((edit.layer_index, j)))
+                || edit
+                    .gate_rows
+                    .iter()
+                    .chain(&edit.up_rows)
+                    .chain(&edit.down_cols)
+                    .any(|v| !v.is_finite())
+            {
+                return Err(V2CompilerError::WireIntegrity(
+                    "invalid or duplicate native slot replacement".into(),
+                ));
+            }
+        }
+        if let Some(receipt) = &self.bisimulation_receipt {
+            for audit in &receipt.headwind_audits {
+                if audit.native_projection
+                    && !self.native_slot_replacements.iter().any(|native| {
+                        native.layer_index == audit.layer
+                            && native.slot_indices == audit.channels
+                            && native.expected_base_triplet_sha256.len() == 64
+                            && native
+                                .expected_base_triplet_sha256
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit())
+                    })
+                {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "headwind receipt lacks its native replacement".into(),
+                    ));
+                }
+            }
+        }
+        for spec in &self.pin_intents {
+            let width = *inferred_d
+                .get_or_insert_with(|| spec.slots.first().map_or(0, |slot| slot.readout.len()));
+            spec.validate(width)?;
+        }
         let mut seen_vocab_ids = BTreeSet::new();
         for vp in &self.vocab_patches {
             vp.verify_integrity(&mut inferred_d, &mut seen_vocab_ids)?;
@@ -377,7 +453,11 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         }
         let receipt_requires_slots =
             self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
-        if (require_slots || receipt_requires_slots) && total_slot_entries == 0 {
+        if (require_slots || receipt_requires_slots)
+            && total_slot_entries == 0
+            && self.native_slot_replacements.is_empty()
+            && self.pin_intents.is_empty()
+        {
             return Err(V2CompilerError::WireIntegrity(
                 "manifest must contain at least one non-empty slot entry in permanent_static or banks"
                     .to_string(),

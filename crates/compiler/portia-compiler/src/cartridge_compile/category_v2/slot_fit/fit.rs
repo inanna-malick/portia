@@ -349,5 +349,7 @@ pub(in super::super) fn build_bisimulation_receipt(
         epistemic_bridges: Vec::new(),
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),
+        headwind_audits: Vec::new(),
+        margin_assists: Vec::new(),
     }
 }

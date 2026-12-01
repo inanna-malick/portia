@@ -381,6 +381,18 @@ fn geometry_witness_requires_an_explicit_supported_model_family() {
         ]
     );
     assert_eq!(valid.layer_type(2), None);
+    assert_eq!(valid.rms_norm_eps(), 1e-6);
+    let mut epsilon = doc.clone();
+    epsilon["text_config"]["rms_norm_eps"] = json!(0.0005);
+    write_json(&config, &epsilon);
+    assert_eq!(Qwen35GeometryWitness::read(temp.path()).unwrap().rms_norm_eps(), 0.0005);
+    epsilon["rms_norm_eps"] = json!(0.0001);
+    write_json(&config, &epsilon);
+    assert!(Qwen35GeometryWitness::read(temp.path()).is_err());
+    epsilon.as_object_mut().unwrap().remove("rms_norm_eps");
+    epsilon["text_config"]["rms_norm_eps"] = json!(0.0);
+    write_json(&config, &epsilon);
+    assert!(Qwen35GeometryWitness::read(temp.path()).is_err());
     let mut wrong_mirror = doc.clone();
     wrong_mirror["hidden_size"] = json!(99);
     write_json(&config, &wrong_mirror);

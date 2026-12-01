@@ -18,8 +18,33 @@ fn four() -> NonZeroUsize {
     NonZeroUsize::new(4).unwrap()
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(try_from = "f32")]
+struct RmsNormEpsilon(f32);
+
+// The only constructors enforce a positive finite value, so equality is total.
+impl Eq for RmsNormEpsilon {}
+
+impl TryFrom<f32> for RmsNormEpsilon {
+    type Error = &'static str;
+    fn try_from(value: f32) -> std::result::Result<Self, Self::Error> {
+        if value.is_finite() && value > 0.0 {
+            Ok(Self(value))
+        } else {
+            Err("rms_norm_eps must be finite and positive")
+        }
+    }
+}
+
+impl Default for RmsNormEpsilon {
+    fn default() -> Self {
+        Self(1e-6)
+    } // Qwen3_5TextConfig default
+}
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Geometry {
+    #[serde(default)]
+    rms_norm_eps: RmsNormEpsilon,
     pub hidden_size: NonZeroUsize,
     pub intermediate_size: NonZeroUsize,
     pub num_hidden_layers: NonZeroUsize,
@@ -104,6 +129,11 @@ impl Qwen35GeometryWitness {
                 return Err(invalid(format!("Qwen3.5 {key} mirrors disagree")));
             }
         }
+        if let Some(eps) = config.get("rms_norm_eps") {
+            if eps.as_f64().map(|v| v as f32) != Some(g.rms_norm_eps.0) {
+                return Err(invalid("Qwen3.5 rms_norm_eps mirrors disagree"));
+            }
+        }
         Ok(Self(g))
     }
 
@@ -123,6 +153,11 @@ impl Qwen35GeometryWitness {
 
     pub(super) fn attention_bias(&self) -> bool {
         self.0.attention_bias
+    }
+
+    /// Effective text epsilon shared by the host residual norms and DeltaNet RMSNormGated.
+    pub fn rms_norm_eps(&self) -> f32 {
+        self.0.rms_norm_eps.0
     }
 
     pub fn hidden_size(&self) -> usize {

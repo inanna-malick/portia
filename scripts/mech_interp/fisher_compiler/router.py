@@ -92,6 +92,11 @@ class _SolveGeometry:
 
         self.ribbon_plan = self.plan["ribbon_bridge"]
         self.router_plan = self.plan["orient_router"]
+        if self.router_plan.get("margin_assists") or any(
+            isinstance(ob.get("organ"), dict) and ob["organ"].get("kind") == "profiled_margin_assist"
+            for ob in self.meta["obligations"]
+        ):
+            raise ValueError("Measured margin-assist steps require the Rust circuit compiler and per-site physical pivot/release captures")
         self.period_plan = self.plan.get("sentence_period_diode") or {}
         self.payload_plan = self.plan.get("payload_diodes") or {}
 

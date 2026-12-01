@@ -249,14 +249,16 @@ pub enum TensorEdit {
         protected_input_basis_rows: Vec<f64>,
         q_rank: usize,
     },
-    /// Shape-preserving 2D row replacement: copies unmodified rows verbatim from mmap and encodes only `rows_by_index`.
+    /// Replace selected source rows before an optional append. Other source rows copy verbatim from mmap.
     ReplaceRows2D {
         rows_by_index: BTreeMap<usize, Vec<f32>>,
+        append: Option<RowFill>,
     },
-    /// Shape-preserving 2D column replacement: copies unmodified column spans per row verbatim from mmap
-    /// and encodes only `cols_by_index` (`col_idx -> [rows]`).
+    /// Replace selected source columns before optionally appending columns to each row.
+    /// Unmodified column spans copy verbatim from mmap.
     ReplaceCols2D {
         cols_by_index: BTreeMap<usize, Vec<f32>>,
+        append: Option<ColFill>,
     },
     /// Shape-preserving 2D full-matrix raw-byte replacement (`BF16`, `F16`, `F32`, `F8_E4M3`, or `U8`).
     ReplaceMatrix2D {
@@ -504,6 +506,51 @@ pub struct NativeMlpSlotReplacePlan {
 }
 
 impl NativeMlpSlotReplacePlan {
+    /// Compose sparse native edits with an existing, same-geometry MLP append plan.
+    /// Validate every target before moving either the replacement or append buffers.
+    pub fn apply_before_widen(self, plan: &mut CheckpointPatchPlan) -> Result<(), SurgeonError> {
+        let native = self.into_patch_plan()?;
+        for (name, edit) in &native.edits {
+            if native.expected_shapes.get(name) != plan.expected_shapes.get(name)
+                || !matches!(
+                    (edit, plan.edits.get(name)),
+                    (
+                        TensorEdit::ReplaceRows2D { .. },
+                        Some(TensorEdit::AppendRows2D { .. })
+                    ) | (
+                        TensorEdit::ReplaceCols2D { .. },
+                        Some(TensorEdit::AppendCols2D { .. })
+                    )
+                )
+            {
+                return Err(SurgeonError::ConfigMismatch(format!(
+                    "native replacement and widening do not address the same source matrix {name}"
+                )));
+            }
+        }
+        for (name, edit) in native.edits {
+            let combined = match (edit, plan.edits.remove(&name)) {
+                (
+                    TensorEdit::ReplaceRows2D { rows_by_index, .. },
+                    Some(TensorEdit::AppendRows2D { fill }),
+                ) => TensorEdit::ReplaceRows2D {
+                    rows_by_index,
+                    append: Some(fill),
+                },
+                (
+                    TensorEdit::ReplaceCols2D { cols_by_index, .. },
+                    Some(TensorEdit::AppendCols2D { fill }),
+                ) => TensorEdit::ReplaceCols2D {
+                    cols_by_index,
+                    append: Some(fill),
+                },
+                _ => unreachable!("all shapes and edit pairs checked before mutation"),
+            };
+            plan.edits.insert(name, combined);
+        }
+        Ok(())
+    }
+
     /// Lower this native-width MLP slot replacement specification into a validated [`CheckpointPatchPlan`].
     pub fn into_patch_plan(self) -> Result<CheckpointPatchPlan, SurgeonError> {
         plan::lower_native_replace(self)

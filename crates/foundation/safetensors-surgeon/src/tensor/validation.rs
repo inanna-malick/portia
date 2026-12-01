@@ -1,5 +1,29 @@
 use super::*;
 
+fn validate_row_append(
+    name: &str,
+    info: &TensorInfo,
+    path: &Path,
+    fill: &RowFill,
+) -> Result<(usize, usize), SurgeonError> {
+    let (added, values) = match fill {
+        RowFill::Zeros { added_rows } => (*added_rows, None),
+        RowFill::Values { added_rows, data } => (*added_rows, Some(data.as_slice())),
+    };
+    validate_append(name, info, path, 0, added, values)
+}
+fn validate_col_append(
+    name: &str,
+    info: &TensorInfo,
+    path: &Path,
+    fill: &ColFill,
+) -> Result<(usize, usize), SurgeonError> {
+    let (added, values) = match fill {
+        ColFill::Zeros { added_cols } => (*added_cols, None),
+        ColFill::Values { added_cols, data } => (*added_cols, Some(data.as_slice())),
+    };
+    validate_append(name, info, path, 1, added, values)
+}
 fn validate_append(
     name: &str,
     info: &TensorInfo,
@@ -122,7 +146,10 @@ pub(crate) fn validate(
                     )?;
                     (rows, cols)
                 }
-                TensorEdit::ReplaceRows2D { rows_by_index } => {
+                TensorEdit::ReplaceRows2D {
+                    rows_by_index,
+                    append,
+                } => {
                     for (&row_index, row_values) in rows_by_index {
                         if row_index >= rows {
                             return Err(SurgeonError::RowIndexOutOfBounds {
@@ -136,9 +163,16 @@ pub(crate) fn validate(
                             encoded_finite(name, info.dtype, value, row_index, col)?;
                         }
                     }
-                    (rows, cols)
+                    if let Some(fill) = append {
+                        validate_row_append(name, info, path, fill)?
+                    } else {
+                        (rows, cols)
+                    }
                 }
-                TensorEdit::ReplaceCols2D { cols_by_index } => {
+                TensorEdit::ReplaceCols2D {
+                    cols_by_index,
+                    append,
+                } => {
                     for (&col_index, col_values) in cols_by_index {
                         if col_index >= cols {
                             return Err(SurgeonError::ColIndexOutOfBounds {
@@ -152,26 +186,14 @@ pub(crate) fn validate(
                             encoded_finite(name, info.dtype, value, row, col_index)?;
                         }
                     }
-                    (rows, cols)
+                    if let Some(fill) = append {
+                        validate_col_append(name, info, path, fill)?
+                    } else {
+                        (rows, cols)
+                    }
                 }
-                TensorEdit::AppendRows2D { fill } => {
-                    let (added, values) = match fill {
-                        RowFill::Zeros { added_rows } => (*added_rows, None),
-                        RowFill::Values { added_rows, data } => {
-                            (*added_rows, Some(data.as_slice()))
-                        }
-                    };
-                    validate_append(name, info, path, 0, added, values)?
-                }
-                TensorEdit::AppendCols2D { fill } => {
-                    let (added, values) = match fill {
-                        ColFill::Zeros { added_cols } => (*added_cols, None),
-                        ColFill::Values { added_cols, data } => {
-                            (*added_cols, Some(data.as_slice()))
-                        }
-                    };
-                    validate_append(name, info, path, 1, added, values)?
-                }
+                TensorEdit::AppendRows2D { fill } => validate_row_append(name, info, path, fill)?,
+                TensorEdit::AppendCols2D { fill } => validate_col_append(name, info, path, fill)?,
                 TensorEdit::SpliceAxis0Bands { .. }
                 | TensorEdit::ReplaceMatrix2D { .. }
                 | TensorEdit::ReplaceVec1D { .. }

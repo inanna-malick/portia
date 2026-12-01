@@ -361,6 +361,8 @@ pub fn verify_wire_cartridge_bisimulation(
         post_bf16_forbidden_leak_tan: bisim_prev.and_then(|r| r.post_bf16_forbidden_leak_tan),
         epistemic_bridges: bisim_prev.map_or_else(Vec::new, |r| r.epistemic_bridges.clone()),
         deltanet_controls: bisim_prev.map_or_else(Vec::new, |r| r.deltanet_controls.clone()),
+        headwind_audits: bisim_prev.map_or_else(Vec::new, |r| r.headwind_audits.clone()),
+        margin_assists: bisim_prev.map_or_else(Vec::new, |r| r.margin_assists.clone()),
         reflex_clamps: bisim_prev.map_or_else(Vec::new, |r| r.reflex_clamps.clone()),
     };
 

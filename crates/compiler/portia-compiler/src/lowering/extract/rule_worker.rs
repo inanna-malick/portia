@@ -46,6 +46,10 @@ pub(crate) struct CompiledGroupArtifact {
     pub mode_grammar_entries: Vec<(Mode, GrammarCartridgeSpec)>,
     pub lens: Option<ConcolicDiodeLens>,
     pub entry: Option<WireSlotEntryJson>,
+    pub native_replacement: Option<crate::wire::WireNativeMlpReplaceSpecJson>,
+    pub margin_assist: Option<crate::wire::MarginAssistAudit>,
+    pub headwind_audit: Option<crate::wire::HeadwindAudit>,
+    pub pin_intent: Option<crate::wire::PinIntentSpec>,
     pub pos_checked: usize,
     pub neg_checked: usize,
     pub min_pos_gate: f64,
@@ -79,13 +83,19 @@ pub(crate) fn extract_leaf_generator(
     let mode_grammar_entry = extract_mode_grammar_entry(&alloc.span);
 
     match alloc.wire.organ() {
+        Organ::MarginAssist { .. } | Organ::PinIntent { .. } | Organ::DampHeadwind { .. } => {
+            Err(V2CompilerError::WireIntegrity(
+                "physical organs must lower independently before tangent-generator coalescing"
+                    .into(),
+            ))
+        }
         Organ::ResidualRotation {
-            layer,
+            layer: _,
             target_dir,
             angle,
         } => {
             let (safe_dir, q_anti_opt) =
-                if let Some(ds_block) = geom.downstream_mlps.get(&(layer.get() + 1)) {
+                if let Some(ds_block) = geom.downstream_mlps.get(&(host_layer.get() + 1)) {
                     let (u_safe, q_anti, _) = discover_and_project_anti_echo(
                         name,
                         ds_block,

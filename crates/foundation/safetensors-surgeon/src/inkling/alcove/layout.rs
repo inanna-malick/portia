@@ -448,7 +448,7 @@ fn lower_sparse_2d_rows_into_plan(
     patch_plan
         .expected_shapes
         .insert(resolved_key.clone(), (*num_rows, hidden_size));
-    patch_plan.insert_edit(resolved_key, TensorEdit::ReplaceRows2D { rows_by_index })
+    patch_plan.insert_edit(resolved_key, TensorEdit::ReplaceRows2D { rows_by_index, append: None })
 }
 
 pub(in crate::inkling) fn lower_l23_attention_geodesic_patch(

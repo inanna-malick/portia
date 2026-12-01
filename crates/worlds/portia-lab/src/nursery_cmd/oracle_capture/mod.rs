@@ -1,6 +1,6 @@
 //! Genuine On-Policy Procedural Counterfactual Oracle Capture Harvester
 //! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling the unimodal `OrientTrunk`
-//! (paired slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
+//! (paired slots, `four-degree orientation target`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
 pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};

@@ -364,3 +364,28 @@ fn emit_r3b_circuit_plans_from_capture_jsons() {
         std::fs::write(out_dir.join(format!("circuit_plan_r5b_{tag}.json")), json).expect("write plan json");
     }
 }
+
+#[test]
+fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligations() {
+    use portia_core::{RecurrentLoopTopology,VisitStepIndex};
+    let mut overlay=ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B);
+    let plan=MarginAssistPlan{
+        band:portia_compiler::ir::StageBand::new(RecurrentLoopTopology::feed_forward(23),VisitStepIndex::new(16),VisitStepIndex::new(21)).unwrap(),
+        turns:3,angle_rad:SQL_ORIENT_MICROTURN_RAD};
+    let rule=EpistemicRuleTag::R8aWriteTargetRow;
+    overlay.margin_assists.insert(rule,plan);
+    let sql=elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"),1024,Some(15),22,Some(overlay)).unwrap();
+    let primary=sql.circuit.capture_plan().unwrap();
+    assert!(primary.requires_binding);
+    let turns:Vec<_>=primary.candidates.iter().filter(|l|l.rule.contains("/turn_")).collect();
+    assert_eq!(turns.len(),3);
+    assert!(turns.iter().all(|t|t.trigger==turns[0].trigger && t.sites.len()==6));
+    assert_eq!(sql.causal_stage_count,4);
+    assert_eq!(serde_json::from_value::<LoweredSqlCircuitPlan>(serde_json::to_value(&sql).unwrap()).unwrap(),sql);
+
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("uncaptured.json");
+    std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"lowered_circuit_plan":sql})).unwrap()).unwrap();
+    let err=read_sql_capture(&path).unwrap_err();
+    assert!(format!("{err:#}").contains("missing measured margin-assist obligation"));
+}

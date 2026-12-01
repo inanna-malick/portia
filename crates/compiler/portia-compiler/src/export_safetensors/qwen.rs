@@ -34,7 +34,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
+            Some(cartridge_json),
             &options.launch_options,
         )
         .context(
@@ -42,7 +42,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         )?;
         let (prov, site_cart) = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => {
-                bail!("cannot export unpatched base sentinel `none` to safetensors")
+                bail!("export requires a cartridge manifest")
             }
             InspectedCartridge::Site {
                 provenance,
@@ -53,6 +53,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 manifest,
             } => (provenance, WireSiteCartridgeManifestJson::from(&*manifest)),
         };
+        if !site_cart.pin_intents.is_empty() {
+            bail!("PinIntent requires a Qwen3.5 DeltaNet checkpoint");
+        }
         return export_inkling_3d_cartridge(
             checkpoint_dir,
             &site_cart,
@@ -70,7 +73,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     } else {
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
+            Some(cartridge_json),
             &options.launch_options,
         )
         .context(
@@ -78,7 +81,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         )?;
         match inspected {
             InspectedCartridge::UnpatchedBase { .. } => {
-                bail!("cannot export unpatched base sentinel `none` to safetensors")
+                bail!("export requires a cartridge manifest")
             }
             InspectedCartridge::Site { .. } => {
                 bail!(
@@ -130,7 +133,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             QwenExportPlacement::ZeroWidenIdentity {
                 widened_slots: cart.widened_slots,
             }
-        } else if !options.native_slot_edits.is_empty() || !manifest_native_slot_edits.is_empty() {
+        } else if cart.permanent_static.is_empty()
+            && cart.banks.is_empty()
+            && (!options.native_slot_edits.is_empty() || !manifest_native_slot_edits.is_empty())
+        {
             QwenExportPlacement::NativeSlotReplace
         } else {
             QwenExportPlacement::ActiveWiden {
@@ -138,10 +144,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             }
         });
     if !options.native_slot_edits.is_empty()
-        && !matches!(placement, QwenExportPlacement::NativeSlotReplace)
+        && matches!(placement, QwenExportPlacement::ZeroWidenIdentity { .. })
     {
         bail!(
-            "native_slot_edits requires QwenExportPlacement::NativeSlotReplace, got {}",
+            "native_slot_edits are incompatible with {}",
             placement.as_str()
         );
     }
@@ -222,7 +228,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let resolved_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> =
         if !options.native_slot_edits.is_empty() {
             options.native_slot_edits.clone()
-        } else if matches!(placement, QwenExportPlacement::NativeSlotReplace) {
+        } else if !manifest_native_slot_edits.is_empty() {
             verify_manifest_native_base_triplet_witnesses(
                 checkpoint_dir,
                 &hf,
@@ -234,10 +240,14 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             Vec::new()
         };
 
-    let has_aux_edits =
-        !resolved_projected_dense_edits.is_empty() || !cart.vocab_patches.is_empty();
+    let has_aux_edits = !resolved_projected_dense_edits.is_empty()
+        || !cart.vocab_patches.is_empty()
+        || !cart.pin_intents.is_empty();
     let (mut plan, exported_widened_slots) = match &placement {
         QwenExportPlacement::ZeroWidenIdentity { widened_slots } => {
+            if !cart.pin_intents.is_empty() {
+                bail!("ZeroWidenIdentity forbids active PinIntent heads");
+            }
             if !cart.vocab_patches.is_empty() {
                 bail!(
                     "ZeroWidenIdentity forbids vocab_patches ({} present); zero-widen identity control must have strictly 0 delta",
@@ -328,7 +338,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                         down_cols: bufs.down_cols,
                     });
                 }
-                let p = MlpWidenPlan {
+                let mut p = MlpWidenPlan {
                     layer_prefix: hf.layer_prefix.clone(),
                     num_layers: hf.num_layers,
                     hidden_size: hf.hidden_size,
@@ -340,10 +350,25 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 }
                 .into_patch_plan()
                 .context("safetensors-surgeon MlpWidenPlan validation failed")?;
+                if !resolved_native_slot_edits.is_empty() {
+                    NativeMlpSlotReplacePlan {
+                        layer_prefix: hf.layer_prefix.clone(),
+                        num_layers: hf.num_layers,
+                        hidden_size: hf.hidden_size,
+                        base_intermediate_size: hf.intermediate_size,
+                        target_layers: resolved_native_slot_edits.clone(),
+                        output_strategy: strategy,
+                    }
+                    .apply_before_widen(&mut p)?;
+                }
                 (p, added_slots)
             }
         }
     };
+
+    if !cart.pin_intents.is_empty() {
+        plan = pin_intent::lower(checkpoint_dir, &cart.pin_intents, plan)?;
+    }
 
     for proj in &resolved_projected_dense_edits {
         if proj.protected_input_subspace.hidden_dim() != proj.cols {
@@ -506,6 +531,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             plan.insert_edit(
                 layout.embed_tensor_key.clone(),
                 TensorEdit::ReplaceRows2D {
+                    append: None,
                     rows_by_index: embed_rows.clone(),
                 },
             )
@@ -521,6 +547,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                             plan.insert_edit(
                                 dup_key.to_string(),
                                 TensorEdit::ReplaceRows2D {
+                                    append: None,
                                     rows_by_index: embed_rows.clone(),
                                 },
                             )
@@ -532,6 +559,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                     plan.insert_edit(
                         layout.output_head_tensor_key.clone(),
                         TensorEdit::ReplaceRows2D {
+                            append: None,
                             rows_by_index: untied_head_rows,
                         },
                     )

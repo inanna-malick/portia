@@ -754,6 +754,7 @@ mod tests {
         plan.insert_edit(
             "a",
             TensorEdit::ReplaceRows2D {
+                append: None,
                 rows_by_index: BTreeMap::from([(0, vec![9.0_f32])]),
             },
         )

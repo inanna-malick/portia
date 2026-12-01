@@ -1,5 +1,39 @@
 use super::*;
 
+fn append_rows(
+    fill: &RowFill,
+    cols: usize,
+    dtype: Dtype,
+    size: usize,
+    buffer: &mut [u8],
+    writer: &mut dyn Write,
+    path: &Path,
+) -> Result<(), SurgeonError> {
+    match fill {
+        RowFill::Zeros { added_rows } => zeros(added_rows.get() * cols * size, writer, path)?,
+        RowFill::Values { data, .. } => values(dtype, data, buffer, writer, path)?,
+    }
+    Ok(())
+}
+fn append_cols(
+    fill: &ColFill,
+    row: usize,
+    dtype: Dtype,
+    size: usize,
+    buffer: &mut [u8],
+    writer: &mut dyn Write,
+    path: &Path,
+) -> Result<(), SurgeonError> {
+    match fill {
+        ColFill::Zeros { added_cols } => zeros(added_cols.get() * size, writer, path)?,
+        ColFill::Values { added_cols, data } => {
+            let added = added_cols.get();
+            let appended = &data[row * added..(row + 1) * added];
+            values(dtype, appended, buffer, writer, path)?;
+        }
+    }
+    Ok(())
+}
 fn output(writer: &mut dyn Write, bytes: &[u8], path: &Path) -> Result<(), SurgeonError> {
     writer.write_all(bytes).map_err(|source| SurgeonError::Io {
         path: path.to_owned(),
@@ -179,11 +213,11 @@ pub(crate) fn write(
                 }
             }
         }
-        TensorEdit::ReplaceRows2D { rows_by_index } => {
+        TensorEdit::ReplaceRows2D {
+            rows_by_index,
+            append,
+        } => {
             let (rows, cols) = (info.shape[0], info.shape[1]);
-            if rows == 0 || cols == 0 {
-                return Ok(());
-            }
             let row_bytes = cols * size;
             let mut cursor_row = 0usize;
             for (&row_index, row_values) in rows_by_index {
@@ -204,13 +238,16 @@ pub(crate) fn write(
                     writer,
                 )?;
             }
-        }
-        TensorEdit::ReplaceCols2D { cols_by_index } => {
-            let (rows, cols) = (info.shape[0], info.shape[1]);
-            if rows == 0 || cols == 0 {
-                return Ok(());
+            if let Some(fill) = append {
+                append_rows(fill, cols, info.dtype, size, buffer, writer, path)?;
             }
-            if cols_by_index.is_empty() {
+        }
+        TensorEdit::ReplaceCols2D {
+            cols_by_index,
+            append,
+        } => {
+            let (rows, cols) = (info.shape[0], info.shape[1]);
+            if cols_by_index.is_empty() && append.is_none() {
                 reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
                 return Ok(());
             }
@@ -235,6 +272,9 @@ pub(crate) fn write(
                         (cols - cursor_col) * size,
                         writer,
                     )?;
+                }
+                if let Some(fill) = append {
+                    append_cols(fill, row, info.dtype, size, buffer, writer, path)?;
                 }
             }
         }
@@ -314,25 +354,13 @@ pub(crate) fn write(
         TensorEdit::AppendRows2D { fill } => {
             let cols = info.shape[1];
             reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
-            match fill {
-                RowFill::Zeros { added_rows } => {
-                    zeros(added_rows.get() * cols * size, writer, path)?
-                }
-                RowFill::Values { data, .. } => values(info.dtype, data, buffer, writer, path)?,
-            }
+            append_rows(fill, cols, info.dtype, size, buffer, writer, path)?;
         }
         TensorEdit::AppendCols2D { fill } => {
             let (rows, cols) = (info.shape[0], info.shape[1]);
             for row in 0..rows {
                 reader.copy_range(start + (row * cols * size) as u64, cols * size, writer)?;
-                match fill {
-                    ColFill::Zeros { added_cols } => zeros(added_cols.get() * size, writer, path)?,
-                    ColFill::Values { added_cols, data } => {
-                        let added = added_cols.get();
-                        let appended = &data[row * added..(row + 1) * added];
-                        values(info.dtype, appended, buffer, writer, path)?;
-                    }
-                }
+                append_cols(fill, row, info.dtype, size, buffer, writer, path)?;
             }
         }
         TensorEdit::AppendVec1D { fill } => {

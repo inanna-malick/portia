@@ -23,6 +23,9 @@ use std::num::NonZeroU64;
 /// Linker table binding `(handle_id, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) margin_assists:
+        BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
+    pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     fibers: BTreeMap<(NonZeroU64, LayerIndex), RuleCaptureData>,
     layers_by_id: BTreeMap<NonZeroU64, BTreeSet<usize>>,
     key_spans: BTreeMap<(NonZeroU64, LayerIndex), KeySpanCapture>,
@@ -32,6 +35,17 @@ impl CaptureRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn bind_margin_assist(
+        &mut self,
+        trigger: TriggerHandle,
+        layer: LayerIndex,
+        envelope: crate::solvers::mlp::margin::MarginAssistCapture,
+    ) -> &mut Self {
+        self.margin_assists
+            .insert((trigger.raw_id(), layer), envelope);
+        self
     }
 
     pub fn bind_locus(&mut self, locus: Locus, capture: LocusCapture) -> &mut Self {

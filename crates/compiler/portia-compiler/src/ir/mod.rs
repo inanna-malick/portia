@@ -21,6 +21,7 @@
 
 pub mod bus;
 pub mod capture_plan;
+pub use capture_plan::placement;
 pub mod gqa;
 pub mod handles;
 pub mod lowered_plan;
@@ -32,6 +33,7 @@ pub use bus as epistemic_bus;
 pub use gqa as gqa_window;
 pub use gqa::pointer_actuation;
 
+pub use crate::wire::placement::{OrganRole, PlacementProfileReceipt, StageBand, StagePlacement};
 pub use capture_plan::{CapturePlan, CaptureStageSpec, EpistemicBusPlan};
 pub use epistemic_bus::{EpistemicBridgeAudit, EpistemicBus, Sign};
 pub use gqa_window::{GqaWindow, HeadPartition, NonEmptyHeads, PointerActuation};
@@ -43,28 +45,53 @@ pub use lowered_plan::{
 };
 pub use organ::{
     DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
+    SlotFootprint,
 };
 
 use crate::error::V2CompilerError;
 use portia_core::hylo::{Collapsible, Expandable, MappableFrame, PartiallyApplied};
-use portia_core::LayerIndex;
+use portia_core::{LayerIndex, LoopSiteCoord};
 use serde::{Deserialize, Serialize};
 use std::ops::{BitAnd, BitOr, Shr};
 
 /// Single-locus 2-slot `SO(d)` wire (`trigger` + `organ` + optional leaf name).
 /// Both `Locus` (`0 / +θ`) and `Axis` (`-θ / 0 / +θ`) drive any `Organ` uniformly!
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WireLeaf {
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireLeaf<P = StagePlacement> {
+    pub placement: P,
     pub trigger: TriggerHandle,
     pub organ: Organ,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_name: Option<String>,
+}
+
+impl<P> Serialize for WireLeaf<P> where P: Serialize + PartialEq + From<LoopSiteCoord> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let canonical = P::from(self.organ.host_mlp_layer().into());
+        let mut state = serializer.serialize_struct("WireLeaf", 2 + usize::from(self.placement != canonical) + usize::from(self.leaf_name.is_some()))?;
+        state.serialize_field("trigger", &self.trigger)?;
+        state.serialize_field("organ", &self.organ)?;
+        if let Some(name) = &self.leaf_name { state.serialize_field("leaf_name", name)?; }
+        if self.placement != canonical { state.serialize_field("placement", &self.placement)?; }
+        state.end()
+    }
+}
+
+impl<'de,P: Deserialize<'de> + From<LoopSiteCoord>> Deserialize<'de> for WireLeaf<P> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self,D::Error> {
+        #[derive(Deserialize)]
+        struct Raw<P> { trigger: TriggerHandle, organ: Organ, leaf_name: Option<String>, placement: Option<P> }
+        let raw = Raw::<P>::deserialize(d)?;
+        let placement = raw.placement.unwrap_or_else(|| P::from(raw.organ.host_mlp_layer().into()));
+        Ok(Self { placement, trigger: raw.trigger, organ: raw.organ, leaf_name: raw.leaf_name })
+    }
 }
 
 impl WireLeaf {
     #[must_use]
     pub const fn new(trigger: TriggerHandle, organ: Organ) -> Self {
         Self {
+            placement: StagePlacement::Fixed {site: LoopSiteCoord::from_layer(organ.host_mlp_layer())},
             trigger,
             organ,
             leaf_name: None,
@@ -97,8 +124,20 @@ impl WireLeaf {
 
     #[inline]
     #[must_use]
-    pub const fn host_mlp_layer(&self) -> LayerIndex {
-        self.organ.host_mlp_layer()
+    pub fn host_mlp_layer(&self) -> Result<LayerIndex, V2CompilerError> {
+        match self.requested_placement() {
+            StagePlacement::Fixed { site } if site.visit.get() == 0 && site.layer == self.organ.host_mlp_layer() => Ok(site.layer),
+            _ => Err(placement::error("placement must be bound to physical checkpoint geometry before allocation")),
+        }
+    }
+
+    pub fn requested_placement(&self) -> StagePlacement {
+        self.placement
+    }
+
+    pub fn with_placement(mut self, placement: StagePlacement) -> Self {
+        self.placement = placement;
+        self
     }
 
     #[inline]
@@ -156,21 +195,21 @@ impl MappableFrame for CircuitFrame<PartiallyApplied> {
 
 /// Compositional 6-Organ `Circuit` AST (`recursion`-backed).
 #[derive(Debug, Clone, PartialEq)]
-pub enum Circuit {
-    Wire(Box<WireLeaf>),
-    Parallel(Box<Circuit>, Box<Circuit>),
-    Seq(Box<Circuit>, Box<Circuit>),
+pub enum Circuit<P = StagePlacement> {
+    Wire(Box<WireLeaf<P>>),
+    Parallel(Box<Self>, Box<Self>),
+    Seq(Box<Self>, Box<Self>),
     Inhibit {
-        high: Box<Circuit>,
-        low: Box<Circuit>,
+        high: Box<Self>,
+        low: Box<Self>,
     },
     Mounted {
         span: HostSpan,
-        inner: Box<Circuit>,
+        inner: Box<Self>,
     },
     Scoped {
         segment: String,
-        inner: Box<Circuit>,
+        inner: Box<Self>,
     },
 }
 
@@ -178,7 +217,143 @@ pub enum Circuit {
 pub type IntentExpr = Circuit;
 pub type IntentExprFrame<Child> = CircuitFrame<Child>;
 
+/// A named span unblends competing habits before a measured read and a causal handoff.
+pub struct Stance {
+    name: String,
+}
+pub struct ReleasedStance {
+    name: String,
+    brake: Circuit,
+}
+pub struct ReadStance {
+    name: String,
+    brake: Circuit,
+    reader: Circuit,
+}
+
+impl Stance {
+    pub fn release(self, brake: Circuit) -> ReleasedStance {
+        ReleasedStance {
+            name: self.name,
+            brake,
+        }
+    }
+}
+impl ReleasedStance {
+    pub fn read(self, reader: Circuit) -> ReadStance {
+        ReadStance {
+            name: self.name,
+            brake: self.brake,
+            reader,
+        }
+    }
+}
+impl ReadStance {
+    pub fn handoff(self, action: Circuit) -> Result<Circuit, V2CompilerError> {
+        let mut release_count = 0;
+        for leaf in self.brake.leaves() {
+            match leaf.organ() {
+                Organ::DampHeadwind { .. } => release_count += 1,
+                _ => {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "stance release requires headwind damping".into(),
+                    ))
+                }
+            }
+        }
+        if release_count == 0 || self.name.trim().is_empty() {
+            return Err(V2CompilerError::WireIntegrity(
+                "stance needs a name and a headwind release".into(),
+            ));
+        }
+        let program = self.brake.then(self.reader).then(action).scoped(self.name);
+        program.capture_plan()?;
+        Ok(program)
+    }
+}
+
+impl<P> Circuit<P> {
+    pub(crate) fn map_wires<Q, E>(&self, f: &mut impl FnMut(&WireLeaf<P>) -> Result<WireLeaf<Q>, E>) -> Result<Circuit<Q>, E> {
+        Ok(match self {
+            Self::Wire(w) => Circuit::Wire(Box::new(f(w)?)),
+            Self::Parallel(a,b) => Circuit::Parallel(Box::new(a.map_wires(f)?), Box::new(b.map_wires(f)?)),
+            Self::Seq(a,b) => Circuit::Seq(Box::new(a.map_wires(f)?), Box::new(b.map_wires(f)?)),
+            Self::Inhibit {high,low} => Circuit::Inhibit {high:Box::new(high.map_wires(f)?),low:Box::new(low.map_wires(f)?)},
+            Self::Mounted {span,inner} => Circuit::Mounted {span:span.clone(),inner:Box::new(inner.map_wires(f)?)},
+            Self::Scoped {segment,inner} => Circuit::Scoped {segment:segment.clone(),inner:Box::new(inner.map_wires(f)?)},
+        })
+    }
+}
+
+impl Circuit<LoopSiteCoord> {
+    /// A physical layer manifest has no representation for an additional loop visit.
+    pub fn into_physical(&self) -> Result<Circuit, V2CompilerError> {
+        self.map_wires(&mut |w| {
+            let site = w.placement;
+            if site.visit.get() != 0 { return Err(placement::error("physical layer manifest cannot address a nonzero loop visit")); }
+            Ok(WireLeaf { placement: StagePlacement::Fixed {site}, trigger: w.trigger, organ: w.organ.at_layer(site.layer)?, leaf_name: w.leaf_name.clone() })
+        })
+    }
+}
+
 impl Circuit {
+    pub fn stance(name: impl Into<String>) -> Stance {
+        Stance { name: name.into() }
+    }
+
+    /// Apply one measured decision at the same pivot through consecutive physical stages.
+    pub fn adiabatic(
+        trigger: TriggerHandle,
+        stages: impl IntoIterator<Item = (LayerIndex, Vec<f64>, crate::numerics::sod::ChordalAngleRad)>,
+    ) -> Result<Self, V2CompilerError> {
+        let stages: Vec<_> = stages.into_iter().collect();
+        if !(2..=4).contains(&stages.len())
+            || stages
+                .windows(2)
+                .any(|w| w[0].0.get().checked_add(1) != Some(w[1].0.get()))
+            || stages.iter().any(|(_, d, a)| {
+                d.is_empty()
+                    || d.iter().any(|v| !v.is_finite())
+                    || !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&a.radians())
+            })
+        {
+            return Err(V2CompilerError::WireIntegrity(
+                "adiabatic assist needs 2–4 consecutive measured sites with 3–5 degree turns"
+                    .into(),
+            ));
+        }
+        stages
+            .into_iter()
+            .map(|(layer, target_dir, angle)| {
+                Self::wire(WireLeaf::new(
+                    trigger,
+                    Organ::MarginAssist {
+                        layer,
+                        target_dir,
+                        angle,
+                    },
+                ))
+            })
+            .reduce(Self::then)
+            .ok_or_else(|| V2CompilerError::WireIntegrity("empty adiabatic sequence".into()))
+    }
+
+    fn leaves(&self) -> Vec<&WireLeaf> {
+        let mut leaves = Vec::new();
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                Self::Wire(wire) => leaves.push(wire.as_ref()),
+                Self::Seq(a, b) | Self::Parallel(a, b) | Self::Inhibit { high: a, low: b } => {
+                    pending.push(b);
+                    pending.push(a);
+                }
+                Self::Scoped { inner, .. } | Self::Mounted { inner, .. } => pending.push(inner),
+            }
+        }
+        leaves
+    }
+
     #[must_use]
     pub fn wire(leaf: WireLeaf) -> Self {
         Self::Wire(Box::new(leaf))

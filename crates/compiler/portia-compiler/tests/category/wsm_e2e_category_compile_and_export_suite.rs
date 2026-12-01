@@ -966,6 +966,32 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         "DevGuard sibling pair must fail closed in G_pair fitting"
     );
 
+    // Bind both organs through the public file compiler. Select L1 from L0 and L1
+    // candidates and verify the same decision accompanies every emitted control.
+    let mut measured = spec_val.clone();
+    let topology = json!({"prelude_layers": 2, "loop_layers": 0, "loop_passes": 1, "coda_layers": 0});
+    let mut curves = serde_json::Map::new();
+    for (i,role) in ["readability","causal_leverage"].into_iter().enumerate() {
+        let name = format!("profile_{i}");
+        let w = &mut measured["lowered_circuit_plan_v2"]["circuit"]["Parallel"][i]["Wire"];
+        w["leaf_name"] = json!(name);
+        w["organ"]["ResidualRotation"]["layer"] = json!(0);
+        w["placement"] = json!({"kind":"profile_guided","role":role,"constraint":{"topology":topology,"first":0,"last":1}});
+        curves.insert(name, json!([{"site":"0","readability":-1.0,"causal_leverage":-2.0},{"site":"1","readability":2.0,"causal_leverage":3.0}]));
+    }
+    measured["placement_measurements"] = json!({"topology":topology, "curves":curves});
+    let mpath=tmp.path().join("profile.json");
+    std::fs::write(&mpath,serde_json::to_vec(&measured).unwrap()).unwrap();
+    let resolved=compile_category_v2_bundle(&mpath,false,&active_out).unwrap();
+    let receipt=resolved.manifest.placement_profile.as_ref().unwrap();
+    assert_eq!(receipt.total_score, 5.0);
+    assert!(receipt.leaves.iter().all(|leaf| leaf.chosen.layer.get()==1));
+    assert!(resolved.manifest.permanent_static.contains_key(&LayerIndex::new(1)));
+    for path in [&sham_out, &perm_out].into_iter().chain(resolved.slot_ablation_out_jsons.iter()) {
+        let emitted: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(parse_manifest_or_nested(&emitted).placement_profile.as_ref(), Some(receipt));
+    }
+
     let mut sc_bytes = std::fs::read(&sidecar_path).unwrap();
     let last_idx = sc_bytes.len() - 1;
     sc_bytes[last_idx] ^= 0x01;

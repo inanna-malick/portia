@@ -25,7 +25,6 @@ pub use launch::{
     ResolvedWorkerCartridge,
 };
 pub use mount_state::{
-    is_unpatched_base_cartridge_sentinel,
     resolve_cartridge_request_spec_with_env, resolve_effective_cartridge_request_spec,
     validate_cartridge_request, MountedCartridgeState, RuntimeProvenance,
 };
