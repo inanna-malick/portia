@@ -373,9 +373,22 @@ fn finalize_oracle_capture_harvest(
         "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
         assembled.obligations.len()
     );
+    let mut readout_ids=assembled.payload_token_vec.clone();
+    if let Some(close)=setup.plan.stance.as_ref().and_then(|stance|stance.thinking_close) {
+        readout_ids.push(close.get());
+        for decision in &harvester.evidence.decisions {
+            if harvester.row_trajectory_ids[decision.router_row]%2!=0 {continue;}
+            if let Some(emission)=decision.post_think.as_ref().and_then(|t|t.model_emission.as_ref()) {
+                if emission.stop_reason.is_some_and(|why|why.is_censored()){
+                    readout_ids.extend(emission.token_ids.last().copied());
+                }
+            }
+        }
+        readout_ids.sort_unstable();readout_ids.dedup();
+    }
     let mut weight_geometry = CompilerWeightGeometrySpec::extract_from_checkpoint(
         &setup.checkpoint_dir,
-        &CheckpointGeometryOptions::new(Some(setup.resolved_layer), &assembled.payload_token_vec),
+        &CheckpointGeometryOptions::new(Some(setup.resolved_layer), &readout_ids),
     )
     .with_context(|| {
         format!(
