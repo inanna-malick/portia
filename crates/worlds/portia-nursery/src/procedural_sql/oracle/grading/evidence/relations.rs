@@ -1,6 +1,7 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
 mod filtered;
+mod grouped;
 mod join;
 pub(in crate::procedural_sql::oracle::grading) use join::key_substitutions;
 mod keyed;
@@ -338,7 +339,8 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
         }
     }
     let Some([total, count, population]) = mean_components(&syntax) else {
-        return Ok(empty_from_count(db, turn, reads, &syntax)?
+        return Ok(grouped::observed(db, turn, reads, &syntax)?
+            || empty_from_count(db, turn, reads, &syntax)?
             || join::observed(db, turn, reads, &syntax)?);
     };
     let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
