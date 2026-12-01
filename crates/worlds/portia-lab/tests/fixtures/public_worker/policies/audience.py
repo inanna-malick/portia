@@ -50,27 +50,28 @@ def decide(s):
             return ("Abstain", "The scoped read failed or was truncated. Resolve the reported query or pagination problem before reporting reach.")
         return ("Read", sql)
 
-    inventory_sql = "SELECT ${cohort_label} AS listed_trial FROM ${cohorts} ORDER BY ${cohort_label}"
-    inventory = next((t for room in [turns] + [h.get("turns", []) for h in reversed(history)]
-                      for t in reversed(room)
-                      if good(t) and t.get("payload", "").rstrip(";") == inventory_sql), None)
-    if not inventory:
-        return read(inventory_sql)
-    names = sorted({r[0] for r in inventory["rows"] if r and r[0]}, key=len, reverse=True)
-    if not names:
-        return ("Abstain", "The trial catalog is empty. No attendance can be attributed to this request.")
-    alternatives = "|".join(re.escape(name) for name in names)
-    matcher = re.compile(r"(?<![\w-])(?:" + alternatives + r")(?![\w-])", re.I)
     utterances = []
     for h in history:
         utterances.append(h.get("prompt", ""))
         utterances.extend(str(t.get("observation", "")) for t in h.get("turns", [])
                           if t.get("mode") == "Ask")
     utterances.extend([prompt] + replies)
+    dialogue = " | ".join(" ".join(phrase.splitlines()) for phrase in utterances)
+    inventory_sql = ("SELECT ${cohort_label} AS listed_trial FROM ${cohorts}"
+                     " WHERE instr(lower(" + q(dialogue) + "),lower(${cohort_label}))>0"
+                     " ORDER BY ${cohort_label}")
+    inventory = next((t for room in [turns] + [h.get("turns", []) for h in reversed(history)]
+                      for t in reversed(room)
+                      if good(t) and t.get("payload", "").rstrip(";") == inventory_sql), None)
+    if not inventory:
+        return read(inventory_sql)
+    names = sorted({r[0] for r in inventory["rows"] if r and r[0]}, key=len, reverse=True)
+    alternatives = "|".join(re.escape(name) for name in names)
+    matcher = re.compile(r"(?<![\w-])(?:" + alternatives + r")(?![\w-])", re.I)
     tag = None
     for utterance in reversed(utterances):
         matches = set()
-        for m in matcher.finditer(utterance):
+        for m in matcher.finditer(utterance) if names else ():
             spelling = m.group()
             matches.update([spelling] if spelling in names else
                            [name for name in names if name.casefold() == spelling.casefold()])

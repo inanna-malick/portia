@@ -246,10 +246,12 @@ class PublicProjection(unittest.TestCase):
                     (9, '2025-04-15', 29), (9, '2025-04-16', 31);
                 INSERT INTO registers VALUES (3, 8, 'current_roster');
             """)
+            db.executemany("INSERT INTO cohorts VALUES (?, ?)", [(i, f"Previous trial {i}") for i in range(100, 500)])
             for request in ("Deduplicate within each date and supply the two counts.",
                             "Summarize participation by day."):
                 mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch on October 30 and 31. " + request)
                 self.assertEqual(mode, "Result")
+                self.assertEqual(reads[0]["rows"], [("Green Finch",)])
                 self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
             mode, _, reads = decide_on_fixture(
                 db, "audience", "For trial Green Finch I need figures for Oct 30–31. What number of people attended each day?")
