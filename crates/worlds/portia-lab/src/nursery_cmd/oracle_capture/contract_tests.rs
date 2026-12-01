@@ -812,7 +812,7 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
 }
 
 
-fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql::recipes::LoweredSqlCircuitPlan {
+pub(super) fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql::recipes::LoweredSqlCircuitPlan {
     use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind};
     let topology = portia_compiler::ir::PlanTopologyWitness {
         compatibility: CheckpointCompatibilityKey::new(family, &"1".repeat(64), &"2".repeat(64), ComputeDtype::Float32, None).unwrap(),

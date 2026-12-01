@@ -51,6 +51,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let cfg = OracleCaptureHarvestConfig {
         stance_probe: Some(probe),
         receiver_rails: None,
+        rollout_report: None,
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         checkpoint_dir: Some(ckpt_dir),
         episodes: 2,

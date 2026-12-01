@@ -4,6 +4,7 @@
 mod outlier;
 pub(super) mod operands;
 pub(super) mod rails;
+pub(super) mod rollout;
 mod semantic;
 pub(super) mod stance;
 
@@ -55,6 +56,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     decision_evidence: &super::evidence::DecisionEvidence,
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
+    rollouts: &rollout::Rows,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
@@ -82,7 +84,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
                 let fold = CalibrationWorldFingerprint::evidence_fold(*trajectory);
                 let history = match interned.entry((row, role)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.or_else(|| rollouts.get(&row).map(|(_,spans)|spans.clone())).map(|spans| {
                         let index = evidence.physical_histories.tapes.len();
                         evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory { intervention: None,
                             world_id:world_id.clone(), pack:pack.clone(), fold, role, spans,
@@ -97,6 +99,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
+    evidence.physical_histories.rollout_rows = rollouts.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs)?;
     Ok(evidence)
 }
@@ -114,7 +117,7 @@ fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
 impl CalibrationWorldFingerprint {
     fn evidence_fold(world: u32) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
         use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
-        if world % 2 == 0 { EvidenceFold::Fit } else { EvidenceFold::Guard }
+        if world.is_multiple_of(2) { EvidenceFold::Fit } else { EvidenceFold::Guard }
     }
 
     pub(super) fn fold(&self) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {

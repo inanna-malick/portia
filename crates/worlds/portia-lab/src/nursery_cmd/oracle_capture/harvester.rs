@@ -365,7 +365,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         }
     }
 
-    fn push_captured_state(
+    pub(super) fn push_captured_state(
         &mut self,
         layers: &portia_compiler::wire_layer::LayerMap<CapturedLayerState>,
         bank: WireBankKey,
