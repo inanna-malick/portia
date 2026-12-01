@@ -87,6 +87,8 @@ impl<'a> StageTraversal<'a> {
             &layout.allocation,
             mode,
         )?;
+        anyhow::ensure!(mode == CompilationMode::WindTunnelRapid || missing.is_empty(),
+            "release has uninhabited physical groups: {missing:?}");
         let retained = (0..layout.allocation.coalesced_groups.len())
             .filter(|g| !missing.contains_key(g))
             .collect();
