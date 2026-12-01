@@ -55,13 +55,7 @@ impl NativeControlArtifact {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeRealization {
     /// Outcomes under raw and scaffolded calibration prompts, grouped by obligation and domain.
-    pub scaffold_guard_outcomes: BTreeMap<
-        String,
-        BTreeMap<
-            crate::discovery::epistemic::stance::StanceDomain,
-            crate::discovery::epistemic::stance::StanceGuardOutcomes,
-        >,
-    >,
+    pub scaffold_guard_outcomes: super::StanceGuardSummary,
     pub schema_version: String,
     pub model_family: Option<String>,
     pub placement_kind: String,

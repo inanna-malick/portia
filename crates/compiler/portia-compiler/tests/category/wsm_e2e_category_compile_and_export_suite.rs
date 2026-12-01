@@ -1,5 +1,5 @@
 //! End-to-end non-mocked integration suite for Brick `2C2` (`wsm_e2e_category_compile_and_export_suite`):
-//! - `cartridge_compile::category_v2::{is_category_v2_compile_input, compile_category_v2_bundle}`:
+//! - `cartridge_compile::category_v2::{is_category_v2_compile_input, realize_fixture}`:
 //!   `LoweredCircuitPlan` (`portia-circuit-plan-v2`) validation guards, `.safetensors` activation
 //!   sidecar hydration + `SidecarBindingReceipt` tamper detection, `sibling_cov` nuisance
 //!   conditioning, `Qwen3` (`DirectWeight`) vs `Qwen3.5` (`OnePlusOffset`) `norm_weight` scaling,
@@ -13,12 +13,16 @@
 //!   `tensor_byte_delta == 0`, Qwen3 FIM rows `151659..=151664` preserved bit-exact) and strict
 //!   `ZeroWidenIdentity` rejection of `vocab_patches` and `projected_dense_edits`.
 
+#[path = "../support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::realize_fixture;
+use portia_compiler::cartridge_compile as native_api;
 #[path = "../checkpoint/qwen3_tokenizer.rs"]
 mod qwen3_tokenizer;
 
 use half::bf16;
 use portia_compiler::cartridge_compile::{
-    compile_category_v2_bundle, is_category_v2_compile_input,
+    is_category_v2_compile_input,
 };
 use portia_compiler::concolic::label_permuted::TwinFamilyFitGroup;
 use portia_compiler::discovery::sibling_cov::{
@@ -565,11 +569,11 @@ fn category_v2_input_detection_and_validation_guards() {
     .unwrap();
     assert!(is_category_v2_compile_input(&no_topo_spec_path).expect("detect nested v2 plan"));
     assert!(
-        compile_category_v2_bundle(&no_topo_spec_path, false, &tmp.path().join("out_no_topo_bad.json"))
+        realize_fixture(&no_topo_spec_path, false, &tmp.path().join("out_no_topo_bad.json"))
             .is_err(),
         "missing topology must fail closed when allow_synthetic_fixture_targets == false"
     );
-    let ok_synth = compile_category_v2_bundle(
+    let ok_synth = realize_fixture(
         &no_topo_spec_path,
         true,
         &tmp.path().join("out_no_topo_ok.json"),
@@ -604,7 +608,7 @@ fn category_v2_input_detection_and_validation_guards() {
     .unwrap();
     assert!(is_category_v2_compile_input(&no_circuit_path).expect("detect flat v2 plan"));
     assert!(
-        compile_category_v2_bundle(&no_circuit_path, false, &tmp.path().join("out_no_circ.json"))
+        realize_fixture(&no_circuit_path, false, &tmp.path().join("out_no_circ.json"))
             .is_err(),
         "non-ZeroWidenIdentity v2 plan without circuit or slot obligations must fail closed"
     );
@@ -637,7 +641,7 @@ fn category_v2_input_detection_and_validation_guards() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&dyn_on_static_path, false, &tmp.path().join("out_dyn_bad.json"))
+        realize_fixture(&dyn_on_static_path, false, &tmp.path().join("out_dyn_bad.json"))
             .is_err(),
         "DynamicBank mount inside StaticHfSafetensors must fail closed"
     );
@@ -732,8 +736,8 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     });
     std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec_val).unwrap()).unwrap();
 
-    let bundle = compile_category_v2_bundle(&spec_path, false, &active_out)
-        .expect("compile_category_v2_bundle widened with sidecar & controls");
+    let bundle = realize_fixture(&spec_path, false, &active_out)
+        .expect("realize_fixture widened with sidecar & controls");
     assert_eq!(bundle.widened_slots, 2);
     assert_eq!(bundle.native_replaced_slots, 0);
     assert!(bundle.exact_bf16_zero_verified);
@@ -847,7 +851,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     uncond_val["emit_label_permuted_out"] = Value::Null;
     uncond_val["emit_slot_ablations_dir"] = Value::Null;
     std::fs::write(&uncond_spec_path, serde_json::to_vec_pretty(&uncond_val).unwrap()).unwrap();
-    let uncond_bundle = compile_category_v2_bundle(
+    let uncond_bundle = realize_fixture(
         &uncond_spec_path,
         false,
         &tmp.path().join("widened_uncond.json"),
@@ -924,7 +928,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
             .unwrap(),
         )
         .unwrap();
-        compile_category_v2_bundle(&sp, false, &op).expect("compile convention")
+        realize_fixture(&sp, false, &op).expect("compile convention")
     };
 
     let q3_out = run_convention(qwen3_topo(2), RmsNormWeightConvention::DirectWeight, "qwen3");
@@ -947,7 +951,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     let dev_guard_spec = tmp.path().join("dev_guard_bad.json");
     std::fs::write(&dev_guard_spec, serde_json::to_vec_pretty(&dev_guard_val).unwrap()).unwrap();
     assert!(
-        compile_category_v2_bundle(&dev_guard_spec, false, &tmp.path().join("dev_guard_out.json"))
+        realize_fixture(&dev_guard_spec, false, &tmp.path().join("dev_guard_out.json"))
             .is_err(),
         "DevGuard sibling pair must fail closed in G_pair fitting"
     );
@@ -988,7 +992,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
 
     let mpath=tmp.path().join("profile.json");
     std::fs::write(&mpath,serde_json::to_vec(&measured).unwrap()).unwrap();
-    let err=compile_category_v2_bundle(&mpath,false,&active_out).unwrap_err();
+    let err=realize_fixture(&mpath,false,&active_out).unwrap_err();
     assert!(format!("{err:#}").contains("requires physical slot-group captures"));
 
     // Ordinary single-slot controls still consume layer-specific RMSNorm and decision captures.
@@ -1014,18 +1018,18 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         "promote_unembed":promote, "suppress_unembed":suppress
     })).collect::<Vec<_>>());
     std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
-    let both = compile_category_v2_bundle(&mpath, false, &active_out).unwrap();
+    let both = realize_fixture(&mpath, false, &active_out).unwrap();
     assert_eq!(both.manifest.permanent_static.keys().map(|k| k.get()).collect::<Vec<_>>(), [0,1]);
     let perm: Value = serde_json::from_slice(&std::fs::read(&perm_out).unwrap()).unwrap();
     assert_eq!(parse_manifest_or_nested(&perm).placement_profile, both.manifest.placement_profile);
     measured["positive_activations"] = json!(fx.pos);
     std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
-    let err = compile_category_v2_bundle(&mpath, false, &active_out).unwrap_err();
+    let err = realize_fixture(&mpath, false, &active_out).unwrap_err();
     assert!(format!("{err:#}").contains("layer-tagged fit"));
     measured.as_object_mut().unwrap().remove("positive_activations");
     measured["norm_weight_by_layer"].as_object_mut().unwrap().remove("1");
     std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
-    let err = compile_category_v2_bundle(&mpath, false, &active_out).unwrap_err();
+    let err = realize_fixture(&mpath, false, &active_out).unwrap_err();
     assert!(format!("{err:#}").contains("norm_weight for selected layer 1"));
 
     let mut sc_bytes = std::fs::read(&sidecar_path).unwrap();
@@ -1033,7 +1037,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     sc_bytes[last_idx] ^= 0x01;
     std::fs::write(&sidecar_path, &sc_bytes).unwrap();
     assert!(
-        compile_category_v2_bundle(&spec_path, false, &tmp.path().join("tampered_out.json"))
+        realize_fixture(&spec_path, false, &tmp.path().join("tampered_out.json"))
             .is_err(),
         "tampered activation sidecar must fail SidecarBindingReceipt verification"
     );
@@ -1168,8 +1172,8 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
     )
     .unwrap();
 
-    let out = compile_category_v2_bundle(&native_spec_path, false, &native_out)
-        .expect("compile_category_v2_bundle NativeSlotReplace");
+    let out = native_fixture::realize_fixture_at(&native_spec_path, false, &native_out, Some(&ckpt_dir))
+        .expect("realize_fixture NativeSlotReplace");
     assert_eq!(out.widened_slots, 0);
     assert_eq!(out.native_replaced_slots, 2);
     assert!(out.exact_bf16_zero_verified);
@@ -1360,7 +1364,7 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
     assert_eq!(sham_export_rcpt.patch_receipt.tensor_byte_delta, 0);
 
     // [witness]: When all native slots are strongly active (`max_allowed_ablation_delta_l2 = 0.01`),
-    // `compile_category_v2_bundle` must fail closed instead of overwriting active neurons.
+    // `realize_fixture` must fail closed instead of overwriting active neurons.
     let (_, active_block_json, _, _, _) = build_qwen3_ckpt(tmp.path(), d, m, true, 0.01);
     let infeas_spec_path = tmp.path().join("native_infeasible_spec.json");
     std::fs::write(
@@ -1382,7 +1386,7 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&infeas_spec_path, false, &tmp.path().join("infeas_out.json"))
+        realize_fixture(&infeas_spec_path, false, &tmp.path().join("infeas_out.json"))
             .is_err(),
         "infeasible native slot ablation must fail closed"
     );

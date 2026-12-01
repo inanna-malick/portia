@@ -414,4 +414,4 @@ fn solve_within_covariance(z: &[Vec<f64>], shifts: &[Vec<f64>], ridge: f64) -> [
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
