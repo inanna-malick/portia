@@ -21,7 +21,7 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 
 - `src/wire/placement.rs` owns checkpoint-bounded visit bands. Its `placement/evidence.rs` validates signed whitened readability and physical four-degree motor measurements, disjoint fit/guard worlds and replayable allocation choices.
 
-`wire/manifest/executable.rs` binds every executable field of a headwind- or margin-certified manifest to its physical audit, including companion bank slots, native replacements and recurrent controls. Physical layer coordinates have the same binding after site-manifest conversion.
+`wire/manifest/executable.rs` binds every executable field of a headwind- or margin-certified manifest to its physical audit, including companion bank slots, native replacements and recurrent controls. Physical layer coordinates have the same binding after site-manifest conversion. `MarginAssistAudit` in `wire/mod.rs` records the requested turn, the count and extrema of observed saturated turns, and the largest unsaturated turn and overshoot in degrees. `wire/receipt.rs` validates these measurements with the pivot and release counts.
 
 - Placement measurements can carry checkpoint, hook, target polarity, and disjoint fit/guard world provenance. The compiled manifest records studies selected outside the DP in `placement_study`. A donor observation certifies only its own intervention.
 
