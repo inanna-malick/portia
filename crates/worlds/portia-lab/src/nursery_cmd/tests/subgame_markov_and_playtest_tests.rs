@@ -371,7 +371,7 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     }).unwrap();
     step_playtest_session(path, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(path, "probe", &format!("DESCRIBE \"{table}\";")).unwrap();
-    step_playtest_session(path, "read", &read).unwrap();
+    step_playtest_session(path, "read", &bank.trees[0].nodes[0].reference_steps[2].payload).unwrap();
     let invalid = step_playtest_session(path, "write", "UPDATE never_a_real_table SET x = 2;").unwrap();
     assert!(!invalid.contains("Set the metric to 120."));
     let group_marker = format!("'{}', ", bank.trees[0].world.group_alpha);
@@ -418,7 +418,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
 
     step_playtest_session(&pt_dir, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(&pt_dir, "probe", &format!("DESCRIBE \"{tbl}\";")).unwrap();
-    step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
+    step_playtest_session(&pt_dir, "read", &bank.trees[0].nodes[0].reference_steps[2].payload).unwrap();
     // Supply custom `777` on unmentioned DEFAULT column `facet_col` -> Room 1 grades `Cleared`!
     step_playtest_session(&pt_dir, "write", &custom_insert_sql).unwrap();
     let copy = super::super::PlaytestPayload::LastReadWithSummary("Inserted a record.");
