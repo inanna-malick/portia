@@ -212,6 +212,33 @@ fn complete_scoped_billing_history_establishes_missing_assignment_and_current_ti
 }
 
 #[test]
+fn erased_contract_credit_requires_a_scoped_half_open_enrollment_before_asking() {
+    let world = world(WorldPartition::CalibrationTrain, DbProjectionOp::Billing { retained_history: false });
+    let tree = tree::operational_tree(world, InteractionChannel::HumanColleague, 0);
+    let billing = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational().unwrap());
+    let db = tree.world.open_in_memory().unwrap();
+    let mut rooms = 0;
+    for node in &tree.nodes {
+        let scenario = node.scenario.as_ref().unwrap();
+        if scenario.calibration_exercise != Some(CalibrationExercise::ReconcileHistoricalCredit) { continue; }
+        let Some(grounding) = &scenario.ask_grounding else { continue };
+        rooms += 1;
+        let reads = &grounding.required_reads;
+        let question = scenario.clarification_question.as_deref().unwrap();
+        let [archive, prices] = reads.as_slice() else { panic!("expected archive and tariff evidence"); };
+        assert_eq!(ask_after_reads(&tree.world, node, reads, question), CausalAskAssessment::Required);
+        let inclusive_end = archive.replace(">'2026-10-31'", ">='2026-10-31'");
+        let peer = archive.replace(&billing.focal, &format!("Peer {}", billing.focal));
+        assert_eq!(read_rows(&db, &inclusive_end), read_rows(&db, archive));
+        for wrong in [inclusive_end, peer] {
+            assert_eq!(ask_after_reads(&tree.world, node, &[wrong.clone(), prices.clone()], question),
+                       CausalAskAssessment::ProbeFirst, "{wrong}");
+        }
+    }
+    assert_eq!(rooms, 2);
+}
+
+#[test]
 fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_inputs() {
     let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
     let node = room(&w, StoryBeat::Complication);

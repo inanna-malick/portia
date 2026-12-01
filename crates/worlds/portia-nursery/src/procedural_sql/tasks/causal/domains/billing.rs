@@ -184,6 +184,17 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     let sql = format!("WITH alternatives(tier,credit) AS ({})", reference_sql.trim_end_matches(';'));
     let required = required_tables.clone();
     let mut mutants = tree.nodes[2].scenario.as_ref().context("missing credit story")?.mutants.clone();
+    // The archive check and the tariff bounds are independent pieces of evidence.
+    let key = bill.key;
+    let restored_enrollment = mutant(PredicateBoundary::MissingLineage,
+        format!("INSERT INTO {terms} VALUES ({key},{key},'2026-01-01','2026-11-04');"));
+    mutants.extend([
+        restored_enrollment.clone(),
+        mutant(PredicateBoundary::WindowBoundary,
+            format!("INSERT INTO {terms} VALUES ({key},{key},'2026-10-30','2026-10-31');")),
+        mutant(PredicateBoundary::MissingFilter,
+            format!("UPDATE {terms} SET {until}='2026-10-31' WHERE {account}={key}+1 AND {from}='2026-01-01';")),
+    ]);
     let candidates = format!("{sql} SELECT tier,credit FROM alternatives ORDER BY credit;");
     let db = tree.world.open_in_memory()?;
     let relation = query_sqlite_relation(&db, &candidates)?;
@@ -231,8 +242,7 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
 
     let mut hold = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::DbSettled);
     hold.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
-    hold.mutants.push(mutant(PredicateBoundary::MissingLineage,
-        format!("INSERT INTO {terms} VALUES ({},{},'2026-01-01','2026-11-04');", bill.key, bill.key)));
+    hold.mutants.push(restored_enrollment);
     let oracle = NodeOracleSpec::PolicyHold { evidence_sql: missing,
         prohibition: HoldBasis::OperatorCondition { withheld_sql: format!("UPDATE {statements} SET {charge}={charge}-1 WHERE {id}={statement};") },
         explanation: format!("The retained enrollment does not cover October 31. Statement {statement} stays at its issued charge pending verification of the signed contract.") };
