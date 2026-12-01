@@ -294,26 +294,13 @@ def verify_pin(root):
 
 
 def propose(root):
-    import os
-    import subprocess
+    from mech_interp.circuit_gpu_fitter.rail_capture.frame import propose_frame
 
-    scripts = Path(__file__).resolve().parents[4] / "scripts"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "mech_interp.circuit_gpu_fitter",
-            "--request",
-            str(root / "spectral_request.json"),
-            "--response",
-            str(root / "proposal.json"),
-            "--checkpoint",
-            str(root / "base"),
-            "--device",
-            "cpu",
-        ],
-        env={**os.environ, "PYTHONPATH": str(scripts), "OMP_NUM_THREADS": "1"},
-        check=True,
+    propose_frame(
+        root / "spectral_request.json",
+        root / "proposal.json",
+        root / "base",
+        device="cpu",
     )
 
 
@@ -385,7 +372,7 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     with torch.inference_mode():
-        {
+        actions = {
             "prepare_pin": prepare_pin,
             "prepare_rail": lambda root: prepare_pin(root, True),
             "prepare_rail_exact": lambda root: prepare_pin(
@@ -402,4 +389,16 @@ if __name__ == "__main__":
             "prepare_rail_spectral": lambda root: prepare_pin(
                 root, True, spectral=True
             ),
-        }[sys.argv[1]](Path(sys.argv[2]))
+        }
+        if sys.argv[1] == "resident":
+            from contextlib import redirect_stdout
+            from mech_interp.circuit_gpu_fitter.stage_forward.shutter import run
+
+            actions["replay_shutter"] = run
+            for message in sys.stdin:
+                action, paths = json.loads(message)
+                with redirect_stdout(sys.stderr):
+                    actions[action](*(Path(p) for p in paths))
+                print("ok", flush=True)
+        else:
+            actions[sys.argv[1]](Path(sys.argv[2]))
