@@ -1,6 +1,7 @@
 """Capture matched, decoy, and OFF rows from a saved/reloaded two-layer Qwen3.5 fixture."""
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -91,8 +92,10 @@ for left, right in zip(pairs[:3], pairs[3:6], strict=True):
 # Break the source fixture's periodic OFF rows across independent worlds.
 ddl_off = ddl_off + 0.03 * torch.randn(ddl_off.shape, generator=gen)
 query_off = query_off + 0.03 * torch.randn(query_off.shape, generator=gen)
+online = os.environ.get("PORTIA_TEST_JOINED_BANKS") == "1"
+vocab_size = 256 if online else VOCAB_SIZE
 cfg = Qwen3_5TextConfig(
-    vocab_size=VOCAB_SIZE,
+    vocab_size=vocab_size,
     hidden_size=D_MODEL,
     intermediate_size=BASE_M,
     num_hidden_layers=2,
@@ -125,10 +128,26 @@ with torch.no_grad():
     dst = model.model.layers[1]
     dst.input_layernorm.weight.copy_(src.input_layernorm.weight)
     dst.self_attn.load_state_dict(src.self_attn.state_dict())
-    model.lm_head.weight.copy_(mini.lm_head.weight)
-    model.model.embed_tokens.weight.copy_(mini.model.embed_tokens.weight)
+    model.lm_head.weight[:VOCAB_SIZE].copy_(mini.lm_head.weight)
+    model.model.embed_tokens.weight[:VOCAB_SIZE].copy_(mini.model.embed_tokens.weight)
+    if online:
+        token = VOCAB_SIZE
+        def put(row):
+            global token
+            i = token
+            token += 1
+            model.model.embed_tokens.weight[i].copy_(row)
+            return i
+        edges = []
+        for i, pair in enumerate(pairs):
+            edges.append(dict(key=put(pair.x_ddl_pos), query=put(pair.x_qry_pos),
+                              decoys=[put(d) for d in pair.x_ddl_decoys],
+                              key_off=put(ddl_off[i + 9]), query_off=put(query_off[i + 9]),
+                              key_background=put(bg[(i + 21) * 7 % len(bg)]),
+                              background=put(bg[(i + 21) * 7 % len(bg)])))
+        (root / "tokens.json").write_text(json.dumps(edges))
 model.save_pretrained(ck, max_shard_size="30KB")
-Tokenizer(models.WordLevel({str(i): i for i in range(VOCAB_SIZE)}, unk_token="0")).save(
+Tokenizer(models.WordLevel({str(i): i for i in range(vocab_size)}, unk_token="0")).save(
     str(ck / "tokenizer.json")
 )
 model = AutoModelForCausalLM.from_pretrained(ck, local_files_only=True, attn_implementation="eager").eval()
@@ -169,7 +188,7 @@ observe("background", bg[torch.arange(len(bg)) * 7 % len(bg)])
 h1.remove()
 h2.remove()
 arrays["forbidden"] = forbidden.double().contiguous()
-save_file(arrays, str(root / "rows.safetensors"))
+save_file({"forbidden": arrays["forbidden"]} if online else arrays, str(root / "rows.safetensors"))
 save_file(
     {
         "decoy_offsets": torch.tensor(
