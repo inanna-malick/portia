@@ -13,13 +13,25 @@ use crate::{
 use anyhow::Result;
 use portia_core::{LegalModeSet, Mode, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedCatalogMetadata {
     pub(super) db_version: u64,
     pub(super) schema_version: SqliteEpochProbe,
-    pub(super) schemas: Vec<TableSchemaInfo>,
+    pub(super) schemas: Arc<[TableSchemaInfo]>,
+}
+
+#[derive(Clone, Copy)]
+struct ObservedEpoch {
+    version: u64,
+    data: SqliteEpochProbe,
+}
+
+struct ObservedCatalog {
+    epoch: ObservedEpoch,
+    schemas: Arc<[TableSchemaInfo]>,
 }
 
 impl LiveSqlSessionDriver {
@@ -32,7 +44,7 @@ impl LiveSqlSessionDriver {
         let entry = CachedCatalogMetadata {
             db_version,
             schema_version: self.backend.sqlite_schema_version(),
-            schemas,
+            schemas: schemas.into(),
         };
         if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
             *guard = Some(entry);
@@ -210,17 +222,24 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn inspect_epistemic_schema_state(&self) -> Result<(Vec<String>, Vec<TableSchema>)> {
-        let all_schemas = self.inspect_schema_metadata()?;
-        let all_table_names: Vec<String> =
-            all_schemas.iter().map(|s| s.table_name.clone()).collect();
-        let probed_schemas: Vec<TableSchema> = all_schemas
-            .into_iter()
-            .filter(|s| {
-                // A changed shape must return to DESCRIBE before SELECT * can expose new columns.
-                self.disclosed_schemas.get(&self.dialect_table_name(&s.table_name)) == Some(s)
-            })
-            .collect();
-        Ok((all_table_names, probed_schemas))
+        let snapshot = self.observed_catalog()?;
+        let names = snapshot.schemas.iter().map(|s| s.table_name.clone()).collect();
+        Ok((names, self.probed_schemas_in(&snapshot.schemas).into_owned()))
+    }
+
+    /// Borrow a contiguous disclosed prefix, including the fully disclosed catalog.
+    fn probed_schemas_in<'a>(&self, schemas: &'a [TableSchema]) -> std::borrow::Cow<'a, [TableSchema]> {
+        // A changed shape must return to DESCRIBE before SELECT * can expose new columns.
+        let disclosed = |s: &TableSchema| self.disclosed_schemas.get(&self.dialect_table_name(&s.table_name)) == Some(s);
+        if self.disclosed_schemas.is_empty() {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let leading = schemas.iter().take_while(|s| disclosed(s)).count();
+        let mut remainder = schemas[leading..].iter().filter(|s| disclosed(s)).peekable();
+        if remainder.peek().is_none() {
+            return std::borrow::Cow::Borrowed(&schemas[..leading]);
+        }
+        std::borrow::Cow::Owned(schemas[..leading].iter().chain(remainder).cloned().collect())
     }
 
     #[must_use]
@@ -245,12 +264,17 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.phase_at_observed_epoch(self.active_epoch(), self.probed_table_names().len())
+        if !self.disclosed_schemas.is_empty() {
+            if let Ok(snapshot) = self.observed_catalog() {
+                return self.phase_at_observed_epoch(snapshot.epoch, self.probed_schemas_in(&snapshot.schemas).len());
+            }
+        }
+        self.phase_at_observed_epoch(self.active_epoch(), 0)
     }
 
     fn phase_at_observed_epoch(
         &self,
-        (version, data): (u64, SqliteEpochProbe),
+        ObservedEpoch { version, data }: ObservedEpoch,
         probed_table_count: usize,
     ) -> crate::EpistemicPhaseState {
         let mut phase = self.task.epistemic_phase_at_version(
@@ -276,7 +300,8 @@ impl LiveSqlSessionDriver {
         &self,
         f: impl FnOnce(&EpistemicSqlGrammarCartridge<'_>) -> T,
     ) -> Result<T> {
-        let (all_table_names, probed_schemas) = self.inspect_epistemic_schema_state()?;
+        let snapshot = self.observed_catalog()?;
+        let probed_schemas = self.probed_schemas_in(&snapshot.schemas);
         let catalog = if self.catalog_discovered() || !probed_schemas.is_empty() {
             CatalogDiscovery::Discovered {
                 probed: &probed_schemas,
@@ -286,12 +311,13 @@ impl LiveSqlSessionDriver {
         } else {
             CatalogDiscovery::Undiscovered
         };
-        let epoch = self.active_epoch();
-        let executed_epoch_reads = self.task.executed_reads_for_version(epoch.0);
-        let rejected_epoch_writes: Vec<_> = self.task.rejected_writes_for_version(epoch.0).values().cloned().collect();
-        let total = all_table_names.len();
-        let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
-            self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
+        let epoch = snapshot.epoch;
+        let executed_epoch_reads = self.task.executed_reads_for_version(epoch.version);
+        let rejected_epoch_writes: Vec<_> = self.task.rejected_writes_for_version(epoch.version).values().cloned().collect();
+        let total = snapshot.schemas.len();
+        let surfaced: Vec<_> = snapshot.schemas.iter().filter(|s|
+            self.surfaced_table_names.contains(&self.dialect_table_name(&s.table_name)))
+            .map(|s| s.table_name.clone()).collect();
         let cart = EpistemicSqlGrammarCartridge {
             dialect: self.backend.dialect(),
             surfaced_table_names: &surfaced,
@@ -342,16 +368,16 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn db_version(&self) -> u64 {
-        self.active_epoch().0
+        self.active_epoch().version
     }
 
-    fn active_epoch(&self) -> (u64, SqliteEpochProbe) {
+    fn active_epoch(&self) -> ObservedEpoch {
         let data = self.backend.sqlite_data_version();
-        (self.observed_version(data), data)
+        ObservedEpoch { version: self.observed_version(data), data }
     }
 
     pub(super) fn read_cursor_epoch(&self) -> Option<u64> {
-        let (version, data) = self.active_epoch();
+        let ObservedEpoch { version, data } = self.active_epoch();
         (data != SqliteEpochProbe::ProbeError).then_some(version)
     }
 
@@ -427,32 +453,36 @@ impl LiveSqlSessionDriver {
     /// Inspect table and column metadata with unknown cardinality and **zero** row-count queries,
     /// served from the `(db_version, PRAGMA schema_version)` turn cache when unchanged.
     pub fn inspect_schema_metadata(&self) -> Result<Vec<TableSchemaInfo>> {
-        let data = self.backend.sqlite_data_version();
-        let active_ver = self.observed_version(data);
-        let schema_ver = self.backend.sqlite_schema_version();
+        Ok(self.observed_catalog()?.schemas.to_vec())
+    }
+
+    fn observed_catalog(&self) -> Result<ObservedCatalog> {
+        let versions = self.backend.sqlite_catalog_versions();
+        let epoch = ObservedEpoch { version: self.observed_version(versions.data), data: versions.data };
+        let schema_ver = versions.schema;
         // A server connection has no SQLite schema cookie. Its catalog may change between
         // any two actions in the same task, independently of the local write ledger.
-        let cacheable = matches!((data, schema_ver),
+        let cacheable = matches!((epoch.data, schema_ver),
             (SqliteEpochProbe::Valid(_), SqliteEpochProbe::Valid(_)));
         if let Ok(guard) = self.catalog_metadata_cache.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cacheable
-                    && cached.db_version == active_ver
+                    && cached.db_version == epoch.version
                     && cached.schema_version == schema_ver
                 {
-                    return Ok(cached.schemas.clone());
+                    return Ok(ObservedCatalog { epoch, schemas: Arc::clone(&cached.schemas) });
                 }
             }
         }
-        let schemas = self.backend.discover_schemas_metadata()?;
+        let schemas: Arc<[TableSchemaInfo]> = self.backend.discover_schemas_metadata()?.into();
         if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
             *guard = cacheable.then(|| CachedCatalogMetadata {
-                db_version: active_ver,
+                db_version: epoch.version,
                 schema_version: schema_ver,
-                schemas: schemas.clone(),
+                schemas: Arc::clone(&schemas),
             });
         }
-        Ok(schemas)
+        Ok(ObservedCatalog { epoch, schemas })
     }
 
     /// Inspect table and column metadata along with bounded/catalog row counts.
