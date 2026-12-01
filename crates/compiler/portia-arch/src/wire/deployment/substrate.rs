@@ -121,7 +121,8 @@ impl InstalledSubstrate {
         }
     }
 
-    pub(super) fn validate(&self) -> Result<(), V2CompilerError> {
+    /// Check the serialized identity before using it as offline capture provenance.
+    pub fn validate(&self) -> Result<(), V2CompilerError> {
         if self.base_intermediate_size == 0
             || !portia_core::provenance::is_valid_sha256_hex(&self.worker_tokenizer_sha256)
             || !self.files.contains_key("config.json")
