@@ -296,7 +296,10 @@ pub(in crate::grammar_trie::lark) fn emit_expr_family(
     // Strict subqueries use the discovered physical names. The analytical scope also
     // permits one level of correlation through aliases, always with a single scalar column.
     let (scalar_query, exists_query) = if correlated && p.starts_with("anal_") {
-        ("subquery_stmt | anal_inner_scalar | anal_cte_scalar", "exists_subquery_stmt | anal_inner_exists")
+        (
+            "subquery_stmt | anal_inner_scalar | anal_cte_scalar",
+            "exists_subquery_stmt | anal_inner_exists",
+        )
     } else if correlated {
         ("subquery_stmt | anal_inner_scalar", "exists_subquery_stmt | anal_inner_exists")
     } else {

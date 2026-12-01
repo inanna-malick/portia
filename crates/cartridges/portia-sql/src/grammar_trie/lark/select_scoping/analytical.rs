@@ -24,12 +24,16 @@ pub(super) fn emit_analytical_select(
             ..Default::default()
         };
         emit_full_scoped_select_exprs(
-            out, family, scalar, &typing, "qualifier_dot \"*\"",
+            out,
+            family,
+            scalar,
+            &typing,
+            "qualifier_dot \"*\"",
             has_catalog_columns,
         );
     }
     let order_typing = ScopedColumnTyping {
-            sqlite_functions: dialect == SqlDialectKind::Sqlite,
+        sqlite_functions: dialect == SqlDialectKind::Sqlite,
         non_num_col_ref_rhs: Some("output_name".into()),
         text_col_ref_rhs: Some("output_name".into()),
         ..Default::default()
@@ -39,7 +43,7 @@ pub(super) fn emit_analytical_select(
     out.push_str(concat!(
         "analytical_select: anal_scalar_row | anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | WITH_HEAD anal_with_body | anal_compound\n",
         "anal_plain_stmt: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | select_core\n",
-        "anal_compound: anal_plain_stmt ( COMPOUND_OP anal_plain_stmt )+\n",
+        "anal_compound: anal_plain_stmt ( COMPOUND_OP anal_plain_stmt ){1,3}\n",
         "anal_derived_rel: \"(\" (anal_plain_stmt | anal_compound) \")\" anal_alias?\n",
         "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item )*\n",
         "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) )* col_alias_opt\n",
@@ -130,7 +134,11 @@ pub(super) fn emit_analytical_select(
         ("def", "anal_body_rel"),
     ] {
         let prefix = format!("anal_{scope}_");
-        let family = if matches!(scope, "base" | "named") { "physical" } else { "anal" };
+        let family = if matches!(scope, "base" | "named") {
+            "physical"
+        } else {
+            "anal"
+        };
         let predicate = format!("{family}_sc_expr");
         let using = if has_catalog_columns { " | anal_using" } else { "" };
         let join_relation = match scope {
@@ -138,7 +146,9 @@ pub(super) fn emit_analytical_select(
             "derived" => "( anal_derived_rel | anal_base_rel )",
             _ => relation,
         };
-        let joined = format!("JOIN_OP {join_relation} ( K_ON {predicate}{using} ) | CROSS_JOIN {join_relation}");
+        let joined = format!(
+            "JOIN_OP {join_relation} ( K_ON {predicate}{using} ) | CROSS_JOIN {join_relation}"
+        );
         let filter = format!("K_WHERE {predicate}");
         let (group_key, order_key) = if scope == "base" {
             ("physical_group_key", "physical_order_key")
@@ -150,10 +160,7 @@ pub(super) fn emit_analytical_select(
         let order = format!("K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
         let _ = writeln!(out, "{prefix}end: ({order} limit_tail? | limit_tail)?");
         let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
-        let _ = writeln!(
-            out,
-            "{prefix}joins: ({joined}) | {prefix}joins ({joined})"
-        );
+        let _ = writeln!(out, "{prefix}joins: ({joined}) | {prefix}joins ({joined})");
         let source = if scope == "base" {
             let _ = writeln!(out, "{prefix}bare_joins: ( JOIN_OP table_name ( K_ON {predicate}{using} ) )* JOIN_OP anal_aliased_rel ( K_ON {predicate}{using} )");
             format!("( {relation} | table_name {prefix}bare_joins )")
@@ -162,7 +169,10 @@ pub(super) fn emit_analytical_select(
         };
         let _ = writeln!(out, "{prefix}any: K_FROM {source} {prefix}tail");
         let _ = writeln!(out, "{prefix}aggregate_from: K_FROM {source} ({prefix}joins)? ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end");
-        let _ = writeln!(out, "{prefix}tail: ({prefix}joins ({post_join})? | {post_join})?");
+        let _ = writeln!(
+            out,
+            "{prefix}tail: ({prefix}joins ({post_join})? | {post_join})?"
+        );
         let _ = writeln!(
             out,
             "{prefix}grouped: K_FROM {source} ({prefix}joins)? ({filter})? {group} {prefix}end"
@@ -189,12 +199,21 @@ pub(super) fn emit_analytical_select(
             ("anal_sc_res_col", "anal_agg_res_col", "anal_res_col")
         };
         if matches!(scope, "base" | "body" | "derived") {
-            let _ = writeln!(out, "{prefix}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt");
-            let _ = writeln!(out, "{prefix}aggregate_item: {aggregate} | {prefix}neutral");
-        }
-        if matches!(scope, "base" | "body" | "derived") {
-            let tail = if scope == "base" { "anal_base_rel" } else { relation };
-            let _ = writeln!(out, "{prefix}independent: K_SELECT ( K_DISTINCT | K_ALL )? ( {prefix}neutral ( \",\" {prefix}neutral )* \",\" ( {scalar} {prefix}sc_tail | {aggregate} {prefix}agg_tail ) | {scalar} \",\" {prefix}neutral {prefix}sc_tail | {aggregate} \",\" {prefix}neutral {prefix}agg_tail ) K_FROM {tail} {prefix}tail\n{prefix}sc_tail: ( \",\" ( {scalar} | {prefix}neutral ) )*\n{prefix}agg_tail: ( \",\" {prefix}aggregate_item )*");
+            // A literal or scalar subquery is independent of the outer row. The
+            // first row-dependent item determines whether an ungrouped aggregate is legal.
+            let source = if scope == "base" {
+                "anal_base_rel"
+            } else {
+                relation
+            };
+            let _ = writeln!(
+                out,
+                "{prefix}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt"
+            );
+            let _ = writeln!(out, "{prefix}independent: K_SELECT ( K_DISTINCT | K_ALL )? ( {prefix}sc_independent K_FROM {source} {prefix}tail | {prefix}agg_independent K_FROM {source} ({prefix}joins)? ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end )");
+            for (class, item) in [("sc", scalar), ("agg", aggregate)] {
+                let _ = writeln!(out, "{prefix}{class}_independent: ( {prefix}neutral ( \",\" {prefix}neutral )* \",\" {item} | {item} ( \",\" {item} )* \",\" {prefix}neutral ) ( \",\" ( {item} | {prefix}neutral ) )*");
+            }
         }
         if matches!(scope, "base" | "body") && wildcard_seen {
             let mut unseen = relations

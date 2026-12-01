@@ -149,12 +149,12 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
 }
 
 #[test]
-fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
+fn scheduled_audit_read_fits_the_live_grammar() -> Result<()> {
     check_modified_reference_grammar(DbProjectionOp::Rollup { retry_fanout: true, period_closed: false }, &[1])
 }
 
 #[test]
-fn posted_billing_reads_fit_both_runtime_grammar_tiers() -> Result<()> {
+fn posted_billing_reads_fit_the_live_grammar() -> Result<()> {
     for retained_history in [true, false] {
         check_modified_reference_grammar(DbProjectionOp::Billing { retained_history }, &[0, 1, 2])?;
     }
@@ -187,8 +187,11 @@ fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize])
         replay_lineage_checking_target_steps(&tree, node, |driver, _, step| {
             if step.mode == Mode::Read {
                 let grammar = driver.payload_grammar_spec(step.mode)?;
-                let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
-                let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
+                let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else {
+                    anyhow::bail!("missing read grammar")
+                };
+                let grammar =
+                    GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
                 let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
                 ensure!(verdict.is_accepted(), "{verdict:?}: {}", step.payload);
                 reads += 1;

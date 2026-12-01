@@ -24,7 +24,9 @@ use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
 pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
-pub(super) use expr_family::{emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window};
+pub(super) use expr_family::{
+    emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window,
+};
 
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
@@ -413,7 +415,8 @@ pub(super) fn emit_select_scoping_rules(
             typed_shared,
         );
     }
-    let allow_correlation = analytical && has_catalog_columns && epoch_scope.required_unread_tables.is_none();
+    let allow_correlation =
+        analytical && has_catalog_columns && epoch_scope.required_unread_tables.is_none();
     mealy_heads::emit_subquery(
         out,
         "",
@@ -463,7 +466,13 @@ pub(super) fn emit_select_scoping_rules(
             mealy_heads::emit_fallback_select_rules(out);
         } else if analytical {
             mealy_heads::emit_fallback_select_rules(out);
-            analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns);
+            analytical::emit_analytical_select(
+                out,
+                &rel_specs,
+                dedup_schemas,
+                dialect,
+                has_catalog_columns,
+            );
         }
         return qual_rules;
     }

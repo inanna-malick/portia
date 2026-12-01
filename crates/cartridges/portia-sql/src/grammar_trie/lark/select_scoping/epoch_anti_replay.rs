@@ -55,7 +55,7 @@ impl CompiledReadRelationSpec {
         }
         ScopedColumnTyping {
             strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+            sqlite_functions: dialect == SqlDialectKind::Sqlite,
             num_col_ref_rhs: self
                 .num_term_name
                 .as_ref()

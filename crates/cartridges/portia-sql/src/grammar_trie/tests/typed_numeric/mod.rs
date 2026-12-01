@@ -128,6 +128,114 @@ fn fermentation_schema() -> Vec<TableSchema> {
 }
 
 #[test]
+fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
+    use crate::grammar_trie::compile_epistemic_span_grammar;
+    use lark_bpe_proptest::TraceVerdict;
+
+    let Some((_, tokenizer)) = cached_qwen35_tokenizer() else {
+        return;
+    };
+    let schemas = [
+        TableSchema::new(
+            "records",
+            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT")],
+        ),
+        TableSchema::new("links", vec![col_pk("id", "INTEGER")]),
+    ];
+    let names = vec!["records".to_owned(), "links".to_owned()];
+    let cart = super::cart_probed(&names, &schemas);
+    let space = tokenizer.tokenize_str(" ");
+    assert_eq!(space, [220]);
+    for (mode, prefixes, completions) in [
+        (
+            Mode::Read,
+            vec![
+                ("SELECT id FROM records WHERE id IN", 1),
+                ("SELECT records.id FROM records JOIN links USING", 1),
+                ("SELECT id FROM", 12),
+                ("SELECT id FROM records WHERE (", 12),
+                ("SELECT id,", 12),
+            ],
+            vec![
+                "SELECT id FROM records WHERE id IN (1);",
+                "SELECT records.id FROM records JOIN links USING (id);",
+                "SELECT id FROM records WHERE label = 'two        words';",
+            ],
+        ),
+        (
+            Mode::Write,
+            vec![("INSERT INTO links (id) VALUES", 1)],
+            vec!["INSERT INTO links (id) VALUES (1),(2);"],
+        ),
+    ] {
+        let grammar = compile_epistemic_span_grammar(&cart, mode).unwrap();
+        let verifier = GrammarVerifier::new(
+            tokenizer.clone(),
+            GrammarUnderTest::Lark(extract_lark(grammar)),
+        )
+        .unwrap();
+        for (prefix, max_spaces) in prefixes {
+            let mut tokens = tokenizer.tokenize_str(prefix);
+            let prefix_len = tokens.len();
+            tokens.extend(std::iter::repeat_n(space[0], max_spaces + 1));
+            let verdict = verifier.verify_token_sequence(&tokens).unwrap();
+            assert!(
+                matches!(verdict, TraceVerdict::MaskRejectedAtStep { step_index, token_id: 220, .. }
+                if (prefix_len..=prefix_len + max_spaces).contains(&step_index)),
+                "{prefix}: {verdict:?}"
+            );
+        }
+        for sql in completions {
+            let span = format!("{sql}\n</sql>");
+            assert!(
+                verifier
+                    .verify_str_with_item_ceiling(&span, 35_000)
+                    .unwrap()
+                    .is_accepted(),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_cte_output_columns_bind_and_continue_after_a_correlated_aggregate() {
+    let schemas = [
+        TableSchema::new(
+            "facts",
+            vec![col_nn("units", "INTEGER"), col_nn("class_id", "INTEGER")],
+        ),
+        TableSchema::new(
+            "classes",
+            vec![col_nn("class_id", "INTEGER"), col_nn("label", "TEXT")],
+        ),
+        TableSchema::new(
+            "tariffs",
+            vec![
+                col_nn("class_id", "INTEGER"),
+                col_nn("unit_price", "INTEGER"),
+                col_nn("day", "INTEGER"),
+            ],
+        ),
+    ];
+    let prefix = "WITH alternatives(tier,credit) AS (SELECT classes.label,SUM(facts.units*(SELECT tariffs.unit_price FROM tariffs WHERE tariffs.class_id=classes.class_id AND tariffs.day<=10 ORDER BY tariffs.day DESC LIMIT 1)) FROM facts JOIN classes ON classes.class_id IN (SELECT class_id FROM tariffs WHERE day<=facts.units) GROUP BY classes.class_id,classes.label ORDER BY classes.label)";
+    let grammar = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read);
+    let verifier = build_sql_verifier(grammar);
+    for tail in [
+        "SELECT tier,credit FROM alternatives ORDER BY credit;",
+        "SELECT MIN(credit),MAX(credit) FROM alternatives;",
+        "SELECT credit FROM alternatives WHERE tier='Express';",
+    ] {
+        let sql = format!("{prefix} {tail}");
+        assert!(
+            verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
+            "{sql}"
+        );
+        crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+    }
+}
+
+#[test]
 fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas = [
