@@ -1,11 +1,10 @@
 """Prepare trajectory geometry, fit router slots and collect guard diagnostics."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from portia_schemas._json import Field, read_json_object
+from portia_schemas._json import Field
 from portia_schemas.capture_and_plan import capture_sidecar_path
 
 from .. import fisher_compiler as _pkg
@@ -407,11 +406,7 @@ class _SolveRouter:
 
         mode_prior_betas: Dict[str, float] = self.router_plan.get("mode_prior_betas") or {}
         self.mode_readout_mixes: Dict[str, Any] = self.router_plan.get("mode_readout_mixes") or {}
-        boost_policy = self.router_plan
-        if "exit_speaker_boost_rules" not in boost_policy:
-            # Projection of Rust's emitted .orient_router | {exit_speaker_boost_rules}.
-            boost_policy = read_json_object(Path(__file__).with_name("legacy_router_defaults.json"))
-        boost_list = Field(boost_policy, "$.orient_router").get("exit_speaker_boost_rules")
+        boost_list = Field(self.router_plan, "$.orient_router").get("exit_speaker_boost_rules")
         exit_speaker_boost_rules = {rule.text() for rule in boost_list.items()}
         sharp_rules = set(self.router_plan.get("sharp_boundary_rules") or [])
         probe_read_neg_modes = {

@@ -6,7 +6,7 @@ use super::mount_state::{
     MountedCartridgeState, RuntimeProvenance,
 };
 use super::protocol::{
-    CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedQwenDeflatedSiblingsOutcome,
     GeneratedRawTokensBatchOutcome, GeneratedRawTokensOutcome, GeneratedSpanOutcome,
     InactiveSlotsPagedOutcome, InspectedBf16ForwardOutcome, PrefillOutcome,
@@ -31,7 +31,7 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, Mode,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode,
     NormalizedWireChunk, PenOwner,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -236,25 +236,6 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
             Ok((manifest.mode_grammars, banks))
         }
     }
-}
-
-pub(super) fn merge_legacy_capture(
-    mut layers: LayerMap<CapturedLayerState>,
-    legacy: Option<Vec<f32>>,
-    fallback_layer: Option<usize>,
-) -> LayerMap<CapturedLayerState> {
-    if layers.is_empty() {
-        if let (Some(vec), Some(layer)) = (legacy, fallback_layer) {
-            layers.insert(
-                LayerIndex(layer),
-                CapturedLayerState {
-                    pre_mlp: vec.into_iter().map(f64::from).collect(),
-                    residual: None,
-                },
-            );
-        }
-    }
-    layers
 }
 
 pub(super) fn spawn_stdout_line_reader(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {

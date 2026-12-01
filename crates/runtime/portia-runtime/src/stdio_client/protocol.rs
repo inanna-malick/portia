@@ -407,8 +407,6 @@ pub enum WorkerResponse {
             with = "portia_core::coords::keyed_by_site"
         )]
         captured_sites: SiteMap<CapturedLayerState>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        captured_pre_mlp: Option<Vec<f32>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         top_token_ids: Vec<u32>,
     },
@@ -435,8 +433,6 @@ pub enum WorkerResponse {
             with = "portia_core::coords::keyed_by_site"
         )]
         captured_sites: SiteMap<CapturedLayerState>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        captured_pre_mlp: Option<Vec<f32>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         top_token_ids: Vec<u32>,
     },

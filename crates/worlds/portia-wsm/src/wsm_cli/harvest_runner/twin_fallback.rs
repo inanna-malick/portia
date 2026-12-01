@@ -48,7 +48,6 @@ impl HarvestCapture<'_> {
                     WorkerResponse::Prefilled {
                         token_ids,
                         captured_layers,
-                        captured_pre_mlp,
                         ..
                     } => {
                         ensure!(
@@ -57,10 +56,7 @@ impl HarvestCapture<'_> {
                         );
                         let cap_pe = captured_layers
                             .get(&lk)
-                            .map(|st| st.pre_mlp.clone())
-                            .or_else(|| {
-                                captured_pre_mlp.map(|v| v.into_iter().map(f64::from).collect())
-                            });
+                            .map(|st| st.pre_mlp.clone());
                         (token_ids, cap_pe)
                     }
                     other => bail!("unexpected Prefill response on twin {side_id}: {other:?}"),

@@ -77,7 +77,7 @@ class VisitStepSidecarBank(_ManifestLoader):
     def resolve_bank_key(self, bank: Any) -> str:
         if bank is None:
             return "Base"
-        key = _pkg.normalize_bank_key(bank)
+        key = _pkg.canonical_manifest_bank(bank)
         if key == "Base" or not self.is_mounted:
             return "Base"
         if key in self._by_bank:

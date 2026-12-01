@@ -195,7 +195,7 @@ class SidecarMoEWrapper(nn.Module):
     @torch.no_grad()
     def swap_bank(self, bank: Any) -> str:
         """Hot-swap active weight buffers in `< 0.02 ms` via `.copy_()` without reallocating buffer storage."""
-        norm_key = "Base" if bank is None else _pkg.normalize_bank_key(bank)
+        norm_key = "Base" if bank is None else _pkg.canonical_manifest_bank(bank)
         pack = None if norm_key == "Base" else self._bank_packs.get(norm_key)
         if pack is None:
             self.w_gate_buf.zero_()

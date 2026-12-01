@@ -28,7 +28,7 @@ from worker_common.banks import (
     _normalize_kv_slot_id,
     cartridge_family,
     coord_to_visit_step,
-    normalize_bank_key,
+    canonical_manifest_bank,
     parse_canonical_site_key,
 )
 from worker_common.checkpoint import (
@@ -137,30 +137,23 @@ from .wire import (
 )
 
 
-def _resolve_capture_args(req: dict[str, Any]) -> tuple[list[int], int | None, list[LoopSiteKey], bool]:
+def _resolve_capture_args(req: dict[str, Any]) -> tuple[list[int], list[LoopSiteKey], bool]:
     raw_layers = req.get("capture_layers")
-    raw_single = req.get("capture_layer")
-    legacy_single = int(raw_single) if raw_single is not None else None
     layers = list(dict.fromkeys(int(i) for i in (raw_layers if isinstance(raw_layers, list) else [])))
-    if legacy_single is not None and legacy_single not in layers:
-        layers.append(legacy_single)
     raw_sites = req.get("capture_sites")
     sites = [_parse_site_coord_item(s) for s in (raw_sites if isinstance(raw_sites, list) else [])]
-    return layers, legacy_single, sites, bool(req.get("capture_residual", False))
+    return layers, sites, bool(req.get("capture_residual", False))
 
 
 def _attach_captures(
     resp: dict[str, Any],
     cap_layers: dict[str, dict[str, list[float]]],
     cap_sites: dict[str, dict[str, list[float]]],
-    legacy_single: int | None,
 ) -> None:
     if cap_layers:
         resp["captured_layers"] = cap_layers
     if cap_sites:
         resp["captured_sites"] = cap_sites
-    if legacy_single is not None and str(legacy_single) in cap_layers:
-        resp["captured_pre_mlp"] = cap_layers[str(legacy_single)]["pre_mlp"]
 
 
 def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str, Any]) -> dict[str, Any]:
@@ -282,7 +275,7 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
         return {"status": "prefilled", "token_ids": []}
 
     if op == "prefill":
-        layers, legacy_single, sites, cap_res = _resolve_capture_args(req)
+        layers, sites, cap_res = _resolve_capture_args(req)
         do_reset = bool(req.get("reset_kv", False))
         if not do_reset:
             engine._assert_slot_not_poisoned(slot_id)
@@ -302,7 +295,7 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
         resp: dict[str, Any] = {"status": "prefilled", "token_ids": tids}
         if top_ids := engine.top_competitor_token_ids(top_k, slot_id=slot_id):
             resp["top_token_ids"] = top_ids
-        _attach_captures(resp, cap_layers, cap_sites, legacy_single)
+        _attach_captures(resp, cap_layers, cap_sites)
         return resp
 
     if op == "sample_token":
@@ -331,7 +324,7 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
 
     if op == "consume_token":
         cid = int(req["token_id"])
-        layers, legacy_single, sites, cap_res = _resolve_capture_args(req)
+        layers, sites, cap_res = _resolve_capture_args(req)
         engine._assert_slot_not_poisoned(slot_id)
         eff_sb = engine.resolve_slot_sidecar_bank(slot_id=slot_id, req=req)
         cap_sites, cap_layers = engine.consume_token(
@@ -346,7 +339,7 @@ def handle_inkling_worker_request(engine: LiveInkling2LoopEngine, req: dict[str,
         resp = {"status": "consumed_token", "token_ids": [cid]}
         if top_ids := engine.top_competitor_token_ids(top_k, slot_id=slot_id):
             resp["top_token_ids"] = top_ids
-        _attach_captures(resp, cap_layers, cap_sites, legacy_single)
+        _attach_captures(resp, cap_layers, cap_sites)
         return resp
 
     if op == "generate_span":

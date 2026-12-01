@@ -256,7 +256,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         eng.ll_tokenizer = ll_tok
         eng.base_intermediate_size, eng.d_model, eng.reserved_slots, eng.extended_intermediate_size = 4, 4, 0, 4
         eng.modified_layers, eng.cartridges, eng.permanent_static_layers = set(), {"ModePayload:Read": {}}, {}
-        eng.manifest_mode_grammars = {"ModePayload:Read": {"LarkGrammar": 'start: "SELECT 1;\\n</sql>"'}, "Read": {"LarkGrammar": 'start: "SELECT 1;\\n</sql>"'}}
+        eng.manifest_mode_grammars = {"ModePayload:Read": {"LarkGrammar": 'start: "SELECT 1;\\n</sql>"'}}
         eng.active_bank = "Uninitialized"
         eng._cached_ll_bitmasks = None
         eng.runtime_provenance = {"device": "mps:0", "dtype": "torch.bfloat16"}

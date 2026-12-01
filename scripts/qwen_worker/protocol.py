@@ -14,22 +14,9 @@ from .siblings import (
 )
 
 
-def _resolve_capture_layers(req: dict[str, Any]) -> tuple[list[int], int | None, bool]:
-    raw_multi, raw_single = req.get("capture_layers"), req.get("capture_layer")
-    legacy_single = int(raw_single) if raw_single is not None else None
-    ordered = list(dict.fromkeys(int(i) for i in (raw_multi if isinstance(raw_multi, list) else [])))
-    if legacy_single is not None and legacy_single not in ordered:
-        ordered.append(legacy_single)
-    return ordered, legacy_single, bool(req.get("capture_residual", False))
-
-
-def _attach_capture_fields(
-    resp: dict[str, Any], captured: dict[str, dict[str, list[float]]], legacy_single: int | None
-) -> None:
-    if captured:
-        resp["captured_layers"] = captured
-    if legacy_single is not None and str(legacy_single) in captured:
-        resp["captured_pre_mlp"] = captured[str(legacy_single)]["pre_mlp"]
+def _resolve_capture_layers(req: dict[str, Any]) -> tuple[list[int], bool]:
+    layers = list(dict.fromkeys(int(layer) for layer in req.get("capture_layers", [])))
+    return layers, bool(req.get("capture_residual", False))
 
 
 _CANONICAL_PROVENANCE_SCALAR_DEFAULTS: tuple[tuple[str, Any], ...] = (
@@ -171,7 +158,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         (engine.reset_session if op == "reset_session" else engine.reset_task_execution_state)()
         return {"status": "prefilled", "token_ids": []}
     if op == "prefill":
-        layers, legacy_single, cap_res = _resolve_capture_layers(req)
+        layers, cap_res = _resolve_capture_layers(req)
         tids, captured = engine.capture_layers_during(
             layers,
             cap_res,
@@ -188,10 +175,11 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         resp: dict[str, Any] = {"status": "prefilled", "token_ids": tids}
         if top_ids := top_fn(top_k):
             resp["top_token_ids"] = top_ids
-        _attach_capture_fields(resp, captured, legacy_single)
+        if captured:
+            resp["captured_layers"] = captured
         return resp
     if op == "sample_token":
-        layers, legacy_single, cap_res = _resolve_capture_layers(req)
+        layers, cap_res = _resolve_capture_layers(req)
         tid, piece = engine.sample_token(
             req.get("bank", "Base"),
             req.get("pen", "PayloadPen"),
@@ -223,17 +211,19 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
                 for l in layers
                 if str(l) in cached
             }
-            _attach_capture_fields(resp, sampled_cap, legacy_single)
+            if sampled_cap:
+                resp["captured_layers"] = sampled_cap
         return resp
     if op == "consume_token":
         cid = int(req["token_id"])
-        layers, legacy_single, cap_res = _resolve_capture_layers(req)
+        layers, cap_res = _resolve_capture_layers(req)
         _, captured = engine.capture_layers_during(
             layers, cap_res, lambda: engine.consume_token(req.get("bank", "Base"), cid)
         )
         resp = {"status": "consumed_token", "token_ids": [cid]}
         if top_ids := top_fn(top_k):
             resp["top_token_ids"] = top_ids
-        _attach_capture_fields(resp, captured, legacy_single)
+        if captured:
+            resp["captured_layers"] = captured
         return resp
     return {"status": "unknown_op", "op": "" if op is None else str(op)}

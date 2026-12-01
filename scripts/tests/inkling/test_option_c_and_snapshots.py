@@ -678,7 +678,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             hashlib.sha256(b"").hexdigest(),
         )
         self.assertEqual(
-            compute_token_pair_prefix_sha256([("Base", 200_002), ("Role:Implementer", 200_001)]),
+            compute_token_pair_prefix_sha256([("Base", 200_002), ("ExoRole:implementer", 200_001)]),
             hashlib.sha256(b"Base\t200002\nExoRole:implementer\t200001\n").hexdigest(),
         )
 

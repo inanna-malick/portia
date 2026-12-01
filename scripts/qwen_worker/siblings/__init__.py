@@ -12,7 +12,7 @@ from worker_common.banks import (
     _clone_past_key_values,
     _normalize_kv_slot_id,
     token_or_length_stop,
-    normalize_bank_key,
+    canonical_manifest_bank,
     resolve_fallback_bank_key,
 )
 from worker_common.checkpoint import unwrap_text_backbone
@@ -114,7 +114,7 @@ __all__ = [
     "generate_raw_tokens_qwen",
     "inspect_bf16_forward_qwen",
     "load_deflation_safetensors_cached",
-    "normalize_bank_key",
+    "canonical_manifest_bank",
     "orthonormalize_rows_cgs2",
     "project_whitened_deflation",
     "resolve_fallback_bank_key",

@@ -385,7 +385,7 @@ class _TokenGeneration:
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
         resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
-        bank_key = _pkg.normalize_bank_key(bank)
+        bank_key = _pkg.canonical_manifest_bank(bank)
         cur_span_key = (bank_key, str(phase))
         is_new_span = cur_span_key != slot.active_grammar_span_key
         if not is_new_span and grammar_spec is None and slot.span_error is not None:

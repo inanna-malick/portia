@@ -294,6 +294,7 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "width_scale": 1.0,
                 "ribbon_bridge": {"wires": []},
                 "orient_router": {
+                    "exit_speaker_boost_rules": [],
                     "base_orient_beta": 3.0,
                     "anti_echo_nullspace": use_anti_echo,
                     "centroid_ray_up": True,

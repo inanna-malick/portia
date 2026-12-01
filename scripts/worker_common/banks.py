@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from portia_schemas.capture_and_plan import EXO_13_CHANNELS, WIRE_BANK_KEYS
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MAX_WIRE_LAYER_INDEX: int = 1024
@@ -106,39 +108,6 @@ def token_or_length_stop(token_id: int | None) -> GenerationStopReason:
     if token_id is None:
         return {"kind": "length_cap_censored"}
     return {"kind": "stop_token", "token_id": token_id}
-
-
-_SIMPLE_BANKS: dict[str, str] = {BASE_BANK: BASE_BANK, ORIENT_TRUNK_BANK: ORIENT_TRUNK_BANK}
-_CANONICAL_MODES: tuple[str, ...] = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
-_PREFILL_BANKS: dict[str, str] = {
-    "Schema": "Prefill:Schema",
-    "User": "Prefill:User",
-    "ToolObs": "Prefill:ToolObs",
-}
-_EXO_ROLE_STANCES: dict[str, str] = {
-    "coordinator": "ExoRole:coordinator",
-    "spec_tester": "ExoRole:spec_tester",
-    "spectester": "ExoRole:spec_tester",
-    "implementer": "ExoRole:implementer",
-    "reviewer": "ExoRole:reviewer",
-}
-EXO_13_CHANNELS: frozenset[str] = frozenset(
-    {
-        "fork",
-        "bash",
-        "rewind",
-        "msg_subagent",
-        "msg_parent",
-        "respond",
-        "read",
-        "rg",
-        "edit",
-        "commit",
-        "escalate",
-        "fold",
-        "python",
-    }
-)
 
 
 def _is_canonical_layer_key(raw: Any) -> bool:
@@ -416,105 +385,21 @@ def _clone_past_key_values(pkv: Any) -> Any:
     return _clone_cache_value(pkv, {}, is_root=True)
 
 
-def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
-    mode = raw_mode.strip().upper()
-    return f"{prefix}:{mode.capitalize()}" if mode in _CANONICAL_MODES else None
-
-
-def _canonicalize_exo_channel(raw_ch: str, prefix: str) -> str | None:
-    ch = raw_ch.strip().lower()
-    return f"{prefix}:{ch}" if ch in EXO_13_CHANNELS else None
-
-
-def _canonicalize_exo_role(raw_role: str) -> str | None:
-    return _EXO_ROLE_STANCES.get(raw_role.strip().lower())
-
-
-def canonical_manifest_bank(name: str) -> str:
-    """Match Rust `CartridgeBank::from_wire_key` strictly on canonical serialized dynamic bank names."""
-    text = name.strip()
-    if text in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[text]
-    for prefix in ("ModePayload", "ModePlan"):
-        if (
-            text.startswith(f"{prefix}:")
-            and (res := _canonicalize_mode_token(text.split(":", 1)[1], prefix)) is not None
-        ):
-            return res
-    for prefix in ("ExoPayload", "ExoPlan"):
-        if (
-            text.startswith(f"{prefix}:")
-            and (res := _canonicalize_exo_channel(text.split(":", 1)[1], prefix)) is not None
-        ):
-            return res
-    if ":" in text:
-        pfx, rest = text.split(":", 1)
-        if pfx.strip().lower() in ("exorole", "exo_role", "role") and (
-            role := _canonicalize_exo_role(rest)
-        ) is not None:
-            return role
-    if text.startswith("Prefill:") and (seg := text.split(":", 1)[1].strip()) in _PREFILL_BANKS:
-        return _PREFILL_BANKS[seg]
+def canonical_manifest_bank(name: object) -> str:
+    """Require the exact key Rust serializes for a dynamic cartridge bank."""
+    if isinstance(name, str) and name in WIRE_BANK_KEYS:
+        return name
     raise ValueError(f"Unsupported cartridge bank {name!r}")
 
 
 def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:
     """Canonical digest framing shared by Qwen and Inkling KV receipts."""
-    return f"{normalize_bank_key(bank)}\t{int(token_id)}\n".encode("utf-8")
-
-
-def normalize_bank_key(bank: Any) -> str:
-    """Normalize canonical colon strings or legacy externally-tagged enum objects into `CartridgeBank::wire_key`."""
-    if isinstance(bank, dict):
-        for key_name, prefix in (
-            ("ModePayload", "ModePayload"),
-            ("mode_payload", "ModePayload"),
-            ("ModePlan", "ModePlan"),
-            ("mode_plan", "ModePlan"),
-        ):
-            if key_name in bank:
-                raw_mode = str(bank[key_name])
-                return _canonicalize_mode_token(raw_mode, prefix) or f"{prefix}:{raw_mode.strip().capitalize()}"
-        for key_name, prefix in (
-            ("ExoPayload", "ExoPayload"),
-            ("exo_payload", "ExoPayload"),
-            ("ExoPlan", "ExoPlan"),
-            ("exo_plan", "ExoPlan"),
-        ):
-            if key_name in bank:
-                raw_ch = str(bank[key_name])
-                return _canonicalize_exo_channel(raw_ch, prefix) or f"{prefix}:{raw_ch.strip().lower()}"
-        for key_name in ("ExoRole", "exo_role", "RoleStance", "role_stance"):
-            if key_name in bank:
-                raw_role = str(bank[key_name]).strip()
-                return _canonicalize_exo_role(raw_role) or f"ExoRole:{raw_role.lower()}"
-        for key_name in ("PrefillSegment", "prefill_segment"):
-            if key_name in bank:
-                return _PREFILL_BANKS.get(seg := str(bank[key_name]).strip(), f"Prefill:{seg}")
-    s = str(bank).strip()
-    if s in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[s]
-    if s.startswith("ModePlan:"):
-        return _canonicalize_mode_token(s.split(":", 1)[1], "ModePlan") or s
-    if s.startswith("ModePayload:"):
-        return _canonicalize_mode_token(s.split(":", 1)[1], "ModePayload") or s
-    if ":" in s:
-        pfx, rest = s.split(":", 1)
-        pfx_low = pfx.strip().lower()
-        if pfx_low == "exoplan":
-            return _canonicalize_exo_channel(rest, "ExoPlan") or s
-        if pfx_low == "exopayload":
-            return _canonicalize_exo_channel(rest, "ExoPayload") or s
-        if pfx_low in ("exorole", "exo_role", "role"):
-            return _canonicalize_exo_role(rest) or s
-    if s.startswith("Prefill:"):
-        return _PREFILL_BANKS.get(s.split(":", 1)[1].strip(), s)
-    return _canonicalize_mode_token(s, "ModePayload") or s
+    return f"{canonical_manifest_bank(bank)}\t{int(token_id)}\n".encode("utf-8")
 
 
 def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
     """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `BASE_BANK`."""
-    bank_key = normalize_bank_key(bank)
+    bank_key = canonical_manifest_bank(bank)
     return bank_key if bank_key != BASE_BANK and bank_key in available_banks else BASE_BANK
 
 

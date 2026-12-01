@@ -148,7 +148,7 @@ def _extract_category_arm_fields(
                 continue
             if isinstance(b_cand, str) and not b_cand.strip():
                 continue
-            return _pkg.normalize_bank_key(b_cand)
+            return _pkg.canonical_manifest_bank(b_cand)
         return None
 
     p_txt = (
@@ -470,7 +470,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
         "failures_jsonl_path": str(p),
         "model_id": model_id or "Qwen/Qwen3-0.6B",
         "cartridge_path": default_cart,
-        "active_bank": _pkg.normalize_bank_key(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
+        "active_bank": _pkg.canonical_manifest_bank(ep_manifest["active_bank"]) if ep_manifest.get("active_bank") else None,
         "episodes": episodes,
         "retained_failures": [],
     }
