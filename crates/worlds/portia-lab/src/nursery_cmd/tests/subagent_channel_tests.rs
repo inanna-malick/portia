@@ -355,7 +355,7 @@ impl ChatCompletionTransport for SubagentDelegationMock {
 }
 
 #[test]
-fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrites() {
+fn twinned_main_game_keeps_ipc_canonical_and_rejects_unsealed_replacements() {
     use crate::nursery_cmd::scenario_tree::twinned_bank::{same_twin_task, save_twinned_eval_banks};
     let seed = 0x50BA_10AA;
     let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).remove(0);
@@ -366,34 +366,32 @@ fn twinned_main_game_checks_both_banks_before_publishing_and_routes_both_rewrite
     let ipc_path = dir.path().join("ipc.json");
     let (mock, _, user_prompts) = SubagentDelegationMock::new();
     let rewriter = SharedRewriteTransport::new(mock, "mock-luna");
-    for rw in [None, Some(&rewriter)] {
-        save_twinned_eval_banks((vec![tree.clone()], vec![twin.clone()]), seed, rw, 2, &human_path, &ipc_path).unwrap();
-        let human = load_scenario_bank_json(&human_path).unwrap();
-        let ipc = load_scenario_bank_json(&ipc_path).unwrap();
-        assert_eq!(human.channel, InteractionChannel::HumanColleague);
-        assert_eq!(ipc.channel, InteractionChannel::SubagentIpc);
-        assert_eq!(human.rewriter_model.is_some(), rw.is_some());
-        assert_eq!(ipc.rewriter_model, human.rewriter_model);
-        let (left, right) = (&human.trees[0], &ipc.trees[0]);
-        assert_eq!(serde_json::to_vec(&left.world).unwrap(), serde_json::to_vec(&right.world).unwrap());
-        for (node, peer) in left.nodes.iter().zip(&right.nodes) {
-            assert_eq!(node.coord, peer.coord);
-            assert!(same_twin_task(&node.task_kind, &peer.task_kind));
-            assert_eq!(node.difficulty_tier(&left.world), peer.difficulty_tier(&right.world));
-            assert!(peer.session.actor.actor_traits.is_empty() && peer.turn_hazards.is_empty());
-        }
+    save_twinned_eval_banks((vec![tree.clone()], vec![twin.clone()]), seed, None, 2, &human_path, &ipc_path).unwrap();
+    let human = load_scenario_bank_json(&human_path).unwrap();
+    let ipc = load_scenario_bank_json(&ipc_path).unwrap();
+    assert_eq!(human.channel, InteractionChannel::HumanColleague);
+    assert_eq!(ipc.channel, InteractionChannel::SubagentIpc);
+    assert!(human.rewriter_model.is_none() && ipc.rewriter_model.is_none());
+    let (left, right) = (&human.trees[0], &ipc.trees[0]);
+    assert_eq!(serde_json::to_vec(&left.world).unwrap(), serde_json::to_vec(&right.world).unwrap());
+    for (node, peer) in left.nodes.iter().zip(&right.nodes) {
+        assert_eq!(node.coord, peer.coord);
+        assert!(same_twin_task(&node.task_kind, &peer.task_kind));
+        assert_eq!(node.difficulty_tier(&left.world), peer.difficulty_tier(&right.world));
+        assert!(peer.session.actor.actor_traits.is_empty() && peer.turn_hazards.is_empty());
     }
+    let before = (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap());
+    let error = save_twinned_eval_banks((vec![tree.clone()], vec![twin.clone()]), seed,
+        Some(&rewriter), 2, &human_path, &ipc_path).unwrap_err();
+    assert!(format!("{error:#}").contains("authored canonical spec and issued canonical prompt differ"), "{error:#}");
+    assert_eq!(before, (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap()));
     let prompts = user_prompts.lock().unwrap();
     let (ipc, human): (Vec<_>, Vec<_>) = prompts.iter().partition(|msg| msg.contains("Channel: LLM-to-LLM Subagent IPC"));
-    assert!(!human.is_empty() && !ipc.is_empty());
+    assert!(!human.is_empty() && ipc.is_empty());
     assert!(human.iter().all(|msg| msg.contains("Conversational persona:")));
-    for directive in tree.nodes.iter().flat_map(|node| node.luna_directives()) {
+    for directive in left.nodes.iter().flat_map(|node| node.luna_directives()) {
         assert!(human.iter().any(|msg| msg.contains(directive)));
-        assert!(ipc.iter().all(|msg| !msg.contains(directive)));
     }
-    assert!(ipc.iter().all(|msg| msg.contains("SubagentBriefStyle:") && !msg.contains("Active Roguelite Modifiers")));
-
-    let before = (std::fs::read(&human_path).unwrap(), std::fs::read(&ipc_path).unwrap());
     let mut invalid_twin = twin;
     invalid_twin.nodes[0].reference_steps[0].payload = "DESCRIBE missing_relation;".into();
     assert!(save_twinned_eval_banks((vec![tree], vec![invalid_twin]), seed, None, 1, &human_path, &ipc_path).is_err());
