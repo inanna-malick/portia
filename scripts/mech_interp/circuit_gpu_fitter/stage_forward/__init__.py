@@ -17,6 +17,7 @@ from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 from ..wire import identifier, members, sha256
 from ..worker import _atomic_write, _load_local_model, _load_model, _verify_checkpoint_identity
 from .hooks import HOOKS, capture_receivers
+from .intervention import load_bases, read_deflation_bases
 
 
 def _read_request(path):
@@ -24,7 +25,7 @@ def _read_request(path):
     req = Field(parse_json(raw, path))
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mounted_groups", "executable_sha256",
-                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan"})
+                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan", "deflation_bases"})
     req.get("schema_version").one_of({"portia-stage-forward-v1"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
@@ -53,7 +54,7 @@ def _read_request(path):
         if sha256(native.get("executable_sha256")) != digest.value or not Path(identifier(native.get("path"))).is_absolute():
             raise ValueError("invalid physical native stage installation")
     for h in req.get("histories").items():
-        members(h, {"world_id", "pack", "fold", "role", "spans"})
+        members(h, {"world_id", "pack", "fold", "role", "spans"}, {"intervention"})
         identifier(h.get("world_id"))
         identifier(h.get("pack"))
         h.get("fold").one_of({"fit", "guard"})
@@ -73,6 +74,7 @@ def _read_request(path):
             previous = (requested, bank)
             if not [i.uint(2**32 - 1) for i in s.get("token_ids").items()]:
                 s.fail("empty token span")
+    read_deflation_bases(req)
     count = len(req.get("histories").value)
     names = set()
     for field in req.get("inputs").items():
@@ -152,8 +154,9 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
     digest, request = _read_request(request_path)
     native = request.get("installed_native_checkpoint")
     native_path = Path(native["path"]).resolve(strict=True) if native else None
-    if response_path == request_path or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
-        raise ValueError("measurement output would overwrite the request or checkpoint")
+    basis_paths = {Path(path).resolve(strict=True) for path in request.get("deflation_bases", {}).values()}
+    if response_path in {request_path, *basis_paths} or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
+        raise ValueError("measurement output would overwrite a request operand or checkpoint")
     manifest = request["manifest"]
     _check_installation(_fingerprint(checkpoint_path, manifest, native_path), request, checkpoint_path)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -166,13 +169,16 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
         mount = checked_stage_mount
     with torch.inference_mode(), mount(model, manifest) as (activate, readback):
         resolve = _projected_resolver(manifest, request.get("bank_routing_plan"))
-        histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"], request["histories"])
+        bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
+        histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"],
+                                           request["histories"], bases=bases,
+                                           family=request["checkpoint"]["compatibility"]["canonical_model_family"])
         installed = _fingerprint(checkpoint_path, readback, native_path)
         _check_installation(installed, request, checkpoint_path)
     encoded = save(rows)
     sidecar_sha = hashlib.sha256(encoded).hexdigest()
     sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
-    if sidecar in {request_path, response_path}:
+    if sidecar in {request_path, response_path, *basis_paths}:
         raise ValueError("receiver sidecar aliases the request or response")
     result = dict(schema_version="portia-stage-forward-result-v1", request_sha256=digest,
                   installed_substrate_sha256=installed["installed_substrate_sha256"],
