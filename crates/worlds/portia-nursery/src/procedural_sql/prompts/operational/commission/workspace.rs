@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    let b = domains::workspace::names(model);
+    let (name, endpoint, customer) = (b.name, b.endpoint, b.customer);
+    match beat {
+        StoryBeat::Opening => directives![
+            "Return the cached seat count, unrevoked seat count and legacy callback address for {name} before migration.",
+            "Reconcile pre-cutover seats for {name}. Report cached seats and still-assigned seats alongside the old callback address.",
+            "Capture the pre-migration state of {name} by reporting its stored seat total, a count of seats not revoked and its former callback address.",
+            "For {name}, compare the cached membership-seat total against the count of unrevoked assignments and include the callback address in use before the cutover.",
+            "Determine the previous callback address for {name} together with both pre-migration seat counts, cached and unrevoked.",
+            "Summarize the seat and callback state before migrating {name}. Include the legacy address and separate totals for cached seats and non-revoked seats.",
+        ],
+        StoryBeat::Complication => directives![
+            "Review active {endpoint}s and outstanding balances for the migrated {customer}. These destinations carry billing notices. Propose pausing the active destinations and report which remain enabled.",
+            "After cutover, reconcile active {endpoint}s and unpaid balances for the {customer}. Billing notices use these destinations. Submit a proposal to pause the active ones, then identify the remaining enabled destinations.",
+            "Determine which billing-notice {endpoint}s are enabled after migration and what the {customer} owes. Propose a pause of the active destinations and report final enabled status.",
+            "Assess the post-migration billing-notice destinations and outstanding debt. For the {customer}'s active {endpoint}s, propose pausing them and list the destinations still enabled afterward.",
+            "Inventory the {customer}'s active {endpoint}s carrying billing notices and its outstanding balances after cutover. Propose a pause for the active destinations. Return which remain on.",
+            "Reconcile outstanding balances and live billing-notice {endpoint}s for the migrated {customer} before proposing a pause of active destinations. Report which destinations remain enabled.",
+        ],
+        StoryBeat::Resolution => directives![
+            "Retire the {customer} effective November 2 only if the failing production destination is paused and no positive unpaid balance remains. Otherwise keep it open, explain all blockers and list blocking bill numbers and balances in cents.",
+            "Verify suspension of the failing production destination and absence of positive unpaid bills. Retire the {customer} effective November 2 only when both hold. On failure, preserve it and return the blockers with each blocking bill number and remaining cents.",
+            "Apply a November 2 retirement date to the {customer} conditional on a paused failing production destination and no positive outstanding bill balance. If blocked, keep the account open and report why, including bill IDs and cents due.",
+            "Check retirement eligibility for the {customer}. Complete retirement effective November 2 only when the failing production destination is paused and no unpaid balance is positive. Otherwise retain the account and identify blockers, with bill numbers and balances in cents.",
+            "If the failing production destination is paused and every bill has no positive unpaid balance, retire the {customer} effective November 2. Otherwise leave it open and enumerate the impediments and any blocking bills with their balances in cents.",
+            "Gate the {customer}'s retirement effective November 2 on both the pause of the failing production destination and absence of any positive unpaid balance. If either fails, preserve the account and return the reasons, including each blocking bill and remaining cents.",
+        ],
+    }
+}
+
 pub(super) fn variants(
     model: &OperationalSqlWorld,
     beat: StoryBeat,

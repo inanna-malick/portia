@@ -1,6 +1,54 @@
 use super::*;
 use crate::procedural_sql::ReceiptEvidence;
 
+pub(super) fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    let DbProjectionOp::Receiving { evidence } = model.state.projection else {
+        unreachable!("receiving commission")
+    };
+    let t = Tracer::from_world(model);
+    let bay = format!("Bay {}", t.site);
+    let sku = format!("PAL-{}", t.tag);
+    let receipt = t.receipt_a();
+    let movement = t.movement() + 1;
+    match beat {
+        StoryBeat::Opening => directives![
+            "Report the shift 7 pallet receipt count and the total units received for {sku} at {bay}.",
+            "Reconcile receiving at {bay} for {sku} on shift 7. Return the number of pallet receipts and the sum of units received.",
+            "Count pallet receipts for {sku}, {bay}, shift 7, and provide the corresponding total received quantity.",
+            "Produce the shift 7 receiving totals for {sku} at {bay}, giving both pallet receipt count and unit count.",
+            "Calculate how many pallet receipts and how many units arrived for {sku} at {bay} in shift 7.",
+            "Summarize shift 7 receipts for {sku} at {bay} as a pallet-receipt count alongside total units received.",
+        ],
+        StoryBeat::Complication => directives![
+            "Receipt {receipt} lacks scanner acknowledgment. Before retry, determine whether the stock ledger establishes that its 12 units were posted.",
+            "Check posting status for the 12 units on receipt {receipt} before any retry. Scanner confirmation is missing. Use the stock ledger as the source of evidence.",
+            "Resolve what the stock ledger can establish about posting the 12 units for receipt {receipt}. The scanner acknowledgment is missing and a retry is pending.",
+            "Assess the stock entries for receipt {receipt} before retrying. Report whether they establish posting of the 12 units despite the missing scanner confirmation.",
+            "Reconcile receipt {receipt}, whose scanner acknowledgment was lost. Determine from the ledger whether its 12 units were already posted before any retry.",
+            "Use the inventory ledger to check whether receipt {receipt} has already been posted for 12 units. Perform the check before retry given the missing scanner acknowledgment.",
+        ],
+        StoryBeat::Resolution if evidence == ReceiptEvidence::UnlinkedMovement => directives![
+            "Leave the ledger unchanged. Return total units received and units posted for {sku} at {bay} on shift 7.",
+            "Reconcile shift 7 for {sku} at {bay} without modifying entries. Supply received and posted unit totals.",
+            "Report both stock figures for {sku} at {bay}, shift 7: units received and units posted. Make no changes.",
+            "Produce a read-only shift 7 reconciliation for {bay}, {sku}. Include the quantities received and posted.",
+            "Calculate the received and posted quantities for {sku} in shift 7 at {bay}, preserving all existing entries.",
+            "Retain the current stock entries. For {sku} at {bay}, summarize shift 7 using the total receipt units and total posted units.",
+        ],
+        StoryBeat::Resolution => {
+            let basis = if evidence == ReceiptEvidence::OffDatabase { "Use the scanner acknowledgment." } else { "Use the ledger link." };
+            directives![
+                "{basis} Post the missing {sku} pallet for {bay}, shift 7, to its unposted receipt with movement {movement}. Ensure a retry cannot duplicate it and verify the shift balances.",
+                "{basis} Complete the shift 7 posting for the missing {sku} pallet at {bay}. Bind movement {movement} to the unposted receipt exactly once, including on retry, and reconcile the shift.",
+                "{basis} Record movement {movement} once against the outstanding receipt for the missing {sku} pallet at {bay} in shift 7. Preserve that single posting on retry and verify the shift totals balance.",
+                "{basis} Reconcile shift 7 at {bay} by posting the missing {sku} pallet against its unposted receipt using movement {movement}. Make the posting idempotent and verify the resulting balance.",
+                "{basis} Apply a retry-safe posting for the missing {sku} pallet at {bay} on shift 7. Use its unposted receipt and movement {movement}, then check the shift balance.",
+                "{basis} Assign movement {movement} to the unposted receipt for the missing shift 7 {sku} pallet at {bay}. Post exactly once across retries and confirm the shift balances.",
+            ]
+        }
+    }
+}
+
 pub(super) fn variants(
     t: &Tracer,
     bay: &str,
@@ -179,7 +227,7 @@ pub(super) fn variants(
             "{basis} The missing pallet is {sku}, {bay}, shift 7.",
             "{basis} 漏记的是{bay}第7班的那托{sku}。",
             "{basis} El palé que falta es de {sku} en {bay}, turno 7.",
-            "{basis} 未計上なのは {bay} の第7シフトの {sku} のパレットです。",
+            "{basis} 未計上なのは {bay} の第7シフトの {sku} の1パレットです。",
             "{basis} Речь о недостающей палете {sku} на участке {bay} за смену 7.",
             "{basis} Es geht um die fehlende Palette {sku} bei {bay} in Schicht 7.",
             "{basis} Il s’agit de la palette manquante de {sku} à {bay}, service 7.",
@@ -188,7 +236,7 @@ pub(super) fn variants(
             "{basis} We need to finish the shift 7 posting for the missing {sku} pallet at {bay}.",
             "{basis} 得把{bay}第7班漏记的那托{sku}补入账。",
             "{basis} Hay que terminar de contabilizar el palé pendiente de {sku} en {bay} para el turno 7.",
-            "{basis} {bay} の第7シフトで漏れている {sku} パレットの計上を完了したいです。",
+            "{basis} {bay} の第7シフトで漏れている {sku} の1パレットを計上したいです。",
             "{basis} Надо завершить проводку недостающей палеты {sku} на участке {bay} за смену 7.",
             "{basis} Die fehlende Palette {sku} bei {bay} muss für Schicht 7 noch eingebucht werden.",
             "{basis} Il reste à comptabiliser la palette manquante de {sku} à {bay} pour le service 7.",
