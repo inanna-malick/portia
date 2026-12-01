@@ -383,7 +383,7 @@ class StageForwardTests(unittest.TestCase):
         self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False):
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import AddedToken, PreTrainedTokenizerFast
@@ -495,60 +495,63 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False)
         vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=len(layers),
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
-        layer_types=layers, dtype="bfloat16", tie_word_embeddings=False,
+        layer_types=layers, dtype="bfloat16", tie_word_embeddings=separable_router,
         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
     )
     torch.manual_seed(23)
     model = Qwen3_5ForCausalLM(cfg).to(torch.bfloat16).eval()
     markers = [user, "<tool_response>", *observations]
-    with torch.no_grad():
-        for p in model.parameters():
-            p.zero_()
-        emb = model.get_input_embeddings().weight
-        emb[:, 0] = 1.
-        # Different public observations produce distinct V directions. The common mode cursor
-        # reads those cached directions even though its last consumed tokens are identical.
-        for i, marker in enumerate(markers):
-            tokens = {ids[marker][0]}
-            if not marker.startswith(("<", " ")):
-                first = tokenizer.encode(" " + marker, add_special_tokens=False)[0]
-                if tokenizer.decode([first]).strip():
-                    tokens.add(first)
-            for token in tokens:
-                emb[token, 1] = 1.
-                emb[token, i + 2] = 2.
-        attn = model.model.layers[0].self_attn
-        attn.q_norm.weight[7] = 3.
-        attn.k_norm.weight[7] = 3.
-        for q_head in range(4):
-            attn.q_proj.weight[q_head * 16 + 7, 0] = 2.
-        for kv_head in range(2):
-            attn.k_proj.weight[kv_head * 8 + 7, 1] = 2.
-        for i in range(len(markers)):
-            kv_head, column = divmod(i, 8)
-            attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
-            attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
-        # The mode cursor's colon reads the preceding thinking-close token via
-        # stock GQA. Only an installed L1 writer can put a value on axis 28.
-        colon, = tokenizer.encode(":", add_special_tokens=False)
-        emb[colon, 26] = 1.
-        emb[ids["</think>"][0], 27] = 1.
-        router_attention = model.model.layers[2].self_attn
-        router_attention.q_proj.weight[7, 26] = 2.
-        router_attention.k_proj.weight[7, 27] = 2.
-        router_attention.q_norm.weight[7] = 3.
-        router_attention.k_norm.weight[7] = 3.
-        router_attention.v_proj.weight[0, 28] = 1.
-        router_attention.o_proj.weight[30, 0] = 1.
-        # Give the stock model a deterministic thinking delimiter, then separate mode reads.
-        model.lm_head.weight[ids["</think>"][0], 0] = 20.
-        newline, = tokenizer.encode("\n", add_special_tokens=False)
-        period, = tokenizer.encode(".", add_special_tokens=False)
-        emb[newline, 31] = 2.
-        model.lm_head.weight[period, 31] = 32.
-        for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
-                             (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
-            model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
+    colon, = tokenizer.encode(":", add_special_tokens=False)
+    if separable_router:
+        configure_sql_verb_attention(model, tokenizer, modes)
+    else:
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            emb = model.get_input_embeddings().weight
+            emb[:, 0] = 1.
+            # Different public observations produce distinct V directions. The common mode cursor
+            # reads those cached directions even though its last consumed tokens are identical.
+            for i, marker in enumerate(markers):
+                tokens = {ids[marker][0]}
+                if not marker.startswith(("<", " ")):
+                    first = tokenizer.encode(" " + marker, add_special_tokens=False)[0]
+                    if tokenizer.decode([first]).strip():
+                        tokens.add(first)
+                for token in tokens:
+                    emb[token, 1] = 1.
+                    emb[token, i + 2] = 2.
+            attn = model.model.layers[0].self_attn
+            attn.q_norm.weight[7] = 3.
+            attn.k_norm.weight[7] = 3.
+            for q_head in range(4):
+                attn.q_proj.weight[q_head * 16 + 7, 0] = 2.
+            for kv_head in range(2):
+                attn.k_proj.weight[kv_head * 8 + 7, 1] = 2.
+            for i in range(len(markers)):
+                kv_head, column = divmod(i, 8)
+                attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
+                attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
+            # The mode cursor's colon reads the preceding thinking-close token via
+            # stock GQA. Only an installed L1 writer can put a value on axis 28.
+            emb[colon, 26] = 1.
+            emb[ids["</think>"][0], 27] = 1.
+            router_attention = model.model.layers[2].self_attn
+            router_attention.q_proj.weight[7, 26] = 2.
+            router_attention.k_proj.weight[7, 27] = 2.
+            router_attention.q_norm.weight[7] = 3.
+            router_attention.k_norm.weight[7] = 3.
+            router_attention.v_proj.weight[0, 28] = 1.
+            router_attention.o_proj.weight[30, 0] = 1.
+            # Give the stock model a deterministic thinking delimiter, then separate mode reads.
+            model.lm_head.weight[ids["</think>"][0], 0] = 20.
+            newline, = tokenizer.encode("\n", add_special_tokens=False)
+            period, = tokenizer.encode(".", add_special_tokens=False)
+            emb[newline, 31] = 2.
+            model.lm_head.weight[period, 31] = 32.
+            for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
+                                 (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
+                model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
     model.save_pretrained(path)
     record = {
         "family": "Qwen/Qwen3.5-0.8B", "revision": "tiny-stage-fixture",
@@ -562,11 +565,60 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False)
                           "checkpoint_config_sha256": compute_rust_parity_checkpoint_config_sha256(path),
                           "tokenizer_sha256": compute_framed_tokenizer_sha256(path)},
     }
+    if separable_router:
+        record["observation_features"] = {word: 6 + i for i, word in enumerate(("user", "SHOW TABLES", "DESCRIBE", "SELECT"))}
+        del record["stage_transport"]
     (path / "stage_fixture.json").write_text(json.dumps(record, indent=2) + "\n")
     return record
 
 
-def verify_worker_history(checkpoint, cartridge, history_path):
+def configure_sql_verb_attention(model, tokenizer, modes):
+    """Carry ordinary SQL statement vocabulary to the mode cursor in a tied dense BF16 trunk.
+
+    The public SQL statements are consumed before the decision. The six output labels have
+    orthogonal coordinates, all dark on a stock router prefix. No oracle or fitted rows are used.
+    """
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    with torch.no_grad():
+        if model.get_input_embeddings().weight.data_ptr() != model.get_output_embeddings().weight.data_ptr():
+            raise ValueError("positive SQL fixture requires a tied input/output matrix")
+        for parameter in model.parameters():
+            parameter.zero_()
+        emb = model.get_input_embeddings().weight
+        emb[:, 0] = 1
+        colon, = encode(":")
+        emb[colon, 1] = 2
+        # Keep the ordinary SQL terminator and following newline physically distinct
+        # when the same tokenizer supplies the harvested payload spans.
+        for coordinate, spelling in [(20, ";"), (21, "\n")]:
+            token, = encode(spelling)
+            emb[token, coordinate] = 2
+        # GQA's last two head coordinates are outside the rotary subspace. A nonzero
+        # orthogonal key component lets key norm preserve the four lexical priorities.
+        attn = model.model.layers[0].self_attn
+        attn.q_norm.weight[7] = 4
+        attn.k_norm.weight[7] = 4
+        attn.q_proj.weight[7, 1] = 1
+        attn.k_proj.weight[6, 0] = 1
+        for index, (word, priority) in enumerate(zip(
+                ("user", "SHOW TABLES", "DESCRIBE", "SELECT"), (0.25, 0.625, 1.25, 4), strict=True)):
+            for spelling in (word, " " + word):
+                tokens = encode(spelling)
+                if len(tokens) != 1:
+                    raise ValueError(f"fixture tokenizer requires one complete SQL marker: {spelling!r}")
+                emb[tokens[0], 2 + index] = 1
+            attn.k_proj.weight[7, 2 + index] = priority
+            attn.v_proj.weight[index, 2 + index] = 4
+            attn.o_proj.weight[6 + index, index] = 1
+        for index, mode in enumerate(modes):
+            emb[encode(mode)[0], 12 + index] = 1
+        # The ordinary decoder supplies its own closing delimiter on a fresh thought.
+        # SQL mode alternatives still have exactly equal raw stock scores at their cursor.
+        close, = encode("</think>")
+        emb[close, 0] = 6
+
+
+def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance"):
     """Run a supplied physical history through the normal released Qwen bank resolver and KV slot."""
     from qwen_worker.engine import LiveQwen35Engine
     from qwen_worker.protocol import handle_worker_request
@@ -576,8 +628,8 @@ def verify_worker_history(checkpoint, cartridge, history_path):
     engine = LiveQwen35Engine(str(checkpoint), str(cartridge), model_family="Qwen/Qwen3.5-0.8B")
     try:
         release = engine._verified_release
-        if release is None or "ThinkingStance" not in release.steered:
-            raise ValueError("fixture requires a verified steered ThinkingStance")
+        if release is None or required_bank not in release.steered:
+            raise ValueError(f"fixture requires a verified steered {required_bank}")
         expected_ids, expected_banks = [], []
         for i, span in enumerate(history["spans"]):
             requested, tokens = span["requested_bank"], span["token_ids"]
@@ -593,8 +645,8 @@ def verify_worker_history(checkpoint, cartridge, history_path):
             expected_banks.extend([bank] * len(tokens))
         slot = engine._current_slot()
         if (list(slot.session_token_ids) != expected_ids or list(slot.session_token_banks) != expected_banks
-                or "ThinkingStance" not in expected_banks or slot.past_key_values is None):
-            raise ValueError("live KV differs from the registered ThinkingStance history")
+                or required_bank not in expected_banks or slot.past_key_values is None):
+            raise ValueError(f"live KV differs from the registered {required_bank} history")
         return {"world_id": history["world_id"], "verified_bank_release_sha256": release.replay_sha256,
                 "token_ids": list(slot.session_token_ids), "effective_banks": list(slot.session_token_banks)}
     finally:
@@ -602,21 +654,21 @@ def verify_worker_history(checkpoint, cartridge, history_path):
 
 
 @torch.inference_mode()
-def verify_export(checkpoint, exported, history_path, cartridge):
-    """Compare the stock and static ThinkingStance HF exports on one registered positive pivot."""
+def verify_export(checkpoint, exported, history_path, cartridge, bank="ThinkingStance", target_token=None):
+    """Replay a registered stock cursor through the HF export and check the realized slot increment."""
     from transformers import AutoModelForCausalLM
     from worker_common.checkpoint import compute_installed_substrate_sha256
     from mech_interp.sql_organs.operational_replay import replay_token_spans
 
     fixture = json.loads((checkpoint / "stage_fixture.json").read_bytes())
-    layer, axis = fixture["stage_transport"]["write_layer"], fixture["stage_transport"]["write_axis"]
-    bank = "ThinkingStance"
+    coordinate = fixture.get("stage_transport") if bank == "ThinkingStance" else None
+    pivot_token = coordinate["key_token"] if coordinate else fixture["token_ids"]["[MODE:"][-1]
     history = json.loads(history_path.read_bytes())
     spans = history["spans"]
     if (history["role"] != "positive" or not spans or any(s["bank"] != "Base" for s in spans)
             or spans[-1]["requested_bank"] != bank or not spans[-1]["token_ids"]
-            or spans[-1]["token_ids"][-1] != fixture["stage_transport"]["key_token"]):
-        raise ValueError("static HF probe requires the registered stock positive thinking pivot")
+            or spans[-1]["token_ids"][-1] != pivot_token):
+        raise ValueError(f"static HF probe requires the registered stock positive {bank} pivot")
 
     manifest_bytes = cartridge.read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -632,9 +684,15 @@ def verify_export(checkpoint, exported, history_path, cartridge):
             or compute_rust_parity_checkpoint_config_sha256(checkpoint) != receipt["source_compatibility"]["checkpoint_config_sha256"]
             or compute_framed_tokenizer_sha256(checkpoint) != receipt["source_compatibility"]["tokenizer_sha256"]):
         raise ValueError("static HF export provenance differs from the candidate or source")
-    entry, = manifest["banks"][bank][str(layer)]
+    by_layer = manifest["banks"][bank]
+    layer = coordinate["write_layer"] if coordinate else min(map(int, by_layer))
+    entries = [(slice(entry["slot_lo"], entry["slot_hi"]),
+                *(torch.tensor(entry[k], dtype=torch.bfloat16) for k in ("w_gate", "w_up", "w_down")))
+               for entry in by_layer[str(layer)]]
     base = manifest["base_intermediate_size"]
-    gate, up, down = [torch.tensor(entry[k], dtype=torch.bfloat16) for k in ("w_gate", "w_up", "w_down")]
+    modes = sorted({ids[0] for name, ids in fixture["token_ids"].items() if name.startswith(" ") and name.endswith("]")})
+    if not coordinate and target_token not in modes:
+        raise ValueError("expected a registered SQL first-mode token")
 
     def observe(path, installed):
         model, loading = AutoModelForCausalLM.from_pretrained(
@@ -650,33 +708,43 @@ def verify_export(checkpoint, exported, history_path, cartridge):
         if block.mlp.down_proj.in_features != width:
             raise ValueError("static HF model width differs from the allocated candidate")
         if installed:
-            rows = slice(entry["slot_lo"], entry["slot_hi"])
-            torch.testing.assert_close(block.mlp.gate_proj.weight[rows], gate, atol=0, rtol=0)
-            torch.testing.assert_close(block.mlp.up_proj.weight[rows], up, atol=0, rtol=0)
-            torch.testing.assert_close(block.mlp.down_proj.weight[:, rows], down, atol=0, rtol=0)
+            for rows, gate, up, down in entries:
+                torch.testing.assert_close(block.mlp.gate_proj.weight[rows], gate, atol=0, rtol=0)
+                torch.testing.assert_close(block.mlp.up_proj.weight[rows], up, atol=0, rtol=0)
+                torch.testing.assert_close(block.mlp.down_proj.weight[:, rows], down, atol=0, rtol=0)
 
         pivot = {}
         def capture(_mlp, args, output):
             pivot["input"] = args[0][0, -1].clone()
-            pivot["output"] = output[0, -1, axis].item()
+            pivot["output"] = output[0, -1].float()
 
         with block.mlp.register_forward_hook(capture):
             tape = ((i, bank if installed else "Base", span["token_ids"]) for i, span in enumerate(spans))
-            replay_token_spans(model, tape, lambda active: active, lambda *_: None)
+            final = replay_token_spans(model, tape, lambda active: active, lambda *_: None)
+        if target_token is not None:
+            logits = final.logits[0, -1].float()
+            pivot["margin"] = (logits[target_token] - logits[[v for v in modes if v != target_token]].max()).item()
         return pivot
 
     stock, installed = observe(checkpoint, False), observe(exported, True)
     torch.testing.assert_close(installed["input"], stock["input"], atol=0, rtol=0)
     x = stock["input"]
-    expected = (down @ (torch.nn.functional.silu(gate @ x) * (up @ x)))[axis].item()
-    observed = installed["output"] - stock["output"]
-    if not expected > 0 or not observed > 0:
-        raise ValueError(f"expected a positive L{layer} MLP increment on axis {axis}, got {observed}")
-    # The full exported projection rounds once after reducing all native and widened channels.
+    expected_vector = sum((down @ (torch.nn.functional.silu(gate @ x) * (up @ x))).float()
+                          for _, gate, up, down in entries)
+    observed_vector = installed["output"] - stock["output"]
+    axis = coordinate["write_axis"] if coordinate else expected_vector.abs().argmax().item()
+    observed, expected = observed_vector[axis].item(), expected_vector[axis].item()
+    if coordinate:
+        if not expected > 0 or not observed > 0:
+            raise ValueError(f"expected a positive L{layer} MLP increment on axis {axis}, got {observed}")
+    elif not (stock["margin"] == 0 and installed["margin"] > 0 and abs(expected) > 0):
+        raise ValueError(f"SQL mode margin from stock to export: {stock['margin']} to {installed['margin']}")
+    # Stock native MLP is zero. Compare the largest component to avoid a relative test on cancellation.
     torch.testing.assert_close(observed, expected, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=0)
     return {"world_id": history["world_id"], "requested_bank": bank, "layer": layer, "axis": axis,
             "final_token_id": spans[-1]["token_ids"][-1], "token_count": sum(len(s["token_ids"]) for s in spans),
-            "stock": stock["output"], "installed": installed["output"], "delta": observed,
+            "stock": stock["output"][axis].item(), "installed": installed["output"][axis].item(), "delta": observed,
+            "stock_mode_margin": stock.get("margin"), "installed_mode_margin": installed.get("margin"),
             "expected_slot_delta": expected, "normalized_input_equal": True,
             "stock_substrate_sha256": stock_sha, "exported_substrate_sha256": export_sha}
 
@@ -688,23 +756,28 @@ if __name__ == "__main__":
         parser.add_argument("--write-checkpoint", type=Path, required=True)
         parser.add_argument("--tokenizer-snapshot", type=Path)
         parser.add_argument("--clipboard-host", action="store_true")
+        parser.add_argument("--separable-router", action="store_true")
         options = parser.parse_args()
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
-                                              clipboard_host=options.clipboard_host), sort_keys=True))
+                                              clipboard_host=options.clipboard_host, separable_router=options.separable_router), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
         for flag in ["--verify-export", "--checkpoint", "--history", "--cartridge"]:
             parser.add_argument(flag, type=Path, required=True)
+        parser.add_argument("--bank", default="ThinkingStance")
+        parser.add_argument("--expected-token", type=int)
         options = parser.parse_args()
-        print(json.dumps(verify_export(options.checkpoint, options.verify_export, options.history, options.cartridge)))
+        print(json.dumps(verify_export(options.checkpoint, options.verify_export, options.history, options.cartridge,
+                                       options.bank, options.expected_token)))
     elif "--verify-history" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
         parser.add_argument("--verify-history", type=Path, required=True)
         parser.add_argument("--checkpoint", type=Path, required=True)
         parser.add_argument("--cartridge", type=Path, required=True)
+        parser.add_argument("--bank", default="ThinkingStance")
         options = parser.parse_args()
-        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history)))
+        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history, options.bank)))
     else:
         unittest.main()

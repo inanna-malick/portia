@@ -23,7 +23,7 @@ fn invalid(message: impl Into<String>) -> V2CompilerError {
 pub enum StageResident {
     /// In-process geometry supplied by the caller, without file-checkpoint custody.
     Stock,
-    Installed(super::online::SubstrateMount),
+    Installed(Box<super::online::SubstrateMount>),
 }
 
 impl StageResident {
@@ -104,7 +104,7 @@ impl<'a> StageTraversal<'a> {
             },
             None,
         )?;
-        session.resident = StageResident::Installed(resident);
+        session.resident = StageResident::Installed(Box::new(resident));
         session.batches = super::online::relational::atomic_stage_batches(
             layout,
             &session.stages,
