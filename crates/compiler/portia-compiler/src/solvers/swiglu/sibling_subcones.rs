@@ -41,6 +41,21 @@ pub(crate) struct SiblingSubconeFit {
     pub max_gn_enforced: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SiblingGateBand {
+    NegativeTail,
+    ActiveRange,
+}
+
+impl SiblingGateBand {
+    fn accepts(self, quantized_gate: f64, high: f64) -> bool {
+        quantized_gate.is_finite() && match self {
+            Self::NegativeTail => quantized_gate <= -4.0,
+            Self::ActiveRange => (-0.15..=high).contains(&quantized_gate),
+        }
+    }
+}
+
 fn l2_dist_sq(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
 }
@@ -313,7 +328,7 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
     let g_hi = config.g_pos_target + config.g_pos_band;
 
     let mut sep_rows: Vec<Vec<f64>> = Vec::new();
-    let mut ov_gate_rows: Vec<Vec<f64>> = Vec::new();
+    let mut gate_witnesses = Vec::new();
     let mut ov_gate_targets = gate_targets.clone();
     let mut ov_gate_bands = gate_bands.clone();
     let mut ov_up_rows: Vec<Vec<f64>> = Vec::new();
@@ -321,27 +336,26 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
     let mut ov_up_bands = rad_bands.clone();
 
     for (s, &gs) in g_soft.iter().enumerate() {
-        let row_vec = sib_bf16.row(s).to_vec();
         if gs <= neg_bound + 0.08 {
-            sep_rows.push(row_vec);
+            sep_rows.push(sib_bf16.row(s).to_vec());
         } else if gs <= -4.20 {
             // Already below the `[-3.5, -0.35]` SiLU negative trough (`SiLU(-4.2) = -0.062`):
             // keep inside `[neg_bound - 0.5, -4.15]` instead of yanking up to `+0.14`.
             let lo = neg_bound - 0.50;
             let hi = -4.15;
-            ov_gate_rows.push(row_vec);
+            gate_witnesses.push((s, SiblingGateBand::NegativeTail));
             ov_gate_targets.push(0.5 * (lo + hi));
             ov_gate_bands.push(0.5 * (hi - lo));
         } else if gs <= 0.15 {
-            ov_gate_rows.push(row_vec);
+            gate_witnesses.push((s, SiblingGateBand::ActiveRange));
             ov_gate_targets.push(0.14);
             ov_gate_bands.push(0.10);
         } else {
             let lo = (gs - 0.12).clamp(0.10, (g_hi - 0.20).max(0.12));
-            ov_gate_rows.push(row_vec.clone());
+            gate_witnesses.push((s, SiblingGateBand::ActiveRange));
             ov_gate_targets.push(0.5 * (lo + g_hi));
             ov_gate_bands.push(0.5 * (g_hi - lo).max(0.10));
-            ov_up_rows.push(row_vec);
+            ov_up_rows.push(sib_bf16.row(s).to_vec());
             ov_up_targets.push(0.60);
             ov_up_bands.push(0.56);
         }
@@ -353,17 +367,21 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
         let sep_mat = StateMatrix::from_rows("sib_separable_off", &sep_rows)?;
         StateMatrix::vstack("off_plus_sep_sib", &[off_bf16, &sep_mat])?
     };
-    let eff_on_gate = if ov_gate_rows.is_empty() {
+    let eff_on_gate = if gate_witnesses.is_empty() {
         on_bf16.clone()
     } else {
-        let ov_mat = StateMatrix::from_rows("sib_overlap_gate", &ov_gate_rows)?;
+        let rows = gate_witnesses.iter().map(|&(index, _)| sib_bf16.row(index).to_vec()).collect::<Vec<_>>();
+        let ov_mat = StateMatrix::from_rows("sib_overlap_gate", &rows)?;
         StateMatrix::vstack("on_plus_ov_gate", &[on_bf16, &ov_mat])?
     };
 
     // Disable `gamma_within_cov` when heterogeneous safe-band targets are appended, and keep
     // `extra_on_cursor_rows` enforced by appending them directly when `ov_gate_rows` is non-empty.
     let mut gate_cfg = config.clone();
-    if let Some(ext) = extra_on_bf16.filter(|_| !ov_gate_rows.is_empty()) {
+    if !gate_witnesses.is_empty() {
+        gate_cfg.gamma_within_cov = 0.0;
+    }
+    if let Some(ext) = extra_on_bf16.filter(|_| !gate_witnesses.is_empty()) {
         let mut ext_rows = Vec::with_capacity(ext.nrows());
         for r in 0..ext.nrows() {
             ext_rows.push(ext.row(r).to_vec());
@@ -387,7 +405,8 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
             on_bf16,
             extra_on_bf16,
             &eff_off,
-            &ov_gate_rows,
+            sib_bf16,
+            &gate_witnesses,
             &ov_up_rows,
             &ov_up_targets,
             &ov_up_bands,
@@ -412,7 +431,8 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
         on_bf16,
         extra_on_bf16,
         &eff_off,
-        &ov_gate_rows,
+        sib_bf16,
+        &gate_witnesses,
         &ov_up_rows,
         &ov_up_targets,
         &ov_up_bands,
@@ -429,7 +449,8 @@ fn finalize_tier2_fit(
     on_bf16: &StateMatrix,
     extra_on_bf16: Option<&StateMatrix>,
     eff_off: &StateMatrix,
-    ov_gate_rows: &[Vec<f64>],
+    siblings: &StateMatrix,
+    gate_witnesses: &[(usize, SiblingGateBand)],
     ov_up_rows: &[Vec<f64>],
     ov_up_targets: &[f64],
     ov_up_bands: &[f64],
@@ -453,13 +474,13 @@ fn finalize_tier2_fit(
         });
     }
     let g_hi_ceil = config.g_pos_target + config.g_pos_band + 0.35;
-    for r in ov_gate_rows {
-        let g = dot_f64(r, &w_gate_q);
-        if !(-0.15..=g_hi_ceil).contains(&g) {
+    for &(row, band) in gate_witnesses {
+        let g = dot_f64(siblings.row(row), &w_gate_q);
+        if !band.accepts(g, g_hi_ceil) {
             return Err(V2CompilerError::InfeasibleDiode {
                 rule: rule_name.to_string(),
                 status: format!(
-                    "overlapping same-mode sibling gate {g:.3} escaped safe band [-0.15, {g_hi_ceil:.3}]"
+                    "overlapping same-mode sibling {row} gate {g:.3} escaped its {band:?} safe band"
                 ),
                 min_pos_gate_bf16: min_gp,
                 req_min_pos,
@@ -484,6 +505,7 @@ fn finalize_tier2_fit(
         let ov_up_mat = StateMatrix::from_rows("sib_overlap_up", ov_up_rows)?;
         let full_up_on = StateMatrix::vstack("on_plus_ov_up", &[on_bf16, &ov_up_mat])?;
         let mut up_cfg = config.clone();
+        up_cfg.gamma_within_cov = 0.0;
         up_cfg.extra_on_cursor_rows.clear();
         solve_conic_linear_vector(
             rule_name,
@@ -502,4 +524,24 @@ fn finalize_tier2_fit(
         min_gp,
         max_gn_enforced: max_gn,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantized_tier_two_gates_keep_their_individual_safe_band() {
+        let on = StateMatrix::from_rows("on", &[vec![1.0, 0.0]]).unwrap();
+        let off = StateMatrix::from_rows("off", &[vec![0.0, 1.0]]).unwrap();
+        let siblings = StateMatrix::from_rows("siblings", &[vec![0.0, 0.5], vec![0.0, 0.0]]).unwrap();
+        let fit = |negative_band| finalize_tier2_fit(
+            "sibling", &on, None, &off, &siblings,
+            &[(0, negative_band), (1, SiblingGateBand::ActiveRange)],
+            &[], &[], &[], &[3.25, -9.0], 3.0, None, &V2SolverConfig::default(),
+        );
+        assert!(fit(SiblingGateBand::NegativeTail).is_ok());
+        assert!(fit(SiblingGateBand::ActiveRange).is_err());
+        assert!(!SiblingGateBand::NegativeTail.accepts(-3.0, 4.0));
+    }
 }
