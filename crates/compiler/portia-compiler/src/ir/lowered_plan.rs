@@ -597,7 +597,7 @@ mod tests {
         let band = crate::ir::StageBand::new(topology, portia_core::VisitStepIndex::new(3), portia_core::VisitStepIndex::new(5)).unwrap();
         profiled.circuit = Some(Circuit::wire(WireLeaf::new(loc.into(), Organ::ResidualRotation {
             layer: LayerIndex::new(9), target_dir: vec![1.0], angle,
-        }).with_placement(crate::ir::StagePlacement::ProfileGuided { role: crate::ir::OrganRole::CausalLeverage, constraint: band })));
+        }).with_placement(crate::ir::StagePlacement::ProfileGuided { role: crate::ir::OrganRole::ActuatorTransmission, constraint: band })));
         profiled.validate_topology_and_placement().unwrap();
         profiled.topology = Some(qwen3_dense_topology(7, 0));
         assert!(profiled.validate_topology_and_placement().is_err());
