@@ -239,7 +239,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
-    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none()) {
+    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none())
+        || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &source.evidence.physical_histories.tapes)) {
         source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?
     } else {BTreeMap::new()};
     let mut receivers = BTreeMap::new();
