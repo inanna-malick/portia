@@ -714,6 +714,23 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
                 serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
             assert_eq!(measured.capture.sha256, raw_sha);
             assert!(!measured.stages.is_empty());
+            let manifest = work.path().join("staged.json");
+            let staged_result = Command::new(&cli_bin)
+                .args(["compile", "--compilation-mode", "wind-tunnel-rapid", "--fit-device", "cpu"])
+                .arg("--input-json").arg(&spec_json)
+                .arg("--installed-checkpoint").arg(&fx.plain_copied_chat_ckpt)
+                .arg("--out-json").arg(&manifest).output().unwrap();
+            let run = fs::read_dir(work.path().join("staged.json.fit")).unwrap().next().unwrap().unwrap().path();
+            let predecessor = run.join("stage-0-predecessors");
+            let response = fs::read(predecessor.join("response.json")).unwrap_or_else(|e| panic!(
+                "native WSM staged forward missing ({e}): {}", String::from_utf8_lossy(&staged_result.stderr)));
+            let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+            let measured = response["histories"].as_array().unwrap();
+            for fold in ["fit","guard"] {
+                assert!(measured.iter().any(|h| h["fold"] == fold && h["intervention"]["preceding_siblings"].as_u64().is_some()));
+            }
+            assert!(staged_result.status.success(), "WSM staged fit: {}", String::from_utf8_lossy(&staged_result.stderr));
+
         }
     }
 }
