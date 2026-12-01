@@ -96,10 +96,15 @@ class ModeReader:
             or labels != {str(m).upper() for m in source["legal_modes"]}
         ):
             raise ValueError(f"unexpected native relay mode literals {source}")
-        return {
+        responses = {
             strategy: self.complete(model, kv, logits, literals, alternative)
             for strategy, alternative in (
                 ("operational", False),
                 ("literal_string_partitions", True),
             )
+        }
+        return {
+            **responses,
+            "legal_modes": source["legal_modes"],
+            "grammar_sha256": source["grammar_sha256"],
         }

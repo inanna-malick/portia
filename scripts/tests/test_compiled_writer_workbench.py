@@ -22,6 +22,7 @@ from mech_interp.workbench.placement.writer_archive import (
     sha,
 )
 from mech_interp.workbench.placement.writer_capture import model_at
+from mech_interp.workbench.placement.writer_confirmation import count_control
 from mech_interp.workbench.placement.writer_fit import (
     compile_slots,
     export,
@@ -60,6 +61,25 @@ def tiny_tokenizer(path):
 
 
 class CompiledWriterTest(unittest.TestCase):
+    def test_count_requires_same_length_and_one_digit_and_one_token(self):
+        original = {
+            "world_id": "x",
+            "closed_prefix": "missing",
+            "open_prefix": "posted",
+        }
+        transfer = {
+            "world_id": "x",
+            "closed_prefix": "rows 0",
+            "open_prefix": "rows 1",
+            "closed_token_ids": [8, 4],
+            "open_token_ids": [8, 5],
+        }
+        self.assertEqual(count_control(original, transfer)["token"]["position"], 1)
+        with self.assertRaisesRegex(ValueError, "length"):
+            count_control(original, {**transfer, "open_prefix": "rows 11"})
+        with self.assertRaisesRegex(ValueError, "0 versus 1"):
+            count_control(original, {**transfer, "open_prefix": "rows 2"})
+
     def test_freeze_refuses_changed_fit_choice(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -174,7 +194,7 @@ class CompiledWriterTest(unittest.TestCase):
                         "tree_id": "tree",
                         "node_id": n,
                         "reference_step": 1,
-                        "expected_mode": ("ABSTAIN", "WRITE", "READ")[n],
+                        "expected_mode": ("ABSTAIN", "WRITE", "WRITE")[n],
                         "tape": {"history_sha256": history, "mode_label_grammar": g},
                     }
                 )

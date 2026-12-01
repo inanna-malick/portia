@@ -64,6 +64,10 @@ def grammar_for(row, arm, decision, tokenizer):
         )
     ):
         raise ValueError("native relay literals do not match its permitted modes")
+    if decision["expected_mode"].upper() not in labels:
+        raise ValueError(
+            "native reference action is unavailable under the recorded branch grammar"
+        )
     bindings = [[s["text"], s["token_ids"]] for s in literals]
     for label, pieces in bindings:
         if tokenizer.encode(label, add_special_tokens=False) != pieces:
