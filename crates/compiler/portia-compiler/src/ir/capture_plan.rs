@@ -71,7 +71,7 @@ struct StageLeafReq {
     benign_contrast: Option<(Locus, LayerIndex)>,
 }
 
-pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2CompilerError> {
+pub(crate) fn build_capture_plan(circuit: &Circuit, retained: Option<&BTreeSet<usize>>) -> Result<CapturePlan, V2CompilerError> {
     let candidates = placement::capture(circuit, None)?;
     let needs_binding = circuit.collapse_frames(|frame: CircuitFrame<bool>| match frame {
         CircuitFrame::Wire(w) => w.host_mlp_layer().is_err(),
@@ -110,6 +110,14 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
         });
     }
     let reg_plan = allocate_neural_registers(circuit, usize::MAX)?;
+    if let Some(groups)=retained {
+        for &id in groups {
+            let group=reg_plan.coalesced_groups.get(id).ok_or_else(||V2CompilerError::WireIntegrity("diagnostic subset references an unallocated group".into()))?;
+            if !group.predecessor_groups.is_subset(groups) {
+                return Err(V2CompilerError::WireIntegrity("diagnostic subset omits a predecessor of a retained group".into()));
+            }
+        }
+    }
 
     let leaves_res: Result<Vec<StageLeafReq>, V2CompilerError> = circuit.collapse_frames(
         |frame: CircuitFrame<Result<Vec<StageLeafReq>, V2CompilerError>>| match frame {
@@ -239,6 +247,9 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                 key_spans: BTreeSet::new(),
                 benign_contrasts: BTreeSet::new(),
             });
+        if retained.is_some_and(|groups| !groups.contains(&group.group_id)) {
+            continue;
+        }
         stage.receiver_groups.insert(group.group_id);
         stage.triggers.insert((group.trigger, layer));
         stage.triggers.extend(
@@ -267,6 +278,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
             stage.stage_index = i;
             stage
         })
+        .filter(|stage| !stage.receiver_groups.is_empty())
         .collect();
 
     let mut bus_map: BTreeMap<EpistemicBusId, EpistemicBusPlan> = BTreeMap::new();

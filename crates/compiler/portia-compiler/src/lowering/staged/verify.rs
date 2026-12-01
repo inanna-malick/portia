@@ -175,6 +175,7 @@ pub(super) fn measure_stage_interference<F>(
     allocation: &RegisterAllocationPlan,
     manifest: &WireCartridgeManifestJson,
     count: usize,
+    retained: Option<&BTreeSet<usize>>,
     mut measure: F,
 ) -> Result<StageInterferenceReport, V2CompilerError>
 where
@@ -188,7 +189,7 @@ where
     if derived != *allocation {
         return Err(invalid("capture allocation differs from resolved circuit"));
     }
-    let plan = circuit.capture_plan()?;
+    let plan = circuit.capture_plan_for_groups(retained)?;
     let allocation_sha256 = allocation.physical_sha256()?;
     let exe = manifest.physical_executable_sha256()?;
     if plan.requires_binding || count != plan.stages.len() {
@@ -196,8 +197,9 @@ where
             "incomplete staged replay evidence for the actual circuit",
         ));
     }
-    let all = (0..allocation.coalesced_groups.len()).collect();
-    if projected_executable(manifest, allocation, &all)?.as_deref() != Some(&exe) {
+    let all: BTreeSet<_> = (0..allocation.coalesced_groups.len()).collect();
+    let selected = retained.unwrap_or(&all);
+    if projected_executable(manifest, allocation, selected)?.as_deref() != Some(&exe) {
         return Err(invalid(
             "deployed executable contains edits outside the resolved allocation",
         ));
@@ -208,6 +210,8 @@ where
         .map(|stage| measure(stage, &plan.stages, &allocation_sha256))
         .collect::<Result<_, _>>()?;
     let report = StageInterferenceReport {
+        allocated_groups: all.len(),
+        omitted_groups: all.difference(selected).copied().collect(),
         executable_sha256: exe,
         allocation_sha256,
         stages,
@@ -241,7 +245,8 @@ pub(super) fn measure_stage(
         stages,
         allocation,
     )?;
-    let groups = original.deployed_groups(stage, allocation);
+    let retained = stages.iter().flat_map(|s|s.receiver_groups.iter().copied()).collect::<BTreeSet<_>>();
+    let groups=original.deployed_groups(stage, allocation).intersection(&retained).copied().collect();
     let mut deployed;
     let (physical, replay) = match (groups == stage.predecessor_groups, obs.deployed) {
         (true, None) => (source, &original),
@@ -296,6 +301,7 @@ pub fn verify_stage_interference(
         allocation,
         manifest,
         evidence.len(),
+        None,
         |stage, all, sha| {
             measure_stage(
                 stage,
