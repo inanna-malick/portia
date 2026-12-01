@@ -224,7 +224,7 @@ pub(in super::super) fn compile_obligation_records(
         use super::super::spec::GateRowSource;
         let (scoped, selected) = match &ob.gate_rows {
             GateRowSource::Inherited => (None, None),
-            GateRowSource::ScopedSidecar { sibling_rows } => {
+            GateRowSource::ScopedSidecar { sibling_rows, .. } => {
                 anyhow::ensure!(ob.positive_activations.is_empty() && ob.negative_activations.is_empty(),
                     "obligation {} declares both inline and scoped gate rows", ob.obligation_id);
                 let rows = |suffix| sc_mats.and_then(|m| m.get(&format!("{}.{suffix}", ob.obligation_id)))
