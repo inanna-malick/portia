@@ -5,7 +5,7 @@ tables consumed by `ReferenceTensorVm` and the Python `TorchTensorVm`.
 The in-weight backend lowers native head payloads through safetensors-surgeon. The crate remains independent of weight solvers and the lab CLI.
 
 - `src/lib.rs`: public configuration, manifest types, and `TensorVmError`.
-- `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` decodes tokenizer
+- `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` uses the validated effective checkpoint tokenizer (including the sibling decoder) to decode tokenizer
   JSON and builds example vocabularies; `compile.rs` maps bytes to micro-ops and emission rows.
 - `src/alu/`: `mod.rs` owns shared lane state, stack RAM, and dispatch;
   `base1000.rs` owns fixed-point operations and formatting. `arith_guards.rs`, `arithmetic.rs`, and
@@ -28,3 +28,9 @@ the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
 
 `in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords.
+
+`TensorVmBundle::export_qwen35_decimal` in `src/in_weight/decimal/` binds the current checkpoint vocabulary and a calibrated orthogonal residual port map before writing ordinary Hugging Face weights. The supplied coordinate map assumes the stated unit and constant amplitudes after the input RMSNorm, inert background on intermediate wires, and an unembedding aligned with the digit, space, and sign readouts. The CPU fixtures provide those conditions explicitly.
+
+- `DecimalProgram::IntegerAlu` supports compact unsigned decimal input operands of one or two digit tokens, signed subtraction, addition, multiplication and integral quotients. Native GQA query-output sigmoids compare trial digits. SwiGLU slots subtract the corresponding multiple of the divisor at each place.
+- `DecimalProgram::DigitSerialDivision` gives each sampled quotient position a native DeltaNet carry register. A committed digit updates the remainder from the preceding carry, the next dividend digit, and the divisor. Register values use one-hot remainder plus ballast. The CPU oracle covers seven-digit dividends and nonzero single-digit divisors. Both programs require separate positive-leading space and digit output tokens. Host generation retains control on unsupported and nonintegral inputs.
+- `tests/stock_qwen35.rs` uses the bundled checkpoint tokenizer on raw expressions, compares stock HF generation to the reference VM token sequence, checks disarmed logits, inspects a native division carry, and tests wrong-digit feedback. These fixtures measure synthetic checkpoint correctness. Applying their residual coordinates to a pretrained checkpoint requires a separately witnessed port mapping.
