@@ -1,4 +1,5 @@
 //! Physical conditional brakes and their concurrently installed Fisher neighbor.
+mod publication;
 mod source;
 use crate::{
     discovery::DownstreamSwigluBlock,
@@ -144,7 +145,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         dir,
         Some((archive, sha.as_str())),
     )?;
-    archive.measure(
+    let frozen = archive.measure(
         &circuit,
         &allocation,
         &preview,
@@ -270,9 +271,13 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             capture,
             &stock.axes[0],
             &mut audits[0].clone(),
-            |x| crate::solvers::mlp::actuation::MlpProjectionRow::from_native(
-                &geom.downstream_mlps[&layer.get()], x,
-            )?.delta(rows.iter().copied()),
+            |x| {
+                crate::solvers::mlp::actuation::MlpProjectionRow::from_native(
+                    &geom.downstream_mlps[&layer.get()],
+                    x,
+                )?
+                .delta(rows.iter().copied())
+            },
         )
     };
     assert!(check_effect(&[&entries[0]]).is_ok());
@@ -300,36 +305,14 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         );
         assert_eq!(audit, stale);
     }
-    let mut stale = archive.clone();
-    let wrong = project_stage_manifest(&preview, &allocation, &BTreeSet::from([3]))?
-        .unwrap()
-        .physical_executable_sha256()?;
-    for s in &mut stale.stages {
-        s.deployed.as_mut().unwrap().executable_sha256 = Some(wrong.clone());
-    }
-    let error = stale
-        .measure(
-            &circuit,
-            &allocation,
-            &preview,
-            dir,
-            &archive.plan_sha256,
-            &archive.checkpoint_config_sha256,
-        )
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("different staged executable"),
-        "{error}"
-    );
-    for (name, observed) in [("legitimate", &archive), ("stale", &stale)] {
-        let out = dir.join(format!("{name}-release.json"));
-        let error =
-            source::release(dir, &stock, &circuit, &allocation, observed, &out).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("duplicate headwind collateral audit"),
-            "{name}: {error:#}"
-        );
-        assert!(!out.exists());
-    }
+    publication::exercise(
+        dir,
+        &stock,
+        &circuit,
+        &allocation,
+        &archive,
+        &preview,
+        &frozen,
+    )?;
     Ok(())
 }

@@ -401,7 +401,7 @@ impl Observations {
         })
     }
 }
-fn prepare(
+pub(super) fn prepare(
     dir: &Path,
     source: &Observations,
     circuit: &Circuit,
@@ -513,7 +513,7 @@ fn prepare(
     )?;
     Ok((input, prepared))
 }
-fn numerical(
+pub(super) fn numerical(
     dir: &Path,
     prepared: &crate::cartridge_compile::gpu_fit::PreparedFit,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
@@ -561,31 +561,4 @@ pub(super) fn fit_fisher(
         anyhow::bail!("expected one measured Fisher pair")
     };
     Ok(row.clone())
-}
-
-pub(super) fn release(
-    dir: &Path,
-    source: &Observations,
-    circuit: &Circuit,
-    alloc: &RegisterAllocationPlan,
-    archive: &StageEvidenceArchive,
-    out: &Path,
-) -> Result<crate::wire::WireCartridgeManifestJson> {
-    let (input, prepared) = prepare(dir, source, circuit, alloc, archive, true)?;
-    let installed = dir.join("stock");
-    let native = crate::cartridge_compile::category_v2::realize_native_groups(
-        &input,
-        &prepared,
-        &prepared.native_groups,
-        &installed,
-    )?;
-    let (request, response) = numerical(dir, &prepared)?;
-    crate::cartridge_compile::gpu_fit::publish_fit(
-        prepared,
-        Some((&request, &response)),
-        Some(&installed),
-        Some(&native),
-        None,
-        out,
-    )
 }
