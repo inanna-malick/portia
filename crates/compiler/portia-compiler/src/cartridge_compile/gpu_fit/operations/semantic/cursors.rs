@@ -35,10 +35,7 @@ impl BoundSlot<'_> {
                 PinCapturePort::Latch(s)
                 | PinCapturePort::Discharge(s)
                 | PinCapturePort::Read(s)
-                    if s == self.slot =>
-                {
-                    ()
-                }
+                    if s == self.slot => {}
                 _ => continue,
             }
             for r in rows {
