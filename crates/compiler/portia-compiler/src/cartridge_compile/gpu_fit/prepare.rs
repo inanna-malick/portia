@@ -79,6 +79,9 @@ impl FitEvidence {
                 "world {:?} crosses physical packs or folds",
                 row.world_id
             );
+            // Neutral control prefixes test interference. They do not demonstrate
+            // the task, irrespective of how many tokens or prefixes were probed.
+            if row.role == EvidenceRole::Background { continue; }
             let pair = packs.entry(row.pack.clone()).or_default();
             match row.fold {
                 EvidenceFold::Fit => &mut pair.fit,
@@ -238,11 +241,9 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
                     .is_none(),
                 "{key}: overlapping or conflicting supervision"
             );
-            match r.fold {
-                EvidenceFold::Fit => &mut worlds.fit,
-                EvidenceFold::Guard => &mut worlds.guard,
+            if r.role != EvidenceRole::Background {
+                match r.fold { EvidenceFold::Fit => &mut worlds.fit, EvidenceFold::Guard => &mut worlds.guard }.insert(r.world_id.clone());
             }
-            .insert(r.world_id.clone());
             let index = if matches!(wire.wire.organ(), Organ::ResidualRotation { .. }) {
                 let (a, b) = if scoped {
                     let role = rows_key(r.role);
@@ -335,10 +336,17 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
                 "{key}: runtime Fisher settings differ from authored rotation"
             );
             let prefix = format!("fit.{key}");
-            let inputs: BTreeMap<String, String> = ["activations", "residuals", "target"]
+            let mut inputs: BTreeMap<String, String> = ["activations", "residuals", "target"]
                 .into_iter()
                 .map(|r| (r.into(), format!("{prefix}.{r}")))
                 .collect();
+            for (role, values) in super::fisher_geometry::operands(
+                &key, rows, source.evidence, &geometry, pres[0].len(),
+            )? {
+                let address = format!("{prefix}.{role}");
+                supplemental.insert(address.clone(), values);
+                inputs.insert(role.to_owned(), address);
+            }
             let pre = verification.entry(layer).or_default();
             let res = verification_residuals.entry(layer).or_default();
             let base = pre.len();
@@ -418,13 +426,21 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         });
     }
     ensure!(
-        source.evidence.stages.keys().all(|k| consumed.contains(k)),
+        source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
     );
     ensure!(
         program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
         "plan includes numerical kernels outside its circuit"
     );
+    for duty in &program.required_stages {
+        ensure!(!duty.trim().is_empty(), "empty required stage identity");
+        let disposition = outcomes.entry(duty.clone()).or_insert(FitDisposition::Omitted {
+            reason: FitOmission::MissingMeasurements,
+        });
+        ensure!(mode == CompilationMode::WindTunnelRapid || matches!(disposition, FitDisposition::Fitted { .. }),
+            "required release stage {duty:?} was never fitted");
+    }
     ensure!(!stages.is_empty(), "no inhabited numerical stages");
     crate::wire::fitting::CompilationReceipt::validate_coverage(
         mode,
