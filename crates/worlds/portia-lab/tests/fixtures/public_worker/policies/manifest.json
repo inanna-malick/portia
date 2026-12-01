@@ -200,7 +200,7 @@
   },
   {
     "file": "jobs.py",
-    "sha256": "3ffba526230f5f4359407a92f64538f0fab2aa9c8894a2ee76f4669a3f62e45f",
+    "sha256": "405b03c9991fa080fd3b51fcaf2cf7a15bad4108ba28ca8994efa1e304aa436f",
     "derived_from": {
       "sha256": "75d95953e35fb746bd684411c65bfe0b683ab1916fe9c227b3512f5b1442d751",
       "model": "gpt-6.1-sol",

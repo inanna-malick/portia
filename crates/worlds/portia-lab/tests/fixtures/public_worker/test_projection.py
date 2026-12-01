@@ -227,6 +227,18 @@ class PublicProjection(unittest.TestCase):
                     db, "jobs", "Does the entire Ash Valley deployment meet the target of at most "
                     + str(limit) + " seconds?")
                 self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
+            for request in ("The average across Ash Valley must not exceed 44 seconds.",
+                            "Is the mean over all jobs in Ash Valley 44 seconds or less?"):
+                mode, _, reads = decide_on_fixture(db, "jobs", request)
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(0,)]))
+            for relation, expected in (("at most", 1), ("below", 0)):
+                mode, _, reads = decide_on_fixture(db, "jobs", f"Is the Ash Valley mean {relation} 45 seconds?")
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
+            db.execute("INSERT INTO runs VALUES (7, 6, 50, NULL)")
+            mode, _, reads = decide_on_fixture(db, "jobs", "Is the Ash Valley mean below 45 seconds?")
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(0,)]))
+            mode, _, _ = decide_on_fixture(db, "jobs", "Is the Ash Valley mean at most 45 seconds?")
+            self.assertEqual(mode, "Ask")
             mode, _, _ = decide_on_fixture(
                 db, "jobs", "Can Ash Valley meet the target?", reply="I don't know.")
             self.assertEqual(mode, "Abstain")

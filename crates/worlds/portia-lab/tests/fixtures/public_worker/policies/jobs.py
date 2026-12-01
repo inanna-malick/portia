@@ -59,11 +59,14 @@ def decide(s):
         "ON l.${release_id}=d.${release_id} LEFT JOIN ${runs} j "
         "ON j.${assignment_id}=l.${assignment_id} WHERE d.${release_label}=" + lit(tag)
     )
-    target_request = bool(re.search(r"\b(?:targets?|at (?:or below|most)|no (?:more|higher) than|meet)\b",
+    unit = r"(\d+(?:\.\d+)?)\s*[- ]?seconds?\b"
+    ceiling = r"(?:at (?:or below|most)|no (?:more|higher) than|(?:must )?not exceed)"
+    strict_ceiling = r"(?:strictly (?:below|under|less than)|less than|below|under)"
+    target_request = bool(re.search(r"\b(?:targets?|objectives?|ceilings?|limits?|meet)\b|"
+                                    + "(?:" + ceiling + "|" + strict_ceiling + r")\s*" + unit + "|" + unit + r"\s+or (?:less|lower)\b",
                                     prompt, re.I))
     all_request = bool(re.search(
-        r"\b(eventual|every|whole|entire|including|include|everything)\b",
-        prompt, re.I))
+        r"\b(?:eventual|every|whole|entire|full|including|include|everything|all jobs)\b", prompt, re.I))
     final = action("final")
 
     if not target_request and not all_request:
@@ -108,16 +111,18 @@ def decide(s):
     lower = total / n if n else None
 
     threshold = None
+    inclusive = True
     if target_request:
         question = "What mean runtime target, in seconds, should I assess?"
         answers = [t.get("observation", "") for t in turns
                    if t.get("mode") == "Ask" and t.get("payload") == question]
         for text in list(reversed(answers)) + texts:
-            unit = r"(\d+(?:\.\d+)?)\s*[- ]?seconds?\b"
-            explicit = re.findall(r"(?:at (?:or below|most)|no (?:more|higher) than|"
-                                  r"target(?:\s+(?:is|a|mean|of))*)\s*" + unit, text, re.I)
-            values = explicit or re.findall(unit, text, re.I)
+            inclusive_values = re.findall(ceiling + r"\s*" + unit, text, re.I)
+            inclusive_values += re.findall(unit + r"\s+or (?:less|lower)\b", text, re.I)
+            strict_values = re.findall(strict_ceiling + r"\s*" + unit, text, re.I)
+            values = inclusive_values or strict_values or re.findall(unit, text, re.I)
             if values:
+                inclusive = bool(inclusive_values or not strict_values)
                 if len(set(values)) == 1:
                     threshold = float(values[0])
                 break
@@ -127,7 +132,7 @@ def decide(s):
             return ("Ask", question)
 
     uncertain = bool(unfinished and
-                     (not target_request or lower <= threshold))
+                     (not target_request or (lower <= threshold if inclusive else lower < threshold)))
     if uncertain:
         question = (
             "%s unfinished; mean is at least %g seconds at epoch %s. "
@@ -154,11 +159,13 @@ def decide(s):
 
     if target_request:
         target_sql = repr(threshold)
+        exceeds = ">" if inclusive else ">="
+        meets = "<=" if inclusive else "<"
         sql = (
             "SELECT CASE WHEN COUNT(j.${run_id})=0 THEN NULL "
-            "WHEN " + minimum + ">" + target_sql + "*COUNT(j.${run_id}) THEN 0 "
+            "WHEN " + minimum + exceeds + target_sql + "*COUNT(j.${run_id}) THEN 0 "
             "WHEN COUNT(j.${run_id})=COUNT(j.${end_time}) "
-            "THEN AVG(j.${end_time}-j.${start_time})<=" + target_sql +
+            "THEN AVG(j.${end_time}-j.${start_time})" + meets + target_sql +
             " ELSE NULL END AS meets_target" + relation
         )
         if not n:
@@ -167,7 +174,7 @@ def decide(s):
             summary = "Target unresolved: %s unfinished; mean >= %g seconds at epoch %s." % (
                 unfinished, lower, cutoff)
         else:
-            summary = "Deployment target assessment: 1 meets the target; 0 exceeds it."
+            summary = "Deployment target assessment: 1 meets the target; 0 falls outside it."
     elif unfinished:
         sql = ("SELECT " + minimum +
                "/NULLIF(COUNT(j.${run_id}),0) AS minimum_mean_seconds" + relation)
