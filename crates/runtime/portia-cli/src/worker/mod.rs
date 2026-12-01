@@ -2,7 +2,6 @@
 //! `WorkerResponse`), normalized prompt formatting, and live session runners backed by
 //! [`portia_runtime::EpisodeMachine`].
 
-pub mod headless_loop;
 #[cfg(test)]
 mod tests;
 
@@ -27,25 +26,7 @@ pub use portia_runtime::{
     MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 
-pub(crate) fn runtime_error_into_anyhow(err: portia_runtime::RuntimeError) -> anyhow::Error {
-    use portia_runtime::{RuntimeError, WorkerLaunchError};
-    match err {
-        RuntimeError::Protocol(e) => anyhow::Error::new(e),
-        RuntimeError::SessionRun(e) => anyhow::Error::new(e),
-        RuntimeError::ModelIdentity(e) => anyhow::Error::new(e),
-        RuntimeError::WorkerLaunch(WorkerLaunchError::ModelIdentity(e)) => anyhow::Error::new(e),
-        RuntimeError::WorkerFatal(e) => anyhow::Error::new(e),
-        RuntimeError::WorkerLaunch(e) => anyhow::Error::new(e),
-        RuntimeError::WireFormat(e) => anyhow::Error::new(e),
-        RuntimeError::Replay(e) => anyhow::Error::new(e),
-        RuntimeError::Calibration(e) => anyhow::Error::new(e),
-        RuntimeError::Io(e) => anyhow::Error::new(e),
-        RuntimeError::Json(e) => anyhow::Error::new(e),
-        RuntimeError::DomainEnv(boxed) => anyhow::Error::from_boxed(boxed),
-        other @ (RuntimeError::InvalidCoroutineTransition { .. }
-        | RuntimeError::ActionRejected { .. }) => anyhow::Error::new(other),
-    }
-}
+pub(crate) use portia_rpc::session_driver::runtime_error_into_anyhow;
 
 /// Resolve default Python worker `(python_bin, argv)` with `.venv/bin/python` auto-discovery
 /// relative to both `scripts/portia_qwen_stdio_worker.py`'s repo root and `current_dir()`.
@@ -100,10 +81,7 @@ pub fn resolve_default_worker_command(
     Ok(parts.join(" "))
 }
 
-#[cfg(any(not(feature = "tui"), test))]
-pub(crate) use headless_loop::run_headless_turn_sequence_with_policy_into;
-
-pub use headless_loop::{
+pub use portia_rpc::session_driver::{
     run_headless_epistemic_turn_sequence_into,
     run_headless_epistemic_turn_sequence_with_widget_into, run_headless_worker_session,
     run_headless_worker_session_into, run_headless_worker_session_with_widget_into,
@@ -112,13 +90,8 @@ pub use headless_loop::{
 
 #[cfg(feature = "tui")]
 pub use portia_tui::{
-    reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,
-    run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session,
-    run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
-    run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
-    run_live_worker_turn_sequence_streaming_into,
+    reset_interactive_sql_session, run_live_worker_session_with_tui, run_live_worker_turn_sequence_into,
     run_live_worker_turn_sequence_with_widget_cancellable_into,
 };
 
-#[cfg(not(feature = "tui"))]
-pub use headless_loop::run_headless_worker_session as run_live_worker_session;
+pub use portia_rpc::session_driver::run_headless_worker_session as run_live_worker_session;

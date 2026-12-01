@@ -10,10 +10,9 @@ use crate::types::{
     PendingOodaTask, PromptSessionArgs, ResumeSessionArgs, SessionRunState, SuspendedAskState,
 };
 use anyhow::{bail, Result};
-use portia_core::{Mode, SessionPolicyError, SessionResumeAction};
+use portia_core::{SessionPolicyError, SessionResumeAction};
 use portia_runtime::{
-    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeObservation,
-    EpisodeStreamEvent, EpisodeYield, RunCompletionState, SessionResetPolicy,
+    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeYield,
     DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use serde_json::Value;
@@ -92,8 +91,8 @@ impl ManagedSqlSession {
     ) -> Result<Value> {
         let max_turns = max_turns_override.unwrap_or(self.default_max_turns).max(1);
         let db_version_before = self.driver.db_version();
-        let reset_kv = self.needs_session_reset;
-        if reset_kv {
+        let reset_policy = self.kv_session.reset_policy();
+        if reset_policy.resets_kv() {
             self.clear_kv_tracking();
         }
         let base_ui_turn_index = self.next_interaction_turn_index();
@@ -101,23 +100,10 @@ impl ManagedSqlSession {
 
         let config = EpisodeConfig {
             model_family: self.worker.provenance.protocol_family(),
-            prior_kv_has_tool_obs: self.ledger.spans.iter().any(|span| {
-                matches!(
-                    span.kind,
-                    crate::SessionSpanKind::ToolResponseEnvelope { .. }
-                )
-            }),
+            prior_kv_has_tool_obs: self.kv_session.has_tool_observation(),
             max_turns,
             max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
-            reset_policy: if reset_kv {
-                if self.task_count == 0 && !self.driver.has_unverified_writes() && self.driver.session_writes_committed() == 0 {
-                    SessionResetPolicy::ResetModelAndEnvSession
-                } else {
-                    SessionResetPolicy::ResetKvPreserveDbSession
-                }
-            } else {
-                SessionResetPolicy::PreserveWarmSessionKv
-            },
+            reset_policy,
             ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
             capture: CaptureRequest::none(),
             base_ui_turn_index,
@@ -128,7 +114,6 @@ impl ManagedSqlSession {
             recorded_span_cursor: 0,
             task_mounted_banks: Vec::new(),
         };
-        self.needs_session_reset = false;
         self.task_count += 1;
         self.drive_ooda_task_loop(task)
     }
@@ -139,17 +124,10 @@ impl ManagedSqlSession {
         wire_reply: &portia_core::SessionInterruptReply,
         max_turns_override: Option<usize>,
     ) -> Result<Value> {
-        if let Err(err) = suspended.task.machine.resume_ask_reply_with(
+        if let Err(err) = suspended.task.machine.resume_ask_reply(
             &mut self.driver,
             &mut self.worker,
             wire_reply,
-            |ev| match ev {
-                EpisodeStreamEvent::UserPromptPrefilled { .. }
-                | EpisodeStreamEvent::TurnStarted { .. }
-                | EpisodeStreamEvent::RelayEvent { .. }
-                | EpisodeStreamEvent::TurnGenerated { .. }
-                | EpisodeStreamEvent::TurnExecuted { .. } => {}
-            },
         ) {
             if suspended.task.machine.is_awaiting_ask() {
                 self.state = SessionRunState::AwaitingAskReply(suspended);
@@ -166,18 +144,7 @@ impl ManagedSqlSession {
     }
 
     fn drive_ooda_task_loop(&mut self, mut task: PendingOodaTask) -> Result<Value> {
-        let step_res = task.machine.poll_step_with(
-            &mut self.driver,
-            &mut self.worker,
-            None,
-            |ev| match ev {
-                EpisodeStreamEvent::UserPromptPrefilled { .. }
-                | EpisodeStreamEvent::TurnStarted { .. }
-                | EpisodeStreamEvent::RelayEvent { .. }
-                | EpisodeStreamEvent::TurnGenerated { .. }
-                | EpisodeStreamEvent::TurnExecuted { .. } => {}
-            },
-        );
+        let step_res = task.machine.poll_step(&mut self.driver, &mut self.worker);
         self.sync_episode_progress(&mut task);
 
         match step_res {
@@ -187,20 +154,17 @@ impl ManagedSqlSession {
                 completed_turn,
                 ..
             }) => Ok(self.suspend_on_ask_turn(task, widget, *completed_turn, ui_turn_index)),
-            Ok(EpisodeYield::Finished { .. }) => {
-                let terminated_cleanly = task.machine.events().last().is_some_and(|e| {
-                    matches!(e.mode, Mode::Result | Mode::Abstain)
-                        || e.observation.is_chat_continuation()
-                });
-                if !terminated_cleanly || task.machine.events().len() > task.machine.max_turns() {
-                    let _ = self.worker.reset_session();
+            Ok(EpisodeYield::Finished { receipt }) => {
+                if let Err(err) = self.kv_session.complete(&task.machine, &mut self.worker) {
+                    return self.failed_task_receipt(task, err.into());
+                }
+                if !self.kv_session.is_warm() {
                     self.clear_kv_tracking();
                     if !self.driver.has_unverified_writes() {
                         self.driver.clear_session_candidate_rows();
                     }
-                    self.needs_session_reset = true;
                 }
-                self.finalize_completed_task(task, RunCompletionState::Clean, None)
+                self.finalize_completed_task(task, *receipt)
             }
             Err(err) => self.abort_failed_task(task, err.into()),
         }

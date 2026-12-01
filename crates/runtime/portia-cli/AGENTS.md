@@ -17,7 +17,7 @@
   - `session_init.rs` — `WorkerRuntimeArgs::resolve_worker` produces the local worker launch used by `run`, `repl`, `tui`, and `batch`. `client_model_source` resolves CLI model input against the client's working directory. `into_daemon_spawn_config` takes that resolved source, anchors the cartridge path, and treats a blank `--worker-cmd` as omitted for both daemon and request defaults. Auto-spawn forwards the model via the internal `--resolved-default-model` argument without another filesystem lookup.
 - `src/batch_cmd.rs` — `portia-cli batch` running a JSONL task file over one warm worker process (parsing per-task write policies fail-closed via `SessionWritePolicy::try_from_dto_flags`).
 - `src/compile.rs`, `src/compile_garak/` — CLI bridges (validate embedded SQL plans without rewriting capture metadata) into `portia_compiler::cartridge_compile` and `portia_garak` (`compile_garak_v2_command`).
-- `src/worker/` — Headless episode loop (`headless_loop.rs`) plus `src/worker/tests/{manifest,runtime}/` (`12` test modules).
+- `src/worker/` — Headless entry points use `portia_rpc::session_driver` with `WarmKvSessionState`, including builds with default features disabled. Worker contract tests live in `src/worker/tests/{manifest,runtime}/` (`12` test modules).
 - `src/cli_tests/`, `tests/`, & `examples/` — Unit suites (`dispatch/`, `interactive/`, `session/`), 8 integration suites in `tests/` (`live_postgres_multi_db_suite.rs`, `live_postgres_driver_suite.rs` + `tests/pg_support/mod.rs`, `macos_and_cwd_launch_suite.rs`, `session_unix_socket_cli_suite.rs`, `rpc_breakpoint_and_cancel_suite.rs`, `rpc_multi_session_suite.rs`, `workmanlike_real_sqlite_suite.rs`), and `examples/bench_hex_asid_ab.rs`.
 
 ---

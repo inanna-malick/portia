@@ -59,8 +59,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
     use crate::cli_commands::run_cmd::MISSING_TUI_FEATURE_MSG;
     use crate::cli_commands::session_init::init_headless_sql_worker_session;
     use crate::cli_commands::{format_human_readable_session_events, parse_repl_command, LineInputFrontend, ReplCommand};
-    use crate::worker::run_headless_turn_sequence_with_policy_into;
-    use portia_runtime::SessionResetPolicy;
+    use crate::worker::run_headless_epistemic_turn_sequence_with_widget_into;
 
     if tui {
         bail!("{MISSING_TUI_FEATURE_MSG}");
@@ -75,8 +74,7 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
         session.write_policy.is_yolo(),
         session.max_turns
     );
-    let mut reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
-    let mut kv_has_tool_obs = false;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut frontend = LineInputFrontend::new_repl_stdio();
     while let Some(line) = frontend.read_command_line("portia> ")? {
         match parse_repl_command(&line) {
@@ -98,10 +96,8 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                 );
             }
             ReplCommand::Reset => {
-                reset_policy = SessionResetPolicy::ResetKvPreserveDbSession;
                 session.driver.clear_session_candidate_rows();
-                session.worker.reset_session()?;
-                kv_has_tool_obs = false;
+                kv.invalidate(&mut session.worker)?;
                 eprintln!(
                     "[portia-cli] status=session_reset (model context cleared; DB state preserved)"
                 );
@@ -117,13 +113,12 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
             ReplCommand::TaskPrompt(task_prompt) => {
                 let mut events = Vec::new();
                 let fe_cell = std::cell::RefCell::new(&mut frontend);
-                let res = run_headless_turn_sequence_with_policy_into(
+                let res = run_headless_epistemic_turn_sequence_with_widget_into(
                     &mut session.driver,
                     &mut session.worker,
                     &task_prompt,
                     session.max_turns,
-                    reset_policy,
-                    &mut kv_has_tool_obs,
+                    &mut kv,
                     &mut events,
                     |widget, q| {
                         fe_cell
@@ -131,13 +126,9 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                             .read_ask_reply(q, ask_reply_str, &widget)
                     },
                 );
-                reset_policy = if res.is_err() {
-                    let _ = session.worker.reset_session();
-                    kv_has_tool_obs = false;
-                    SessionResetPolicy::ResetKvPreserveDbSession
-                } else {
-                    SessionResetPolicy::PreserveWarmSessionKv
-                };
+                if !kv.is_warm() && !session.driver.has_unverified_writes() {
+                    session.driver.clear_session_candidate_rows();
+                }
                 if !events.is_empty() {
                     println!("{}", format_human_readable_session_events(&events));
                 }
@@ -196,8 +187,7 @@ pub fn tui_subcommand(
             &mut worker,
             &initial_p,
             max_turns,
-            true,
-            &mut false,
+            &mut portia_runtime::WarmKvSessionState::default(),
             None,
             Some(&mut tui_state),
             &mut events,
@@ -273,8 +263,7 @@ fn drive_stdio_repl_loop(
     use super::line_input::{parse_repl_command, LineInputFrontend};
     use super::repl_controller::execute_session_command;
 
-    let mut needs_session_reset = true;
-    let mut kv_has_tool_obs = false;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut input_frontend = LineInputFrontend::new_repl_stdio();
     while let Some(line) = input_frontend.read_command_line("portia> ")? {
         if !execute_session_command(
@@ -282,8 +271,7 @@ fn drive_stdio_repl_loop(
             driver,
             worker,
             tui_state,
-            &mut needs_session_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             max_turns,
             ask_reply_str,
             render_mode,

@@ -9,7 +9,9 @@ use crate::types::{
 };
 use anyhow::Result;
 use portia_core::relay::CompletedRelayTurn;
-use portia_runtime::{attach_session_error, summarize_session_outcome, RunCompletionState};
+use portia_runtime::{
+    attach_session_error, summarize_session_outcome, RunCompletionState, SessionSummaryReceipt,
+};
 use portia_sql::AskInteractionMode;
 use serde_json::{json, Value};
 
@@ -141,9 +143,8 @@ impl ManagedSqlSession {
             self.driver.clear_session_candidate_rows();
         }
         self.clear_kv_tracking();
-        self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
-        let reset_result = self.worker.reset_session();
+        let reset_result = self.kv_session.invalidate(&mut self.worker);
 
         let mut out = serde_json::Map::new();
         out.insert("session_id".into(), json!(self.session_id));
@@ -170,9 +171,19 @@ impl ManagedSqlSession {
         task: PendingOodaTask,
         err: anyhow::Error,
     ) -> Result<Value> {
-        let _ = self.worker.reset_session();
+        let err = match self.kv_session.invalidate(&mut self.worker) {
+            Ok(()) => err,
+            Err(reset_err) => err.context(format!("worker reset also failed: {reset_err}")),
+        };
+        self.failed_task_receipt(task, err)
+    }
+
+    pub(super) fn failed_task_receipt(
+        &mut self,
+        task: PendingOodaTask,
+        err: anyhow::Error,
+    ) -> Result<Value> {
         self.clear_kv_tracking();
-        self.needs_session_reset = true;
         self.state = SessionRunState::Idle;
 
         let db_ver_after = self.driver.db_version();
@@ -223,17 +234,9 @@ impl ManagedSqlSession {
     pub(super) fn finalize_completed_task(
         &mut self,
         task: PendingOodaTask,
-        completion: RunCompletionState,
-        err_ref: Option<&anyhow::Error>,
+        receipt: SessionSummaryReceipt,
     ) -> Result<Value> {
         let events = task.machine.events();
-        let mut receipt = summarize_session_outcome(
-            events,
-            completion,
-            task.db_version_before,
-            self.driver.db_version(),
-        );
-        attach_session_error(&mut receipt, err_ref);
         let turns: Vec<SessionTurnTraceEntry> = events
             .iter()
             .enumerate()

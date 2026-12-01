@@ -27,13 +27,10 @@ pub use app::{
     PortiaWorkspaceSnapshotProps,
 };
 pub use portia_core::SessionWritePolicy;
+pub use portia_runtime::WarmKvSessionState;
 pub use portia_rpc::{format_human_readable_session_events, parse_repl_command, ReplCommand};
 pub use runtime::{
-    reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,
-    run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session,
-    run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
-    run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
-    run_live_worker_turn_sequence_streaming_into,
+    reset_interactive_sql_session, run_live_worker_session_with_tui, run_live_worker_turn_sequence_into,
     run_live_worker_turn_sequence_with_widget_cancellable_into, spawn_session_actor,
     summarize_cli_session_outcome, CachedTurnGrammar, SessionActorHandle, SessionEvent,
     TurnCancelSignal, UiToWorkerMsg, WorkerToUiEvent,
