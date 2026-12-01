@@ -116,6 +116,8 @@ fn build_plan_v2(
         .map(|cp| cp.stages)
         .unwrap_or_default();
     LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement,
         topology: Some(topology),
@@ -332,6 +334,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
 
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        fit_evidence: Default::default(),
         capture_scope: None,
         sibling_pairs: None,
         oracle_decisions: Vec::new(),
