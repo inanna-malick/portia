@@ -28,6 +28,7 @@ pub struct CaptureRegistry {
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     /// Allocation already chosen by an upstream domain adapter, verified against the compiled physical groups.
     pub selected_placement: Option<crate::ir::PlacementProfileReceipt>,
+    negative_native_residuals: BTreeMap<(TriggerHandle, LayerIndex), crate::numerics::StateMatrix>,
     fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
     layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
     key_spans: BTreeMap<(KeySpanLocus, LayerIndex), KeySpanCapture>,
@@ -81,6 +82,16 @@ impl CaptureRegistry {
         };
         self.insert(axis.into(), capture.layer, data);
         self
+    }
+
+    /// Raw residual stream captured at the same negative cursors as the normalized MLP inputs.
+    pub fn bind_off_residuals(&mut self, trigger: TriggerHandle, layer: LayerIndex, rows: crate::numerics::StateMatrix) -> &mut Self {
+        self.negative_native_residuals.insert((trigger, layer), rows);
+        self
+    }
+
+    pub fn off_residuals(&self, trigger: TriggerHandle, layer: LayerIndex) -> Result<&crate::numerics::StateMatrix, V2CompilerError> {
+        self.negative_native_residuals.get(&(trigger, layer)).ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing measured negative native residuals for {trigger} at {layer}")))
     }
 
     pub fn bind_key_span(&mut self, key_span: KeySpanLocus, capture: KeySpanCapture) -> &mut Self {

@@ -9,7 +9,7 @@ use crate::ir::regalloc::{
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
-pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive};
+pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StageEvidenceArchive};
 mod replay;
 mod verify;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
@@ -21,7 +21,7 @@ use crate::wire::layer::LayerMap;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 pub use replay::{
-    CaptureBankSpan, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
+    CaptureBankSpan, CaptureHistory, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
     StageInterferenceReport, StagePass, StageReplay,
 };
 use std::collections::{BTreeMap, BTreeSet};

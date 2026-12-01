@@ -14,7 +14,7 @@ use portia_compiler::ir::{
 };
 use portia_compiler::lowering::{
     compile_circuit, compile_circuit_staged_with_profile, AxisCapture, CaptureRegistry, KeySpanCapture,
-    CaptureBankSpan, InputHistories, StageReplay, StagePass,
+    CaptureBankSpan, CaptureHistory, InputHistories, StageReplay, StagePass,
     ModelGeometryTables, RuleCaptureData,
 };
 use portia_compiler::numerics::sod::{ChordalAngleRad, SubmergedFiberFrame};
@@ -44,9 +44,11 @@ fn basis_vec(d: usize, idx: usize, val: f64) -> Vec<f64> {
 fn stage_replay(
     stage: &portia_compiler::ir::CaptureStageSpec,
     manifest: Option<&WireCartridgeManifestJson>,
-    registry: &CaptureRegistry,
+    registry: &mut CaptureRegistry,
     tokens: &[(CartridgeBank, u32)],
 ) -> StageReplay {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use portia_compiler::lowering::ReceiverInput;
     let mut spans: Vec<CaptureBankSpan> = Vec::new();
     for &(bank, id) in tokens {
         if let Some(last) = spans.last_mut().filter(|last| last.bank == bank) {
@@ -58,6 +60,11 @@ fn stage_replay(
             });
         }
     }
+    for &(trigger, layer) in &stage.triggers {
+        let off = &registry.resolve(trigger, layer).unwrap().off_cursor_pre_mlp;
+        let native = (0..off.nrows()).map(|_| basis_vec(off.hidden_dim(), 1, 7.5)).collect::<Vec<_>>();
+        registry.bind_off_residuals(trigger, layer, StateMatrix::from_rows("negative native", &native).unwrap());
+    }
     StageReplay {
         executable_sha256: manifest.map(|p| p.physical_executable_sha256().unwrap()),
         histories: stage
@@ -66,7 +73,14 @@ fn stage_replay(
             .into_iter()
             .map(|(input, n)| InputHistories {
                 input,
-                rows: vec![spans.clone(); n],
+                rows: (0..n).map(|i| {
+                    let mut path = spans.clone();
+                    let role = if matches!(input, ReceiverInput::Off(..) | ReceiverInput::OffResidual(..) | ReceiverInput::BackgroundKey(..)) {
+                        *path.last_mut().unwrap().token_ids.last_mut().unwrap() += 1000;
+                        EvidenceRole::Negative
+                    } else { EvidenceRole::Positive };
+                    CaptureHistory { world_id: format!("world-{i}"), pack: "synthetic".into(), fold: EvidenceFold::Fit, role, spans: path }
+                }).collect(),
             })
             .collect(),
     }
@@ -1273,6 +1287,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                     ReceiverInput::On(t, l) => &r.resolve(t, l).unwrap().on_cursor_pre_mlp,
                     ReceiverInput::Residual(t, l) => &r.resolve(t, l).unwrap().pos_residuals,
                     ReceiverInput::Off(t, l) => &r.resolve(t, l).unwrap().off_cursor_pre_mlp,
+                    ReceiverInput::OffResidual(t, l) => r.off_residuals(t, l).unwrap(),
                     _ => unreachable!(),
                 };
                 let name = format!("receiver.{idx}");
@@ -1353,6 +1368,19 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                 .unwrap(),
             *report
         );
+        let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
+        let paired = read_fit(&reopened).unwrap();
+        assert_eq!((paired.on[0].world_id.as_str(), paired.on[0].pack.as_str()), ("world-0", "synthetic"));
+        assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
+        assert_eq!(paired.off[0].residual, basis_vec(d, 1, 7.5));
+        assert_ne!(paired.off[0].pre_mlp, paired.off[0].residual);
+        let mut switched = reopened.clone();
+        let group_stage = schedule.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap();
+        let group = &alloc.coalesced_groups[id["orient_exit"]];
+        let key = ReceiverInput::OffResidual(group.trigger, group.host_mlp_layer.into());
+        let ord = group_stage.receiver_inputs(&alloc).iter().position(|&v| v == key).unwrap();
+        switched.stages[group_stage.stage_index].predecessor.inputs[ord].history_indices[0] = paired.on[0].history_index;
+        assert!(read_fit(&switched).unwrap_err().to_string().contains("physical cursors"));
         reopened.stages[0]
             .predecessor
             .sidecar
@@ -1547,6 +1575,8 @@ fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is
             reader,
             writer,
             LoweredCircuitPlan {
+                fitting: None,
+                bank_routing: None,
                 schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
                 placement: CircuitPlacementKind::DynamicRuntimeSpan,
                 topology: None,
