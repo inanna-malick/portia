@@ -139,8 +139,7 @@ fn prepare_for_stage(
             dir,&native_leaves,groups,replay.map(|(_,p)|p),
         );
     }
-    let mut spec = portia_sql::recipes::read_sql_capture(path)?;
-    spec.hydrate_fit_readouts(path, installed)?;
+    let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed)?;
     if let Some((archive,_))=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
     let raw = spec
         .lowered_circuit_plan

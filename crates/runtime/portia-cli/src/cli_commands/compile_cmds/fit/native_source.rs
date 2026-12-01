@@ -192,6 +192,25 @@ fn install(
         .prefix("native-source-")
         .tempdir_in(&work)?;
     let manifest_path = run.path().join("native.json");
+    let source_mode = match &offline {
+        Some((request, _)) => {
+            let recorded: portia_compiler::cartridge_compile::gpu_fit::FitRequest =
+                serde_json::from_reader(fs::File::open(request)?)?;
+            match recorded.compilation_mode {
+                portia_compiler::wire::fitting::CompilationMode::ReleaseSealed => {
+                    FitMode::ReleaseSealed
+                }
+                portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid => {
+                    ensure!(
+                        matches!(mode, FitMode::WindTunnelRapid),
+                        "a sealed overlay requires a sealed native source"
+                    );
+                    FitMode::WindTunnelRapid
+                }
+            }
+        }
+        None => mode,
+    };
     let (request, response) = offline.unzip();
     super::compile(
         &capture,
@@ -204,7 +223,7 @@ fn install(
             native_source_pass: true,
             ..Default::default()
         },
-        mode,
+        source_mode,
         false,
     )?;
     let published = fs::read(&manifest_path)?;
@@ -227,6 +246,17 @@ fn install(
         "native source must publish its complete independent measured permanent program"
     );
     receipt.validate()?;
+    if let Some(files) = &original.numerical {
+        let transaction = receipt
+            .numerical
+            .as_ref()
+            .context("missing registered original numerical transaction")?;
+        ensure!(
+            transaction.request_sha256 == files.request.sha256
+                && transaction.response_sha256 == files.response.sha256,
+            "recompiled native source consumed different offline request or response bytes"
+        );
+    }
     let mut stages = BTreeMap::new();
     for pin in &manifest.pin_intents {
         let RailInitPolicy::FittedSemantic(proof) = &pin.rail_init else {
@@ -264,6 +294,7 @@ fn install(
             ..Default::default()
         },
     )?;
+    w0.verify_at(&source)?;
     let independent = physical
         .installed_substrate
         .as_ref()
@@ -283,12 +314,9 @@ fn install(
     } else {
         // Each immutable checkpoint is installed once. Racing compilers verify the winning bytes.
         let retained = work.join(format!("native-{installed_sha}"));
-        if !retained.try_exists()? {
-            if let Err(error) = fs::rename(&staged, &retained) {
-                if !retained.try_exists()? {
-                    return Err(error.into());
-                }
-            }
+        match safetensors_surgeon::publish_checkpoint_dir_no_clobber(&staged, &retained) {
+            Ok(()) | Err(safetensors_surgeon::SurgeonError::DestinationAlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
         verify_export(&retained, &physical, independent)?;
         retained.canonicalize()?

@@ -9,7 +9,7 @@ use safetensors_surgeon::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Component, Path},
@@ -32,8 +32,8 @@ pub fn receiver_rail_capture_layer(dir:&Path,w:&RailConsumerWitness)->Result<por
     let meta=header.metadata().as_ref().context("missing consumer rail metadata")?;
     ensure!(meta.get("request_sha256")==Some(&w.request_sha256) &&
         serde_json::from_str::<Vec<Vec<u32>>>(meta.get("prefixes").context("missing rail prefixes")?)?==w.consumer_prefixes &&
-        serde_json::from_str::<BTreeMap<String,String>>(meta.get("source_files").context("missing rail source")?)?==w.source_files &&
-        serde_json::from_str::<BTreeMap<String,String>>(meta.get("baseline_files").context("missing rail baseline")?)?==w.baseline_files,
+        meta.get("producer_sha256")==Some(&w.producer.sha256) &&
+        meta.get("baseline_sha256")==Some(&w.baseline.sha256),
         "rail capture request, source or consumer prefixes differ from witness");
     Ok(portia_core::LayerIndex::new(meta.get("consumer_layer").context("missing physical rail layer")?.parse()?))
 }
@@ -44,7 +44,7 @@ pub fn receiver_rail_capture_layer(dir:&Path,w:&RailConsumerWitness)->Result<por
 pub fn verify_installed_rail_producer(source: &Path, witness: &RailConsumerWitness) -> Result<()> {
     let identity = portia_arch::wire::deployment::InstalledSubstrate::read(source)?;
     ensure!(
-        identity.files == witness.source_files,
+        identity == witness.producer,
         "rail consumer archive does not match its complete physical source"
     );
     let geometry = Qwen35GeometryWitness::read(source)?;
@@ -584,35 +584,17 @@ pub(super) fn receiver(
         tagged == w.consumer_prefixes && metadata.get("consumer_layer") == Some(&layer.to_string()),
         "capture prefix/layer custody mismatch"
     );
-    let inventory: BTreeMap<String, String> = serde_json::from_str(
-        metadata
-            .get("source_files")
-            .context("missing source inventory")?,
-    )?;
+    w.baseline.validate()?;
     ensure!(
-        inventory == w.source_files,
-        "capture source provenance mismatch"
+        metadata.get("producer_sha256") == Some(&w.producer.sha256)
+            && metadata.get("baseline_sha256") == Some(&w.baseline.sha256)
+            && w.producer.sha256 != w.baseline.sha256,
+        "rail capture checkpoint identities differ from the registered operands"
     );
     ensure!(
         portia_core::provenance::is_valid_sha256_hex(&w.request_sha256)
             && metadata.get("request_sha256") == Some(&w.request_sha256),
         "rail request SHA mismatch"
-    );
-    let baseline: BTreeMap<String, String> = serde_json::from_str(
-        metadata
-            .get("baseline_files")
-            .context("missing pre-rail baseline inventory")?,
-    )?;
-    ensure!(
-        baseline == w.baseline_files
-            && baseline != w.source_files
-            && baseline.contains_key("config.json")
-            && baseline.contains_key("tokenizer.json")
-            && baseline.keys().any(|x| x.ends_with(".safetensors"))
-            && baseline
-                .values()
-                .all(|d| portia_core::provenance::is_valid_sha256_hex(d)),
-        "rail baseline inventory mismatch"
     );
     check_readout(source, &capture, w, vocab)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]

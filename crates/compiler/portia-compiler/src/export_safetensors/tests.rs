@@ -74,6 +74,32 @@ pub(super) fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize
 }
 
 #[test]
+fn measured_sql_readouts_recheck_installed_tied_head_and_final_rmsnorm() {
+    use crate::cartridge_compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec};
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, vocab) = (8, 32);
+    write_tiny_qwen3_ckpt(tmp.path(), d, 16, vocab);
+    let mut spec = CompileCartridgeInputSpec {
+        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::DirectWeight,
+            norm_weight: vec![1.; d],
+            named_token_unembeddings: [("7".to_owned(), vec![0.125; d])].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = tmp.path().join("capture.json");
+    spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap();
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.25;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("captured W_U row"));
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.125;
+    g.norm_weight[1] = 0.;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("final normalization"));
+}
+
+#[test]
 fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_widen_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, m, vocab) = (4usize, 6usize, 32usize);
@@ -1037,9 +1063,22 @@ fn verify_transport_case(prepare: &str) {
     moved_prefix.consumer_prefixes.reverse();
     assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
     let mut swapped_source=original.clone();
-    swapped_source.source_files.clear();
+    swapped_source.producer.sha256.clear();
     assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
     let checkpoint=dir.join("producer");
+    if prepare == "prepare_rail" {
+        // Named HF templates enter the worker tokenizer hash independently of the
+        // top-level shard inventory. Changing only one must invalidate the rail.
+        let templates = checkpoint.join("chat_templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        let added = templates.join("rail-test.jinja");
+        std::fs::write(&added, "{{ messages }}").unwrap();
+        let changed = portia_arch::wire::deployment::InstalledSubstrate::read(&checkpoint).unwrap();
+        assert_eq!(changed.files, original.producer.files);
+        assert_ne!(changed.worker_tokenizer_sha256, original.producer.worker_tokenizer_sha256);
+        assert!(verify_installed_rail_producer(&checkpoint, &original).is_err());
+        std::fs::remove_file(added).unwrap();
+    }
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();

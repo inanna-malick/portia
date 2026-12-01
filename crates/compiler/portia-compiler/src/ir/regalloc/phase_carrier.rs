@@ -132,6 +132,9 @@ mod tests {
 
     fn host() -> RecurrentHost {
         RecurrentHost {
+            native_source: portia_arch::wire::deployment::recurrent::NativeSourceCommitment::StageProjection {
+                source_substrate_sha256: "a".repeat(64),
+            },
             pin_executable_sha256: "c".repeat(64),
             slots: vec![RecurrentHostSlot {
                 slot: slot(),
@@ -243,8 +246,8 @@ mod tests {
         let after = phase(OTHER, rotation(), loc);
         for (bad, cap) in [
             (valid.clone(), 5),
-            (valid.clone() | valid.clone(), 12),
-            (valid.clone() | after, 6),
+            (valid.clone().and(valid.clone()), 12),
+            (valid.clone().and(after), 6),
             (phase(READ, rotation(), loc).inhibits(valid), 8),
             (loc.drives(carrier(3)), 6),
             (phase(CartridgeBank::Base, carrier(3), loc), 6),
@@ -260,7 +263,7 @@ mod tests {
             assert!(allocate_neural_registers(&bad, cap).is_err());
         }
         // Within a register, two real active banks can use the same physical addresses.
-        let both = phase(READ, carrier(3), loc) | phase(OTHER, carrier(3), loc);
+        let both = phase(READ, carrier(3), loc).and(phase(OTHER, carrier(3), loc));
         let alloc = allocate_neural_registers(&both, 6).unwrap();
         assert!(alloc
             .coalesced_groups

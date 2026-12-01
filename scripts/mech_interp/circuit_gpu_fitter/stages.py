@@ -47,7 +47,8 @@ def _csr(data, offsets):
 def _fisher(stage, data):
     from .fisher.subcones import solve_fisher_reverse_bias_slot_pair
 
-    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "row_weights", "pair_gram"})
+    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "row_weights", "pair_gram",
+                                                                  "physical_gate_band", "same_mode_fit_siblings"})
     tunables = {
         "pos_weight",
         "neg_weight",
@@ -97,6 +98,16 @@ def _fisher(stage, data):
         raise ValueError("fisher_diode lacks a positive fit row")
     within = [pos]
     fit_mass = {}
+    band = data.get("physical_gate_band")
+    siblings = data.get("same_mode_fit_siblings")
+    if band is not None:
+        if band.dtype != torch.float64 or band.shape != (1, 5) or not band.isfinite().all():
+            raise ValueError("physical_gate_band requires one finite F64 row of five native gate limits")
+        fit_mass["physical_gate_band"] = band
+    if siblings is not None:
+        if band is None or siblings.dtype != torch.float64 or not siblings.isfinite().all():
+            raise ValueError("same-mode fit siblings require F64 receiver rows and an authored physical_gate_band")
+        fit_mass["same_mode_fit_siblings"] = _matrix(siblings, "same_mode_fit_siblings", x.shape[1])
     masses = worlds = None
     if ("world_ids" in data) != ("row_weights" in data):
         raise ValueError("Fisher root identities and row weights must be supplied together")

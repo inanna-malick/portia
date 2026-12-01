@@ -1,0 +1,160 @@
+//! An installed receiver's local rows and its final output margins must refer
+//! to the same pivot histories, checkpoint and mounted precursor.
+use super::{bad, ForwardOperand};
+use crate::cartridge_compile::{gpu_fit::FitEvidence, TokenReadoutContrastSpec};
+use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ};
+use crate::lowering::{CaptureHistory, CaptureRegistry, InputHistories, ReceiverInput};
+use crate::solvers::mlp::margin::observed::MarginRows;
+use crate::V2CompilerError;
+use portia_core::LayerIndex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeContrast {
+    pub promote: Vec<u32>,
+    pub suppress: Vec<u32>,
+}
+impl NativeContrast {
+    /// Decision competition is on the physical logits. Motor scaling in the
+    /// fitted steering direction does not rescale one side of this measurement.
+    pub(crate) fn from_readout(spec: &TokenReadoutContrastSpec) -> Result<Self, V2CompilerError> {
+        let c = Self {
+            promote: spec.promote_token_ids.iter().map(|t| t.0).collect(),
+            suppress: spec.suppress_token_ids.iter().map(|t| t.0).collect(),
+        };
+        let all = c.promote.iter().chain(&c.suppress).collect::<BTreeSet<_>>();
+        if all.len() != c.promote.len() + c.suppress.len()
+            || c.promote.is_empty()
+            || c.suppress.is_empty()
+        {
+            return Err(bad(
+                "signed margin requires distinct, nonempty, disjoint physical token alternatives",
+            ));
+        }
+        Ok(c)
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct LogitContrast {
+    pub tensor: String,
+    #[serde(flatten)]
+    pub contrast: NativeContrast,
+    pub history_indices: Vec<usize>,
+    #[serde(skip)]
+    pub(crate) leaf: usize,
+}
+
+pub(super) fn requests(
+    stage: &CaptureStageSpec,
+    allocation: &RegisterAllocationPlan,
+    inputs: &[ForwardOperand],
+    evidence: &FitEvidence,
+) -> Result<Vec<LogitContrast>, V2CompilerError> {
+    let keys = stage.receiver_inputs(allocation);
+    let mut result = Vec::new();
+    for id in &stage.receiver_groups {
+        for &leaf in &allocation.coalesced_groups[*id].member_wire_indices {
+            let wire = &allocation.allocated_wires[leaf];
+            if !matches!(wire.wire.organ(), Organ::MarginAssist { .. })
+                || !evidence.receiver_rails.contains_key(&wire.label)
+            {
+                continue;
+            }
+            let measured = evidence
+                .measured_sql_readout(wire)
+                .map_err(|e| bad(e.to_string()))?
+                .and_then(|r| r.contrast.as_ref())
+                .ok_or_else(|| bad(format!("{}: missing installed token contrast", wire.label)))?;
+            let key = ReceiverInput::On(wire.wire.trigger(), LayerIndex::new(wire.host_mlp_layer));
+            let i = keys
+                .iter()
+                .position(|&k| k == key)
+                .ok_or_else(|| bad("margin lacks registered pivot"))?;
+            result.push(LogitContrast {
+                tensor: tensor_name(leaf),
+                contrast: NativeContrast::from_readout(measured)?,
+                history_indices: inputs[i].history_indices.clone(),
+                leaf,
+            });
+        }
+    }
+    Ok(result)
+}
+fn tensor_name(leaf: usize) -> String {
+    format!("observed_margin.{leaf}")
+}
+#[derive(Debug, Clone)]
+pub(crate) struct NativeMarginTrace {
+    pub contrast: NativeContrast,
+    pub logits: Vec<f64>,
+    pub pivot: Vec<CaptureHistory>,
+    pub release: Vec<CaptureHistory>,
+}
+impl NativeMarginTrace {
+    pub(crate) fn rows<'a>(
+        &'a self,
+        cap: &'a crate::lowering::RuleCaptureData,
+    ) -> Result<MarginRows<'a>, V2CompilerError> {
+        MarginRows::from_capture(cap, &self.logits, &self.pivot, &self.release)
+    }
+    pub(crate) fn tensor_name(leaf: usize) -> String {
+        tensor_name(leaf)
+    }
+}
+pub(in crate::lowering::staged) fn restore(
+    registry: &mut CaptureRegistry,
+    stage: &CaptureStageSpec,
+    allocation: &RegisterAllocationPlan,
+    history: &[InputHistories],
+    contrasts: &BTreeMap<usize, NativeContrast>,
+    tensors: &mut BTreeMap<String, Vec<Vec<f64>>>,
+    from_worker: bool,
+) -> Result<(), V2CompilerError> {
+    for (&index, contrast) in contrasts {
+        let w = allocation
+            .allocated_wires
+            .get(index)
+            .ok_or_else(|| bad("unallocated margin readout"))?;
+        if !matches!(w.wire.organ(), Organ::MarginAssist { .. })
+            || !stage.receiver_groups.contains(&w.coalesce_group_id)
+        {
+            return Err(bad("unexpected native margin at this physical stage"));
+        }
+        let t = w.wire.trigger();
+        let l = LayerIndex::new(w.host_mlp_layer);
+        let rows = |key| {
+            history
+                .iter()
+                .find(|h| h.input == key)
+                .map(|h| h.rows.clone())
+                .ok_or_else(|| bad("missing margin pivot or release origins"))
+        };
+        let pivot = rows(ReceiverInput::On(t, l))?;
+        let release = rows(ReceiverInput::Off(t, l))?;
+        let measured = tensors
+            .remove(&tensor_name(index))
+            .ok_or_else(|| bad("missing physical logit observations"))?;
+        let logits = if from_worker {
+            if measured.len() != pivot.len() || measured.iter().any(|r| r.len() != 1) {
+                return Err(bad("invalid native logit scalar tensor"));
+            }
+            measured.into_iter().map(|r| r[0]).collect()
+        } else {
+            let [logits]: [_; 1] = measured
+                .try_into()
+                .map_err(|_| bad("invalid archived native logit row"))?;
+            logits
+        };
+        let trace = NativeMarginTrace {
+            contrast: contrast.clone(),
+            logits,
+            pivot,
+            release,
+        };
+        trace.rows(registry.resolve(t, l)?)?;
+        registry.observed_margins.insert(index, trace);
+    }
+    Ok(())
+}

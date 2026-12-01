@@ -136,68 +136,110 @@ pub(super) fn installed_banks(
         .collect()
 }
 
+/// The requested protocol phase of a physical receiver, independent of how that phase
+/// resolves to weights in the stock or projected checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverCursor {
+    Mounted(MountPolicy),
+    DisarmedCarrier { active: CartridgeBank },
+    EarlierKey,
+}
+
+impl ReceiverCursor {
+    pub(super) fn verify(self, requested: CartridgeBank) -> Result<(), V2CompilerError> {
+        match self {
+            Self::Mounted(mount) if !mount.co_mounted_with(MountPolicy::DynamicBank(requested)) =>
+                Err(err("wrong receiver bank at the physical cursor")),
+            Self::DisarmedCarrier { active } if requested == active =>
+                Err(err("carrier control ends in its active requested bank")),
+            Self::Mounted(_) | Self::DisarmedCarrier { .. } | Self::EarlierKey => Ok(()),
+        }
+    }
+}
+
 impl CaptureStageSpec {
-    /// Array selectors in physical group/leaf order, invariant under process-local symbol allocation.
-    pub fn receiver_inputs(&self, alloc: &RegisterAllocationPlan) -> Vec<ReceiverInput> {
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut record = |input| {
-            if seen.insert(input) {
-                out.push(input);
-            }
-        };
+    fn visit_receivers(&self, alloc: &RegisterAllocationPlan, mut record: impl FnMut(ReceiverInput, ReceiverCursor)) {
         for &id in &self.receiver_groups {
             let g = &alloc.coalesced_groups[id];
             let layer = LayerIndex::new(g.host_mlp_layer);
-            let mut triggers = vec![(g.trigger, layer)];
+            let in_mount = ReceiverCursor::Mounted(g.mount_policy);
+            let control = match (&alloc.allocated_wires[g.member_wire_indices[0]].wire.organ, g.mount_policy) {
+                (crate::ir::Organ::PhaseCarrier { .. }, MountPolicy::DynamicBank(active)) =>
+                    ReceiverCursor::DisarmedCarrier { active },
+                _ => in_mount,
+            };
+            let mut triggers = vec![(g.trigger, layer, control)];
             // Resolve priority through authored occurrence order, never through transient symbol numbering.
             triggers.extend(
                 alloc
                     .allocated_wires
                     .iter()
                     .filter(|w| g.inhibited_by.iter().any(|r| r.label == w.label))
-                    .map(|w| (w.wire.trigger(), w.host_mlp_layer.into())),
+                    .map(|w| (w.wire.trigger(), w.host_mlp_layer.into(), in_mount)),
             );
             for &i in &g.member_wire_indices {
                 match alloc.allocated_wires[i].wire.organ() {
                     crate::ir::Organ::DampHeadwind { passed_twin, .. } => {
-                        triggers.push(((*passed_twin).into(), layer));
+                        triggers.push(((*passed_twin).into(), layer, in_mount));
                         for role in [
                             HeadwindGuard::Failed,
                             HeadwindGuard::Passed,
                             HeadwindGuard::Background,
                         ] {
-                            record(ReceiverInput::HeadwindGuard(g.trigger, layer, role));
+                            record(ReceiverInput::HeadwindGuard(g.trigger, layer, role), in_mount);
                         }
                     }
                     crate::ir::Organ::ReflexGateClamp {
                         benign_contrast: Some(l),
                         ..
-                    } => triggers.push(((*l).into(), layer)),
+                    } => triggers.push(((*l).into(), layer, in_mount)),
                     crate::ir::Organ::SubmergedPointer {
                         window,
                         actuation: crate::ir::PointerActuation::AttendNaturalKeys { key_span, .. },
                         ..
                     } => {
-                        record(ReceiverInput::NaturalKey(*key_span, window.target_gqa()));
-                        record(ReceiverInput::BackgroundKey(*key_span, window.target_gqa()));
+                        record(ReceiverInput::NaturalKey(*key_span, window.target_gqa()), ReceiverCursor::EarlierKey);
+                        record(ReceiverInput::BackgroundKey(*key_span, window.target_gqa()), ReceiverCursor::EarlierKey);
                     }
                     crate::ir::Organ::PinIntent { clipboard } => {
                         for port in PinReceiver::declarations(id, clipboard) {
-                            record(ReceiverInput::Pin(port));
+                            record(ReceiverInput::Pin(port), in_mount);
                         }
                     }
                     _ => (),
                 }
             }
-            for (trig, l) in triggers {
-                record(ReceiverInput::On(trig, l));
-                record(ReceiverInput::Residual(trig, l));
-                record(ReceiverInput::Off(trig, l));
-                record(ReceiverInput::OffResidual(trig, l));
+            for (trig, l, off_cursor) in triggers {
+                record(ReceiverInput::On(trig, l), in_mount);
+                record(ReceiverInput::Residual(trig, l), in_mount);
+                record(ReceiverInput::Off(trig, l), off_cursor);
+                record(ReceiverInput::OffResidual(trig, l), off_cursor);
             }
         }
-        out
+    }
+
+    /// Array selectors in physical group/leaf order, invariant under process-local symbol allocation.
+    pub fn receiver_inputs(&self, alloc: &RegisterAllocationPlan) -> Vec<ReceiverInput> {
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        self.visit_receivers(alloc, |input, _| {
+            if seen.insert(input) { order.push(input); }
+        });
+        order
+    }
+
+    pub(super) fn receiver_cursors(&self, alloc: &RegisterAllocationPlan) -> Result<BTreeMap<ReceiverInput, ReceiverCursor>, V2CompilerError> {
+        let mut policies = BTreeMap::new();
+        let mut conflict = None;
+        self.visit_receivers(alloc, |input, cursor| {
+            if policies.insert(input, cursor).is_some_and(|other| other != cursor) {
+                conflict = Some(input);
+            }
+        });
+        if let Some(input) = conflict {
+            return Err(err(format!("shared receiver {input:?} requires incompatible in-bank and disarmed controls")));
+        }
+        Ok(policies)
     }
     pub fn input_shapes(
         &self,
@@ -250,6 +292,7 @@ impl StageReplay {
             return Err(err("worker used a different staged executable"));
         }
         let order = stage.receiver_inputs(alloc);
+        let cursors = stage.receiver_cursors(alloc)?;
         let ordinals: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
         self.histories
             .sort_by_key(|h| ordinals.get(&h.input).copied());
@@ -379,17 +422,10 @@ impl StageReplay {
                 origin.verify_effective_banks(installed_banks)?;
                 // Natural key states are read at their own earlier cursor, potentially during a
                 // different prefill bank, before the downstream reader's predecessors have fired.
-                if matches!(
-                    input,
-                    ReceiverInput::NaturalKey(..) | ReceiverInput::BackgroundKey(..)
-                ) {
+                let cursor = cursors[input];
+                cursor.verify(last.requested_bank)?;
+                if cursor == ReceiverCursor::EarlierKey {
                     continue;
-                }
-                if !stage
-                    .mount
-                    .co_mounted_with(MountPolicy::DynamicBank(last.requested_bank))
-                {
-                    return Err(err("wrong receiver bank at the physical cursor"));
                 }
                 // Require a realizable history for every declared transition. Independent branches
                 // impose no relative order, while same-token predecessors already have strict depth.

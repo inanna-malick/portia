@@ -47,7 +47,7 @@ impl CompilerWeightGeometrySpec {
             let mode = Mode::ALL
                 .into_iter()
                 .find(|mode| mode.as_str() == name.trim() || format!("{mode:?}") == *name);
-            let canonical = mode.map_or(name.as_str(), Mode::as_str);
+            let canonical = match mode { Some(mode) => mode.as_str(), None => name.as_str() };
             ensure!(
                 actual.get(canonical) == Some(row),
                 "captured W_U row {name:?} differs from installed tokenizer/output head"
