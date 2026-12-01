@@ -947,7 +947,7 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
 
 #[test]
 fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
-    verify_transport_case("prepare_shutter");
+    verify_transport_case("prepare_intrinsic");
 }
 
 fn verify_transport_case(prepare: &str) {
@@ -1023,6 +1023,10 @@ fn verify_transport_case(prepare: &str) {
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
     stock.action("capture_rail",&[dir]);
+    if prepare=="prepare_intrinsic" {
+        stock.action("capture_intrinsic",&[dir]);
+        stock.action("fit_intrinsic",&[dir]);
+    }
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
     // The downstream MLP applies its own norm after attention. The Delta input
@@ -1088,8 +1092,8 @@ fn verify_transport_case(prepare: &str) {
         let err = export(&make(bad),"producer",case).unwrap_err();
         assert!(format!("{err:#}").contains("guard"),"{err:#}");
     }
-    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
-    if prepare=="prepare_shutter" {
+    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone(),prepare=="prepare_intrinsic");
+    if prepare=="prepare_intrinsic" {
         pin_intent::shutter_test::physical(dir,fitted,&original,&options,&mut stock);
         eprintln!("whole shutter fixture cold elapsed before interpreter exit: {:.3}s",started.elapsed().as_secs_f64());
         return;
