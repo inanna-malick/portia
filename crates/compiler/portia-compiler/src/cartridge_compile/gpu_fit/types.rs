@@ -87,6 +87,9 @@ pub struct PlannedKernel {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    /// Predeclared semantic duties remain visible even when a capture finds no target direction.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_stages: BTreeSet<String>,
     pub required_packs: BTreeSet<String>,
     #[serde(default)]
     pub kernels: Vec<PlannedKernel>,

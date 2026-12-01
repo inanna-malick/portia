@@ -79,6 +79,9 @@ impl FitEvidence {
                 "world {:?} crosses physical packs or folds",
                 row.world_id
             );
+            // Neutral control prefixes test interference. They do not demonstrate
+            // the task, irrespective of how many tokens or prefixes were probed.
+            if row.role == EvidenceRole::Background { continue; }
             let pair = packs.entry(row.pack.clone()).or_default();
             match row.fold {
                 EvidenceFold::Fit => &mut pair.fit,
@@ -238,11 +241,9 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
                     .is_none(),
                 "{key}: overlapping or conflicting supervision"
             );
-            match r.fold {
-                EvidenceFold::Fit => &mut worlds.fit,
-                EvidenceFold::Guard => &mut worlds.guard,
+            if r.role != EvidenceRole::Background {
+                match r.fold { EvidenceFold::Fit => &mut worlds.fit, EvidenceFold::Guard => &mut worlds.guard }.insert(r.world_id.clone());
             }
-            .insert(r.world_id.clone());
             let index = if matches!(wire.wire.organ(), Organ::ResidualRotation { .. }) {
                 let (a, b) = if scoped {
                     let role = rows_key(r.role);
@@ -425,6 +426,14 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
         "plan includes numerical kernels outside its circuit"
     );
+    for duty in &program.required_stages {
+        ensure!(!duty.trim().is_empty(), "empty required stage identity");
+        let disposition = outcomes.entry(duty.clone()).or_insert(FitDisposition::Omitted {
+            reason: FitOmission::MissingMeasurements,
+        });
+        ensure!(mode == CompilationMode::WindTunnelRapid || matches!(disposition, FitDisposition::Fitted { .. }),
+            "required release stage {duty:?} was never fitted");
+    }
     ensure!(!stages.is_empty(), "no inhabited numerical stages");
     crate::wire::fitting::CompilationReceipt::validate_coverage(
         mode,

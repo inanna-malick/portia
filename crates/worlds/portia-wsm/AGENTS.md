@@ -22,3 +22,5 @@ Epoch, harvest, custody and BF16 role probes resolve their boundary IDs from the
 Epoch and custody workers use `portia_core::NormalizedWireChunk` for wire input; preserve its transparent string representation.
 
 Quantitative harvest declares two consecutive four-degree actuators by default. `--motor-turns 2..4` selects their count. The placement request binds candidate sites, slots, and predecessor groups. Scoped residuals and normalized gate inputs share a physical cursor. Initial unpatched rows can supervise only the first actuator.
+
+`--guard-roots N` acquires separate InternalDev roots. The compiler derives the signed correction strictly from CalibrationFit and measures both polarities on the guard fold. A root keeps its native domain or quantitative intervention pack across all of its observable obligations.

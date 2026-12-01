@@ -4,7 +4,7 @@
 mod boundary;
 mod root_rows;
 pub(super) mod supervision;
-use supervision::{GateActivation, GateRows, HarvestFitWitness, HarvestSupervisionMode};
+use supervision::{GateActivation, GateRows, HarvestPack, HarvestFitWitness, HarvestSupervisionMode};
 mod twin_fallback;
 
 use super::prompt::CheckpointChatTemplateStyle;
@@ -80,6 +80,7 @@ struct HarvestRows {
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
+    pub guard_roots: usize,
     pub motor_turns: Option<u8>,
     pub stance_probe: Option<&'a Path>,
     pub model: &'a str,
@@ -99,7 +100,7 @@ pub(super) struct WsmHarvestConfig<'a> {
 
 pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
     let WsmHarvestConfig {
-        motor_turns, stance_probe,
+        guard_roots, motor_turns, stance_probe,
         model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
         bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
         out_spec_json, out_sidecar_safetensors,
@@ -183,7 +184,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         local_bpe: local_bpe.as_ref(),
         sidecar_dir: tmp_sc_dir.path(),
     };
-    let mut rows = capture.collect_root_rows(&mut worker, roots)?;
+    let mut rows = capture.collect_root_rows(&mut worker, roots, CategoryPartition::CalibrationFit)?;
     let mut stance = if let Some(path) = stance_probe {
         use portia_compiler::{
             cartridge_compile::category_v2::stance_capture::{StanceCollector, StanceProbeConfig},
@@ -204,7 +205,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     } else {
         None
     };
-    let boundaries = capture.mine_quantitative_boundaries(
+    let mut boundaries = capture.mine_quantitative_boundaries(
         &mut worker,
         rows.twin_fallback_candidates
             .iter()
@@ -215,31 +216,48 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         capture.collect_stance_guards(&mut worker, roots, &mut stance)?;
         stance.finish()?;
     }
-    boundaries.add_gate_rows(&mut rows.groups, exact_bf16_zero);
     if rows.groups.is_empty() && world_source == WsmWorldSource::Category {
         capture.collect_twin_fallback(&mut worker, &mut rows)?;
     }
+    let mut guard_root_records = Vec::new();
+    if guard_roots > 0 {
+        let mut guard = capture.collect_root_rows(&mut worker, guard_roots, CategoryPartition::InternalDev)?;
+        let guard_boundaries = capture.mine_quantitative_boundaries(
+            &mut worker, guard.twin_fallback_candidates.iter().map(|(_, pair, _, _)| pair), None,
+        )?;
+        if guard.groups.is_empty() && world_source == WsmWorldSource::Category {
+            capture.collect_twin_fallback(&mut worker, &mut guard)?;
+        }
+        for (mode, group) in guard.groups {
+            rows.groups.entry(mode).or_default().append(group);
+        }
+        guard_root_records = guard.root_records;
+        rows.sibling_pairs.append(&mut guard.sibling_pairs);
+        boundaries.append(guard_boundaries);
+    }
+    boundaries.add_gate_rows(&mut rows.groups, exact_bf16_zero);
+    // A held-out failure alone cannot define a target direction. Its diagnostic
+    // evidence remains in the root records and boundary receipts.
+    rows.groups.retain(|_, g| g.provenance.iter().any(|row| row.root.partition.is_allowed_for_fit()));
     let HarvestRows { groups, prompt_end_rows, stock_pass_off_rows, sibling_pairs, root_records,
         zero_pass_roots, .. } = rows;
     ensure!(!groups.is_empty(), "wsm harvest found no distinct paired pre-decision activations across {roots} roots");
     let d = norm_vec.len();
-    let (background_prefixes_captured, bg_rows) = if let Some(num_background_prefixes) = bf16_background_prefixes {
-        let cap = capture_harvest_bf16_background_rows(
+    let background = if let Some(num_background_prefixes) = bf16_background_prefixes {
+        capture_harvest_bf16_background_rows(
             &mut worker,
             &stop_tokens,
             inspect_layer,
             d,
             num_background_prefixes,
             tmp_sc_dir.path(),
-        )?;
-        (cap.prefixes_captured, cap.rows)
-    } else {
-        (0usize, Vec::new())
-    };
+        )?
+    } else { Default::default() };
+    let bg_rows = &background.rows;
     for (label, rows) in [
         ("prompt_end_activations", &prompt_end_rows),
         ("stock_pass_off_activations", &stock_pass_off_rows),
-        ("background_activations", &bg_rows),
+        ("background_activations", bg_rows),
         ("quantitative_boundary_pass", &boundaries.passes),
         ("quantitative_boundary_fail", &boundaries.failures),
     ] {
@@ -266,7 +284,17 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let norm_mat = vec![norm_vec];
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
+    let mut fit_evidence = supervision::fit_evidence(&groups);
     for (&mode, group) in &groups {
+        if !bg_rows.is_empty() {
+            use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow};
+            sidecar_map.insert(format!("{}.background_activations", mode.obligation()), bg_rows);
+            sidecar_map.insert(format!("{}.background_residuals", mode.obligation()), &background.residuals);
+            fit_evidence.stages.get_mut(mode.obligation()).context("missing measured WSM stage")?
+                .extend(background.prefix_ids.iter().enumerate().map(|(row,id)| EvidenceRow {
+                    world_id:id.clone(), pack:"neutral_bf16".into(), fold:EvidenceFold::Fit, role:EvidenceRole::Background, row,
+                }));
+        }
         sidecar_map.insert(format!("{}.positive_activations", mode.obligation()), group.on.as_slice());
         sidecar_map.insert(format!("{}.negative_activations", mode.obligation()), group.off.as_slice());
         sidecar_map.insert(format!("{}.positive_residuals", mode.obligation()), group.on_residuals.as_slice());
@@ -343,7 +371,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         domain_meta.insert("exact_bf16_zero".to_string(), "true".to_string());
         domain_meta.insert(
             "background_prefixes_captured".to_string(),
-            background_prefixes_captured.to_string(),
+            background.prefixes_captured.to_string(),
         );
         domain_meta.insert(
             "background_activation_rows".to_string(),
@@ -352,7 +380,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let plan = LoweredCircuitPlan {
-        fitting: Some(supervision::fit_program(world_source, equation_trigger_cursor)),
+        fitting: Some(supervision::fit_program(world_source, hosts, equation_trigger_cursor)),
         bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
@@ -401,7 +429,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             lowered_circuit_plan_v2: plan,
         },
         options: CategoryCompileOptions {
-            fit_evidence: supervision::fit_evidence(&groups),
+            fit_evidence,
             model_family: Some(resolved_family),
             checkpoint_revision,
             base_intermediate_size: base_inter,
@@ -423,6 +451,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
 
     let harvest_meta = WsmHarvestMetadata {
         placement_request,
+        guard_roots: guard_root_records,
         total_roots: roots,
         lanes_per_root: lanes,
         inspect_layer,
@@ -435,7 +464,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         measured_capture_dtype: effective_dtype.as_str().to_string(),
         supervision: groups.into_iter().map(|(mode, rows)| rows.receipt(mode)).collect(),
         exact_bf16_zero,
-        background_prefixes_captured,
+        background_prefixes_captured: background.prefixes_captured,
         background_activation_rows: bg_rows.len(),
     };
 
