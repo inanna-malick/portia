@@ -64,6 +64,30 @@ mod tests {
     };
 
     #[test]
+    fn published_eval_and_calibration_references_accept_straddled_bpe() -> Result<()> {
+        let banks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
+        for file in ["eval_standard_216n.json", "calibration_operational_24w_colleague.json"] {
+            let bank = super::super::load_scenario_bank_json(&banks.join(file))?;
+            for tree in &bank.trees {
+                let mut verifier = ReferenceSqlGrammar {
+                    tokenizer: TokenizerHarness::synthetic_byte_bpe(
+                        &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" WHERE ".to_vec(), b" JOIN ".to_vec(), b"rows".to_vec()],
+                        b"<eos>",
+                    )?,
+                    checked: BTreeMap::new(),
+                };
+                for node in &tree.nodes {
+                    replay_lineage_checking_target_steps(tree, node.node_id(), |driver, index, step| {
+                        verifier.check(driver, step).with_context(|| format!(
+                            "{file} tree {} node {} step {index}", tree.tree_id, node.node_id()))
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mounted_sql_references_cover_all_operational_projections_in_both_partitions() -> Result<()> {
         let mut projections = Vec::new();
         for frontier in [
