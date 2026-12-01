@@ -1,5 +1,8 @@
 //! Installed checkpoint custody and live worker routing, using a one-element BF16 fixture.
 use portia_compiler::ir::handles::ir_id::ClipboardSlotId;
+use portia_compiler::wire as wire_api;
+#[path = "../../../compiler/portia-arch/tests/support/recurrent_origin.rs"]
+mod recurrent_origin;
 use portia_compiler::wire::deployment::{
     recurrent::{
         RecurrentHost, RecurrentHostSlot, ShutterDriver, ShutterMetric, ShutterPhaseProof,
@@ -23,7 +26,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn seal(dir: &Path, weight: f32) -> WireCartridgeManifestJson {
+fn seal(dir: &Path, weight: f32, source_sha: &str) -> WireCartridgeManifestJson {
     let protocol = BankProtocol::QwenPostThinkDirect;
     let steered = BTreeSet::from([CartridgeBank::ThinkingStance]);
     let routes = BankRoutingPlan {
@@ -61,6 +64,7 @@ fn seal(dir: &Path, weight: f32) -> WireCartridgeManifestJson {
         guard: (0..12).map(|i| format!("guard:{i}")).collect(),
     };
     manifest.compilation = Some(CompilationReceipt {
+        native_origin: None,
         mode: CompilationMode::ReleaseSealed,
         plan_sha256: sha.clone(),
         capture_sha256: sha.clone(),
@@ -77,6 +81,12 @@ fn seal(dir: &Path, weight: f32) -> WireCartridgeManifestJson {
         stages: BTreeMap::from([("post".into(), FitDisposition::Fitted { worlds })]),
     });
     let installed = InstalledSubstrate::read(dir).unwrap();
+    if installed.recurrent_host.is_some() {
+        let receipt = manifest.compilation.as_mut().unwrap();
+        receipt.native_origin = Some(Box::new(recurrent_origin::origin(
+            receipt, &installed, source_sha,
+        )));
+    }
     let proof = installed.recurrent_host.as_ref().map(|host| {
         let entry = &manifest.banks[&CartridgeBank::ThinkingStance.into()][&LayerIndex::new(0)][0];
         let driver = ShutterDriver {
@@ -147,6 +157,20 @@ fn mock_mount(recurrent: bool) {
     let model = "Qwen/Qwen3.5-0.8B";
     let mut config =
         json!({"_name_or_path":model,"model_type":"qwen3_5","intermediate_size":8,"hidden_size":1});
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#,
+    )
+    .unwrap();
+    let view = TensorView::new(Dtype::BF16, vec![1, 1], &[0, 0]).unwrap();
+    serialize_to_file(
+        [("model.layers.0.mlp.gate_proj.weight", view)],
+        None,
+        &dir.join("model.safetensors"),
+    )
+    .unwrap();
+    let source_sha = InstalledSubstrate::read(dir).unwrap().sha256;
     if recurrent {
         config["portia_recurrent_host"] = serde_json::to_value(RecurrentHost {
             pin_executable_sha256: "d".repeat(64),
@@ -165,22 +189,14 @@ fn mock_mount(recurrent: bool) {
         .unwrap();
     }
     fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    fs::write(
-        dir.join("tokenizer.json"),
-        r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#,
-    )
-    .unwrap();
-    let view = TensorView::new(Dtype::BF16, vec![1, 1], &[0, 0]).unwrap();
-    serialize_to_file(
-        [("model.layers.0.mlp.gate_proj.weight", view)],
-        None,
-        &dir.join("model.safetensors"),
-    )
-    .unwrap();
     let mut cart_paths = Vec::new();
     for (i, weight) in [0.125, 0.75].into_iter().enumerate() {
         let path = dir.join(format!("bank{i}.json"));
-        fs::write(&path, seal(dir, weight).to_json_compact().unwrap()).unwrap();
+        fs::write(
+            &path,
+            seal(dir, weight, &source_sha).to_json_compact().unwrap(),
+        )
+        .unwrap();
         cart_paths.push(path);
     }
     // The stub supplies tiny geometry and token pairs. Both candidate verifications run
