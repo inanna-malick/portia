@@ -9,8 +9,10 @@ import tempfile
 import unittest
 
 from safetensors.torch import load_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 import torch
-from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -109,15 +111,24 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                           num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
         model = Qwen3ForCausalLM(cfg).eval()
         eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
-        eng.tokenizer.width = 24
-        eng.tokenizer.backend_tokenizer = SimpleNamespace(
-            get_vocab_size=lambda with_added_tokens: 20, token_to_id=lambda text: 21 if text == "</think>" else None,
+        backend = Tokenizer(WordLevel({f"t{i}": i for i in range(20)}, unk_token="t0"))
+        backend.add_special_tokens(["<|im_start|>"])
+        backend.add_tokens(["</think>", "additional_word"])
+        backend.add_special_tokens(["<|im_end|>"])
+        eng.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        self.assertEqual(
+            eng.tokenizer.convert_tokens_to_ids(["<|im_start|>", "</think>", "additional_word", "<|im_end|>"]),
+            [20, 21, 22, 23],
         )
-        # Identical hostile head on every forward. 31 is padding, 23 is a reserved
-        # control, 21 is the sole admissible added thinking token, and 7 is plain.
+        # The raw head favors padding, then ChatML end, then thinking close.
+        # Row 22 is an ordinary added token alongside those controls.
         def hostile_head(_module, _args, output):
             logits = torch.full_like(output, -torch.inf)
-            logits[..., 7], logits[..., 21], logits[..., 23], logits[..., 31] = 0., 100., 200., 300.
+            logits[..., 7] = 0.
+            logits[..., 21] = 100.
+            logits[..., 22] = 50.
+            logits[..., 23] = 200.
+            logits[..., 31] = 300.
             return logits
 
         with model.lm_head.register_forward_hook(hostile_head):
@@ -133,6 +144,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 proposal = dict(op="sample_token", bank="Base", phase="ThinkingBody", temperature=temperature)
                 self.assertEqual(handle_worker_request(eng, proposal)["token_id"], 21)
                 self.assertEqual(handle_worker_request(eng, dict(proposal, allowed_token_ids=[7, 23, 31]))["token_id"], 7)
+                self.assertEqual(handle_worker_request(eng, dict(proposal, allowed_token_ids=[7, 22, 23, 31]))["token_id"], 22)
                 with self.assertRaisesRegex(RuntimeError, "no finite legal token"):
                     handle_worker_request(eng, dict(proposal, allowed_token_ids=[23, 31]))
 
