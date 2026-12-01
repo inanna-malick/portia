@@ -30,7 +30,7 @@ impl IdentifierCaseSemantics {
     }
 }
 
-/// SQL/AST table or object identifier carrying [`IdentifierCaseSemantics`] while serializing as a plain wire string.
+/// SQL identifier with its comparison law. A bare wire string denotes an ASCII-folded name.
 #[derive(Debug, Clone, Default)]
 pub struct TableName {
     raw: String,
@@ -129,14 +129,66 @@ impl TableName {
 
 impl Serialize for TableName {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.raw)
+        match self.case {
+            IdentifierCaseSemantics::SqliteFolded => serializer.serialize_str(&self.raw),
+            IdentifierCaseSemantics::ExactCase => {
+                use serde::ser::SerializeStruct;
+                let mut record = serializer.serialize_struct("ExactTableName", 1)?;
+                record.serialize_field("exact", &self.raw)?;
+                record.end()
+            }
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for TableName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Ok(Self::new(raw))
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Wire {
+            Folded(String),
+            Exact { exact: String },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Folded(raw) => Self::new(raw),
+            Wire::Exact { exact: raw } => Self { raw, case: IdentifierCaseSemantics::ExactCase },
+        })
+    }
+}
+
+/// JSON object keys cannot carry a structured identifier. Folded maps retain
+/// the standard SQLite wire. Exact or mixed maps carry the identifier at each entry.
+pub(crate) mod versions_wire {
+    use super::{IdentifierCaseSemantics, TableName};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub(crate) fn serialize<S: Serializer>(versions: &BTreeMap<TableName, u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        if versions.keys().all(|name| name.case_semantics() == IdentifierCaseSemantics::SqliteFolded) {
+            versions.serialize(serializer)
+        } else {
+            serializer.collect_seq(versions)
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<TableName, u64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Folded(BTreeMap<String, u64>),
+            Entries(Vec<(TableName, u64)>),
+        }
+        let entries = match Wire::deserialize(deserializer)? {
+            Wire::Folded(map) => map.into_iter().map(|(raw, value)| (TableName::new(raw), value)).collect(),
+            Wire::Entries(entries) => entries,
+        };
+        let mut versions = BTreeMap::new();
+        for (name, version) in entries {
+            if versions.insert(name, version).is_some() {
+                return Err(serde::de::Error::custom("duplicate table version identity"));
+            }
+        }
+        Ok(versions)
     }
 }
 
@@ -282,10 +334,8 @@ mod tests {
             assert_eq!(versions.len(), 2);
             assert_eq!(versions.get(&upper), Some(&1));
             assert_eq!(versions.get(&lower), Some(&2));
-            assert_eq!(
-                serde_json::to_string(&versions).unwrap(),
-                r#"{"Items":1,"items":2}"#
-            );
+            assert_eq!(serde_json::from_value::<TableName>(serde_json::json!({"exact":"Items"})).unwrap(), upper);
+            assert_eq!(serde_json::from_value::<TableName>(serde_json::json!({"exact":"items"})).unwrap(), lower);
         }
 
         let mut sqlite_versions = BTreeMap::new();
@@ -302,6 +352,26 @@ mod tests {
             sqlite_versions.get(&TableName::for_dialect("ITEMS", SqlDialectKind::Sqlite)),
             Some(&2)
         );
+    }
+
+    #[test]
+    fn version_wire_preserves_homonyms_and_the_case_law_even_for_identical_spelling() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Versions(#[serde(with = "super::versions_wire")] BTreeMap<TableName, u64>);
+        let folded = TableName::new("Items");
+        let legacy: Versions = serde_json::from_str(r#"{"Items":3}"#).unwrap();
+        assert_eq!(legacy.0[&TableName::new("ITEMS")], 3);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"Items":3}"#);
+        let values = Versions(BTreeMap::from([
+            (folded, 3),
+            (TableName::for_dialect("Items", SqlDialectKind::Postgres), 1),
+            (TableName::for_dialect("items", SqlDialectKind::Postgres), 2),
+        ]));
+        let json = serde_json::to_string(&values).unwrap();
+        assert_eq!(serde_json::from_str::<Versions>(&json).unwrap(), values);
+        assert!(serde_json::from_str::<Versions>(r#"{"Items":1,"items":2}"#).is_err());
+        let pg_ident = sqlparser::ast::Ident::new("ÄBO");
+        assert_eq!(TableName::from_ast_ident(&pg_ident, SqlDialectKind::Postgres).as_str(), "Äbo");
     }
 
     #[test]

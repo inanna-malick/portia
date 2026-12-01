@@ -145,6 +145,7 @@ struct DriverObservationWire {
     mode: Mode,
     ok: bool,
     db_version: u64,
+    #[serde(with = "crate::table_name::versions_wire")]
     table_versions: BTreeMap<TableName, u64>,
     columns: Vec<String>,
     rows: Vec<Vec<serde_json::Value>>,
