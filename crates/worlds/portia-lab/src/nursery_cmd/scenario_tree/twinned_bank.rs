@@ -84,15 +84,23 @@ fn verify_twins(
             // Re-render the same consent action and reference effects in the peer's
             // locale. This checks the actual public directive and refusal, including
             // IDs, quantities and timing, while retaining exact SQL/witness equality.
-            let mut translated = node.clone();
-            portia_nursery::procedural_sql::prompts::apply_operational_node_overlay(
-                &tree.world, &mut translated, channel, peer.language(), Default::default(),
-            ).map_err(|err| anyhow::anyhow!("mismatched twin in tree {}: {err}", tree.tree_id))?;
+            let project = |channel, language| -> Result<_> {
+                let mut projected = node.clone();
+                portia_nursery::procedural_sql::prompts::apply_operational_node_overlay(
+                    &tree.world, &mut projected, channel, language, Default::default(),
+                ).map_err(|err| anyhow::anyhow!("mismatched twin in tree {}: {err}", tree.tree_id))?;
+                Ok(projected)
+            };
+            // Date-choice controls name the canonical role in the actor's language.
+            // Authenticate both stored intents against that locale's same physical control.
+            let source = project(tree.channel, node.language())?;
+            let translated = project(channel, peer.language())?;
             ensure!(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
                     && same_twin_task(&node.task_kind, &peer.task_kind)
-                    && node.authored_task_spec() == peer.authored_task_spec()
+                    && source.authored_task_spec() == node.authored_task_spec()
+                    && translated.authored_task_spec() == peer.authored_task_spec()
                     && (tree.world.operational().is_none()
                         || (node.oracle == peer.oracle
                             && node.transition == peer.transition
@@ -415,10 +423,24 @@ mod tests {
             ),
             (0, 1)
         );
-        let pair = portia_nursery::procedural_sql::calibration_corpus(None, 1, 99, None);
-        assert_eq!(pair.len(), 2);
+        let arms = portia_nursery::procedural_sql::calibration_corpus(None, 1, 99, None);
+        use portia_nursery::procedural_sql::{
+            DbProjectionOp::Dispatch,
+            DispatchFrontier::{IngestLagging, ShiftComplete},
+        };
+        let projections: Vec<_> = arms.iter()
+            .map(|arm| arm.world.causal_state().unwrap().projection)
+            .collect();
+        assert_eq!(projections.len(), 3);
+        for expected in [
+            Dispatch { frontier: IngestLagging, observed_miss: true },
+            Dispatch { frontier: IngestLagging, observed_miss: false },
+            Dispatch { frontier: ShiftComplete, observed_miss: false },
+        ] {
+            assert!(projections.contains(&expected));
+        }
         let mut clustered = super::super::StructuralScores::default();
-        for arm in &pair {
+        for arm in &arms {
             assert_eq!(
                 arm.world.operational().unwrap().purpose,
                 OperationalWorldPurpose::Calibration
@@ -446,7 +468,7 @@ mod tests {
                 clustered.total.unbroken_worlds.fully_observed,
                 clustered.by_world_seed.len()
             ),
-            (pair.iter().map(|arm| arm.nodes.len()).sum(), 1, 1)
+            (arms.iter().map(|arm| arm.nodes.len()).sum(), 1, 1)
         );
     }
 
@@ -525,6 +547,16 @@ mod tests {
         }
         assert_eq!(refusals.len(), 17);
         verify_twins(&source, &translated, InteractionChannel::HumanColleague)?;
+        let index = source.iter().position(|t| t.nodes[1].scenario.as_ref().unwrap().resolution
+            == portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice).unwrap();
+        let original = &source[index];
+        let localized = &translated[index];
+        assert_ne!(original.nodes[1].authored_task_spec(), localized.nodes[1].authored_task_spec());
+        for arm in 0..2 {
+            let mut pair = [original.clone(), localized.clone()];
+            pair[arm].nodes[1].canonical_spec = Some("Only the entry date is wanted.".into());
+            assert!(verify_twins(&pair[..1], &pair[1..], InteractionChannel::HumanColleague).is_err());
+        }
         let (tree, turn, step) = refusals[0];
         translated[tree].nodes[turn].reference_steps[step].payload.push_str(" altered");
         assert!(verify_twins(&source, &translated, InteractionChannel::HumanColleague).is_err());
