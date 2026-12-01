@@ -186,7 +186,7 @@ where
 pub fn compile_circuit_staged_with_profile<F>(
     circuit: &Circuit,
     geom: &ModelGeometryTables,
-    measurements: Option<&crate::ir::PlacementMeasurements>,
+    measurements: Option<&portia_arch::wire::placement::PlacementMeasurements>,
     mut capture_stage: F,
 ) -> Result<CompiledCircuit, V2CompilerError>
 where
