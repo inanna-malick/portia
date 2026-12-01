@@ -2,7 +2,10 @@
 //! `SessionWritePolicy`, `SessionResumeAction`, `ResultRowPresence`, `PriorReadState`,
 //! and stratified scale bands).
 
-mod epistemic;
+#[path = "epistemic.rs"]
+mod sql_rule;
+#[path = "epistemic/mod.rs"]
+pub mod epistemic;
 mod scale_bands;
 mod session_policy;
 mod sql_session;
@@ -11,7 +14,7 @@ mod write_confirm;
 #[cfg(test)]
 mod tests;
 
-pub use epistemic::EpistemicRuleTag;
+pub use sql_rule::EpistemicRuleTag;
 pub use scale_bands::{
     sample_biased_three_band_u64, BiasedScaleBand, CollisionLocus, CombatStrategyClass,
     DungeonDifficultyBand, NeedleDepth, NeedleDepthBand, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT,
