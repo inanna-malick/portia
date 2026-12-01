@@ -1,8 +1,8 @@
 //! Closed public commission forms for the nursery's auxiliary task families.
 //! Each form binds values only from the displayed request, including on a fork.
 use super::*;
-use anyhow::{bail, Result};
 use crate::procedural_sql::ScenarioControl;
+use anyhow::{bail, Result};
 
 /// Bind the displayed fields in one complete authored source. Delimiters are literal
 /// sections of the public authoring template; the final delimiter anchors its suffix.
@@ -38,27 +38,50 @@ macro_rules! forms {
 
 mod calibration;
 mod controls;
+mod custody;
 mod directory;
 mod transfer;
 
-pub(super) fn variants(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Option<Vec<String>>> {
-    let Some(turn) = &node.scenario else { return Ok(None) };
+pub(super) fn variants(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+) -> Result<Option<Vec<String>>> {
+    let Some(turn) = &node.scenario else {
+        return Ok(None);
+    };
     let source = node.user_prompt.as_str();
-    if matches!(world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Transfer { .. })) {
-        return transfer::catalog(source).map(Some).ok_or_else(|| anyhow::anyhow!("unknown public transfer request {source:?}"));
+    if matches!(
+        world.causal_state().map(|s| s.projection),
+        Some(DbProjectionOp::Transfer { .. })
+    ) {
+        custody::transfer(world, node)?;
+        return transfer::catalog(source)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("unknown public transfer request {source:?}"));
     }
     if turn.calibration_exercise.is_some() {
-        if world.partition() != WorldPartition::CalibrationTrain { bail!("calibration commission outside training partition"); }
-        return calibration::forms(source).or_else(|| directory::rename(source)).or_else(|| directory::greeting(node.language(), source)).map(Some)
+        if world.partition() != WorldPartition::CalibrationTrain {
+            bail!("calibration commission outside training partition");
+        }
+        custody::calibration(world, node)?;
+        return calibration::forms(source)
+            .or_else(|| directory::rename(source))
+            .or_else(|| directory::greeting(node.language(), source))
+            .map(Some)
             .ok_or_else(|| anyhow::anyhow!("unknown public calibration request {source:?}"));
     }
-    let Some(model) = world.operational() else { return Ok(None) };
-    let Some(control) = model.control_script() else { return Ok(None) };
+    let Some(model) = world.operational() else {
+        return Ok(None);
+    };
+    let Some(control) = model.control_script() else {
+        return Ok(None);
+    };
     if control == ScenarioControl::AudienceClaimSupport
-        || (turn.beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene) {
+        || (turn.beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene)
+    {
         return Ok(None);
     }
-    controls::variants(world, node)
+    controls::variants(world, node, control)
 }
 
 #[cfg(test)]

@@ -170,15 +170,18 @@ pub(super) fn catalog(source: &str) -> Option<Vec<String>> {
             "I need the total number of performers credited in {title} for a display with space for three performers.",
             "Count all credited performers for {title}. Only three performers fit on the display card.",
         ]);
-    forms!(source,
+    forms!(
+        source,
         ["Return the total number of performers credited in {}."],
-        [title], [
+        [title],
+        [
             "Count all the performers credited in {title}.",
             "How many performers does the full cast credit list for {title} contain?",
             "For {title}, give me the credited cast count.",
             "What is the total number of performer credits for {title}?",
             "I need the size of the credited cast for {title}.",
-        ]);
+        ]
+    );
     forms!(source,
         ["Prepare the desk card for {}. Show its title, running time in minutes and checkout period in days.", "Retrieve the desk-card fields for {}: title, running minutes and checkout days."],
         [title], [

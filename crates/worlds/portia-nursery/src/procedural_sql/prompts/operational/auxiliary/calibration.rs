@@ -1,49 +1,75 @@
 pub(super) fn forms(source: &str) -> Option<Vec<String>> {
-    forms!(source,
-        ["Hello! Are you available for a quick {} question?", "Hi there—are you ready to help with some {} questions today?", "Good morning! Can I run a {} check by you right now?", "Hey! Do you have a moment for a {} question?"],
-        [subject], [
+    forms!(
+        source,
+        [
+            "Hello! Are you available for a quick {} question?",
+            "Hi there—are you ready to help with some {} questions today?",
+            "Good morning! Can I run a {} check by you right now?",
+            "Hey! Do you have a moment for a {} question?"
+        ],
+        [subject],
+        [
             "Is this a good time to ask about {subject}?",
             "Can you take a question about {subject} now?",
             "I have a {subject} question. Are you available?",
             "Before I send my {subject} question, are you ready?",
             "Would a quick question about {subject} fit right now?",
-        ]);
-    forms!(source,
-        ["What is the registered name for {}? Include its number with its name.", "What name is now registered for {}? Return the number and current name."],
-        [entry], [
+        ]
+    );
+    forms!(
+        source,
+        [
+            "What is the registered name for {}? Include its number with its name.",
+            "What name is now registered for {}? Return the number and current name."
+        ],
+        [entry],
+        [
             "For {entry}, send the number alongside its current registered name.",
             "I need the directory number and registered name shown for {entry}.",
             "Which name does the directory currently give for {entry}? Include the number.",
             "Look up {entry} and read back the number and the name as registered.",
             "Please copy the current name and number from the directory entry for {entry}.",
-        ]);
-    forms!(source,
+        ]
+    );
+    forms!(
+        source,
         ["And what is the name and number of the other {}, {}?"],
-        [entity, key], [
+        [entity, key],
+        [
             "Look up the other {entity}, number {key}. What name and number are listed?",
             "For the other {entity}, I have {key}. Please give me its name and number.",
             "I also need both the number and name of {entity} {key}, the other entry.",
             "Which name goes with the other {entity}, {key}? Include the number in your answer.",
             "Read back the directory name and number for the other {entity} ({key}).",
-        ]);
-    forms!(source,
+        ]
+    );
+    forms!(
+        source,
         ["How many {} link to {}?"],
-        [children, entry], [
+        [children, entry],
+        [
             "Count the {children} associated with {entry}.",
             "For {entry}, what is the number of linked {children}?",
             "I need a count of the {children} that refer to {entry}.",
             "Please check {entry} and tell me its total linked {children}.",
             "Which total should I record for {children} belonging to {entry}?",
-        ]);
-    forms!(source,
-        ["Change the registered name of {} to '{}'.", "Rename {} to '{}'."],
-        [entry, name], [
+        ]
+    );
+    forms!(
+        source,
+        [
+            "Change the registered name of {} to '{}'.",
+            "Rename {} to '{}'."
+        ],
+        [entry, name],
+        [
             "Please register '{name}' as the new name for {entry}.",
             "For {entry}, replace its directory name with '{name}'.",
             "The directory name for {entry} needs to read '{name}'. Please update it.",
             "Set the name on {entry} to '{name}'.",
             "Use '{name}' in the name field for {entry}.",
-        ]);
+        ]
+    );
     forms!(source,
         ["I'd like to rename {} to '{}'. Show me the change for approval."],
         [entry, name], [
