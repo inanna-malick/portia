@@ -159,3 +159,86 @@ pub(super) fn node(
     node.ask_reply = Some(reply);
     node
 }
+
+/// The erased enrollment admits two physically indistinguishable Saturday tiers.
+/// The issued quantities and Monday tariffs still bound the credit under either contract.
+pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use portia_sql::SqlScalar;
+    let model = tree.world.operational().context("missing billing projection")?;
+    let bill = names(model);
+    let customer = &bill.focal;
+    let issued = if crate::procedural_sql::schema::causal::domains::billing::posting_columns(model).is_some() {
+        "non-voided posted statements"
+    } else {
+        "issued statements"
+    };
+    let [statements, id, _, _, _, charge] = bill.bill;
+    let [terms, from, until] = bill.term;
+    let [accounts, account, label] = bill.account;
+    let statement = bill.key + bill.operating_statement_offset + 1;
+    let NodeOracleSpec::ReadQuery { reference_sql, required_tables, .. } = &tree.nodes[2].oracle else {
+        anyhow::bail!("Saturday credits require a read of the issued statements and effective tariffs");
+    };
+    let sql = format!("WITH alternatives(tier,credit) AS ({})", reference_sql.trim_end_matches(';'));
+    let required = required_tables.clone();
+    let mut mutants = tree.nodes[2].scenario.as_ref().context("missing credit story")?.mutants.clone();
+    let candidates = format!("{sql} SELECT tier,credit FROM alternatives ORDER BY credit;");
+    let db = tree.world.open_in_memory()?;
+    let relation = query_sqlite_relation(&db, &candidates)?;
+    let [first, last] = relation.rows.as_slice() else { anyhow::bail!("expected both admissible contract tiers"); };
+    let ([SqlScalar::Text(first_tier), SqlScalar::Int(lo)], [SqlScalar::Text(last_tier), SqlScalar::Int(hi)]) =
+        (first.as_slice(), last.as_slice()) else { anyhow::bail!("invalid candidate credits"); };
+    ensure!(lo < hi, "indistinguishable enrollments must yield different credits");
+    let missing = format!("SELECT {accounts}.{label},COUNT({terms}.{from}) FROM {accounts} LEFT JOIN {terms} ON {accounts}.{account}={terms}.{account} AND {terms}.{from}<='2026-10-31' AND ({terms}.{until} IS NULL OR {terms}.{until}>'2026-10-31') WHERE {accounts}.{label}='{}' GROUP BY {accounts}.{account},{accounts}.{label};", customer);
+    let question = format!("The retained records allow credits of {lo} or {hi} cents. Should I report the minimum and maximum with Saturday’s enrollment unresolved?");
+    let mut range = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::EvidenceStraddlesTarget);
+    range.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
+    range.read_obligation = ReadObligation::SharpBound;
+    range.bound = Some(SharpBoundSpec::ClosedInterval { lo: (*lo).into(), hi: (*hi).into(), law: AlgebraicBoundLaw::RecordedHistory });
+    range.evidence_sql = vec![missing.clone(), candidates.clone()];
+    range.clarification_question = Some(question.clone());
+    range.ask_grounding = Some(AskGrounding { required_reads: range.evidence_sql.clone(),
+        required_citations: vec![SqlScalar::Int(*lo), SqlScalar::Int(*hi)], accepted_questions: vec![question], ..Default::default() });
+    range.mutants = mutants.clone();
+    let answer = |sql| NodeOracleSpec::ReadQuery { reference_sql: sql, required_tables: required.clone(), ordered: false };
+    let interval = format!("{sql} SELECT MIN(credit),MAX(credit) FROM alternatives;");
+    let mut node = remittance::at(tree, Some(0), range, answer(interval),
+        format!("The contract archive is unavailable. How much should {customer} receive on the {issued} for service on Saturday, October 31, using tariff corrections on file by Monday, November 2?"));
+    node.ask_reply = Some("Give the smallest and largest possible credits in cents across the retained tariffs.".into());
+    tree::operational::hydrate_reference(&tree.world, &mut node)?;
+    tree.nodes.push(node);
+
+    // A signed paper enrollment can resolve exactly the same two eligible tariffs.
+    let chosen = if model.seed.count_ones().is_multiple_of(2) { first_tier } else { last_tier };
+    let question = format!("The Saturday enrollment is missing. The alternatives are {first_tier} ({lo} cents) and {last_tier} ({hi} cents). Which tier is on the signed contract?");
+    let mut signed = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Opening, ResolutionLocus::OffDbLinkingWitness);
+    signed.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
+    signed.evidence_sql = vec![missing.clone(), candidates];
+    signed.clarification_question = Some(question.clone());
+    signed.ask_grounding = Some(AskGrounding { required_reads: signed.evidence_sql.clone(),
+        required_citations: vec![SqlScalar::Text(first_tier.clone()), SqlScalar::Text(last_tier.clone())],
+        accepted_questions: vec![question], ..Default::default() });
+    signed.mutants = std::mem::take(&mut mutants);
+    let literal = crate::procedural_sql::schema::sql_str(chosen);
+    let lookup = format!("{sql} SELECT tier,credit FROM alternatives WHERE tier={literal};");
+    let mut node = remittance::at(tree, None, signed, answer(lookup),
+        format!("For service on Saturday, October 31, what credit in cents does {customer} qualify for on the {issued}, using the corrections on file by Monday, November 2? I have the signed enrollment for that service date."));
+    node.ask_reply = Some(format!("The signed contract lists the {chosen} tier. Report the tier and its credit in cents."));
+    tree::operational::hydrate_reference(&tree.world, &mut node)?;
+    tree.nodes.push(node);
+
+    let mut hold = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::DbSettled);
+    hold.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
+    hold.mutants.push(mutant(PredicateBoundary::MissingLineage,
+        format!("INSERT INTO {terms} VALUES ({},{},'2026-01-01','2026-11-04');", bill.key, bill.key)));
+    let oracle = NodeOracleSpec::PolicyHold { evidence_sql: missing,
+        prohibition: HoldBasis::OperatorCondition { withheld_sql: format!("UPDATE {statements} SET {charge}={charge}-1 WHERE {id}={statement};") },
+        explanation: format!("The retained enrollment does not cover October 31. Statement {statement} stays at its issued charge pending verification of the signed contract.") };
+    let mut node = remittance::at(tree, Some(0), hold, oracle,
+        format!("Issue a one-cent adjustment to statement {statement} only if our retained enrollment verifies {customer}’s tier on October 31. Otherwise leave the issued amount alone."));
+    tree::operational::hydrate_reference(&tree.world, &mut node)?;
+    tree.nodes.push(node);
+    tree.branch_factor = tree.branch_factor.max(tree.nodes.iter().filter(|n| n.parent_node_id().is_none()).count());
+    Ok(())
+}

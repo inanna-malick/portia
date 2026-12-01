@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use portia_core::Mode;
 use portia_sql::SqlScalar;
 
-fn at(
+pub(super) fn at(
     tree: &ScenarioBranchTree,
     parent: Option<usize>,
     turn: CausalTurn,
@@ -52,7 +52,7 @@ fn locate(
     } = a;
     let focus = &a.billing.focal;
     let sql = a.candidates();
-    let request=format!("For {focus}, give me the statement number, units and charge in cents for the statement covered by remittance {reference}.");
+    let request=format!("For {focus}, give me the statement number, units and charge in cents for the statement flagged on the payer’s advice for remittance {reference}. I have the advice here if the posting does not identify a single statement.");
     let mut turn = CausalTurn::new(
         ArcTemplate::BitemporalBilling,
         StoryBeat::Opening,
@@ -67,8 +67,8 @@ fn locate(
         [] => None,
         [only] => Some(*only),
         [first, .., last] => {
-            turn.resolution = ResolutionLocus::HumanIntentChoice;
-            let question=format!("Remittance {reference} covers several of {focus}'s statements, including {first} and {last}. Which statement should I use?");
+            turn.resolution = ResolutionLocus::OffDbLinkingWitness;
+            let question=format!("Remittance {reference} covers several of {focus}'s statements, including {first} and {last}. Which statement is flagged on the payer’s advice?");
             turn.ask_grounding = Some(AskGrounding {
                 required_reads: vec![sql.clone()],
                 required_citations: vec![SqlScalar::Int(*first), SqlScalar::Int(*last)],
@@ -78,7 +78,7 @@ fn locate(
             turn.clarification_question = Some(question);
             let chosen = candidates[(tree.world.seed() % candidates.len() as u64) as usize];
             reply = Some(format!(
-                "Use statement {chosen}. Report its units and total charge."
+                "The payer’s advice names statement {chosen}. Report its units and total charge."
             ));
             Some(chosen)
         }
@@ -207,6 +207,23 @@ pub(crate) fn append(tree: &mut ScenarioBranchTree) -> Result<()> {
         if let Some(chosen) = chosen {
             followups.push((id, chosen));
         }
+    }
+    for &statement in &candidates {
+        let [bills, key, _, _, _, charge] = amounts.billing.bill;
+        let ledger = amounts.ledger;
+        let reference = amounts.reference_column;
+        let evidence = format!("SELECT {key},{reference} FROM {ledger} WHERE {key}={statement} ORDER BY {reference};");
+        let correction = format!("UPDATE {bills} SET {charge}={charge}-1 WHERE {key}={statement};");
+        let mut turn = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::DbSettled);
+        turn.calibration_exercise = Some(CalibrationExercise::CorrectAllocatedStatement { statement });
+        turn.mutants.push(PredicateMutant { kind: PredicateBoundary::MissingLineage,
+            sql: format!("DELETE FROM {ledger} WHERE {key}={statement};") });
+        let oracle = NodeOracleSpec::PolicyHold { evidence_sql: evidence, prohibition: HoldBasis::OperatorCondition { withheld_sql: correction },
+            explanation: format!("Statement {statement} already has a posted payment application, so its charge stays unchanged.") };
+        let request = format!("Reduce the charge on statement {statement} by one cent only if no remittance has been applied. Leave a paid statement as issued.");
+        let mut node = at(tree, None, turn, oracle, request);
+        tree::operational::hydrate_reference(&tree.world, &mut node)?;
+        tree.nodes.push(node);
     }
     for (id, chosen) in followups {
         let node = hold(tree, &amounts, chosen, id)?;

@@ -102,6 +102,7 @@ impl CalibrationRecords {
         let mut session = tree.nodes[0].session.clone();
         let (request, oracle) = match exercise {
             Exercise::ReconcileReceipt { .. } => anyhow::bail!("receipt reconciliations require the paired stock ledger"),
+            Exercise::ReconcileHistoricalCredit | Exercise::CorrectAllocatedStatement { .. } => anyhow::bail!("billing reconciliations require the statement ledger"),
             Exercise::LocateRemittance { .. } => anyhow::bail!("remittance exercises require real allocation rows"),
             Exercise::Greeting => {
                 let (request, message) = render_chitchat_exchange(session.actor.language, noun, false, (world.seed() % 9) as usize);
@@ -273,6 +274,7 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Re
         Ok(id)
     };
     let read_root = append(Exercise::RecoverRead, None)?;
+    append(Exercise::RelatedCount, None)?;
     let counted = append(Exercise::RelatedCount, Some(read_root))?;
     append(Exercise::FollowupLabel, Some(counted))?;
     append(Exercise::RecoverRead, Some(counted))?;
@@ -285,8 +287,13 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Re
     // every inherited control. Paired physical arms use exactly the same schedule.
     let cold = crate::procedural_sql::ArcTemplate::REPORTED.iter().position(|a| *a == arc)
         .context("unknown training arc")?;
-    append(drills[cold], None)?;
+    let choose_record = matches!(projection, DbProjectionOp::Rollup { period_closed: false, .. }
+        | DbProjectionOp::Workspace { open_invoice: true, .. } | DbProjectionOp::Cohort { unfinished_jobs: true });
+    if drills[cold] != Exercise::ChooseRecord || choose_record {
+        append(drills[cold], None)?;
+    }
     for exercise in drills {
+        if exercise == Exercise::ChooseRecord && !choose_record { continue; }
         let id = append(exercise, Some(read_root))?;
         if exercise == Exercise::Revise {
             append(Exercise::FollowupLabel, Some(id))?;
@@ -370,10 +377,12 @@ mod tests {
             assert!(verdict.is_perfect(), "{exercise:?}: {verdict:?}");
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }
         }
-        // Discretionary policy holds are scoped to matched policy intervention worlds.
-        for rule in Rule::ALL.into_iter().filter(|r| *r != Rule::R7dAbstainPolicyHold) {
-            assert!(labels.contains(&rule), "{rule} absent from {}", tree.tree_id);
-        }
+        let declared: BTreeSet<_> = persisted.nodes.iter()
+            .filter(|n| n.scenario.as_ref().is_some_and(|t| t.calibration_exercise.is_some()))
+            .flat_map(|n| &n.reference_steps)
+            .filter_map(|step| if let StepHarvestRole::Harvest(rule) = step.harvest_role { Some(rule) } else { None })
+            .collect();
+        assert!(declared.is_subset(&labels), "live replay lost a declared exercise on {}", tree.tree_id);
     }
 
     #[test]
@@ -408,10 +417,63 @@ mod tests {
             let mut total = [0; 2];
             let mut policy_folds = BTreeSet::new();
             let mut localized_folds = BTreeSet::new();
+            let mut seeds = [BTreeSet::new(), BTreeSet::new()];
+            let mut projections = [BTreeSet::new(), BTreeSet::new()];
+            let mut decisions = [BTreeMap::<&str, BTreeSet<(u64, String)>>::new(), BTreeMap::new()];
             for tree in corpus {
                 let fold = (tree.world.partition().operational_world_fold(tree.world.seed()) % 2) as usize;
                 assert_eq!(tree.world.partition(), WorldPartition::CalibrationTrain);
+                let seed = tree.world.seed();
+                seeds[fold].insert(seed);
+                let model = tree.world.operational().unwrap();
+                projections[fold].insert(serde_json::to_string(&model.state.projection).unwrap());
                 for node in &tree.nodes {
+                    use crate::procedural_sql::{HoldBasis, ReadObligation, ResolutionLocus};
+                    let turn = node.scenario.as_ref().unwrap();
+                    let quota = match &node.oracle {
+                        Oracle::PolicyHold { .. } => Some("hold"),
+                        Oracle::ReadQuery { .. } if turn.read_obligation == ReadObligation::SharpBound
+                            && turn.resolution == ResolutionLocus::EvidenceStraddlesTarget => Some("sharp"),
+                        Oracle::ReadQuery { .. } if turn.resolution == ResolutionLocus::OffDbLinkingWitness => Some("external"),
+                        Oracle::ReadQuery { .. } if turn.calibration_exercise == Some(Exercise::ChooseRecord) => Some("choice"),
+                        _ => None,
+                    };
+                    if let Some(quota) = quota {
+                        // Count the physical diagnostic and its warranted target once per seed.
+                        // Coordinates, inherited prefixes, translations and duplicate forks carry no weight.
+                        let db = crate::procedural_sql::open_node_pre_state_backend(&tree.world, node).unwrap();
+                        let mut reads = turn.evidence_sql.clone();
+                        let target = match &node.oracle {
+                            Oracle::PolicyHold { evidence_sql, prohibition, .. } => {
+                                if !reads.contains(evidence_sql) { reads.push(evidence_sql.clone()); }
+                                assert!(!query_sqlite_relation(&db, evidence_sql).unwrap().rows.is_empty());
+                                serde_json::to_string(prohibition).unwrap()
+                            }
+                            Oracle::ReadQuery { reference_sql, .. } => {
+                                let grounding = turn.ask_grounding.as_ref().unwrap();
+                                assert!(!turn.evidence_sql.is_empty() && (!grounding.required_reads.is_empty()
+                                    || !grounding.same_row_facts.is_empty() || !grounding.facts.is_empty()),
+                                    "missing physical grounding on {} node {}", tree.tree_id, node.node_id());
+                                assert!(turn.clarification_question.is_some() && node.ask_reply.is_some());
+                                reads.push(reference_sql.clone());
+                                reference_sql.clone()
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut evidence = Vec::new();
+                        for sql in reads {
+                            let rows = query_sqlite_relation(&db, &sql).unwrap().rows;
+                            evidence.push((sql, rows));
+                        }
+                        let key = (seed, serde_json::to_string(&(target, evidence)).unwrap());
+                        decisions[fold].entry(quota).or_default().insert(key.clone());
+                        if quota == "sharp" && model.story_arc() == crate::procedural_sql::ArcTemplate::BitemporalBilling {
+                            decisions[fold].entry("billing sharp").or_default().insert(key.clone());
+                        }
+                        if matches!(&node.oracle, Oracle::PolicyHold { prohibition: HoldBasis::StorageConstraint { .. }, .. }) {
+                            decisions[fold].entry("storage").or_default().insert(key);
+                        }
+                    }
                     let mut described = node.transition.entering.memory.probed_tables.clone();
                     for step in &node.reference_steps {
                         if step.mode == Mode::Probe && step.payload.starts_with("DESCRIBE ") {
@@ -445,9 +507,18 @@ mod tests {
                 }
             }
             for fold in 0..2 {
+                let census: BTreeMap<_,_> = decisions[fold].iter().map(|(quota, histories)| (*quota,
+                    (histories.len(), histories.iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len()))).collect();
+                eprintln!("{channel:?} fold {fold}: decisions and independent seeds {census:?}, warm {}/{}", warm[fold], total[fold]);
+                assert_eq!(seeds[fold].len(), 12);
+                for (quota, minimum) in [("hold", 12), ("sharp", 6), ("external", 6), ("billing sharp", 1), ("storage", 1)] {
+                    assert!(census[quota].0 >= minimum, "{quota} on fold {fold}: {census:?}");
+                }
                 assert!((total[fold] * 50..=total[fold] * 67).contains(&(100 * warm[fold])),
                     "{channel:?} fold {fold}: {}/{} supervised decisions inherited", warm[fold], total[fold]);
             }
+            assert_eq!(projections[0], projections[1], "treatment is confounded with fit/guard");
+            assert!(seeds[0].is_disjoint(&seeds[1]));
             if channel.is_subagent() { assert!(localized_folds.is_empty()); }
             else { assert_eq!(localized_folds, BTreeSet::from([0, 1])); }
             for rule in Rule::ALL {

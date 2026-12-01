@@ -292,6 +292,8 @@ pub enum CalibrationExercise {
     RecoverWrite,
     MissingRecord { target_key: i64 },
     LocateRemittance { reference: i64 },
+    CorrectAllocatedStatement { statement: i64 },
+    ReconcileHistoricalCredit,
     ReconcileReceipt { receipt: u32 },
     RestrictedParent { target_key: i64 },
     Veto,
