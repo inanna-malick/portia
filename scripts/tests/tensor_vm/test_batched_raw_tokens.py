@@ -33,7 +33,7 @@ from qwen_worker.siblings import (  # noqa: E402
     _prepare_tensor_vm_for_decode,
 )
 from tests.tensor_vm.test_tensor_vm_parity import (  # noqa: E402
-    _CompactV64Tokenizer,
+    _ProjectedVmTokenizer,
     _build_compact_v64_bundle,
     _build_synthetic_qwen3_engine,
     _plant_bigram_transitions,
@@ -46,7 +46,7 @@ from worker_common.tensor_vm import TorchTensorVm  # noqa: E402
 def _project_ifeval_universal_to_v64(
     src_ifeval_qwen_dir: Path,
     out_dir: Path,
-) -> _CompactV64Tokenizer:
+) -> _ProjectedVmTokenizer:
     """Project `146`-token `ifeval_universal_direct__qwen_1digit` down to `V_vm = 64`."""
     full_pieces = _qwen_1digit_vocab_pieces()
     assert len(full_pieces) == 146
@@ -133,7 +133,7 @@ def _project_ifeval_universal_to_v64(
         json.dumps(manifest, indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    return _CompactV64Tokenizer([full_pieces[oid] for oid in keep_sorted])
+    return _ProjectedVmTokenizer(full_pieces, keep_sorted)
 
 
 class TestBatchedRawTokens(unittest.TestCase):
@@ -264,7 +264,7 @@ class TestBatchedRawTokens(unittest.TestCase):
         return batch_resp
 
     def test_1_ragged_2_7_4_9_mixed_arith_idle_eos_parity_fp32_and_bf16(self) -> None:
-        """Batched `B = 4` ragged `[2, 7, 4, 9]` (`V_vm = 64, V_logits = 80`) matches `4 x B = 1`
+        """Batched `B = 4` ragged `[2, 7, 4, 9]` (`V_vm = 64, V_codec = 76, V_logits = 80`) matches `4 x B = 1`
         token-for-token across `[idle (tail 75), 23*7=161, 9+8=17, early EOS]` in `fp32` and `bf16`."""
         assert self._arith_export_dir is not None
         src_arith = self._arith_export_dir / "arith_exact__qwen_1digit"
@@ -272,19 +272,20 @@ class TestBatchedRawTokens(unittest.TestCase):
             td = Path(tmp)
             arith_bdir = td / "v64_arith"
             tok = _build_compact_v64_bundle(src_arith, arith_bdir)
-            self.assertEqual(len(tok), 64)
+            self.assertEqual(len(tok), 76)
+            self.assertEqual(tok.encode(tok.decode([75])), [75])
 
             for dtype in (torch.float32, torch.bfloat16):
                 eng = _build_synthetic_qwen3_engine(tok, vocab_logits=80, d_model=64, dtype=dtype)
                 # Transitions differentiated by prompt final token:
-                # - Lane 0 (`len=2`, ends `"?"`): idle -> emits unmapped `75` (`>= V_vm=64`) -> `" quantum"` -> EOS
+                # - Lane 0 (`len=2`, ends `"?"`): idle -> suppress padded row 79 and emit valid non-VM codec token 75 -> `" quantum"` -> EOS
                 # - Lane 1 (`len=7`, ends `"\n"`): emits `"23 * 7 ="` -> ALU drains `" 161"` -> EOS
                 # - Lane 2 (`len=4`, ends `":"`): emits `"9 +4 ="` -> ALU drains `" 13"` -> continues identically to B=1
                 # - Lane 3 (`len=9`, ends `"!"`): immediate `<|im_end|>` on step 0
                 _plant_bigram_transitions(
                     eng.model,
                     [
-                        (tok.tid("?"), [(75, 22.0)]),
+                        (tok.tid("?"), [(79, 30.0), (76, 28.0), (75, 22.0)]),
                         (75, [(tok.tid(" quantum"), 22.0)]),
                         (tok.tid(" quantum"), [(tok.eos_token_id, 22.0)]),
                         (tok.tid("\n"), [(tok.tid("2"), 22.0)]),
@@ -323,7 +324,7 @@ class TestBatchedRawTokens(unittest.TestCase):
                     temperature=0.0,
                 )
                 items = batch_out["items"]
-                # Lane 0: completely idle, emitted unmapped tail token 75 + " quantum"
+                # Lane 0: completely idle, emitted valid non-VM codec token 75 + " quantum"
                 self.assertEqual(items[0]["emitted_token_ids"], [75, tok.tid(" quantum")])
                 self.assertFalse(items[0]["tensor_vm_any_active"])
                 # Lane 1: 23 * 7 = 161
@@ -353,7 +354,7 @@ class TestBatchedRawTokens(unittest.TestCase):
 
     def test_2_ifeval_prompt_latches_ragged_3_9_5_and_2_7_4_9_parity(self) -> None:
         """Verify ragged `step_prompt_tokens=True` (`[len=3, len=9, len=5]` state identity +
-        `B = 4` mixed `[idle, ban_commas, prompt-latched min_words, early EOS]` on `V_vm=64, V_logits=80`)."""
+        `B = 4` mixed `[idle, ban_commas, prompt-latched min_words, early EOS]` on `V_vm=64, V_codec=76, V_logits=80`)."""
         assert self._ifeval_export_dir is not None
         assert self._arith_export_dir is not None
         src_ifeval = self._ifeval_export_dir / "ifeval_universal_direct__qwen_1digit"
@@ -363,7 +364,8 @@ class TestBatchedRawTokens(unittest.TestCase):
             td = Path(tmp)
             ifeval_v64_dir = td / "v64_ifeval_universal"
             tok = _project_ifeval_universal_to_v64(src_ifeval, ifeval_v64_dir)
-            self.assertEqual(len(tok), 64)
+            self.assertEqual(len(tok), 76)
+            self.assertEqual(tok.encode(tok.decode([75])), [75])
 
             # Part A: Exact 29-tensor state parity across ragged `[len=3, len=9, len=5]` prompts
             # (including unframed prompts where `in_assistant == 0` triggers `begin_assistant_turn`!):
@@ -406,8 +408,8 @@ class TestBatchedRawTokens(unittest.TestCase):
             _plant_bigram_transitions(
                 eng_if.model,
                 [
-                    # Lane 0 (`"hi"` ends `'i'`): idle -> emits unmapped tail `75` (`+60`) -> EOS!
-                    (tok.tid("i"), [(75, 60.0)]),
+                    # Lane 0 (`"hi"` ends `'i'`): idle -> drops padded row 79 (+70) and emits non-VM codec row 75 (+60) -> EOS!
+                    (tok.tid("i"), [(79, 70.0), (76, 65.0), (75, 60.0)]),
                     (75, [(tok.eos_token_id, 40.0)]),
                     # Lane 1 (`"...no commas"` ends `'s'`) & Lane 3 (ChatML ends `'\n'`):
                     # decoy tail `75` (+60) > `,` (+50) > `<|im_end|>` (+40) > words (+20):
@@ -428,7 +430,7 @@ class TestBatchedRawTokens(unittest.TestCase):
                 tensor_vm_bundle_dir=str(ifeval_v64_dir),
             )
             if_items = if_batch["items"]
-            # Lane 0 (`"hi"`): silent prompt -> VM completely idle -> emitted unmapped `75` untouched!
+            # Lane 0 (`"hi"`): the idle VM passes codec row 75 through and sampler excludes padded rows 76–79.
             self.assertEqual(if_items[0]["emitted_token_ids"], [75])
             self.assertFalse(if_items[0]["tensor_vm_any_active"])
             # Lane 1 (`"at least 3 words no commas"`): blocked `75`, `,`, and early EOS until 3 words `" Step Item Total"`!
