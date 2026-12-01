@@ -211,6 +211,23 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert_eq!(driver.session_writes_committed(), 0);
 }
 
+fn external_ddl_reopens_server_discovery(admin: &SqlxMultiDbBackend, target: DbTarget) {
+    admin.execute_raw_setup("CREATE TABLE drift_test(id INTEGER PRIMARY KEY)").unwrap();
+    admin.execute_raw_setup("INSERT INTO drift_test VALUES(1)").unwrap();
+    let mut driver = LiveSqlSessionDriver::open_target_with_policy(target, SessionWritePolicy::YoloWrites).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE drift_test;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT id FROM drift_test;", |_| unreachable!()).ok);
+    admin.execute_raw_setup("ALTER TABLE drift_test ADD COLUMN sealed_amount INTEGER DEFAULT 17").unwrap();
+    let write = "UPDATE drift_test SET sealed_amount = 23 WHERE id = 1;";
+    assert!(!driver.execute_turn(Mode::Read, "SELECT * FROM drift_test;", |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Write, write, |_| unreachable!()).ok);
+    let probe = driver.execute_turn(Mode::Probe, "DESCRIBE drift_test;", |_| unreachable!());
+    assert!(probe.probe_wire_sql().unwrap().contains("sealed_amount"));
+    assert!(driver.execute_turn(Mode::Write, write, |_| unreachable!()).write_committed());
+    assert_eq!(driver.execute_turn(Mode::Read, "SELECT sealed_amount FROM drift_test;", |_| unreachable!()).rows,
+        vec![vec![serde_json::json!(23)]]);
+}
+
 #[test]
 fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server() {
     let (_container, root_url, host_port) =
@@ -267,6 +284,7 @@ fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server(
         }
     };
 
+    external_ddl_reopens_server_discovery(&admin, DbTarget::MySqlUrl(root_url));
     for ddl in [
         "CREATE TABLE orders (id INT PRIMARY KEY, note VARCHAR(64) NOT NULL) ENGINE=InnoDB",
         "CREATE TABLE audit_log (order_id INT NOT NULL) ENGINE=InnoDB",
@@ -360,6 +378,7 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
         }
     };
 
+    external_ddl_reopens_server_discovery(&pg, DbTarget::PostgresUrl(pg_url));
     pg.execute_raw_setup(
         "CREATE TABLE count_probe (id INT) WITH (autovacuum_enabled = false);
          CREATE TABLE orders (order_id INT PRIMARY KEY, item TEXT NOT NULL);

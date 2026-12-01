@@ -144,7 +144,9 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn probed_table_names(&self) -> BTreeSet<TableName> {
-        self.disclosed_schemas.keys().cloned().collect()
+        self.inspect_epistemic_schema_state().map(|(_, current)| {
+            current.into_iter().map(|table| self.dialect_table_name(table.table_name)).collect()
+        }).unwrap_or_default()
     }
 
     #[must_use]
@@ -163,14 +165,32 @@ impl LiveSqlSessionDriver {
         Ok(())
     }
 
+    /// Recheck the disclosure after an operator interaction or a streamed read. Only a
+    /// real SQLite schema cookie establishes an unchanged catalog without fresh discovery.
+    pub(super) fn revalidate_probed_relations<'a>(
+        &self,
+        schema_version: SqliteEpochProbe,
+        relations: impl IntoIterator<Item = &'a crate::QualifiedTableRef>,
+    ) -> Result<()> {
+        if matches!(schema_version, SqliteEpochProbe::Valid(_))
+            && self.backend.sqlite_schema_version() == schema_version
+        {
+            return Ok(());
+        }
+        let (_, probed) = self.inspect_epistemic_schema_state()?;
+        self.validate_probed_relations(&probed, relations)
+    }
+
     pub(super) fn validate_probed_relations<'a>(
         &self,
+        probed: &[TableSchema],
         relations: impl IntoIterator<Item = &'a crate::QualifiedTableRef>,
     ) -> Result<()> {
         let mut active_schema = None;
         for relation in relations {
             let name = self.dialect_table_name(&relation.table);
-            anyhow::ensure!(self.disclosed_schemas.contains_key(&name), "Relation is outside the probed catalog");
+            anyhow::ensure!(probed.iter().any(|s| self.dialect_table_name(&s.table_name) == name),
+                "Relation is outside the probed catalog");
             if let Some(schema) = &relation.schema {
                 if active_schema.is_none() {
                     active_schema = Some(self.backend.active_schema_name()?);
@@ -193,8 +213,8 @@ impl LiveSqlSessionDriver {
         let probed_schemas: Vec<TableSchema> = all_schemas
             .into_iter()
             .filter(|s| {
-                self.disclosed_schemas
-                    .contains_key(&self.dialect_table_name(s.table_name.as_str()))
+                // A changed shape must return to DESCRIBE before SELECT * can expose new columns.
+                self.disclosed_schemas.get(&self.dialect_table_name(&s.table_name)) == Some(s)
             })
             .collect();
         Ok((all_table_names, probed_schemas))
@@ -407,8 +427,10 @@ impl LiveSqlSessionDriver {
         let data = self.backend.sqlite_data_version();
         let active_ver = self.observed_version(data);
         let schema_ver = self.backend.sqlite_schema_version();
-        let cacheable =
-            data != SqliteEpochProbe::ProbeError && schema_ver != SqliteEpochProbe::ProbeError;
+        // A server connection has no SQLite schema cookie. Its catalog may change between
+        // any two actions in the same task, independently of the local write ledger.
+        let cacheable = matches!((data, schema_ver),
+            (SqliteEpochProbe::Valid(_), SqliteEpochProbe::Valid(_)));
         if let Ok(guard) = self.catalog_metadata_cache.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cacheable

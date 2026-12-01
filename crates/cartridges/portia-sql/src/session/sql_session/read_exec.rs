@@ -66,11 +66,16 @@ impl LiveSqlSessionDriver {
         let cancellation = self.operation_cancellation();
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
-        if let Err(error) = self.validate_read_sql(sql) {
-            return self.reject_read(event_id, error, &cancellation);
-        }
+        let schema_version = self.backend.sqlite_schema_version();
+        let relations = match self.validate_read_sql(sql) {
+            Ok(relations) => relations,
+            Err(error) => return self.reject_read(event_id, error, &cancellation),
+        };
         let budget: SqlQueryBudget = self.execution_budget.into();
         let result = self.backend.query_readonly(sql, budget, Some(&cancellation));
+        if let Err(err) = self.revalidate_probed_relations(schema_version, &relations) {
+            return self.reject_read(event_id, format!("GrammarTrieValidationError: {err}"), &cancellation);
+        }
         self.finish_read(event_id, sql, result, &cancellation)
     }
 
@@ -82,7 +87,7 @@ impl LiveSqlSessionDriver {
         self.fail_obs(event_id, Mode::Read, error, None)
     }
 
-    fn validate_read_sql(&self, sql: &str) -> Result<(), String> {
+    fn validate_read_sql(&self, sql: &str) -> Result<BTreeSet<crate::QualifiedTableRef>, String> {
         if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
             return Err("Mode::Read is sealed by operator veto".into());
         }
@@ -92,7 +97,8 @@ impl LiveSqlSessionDriver {
             return Err("Mode::Read requires at least one probed table schema".into());
         }
         match bind_sql_for_dialect(sql, dialect, Some(&probed)) {
-            Ok(BoundSqlStatement::Read(read)) => self.validate_probed_relations(&read.referenced_qualified_tables)
+            Ok(BoundSqlStatement::Read(read)) => self.validate_probed_relations(&probed, &read.referenced_qualified_tables)
+                .map(|()| read.referenced_qualified_tables)
                 .map_err(|err| format!("GrammarTrieValidationError: {err}")),
             Ok(BoundSqlStatement::Probe(_)) => Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),
             Err(SqlBindError::Probe(probe_err)) => Err(format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})")),

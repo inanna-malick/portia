@@ -301,7 +301,7 @@ impl LiveSqlSessionDriver {
                 for schema in &target_schemas {
                     let probed_tbl = self.dialect_table_name(schema.table_name.clone());
                     self.surfaced_table_names.insert(probed_tbl.clone());
-                    if self.disclosed_schemas.insert(probed_tbl, (*schema).clone()).is_none() {
+                    if self.disclosed_schemas.insert(probed_tbl, (*schema).clone()).as_ref() != Some(*schema) {
                         any_newly_probed = true;
                     }
                 }

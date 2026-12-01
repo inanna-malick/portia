@@ -502,3 +502,72 @@ fn rollback_hints_use_the_last_completed_describe_after_external_ddl() {
     let wire = crate::session::format_observation_wire_chunk(&after).unwrap();
     assert_eq!(wire.matches("</tool_response>").count(), 1);
 }
+
+#[test]
+fn changed_relations_require_a_new_describe_in_grammar_binding_and_execution() {
+    use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let external = SqlxMultiDbBackend::open(DbTarget::SqliteFile(file.path().into())).unwrap();
+    external.execute_raw_setup("CREATE TABLE changing(id INTEGER PRIMARY KEY);
+        CREATE TABLE steady(id INTEGER PRIMARY KEY); INSERT INTO changing VALUES (1);").unwrap();
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        file.path(), portia_core::SessionWritePolicy::YoloWrites,
+    ).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE changing, steady;", |_| unreachable!()).ok);
+    external.execute_raw_setup("ALTER TABLE changing ADD COLUMN sealed_amount INTEGER DEFAULT 17;").unwrap();
+
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    let admitted = |driver: &LiveSqlSessionDriver, mode, sql: &str| {
+        let portia_core::GrammarCartridgeSpec::LarkGrammar(lark) = driver.payload_grammar_spec(mode).unwrap() else {
+            panic!("expected a mounted SQL grammar")
+        };
+        GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark)).unwrap()
+            .verify_string_greedy(&format!("{sql}\n</sql>")).unwrap().is_accepted()
+    };
+    assert!(admitted(&driver, Mode::Probe, "DESCRIBE changing;"));
+    let read = "SELECT sealed_amount FROM changing;";
+    let write = "UPDATE changing SET sealed_amount = 23 WHERE id = 1;";
+    assert!(!admitted(&driver, Mode::Read, read));
+    assert!(!admitted(&driver, Mode::Write, write));
+    for (mode, sql) in [
+        (Mode::Read, "SELECT * FROM changing;"),
+        (Mode::Read, read),
+        (Mode::Write, write),
+        (Mode::Write, "INSERT INTO steady(id) SELECT sealed_amount FROM changing;"),
+    ] {
+        let rejected = driver.execute_turn(mode, sql, |_| unreachable!());
+        assert!(!rejected.ok && rejected.write_commit_receipt.is_none(), "{rejected:?}");
+    }
+    assert!(driver.execute_turn(Mode::Read, "SELECT id FROM steady;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Read, "SELECT * FROM changing;", |_| unreachable!()).ok);
+    let describe = driver.execute_turn(Mode::Probe, "DESCRIBE changing;", |_| unreachable!());
+    assert!(describe.probe_wire_sql().unwrap().contains("sealed_amount"));
+    assert!(admitted(&driver, Mode::Read, read));
+    assert!(admitted(&driver, Mode::Write, write));
+    assert!(driver.execute_turn(Mode::Read, read, |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Write, write, |_| unreachable!()).ok);
+    let verified = driver.execute_turn(Mode::Read, read, |_| unreachable!());
+    assert_eq!(verified.rows, vec![vec![serde_json::json!(23)]]);
+}
+
+#[test]
+fn schema_change_while_waiting_for_approval_requires_redisclosure() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let external = SqlxMultiDbBackend::open(DbTarget::SqliteFile(file.path().into())).unwrap();
+    external.execute_raw_setup("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);").unwrap();
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        file.path(), portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
+    let update = "UPDATE items SET id = 2 WHERE id = 1;";
+    let rejected = driver.execute_turn(Mode::Write, update, |_| {
+        external.execute_raw_setup("ALTER TABLE items ADD COLUMN unpublished INTEGER;")?;
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    assert!(!rejected.ok && rejected.write_commit_receipt.is_none(), "{rejected:?}");
+    assert!(!rejected.error.unwrap().contains("unpublished"));
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
+    let applied = driver.execute_turn(Mode::Write, update, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+    assert!(applied.ok && applied.write_commit_receipt.is_some(), "{applied:?}");
+}

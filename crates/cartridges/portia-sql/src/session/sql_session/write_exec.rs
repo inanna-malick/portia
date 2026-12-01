@@ -45,6 +45,7 @@ impl LiveSqlSessionDriver {
                 "A committed write requires verification via Mode::Read before another mutation".into(), None);
         }
 
+        let schema_version = self.backend.sqlite_schema_version();
         let schemas = match self.inspect_epistemic_schema_state() {
             Ok((_, probed)) => probed,
             Err(e) => {
@@ -83,6 +84,7 @@ impl LiveSqlSessionDriver {
             }
         };
         if let Err(err) = self.validate_probed_relations(
+            &schemas,
             std::iter::once(&bound_write.target).chain(&bound_write.referenced_qualified_tables),
         ) {
             return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
@@ -119,6 +121,12 @@ impl LiveSqlSessionDriver {
                 match raw_reply {
                     SessionInterruptReply::ApproveWrite => {
                         self.sync_external_mutations();
+                        if let Err(err) = self.revalidate_probed_relations(
+                            schema_version,
+                            std::iter::once(&target_ref).chain(&bound_write.referenced_qualified_tables),
+                        ) {
+                            return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
+                        }
                     }
                     SessionInterruptReply::VetoWrite => {
                         self.task.record_operator_veto();
@@ -279,9 +287,11 @@ impl LiveSqlSessionDriver {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
                     GuardedWriteError::Database(sqlx::Error::Database(error)) => {
+                        let disclosed = schemas.into_iter().map(|schema|
+                            (self.dialect_table_name(&schema.table_name), schema)).collect();
                         crate::session::observation::format_constraint_rollback(
                             error.as_ref(), dialect, &target_tbl_name,
-                            sql_write_op, &self.disclosed_schemas,
+                            sql_write_op, &disclosed,
                         ).unwrap_or_else(|| format!("SQL write error (rolled back): {e}"))
                     }
                     GuardedWriteError::ReadOnlyBackend => {
