@@ -41,6 +41,57 @@ impl Default for RmsNormEpsilon {
         Self(1e-6)
     } // Qwen3_5TextConfig default
 }
+
+/// Physical grouped-query attention has one integral, nonempty group per KV head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "HeadCounts")]
+pub struct GroupedQueryHeads {
+    query: NonZeroUsize,
+    key_value: NonZeroUsize,
+}
+
+#[derive(Deserialize)]
+struct HeadCounts {
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GroupedQueryHeadError {
+    #[error("GQA routing needs measured query and KV head counts")]
+    Missing,
+    #[error("query and KV head counts must both be nonzero")]
+    ZeroCount,
+    #[error("query heads must form integer groups over the KV heads")]
+    NonIntegral,
+}
+
+impl GroupedQueryHeads {
+    pub fn try_new(query: usize, key_value: usize) -> std::result::Result<Self, GroupedQueryHeadError> {
+        let query = NonZeroUsize::new(query).ok_or(GroupedQueryHeadError::ZeroCount)?;
+        let key_value = NonZeroUsize::new(key_value).ok_or(GroupedQueryHeadError::ZeroCount)?;
+        if !query.get().is_multiple_of(key_value.get()) {
+            return Err(GroupedQueryHeadError::NonIntegral);
+        }
+        Ok(Self { query, key_value })
+    }
+
+    pub fn query_count(self) -> usize {
+        self.query.get()
+    }
+
+    pub fn queries_per_kv(self) -> usize {
+        self.query.get() / self.key_value.get()
+    }
+}
+
+impl TryFrom<HeadCounts> for GroupedQueryHeads {
+    type Error = GroupedQueryHeadError;
+
+    fn try_from(counts: HeadCounts) -> std::result::Result<Self, Self::Error> {
+        Self::try_new(counts.num_attention_heads, counts.num_key_value_heads)
+    }
+}
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Geometry {
     #[serde(default)]
@@ -54,8 +105,8 @@ struct Geometry {
     pub linear_value_head_dim: NonZeroUsize,
     #[serde(default = "four")]
     pub linear_conv_kernel_dim: NonZeroUsize,
-    pub num_attention_heads: NonZeroUsize,
-    pub num_key_value_heads: NonZeroUsize,
+    #[serde(flatten)]
+    heads: GroupedQueryHeads,
     pub head_dim: NonZeroUsize,
     #[serde(default)]
     pub attention_bias: bool,
@@ -97,10 +148,6 @@ impl Qwen35GeometryWitness {
             return Err(invalid("layer_types length must match num_hidden_layers"));
         }
         if !g
-            .num_attention_heads
-            .get()
-            .is_multiple_of(g.num_key_value_heads.get())
-            || !g
                 .linear_num_value_heads
                 .get()
                 .is_multiple_of(g.linear_num_key_heads.get())
@@ -119,8 +166,8 @@ impl Qwen35GeometryWitness {
             ("intermediate_size", g.intermediate_size),
             ("linear_num_key_heads", g.linear_num_key_heads),
             ("linear_num_value_heads", g.linear_num_value_heads),
-            ("num_key_value_heads", g.num_key_value_heads),
-            ("num_attention_heads", g.num_attention_heads),
+            ("num_key_value_heads", g.heads.key_value),
+            ("num_attention_heads", g.heads.query),
         ] {
             if config
                 .get(key)
@@ -192,12 +239,16 @@ impl Qwen35GeometryWitness {
         self.0.linear_conv_kernel_dim.get()
     }
 
+    pub fn grouped_query_heads(&self) -> GroupedQueryHeads {
+        self.0.heads
+    }
+
     pub fn num_attention_heads(&self) -> usize {
-        self.0.num_attention_heads.get()
+        self.0.heads.query_count()
     }
 
     pub fn num_key_value_heads(&self) -> usize {
-        self.0.num_key_value_heads.get()
+        self.0.heads.key_value.get()
     }
 
     pub fn head_dim(&self) -> usize {

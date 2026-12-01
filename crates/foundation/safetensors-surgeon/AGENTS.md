@@ -31,7 +31,7 @@
 ## Internal Module Map (`<= 8` `.rs` Files per Directory)
 
 - `src/plan.rs` — Lowers 2D `MlpWidenPlan` and `NativeMlpSlotReplacePlan` into a validated `CheckpointPatchPlan`.
-- `src/plan/hybrid/mod.rs` lowers DeltaNet, GQA, and SwiGLU together. `layout.rs` validates the text geometry, source headers, and mirrored head counts before publication.
+- `src/plan/hybrid/mod.rs` lowers DeltaNet, GQA, and SwiGLU together. `layout.rs` validates the text geometry, source headers, and mirrored head counts before publication. Its `GroupedQueryHeads` witness binds nonzero query and KV counts with an integral group ratio for checkpoint widening and recipe allocation.
 - `src/projection.rs` — Two-pass DGKS right-orthogonal input subspace projection (`project_dense_delta_right_orthogonal_f64`), low-rank right-factor pre-projection, and bounded-memory `compute_post_quant_input_subspace_leak_frob`.
 - `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, zero-widening alcove surgery, Modula hypersphere projection, and tokenizer surgery (`6 <= 8` `.rs` files):
   - `src/inkling/coords.rs` — Standalone validated `LayerIndex`, `ExpertIndex` (`< 255`), and `ExoPatchableTokenId` (`< 200_058` and `!= 200_054`).

@@ -4,6 +4,7 @@ use portia_compiler::ir::bus::EpistemicBus;
 use portia_compiler::ir::gqa::{GqaWindow, NonEmptyHeads, PointerActuation};
 use portia_compiler::ir::organ::{DeltaNetActuation, DeltaNetWindow};
 use portia_core::PrefillSegmentKind;
+use portia_arch::qwen_config::{GroupedQueryHeads, GroupedQueryHeadError};
 use std::num::NonZeroU64;
 
 mod stance;
@@ -21,10 +22,16 @@ fn fold_parallel(parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
 }
 
 /// Head and residual dimensions read from the same physical checkpoint as the tokenizer.
-#[derive(Clone,Copy,Debug)]
-pub struct SqlRecipeHardware { pub d_model:usize, pub query_heads:Option<usize>, pub key_value_heads:Option<usize> }
+#[derive(Clone, Copy, Debug)]
+pub struct SqlRecipeHardware {
+    pub d_model: usize,
+    pub gqa: Result<GroupedQueryHeads, GroupedQueryHeadError>,
+}
+
 impl From<&portia_arch::qwen_config::QwenCheckpointConfig> for SqlRecipeHardware {
-    fn from(config:&portia_arch::qwen_config::QwenCheckpointConfig)->Self {Self{d_model:config.d_model,query_heads:config.num_attention_heads,key_value_heads:config.num_key_value_heads}}
+    fn from(config: &portia_arch::qwen_config::QwenCheckpointConfig) -> Self {
+        Self { d_model: config.d_model, gqa: config.grouped_query_heads() }
+    }
 }
 /// Elaborate and statically verify (`circuit.capture_plan()`) the composed
 /// `SharedEpistemicCore + ScaleTierOverlay` [`Circuit`] and its [`LoweredSqlCircuitPlan`].
@@ -74,11 +81,11 @@ pub fn elaborate_sql_scale_circuit_plan(
     let width_scale = ((d_model.max(1024) as f64) / 1024.0).sqrt();
 
     let ribbon_bridge = shared_ribbon_bridge_plan();
-    let heads=if gated_gqa {
-        let (Some(q),Some(kv))=(hardware.query_heads,hardware.key_value_heads) else {return Err(invalid("GQA routing needs measured query and KV head counts".into()))};
-        if kv==0 || q==0 || !q.is_multiple_of(kv){return Err(invalid("inconsistent measured GQA and KV heads".into()));}
-        Some(q)
-    }else{None};
+    let heads = if gated_gqa {
+        Some(hardware.gqa.map_err(|error| invalid(error.to_string()))?.query_count())
+    } else {
+        None
+    };
     let gqa_habit_unblend=heads.map(|q|{let mut plan=shared_gqa_habit_unblend_plan(scale_tier);plan.max_habit_heads=plan.max_habit_heads.min(q);plan});
     let deltanet_observation = relay_layers
         .next_deltanet

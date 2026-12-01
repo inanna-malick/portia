@@ -4,6 +4,7 @@ use crate::error::V2CompilerError;
 use portia_core::{LayerAttentionKind, QueryLayout, RmsNormWeightConvention};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use safetensors_surgeon::{GroupedQueryHeadError, GroupedQueryHeads};
 use std::path::Path;
 
 /// Natural BPE vocabulary length of Qwen3.5 (`248,077` out of `248,320` padded `vocab_size`).
@@ -403,6 +404,13 @@ impl Qwen35CheckpointConfig {
         self.model_type
             .as_deref()
             .is_some_and(is_qwen3_dense_model_type)
+    }
+
+    /// Resolve sparse checkpoint metadata only for a placement that requires grouped attention.
+    pub fn grouped_query_heads(&self) -> Result<GroupedQueryHeads, GroupedQueryHeadError> {
+        let (query, kv) = self.num_attention_heads.zip(self.num_key_value_heads)
+            .ok_or(GroupedQueryHeadError::Missing)?;
+        GroupedQueryHeads::try_new(query, kv)
     }
 
     /// Expected `self_attn.q_proj.weight` row count when `num_attention_heads` is declared.
