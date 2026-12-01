@@ -7,44 +7,42 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-/// A cartridge bank key, already resolved to its [`MountPolicy`] and [`PenOwner`].
+/// A cartridge bank key resolved to its [`MountPolicy`], which determines its pen owner.
 ///
 /// `Serialize`s as the bare wire key, so JSON keeps `{"bank_name": "OrientTrunk"}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MountTarget {
-    policy: MountPolicy,
-    pen_owner: PenOwner,
-}
+pub struct MountTarget(MountPolicy);
 
 impl MountTarget {
     /// Parse a raw `bank_name` at the boundary; an unknown key is a typed error, not a later `bail!`.
     pub fn parse(bank_name: &str) -> anyhow::Result<Self> {
-        let (_, policy, pen_owner) = parse_mount_policy_and_pen(bank_name)?;
-        Ok(Self { policy, pen_owner })
+        let (_, policy, _) = parse_mount_policy_and_pen(bank_name)?;
+        Ok(Self::resolved(policy))
     }
 
     /// Build from an already-resolved policy (derived obligations, tests).
     #[must_use]
-    pub fn resolved(policy: MountPolicy) -> Self {
-        let pen_owner = parse_mount_policy_and_pen(policy.wire_key())
-            .map_or(PenOwner::HarnessPen, |(_, _, pen)| pen);
-        Self { policy, pen_owner }
+    pub const fn resolved(policy: MountPolicy) -> Self {
+        Self(policy)
     }
 
     #[must_use]
     pub const fn policy(&self) -> MountPolicy {
-        self.policy
+        self.0
     }
 
     #[must_use]
     pub const fn pen_owner(&self) -> PenOwner {
-        self.pen_owner
+        match self.0 {
+            MountPolicy::PermanentStatic => PenOwner::HarnessPen,
+            MountPolicy::DynamicBank(bank) => bank.default_pen_owner(),
+        }
     }
 
     /// Canonical, normalized bank key (`"ModePayload:Read"`, never `" ModePayload:read "`).
     #[must_use]
     pub const fn wire_key(&self) -> &'static str {
-        self.policy.wire_key()
+        self.0.wire_key()
     }
 
     /// Whether this target is the given canonical bank key.

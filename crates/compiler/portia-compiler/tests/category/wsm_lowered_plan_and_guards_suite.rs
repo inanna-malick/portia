@@ -34,8 +34,8 @@ use portia_compiler::{
     V2CompilerError,
 };
 use portia_core::{
-    CheckpointCompatibilityKey, ComputeDtype, GrammarCartridgeSpec, LayerAttentionKind, LayerIndex,
-    Mode, PrefillSegmentKind, QueryLayout, RmsNormWeightConvention, TokenId,
+    CartridgeBank, CheckpointCompatibilityKey, ComputeDtype, GrammarCartridgeSpec, LayerAttentionKind,
+    LayerIndex, Mode, MountPolicy, PrefillSegmentKind, QueryLayout, RmsNormWeightConvention, TokenId,
 };
 use proptest::prelude::*;
 use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
@@ -308,7 +308,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
     }
 
     let mk_ob = |id: &str,
-                 bank: &str,
+                 bank: MountPolicy,
                  mode: Option<Mode>,
                  layer: usize,
                  pos: Vec<usize>,
@@ -318,7 +318,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
             organ: None,
             readout_contrast: contrast,
             obligation_id: id.to_string(),
-            mount: MountTarget::parse(bank).expect("valid mount bank"),
+            mount: MountTarget::resolved(bank),
             expected_mode: mode,
             layer: LayerIndex::new(layer),
             slots: SlotRange::try_new(0, 2).expect("2-slot span"),
@@ -345,10 +345,10 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
         activations,
         residuals: Some(residuals),
         obligations: Some(vec![
-            mk_ob("pre_gqa_l18", "UnifiedStatic", None, 18, vec![0, 1], vec![2, 3], None),
+            mk_ob("pre_gqa_l18", MountPolicy::PermanentStatic, None, 18, vec![0, 1], vec![2, 3], None),
             mk_ob(
                 "orient_probe_l22",
-                "OrientTrunk",
+                MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
                 Some(Mode::Probe),
                 22,
                 vec![0, 1],
@@ -357,7 +357,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
             ),
             mk_ob(
                 "payload_read_tok100",
-                "ModePayload:READ",
+                MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read)),
                 Some(Mode::Read),
                 22,
                 vec![2, 3],
@@ -1002,7 +1002,7 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
     let m_direct = run_sidecar_compile("direct_weight", "compile_direct");
     let m_offset = run_sidecar_compile("one_plus_offset", "compile_offset");
 
-    // Compare `w_down` readout columns on `ModePayload:READ` (`payload_read_tok100`) and `OrientTrunk` (`orient_probe_l22`):
+    // Compare `w_down` readout columns on `ModePayload:Read` (`payload_read_tok100`) and `OrientTrunk` (`orient_probe_l22`):
     let read_bank = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Read));
     let orient_bank = portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk);
     let pay_direct = &m_direct.banks[&read_bank][&LayerIndex::new(22)][0].w_down;
