@@ -587,18 +587,23 @@ mod tests {
         let mut json = hf_fixture();
         json["model"]["vocab"] = Value::Object(vocab);
         json["model"]["merges"] = json!([]);
-        json["added_tokens"] = json!([
-            {"id": 199_998, "content": "<|unused|>", "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-            {"id": 199_999, "content": "<|endoftext|>", "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-            {"id": 200_006, "content": "<|content_model_end_sampling|>", "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-            {"id": 200_010, "content": "<|end_message|>", "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-            {"id": 200_028, "content": "<|begin_of_text|>", "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}
-        ]);
+        // HF assigns appended tokens sequentially, including reserved rows between controls.
+        json["added_tokens"] = Value::Array(
+            (INKLING_NATURAL_VOCAB_LIMIT..=200_028)
+                .map(|id| {
+                    let content = match id {
+                        199_998 => "<|unused|>".to_owned(),
+                        199_999 => "<|endoftext|>".to_owned(),
+                        200_006 => "<|content_model_end_sampling|>".to_owned(),
+                        200_010 => "<|end_message|>".to_owned(),
+                        200_028 => "<|begin_of_text|>".to_owned(),
+                        _ => format!("<|reserved_{id}|>"),
+                    };
+                    json!({"id": id, "content": content, "special": true, "single_word": false,
+                        "lstrip": false, "rstrip": false, "normalized": false})
+                })
+                .collect(),
+        );
         let harness = load_json(&json).expect("load Inkling-shaped 200k tokenizer");
         assert_eq!(harness.tok_env().eos_token(), 199_999);
         assert!(!is_ordinary_payload_token(
