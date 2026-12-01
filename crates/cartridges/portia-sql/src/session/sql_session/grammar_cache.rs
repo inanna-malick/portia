@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Result;
 use portia_core::{GrammarCartridgeSpec, Mode};
 use sha2::{Digest, Sha256};
-use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// Four recent turn states, with at most one successful specialization per legal mode.
 const MAX_TURNS: usize = 4;
@@ -35,7 +35,13 @@ struct TurnKey {
 #[derive(Default)]
 pub(super) struct SessionGrammarCache {
     disclosed: Option<(Vec<TableSchema>, [u8; 32])>,
-    turns: VecDeque<(TurnKey, BTreeMap<Mode, GrammarCartridgeSpec>)>,
+    turns: VecDeque<CachedTurn>,
+}
+
+struct CachedTurn {
+    key: TurnKey,
+    read_scope: Option<crate::grammar_trie::EpochReadScope>,
+    specs: BTreeMap<Mode, GrammarCartridgeSpec>,
 }
 
 impl SessionGrammarCache {
@@ -86,35 +92,51 @@ impl SessionGrammarCache {
             pending: pending_write_targets.to_vec(),
             rejected: rejected_epoch_writes.to_vec(),
         };
-        let index = if let Some(index) = self.turns.iter().position(|(k, _)| *k == key) {
+        let index = if let Some(index) = self.turns.iter().position(|turn| turn.key == key) {
             index
         } else {
             if self.turns.len() == MAX_TURNS {
                 self.turns.pop_back();
             }
-            self.turns.push_front((key, BTreeMap::new()));
+            self.turns.push_front(CachedTurn { key, read_scope: None, specs: BTreeMap::new() });
             0
         };
         self.turns.make_contiguous()[..=index].rotate_right(1);
         Ok(TurnGrammars {
             cart,
-            specs: &mut self.turns[0].1,
+            turns: &mut self.turns,
         })
     }
 }
 
 pub(super) struct TurnGrammars<'cache, 'state> {
     cart: &'state EpistemicSqlGrammarCartridge<'state>,
-    specs: &'cache mut BTreeMap<Mode, GrammarCartridgeSpec>,
+    turns: &'cache mut VecDeque<CachedTurn>,
 }
 
 impl TurnGrammars<'_, '_> {
     pub(super) fn spec(&mut self, mode: Mode) -> Result<GrammarCartridgeSpec> {
-        let spec = match self.specs.entry(mode) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(compile_epistemic_span_grammar(self.cart, mode)?),
+        if let Some(spec) = self.turns[0].specs.get(&mode) {
+            return Ok(spec.clone());
+        }
+        let spec = if mode == Mode::Read {
+            // Validate the current turn even when the same emitted grammar was
+            // used in an earlier turn. Consent and saturation can close Read.
+            let scope = self.cart.read_grammar_scope()?;
+            let key = &self.turns[0].key;
+            let previous = self.turns.iter().skip(1).find_map(|turn| {
+                (turn.key.dialect == key.dialect && turn.key.catalog == key.catalog
+                    && turn.read_scope.as_ref() == Some(&scope))
+                    .then(|| turn.specs.get(&mode)).flatten()
+            });
+            let source = previous.cloned().unwrap_or_else(|| self.cart.compile_scoped_read(&scope));
+            self.turns[0].read_scope = Some(scope);
+            source
+        } else {
+            compile_epistemic_span_grammar(self.cart, mode)?
         };
-        Ok(spec.clone())
+        self.turns[0].specs.insert(mode, spec.clone());
+        Ok(spec)
     }
 }
 

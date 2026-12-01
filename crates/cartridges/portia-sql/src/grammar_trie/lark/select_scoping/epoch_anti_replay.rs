@@ -15,10 +15,21 @@ use super::super::keywords_and_idents::compile_schema_ident_terminal;
 use super::super::numeric_exprs::{column_homonym_key, partition_columns_by_homonym};
 use super::ScopedColumnTyping;
 
-#[derive(Clone, Copy)]
-pub(in crate::grammar_trie::lark) struct EpochReadScope<'a> {
-    pub executed_reads: &'a [String],
-    pub required_unread_tables: Option<&'a BTreeSet<TableName>>,
+/// Effective read-history restrictions consumed by the grammar. Equivalent SQL histories
+/// therefore share a compiled read grammar after the automaton authorizes the current turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EpochReadScope {
+    unscoped_wildcard_tables: BTreeSet<TableName>,
+    required_unread_tables: Option<BTreeSet<TableName>>,
+}
+
+impl EpochReadScope {
+    pub(crate) fn new(reads: &[String], dialect: SqlDialectKind, required_unread_tables: Option<BTreeSet<TableName>>) -> Self {
+        Self {
+            unscoped_wildcard_tables: reads.iter().filter_map(|sql| extract_unscoped_wildcard_read_table(sql, dialect)).collect(),
+            required_unread_tables,
+        }
+    }
 }
 
 pub(super) struct CompiledReadRelationSpec {
@@ -150,31 +161,14 @@ fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> O
     Some(tbl_name)
 }
 
-pub(super) fn collect_unscoped_wildcard_read_tables(
-    executed_epoch_reads: &[String],
-    dialect: SqlDialectKind,
-) -> BTreeSet<TableName> {
-    executed_epoch_reads
-        .iter()
-        .filter_map(|sql| extract_unscoped_wildcard_read_table(sql, dialect))
-        .collect()
-}
-
 pub(super) fn compile_read_relation_specs(
     out: &mut String,
     terminal_defs: &mut Vec<String>,
     dedup_schemas: &[&TableSchema],
     dialect: SqlDialectKind,
     emit_full_select_scoping: bool,
-    epoch_scope: EpochReadScope<'_>,
+    epoch_scope: &EpochReadScope,
 ) -> (Vec<CompiledReadRelationSpec>, QualifiedColumnRules) {
-    let unscoped_wildcard_tables =
-        if emit_full_select_scoping && !epoch_scope.executed_reads.is_empty() {
-            collect_unscoped_wildcard_read_tables(epoch_scope.executed_reads, dialect)
-        } else {
-            BTreeSet::new()
-        };
-
     let mut rel_specs = Vec::with_capacity(dedup_schemas.len());
     let mut qual_num_branches = Vec::new();
     let mut qual_non_num_branches = Vec::new();
@@ -218,9 +212,9 @@ pub(super) fn compile_read_relation_specs(
         terminal_defs.push(tbl_term_def);
 
         let self_tbl_key = TableName::for_dialect(&sc.table_name, dialect);
-        let unscoped_wildcard_seen = unscoped_wildcard_tables.contains(&self_tbl_key);
+        let unscoped_wildcard_seen = emit_full_select_scoping && epoch_scope.unscoped_wildcard_tables.contains(&self_tbl_key);
         let allowed_single = epoch_scope
-            .required_unread_tables
+            .required_unread_tables.as_ref()
             .is_none_or(|u| u.contains(&self_tbl_key));
         let has_self_fk = sc
             .foreign_keys

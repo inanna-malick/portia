@@ -131,6 +131,16 @@ fn parser_init(grammar: &Grammar, lexer: &LexerSpec, no_forcing: bool) -> Gramma
 impl GrammarVerifier {
     /// Compile both production and tokenization-invariance modes eagerly.
     pub fn new(harness: TokenizerHarness, grammar: GrammarUnderTest) -> Result<Self> {
+        Self::with_limits(harness, grammar, llguidance::api::ParserLimits::default())
+    }
+
+    /// Compile against the supplied native limits. Both forcing modes inherit
+    /// these limits, including when a verification adds a tighter item budget.
+    pub fn with_limits(
+        harness: TokenizerHarness,
+        grammar: GrammarUnderTest,
+        limits: llguidance::api::ParserLimits,
+    ) -> Result<Self> {
         catch_unwind(AssertUnwindSafe(|| {
             let top_level = match &grammar {
                 GrammarUnderTest::Lark(source) => TopLevelGrammar::from_lark(source.clone()),
@@ -152,6 +162,7 @@ impl GrammarVerifier {
             };
             let mut factory = ParserFactory::new_simple(harness.tok_env()).map_err(invalid)?;
             factory.quiet();
+            *factory.limits_mut() = limits;
             let (grammar_ir, lexer) = GrammarInit::Serialized(top_level)
                 .to_internal(Some(harness.tok_env().clone()), factory.limits().clone())
                 .map_err(invalid)?;
@@ -221,7 +232,7 @@ impl GrammarVerifier {
         } else {
             self.unforced.deep_clone()
         };
-        self.trace_parser(parser, tokens, None, duration)
+        self.trace_parser(parser, tokens, None, duration, &mut |_| {})
     }
 
     fn trace_parser(
@@ -230,6 +241,7 @@ impl GrammarVerifier {
         tokens: &[u32],
         ceiling: Option<ItemCeiling<'_>>,
         duration: &mut impl FnMut(u64) -> u64,
+        observe: &mut impl FnMut(TokenMaskStep<'_>),
     ) -> Result<Trace> {
         let operation = ceiling.map_or("grammar trace", |limit| limit.mode);
         guard_trace(operation, |context| {
@@ -279,9 +291,8 @@ impl GrammarVerifier {
                     stats.peak_item_locus = Some((step_index, token_id));
                     stats.max_step_items = items;
                 }
-                stats.max_lexer_cost = stats
-                    .max_lexer_cost
-                    .max(lexer_fuel_delta(fuel_before, fuel_after));
+                let lexer_fuel = lexer_fuel_delta(fuel_before, fuel_after);
+                stats.max_lexer_cost = stats.max_lexer_cost.max(lexer_fuel);
                 if let Some(ItemCeiling {
                     mode,
                     input,
@@ -303,6 +314,10 @@ impl GrammarVerifier {
                     return Err(invalid(err.message()));
                 }
                 let mask = mask.map_err(invalid)?;
+                observe(TokenMaskStep {
+                    index: step_index, token_id, elapsed_micros, earley_items: items,
+                    lexer_fuel, words: mask.as_slice(),
+                });
                 stats.calls += 1;
                 stats.max = stats.max.max(elapsed_micros);
                 stats.total = stats.total.saturating_add(elapsed_micros);
@@ -379,6 +394,18 @@ impl GrammarVerifier {
     pub fn verify_string_greedy(&self, text: &str) -> Result<TraceVerdict> {
         self.verify_token_sequence_canonical(&self.greedy_tokens(text)?)
     }
+    /// Observe each native mask before consuming the greedy checkpoint token.
+    /// Observer time is excluded from the measured compute_mask latency.
+    pub fn verify_string_greedy_with_masks(
+        &self,
+        text: &str,
+        mut observe: impl FnMut(TokenMaskStep<'_>),
+    ) -> Result<TraceVerdict> {
+        Ok(self.trace_parser(
+            self.canonical.deep_clone(), &self.greedy_tokens(text)?, None,
+            &mut |micros| micros, &mut observe,
+        )?.verdict)
+    }
     /// Check greedy tokens in both forcing modes, even on rejection. On agreement, return the
     /// canonical verdict and its telemetry. Both modes must meet the inclusive ceiling.
     pub fn verify_str_with_item_ceiling(
@@ -414,6 +441,7 @@ impl GrammarVerifier {
                         max_allowed_items,
                     }),
                     &mut |micros| micros,
+                    &mut |_| {},
                 )?
                 .verdict)
         };
@@ -503,7 +531,7 @@ fn trace_panic_reports_phase_cause_and_current_token() {
     let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Regex("ab".into())).unwrap();
     let mut started = verifier.canonical.deep_clone();
     started.start_without_prompt();
-    let result = verifier.trace_parser(started, &[], None, &mut |_| 0);
+    let result = verifier.trace_parser(started, &[], None, &mut |_| 0, &mut |_| {});
     assert!(
         matches!(result, Err(GrammarHarnessError::InvalidGrammar(message))
         if message.contains("start_without_prompt: panic:") && message.contains("self.is_fresh"))

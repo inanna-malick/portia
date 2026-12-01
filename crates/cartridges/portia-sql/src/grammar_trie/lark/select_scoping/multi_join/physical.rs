@@ -6,7 +6,7 @@ mod projection;
 
 use super::super::{
     expr_family::emit_full_scoped_select_exprs,
-    mealy_heads::{emit_from_tails_ord_and_core, emit_single_head_mealy_select},
+    mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
     ScopedColumnTyping,
 };
@@ -218,57 +218,57 @@ impl Sources<'_> {
     ) {
         self.emit(out, relations);
         let operands = projection::operands(self, schemas, relations, terminals, dialect);
-        if relations.len() <= 2 {
-            let scopes: Vec<_> = self
-                .frames
-                .keys()
-                .copied()
-                .filter(|f| f.count() >= 2)
-                .map(|frame| {
-                    let field = |slot: usize| {
-                        let arms: Vec<_> = operands
-                            .iter()
-                            .filter(|op| op.visible_in(frame))
-                            .filter_map(|op| op.column(slot))
-                            .collect();
-                        (!arms.is_empty()).then(|| arms.join(" | "))
-                    };
-                    let typing = ScopedColumnTyping {
-                        dialect,
-                        physical_scope: (frame.tables != frame.self_table)
-                            .then_some(PhysicalScope::Visible(frame.tables & !frame.self_table)),
-                        num_col_ref_rhs: field(0),
-                        non_num_col_ref_rhs: field(1),
-                        text_col_ref_rhs: field(2),
-                        bool_col_ref_rhs: field(3),
-                    };
-                    (frame, typing)
-                })
-                .collect();
-            self.emit_two_relation_heads(out, &scopes, relations, dialect, analytical);
-        } else {
-            let scopes: Vec<_> = self
-                .frames
-                .keys()
-                .copied()
-                .filter(|f| f.count() >= 2)
-                .collect();
-            emit_post(out, &scopes, &operands, dialect);
-            projection::emit(out, self, &operands, relations, dialect);
+        let shared_post = relations.len() > 2;
+        let frames: Vec<_> = self
+            .frames
+            .keys()
+            .copied()
+            .filter(|f| f.count() >= 2)
+            .collect();
+        if shared_post {
+            emit_post(out, &frames, &operands, dialect);
         }
+        let scopes: Vec<_> = frames
+            .into_iter()
+            .map(|frame| {
+                let field = |kind: usize| {
+                    let arms: Vec<_> = operands
+                        .iter()
+                        .filter(|op| op.visible_in(frame))
+                        .filter_map(|op| op.column(kind))
+                        .collect();
+                    (!arms.is_empty()).then(|| arms.join(" | "))
+                };
+                let typing = ScopedColumnTyping {
+                    dialect,
+                    physical_scope: (frame.tables != frame.self_table)
+                        .then_some(PhysicalScope::Visible(frame.tables & !frame.self_table)),
+                    num_col_ref_rhs: field(0),
+                    non_num_col_ref_rhs: field(1),
+                    text_col_ref_rhs: field(2),
+                    bool_col_ref_rhs: field(3),
+                };
+                (frame, typing)
+            })
+            .collect();
+        self.emit_heads(out, &scopes, relations, dialect, analytical, shared_post);
     }
 
-    fn emit_two_relation_heads(
+    fn emit_heads(
         &self,
         out: &mut String,
         scopes: &[(Frame, ScopedColumnTyping)],
         relations: &[CompiledReadRelationSpec],
         dialect: SqlDialectKind,
         analytical: bool,
+        shared_post: bool,
     ) {
+        let mut starts = projection::first::Starts::default();
         let mut ordered = Vec::new();
         let mut core = Vec::new();
+        let mut cte = Vec::new();
         for (frame, typing) in scopes {
+            let begin = out.len();
             let suffix = frame.suffix();
             let prefix = format!("pn_{suffix}_");
             let scalar = format!("{prefix}sc_");
@@ -283,56 +283,116 @@ impl Sources<'_> {
                 tables.extend([a, b]);
             }
             let wildcard = format!(r#"( {} ) "." "*""#, tables.join(" | "));
-            emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
-            let _ = writeln!(out, "pn_pred_{suffix}: {scalar}expr");
+            if shared_post {
+                projection::fields(out, &prefix, &scalar, typing, &wildcard);
+            } else {
+                emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
+            }
+            if !shared_post {
+                let _ = writeln!(out, "pn_pred_{suffix}: {scalar}expr");
+            }
             if !frame.eligible(relations) {
                 continue;
             }
-            emit_from_tails_ord_and_core(
-                out,
-                &prefix,
-                Some(&format!("pn_src_{suffix}")),
-                &format!("{scalar}expr"),
-                &format!("{scalar}proj_expr"),
-                &format!("{prefix}having_expr"),
-                &format!("{prefix}agg_having_expr"),
-                &format!("{scalar}ordering_term"),
-                &format!("{prefix}agg_ordering_term"),
-                &format!("{prefix}ordering_term"),
-                false,
-            );
-            if analytical {
-                let calc = format!("{prefix}group_calc");
-                super::super::analytical::emit_grouped_calculation(
+            if shared_post {
+                for ending in ["core", "ord"] {
+                    for kind in ["sc", "agg", "grp"] {
+                        let after = format!("{prefix}after_{kind}_{ending}");
+                        bind_constant(
+                            out,
+                            &after,
+                            &format!("pne_f_{kind}_{ending}"),
+                            frame.requirements(),
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{prefix}f_{kind}_{ending}: K_FROM pn_src_{suffix} {after}"
+                        );
+                    }
+                }
+            } else {
+                emit_from_tails_ord_and_core(
                     out,
-                    &calc,
                     &prefix,
-                    &format!("{prefix}f_grp_core"),
+                    Some(&format!("pn_src_{suffix}")),
+                    &format!("{scalar}expr"),
+                    &format!("{scalar}proj_expr"),
+                    &format!("{prefix}having_expr"),
+                    &format!("{prefix}agg_having_expr"),
+                    &format!("{scalar}ordering_term"),
+                    &format!("{prefix}agg_ordering_term"),
+                    &format!("{prefix}ordering_term"),
+                    false,
                 );
-                core.push(format!("{calc}_stmt"));
-                let _ = writeln!(
-                    out,
-                    "{calc}_ordered: K_SELECT SELECT_MODIFIER? {calc}_proj_1 {prefix}f_grp_ord"
-                );
-                ordered.push(format!("{calc}_ordered"));
             }
+            let grouped_field = analytical.then(|| {
+                let calc = format!("{prefix}group_calc");
+                super::super::analytical::emit_grouped_field(out, &calc, &prefix);
+                format!("{calc}_mark")
+            });
             for (ending, heads) in [("core", &mut core), ("ord", &mut ordered)] {
                 let head = format!("{prefix}{ending}");
-                emit_single_head_mealy_select(
+                let fields = [
+                    format!("{scalar}res_col"),
+                    format!("{prefix}agg_res_col"),
+                    format!("{prefix}res_col"),
+                ];
+                let tails = ["sc", "agg", "grp"].map(|kind| format!("{prefix}f_{kind}_{ending}"));
+                emit_capped_projection(
                     out,
                     &head,
                     &format!("{head}_"),
-                    &format!("{scalar}res_col"),
-                    &format!("{prefix}agg_res_col"),
-                    &format!("{prefix}res_col"),
-                    &format!("{prefix}f_sc_{ending}"),
-                    &format!("{prefix}f_agg_{ending}"),
-                    &format!("{prefix}f_grp_{ending}"),
+                    super::super::MAX_SELECT_PROJECTION_COLS,
+                    fields.each_ref().map(String::as_str),
+                    tails.each_ref().map(String::as_str),
+                    grouped_field.as_deref(),
                 );
                 heads.push(head);
             }
+            if analytical {
+                // Computed CTE fields need an exported name unless the WITH
+                // declaration supplies its own column list. The scalar,
+                // aggregate and mixed states retain their usual GROUP rules.
+                let head = format!("{prefix}cte");
+                let scalar_field = format!("{head}_scalar");
+                let aggregate_field = format!("{head}_aggregate");
+                let any_field = format!("{head}_any");
+                let mut direct =
+                    if typing.num_col_ref_rhs.is_some() || typing.non_num_col_ref_rhs.is_some() {
+                        format!("{scalar}col_ref | ")
+                    } else {
+                        String::new()
+                    };
+                if typing.bool_col_ref_rhs.is_some() {
+                    let _ = write!(direct, "{scalar}bool_col_ref | ");
+                }
+                let _ = writeln!(out, "{scalar_field}: {direct}{scalar}select_value OUTPUT_ALIAS\n{aggregate_field}: {prefix}agg_proj_expr OUTPUT_ALIAS\n{any_field}: {scalar_field} | {aggregate_field}");
+                let group_field = format!("{prefix}group_calc_calc OUTPUT_ALIAS");
+                let tails = ["sc", "agg", "grp"].map(|kind| format!("{prefix}f_{kind}_ord"));
+                emit_capped_projection(
+                    out,
+                    &head,
+                    &format!("{head}_"),
+                    super::super::MAX_SELECT_PROJECTION_COLS,
+                    [&scalar_field, &aggregate_field, &any_field],
+                    tails.each_ref().map(String::as_str),
+                    Some(&group_field),
+                );
+                cte.push(head);
+            }
+            if shared_post {
+                let suspended = starts.include(&prefix, &out[begin..], analytical);
+                out.push_str(&suspended);
+            }
         }
-        for (name, heads) in [("pn_ordered", ordered), ("pn_core", core)] {
+        if shared_post {
+            starts.emit(out);
+            return;
+        }
+        for (name, heads) in [("pn_ordered", ordered), ("pn_core", core), ("pn_cte", cte)] {
+            if heads.is_empty() {
+                continue;
+            }
             let _ = writeln!(out, "{name}: {}", heads.join(" | "));
         }
     }

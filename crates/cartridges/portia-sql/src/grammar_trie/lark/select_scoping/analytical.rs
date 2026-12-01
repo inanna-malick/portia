@@ -19,10 +19,15 @@ fn emit_marked_projection(out: &mut String, prefix: &str, ordinary: &str, marker
     let _ = writeln!(out, "{prefix}_{MAX_SELECT_PROJECTION_COLS}: {marker}");
 }
 
-pub(super) fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &str, from: &str) {
+pub(super) fn emit_grouped_field(out: &mut String, prefix: &str, family: &str) {
     let _ = writeln!(out, "{prefix}_value: {family}sc_proj_expr arg_arith_op {family}agg_proj_expr | {family}agg_proj_expr arg_arith_op {family}sc_proj_expr");
     let _ = writeln!(out, "{prefix}_calc: {prefix}_value | NUM_FUNC1_OPEN {prefix}_value \")\" | ROUND_OPEN {prefix}_value ( \",\" {family}sc_arg0_num )? \")\" | CAST_OPEN {prefix}_value K_AS type_name \")\"");
-    let _ = writeln!(out, "{prefix}_mark: {prefix}_calc col_alias_opt\n{prefix}_any: {prefix}_mark | {family}res_col\n{prefix}_stmt: K_SELECT SELECT_MODIFIER? {prefix}_proj_1 {from}");
+    let _ = writeln!(out, "{prefix}_mark: {prefix}_calc col_alias_opt");
+}
+
+pub(super) fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &str, from: &str) {
+    emit_grouped_field(out, prefix, family);
+    let _ = writeln!(out, "{prefix}_any: {prefix}_mark | {family}res_col\n{prefix}_stmt: K_SELECT SELECT_MODIFIER? {prefix}_proj_1 {from}");
     emit_marked_projection(out, &format!("{prefix}_proj"), &format!("{family}res_col"), &format!("{prefix}_mark"), &format!("{prefix}_any"));
 }
 
@@ -310,8 +315,14 @@ pub(super) fn emit_analytical_select(
         "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr SORT_DIR?\n",
     ));
-    let physical_first = if scoped_catalog { " | nested_cte" } else { "" };
-    let _ = writeln!(out, "anal_first_cte_body: ( CTE_AS_OPEN ( anal_first_stmt{physical_first} ) | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"");
+    let (physical_first, named_first) = if scoped_catalog && relations.len() >= 2 {
+        (" | nested_cte | pn_cte", "( anal_named_stmt | pn_ordered )")
+    } else if scoped_catalog {
+        (" | nested_cte", "anal_named_stmt")
+    } else {
+        ("", "anal_named_stmt")
+    };
+    let _ = writeln!(out, "anal_first_cte_body: ( CTE_AS_OPEN ( anal_first_stmt{physical_first} ) | anal_cte_cols CTE_AS_OPEN {named_first} ) \")\"");
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",

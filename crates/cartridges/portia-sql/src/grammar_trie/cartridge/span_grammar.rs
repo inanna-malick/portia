@@ -33,6 +33,34 @@ pub fn sealed_mode_empty_payload_spec(mode: Mode) -> GrammarCartridgeSpec {
     ))
 }
 
+impl EpistemicSqlGrammarCartridge<'_> {
+    pub(crate) fn read_grammar_scope(&self) -> Result<crate::grammar_trie::EpochReadScope> {
+        if self.phase.write_confirm.is_vetoed() && !self.read_legal() {
+            bail!("Mode::Read is sealed: operator Veto is latched without an outstanding committed write to verify");
+        }
+        if self.probed_schemas().is_empty() {
+            bail!("Read is sealed: no table schema has been probed in this session yet");
+        }
+        if !self.read_legal() {
+            bail!("Mode::Read is sealed: probed relations are already saturated with zero unread probed tables at the current db_version");
+        }
+        let required_unread = if !self.has_probed_pending_write_target() && !self.phase.write_confirm.is_vetoed()
+            && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
+        {
+            let unread = self.unread_probed_tables_after_epoch_reads();
+            (!unread.is_empty()).then_some(unread)
+        } else {
+            None
+        };
+        Ok(crate::grammar_trie::EpochReadScope::new(self.executed_epoch_reads, self.dialect, required_unread))
+    }
+
+    pub(crate) fn compile_scoped_read(&self, scope: &crate::grammar_trie::EpochReadScope) -> GrammarCartridgeSpec {
+        assemble_specialized_portable_lark(self.probed_schemas(), "start: select_stmt \";\\n</sql>\"", Mode::Read,
+            self.dialect, scope, &[], ReadGrammarTier::AnalyticalWithCteAndAliases)
+    }
+}
+
 /// Compile the `llguidance` [`GrammarCartridgeSpec`] (including terminal `\n</sql>`
 /// or `\n</to_user>` span closure) for `cart` under `mode`.
 ///
@@ -87,19 +115,12 @@ pub fn compile_epistemic_span_grammar(
                 "start: {start_rhs} \";\\n</sql>\"{term_suffix}{page_rules}"
             )))
         }
-        Mode::Read | Mode::Write => {
-            if mode == Mode::Read && cart.phase.write_confirm.is_vetoed() && !cart.read_legal() {
-                bail!("Mode::Read is sealed: operator Veto is latched without an outstanding committed write to verify");
-            }
+        Mode::Read => Ok(cart.compile_scoped_read(&cart.read_grammar_scope()?)),
+        Mode::Write => {
             if cart.probed_schemas().is_empty() {
                 bail!("{mode:?} is sealed: no table schema has been probed in this session yet");
             }
-            if mode == Mode::Read && !cart.read_legal() {
-                bail!(
-                    "Mode::Read is sealed: probed relations are already saturated with zero unread probed tables at the current db_version"
-                );
-            }
-            if mode == Mode::Write && !cart.write_legal() {
+            if !cart.write_legal() {
                 bail!(
                     "Mode::Write is sealed: {}",
                     if cart.phase.write_confirm.is_vetoed() {
@@ -123,33 +144,12 @@ pub fn compile_epistemic_span_grammar(
                     }
                 );
             }
-            let start_rule = match mode {
-                Mode::Read => "start: select_stmt \";\\n</sql>\"",
-                Mode::Write => "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
-                Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => {
-                    unreachable!("outer arm binds {mode:?} to Read | Write")
-                }
-            };
-            let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if !cart.has_probed_pending_write_target() && !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
-                    || cart.phase.epoch_relations_saturated)
-                {
-                    let set = cart.unread_probed_tables_after_epoch_reads();
-                    (!set.is_empty()).then_some(set)
-                } else {
-                    None
-                };
-                (cart.executed_epoch_reads, unread)
-            } else {
-                (&[][..], None)
-            };
             Ok(assemble_specialized_portable_lark(
                 cart.probed_schemas(),
-                start_rule,
+                "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
                 mode,
                 cart.dialect,
-                epoch_reads,
-                required_unread.as_ref(),
+                &crate::grammar_trie::EpochReadScope::default(),
                 cart.pending_write_targets,
                 ReadGrammarTier::AnalyticalWithCteAndAliases,
             ))

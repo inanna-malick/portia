@@ -40,36 +40,44 @@ pub(super) fn emit_single_head_mealy_select(
         MAX_SELECT_PROJECTION_COLS,
         [sc_col, agg_col, any_col],
         [from_sc_nt, from_agg_nt, from_grp_nt],
+        None,
     );
 }
 
-fn emit_capped_projection(
+pub(super) fn emit_capped_projection(
     out: &mut String,
     stmt_rule: &str,
     prefix: &str,
     cap: usize,
     [sc_col, agg_col, any_col]: [&str; 3],
     [from_sc_nt, from_agg_nt, from_grp_nt]: [&str; 3],
+    grouped_field: Option<&str>,
 ) {
+    let marked = |k: usize| {
+        grouped_field
+            .map(|field| format!(" | {field} {prefix}mm_{k}"))
+            .unwrap_or_default()
+    };
+    let first = marked(1);
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1 )"
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1{first} )"
     );
     for k in 1..cap {
         let next = k + 1;
+        let extra = marked(next);
         let _ = writeln!(
             out,
-            "{prefix}ms_{k}\t: \",\" ( {sc_col} {prefix}ms_{next} | {agg_col} {prefix}mm_{next} ) | {from_sc_nt}"
+            "{prefix}ms_{k}\t: \",\" ( {sc_col} {prefix}ms_{next} | {agg_col} {prefix}mm_{next}{extra} ) | {from_sc_nt}"
         );
         let _ = writeln!(
             out,
-            "{prefix}ma_{k}\t: \",\" ( {agg_col} {prefix}ma_{next} | {sc_col} {prefix}mm_{next} ) | {from_agg_nt}"
+            "{prefix}ma_{k}\t: \",\" ( {agg_col} {prefix}ma_{next} | {sc_col} {prefix}mm_{next}{extra} ) | {from_agg_nt}"
         );
-        if k >= 2 {
-            let _ = writeln!(
-                out,
-                "{prefix}mm_{k}\t: \",\" {any_col} {prefix}mm_{next} | {from_grp_nt}"
-            );
+        if grouped_field.is_some() {
+            let _ = writeln!(out, "{prefix}mm_{k}\t: \",\" ( {any_col} {prefix}mm_{next}{extra} ) | {from_grp_nt}");
+        } else if k >= 2 {
+            let _ = writeln!(out, "{prefix}mm_{k}\t: \",\" {any_col} {prefix}mm_{next} | {from_grp_nt}");
         }
     }
     let _ = writeln!(out, "{prefix}ms_{cap}\t: {from_sc_nt}");
@@ -97,6 +105,7 @@ pub(super) fn emit_subquery(
         6,
         projections,
         from.each_ref().map(String::as_str),
+        None,
     );
     let (extra_scalar, extra_exists) = if allow_correlation {
         (" | anal_alias_inner_scalar", " | anal_alias_inner_exists")

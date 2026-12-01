@@ -20,6 +20,17 @@ pub mod strategies;
 mod tests;
 mod tokenizer;
 pub use tokenizer::synthetic_checkpoint_vocab;
+
+/// Native mask ceilings mounted by both Python workers in worker_common/grammar.py.
+pub fn worker_parser_limits() -> llguidance::api::ParserLimits {
+    llguidance::api::ParserLimits {
+        step_max_items: 250_000,
+        max_items_in_row: 6_000,
+        step_lexer_fuel: 500_000,
+        ..Default::default()
+    }
+}
+
 pub mod unforced_locus;
 mod verifier;
 
@@ -42,6 +53,18 @@ pub enum GrammarUnderTest {
     JsonSchema(serde_json::Value),
     /// Regular expression constraining the entire span.
     Regex(String),
+}
+
+/// One actual compute_mask call on the checkpoint token trie. Bit `n % 32` of
+/// word `n / 32` indicates whether token ID `n` is admissible at this cursor.
+#[derive(Debug)]
+pub struct TokenMaskStep<'a> {
+    pub index: usize,
+    pub token_id: u32,
+    pub elapsed_micros: u64,
+    pub earley_items: usize,
+    pub lexer_fuel: u64,
+    pub words: &'a [u32],
 }
 
 /// Outcome of stepping a concrete token sequence through a compiled grammar matcher.

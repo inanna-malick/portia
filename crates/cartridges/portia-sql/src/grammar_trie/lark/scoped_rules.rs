@@ -2,8 +2,8 @@
 //! relation scope. Distinct scopes may both be live before SQL emits FROM;
 //! their Earley completions must have distinct nonterminal identities.
 mod bounded_layout;
-pub(in crate::grammar_trie::lark) use bounded_layout::atoms;
-use bounded_layout::{literal_end, Lexemes};
+pub(in crate::grammar_trie::lark) use bounded_layout::{atoms, literal_end};
+use bounded_layout::Lexemes;
 use std::fmt::Write;
 
 mod projection;

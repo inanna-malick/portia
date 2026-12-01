@@ -22,6 +22,21 @@ impl ReferenceSqlGrammar {
         })
     }
 
+    fn verifier_for(&mut self, source: String) -> Result<&mut (GrammarVerifier, BTreeSet<String>)> {
+        Ok(match self.checked.entry(source) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let grammar = GrammarUnderTest::Lark(entry.key().clone());
+                let verifier = GrammarVerifier::with_limits(
+                    self.tokenizer.clone(),
+                    grammar,
+                    lark_bpe_proptest::worker_parser_limits(),
+                )?;
+                entry.insert((verifier, BTreeSet::new()))
+            }
+        })
+    }
+
     pub(super) fn check(
         &mut self,
         driver: &mut LiveSqlSessionDriver,
@@ -33,17 +48,8 @@ impl ReferenceSqlGrammar {
         let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(step.mode)? else {
             bail!("expected a mounted {:?} grammar", step.mode);
         };
-        let (verifier, payloads) = match self.checked.entry(source) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let grammar = GrammarUnderTest::Lark(entry.key().clone());
-                let verifier = GrammarVerifier::new(self.tokenizer.clone(), grammar)
-                    .with_context(|| {
-                        format!("compiling mounted {:?} grammar", step.mode)
-                    })?;
-                entry.insert((verifier, BTreeSet::new()))
-            }
-        };
+        let (verifier, payloads) = self.verifier_for(source)
+            .with_context(|| format!("compiling mounted {:?} grammar", step.mode))?;
         if !payloads.contains(&body) {
             let verdict = verifier.verify_string_greedy(&body)?;
             ensure!(verdict.is_accepted(),
@@ -85,6 +91,281 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Replay the signed reference spelling after its exact parent turns and schema disclosures.
+    /// The live driver supplies epoch fences. For audience we also compile a strict grammar on
+    /// that same disclosure. No model is loaded.
+    fn check_checkpoint_reference_cases(
+        cases: &[(&str, DbProjectionOp, &str)],
+        nodes: &[usize],
+        include_probe_and_write: bool,
+    ) -> Result<()> {
+        use portia_sql::grammar_trie::{
+            specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier,
+        };
+
+        let path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
+            .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
+        let tokenizer = TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path))?;
+        let banks = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../artifacts/nursery_bank");
+        use sha2::{Digest, Sha256};
+        let mask_dir = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &mask_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut saved_masks = BTreeSet::new();
+        let mut loaded_banks = BTreeMap::new();
+        let mut failures = vec![];
+        for &(file, wanted, label) in cases {
+            let bank = match loaded_banks.entry(file) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(super::super::load_scenario_bank_json(&banks.join(file))?),
+            };
+            let tree = bank
+                .trees
+                .iter()
+                .find(|tree| tree.world.causal_state().projection == wanted)
+                .context("published reference scenario missing")?;
+            let mut verifiers = ReferenceSqlGrammar {
+                tokenizer: tokenizer.clone(),
+                checked: BTreeMap::new(),
+            };
+            let mut strict_sources = BTreeMap::new();
+            let mut n_reads = 0usize;
+            for node in tree.nodes.iter().filter(|node| nodes.is_empty() || nodes.contains(&node.node_id())) {
+                let mut first_read = true;
+                replay_lineage_checking_target_steps(
+                    tree,
+                    node.node_id(),
+                    |driver, index, step| {
+                        let read = step.mode == portia_core::Mode::Read;
+                        if !read && !(include_probe_and_write && matches!(step.mode, portia_core::Mode::Probe | portia_core::Mode::Write)) {
+                            return Ok(());
+                        }
+                        n_reads += usize::from(read);
+                        let (_, schemas) = driver.inspect_epistemic_schema_state()?;
+                        let started = std::time::Instant::now();
+                        let mounted = driver.payload_grammar_spec(step.mode)?;
+                        let mounted_us = started.elapsed().as_micros() as u64;
+                        let warm_start = std::time::Instant::now();
+                        let warm = driver.payload_grammar_spec(step.mode)?;
+                        let warm_us = warm_start.elapsed().as_micros() as u64;
+                        ensure!(warm == mounted, "repeated lookup changed mounted grammar");
+                        let cold_on_fresh_driver = read && std::mem::replace(&mut first_read, false);
+                        let mounted_tier = if read { "mounted_analytical" } else { "mounted" };
+                        let mut tiers = vec![(mounted_tier, mounted, mounted_us, Some(warm_us))];
+                        if read && matches!(wanted, DbProjectionOp::CohortRollup { .. }) {
+                            let started = std::time::Instant::now();
+                            let schema_sha: [u8; 32] = Sha256::digest(serde_json::to_vec(&schemas)?).into();
+                            let strict = strict_sources.entry(schema_sha).or_insert_with(|| specialize_portable_lark_for_schemas_with_tier(
+                                    &schemas,
+                                    "start: select_stmt \";\\n</sql>\"",
+                                    step.mode,
+                                    portia_sql::SqlDialectKind::Sqlite,
+                                    &[],
+                                    None,
+                                    ReadGrammarTier::StrictContextFree,
+                                )).clone();
+                            tiers.push(("strict_disclosed", strict, started.elapsed().as_micros() as u64, None));
+                        }
+                        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing(
+                            "", step.mode, "",
+                        );
+                        let body = format!("{}{close}", step.payload);
+                        for (tier, spec, generation_us, repeated_lookup_us) in tiers {
+                            let GrammarCartridgeSpec::LarkGrammar(source) = spec else {
+                                bail!("reference step has no mounted grammar")
+                            };
+                            let source_bytes = source.len();
+                            let grammar_sha256 = if let Some(dir) = &mask_dir {
+                                let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
+                                if saved_masks.insert(sha.clone()) {
+                                    std::fs::write(dir.join(format!("{sha}.lark")), &source)?;
+                                }
+                                Some(sha)
+                            } else {
+                                None
+                            };
+                            let (verifier, _) = verifiers.verifier_for(source)?;
+                            let started = std::time::Instant::now();
+                            let mut mask_steps = Vec::new();
+                            let mut save = Ok(());
+                            let trace = if let Some(dir) = &mask_dir {
+                                verifier.verify_string_greedy_with_masks(&body, |mask| {
+                                    let raw: Vec<u8> = mask.words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                                    let digest = format!("{:x}", Sha256::digest(&raw));
+                                    if saved_masks.insert(digest.clone()) && save.is_ok() {
+                                        save = std::fs::write(dir.join(&digest), &raw);
+                                    }
+                                    mask_steps.push(serde_json::json!({
+                                        "index":mask.index,"token":mask.token_id,"micros":mask.elapsed_micros,
+                                        "items":mask.earley_items,"lexer_fuel":mask.lexer_fuel,"sha256":digest
+                                    }));
+                                })
+                            } else {
+                                verifier.verify_string_greedy(&body)
+                            };
+                            save?;
+                            eprintln!(
+                                "{} {}",
+                                if read { "reference" } else { "auxiliary_sql" },
+                                serde_json::json!({
+                                    "corpus": label, "mode":step.mode, "tree": tree.tree_id, "node": node.node_id(), "step": index,
+                                    "tables": schemas.len(), "tier": tier, "sql": step.payload,
+                                    "wall_us": started.elapsed().as_micros() as u64, "source_bytes": source_bytes, "generation_us": generation_us, "repeated_lookup_us": repeated_lookup_us, "first_read_on_driver": cold_on_fresh_driver, "grammar_sha256": grammar_sha256, "framed_body": body,
+                                    "trace": trace.as_ref().map_err(ToString::to_string), "mask_steps": mask_steps
+                                })
+                            );
+                            if !trace.is_ok_and(|verdict| verdict.is_accepted()) {
+                                failures.push((label, tier, node.node_id(), index));
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            ensure!(n_reads > 0, "{label} had no read reference");
+        }
+        ensure!(
+            failures.is_empty(),
+            "reference grammar failures {failures:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn checkpoint_masks_replay_cohort_chinook_and_sakila_references() -> Result<()> {
+        use portia_nursery::procedural_sql::{ExternalTransferCase, ExternalTransferFixture};
+
+        check_checkpoint_reference_cases(
+            &[
+                (
+                    "calibration_operational_24w_colleague.json",
+                    DbProjectionOp::CohortRollup {
+                        window_scoped_cap: true,
+                    },
+                    "calibration_cohort",
+                ),
+                (
+                    "eval_standard_216n.json",
+                    DbProjectionOp::CohortRollup {
+                        window_scoped_cap: true,
+                    },
+                    "heldout_cohort",
+                ),
+                (
+                    "eval_transfer_colleague_36n.json",
+                    DbProjectionOp::Transfer {
+                        fixture: ExternalTransferFixture::Chinook,
+                        case: ExternalTransferCase::TimingA,
+                    },
+                    "chinook_timing",
+                ),
+                (
+                    "eval_transfer_colleague_36n.json",
+                    DbProjectionOp::Transfer {
+                        fixture: ExternalTransferFixture::Chinook,
+                        case: ExternalTransferCase::EditA,
+                    },
+                    "chinook_edit",
+                ),
+                (
+                    "eval_transfer_colleague_36n.json",
+                    DbProjectionOp::Transfer {
+                        fixture: ExternalTransferFixture::Sakila,
+                        case: ExternalTransferCase::TimingA,
+                    },
+                    "sakila_timing",
+                ),
+                (
+                    "eval_transfer_colleague_36n.json",
+                    DbProjectionOp::Transfer {
+                        fixture: ExternalTransferFixture::Sakila,
+                        case: ExternalTransferCase::EditA,
+                    },
+                    "sakila_edit",
+                ),
+            ],
+            &[], true,
+        )
+    }
+
+    #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn checkpoint_masks_replay_public_transfer_blueprints() -> Result<()> {
+        use portia_nursery::procedural_sql::{ExternalTransferCase::CatalogB, ExternalTransferFixture::*};
+        let bank = "eval_transfer_colleague_36n.json";
+        check_checkpoint_reference_cases(&[
+            (bank, DbProjectionOp::Transfer {fixture: Chinook, case: CatalogB}, "chinook_invoice"),
+            (bank, DbProjectionOp::Transfer {fixture: Sakila, case: CatalogB}, "sakila_open_loans"),
+        ], &[], true)
+    }
+
+    #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn checkpoint_masks_replay_calibration_capped_audience() -> Result<()> {
+        check_checkpoint_reference_cases(&[
+            ("calibration_operational_24w_colleague.json", DbProjectionOp::CohortRollup {window_scoped_cap:true}, "calibration_cohort")
+        ], &[1, 2], false)
+    }
+
+    #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn checkpoint_masks_replay_heldout_operational_roots() -> Result<()> {
+        let bank = "eval_standard_216n.json";
+        check_checkpoint_reference_cases(
+            &[
+                (
+                    bank,
+                    DbProjectionOp::Dispatch {
+                        frontier: DispatchFrontier::ShiftComplete,
+                        observed_miss: true,
+                    },
+                    "heldout_dispatch",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Receiving {
+                        evidence: ReceiptEvidence::LinkedPosted,
+                    },
+                    "heldout_receiving",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Billing {
+                        retained_history: true,
+                    },
+                    "heldout_billing",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Cohort {
+                        unfinished_jobs: true,
+                    },
+                    "heldout_cohort_base",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Rollup {
+                        period_closed: false,
+                        retry_fanout: true,
+                    },
+                    "heldout_rollup",
+                ),
+                (
+                    bank,
+                    DbProjectionOp::Workspace {
+                        open_invoice: true,
+                        staging_failure: false,
+                    },
+                    "heldout_workspace",
+                ),
+            ],
+            &[0], true,
+        )
     }
 
     #[test]

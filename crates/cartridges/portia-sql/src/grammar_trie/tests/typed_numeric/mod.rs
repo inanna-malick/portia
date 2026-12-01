@@ -90,15 +90,16 @@ fn extract_lark(spec: GrammarCartridgeSpec) -> String {
 }
 
 fn build_sql_verifier(spec: GrammarCartridgeSpec) -> GrammarVerifier {
-    GrammarVerifier::new(
+    GrammarVerifier::with_limits(
         synthetic_sql_tokenizer(),
         GrammarUnderTest::Lark(extract_lark(spec)),
+        lark_bpe_proptest::worker_parser_limits(),
     )
     .expect("compile specialized SQL Lark in llguidance")
 }
 
 fn verify_suite_on_synthetic_and_qwen35(suite: &GrammarAuditSuite) {
-    GrammarVerifier::new(synthetic_sql_tokenizer(), suite.grammar.clone())
+    GrammarVerifier::with_limits(synthetic_sql_tokenizer(), suite.grammar.clone(), lark_bpe_proptest::worker_parser_limits())
         .expect("compile Lark under synthetic BPE")
         .verify_batch_suite(suite)
         .expect("suite must pass under synthetic BPE");
@@ -106,7 +107,7 @@ fn verify_suite_on_synthetic_and_qwen35(suite: &GrammarAuditSuite) {
     if let Some((_, qwen_tok)) = cached_qwen35_tokenizer() {
         let mut qwen_suite = suite.clone();
         qwen_suite.max_step_micros_budget = 500_000;
-        GrammarVerifier::new(qwen_tok, suite.grammar.clone())
+        GrammarVerifier::with_limits(qwen_tok, suite.grammar.clone(), lark_bpe_proptest::worker_parser_limits())
             .expect("compile Lark under Qwen3.5 TokTrie")
             .verify_batch_suite(&qwen_suite)
             .expect("suite must pass under real Qwen3.5 248k TokTrie");

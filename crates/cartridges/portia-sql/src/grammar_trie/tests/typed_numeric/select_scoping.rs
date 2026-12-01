@@ -34,19 +34,25 @@ fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
         {
             let lark = extract_lark(grammar);
             eprintln!("{tier:?} six-relation grammar: {} bytes", lark.len());
-            let verifier =
-                GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+            let verifier = GrammarVerifier::with_limits(
+                tokenizer.clone(),
+                GrammarUnderTest::Lark(lark),
+                lark_bpe_proptest::worker_parser_limits(),
+            )
+            .unwrap();
             for (sql, valid) in [
                 ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", true),
                 ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id;", false),
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false),
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false),
                 ("SELECT freight_bins.weight FROM shipments;", false),
+                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id JOIN freight_bins ON dispatches.id=freight_bins.id;", true),
+                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", false),
                 ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),
                 ("SELECT s.id FROM shipments s JOIN dispatches d ON s.id = d.id WHERE \"FREIGHT_BINS\".weight = 2;", false),
             ] {
                 assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
-                let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
+                let verdict = verifier.verify_str_with_item_ceiling(sql, lark_bpe_proptest::worker_parser_limits().step_max_items).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
                 eprintln!("{tier:?} {sql}: {verdict:?}");
                 assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}");
             }
@@ -70,6 +76,202 @@ fn physical_qualifiers_follow_the_visible_from_frame_under_qwen_masks() {
             "Qwen tokenizer fixture required"
         );
     }
+}
+
+#[test]
+fn multi_operand_physical_projection_qwen_masks() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
+    let Some((path, tokenizer)) = cached_qwen35_tokenizer() else {
+        assert!(
+            std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(),
+            "Qwen tokenizer fixture required"
+        );
+        return;
+    };
+    eprintln!("multi-operand tokenizer {}", path.display());
+    let schemas: Vec<_> = ["t1", "t2", "t3", "t4", "Invoice", "InvoiceLine"]
+        .into_iter()
+        .map(|name| {
+            let mut columns = vec![
+                col_pk("id", "INTEGER"),
+                col_nn("a", "INTEGER"),
+                col_nn("b", "INTEGER"),
+            ];
+            if matches!(name, "Invoice" | "InvoiceLine") {
+                columns.push(col_nn("InvoiceId", "INTEGER"));
+            }
+            if name == "InvoiceLine" {
+                columns.extend([
+                    col_nn("UnitPrice", "NUMERIC"),
+                    col_nn("Quantity", "INTEGER"),
+                ]);
+            }
+            TableSchema::new(name, columns)
+        })
+        .collect();
+    let ddl: String = schemas.iter().map(|table| {
+        let cols: Vec<_> = table.columns.iter().map(|c| {
+            let constraint = if c.constraint.is_primary_key() { "PRIMARY KEY" } else { "NOT NULL" };
+            format!("{} {} {constraint}", c.name, c.col_type)
+        }).collect();
+        format!("CREATE TABLE {}({});",table.table_name, cols.join(","))
+    }).collect();
+    let mut session = crate::LiveSqlSessionDriver::from_setup_sql(
+        &ddl, portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    session.mark_all_tables_probed().unwrap();
+    let started = std::time::Instant::now();
+    let mounted = session.payload_grammar_spec(Mode::Read).unwrap();
+    let cold_us = started.elapsed().as_micros();
+    let started = std::time::Instant::now();
+    let warm = session.payload_grammar_spec(Mode::Read).unwrap();
+    let warm_us = started.elapsed().as_micros();
+    assert_eq!(mounted, warm);
+    eprintln!("six-table live payload_grammar_spec cold {cold_us} us, repeat {warm_us} us");
+    let mut failed = vec![];
+    for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
+        let specialization = std::time::Instant::now();
+        let grammar = specialize_portable_lark_for_schemas_with_tier(
+            &schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            SqlDialectKind::Sqlite,
+            &[],
+            None,
+            tier,
+        );
+        let source = extract_lark(grammar);
+        let source_micros = specialization.elapsed().as_micros();
+        eprintln!("multi-operand {tier:?} source_bytes {}", source.len());
+        if let Ok(dir) = std::env::var("PORTIA_SQL_TEST_GRAMMAR_DUMP") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("anneal-six-{tier:?}.lark")),
+                &source,
+            )
+            .unwrap();
+        }
+        let limits = lark_bpe_proptest::worker_parser_limits();
+        let matcher_init = std::time::Instant::now();
+        let verifier = GrammarVerifier::with_limits(
+            tokenizer.clone(),
+            GrammarUnderTest::Lark(source),
+            limits.clone(),
+        )
+        .unwrap();
+        let init_micros = matcher_init.elapsed().as_micros();
+        eprintln!("multi-operand {tier:?} six-table source generation {source_micros} us, two native Rust parsers {init_micros} us");
+        for (name, sql, valid, grammatical) in [
+            (
+                "product",
+                "SELECT SUM(t1.a*t2.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+                true,
+                true,
+            ),
+            (
+                "naked_difference",
+                "SELECT t1.a-t2.b FROM t1 JOIN t2 ON t1.id=t2.id;",
+                true, true,
+            ),
+            (
+                "invoice_aliased_product",
+                "SELECT SUM(il.UnitPrice*il.Quantity) FROM InvoiceLine il JOIN Invoice i ON il.InvoiceId=i.InvoiceId;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "strict_then_analytical_union",
+                "SELECT t1.a FROM t1 UNION ALL SELECT x.b FROM t2 AS x;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "analytical_then_strict_union",
+                "SELECT x.b FROM t2 AS x UNION ALL SELECT t1.a FROM t1;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "derived_strict_core",
+                "SELECT * FROM (SELECT t1.a FROM t1);",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "derived_missing",
+                "SELECT * FROM (SELECT t3.a FROM t1);",
+                false,false,
+            ),
+            (
+                "cte_missing",
+                "WITH operands AS (SELECT t1.a AS x,t3.b AS y FROM t1 JOIN t2 ON t1.id=t2.id) SELECT SUM(x*y) FROM operands;",
+                false,false,
+            ),
+            (
+                "cte_unnamed_aggregate",
+                "WITH measures AS (SELECT SUM(t1.a*t2.b) FROM t1 JOIN t2 ON t1.id=t2.id) SELECT * FROM measures;",
+                true,false,
+            ),
+            (
+                "cte_alias_control",
+                "WITH operands AS (SELECT lhs.a AS x,rhs.b AS y FROM t1 AS lhs JOIN t2 AS rhs ON lhs.id=rhs.id) SELECT SUM(operands.x*operands.y) FROM operands;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "cte_product",
+                "WITH operands AS (SELECT t1.a AS x,t2.b AS y FROM t1 JOIN t2 ON t1.id=t2.id) SELECT SUM(x*y) FROM operands;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "difference",
+                "SELECT SUM(t1.a)-SUM(t2.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+                true,
+                true,
+            ),
+            (
+                "same_table_aliased",
+                "SELECT SUM(x.a*x.b) FROM t1 AS x JOIN t2 AS y ON x.id=y.id;",
+                true,
+                tier == AnalyticalWithCteAndAliases,
+            ),
+            (
+                "same_table",
+                "SELECT SUM(t1.a*t1.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+                true,
+                true,
+            ),
+            (
+                "coalesce",
+                "SELECT COALESCE(t1.a,t2.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+                true,
+                true,
+            ),
+            (
+                "missing",
+                "SELECT SUM(t1.a*t3.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+                false,
+                false,
+            ),
+            (
+                "late_join",
+                "SELECT SUM(t1.a*t3.b) FROM t1 JOIN t2 ON t1.id=t2.id JOIN t3 ON t2.id=t3.id;",
+                true,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                valid,
+                "{name}"
+            );
+            let started = std::time::Instant::now();
+            let trace = verifier.verify_str_with_item_ceiling(sql, limits.step_max_items);
+            eprintln!(
+                "projection {}",
+                serde_json::json!({"tier":format!("{tier:?}"),"case":name,"sql":sql,"expected_accept":grammatical,"binder_accepts":valid,
+                    "wall_us":started.elapsed().as_micros() as u64,"trace":trace.as_ref().map_err(ToString::to_string)})
+            );
+            if !trace.is_ok_and(|t| t.is_accepted() == grammatical) {
+                failed.push((tier, name));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 #[test]
