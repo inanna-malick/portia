@@ -445,6 +445,7 @@ def verify_worker_history(checkpoint, cartridge, history_path):
 def verify_export(checkpoint, exported, history_path, cartridge):
     """Compare the stock and static ThinkingStance HF exports on one registered positive pivot."""
     from transformers import AutoModelForCausalLM
+    from worker_common.checkpoint import compute_installed_substrate_sha256
     from mech_interp.sql_organs.operational_replay import replay_token_spans
 
     fixture = json.loads((checkpoint / "stage_fixture.json").read_bytes())
@@ -461,7 +462,11 @@ def verify_export(checkpoint, exported, history_path, cartridge):
     manifest = json.loads(manifest_bytes)
     receipt = json.loads((exported / "portia_export_receipt.json").read_bytes())
     provenance = json.loads((exported / "portia_model_provenance.json").read_bytes())
-    if (receipt["emitted_banks"] != [bank] or provenance["included_banks"] != [bank]
+    stock_sha = compute_installed_substrate_sha256(checkpoint)
+    export_sha = compute_installed_substrate_sha256(exported)
+    if (stock_sha != manifest["bank_release"]["installed_substrate"]["sha256"]
+            or export_sha != receipt["installed_substrate"]["sha256"]
+            or receipt["emitted_banks"] != [bank] or provenance["included_banks"] != [bank]
             or provenance["cartridge_sha256"] != hashlib.sha256(manifest_bytes).hexdigest()
             or receipt["source_compatibility"] != manifest["checkpoint_compatibility"]
             or compute_rust_parity_checkpoint_config_sha256(checkpoint) != receipt["source_compatibility"]["checkpoint_config_sha256"]
@@ -512,7 +517,8 @@ def verify_export(checkpoint, exported, history_path, cartridge):
     return {"world_id": history["world_id"], "requested_bank": bank, "layer": layer, "axis": axis,
             "final_token_id": spans[-1]["token_ids"][-1], "token_count": sum(len(s["token_ids"]) for s in spans),
             "stock": stock["output"], "installed": installed["output"], "delta": observed,
-            "expected_slot_delta": expected, "normalized_input_equal": True}
+            "expected_slot_delta": expected, "normalized_input_equal": True,
+            "stock_substrate_sha256": stock_sha, "exported_substrate_sha256": export_sha}
 
 
 if __name__ == "__main__":
