@@ -70,14 +70,15 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
     scalar: &str,
     typing: &ScopedColumnTyping,
 ) {
-    super::super::scalar_args::emit_aggregate_args(out, p, scalar, typing.strict_pg_operands);
+    super::super::scalar_args::emit_aggregate_args(out, p, scalar, typing.dialect);
     let count_inner_nt = format!("{scalar}expr");
-    let sqlite_aggregates = if typing.sqlite_functions {
-        format!(" | sqlite_binary_open ( {p}d1_agg_inner \",\" {p}agg_arg | {p}agg_arg \",\" {p}d1_agg_inner ) \")\" | sqlite_total_open K_DISTINCT? {scalar}expr \")\" | sqlite_group_concat_open ( K_DISTINCT {scalar}expr | {scalar}expr ( \",\" {scalar}expr )? ) \")\"")
-    } else {
-        String::new()
-    };
-    let (agg_inner_nt, wrapper, precision) = if typing.strict_pg_operands {
+    let mut dialect_aggregates = super::super::scalar_args::dialect_aggregates(
+        typing.dialect, &count_inner_nt, &format!("{scalar}arg1_text"),
+    );
+    if typing.dialect == SqlDialectKind::Sqlite {
+        let _ = write!(dialect_aggregates, r#" | sqlite_binary_open ( {p}d1_agg_inner "," {p}agg_arg | {p}agg_arg "," {p}d1_agg_inner ) ")""#);
+    }
+    let (agg_inner_nt, wrapper, precision) = if typing.dialect == SqlDialectKind::Postgres {
         let _ = writeln!(out, "{p}agg_measure: count_open ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | agg_open K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}d1_agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}d1_agg_measure \")\" | ROUND_OPEN {p}d1_agg_measure ( \",\" {scalar}arg1_num )? \")\" | K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_val ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_val )* ( K_ELSE {p}agg_case_val )? K_END");
         let _ = writeln!(out, "{p}agg_case_val: ADD_OP? {p}agg_case_atom ( ARITH_OP ADD_OP? {p}agg_case_atom )*\n{p}agg_case_atom: pg_non_bool_literal | {p}agg_measure | \"(\" {p}agg_case_val \")\"");
         (
@@ -96,7 +97,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
         out,
         concat!(
             "{p}agg_call\t: count_open ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
-            "            \t| agg_open K_DISTINCT? {agg_nt} \")\"{sqlite_aggregates}\n",
+            "            \t| agg_open K_DISTINCT? {agg_nt} \")\"{dialect_aggregates}\n",
             "            \t| NUM_FUNC1_OPEN {wrapper} \")\"\n",
             "            \t| ROUND_OPEN {wrapper} ( \",\" {precision} )? \")\"\n",
             "            \t| NULLIF_OPEN ( {p}d1_agg_inner \",\" {p}d1_agg_arg | literal_value \",\" {p}d1_agg_inner ) \")\"\n",
@@ -122,7 +123,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
         p = p,
         scalar = scalar,
         cnt_nt = count_inner_nt,
-        sqlite_aggregates = sqlite_aggregates, agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
+        dialect_aggregates = dialect_aggregates, agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
     );
 }
 
@@ -187,7 +188,7 @@ pub(in crate::grammar_trie::lark) fn emit_expr_family(
     let has_non_num = typing.non_num_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
-    let strict = typing.strict_pg_operands;
+    let strict = typing.dialect == SqlDialectKind::Postgres;
     let measure = if strict {
         format!("{p}non_bool_val")
     } else {
@@ -206,11 +207,13 @@ pub(in crate::grammar_trie::lark) fn emit_expr_family(
     } else {
         String::new()
     };
-    if typing.sqlite_functions {
+    if typing.dialect == SqlDialectKind::Sqlite {
         let _ = write!(date_funcs, " | sqlite_binary_open {p}arg1_value \",\" {p}arg1_value \")\" | sqlite_iif_open {p}arg1_value \",\" {p}arg1_value \",\" {p}arg1_value \")\"");
-        if allow_agg {
-            let _ = write!(date_funcs, " | sqlite_total_open K_DISTINCT? {p}sc_expr \")\" | sqlite_group_concat_open ( K_DISTINCT {p}sc_expr | {p}sc_expr ( \",\" {p}sc_expr )? ) \")\"");
-        }
+    }
+    if allow_agg {
+        date_funcs.push_str(&super::super::scalar_args::dialect_aggregates(
+            typing.dialect, &format!("{p}sc_expr"), &format!("{p}sc_arg1_text"),
+        ));
     }
     if strict {
         let columns = if has_arith_col {

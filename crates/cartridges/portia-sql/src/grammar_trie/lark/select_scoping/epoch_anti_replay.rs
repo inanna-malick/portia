@@ -45,8 +45,7 @@ impl CompiledReadRelationSpec {
         {
             let rhs = format!("{qual_prefix} any_name");
             return ScopedColumnTyping {
-                strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                dialect,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(rhs.clone()),
                 text_col_ref_rhs: Some(rhs),
@@ -54,8 +53,7 @@ impl CompiledReadRelationSpec {
             };
         }
         ScopedColumnTyping {
-            strict_pg_operands: dialect == SqlDialectKind::Postgres,
-            sqlite_functions: dialect == SqlDialectKind::Sqlite,
+            dialect,
             num_col_ref_rhs: self
                 .num_term_name
                 .as_ref()

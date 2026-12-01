@@ -36,10 +36,9 @@ const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 
 /// Column-reference typing for a scoped expression family across numeric, general non-numeric,
 /// strict `TEXT`-affinity, and (on PostgreSQL) strict `Boolean` columns.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ScopedColumnTyping {
-    pub strict_pg_operands: bool,
-    pub sqlite_functions: bool,
+    pub dialect: SqlDialectKind,
     pub num_col_ref_rhs: Option<String>,
     pub non_num_col_ref_rhs: Option<String>,
     pub text_col_ref_rhs: Option<String>,
@@ -63,8 +62,7 @@ impl ScopedColumnTyping {
             }
         }
         Self {
-            strict_pg_operands: self.strict_pg_operands,
-            sqlite_functions: self.sqlite_functions,
+            dialect: self.dialect,
             num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
             non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
             text_col_ref_rhs: append_rhs(self.text_col_ref_rhs.as_deref(), extra_text),
@@ -471,19 +469,15 @@ pub(super) fn emit_select_scoping_rules(
                 &rel_specs,
                 dedup_schemas,
                 dialect,
+                partition,
                 has_catalog_columns,
+                None,
                 false,
             );
         }
         return qual_rules;
     }
 
-    let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns, rel_specs.len() >= 2);
-        " | analytical_select"
-    } else {
-        ""
-    };
     let mut seen_columns = BTreeSet::new();
     let share_projection = rel_specs.len() > MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
         && rel_specs.iter().all(|rel| {
@@ -493,6 +487,14 @@ pub(super) fn emit_select_scoping_rules(
                 && rel.col_keys.iter().all(|key| seen_columns.insert(key))
         });
     let separate_join = !share_projection && (rel_specs.len() > 1 || any_self_fk);
+    let unique_columns = multi_join::unique_join_columns(&rel_specs);
+    let analytical_root = analytical && epoch_scope.required_unread_tables.is_none();
+    let extra = if analytical_root {
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join);
+        " | analytical_root_select"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         "select_stmt\t: select_single_ordered{}{extra}",
@@ -502,20 +504,15 @@ pub(super) fn emit_select_scoping_rules(
             ""
         }
     );
+    out.push_str("limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n");
+    let suffix = if analytical_root { " | anal_compound_suffix" } else { "" };
+    let _ = writeln!(out, "compound_tail\t: compound_operator select_core limit_tail?{suffix}");
     if rel_specs.len() == 1 && !any_self_fk {
-        out.push_str(concat!(
-            "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-            "compound_tail\t: compound_operator select_core limit_tail?\n",
-            "select_core\t: select_single_core\n",
-        ));
+        out.push_str("select_core\t: select_single_core\n");
         single_table::emit_single_rel_core_and_ordered(out, rel_specs[0].unscoped_wildcard_seen);
         return qual_rules;
     }
 
-    out.push_str(concat!(
-        "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-        "compound_tail\t: compound_operator select_core limit_tail?\n",
-    ));
     let _ = writeln!(
         out,
         "select_core: select_single_core{}",
@@ -536,7 +533,9 @@ pub(super) fn emit_select_scoping_rules(
         &qual_rules,
         all_schemas_using.as_ref(),
         &discovered_pairs,
+        &unique_columns,
         separate_join,
+        analytical && epoch_scope.required_unread_tables.is_none(),
     );
     qual_rules
 }

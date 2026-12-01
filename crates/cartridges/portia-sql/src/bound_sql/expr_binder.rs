@@ -798,7 +798,7 @@ pub(crate) fn infer_result_type(
                 "IIF" => widen_non_null_types(arg_exprs.iter().skip(1).map(|e| infer(e))),
                 "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING"
                 | "REPLACE" | "PRINTF" | "FORMAT" | "HEX" | "QUOTE" | "CHAR" | "GROUP_CONCAT"
-                | "CONCAT" | "CONCAT_WS" | "TYPEOF" => {
+                | "STRING_AGG" | "CONCAT" | "CONCAT_WS" | "TYPEOF" => {
                     ExprResultType::Known(CanonicalSqlType::Text)
                 }
                 "ZEROBLOB" | "RANDOMBLOB" | "UNHEX" => {

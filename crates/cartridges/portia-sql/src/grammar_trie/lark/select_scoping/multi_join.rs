@@ -7,19 +7,36 @@ use std::fmt::Write as _;
 use crate::schema::TableSchema;
 
 use crate::backend::SqlDialectKind;
-use crate::TableName;
 
 use super::super::keywords_and_idents::compile_schema_ident_terminal;
 use super::super::numeric_exprs::{
     column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
 };
-use super::expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
+use super::expr_family::{emit_agg_expr_rules, emit_expr_family};
 use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select};
 use super::using_pairs::emit_shared_using_pair_rules;
 use super::{
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules,
     ScopedColumnTyping,
 };
+
+/// A self-referencing physical relation can occupy both ends of the closed
+/// self-FK production. Its bare columns consequently have two possible owners.
+pub(super) fn unique_join_columns(relations: &[CompiledReadRelationSpec]) -> BTreeSet<&str> {
+    if relations.len() < 2 || relations.iter().any(|relation| relation.untyped_any) {
+        return BTreeSet::new();
+    }
+    let mut owners = BTreeMap::<&str, usize>::new();
+    for relation in relations {
+        for key in &relation.col_keys {
+            *owners.entry(key).or_default() += 1 + usize::from(relation.has_self_fk);
+        }
+    }
+    owners
+        .into_iter()
+        .filter_map(|(key, count)| (count == 1).then_some(key))
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_homonym_qualified_join_rules(
@@ -32,39 +49,14 @@ pub(super) fn emit_homonym_qualified_join_rules(
     qual_rules: &QualifiedColumnRules,
     all_schemas_using: Option<&AllSchemasUsing>,
     discovered_pairs: &[DiscoveredUsingPair],
+    unique_columns: &BTreeSet<&str>,
     separate_join: bool,
+    analytical_aliases: bool,
 ) {
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
 
-    let allow_unqualified_unique =
-        multi_table_available && dedup_schemas.iter().all(|sc| !sc.columns.is_empty());
-
-    let mut key_table_count: BTreeMap<String, usize> = BTreeMap::new();
-    if allow_unqualified_unique {
-        for sc in dedup_schemas {
-            let self_tbl_key = TableName::for_dialect(&sc.table_name, dialect);
-            let weight = if sc
-                .foreign_keys
-                .iter()
-                .any(|fk| TableName::for_dialect(&fk.parent_table, dialect) == self_tbl_key)
-            {
-                2
-            } else {
-                1
-            };
-            let mut seen_in_table = BTreeSet::new();
-            for col in &sc.columns {
-                let trimmed = col.name.trim();
-                if !trimmed.is_empty() {
-                    let key = column_homonym_key(trimmed, dialect);
-                    if seen_in_table.insert(key.clone()) {
-                        *key_table_count.entry(key).or_insert(0) += weight;
-                    }
-                }
-            }
-        }
-    }
+    let allow_unqualified_unique = !unique_columns.is_empty();
 
     let cross_sets = partition_columns_by_homonym(
         dedup_schemas.iter().flat_map(|sc| sc.columns.iter()),
@@ -73,10 +65,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let uniq_num_term = if allow_unqualified_unique {
         let uniq_nums = cross_sets.strictly_numeric.iter().copied().filter(|c| {
-            key_table_count
-                .get(&column_homonym_key(c, dialect))
-                .copied()
-                == Some(1)
+            unique_columns.contains(column_homonym_key(c, dialect).as_str())
         });
         compile_schema_ident_terminal(uniq_nums, "JOIN_UNIQ_NUM_COL_IDENT", dialect).map(|def| {
             terminal_defs.push(def);
@@ -93,10 +82,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             .copied()
             .chain(cross_sets.homonym_mixed.iter().copied())
             .filter(|c| {
-                key_table_count
-                    .get(&column_homonym_key(c, dialect))
-                    .copied()
-                    == Some(1)
+                unique_columns.contains(column_homonym_key(c, dialect).as_str())
             });
         compile_schema_ident_terminal(uniq_non_nums, "JOIN_UNIQ_NON_NUM_COL_IDENT", dialect).map(
             |def| {
@@ -110,10 +96,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let uniq_text_term = if allow_unqualified_unique {
         let uniq_texts = cross_sets.strictly_text.iter().copied().filter(|c| {
-            key_table_count
-                .get(&column_homonym_key(c, dialect))
-                .copied()
-                == Some(1)
+            unique_columns.contains(column_homonym_key(c, dialect).as_str())
         });
         compile_schema_ident_terminal(uniq_texts, "JOIN_UNIQ_STR_COL_IDENT", dialect).map(|def| {
             terminal_defs.push(def);
@@ -125,10 +108,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let uniq_bool_term = if allow_unqualified_unique {
         let uniq_bools = cross_sets.strictly_boolean.iter().copied().filter(|c| {
-            key_table_count
-                .get(&column_homonym_key(c, dialect))
-                .copied()
-                == Some(1)
+            unique_columns.contains(column_homonym_key(c, dialect).as_str())
         });
         compile_schema_ident_terminal(uniq_bools, "JOIN_UNIQ_BOOL_COL_IDENT", dialect).map(|def| {
             terminal_defs.push(def);
@@ -185,7 +165,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     }
 
-    let join_typing = match partition {
+    let mut join_typing = match partition {
         SelectExprColumnPartition::AllUntyped => {
             let mut parts = Vec::new();
             if multi_table_available && qual_rules.has_qual_any {
@@ -200,8 +180,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
             let joined = parts.join(" | ");
             ScopedColumnTyping {
-                strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                dialect,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(joined.clone()),
                 text_col_ref_rhs: Some(joined),
@@ -248,8 +227,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             if num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
                 let any_rhs = format!("{self_prefix} any_name");
                 ScopedColumnTyping {
-                    strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                    sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                    dialect,
                     num_col_ref_rhs: None,
                     non_num_col_ref_rhs: Some(any_rhs.clone()),
                     text_col_ref_rhs: Some(any_rhs),
@@ -257,8 +235,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 }
             } else {
                 ScopedColumnTyping {
-                    strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                    sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                    dialect,
                     num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
                     non_num_col_ref_rhs: (!non_num_parts.is_empty())
                         .then(|| non_num_parts.join(" | ")),
@@ -269,8 +246,29 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     };
 
-    emit_scoped_expr_family(out, "jn_", &join_typing, true, true);
-    emit_scoped_expr_family(out, "jn_sc_", &join_typing, true, false);
+    let open_aliases = analytical_aliases && !unique_columns.is_empty();
+    if open_aliases {
+        // Physical table names already have table-specific column rules. An
+        // arbitrary correlation name is resolved by the final scope binder.
+        out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT \".\"\n");
+        for (rule, column) in [
+            (&mut join_typing.num_col_ref_rhs, "num_column_name"),
+            (&mut join_typing.non_num_col_ref_rhs, "non_num_column_name"),
+            (&mut join_typing.text_col_ref_rhs, "text_column_name"),
+            (&mut join_typing.bool_col_ref_rhs, "bool_column_name"),
+        ] {
+            if let Some(rule) = rule {
+                let column = if matches!(partition, SelectExprColumnPartition::AllUntyped) {
+                    "column_name"
+                } else {
+                    column
+                };
+                let _ = write!(rule, " | jn_alias_prefix {column}");
+            }
+        }
+    }
+    emit_expr_family(out, "jn_", &join_typing, true, true, open_aliases);
+    emit_expr_family(out, "jn_sc_", &join_typing, true, false, open_aliases);
     emit_agg_expr_rules(out, "jn_", "jn_sc_", &join_typing);
 
     let _ = writeln!(
@@ -401,13 +399,16 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     }
 
-    let wildcard_qual = match (multi_table_available, any_self_fk) {
+    let mut wildcard_qual = match (multi_table_available, any_self_fk) {
         (true, true) => format!("( table_name | {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
         (true, false) => "table_name \".\" \"*\"".to_string(),
         (false, true) => format!("( {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
         (false, false) => "table_name \".\" \"*\"".to_string(),
     };
 
+    if open_aliases {
+        wildcard_qual.push_str(r#" | jn_alias_prefix "*""#);
+    }
     let jn_constraint_rhs = match all_schemas_using {
         Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) if discovered_pairs.is_empty() => {
             format!("K_ON jn_sc_expr | {u_clause}")
@@ -457,27 +458,28 @@ pub(super) fn emit_homonym_qualified_join_rules(
         discovered_pairs,
         typed_shared,
         unread_join_terms,
+        analytical_aliases,
     );
-    emit_integrated_join_mealy_select(
-        out,
-        "select_join_multi_ordered",
-        "jno_",
-        "o_",
-        "jn_f_sc_ord",
-        "jn_f_agg_ord",
-        "jn_f_grp_ord",
-        &using_groups.head_prefixes,
-        &using_groups.from_prefixes,
-    );
-    emit_integrated_join_mealy_select(
-        out,
-        "select_join_multi",
-        "jnc_",
-        "c_",
-        "jn_f_sc_core",
-        "jn_f_agg_core",
-        "jn_f_grp_core",
-        &using_groups.head_prefixes,
-        &using_groups.from_prefixes,
-    );
+    // Distinct aliased sources and catalog JOINs use the same typed projections.
+    // Choose their FROM continuations after parsing each projection once.
+    let distinct_joins = open_aliases && rel_specs.len() <= u64::BITS as usize;
+    for (name, prefix, tag, ending) in [
+        ("select_join_multi_ordered", "jno_", "o_", "ord"),
+        ("select_join_multi", "jnc_", "c_", "core"),
+    ] {
+        let source = |kind: &str| {
+            let physical = format!("jn_f_{kind}_{ending}");
+            if !distinct_joins {
+                return physical;
+            }
+            let suffix = if ending == "ord" { " anal_compound_suffix?" } else { "" };
+            format!("( {physical} | aj_from_{kind}{suffix} )")
+        };
+        emit_integrated_join_mealy_select(
+            out, name, prefix, tag,
+            &source("sc"), &source("agg"), &source("grp"),
+            &using_groups.head_prefixes, &using_groups.from_prefixes,
+        );
+    }
+
 }

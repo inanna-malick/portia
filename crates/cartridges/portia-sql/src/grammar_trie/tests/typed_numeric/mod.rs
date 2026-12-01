@@ -451,6 +451,38 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
 }
 
 #[test]
+fn nested_aggregates_follow_dialect_and_call_layout() {
+    let schemas = [TableSchema::new("records", vec![col_nn("weight", "INTEGER"), col_nn("label", "TEXT"), col_nn("enabled", "BOOLEAN")])];
+    for dialect in SqlDialectKind::ALL {
+        let (aggregate, foreign) = match dialect {
+            SqlDialectKind::Sqlite => ("TOTAL(weight)", "GROUP_CONCAT(label SEPARATOR ',')"),
+            SqlDialectKind::Postgres => ("STRING_AGG(label, ',')", "TOTAL(weight)"),
+            SqlDialectKind::MySql => ("GROUP_CONCAT(label SEPARATOR ',')", "TOTAL(weight)"),
+        };
+        let grammar = crate::compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, dialect);
+        let mut accepted = vec![
+            format!("SELECT COALESCE({aggregate}, NULL) FROM records;"),
+            "SELECT ROUND (weight), NULLIF (weight, 0), SUBSTR (label, 1) FROM records;".into(),
+        ];
+        if dialect == SqlDialectKind::Sqlite {
+            accepted.push("SELECT COALESCE(GROUP_CONCAT(label, ','), '') FROM records;".into());
+            accepted.push("SELECT (SELECT TOTAL(r.weight) FROM records r);".into());
+        }
+        let mut rejected = vec![format!("SELECT COALESCE({foreign}, NULL) FROM records;")];
+        if dialect == SqlDialectKind::Postgres {
+            rejected.push("SELECT SUM(r.enabled) FROM records r;".into());
+        }
+        verify_suite_on_synthetic_and_qwen35(&GrammarAuditSuite {
+            name: format!("nested_dialect_aggregates_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(extract_lark(grammar)),
+            must_accept: accepted,
+            must_reject: rejected,
+            max_step_micros_budget: 500_000,
+        });
+    }
+}
+
+#[test]
 fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
     let mut schemas = fermentation_schema();
     schemas.push(TableSchema::new("notes", vec![col_pk("note_id", "INTEGER")]));
@@ -601,6 +633,7 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
             "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
             "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT a.c1 FROM t a JOIN t2 b ON a.c1=b.col_only_in_t2;".into(),
             "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
@@ -623,6 +656,20 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "UPDATE t SET col_only_in_t2 = 1;".into(),
             "UPDATE t2 SET c1 = 1;".into(),
         ];
+        if dialect == SqlDialectKind::Postgres {
+            must_reject.extend([
+                "INSERT INTO t VALUES (TRUE, 'ok', 3);".into(),
+                "INSERT INTO t VALUES (CURRENT_DATE, 'ok', 3);".into(),
+                "INSERT INTO t VALUES (CAST(1 AS BOOLEAN), 'ok', 3);".into(),
+            ]);
+        }
+        let with_default = "INSERT INTO t VALUES (1, 'ok', DEFAULT), (2, DEFAULT, 3);".to_owned();
+        if dialect == SqlDialectKind::Sqlite {
+            must_reject.push(with_default);
+        } else {
+            must_accept.push(with_default);
+            must_reject.push("INSERT INTO t VALUES (1, 'ok', DEFAULT + 1);".into());
+        }
         if dialect == SqlDialectKind::Sqlite {
             must_accept.push("INSERT INTO t (c2) VALUES ('solo');".into());
         } else {

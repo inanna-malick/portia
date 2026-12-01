@@ -292,7 +292,11 @@ pub(super) fn emit_shared_using_pair_rules(
     pairs: &[DiscoveredUsingPair],
     all_shared: Option<&AllSharedUsingSpec>,
     unread_join_terms: Option<(&str, Option<&str>)>,
+    analytical_aliases: bool,
 ) -> UsingMealyGroups {
+    // USING merges its named key even when either physical relation is aliased.
+    let suffix = if analytical_aliases { " anal_alias?" } else { "" };
+
     let require_unread =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
     let mut group_clauses: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -301,7 +305,8 @@ pub(super) fn emit_shared_using_pair_rules(
 
     for pair in pairs {
         let (ri, rj) = (&rel_specs[pair.i], &rel_specs[pair.j]);
-        let (ti, tj) = (&ri.tbl_term_name, &rj.tbl_term_name);
+        let ti = format!("{}{suffix}", ri.tbl_term_name);
+        let tj = format!("{}{suffix}", rj.tbl_term_name);
         let on_rhs = format!("K_ON uk{}_sc_expr", pair.group_idx);
         let hp = format!("up{}_{}_", pair.i, pair.j);
         let all_hops = collect_pair_extra_hop_branches(pair, rel_specs, &on_rhs, false);
@@ -481,12 +486,12 @@ pub(super) fn emit_shared_using_pair_rules(
         } else if shared.cols.len() == 1 {
             let _ = writeln!(
                 out,
-                "u_all_hop\t: join_operator table_or_subquery {u_sh}\njoin_using_all_clause\t: table_or_subquery u_all_hop ( u_all_hop ( u_all_hop )? )?"
+                "u_all_hop\t: join_operator table_or_subquery{suffix} {u_sh}\njoin_using_all_clause\t: table_or_subquery{suffix} u_all_hop ( u_all_hop ( u_all_hop )? )?"
             );
         } else {
             let _ = writeln!(
                 out,
-                "join_using_all_clause\t: table_or_subquery join_operator table_or_subquery {u_sh}"
+                "join_using_all_clause\t: table_or_subquery{suffix} join_operator table_or_subquery{suffix} {u_sh}"
             );
         }
         let col_refs: Vec<&DiscoveredUsingCol> = shared.cols.iter().collect();
