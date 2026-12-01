@@ -324,8 +324,8 @@ pub struct CategoryCompileOptions {
     pub use_strict_pre_divergence_cursors: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub twin_family_groups: Vec<TwinFamilyFitGroup>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub twin_family_groups_by_layer: BTreeMap<usize, Vec<TwinFamilyFitGroup>>,
+    #[serde(default, with = "crate::wire::layer::keyed_by_layer", skip_serializing_if = "BTreeMap::is_empty")]
+    pub twin_family_groups_by_layer: portia_core::LayerMap<Vec<TwinFamilyFitGroup>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -337,8 +337,8 @@ pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub norm_weight: Vec<f64>,
     /// Raw post-attention RMSNorm weights at measured host layers.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub norm_weight_by_layer: BTreeMap<usize, Vec<f64>>,
+    #[serde(default, with = "crate::wire::layer::keyed_by_layer", skip_serializing_if = "BTreeMap::is_empty")]
+    pub norm_weight_by_layer: portia_core::LayerMap<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rmsnorm_convention: Option<RmsNormWeightConvention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -403,7 +403,7 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
 
 impl CategoryCompileOptions {
     pub(super) fn twin_groups_at(&self, layer: usize) -> &[TwinFamilyFitGroup] {
-        self.twin_family_groups_by_layer.get(&layer).unwrap_or(&self.twin_family_groups)
+        self.twin_family_groups_by_layer.get(&portia_core::LayerIndex::new(layer)).unwrap_or(&self.twin_family_groups)
     }
 }
 
@@ -961,7 +961,7 @@ pub(super) fn hydrate_top_level_geometry(
     let layer_specific = spec.placement_measurements.is_some() && hosts.len() > 1;
     let mut norm_scale_by_layer = BTreeMap::new();
     for &layer in &hosts {
-        let raw = spec.norm_weight_by_layer.get(&layer)
+        let raw = spec.norm_weight_by_layer.get(&portia_core::LayerIndex::new(layer))
             .or_else(|| sc_mats.and_then(|m| m.get(&format!("geometry.norm_weight.{layer}"))).and_then(|rows| rows.first()))
             .or_else(|| spec.native_mlp_blocks.iter().find(|block| layer_specific && block.layer_idx == layer)
                 .map(|block| &block.post_attn_norm_weight).filter(|row| !row.is_empty()));
