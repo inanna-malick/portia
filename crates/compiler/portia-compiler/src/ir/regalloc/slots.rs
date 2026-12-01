@@ -8,13 +8,32 @@ use crate::ir::regalloc::{
     RegisterAllocationPlan, SubtreeSummary,
 };
 use crate::ir::TriggerHandle;
-use portia_core::{LayerIndex, MountPolicy};
+use portia_arch::ir_id::ClipboardSlotId;
+use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
+type DriverBanks = BTreeMap<ClipboardSlotId, BTreeSet<CartridgeBank>>;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+struct Reservation {
+    mount: MountPolicy,
+    lo: usize,
+    hi: usize,
+    driver: Option<ClipboardSlotId>,
+}
+
+impl Reservation {
+    fn protects_against(&self, other: MountPolicy, banks: &DriverBanks) -> bool {
+        match (self.driver, other) {
+            (Some(slot), MountPolicy::DynamicBank(bank)) => !banks[&slot].contains(&bank),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Default)]
 struct LayerSlotBook {
     static_floor: usize,
-    occupied: Vec<(MountPolicy, usize, usize)>,
+    occupied: Vec<Reservation>,
 }
 
 impl LayerSlotBook {
@@ -39,6 +58,8 @@ impl LayerSlotBook {
     fn alloc(
         &mut self,
         policy: MountPolicy,
+        driver: Option<ClipboardSlotId>,
+        banks: &DriverBanks,
         layer: usize,
         span: usize,
         cap: usize,
@@ -50,17 +71,20 @@ impl LayerSlotBook {
         };
         loop {
             let hi = lo + span;
-            let conflict = self.occupied.iter().find(|&&(other_pol, o_lo, o_hi)| {
+            let reservation = Reservation { mount: policy, lo, hi, driver };
+            let conflict = self.occupied.iter().find(|other| {
+                let other_pol = other.mount;
                 let same_region = matches!(
                     (policy, other_pol),
                     (MountPolicy::PermanentStatic, MountPolicy::PermanentStatic)
                 ) || (!matches!(policy, MountPolicy::PermanentStatic)
                     && !matches!(other_pol, MountPolicy::PermanentStatic)
                     && policy.co_mounted_with(other_pol));
-                same_region && lo < o_hi && o_lo < hi
+                (same_region || reservation.protects_against(other_pol, banks) || other.protects_against(policy, banks))
+                    && lo < other.hi && other.lo < hi
             });
-            if let Some(&(_, _, o_hi)) = conflict {
-                lo = o_hi;
+            if let Some(other) = conflict {
+                lo = other.hi;
             } else {
                 if hi > cap {
                     return Err(V2CompilerError::SlotCapacityExhausted {
@@ -70,7 +94,7 @@ impl LayerSlotBook {
                         capacity: cap,
                     });
                 }
-                self.occupied.push((policy, lo, hi));
+                self.occupied.push(reservation);
                 return Ok((lo, hi));
             }
         }
@@ -137,11 +161,17 @@ pub(super) fn finalize_register_plan(
     let mut global_labels = BTreeSet::new();
     let mut uid_meta: BTreeMap<usize, (String, MountPolicy, TriggerHandle, LayerIndex)> =
         BTreeMap::new();
+    let mut driver_banks = DriverBanks::new();
     let mut labels_and_spans = Vec::with_capacity(summary.wires.len());
 
     for (leaf_index, w) in summary.wires.iter().enumerate() {
         let layer_idx = w.host_layer;
         let span = w.span.clone().unwrap_or_default();
+        if let Some((slot, bank)) = super::phase_carrier::declared_driver(&w.wire, span.mount)? {
+            if !driver_banks.entry(slot).or_default().insert(bank) {
+                return Err(V2CompilerError::WireIntegrity("multiple phase carriers drive the same installed slot in one bank".into()));
+            }
+        }
         let label = scoped_label(w, leaf_index);
         if !global_labels.insert(label.clone()) {
             return Err(V2CompilerError::DuplicateRuleName { rule: label });
@@ -194,11 +224,14 @@ pub(super) fn finalize_register_plan(
         }
         let wire_bank_key = span.mount.wire_key().to_string();
         let inhibited_by = resolve_inhib(span.mount, &w.inhibited_by_uids);
+        if matches!(w.wire.organ(), crate::ir::Organ::PhaseCarrier { .. }) && !inhibited_by.is_empty() {
+            return Err(V2CompilerError::WireIntegrity("a bank-presence carrier has no conditional inhibitor".into()));
+        }
         let inhib_key: Vec<(TriggerHandle, LayerIndex)> =
             inhibited_by.iter().map(|r| (r.trigger, r.layer)).collect();
         let key: CoalesceKey = (
             (w.wire.required_slot_span() == 0
-                || matches!(w.wire.organ(), crate::ir::Organ::MarginAssist { .. }))
+                || matches!(w.wire.organ(), crate::ir::Organ::MarginAssist { .. } | crate::ir::Organ::PhaseCarrier { .. }))
             .then_some(w.uid),
             predecessor_groups.iter().copied().collect(),
             w.wire.trigger(),
@@ -258,12 +291,17 @@ pub(super) fn finalize_register_plan(
 
     let mut max_used = 0usize;
     for g in &mut groups {
+        let wire = &allocated_wires[g.member_wire_indices[0]].wire;
+        let driver = match wire.organ() {
+            crate::ir::Organ::PhaseCarrier { installed_slot, .. } => Some(*installed_slot),
+            _ => None,
+        };
         let (rel_lo, rel_hi) = books.entry(g.host_mlp_layer).or_default().alloc(
             g.mount_policy,
+            driver,
+            &driver_banks,
             g.host_mlp_layer,
-            allocated_wires[g.member_wire_indices[0]]
-                .wire
-                .required_slot_span(),
+            wire.required_slot_span(),
             widened_slot_capacity,
         )?;
         g.rel_slot_lo = rel_lo;

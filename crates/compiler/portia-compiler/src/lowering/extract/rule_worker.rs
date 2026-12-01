@@ -83,7 +83,7 @@ pub(crate) fn extract_leaf_generator(
     let mode_grammar_entry = extract_mode_grammar_entry(&alloc.span);
 
     match alloc.wire.organ() {
-        Organ::MarginAssist { .. } | Organ::PinIntent { .. } | Organ::DampHeadwind { .. } => {
+        Organ::PhaseCarrier { .. } | Organ::MarginAssist { .. } | Organ::PinIntent { .. } | Organ::DampHeadwind { .. } => {
             Err(V2CompilerError::WireIntegrity(
                 "physical organs must lower independently before tangent-generator coalescing"
                     .into(),
