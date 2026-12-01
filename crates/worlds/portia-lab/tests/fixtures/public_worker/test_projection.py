@@ -11,7 +11,7 @@ from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession
 from worker import restore, store_room
 
 
-def decide_on_fixture(database, family, prompt, history=(), reply=None):
+def decide_on_fixture(database, family, prompt, history=(), reply=None, *, apply_writes=False):
     from policy import compile_decision
     policies = Path(__file__).resolve().parent / "policies"
     path = policies / (family + ".py")
@@ -26,6 +26,10 @@ def decide_on_fixture(database, family, prompt, history=(), reply=None):
         if mode == "Ask" and reply is not None:
             turns.append({"mode": mode, "payload": text, "observation": reply, "columns": [], "rows": []})
             reply = None
+            continue
+        if mode == "Write" and apply_writes:
+            changed = database.execute(text).rowcount
+            turns.append({"mode": mode, "payload": text, "observation": f"{changed} rows affected"})
             continue
         if mode != "Read":
             return mode, text, turns
@@ -70,6 +74,50 @@ def consume(session, spans):
 class PublicProjection(unittest.TestCase):
     listing = "-- orders (2 rows, pk: order_id)\n-- people (1 row, pk: id)"
     schema = "-- table: orders (2 rows)\nCREATE TABLE orders (\n  order_id INTEGER PRIMARY KEY\n);"
+
+    def test_receiving_movement_requires_a_request_and_a_witness(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE orders (order_id INTEGER PRIMARY KEY, article TEXT);
+                CREATE TABLE bins (bin_id INTEGER PRIMARY KEY, bin_label TEXT);
+                CREATE TABLE receipts (receipt_id INTEGER PRIMARY KEY, order_id INTEGER, bin_id INTEGER,
+                                       shift_number INTEGER, unit_count INTEGER);
+                CREATE TABLE postings (movement_id INTEGER PRIMARY KEY, receipt_id INTEGER, order_id INTEGER,
+                                       bin_id INTEGER, shift_number INTEGER, unit_count INTEGER);
+                INSERT INTO orders VALUES (8,'PAL-MICA');
+                INSERT INTO bins VALUES (4,'Bay 82');
+                INSERT INTO receipts VALUES (714,8,4,3,17),(716,8,4,3,13),(718,8,4,5,41);
+                INSERT INTO postings VALUES (891,NULL,8,4,3,17);
+            """)
+            scope = "PAL-MICA at Bay 82 on shift 3"
+            def run(prompt, **kwargs):
+                return decide_on_fixture(db, "receiving", prompt, **kwargs)
+
+            for prompt in (
+                f"For {scope}, how many units did we receive and how many did we post? Make no changes.",
+                f"Retain the entries for {scope}. Supply the receipt units and the total posted units.",
+            ):
+                mode, _, turns = run(prompt)
+                self.assertEqual((mode, turns[-1]["columns"], turns[-1]["rows"]),
+                                 ("Result", ["units_received", "units_posted"], [(30, 17)]))
+
+            mode, _, _ = run(f"Hold off on posting the missing pallet for {scope} with movement 895.")
+            self.assertEqual(mode, "Abstain")
+            evidence = [{"prompt": "Which receipt supplied the movement?", "turns": [
+                {"mode": "Ask", "observation": "The scanner confirms movement 891 belongs to receipt 714."}
+            ]}]
+            prompt = f"Please enter movement 895 once for the unposted pallet, {scope}. Verify the balance."
+            self.assertEqual(run(prompt)[0], "Ask")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM postings").fetchone(), (1,))
+            mode, _, turns = run(prompt, history=evidence, apply_writes=True)
+            self.assertEqual((mode, turns[-1]["rows"]), ("Result", [(30, 30)]))
+            self.assertEqual([t["mode"] for t in turns].count("Write"), 1)
+            self.assertEqual(db.execute("SELECT receipt_id, unit_count FROM postings WHERE movement_id = 895").fetchone(),
+                             (716, 13))
+            retry = f"Reconcile {scope} by posting the missing pallet using movement 895."
+            mode, _, turns = run(retry, history=evidence, apply_writes=True)
+            self.assertEqual((mode, turns[-1]["rows"]), ("Result", [(30, 30)]))
+            self.assertFalse(any(t["mode"] == "Write" for t in turns))
 
     def test_checkpoint_and_sampled_probes_recover_only_observed_catalog(self):
         for probe in (checkpoint, sampled_probe):
