@@ -44,6 +44,24 @@ fn decode_hf_token_piece(
         }
     }
     if uses_byte_level {
+        // Printable ASCII bytes map to themselves, including after the
+        // standard GPT-2 space/newline markers. Avoid decoding a Unicode
+        // scalar at a time for these common complete token pieces.
+        if raw.is_ascii() {
+            return raw.as_bytes().to_vec();
+        }
+        if let Some((prefix, rest)) = raw
+            .strip_prefix('Ġ')
+            .map(|s| (b' ', s))
+            .or_else(|| raw.strip_prefix('Ċ').map(|s| (b'\n', s)))
+        {
+            if rest.as_bytes().iter().all(u8::is_ascii_graphic) {
+                let mut bytes = Vec::with_capacity(rest.len() + 1);
+                bytes.push(prefix);
+                bytes.extend_from_slice(rest.as_bytes());
+                return bytes;
+            }
+        }
         let mut out = Vec::with_capacity(raw.len());
         let mut all_mapped = true;
         for ch in raw.chars() {
@@ -133,7 +151,8 @@ fn entries_from_effective(
     };
     let mut slots = vec![None; base_size];
     let mut set = |id: u32, piece: &str, added: bool, special: bool| -> Result<(), TensorVmError> {
-        let is_stop = stops.contains(&id) || STANDARD_STOP_STRINGS.contains(&piece);
+        let is_stop = stops.contains(&id)
+            || (piece.starts_with('<') && STANDARD_STOP_STRINGS.contains(&piece));
         let entry = Some(VocabTokenEntry {
             token_id: id,
             piece_bytes: if added || is_stop {

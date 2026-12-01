@@ -17,6 +17,7 @@ use crate::{
 };
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -34,12 +35,17 @@ pub struct TensorVmBundle {
     pub safetensors_bytes: Vec<u8>,
 }
 
-fn i32_slice_as_le_bytes(data: &[i32]) -> Vec<u8> {
-    let mut bytes = vec![0u8; data.len() * 4];
-    for (dst, &v) in bytes.chunks_exact_mut(4).zip(data) {
-        dst.copy_from_slice(&v.to_le_bytes());
+fn i32_slice_as_le_bytes(data: &[i32]) -> Cow<'_, [u8]> {
+    // safetensors writes little-endian values. On native little-endian hosts
+    // the serialized view can borrow the compiled table through publication.
+    #[cfg(target_endian = "little")]
+    {
+        Cow::Borrowed(bytemuck::cast_slice(data))
     }
-    bytes
+    #[cfg(target_endian = "big")]
+    {
+        Cow::Owned(data.iter().flat_map(|n| n.to_le_bytes()).collect())
+    }
 }
 
 fn i32_slice_as_i16_le_bytes(data: &[i32], name: &str) -> Result<Vec<u8>, TensorVmError> {
@@ -153,7 +159,7 @@ fn serialize_bundle_safetensors(
     mealy: &CompiledMealyTables,
 ) -> Result<(Vec<u8>, usize), TensorVmError> {
     let k_eff = mealy.num_keywords.max(1);
-    let named_specs: Vec<(&str, Vec<usize>, Vec<u8>)> = vec![
+    let named_specs = vec![
         (
             "lexer_table",
             vec![lexer.vocab_size, NUM_LEX_ATTRS],
@@ -347,6 +353,10 @@ fn serialize_bundle_safetensors(
         Vec::with_capacity(mealy.num_prompt_latch_states * mealy.num_prompt_latch_classes);
     for pair in mealy.prompt_latch_rule_hits.chunks_exact(2) {
         let key = [pair[0], pair[1]];
+        if key == [0, 0] {
+            hit_indices.push(0);
+            continue;
+        }
         let idx = *hit_palette_map.entry(key).or_insert_with(|| {
             let id = (hit_palette.len() / 2) as i32;
             hit_palette.push(key[0]);
