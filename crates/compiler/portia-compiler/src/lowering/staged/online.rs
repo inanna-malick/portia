@@ -133,6 +133,7 @@ impl<'a> StageForwardRequest<'a> {
         }
         let source = &evidence.physical_histories;
         let order = stage.receiver_inputs(alloc);
+        let cursors = stage.receiver_cursors(alloc)?;
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
@@ -153,6 +154,8 @@ impl<'a> StageForwardRequest<'a> {
                     .get(row)
                     .ok_or_else(|| bad("online source references absent tape"))?;
                 origin.verify_effective_banks(&BTreeSet::new())?;
+                let last = origin.spans.last().ok_or_else(|| bad("source history lacks its final cursor"))?;
+                cursors[&key].verify(last.requested_bank)?;
                 if bank_routing_plan.is_some_and(|r| {
                     origin.spans.iter().any(|s| {
                         !r.steered_banks.contains(&s.requested_bank)
