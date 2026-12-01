@@ -10,7 +10,6 @@ use super::super::{
 use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
 use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
-use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
     tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ScenarioBranchNode,
@@ -66,7 +65,7 @@ fn span_matches(a: &EpisodeWireSpan, b: &EpisodeWireSpan) -> bool {
 
 fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
     tape.iter()
-        .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. }))
+        .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::EnvironmentSocket { .. }))
 }
 
 /// Match the original workload at the original size before searching. At reduced
@@ -103,9 +102,10 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
     // turn indexes. Preserve every prompt segment, mount, token and byte in order.
     prompts(&original.history_spans).count() == prompts(&regenerated.history_spans).count()
         && prompts(&original.history_spans).zip(prompts(&regenerated.history_spans)).all(|(a, b)| {
-            matches!((&a.kind, &b.kind),
-                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
-                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after }) if left == right && after <= before)
+            (matches!((&a.kind, &b.kind),
+                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before, access_change: previous },
+                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after, access_change: next }) if left == right && previous == next && after <= before)
+                || matches!((&a.kind, &b.kind), (EpisodeSpanKind::EnvironmentSocket { .. }, EpisodeSpanKind::EnvironmentSocket { .. })) && a.kind == b.kind)
                 && same_pen_and_banks(a, b) && a.text == b.text && a.token_ids == b.token_ids
         })
 }
@@ -300,8 +300,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
     if pairs.records.is_empty() {
         return Ok(());
     }
-    let tokenizer =
-        TokenizerHarness::from_hf_tokenizer_json(&setup.checkpoint_dir.join("tokenizer.json"))?;
+    let tokenizer = &setup.tokenizer.harness;
     let mut driver = ReplayWorker {
         worker,
         setup,
@@ -363,10 +362,10 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             replay,
             |[a, b]| {
                 if ![a, b].into_iter().all(|arm| super::verify_next_sql_payload(
-                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
+                    tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
                 )) { return None; }
                 verify_observation_fork(
-                    &tokenizer,
+                    tokenizer,
                     &a.history_spans,
                     &b.history_spans,
                     a.history_spans.len().checked_sub(1)?,

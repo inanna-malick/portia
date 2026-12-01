@@ -325,6 +325,7 @@ fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
     let runtime = WorkerRuntimeArgs {
         model: "0.8b-base".to_string(),
         policy: SqlSessionPolicyFlags {
+            caller: Default::default(),
             isolate_copy: false,
             read_only: true,
             yolo: false,

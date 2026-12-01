@@ -97,6 +97,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     assert!(past.probe_wire_sql().unwrap().contains("past the last of 5 matching tables"));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
     assert_eq!(page.rows.len(), 5);
+    let describe = driver.execute_turn(Mode::Probe, "DESCRIBE log_44;", |_| unreachable!());
+    assert!(describe.probe_wire_sql().is_some());
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&read).unwrap();
     assert!(wire.contains("(0 rows)\n-- session_access: READ_ONLY (writes disabled)"));
@@ -429,14 +431,23 @@ fn describe_count_uses_complete_read_evidence_and_validates_recorded_qualifiers(
     use crate::session::{render_describe_table_ddl_sketch, witnessed_describe_prefix, LiveSqlSessionDriver};
     use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
     let driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE t(id INTEGER); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+        "CREATE TABLE t(id INTEGER DEFAULT (7 + 2)); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
          SELECT i+1 FROM n WHERE i < 2001) INSERT INTO t SELECT i FROM n;"
     ).unwrap();
     let catalog = driver.inspect_schema_metadata().unwrap();
     let table = &catalog[0];
     // The 2,000-row sketch cannot measure this total. A complete COUNT(*) can.
     let live = render_describe_table_ddl_sketch(Some(driver.backend()), table);
-    assert!(live.starts_with("-- table: t (2001 rows)"));
+    assert!(live.starts_with("-- table: t (2001 rows) (sampled 2000 rows)\n"));
+    assert!(live.contains("id INTEGER DEFAULT (7 + 2)"));
+    let witness = |body: &str| witnessed_describe_prefix(body, &[table], "DESCRIBE t;", SqlDialectKind::Sqlite);
+    assert_eq!(witness(&live), 1);
+    let historical = live.replace(" (sampled 2000 rows)", "").replace(" DEFAULT (7 + 2)", "");
+    assert_eq!(witness(&historical), 1);
+    for forged in ["020", "2001", "invalid"] {
+        assert_eq!(witness(&live.replace("sampled 2000", &format!("sampled {forged}"))), 0);
+    }
+    assert_eq!(witness(&live.replace("DEFAULT (7 + 2)", "DEFAULT (7 - 2)")), 0);
     for count in [Unknown, Exact(0), AtLeast(100_000), Estimate(42)] {
         let recorded = render_describe_table_ddl_sketch(None, &table.clone().with_row_count(count));
         assert!(recorded.starts_with(&format!("-- table: t ({count} rows)")));
@@ -486,10 +497,6 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
     let schemas = vec![bgp_schema, audit_schema];
 
-    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("subquery_stmt"));
-    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("insert_num_val"));
-    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
-
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
             compile_sqlite_lark_grammar_for_schemas(&schemas, unconstrained_mode),
@@ -510,34 +517,55 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     else {
         panic!("expected LarkGrammar for Mode::Probe");
     };
-    assert!(probe_lark.contains("start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?"));
-    assert!(probe_lark.contains("table_name\t: SCHEMA_TABLE_IDENT"));
-    assert!(probe_lark.contains("bgp_incidents") && probe_lark.contains("bgp_incidents_audit_log"));
-    assert!(!probe_lark.contains('`'));
+    verify_lark_suite(
+        "SQLite schema probe",
+        probe_lark,
+        vec![
+            "SHOW TABLES".into(),
+            "DESCRIBE bgp_incidents;".into(),
+            "DESCRIBE bgp_incidents_audit_log".into(),
+        ],
+        vec![
+            "DESCRIBE undisclosed;".into(),
+            "DESCRIBE `bgp_incidents`;".into(),
+        ],
+    );
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
         compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
-    assert!(read_lark.contains("start: select_stmt \";\"?"));
-    assert!(read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
-    assert!(!read_lark.contains('`'));
-    for col in [
-        "incident_id",
-        "drop_rate_bps",
-        "legacy_drop_rate_v1",
-        "audit_actor",
-    ] {
-        assert!(read_lark.contains(col), "missing column {col}");
-    }
+    verify_lark_suite(
+        "SQLite schema read and bounded layout",
+        read_lark,
+        vec![
+            "    SELECT incident_id, drop_rate_bps, legacy_drop_rate_v1 FROM bgp_incidents;".into(),
+            "SELECT audit_actor FROM bgp_incidents_audit_log".into(),
+            "SELECT incident_id FROM bgp_incidents WHERE incident_id IN (SELECT incident_id FROM bgp_incidents_audit_log);".into(),
+        ],
+        vec![
+            "     SELECT incident_id FROM bgp_incidents;".into(),
+            "SELECT `incident_id` FROM bgp_incidents;".into(),
+            "DELETE FROM bgp_incidents;".into(),
+        ],
+    );
 
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
         compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\"?"));
+    verify_lark_suite(
+        "SQLite schema write",
+        write_lark,
+        vec![
+            "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1".into(),
+            "INSERT INTO bgp_incidents (incident_id, drop_rate_bps) VALUES (2, 10);".into(),
+            "WITH c AS (SELECT incident_id FROM bgp_incidents) DELETE FROM bgp_incidents WHERE incident_id = 1;".into(),
+        ],
+        vec!["SELECT incident_id FROM bgp_incidents;".into(), "DELETE FROM undisclosed;".into()],
+    );
 
     let grammar = LegalModeSet::all();
     assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
@@ -699,20 +727,31 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
-    assert!(read_lark.contains("start: select_stmt \";\\n</sql>\""));
-    assert!(read_lark.contains("bgp_incidents") && !read_lark.contains("bgp_incidents_audit_log"));
-    for col in ["incident_id", "drop_rate_bps", "legacy_drop_rate_decoy"] {
-        assert!(read_lark.contains(col), "missing probed column {col}");
-    }
+    verify_lark_suite(
+        "read only the probed schema",
+        read_lark,
+        vec!["SELECT incident_id, drop_rate_bps, legacy_drop_rate_decoy FROM bgp_incidents;\n</sql>".into()],
+        vec![
+            "SELECT audit_actor FROM bgp_incidents_audit_log;\n</sql>".into(),
+            "SELECT incident_id FROM bgp_incidents;".into(),
+            "DELETE FROM bgp_incidents;\n</sql>".into(),
+        ],
+    );
 
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Write).unwrap()
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
-    assert!(
-        write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log")
+    verify_lark_suite(
+        "write only the probed schema",
+        write_lark,
+        vec!["UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;\n</sql>".into()],
+        vec![
+            "UPDATE bgp_incidents_audit_log SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
+            "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;".into(),
+            "SELECT incident_id FROM bgp_incidents;\n</sql>".into(),
+        ],
     );
 
     let both_probed = [bgp_schema, audit_schema];

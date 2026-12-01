@@ -103,6 +103,7 @@ fn qwen_deflation_wire_roundtrip_and_zero_gamma_arm_gate() {
 fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
     assert_eq!(GenerateRawTokensRequest::default().tensor_vm_bundle_dir, None);
     let mut bad = GenerateRawTokensRequest {
+        phase: None,
         slot_id: Some("raw-0".into()),
         prompt_token_ids: Vec::new(),
         prefix_slot_id: None,
@@ -122,8 +123,15 @@ fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
     bad.validate().unwrap();
     let none_json = serde_json::to_string(&bad).unwrap();
     assert!(!none_json.contains("tensor_vm_bundle_dir"));
+    assert!(!none_json.contains("phase"));
     let none_back: GenerateRawTokensRequest = serde_json::from_str(&none_json).unwrap();
     assert_eq!(none_back, bad);
+    bad.phase = Some(crate::relay::RelayPhase::ThinkingBody);
+    bad.validate().unwrap();
+    assert_eq!(serde_json::to_value(&bad).unwrap()["phase"], "ThinkingBody");
+    bad.phase = Some(crate::relay::RelayPhase::ModeLabel);
+    assert!(bad.validate().is_err());
+    bad.phase = None;
 
     for empty_dir in ["", "   ", "\t\n "] {
         bad.tensor_vm_bundle_dir = Some(PathBuf::from(empty_dir));

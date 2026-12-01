@@ -80,24 +80,15 @@ impl RelayMachine<QwenChatMlProtocol> {
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
     ) -> Self {
-        Self {
-            state: QwenRelayState::with_wire_style(bank_resolution, wire_style),
-        }
+        Self::for_qwen_turn(bank_resolution, wire_style, crate::bpe::QwenThinkingTokens::QWEN35)
     }
 
     pub fn for_qwen_turn(
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
         thinking_tokens: crate::bpe::QwenThinkingTokens,
-        enable_thinking: bool,
     ) -> Self {
-        let mut relay = Self::with_wire_style(bank_resolution, wire_style);
-        relay.state.thinking_tokens = thinking_tokens;
-        if wire_style.is_post_think() && !enable_thinking {
-            relay.state.pending_harness_prefill =
-                super::POST_THINK_COLD_EMPTY_OPEN_PREFILL.to_owned();
-        }
-        relay
+        Self { state: QwenRelayState::with_wire_style(bank_resolution, wire_style, thinking_tokens) }
     }
 
     /// Return the active [`QwenTurnWireStyle`] bound onto this turn relay.
@@ -182,7 +173,13 @@ impl RelayMachine<QwenChatMlProtocol> {
                 let mut literals = grammar
                     .legal_modes()
                     .into_iter()
-                    .map(|m| format!(" {}]", m.as_str()));
+                    .flat_map(|m| {
+                        let label = format!(" {}]", m.as_str());
+                        // Qwen3's ] + newline is a single token (921).
+                        let straddled = (self.state.thinking_tokens.think_close == crate::bpe::QWEN3_THINK_CLOSE)
+                            .then(|| format!("{label}\n"));
+                        std::iter::once(label).chain(straddled)
+                    });
                 match literals.next() {
                     None => GrammarCartridgeSpec::Unconstrained,
                     Some(first) => GrammarCartridgeSpec::LiteralSet(
@@ -298,12 +295,7 @@ impl RelayMachine<QwenChatMlProtocol> {
 
         self.state.phase = match self.state.phase {
             RelayPhase::TurnOpenPrefill => {
-                if text == super::POST_THINK_COLD_EMPTY_OPEN_PREFILL {
-                    self.state.plan_buf.push('\n');
-                    self.state.pending_harness_prefill =
-                        super::POST_THINK_MODE_OPEN_FRAMING.to_owned();
-                    RelayPhase::PostThinkingPrefill
-                } else if self.state.wire_style.is_post_think() {
+                if self.state.wire_style.is_post_think() {
                     RelayPhase::ThinkingBody
                 } else {
                     RelayPhase::ModeLabel
@@ -381,6 +373,8 @@ impl RelayMachine<QwenChatMlProtocol> {
         let consume_bank = span.consumer_bank;
         let requested_consume_bank = if self.state.phase == RelayPhase::TurnComplete {
             CartridgeBank::Base
+        } else if let (RelayPhase::ModeLabel, Some(mode)) = (span.phase, self.state.selected_mode) {
+            self.state.wire_style.mode_label_consumer(mode, &span.text)
         } else {
             requested_producer_bank
         };

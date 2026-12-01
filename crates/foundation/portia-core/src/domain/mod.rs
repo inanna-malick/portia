@@ -5,6 +5,7 @@
 mod epistemic;
 mod scale_bands;
 mod session_policy;
+mod sql_session;
 mod write_confirm;
 
 #[cfg(test)]
@@ -20,6 +21,7 @@ pub use session_policy::{
     FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence,
     SessionPolicyError, SessionResumeAction, SessionWritePolicy,
 };
+pub use sql_session::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 pub use write_confirm::{
     SessionInterruptReply, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };

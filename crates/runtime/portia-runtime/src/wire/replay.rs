@@ -1,7 +1,7 @@
 //! Exact 4-span `RelayMachine` replay (`emit_replay_spans_for_turn`, `emit_replay_spans_for_episode`,
 //! `replay_wire_spans_into_worker`, `fast_forward_turn_in_env`).
 
-use super::partition_user_prompt_prefill_spans;
+use super::partition_task_prompt_prefill_spans;
 use super::spans::{EpisodeSpanKind, EpisodeWireSpan};
 
 use crate::env::{EpistemicDomainEnv, EpisodeObservation};
@@ -47,7 +47,7 @@ pub fn emit_replay_spans_for_turn(
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
 /// - `PostThinkDirect`:
 ///   0. `Base` (`PayloadPen`, producer `Some(Base)`): `<|im_start|>assistant\n<think>\n{think_body}</think>`
-///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n[MODE: <M>]`
+///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n\n[MODE: <M>]`
 ///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `\n<{sql|to_user|result}>\n<payload>\n`
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
 #[must_use]
@@ -218,7 +218,8 @@ pub(crate) fn fold_recorded_turn(
         }
         let index = match phase {
             RelayPhase::TurnOpenPrefill | RelayPhase::ThinkingBody => 0,
-            RelayPhase::ModeLabel => usize::from(style.is_post_think()),
+            RelayPhase::ModeLabel => usize::from(style.is_post_think())
+                + usize::from(record.text.split_once(']').is_some_and(|(_, tail)| !tail.is_empty())),
             RelayPhase::PostThinkingPrefill | RelayPhase::PostModePrefill | RelayPhase::PlanBody => 1,
             RelayPhase::PostPlanPrefill => 2,
             RelayPhase::PayloadBody if records.get(record_index + 1).is_some_and(|next| next.phase == RelayPhase::PayloadBody) => 2,
@@ -278,6 +279,7 @@ pub fn emit_replay_spans_for_episode_with_style<Obs: EpisodeObservation>(
         bank_policy,
         FinalAskReplayPolicy::FollowObservation,
         wire_style,
+        None,
     )
 }
 
@@ -297,9 +299,11 @@ pub fn emit_replay_spans_for_episode_with_policy<Obs: EpisodeObservation>(
         bank_policy,
         final_ask,
         QwenTurnWireStyle::PreThinkWithPlan,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservation>(
     base_turn_index: usize,
     user_prompt: &str,
@@ -308,16 +312,17 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
     bank_policy: &BankResolutionPolicy,
     final_ask: FinalAskReplayPolicy,
     wire_style: QwenTurnWireStyle,
+    sql: Option<(
+        portia_core::SqlSessionSocket,
+        Option<portia_core::SessionAccessMode>,
+    )>,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =
-        partition_user_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy);
+        partition_task_prompt_prefill_spans(user_prompt, initial_disposition, bank_policy, sql.map(|s| s.0), sql.and_then(|s| s.1));
     let mut out = Vec::with_capacity(prompt_parts.len() + events.len() * 5);
     for seg in prompt_parts {
         out.push(EpisodeWireSpan {
-            kind: EpisodeSpanKind::UserPromptSegment {
-                turn_index: base_turn_index,
-                segment: seg.segment,
-            },
+            kind: seg.kind(base_turn_index),
             pen: PenOwner::HarnessPen,
             requested_bank: seg.requested_bank,
             resolved_bank: seg.resolved_bank,

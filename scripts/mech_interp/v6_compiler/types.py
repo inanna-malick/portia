@@ -118,6 +118,7 @@ class OrganAblationReport:
     pruned_max_bleed_l2: float
     rows: tuple[OrganAblationRow, ...]
     pruned_manifest: dict[str, Any]
+    replay_fixtures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

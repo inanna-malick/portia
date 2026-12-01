@@ -58,15 +58,18 @@ def _qwen_1digit_vocab_pieces() -> list[tuple[str, bool]]:
     return out
 
 
-class _CompactV64Tokenizer:
-    """Exact `V_vm = 64` greedy BPE tokenizer paired with `V_logits = 80` `Qwen3ForCausalLM`."""
+class _ProjectedVmTokenizer:
+    """The first 64 codec rows have VM tables, 12 more are ordinary model tokens."""
 
-    def __init__(self, pieces: list[tuple[str, bool]]) -> None:
-        assert len(pieces) == 64
-        self.pieces = pieces
-        self.piece_to_id: dict[str, int] = {p: i for i, (p, _) in enumerate(pieces)}
+    def __init__(self, full_pieces: list[tuple[str, bool]], vm_ids: list[int]) -> None:
+        selected = set(vm_ids)
+        assert len(vm_ids) == len(selected) == 64
+        extra = [piece for old_id, piece in enumerate(full_pieces) if old_id not in selected][:12]
+        self.pieces = [full_pieces[i] for i in vm_ids] + extra
+        self.piece_to_id = {p: i for i, (p, _) in enumerate(self.pieces)}
+        assert len(self.piece_to_id) == 76
         self.eos_token_id = self.piece_to_id["<|im_end|>"]
-        self._max_len = max(len(p) for p, _ in pieces)
+        self._max_len = max(len(p) for p, _ in self.pieces)
 
     def __len__(self) -> int:
         return len(self.pieces)
@@ -88,7 +91,7 @@ class _CompactV64Tokenizer:
                     matched = (end - i, self.piece_to_id[sub])
                     break
             if matched is None:
-                raise ValueError(f"Unencodable char {text[i]!r} in compact V=64 tokenizer")
+                raise ValueError(f"Unencodable character {text[i]!r} in projected tokenizer")
             out.append(matched[1])
             i += matched[0]
         return out
@@ -109,7 +112,7 @@ class _CompactV64Tokenizer:
                     continue
                 parts.append(p)
             else:
-                parts.append(f"<unmapped:{idx}>")
+                raise ValueError(f"token {idx} outside the {len(self)}-row codec")
         return "".join(parts)
 
 
@@ -119,7 +122,7 @@ def _build_compact_v64_bundle(
     *,
     config_overrides: dict[str, Any] | None = None,
     constraints_overrides: dict[str, Any] | None = None,
-) -> _CompactV64Tokenizer:
+) -> _ProjectedVmTokenizer:
     """Project `146`-token `arith_exact__qwen_1digit` bundle down to an exact `V_vm = 64` bundle."""
     full_pieces = _qwen_1digit_vocab_pieces()
     assert len(full_pieces) == 146
@@ -228,11 +231,11 @@ def _build_compact_v64_bundle(
         json.dumps(manifest, indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    return _CompactV64Tokenizer([full_pieces[oid] for oid in keep_old_ids])
+    return _ProjectedVmTokenizer(full_pieces, keep_old_ids)
 
 
 def _build_synthetic_qwen3_engine(
-    tokenizer: _CompactV64Tokenizer,
+    tokenizer: _ProjectedVmTokenizer,
     *,
     vocab_logits: int = 80,
     d_model: int = 64,
@@ -490,14 +493,14 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                 )
 
     def test_generate_raw_tokens_idle_bit_exactness_and_v64_v80_tail_seam(self) -> None:
-        """1. Idle bit-exactness (`V_vm = 64, V_logits = 80`), bundle validation, and zero-copy VM cache."""
+        """1. Idle bit-exactness (`V_vm = 64, V_codec = 76, V_logits = 80`), bundle validation, and zero-copy VM cache."""
         assert self._export_dir is not None
         src_bdir = self._export_dir / "arith_exact__qwen_1digit"
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             idle_bdir = td / "v64_idle_arith"
             tok = _build_compact_v64_bundle(src_bdir, idle_bdir)
-            self.assertEqual(len(tok), 64)
+            self.assertEqual(len(tok), 76)
 
             eng = _build_synthetic_qwen3_engine(tok, vocab_logits=80, d_model=64, dtype=torch.bfloat16)
             torch.manual_seed(314159)
@@ -634,11 +637,13 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             self.assertEqual(cached_vm.norm_weight.data_ptr(), eng.model.model.norm.weight.data_ptr())
             self.assertEqual(cached_vm.lm_head_weight.data_ptr(), eng.model.lm_head.weight.data_ptr())
 
-            # Also verify unmapped tail token `75` (`in [64, 80)`) during idle decode is untouched & bounds-safe:
+            # Padding rows 76 and 79 outrank row 75. Only row 75 has a codec
+            # spelling, and it sits beyond the idle VM tables.
+            self.assertEqual(tok.encode(tok.decode([75])), [75])
             _plant_bigram_transitions(
                 eng.model,
                 [
-                    (tok.tid("\n"), [(75, 20.0)]),
+                    (tok.tid("\n"), [(79, 30.0), (76, 25.0), (75, 20.0)]),
                     (75, [(tok.tid(" quantum"), 20.0)]),
                     (tok.tid(" quantum"), [(tok.eos_token_id, 20.0)]),
                 ],
@@ -668,6 +673,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             )
             self.assertEqual(tail_vm["emitted_token_ids"], [75, tok.tid(" quantum")])
             self.assertEqual(tail_vm["emitted_token_ids"], tail_none["emitted_token_ids"])
+            self.assertEqual(tail_vm["text"], tok.decode([75, tok.tid(" quantum")]))
             self.assertFalse(tail_vm["tensor_vm_any_active"])
             self.assertIs(next(iter(eng._tensor_vm_cache.values())), cached_vm)
 
@@ -793,7 +799,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             )
             eng = _build_synthetic_qwen3_engine(tok, vocab_logits=80, d_model=64, dtype=torch.bfloat16)
 
-            # At every step: unmapped tail `75` (+60) > comma `,` (+50) > `<|im_end|>` (+40) > next word (+20).
+            # At every step: non-VM codec token `75` (+60) > comma `,` (+50) > `<|im_end|>` (+40) > next word (+20).
             decoy_high = [(75, 60.0), (tok.tid(","), 50.0), (tok.eos_token_id, 40.0)]
             _plant_bigram_transitions(
                 eng.model,

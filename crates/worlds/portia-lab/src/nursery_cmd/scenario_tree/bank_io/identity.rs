@@ -86,6 +86,7 @@ impl NurseryScenarioBankJson {
 
     pub(super) fn inventory(&self) -> Result<BTreeMap<String, BankTreeInventory>> {
         ensure!(!self.trees.is_empty(), "scenario bank contains zero trees");
+        if let Some(seal) = &self.luna_seal { seal.verify(self)?; }
         if self.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
             use portia_nursery::procedural_sql::tree::build_transfer_eval_portfolio_for_channel;
             use portia_nursery::{InteractionChannel, ScenarioBranchTree};
@@ -96,9 +97,24 @@ impl NurseryScenarioBankJson {
                 InteractionChannel::HumanColleague => &HUMAN,
                 InteractionChannel::SubagentIpc => &IPC,
             }.get_or_init(|| build_transfer_eval_portfolio_for_channel(self.channel, 0));
-            ensure!(self.partition == WorldPartition::HeldOutEval && self.seed == 0 && self.rewriter_model.is_none()
-                && self.canonical_intents_by_tree.is_empty() && self.surface.is_none_or(|s| s == Default::default())
-                && &self.trees == expected, "external transfer bank must reproduce every pinned dataset, case and authored room");
+            let mut pinned = expected.clone();
+            let mut issued = self.trees.clone();
+            if self.luna_seal.is_some() {
+                super::surfaces::author_personas(&mut pinned)?;
+                for tree in &mut issued {
+                    for node in &mut tree.nodes {
+                        node.user_prompt.clone_from(&self.canonical_intents_by_tree[&tree.tree_id][&node.node_id()]);
+                    }
+                }
+            } else {
+                ensure!(self.rewriter_model.is_none() && self.canonical_intents_by_tree.is_empty(),
+                    "external transfer rewrites require verified Luna receipts");
+                // Historical canonical transfer archives predate deterministic persona rendering.
+                if issued != pinned { super::surfaces::author_personas(&mut pinned)?; }
+            }
+            ensure!(self.partition == WorldPartition::HeldOutEval && self.seed == 0
+                && self.surface.is_none_or(|s| s == Default::default()) && issued == pinned,
+                "external transfer bank must reproduce every pinned dataset, case and authored room");
         }
         let mut inventory = BTreeMap::new();
         let mut episode_indices = BTreeSet::new();
@@ -128,6 +144,15 @@ impl NurseryScenarioBankJson {
             for node in &tree.nodes {
                 use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
                 super::validate_session_lineage(tree, node)?;
+                if let Some(source) = &node.public_commission_source {
+                    ensure!(source.treatment == super::surfaces::public_treatment(tree) && source.canonical_body < source.available_bodies,
+                        "invalid public prompt treatment or canonical body index");
+                    super::validate_disclosure(&tree.world,node,&source.prompt)?;
+                    if self.luna_seal.is_none() {
+                        ensure!(node.canonical_spec.as_deref() == Some(node.user_prompt.as_str()),
+                            "authored canonical spec and issued canonical prompt differ");
+                    }
+                }
                 if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
                 {
                     ensure!(
@@ -353,6 +378,23 @@ impl ScenarioBankIdentity {
                 // Observed prompts/transcripts may differ from a canonical prompt after a
                 // run-time rewrite. The task and world are fixed by the bank.
                 let expected = &material.nodes[rec.node_id];
+                if let Some(surface) = report.prompt_surface {
+                    let issued = match surface {
+                        super::StoredPromptSurface::Canonical => bank.canonical_intents_by_tree.get(&ep.tree_id)
+                            .and_then(|m|m.get(&rec.node_id)).unwrap_or(&expected.user_prompt),
+                        super::StoredPromptSurface::Luna => {
+                            ensure!(bank.luna_seal.is_some(),"report specifies absent Luna surface");
+                            &expected.user_prompt
+                        }
+                    };
+                    if bank.luna_seal.is_some() {
+                        ensure!(rec.canonical_intent.as_ref() == bank.canonical_intents_by_tree.get(&ep.tree_id)
+                            .and_then(|m|m.get(&rec.node_id)), "report canonical commissioning request differs from bank");
+                    }
+                    ensure!(issued == &rec.user_prompt, "report issued prompt differs from stored surface");
+                } else {
+                    ensure!(bank.luna_seal.is_none(),"sealed bank report requires a prompt surface");
+                }
                 ensure!(
                     super::super::twinned_bank::same_twin_task(&expected.task_kind, &rec.task_kind)
                         && rec.act == material.act
@@ -401,7 +443,7 @@ mod tests {
         let id = tree.tree_id.clone();
         let bank = NurseryScenarioBankJson {
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(), partition: WorldPartition::HeldOutEval,
-            channel, seed: 17, rewriter_model: None, surface: None, canonical_intents_by_tree: BTreeMap::new(),
+            channel, seed: 17, luna_seal: None, selected_prompt_surface: None, rewriter_model: None, surface: None, canonical_intents_by_tree: BTreeMap::new(),
             trees: vec![tree],
         };
         assert_eq!(bank.inventory().unwrap()[&id].disturbances, state.disturbances);

@@ -89,10 +89,11 @@ impl Default for ReadPreviewSnapshot {
 ///
 /// Preserved across `begin_new_task()`, mid-episode cancellations/errors, and `/reset`
 /// (`session.reset`), and cleared **only** on full `reset_epistemic_session()`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionDbWriteLedger {
     pub session_writes_committed: u64,
-    pub pending_write_verifications: Vec<BTreeSet<TableName>>,
+    /// Direct mutation targets still awaiting a completed physical read.
+    pub pending_write_verifications: Vec<TableName>,
 }
 
 impl SessionDbWriteLedger {
@@ -101,16 +102,14 @@ impl SessionDbWriteLedger {
         !self.pending_write_verifications.is_empty()
     }
 
-    pub fn record_committed_write(&mut self, verification_clause: BTreeSet<TableName>) {
+    pub fn record_committed_write(&mut self, target: TableName) {
         self.session_writes_committed += 1;
-        if !verification_clause.is_empty() {
-            self.pending_write_verifications.push(verification_clause);
-        }
+        self.pending_write_verifications.push(target);
     }
 
     pub fn discharge_verified_tables(&mut self, phys_keys: &BTreeSet<TableName>) {
         self.pending_write_verifications
-            .retain(|clause| clause.is_disjoint(phys_keys));
+            .retain(|target| !phys_keys.contains(target));
     }
 }
 
@@ -260,6 +259,11 @@ impl TaskEpistemicState {
             })
     }
 
+    pub(super) fn has_unverified_write(&self, ledger: &SessionDbWriteLedger) -> bool {
+        self.committed_writes.iter().any(|receipt|
+            receipt.target_table.as_ref().is_some_and(|target| ledger.pending_write_verifications.contains(target)))
+    }
+
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
     #[must_use]
     pub const fn data_observed(&self) -> bool {
@@ -296,7 +300,7 @@ impl TaskEpistemicState {
             discovery,
             pending_write: self.pending_write,
             write_confirm: self.write_confirm,
-            unverified_committed_write: write_ledger.has_unverified_committed_write(),
+            unverified_committed_write: self.has_unverified_write(write_ledger),
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_latch.is_sealed_now(),
             unchanged_repeat_read_exhausted: window.is_some_and(|obs| obs.unchanged_repeat_read),

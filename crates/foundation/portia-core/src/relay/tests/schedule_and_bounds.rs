@@ -95,7 +95,7 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
         .unwrap();
     assert_eq!(post_mode.consumer_bank, CartridgeBank::ModePlan(Mode::Read));
     assert_eq!(
-        post_mode.requested_consumer_bank(Mode::Read),
+        post_mode.requested_consumer_bank(Mode::Read, crate::QwenTurnWireStyle::PreThinkWithPlan),
         CartridgeBank::ModePlan(Mode::Read)
     );
 

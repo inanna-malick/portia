@@ -117,6 +117,7 @@ fn deserialize_null_default_pathbuf<'de, D: serde::Deserializer<'de>>(
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
     RuntimeMetadata,
+    EffectiveTokenizerChunk { offset: usize },
     ResetSession,
     #[serde(rename = "begin_task", alias = "reset_task_state")]
     ResetTaskState,
@@ -272,6 +273,7 @@ impl WorkerRequest {
     pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
         let bound_slot = match self {
             Self::RuntimeMetadata
+            | Self::EffectiveTokenizerChunk { .. }
             | Self::ReloadCartridgeBundle { .. }
             | Self::ReloadCartridge { .. }
             | Self::CloneKvSlot { .. }
@@ -376,6 +378,10 @@ pub enum WorkerErrorKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WorkerResponse {
+    EffectiveTokenizerChunk {
+        total_bytes: usize,
+        hex: String,
+    },
     RuntimeMetadata {
         provenance: RuntimeProvenance,
         #[serde(

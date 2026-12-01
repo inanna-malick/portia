@@ -13,6 +13,11 @@ pub type CartridgeEpoch = portia_rpc::CoalescedCartridgeEpoch<AnnotatedContextSp
 impl EpochCoalesceableSpan for AnnotatedContextSpan {
     fn origin(&self) -> EpochSpanOrigin<'_> {
         match &self.kind {
+            ContextSpanKind::EnvironmentSocket { turn_index } => {
+                EpochSpanOrigin::EnvironmentSocket {
+                    turn_index: *turn_index,
+                }
+            }
             ContextSpanKind::UserPromptEnvelope { turn_index } => {
                 EpochSpanOrigin::UserPromptEnvelope {
                     turn_index: *turn_index,

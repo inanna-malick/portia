@@ -10,7 +10,7 @@ import torch
 
 from ..banks import _clone_past_key_values, classify_qwen_stop_token
 from ..checkpoint import unwrap_text_backbone
-from ..sampling import sample_next_token
+from ..sampling import QwenSamplingVocabulary, sample_next_token
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +115,7 @@ def _decode_hook_free_from_state(
     initial_logits: torch.Tensor,
     initial_pkv: Any,
     *,
+    vocabulary: QwenSamplingVocabulary,
     max_new_tokens: int,
     stop_token_ids: frozenset[int],
     temperature: float,
@@ -131,11 +132,10 @@ def _decode_hook_free_from_state(
 
     with torch.no_grad():
         for _ in range(max(0, int(max_new_tokens))):
-            if temperature <= 1e-8:
-                nxt = int(torch.argmax(cur_logits).item())
-            else:
-                probs = torch.softmax((cur_logits / float(temperature)).cpu(), dim=-1)
-                nxt = int(torch.multinomial(probs, num_samples=1, generator=gen).item())
+            nxt = sample_next_token(
+                vocabulary.mask_logits(cur_logits), temperature=0.0 if temperature <= 1e-8 else temperature,
+                generator=gen, empty_error="no finite legal Qwen token",
+            )
             emitted.append(nxt)
             if nxt in stop_token_ids:
                 raw_stop = nxt
@@ -156,6 +156,7 @@ def _forced_first_action_tail(
     pkv_after_prefix: Any,
     forced_action_token_id: int,
     *,
+    vocabulary: QwenSamplingVocabulary,
     max_tail_tokens: int,
     stop_token_ids: frozenset[int],
     device: torch.device,
@@ -172,6 +173,7 @@ def _forced_first_action_tail(
         model,
         out.logits[0, -1],
         out.past_key_values,
+        vocabulary=vocabulary,
         max_new_tokens=max_tail_tokens,
         stop_token_ids=stop_token_ids,
         temperature=0.0,
@@ -184,6 +186,7 @@ def _forced_first_action_tail(
 def run_single_direction_donor_swap(
     model: Any,
     *,
+    vocabulary: QwenSamplingVocabulary,
     direction_label: str,
     layer_idx: int,
     recipient_prefix_ids: Sequence[int],
@@ -248,6 +251,7 @@ def run_single_direction_donor_swap(
         model,
         stock_logits_1,
         stock_pkv_1,
+        vocabulary=vocabulary,
         max_new_tokens=max_continuation_tokens,
         stop_token_ids=stop_set,
         temperature=temperature,
@@ -258,6 +262,7 @@ def run_single_direction_donor_swap(
         model,
         stock_pkv_1,
         forced_tok,
+        vocabulary=vocabulary,
         max_tail_tokens=min(8, max(1, max_continuation_tokens)),
         stop_token_ids=stop_set,
         device=dev,
@@ -268,7 +273,7 @@ def run_single_direction_donor_swap(
             arm_name="stock",
             next_action_margin=stock_margin,
             margin_shift_vs_stock=0.0,
-            next_action_argmax_id=int(torch.argmax(stock_logits_1).item()),
+            next_action_argmax_id=int(torch.argmax(vocabulary.mask_logits(stock_logits_1)).item()),
             perturbation_l2_norm=0.0,
             emitted_token_ids=stock_cont,
             stop_reason=stock_stop,
@@ -340,6 +345,7 @@ def run_single_direction_donor_swap(
             model,
             treated_logits,
             treated_pkv,
+            vocabulary=vocabulary,
             max_new_tokens=max_continuation_tokens,
             stop_token_ids=stop_set,
             temperature=temperature,
@@ -350,6 +356,7 @@ def run_single_direction_donor_swap(
             model,
             treated_pkv,
             forced_tok,
+            vocabulary=vocabulary,
             max_tail_tokens=min(8, max(1, max_continuation_tokens)),
             stop_token_ids=stop_set,
             device=dev,
@@ -358,7 +365,7 @@ def run_single_direction_donor_swap(
             arm_name=arm_name,
             next_action_margin=arm_margin,
             margin_shift_vs_stock=arm_margin - stock_margin,
-            next_action_argmax_id=int(torch.argmax(treated_logits).item()),
+            next_action_argmax_id=int(torch.argmax(vocabulary.mask_logits(treated_logits)).item()),
             perturbation_l2_norm=pert_l2,
             emitted_token_ids=cont_ids,
             stop_reason=stop_r,
@@ -395,6 +402,7 @@ def run_single_direction_donor_swap(
 def run_bidirectional_donor_swap_verification(
     model: Any,
     *,
+    vocabulary: QwenSamplingVocabulary,
     layer_idx: int,
     prefix_a_ids: Sequence[int],
     prefix_b_ids: Sequence[int],
@@ -418,6 +426,7 @@ def run_bidirectional_donor_swap_verification(
     """Run bidirectional (`A <- B` and `B <- A`) 5-arm causal fork verification (`Advisor Gap Review` §2)."""
     a_from_b = run_single_direction_donor_swap(
         model,
+        vocabulary=vocabulary,
         direction_label="recipient_A_from_donor_B",
         layer_idx=layer_idx,
         recipient_prefix_ids=prefix_a_ids,
@@ -437,6 +446,7 @@ def run_bidirectional_donor_swap_verification(
     )
     b_from_a = run_single_direction_donor_swap(
         model,
+        vocabulary=vocabulary,
         direction_label="recipient_B_from_donor_A",
         layer_idx=layer_idx,
         recipient_prefix_ids=prefix_b_ids,

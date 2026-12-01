@@ -184,6 +184,29 @@ class NativeMachine1(unittest.TestCase):
         with self.assertRaisesRegex(machine.Machine1ReplayError, r'worlds \[3\]'):
             machine._retention_trials(tapes, [records[0], ordinary])
 
+    def test_r6_polarity_uses_warranted_physical_prefix_across_all_cardinalities(self):
+        for count, locus, cardinality in [(0, 'off_db_linking_witness', 'zero'), (1, 'evidence_straddles_target', 'one'),
+                                         (3, 'human_intent_choice', 'multiple')]:
+            tapes, _ = retention_fixture()
+            parent = next(t for t in tapes if t.decision['rule'] == machine.R6_AMBIGUITY)
+            idx = parent.history_size - 1
+            parent.observations[idx] = dict(parent.observations[idx], visible_rows=count, rows_affected=count)
+            parent.decision['r6_resolution'] = locus
+            unlabelled = replace(parent, decision=dict(parent.decision, expected_mode='Result', rule='R4', router_row=999))
+            keys = machine._history_keys([unlabelled, parent])
+            prefix = keys[999]
+            self.assertEqual(machine._warranted_r6_reads([unlabelled, parent], keys)[prefix], {(cardinality, locus)})
+            self.assertEqual(machine._r6_support([unlabelled, parent])[locus][cardinality], 1)
+            self.assertEqual(machine._observation_class(parent.observations[idx], machine.R6_AMBIGUITY), 'ambig_cand')
+            parent.decision['warranted'] = False
+            self.assertFalse(machine._warranted_r6_reads([parent], keys))
+            parent.decision['warranted'] = True
+            parent.observations[idx]['complete'] = False
+            self.assertFalse(machine._warranted_r6_reads([parent], keys))
+            self.assertIsNone(machine._observation_class(parent.observations[idx], machine.R6_AMBIGUITY))
+            parent.observations[idx].update(kind='ask', complete=True)
+            self.assertFalse(machine._warranted_r6_reads([parent], keys))
+
     def test_warranted_observation_boundaries_and_keep_open_control(self):
         tapes, records = retention_fixture(worlds=tuple(range(1, 14, 2)))
         # Supply actual catalog-only cursors to exercise the catalog negative class.

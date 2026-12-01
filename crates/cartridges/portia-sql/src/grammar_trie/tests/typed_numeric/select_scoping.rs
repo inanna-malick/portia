@@ -58,12 +58,17 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "SELECT t1.id, t1_only_num, t2_only_txt FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id > 0;".into(),
             "SELECT t1.t1_only_txt, SUM(t2.t2_only_num) FROM t1 JOIN t2 USING (id) GROUP BY t1.t1_only_txt HAVING SUM(t2.t2_only_num) >= 1;".into(),
             "SELECT id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id);".into(),
+            "SELECT * FROM (SELECT * FROM t1);".into(),
+            "SELECT COUNT (*) FROM t1;".into(),
+            "SELECT CAST (id AS TEXT) FROM t1;".into(),
+            "SELECT a.id, t1_only_txt, b.t2_only_num FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
+            "SELECT e.* FROM t1 AS e;".into(),
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
             "SELECT id FROM t1 UNION ALL SELECT id FROM t2;".into(),
             "SELECT id FROM t1 WHERE id = 999999999999999999;".into(),
         ],
         must_reject: vec![
             // Cap compound_operator to at most 1 set operator:
-            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
             // Mandatory ON / USING on JOIN (0 comma cross-joins, 0 CROSS/NATURAL/unconstrained JOIN):
             "SELECT t1.id, t2.t2_only_txt FROM t1, t2 WHERE t1.id = t2.id;".into(),
             "SELECT t1.id, t2.t2_only_txt FROM t1 CROSS JOIN t2;".into(),
@@ -72,26 +77,21 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             // Leading literal projections (`proj_lit_lhs`) banned:
             "SELECT 13054 FROM t1;".into(),
             "SELECT 1 + t1_only_num FROM t1;".into(),
-            // Fused `FUNC_OPEN`, `CAST_OPEN`, and `EXISTS_OPEN` reject whitespace/SpongeBob spin:
-            "SELECT COUNT (*) FROM t1;".into(),
+            // Function openers reject extra whitespace and mixed-case keyword spellings:
             "SELECT SUM   (t1_only_num) FROM t1;".into(),
             "SELECT cOuNt(*) FROM t1;".into(),
-            "SELECT CAST (id AS TEXT) FROM t1;".into(),
             "SELECT cAsT(id AS TEXT) FROM t1;".into(),
             "SELECT id FROM t1 WHERE EXISTS  (SELECT 1 FROM t2 WHERE t2.id = t1.id);".into(),
             // `NUMERIC_LITERAL` >18 integer digits rejected:
             "SELECT * FROM t1 WHERE id = 1000000000000000000;".into(),
             // Open-class table aliases, CTEs, derived tables, and Postgres-invalid HAVING column_alias:
-            "SELECT a.id, t1_only_txt, b.t2_only_num FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
             "SELECT net_read.id FROM t1;".into(),
-            "SELECT * FROM (SELECT * FROM t1);".into(),
             "SELECT * FROM (t1 JOIN t2 ON t1.id = t2.id);".into(),
             "SELECT COUNT(*) AS cnt FROM t1 GROUP BY 1;".into(),
             "SELECT COUNT(*) AS cnt FROM t1 GROUP BY 'const';".into(),
             "WITH c AS (SELECT * FROM t1) SELECT * FROM c;".into(),
             "SELECT id, COUNT(*) AS cnt FROM t1 GROUP BY id HAVING cnt > 1;".into(),
             // Wildcard ALIAS_DOT_PREFIX "*" ([21] SELECT counted.*, SELECT e.*):
-            "SELECT e.* FROM t1 AS e;".into(),
             "SELECT counted.* FROM t1;".into(),
             // Bare literal SELECT 1 outside EXISTS remains banned:
             "SELECT 1 FROM t1;".into(),
@@ -121,11 +121,17 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     };
     verify_suite_on_synthetic_and_qwen35(&read_suite);
 
-    // Single-table N == 1 WITHOUT self-FK omits `select_join_multi` and rejects both open aliases and `self_a`/`self_b`:
+    // Audit the catalog-only grammar's closed self-join branch independently.
+    let catalog_read = |schemas: &[TableSchema], dialect| {
+        crate::specialize_portable_lark_for_schemas_with_tier(
+            schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None,
+            crate::ReadGrammarTier::StrictContextFree,
+        )
+    };
     let single_no_self_fk = vec![schemas[0].clone()];
-    let single_lark = extract_lark(compile_portable_lark_grammar_for_schemas(
+    let single_lark = extract_lark(catalog_read(
         &single_no_self_fk,
-        Mode::Read,
+        SqlDialectKind::Sqlite,
     ));
     assert!(
         !single_lark.contains("select_join_multi"),
@@ -170,9 +176,8 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         let self_fk_suite = GrammarAuditSuite {
             name: format!("closed_self_fk_1tbl_{dialect:?}"),
             grammar: GrammarUnderTest::Lark(extract_lark(
-                compile_portable_lark_grammar_for_schemas_for_dialect(
+                catalog_read(
                     std::slice::from_ref(&self_fk_table),
-                    Mode::Read,
                     dialect,
                 ),
             )),
@@ -201,9 +206,9 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     }
 
     let mixed_self_fk_schemas = vec![self_fk_table, schemas[1].clone()];
-    let mixed_self_fk_verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
+    let mixed_self_fk_verifier = build_sql_verifier(catalog_read(
         &mixed_self_fk_schemas,
-        Mode::Read,
+        SqlDialectKind::Sqlite,
     ));
     assert!(mixed_self_fk_verifier
         .verify_string_greedy(
@@ -246,7 +251,6 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "INSERT INTO t1 (t1_only_num, t1_only_txt) VALUES (5, 'auto_rowid_ok');".into(),
         ],
         must_reject: vec![
-            "UPDATE t1 SET t1_only_num = a.t1_only_num WHERE id = 1;".into(),
             "UPDATE t1 SET t1_only_num = t2.t2_only_num WHERE id = 1;".into(),
             "UPDATE t1 SET t1_only_num = MIN(t1_only_num);".into(),
             "DELETE FROM t1 WHERE COUNT(*) = 0;".into(),
@@ -261,6 +265,10 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         ],
         max_step_micros_budget: 200_000,
     };
+    assert!(crate::bind_sql_for_dialect(
+        "UPDATE t1 SET t1_only_num = a.t1_only_num WHERE id = 1;",
+        SqlDialectKind::Sqlite, Some(&write_schemas),
+    ).is_err());
     verify_suite_on_synthetic_and_qwen35(&write_suite);
 }
 

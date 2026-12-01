@@ -62,14 +62,14 @@ class WireTests(unittest.TestCase):
             def forward(self, input_ids, past_key_values, **kwargs):
                 seen = tuple(past_key_values or ()) + tuple(input_ids[0].tolist())
                 self.inputs.append(seen)
-                return SimpleNamespace(past_key_values=seen, logits=torch.zeros(1, 1, 259))
+                return SimpleNamespace(past_key_values=seen, logits=torch.arange(259).reshape(1, 1, -1))
 
         for post in (False, True):
             model = CpuProbe()
             tokenizer = ByteTokenizer()
-            meta = captured_forks(post)
+            meta = captured_forks(post, extra_refusal=True)
             raw = meta['operational_tape']
-            warm = meta['oracle_decisions'][-1]
+            warm = next(d for d in meta['oracle_decisions'] if d['entry'] == 'warm')
             observed = observation_capture(post)['operational_tape']
             raw['spans'].append(observed['spans'][-1])
             raw['prefixes'].append(dict(parent=warm['tape']['history'], span=len(raw['spans']) - 1,
@@ -88,11 +88,14 @@ class WireTests(unittest.TestCase):
             for tape in tapes:
                 stop = tape.body_start if tape.decision['expected_mode'] == 'Abstain' else tape.cursor('result_fork')
                 self.assertIn(tape.ids[:stop], model.inputs)
-            warm_tape = tapes[-1]
+            warm_tape = next(t for t in tapes if t.decision['entry'] == 'warm')
             obs_span = warm_tape.spans[max(warm_tape.observations)]
             self.assertEqual(dla.call_args.kwargs['source_token_ranges'], dict(tool_observation=(obs_span.start, obs_span.stop)))
             self.assertEqual(dla.call_args.kwargs['input_ids_override'], list(warm_tape.ids[:warm_tape.cursor('result_fork')]))
-            self.assertEqual(set(report['sources']), {'Result/warm', 'Result/cold', 'Abstain/english'})
+            self.assertEqual(report['abstain_margins_by_starter']['84']['base'], 84 - 6)
+            self.assertEqual(report['abstain_margins_by_starter']['69']['cartridge'], 69 - 6)
+            self.assertEqual(report['abstain_pos0_margins']['base'], 69 - 6)
+            self.assertEqual(set(report['sources']), {'Result/warm', 'Result/cold', 'Abstain/84', 'Abstain/69'})
 
     def test_observation_strings_round_trip_utf8(self):
         for invalid in ('\ud800', '\udfff'):
@@ -568,7 +571,7 @@ class GateTests(unittest.TestCase):
                         manifest = {'banks': {'OrientTrunk': {'1': [dict(w_gate=basis[65:66].tolist())]}}}
                         _, obs, recv, eyelid, metrics = machine1.compile_machine1_cgs2_and_cardinality_organ(
                             meta, tensors, manifest, target_layer=1, model=model, tokenizer=tokenizer, guard_rows=guard_rows,
-                            tapes=[SimpleNamespace(world_id=0)])
+                            tapes=[SimpleNamespace(world_id=0, decision=dict(warranted=True, rule="R0_chitchat_ask"))])
                     deployed = torch.tensor(recv[0]['w_down'])[:, 0]
                     self.assertLess(abs(deployed[65].item()), 1e-7)
                     self.assertTrue((z_rows[:3] @ deployed > 0).all())

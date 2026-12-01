@@ -201,7 +201,7 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
         assert!(receipt_j3.rule_positive_counts[&rule] > 0, "missing rule {rule}");
     }
 
-    for file in ["captures.json", "captures.json.activations.safetensors"] {
+    for file in ["captures.json", "effective_tokenizer.json", "captures.json.activations.safetensors"] {
         assert_same_capture_file(&resumed.join(file), &fresh.join(file)).unwrap();
     }
     let val_j3: serde_json::Value = serde_json::from_reader(fs::File::open(&out_j3).unwrap()).unwrap();

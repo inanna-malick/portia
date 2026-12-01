@@ -1,6 +1,26 @@
 use super::{DbProjectionOp, ReceiptEvidence, ReceiptHistory, Tracer};
 use std::fmt::Write;
 
+/// Authored physical identifiers for the registry, ledger, and service vocabularies.
+pub(super) fn identifiers(role: &str) -> Option<[&'static str; 3]> {
+    Some(match role {
+        "bins" => ["unloading_bays", "intake_stations", "receiving_locations"],
+        "bin" => ["unloading_bay_id", "intake_station_no", "location_ref"],
+        "label" => ["bay_title", "intake_caption", "receiving_label"],
+        "orders" => ["inbound_manifests", "purchase_dockets", "delivery_advices"],
+        "order_id" => ["manifest_id", "docket_no", "advice_ref"],
+        "sku" => ["manifest_sku", "article_code", "advised_sku"],
+        "expected_units" => ["manifested_qty", "ordered_qty", "advised_qty"],
+        "receipts" => ["unloading_tickets", "intake_entries", "received_loads"],
+        "receipt" => ["unloading_ticket_id", "intake_entry_no", "received_load_ref"],
+        "movements" => ["stock_postings", "warehouse_transfers", "putaway_journal"],
+        "movement" => ["stock_post_id", "transfer_line_no", "putaway_ref"],
+        "shift" => ["warehouse_shift", "receiving_rotation", "unloading_period"],
+        "units" => ["stock_qty", "transfer_qty", "load_qty"],
+        _ => return None,
+    })
+}
+
 pub(super) fn ddl(t: &Tracer) -> String {
     t.sql("CREATE TABLE $bins ($bin INTEGER PRIMARY KEY, $label TEXT NOT NULL);
 CREATE TABLE $orders ($order_id INTEGER PRIMARY KEY, $sku TEXT NOT NULL, $expected_units INTEGER NOT NULL);

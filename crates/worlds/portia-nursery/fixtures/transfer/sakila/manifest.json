@@ -1,16 +1,25 @@
 {
   "base_table_rows": {
-    "actor": 152,
+    "actor": 199,
+    "address": 603,
     "category": 16,
-    "film": 48,
-    "film_actor": 277,
-    "film_category": 48,
-    "language": 6
+    "city": 600,
+    "country": 109,
+    "customer": 263,
+    "film": 200,
+    "film_actor": 1088,
+    "film_category": 200,
+    "inventory": 904,
+    "language": 6,
+    "payment": 342,
+    "rental": 342,
+    "staff": 2,
+    "store": 2
   },
   "dataset": "sakila",
   "files": {
-    "rows.sql": "7fb3f1d0553b18a94b7db35d63489975409b12ded8f8cea190eb618a3a03d1ff",
-    "schema.sql": "71e82fa0dad3e77fb87cdedb8f44ebab85fa60d3f7db74ca9455e714544f8ed0"
+    "rows.sql": "bab7226b9b28c902606d11cc71d14ce1d16365762ca1faac9cbadad4a4182661",
+    "schema.sql": "731862e0955c3af890c617e114e6376ca1845825dcf6438f1ba5d23298efb7ca"
   },
   "notices": [
     "BSD 2-Clause License\n\nCopyright (c) 2021, jOOQ Object Oriented Querying\nAll rights reserved.\n\nRedistribution and use in source and binary forms, with or without\nmodification, are permitted provided that the following conditions are met:\n\n1. Redistributions of source code must retain the above copyright notice, this\n   list of conditions and the following disclaimer.\n\n2. Redistributions in binary form must reproduce the above copyright notice,\n   this list of conditions and the following disclaimer in the documentation\n   and/or other materials provided with the distribution.\n\nTHIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\"\nAND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE\nIMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE\nDISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE\nFOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL\nDAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR\nSERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER\nCAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,\nOR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE\nOF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\n",

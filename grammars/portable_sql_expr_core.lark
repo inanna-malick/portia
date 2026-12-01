@@ -4,8 +4,9 @@
 // Build-time verification roots every declaration. Keep one top-level item per line,
 // including its name, optional [attributes], and colon. Start continuation lines with |.
 // Do not use max_tokens=0: llguidance skips validation of that rule's body.
-// The strict SELECT heads omit CTEs and general table aliases. The opt-in analytical
-// heads add those scopes; the schema binder resolves them before execution.
+// Every model uses the same catalog, CTE, and table-alias branches.
+// Keywords own their mandatory separators. The assembler prefixes ordinary
+// lexemes with bounded layout and preserves the tighter function-open boundary.
 
 compound_operator : COMPOUND_OP
 
@@ -14,7 +15,7 @@ having_expr	: expr
 ordering_term	: ord_expr ( K_ASC | K_DESC )?
 sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
 col_alias_opt	: OUTPUT_ALIAS?
-OUTPUT_ALIAS    : AS_HEAD /[ \n]+/ ( IDENTIFIER | QUOTED_IDENT )
+OUTPUT_ALIAS    : AS_HEAD /[ \n]{1,4}/ ( IDENTIFIER | QUOTED_IDENT )
 
 result_column	: "*" | table_name "." "*" | (proj_expr | sc_window) col_alias_opt
 sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
@@ -22,9 +23,9 @@ sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
 subq_limit_opt	: ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
 
 scalar_subquery : "(" subquery_stmt ")"
-physical_col : column_name | QUALIFIER_DOT column_name
-anal_using : K_USING "(" column_name ( "," column_name )* ")"
-anal_inner_atom : physical_col | literal_value | "(" anal_inner_value ")"
+physical_col : column_name | qualifier_dot column_name
+anal_using : K_USING column_name ( "," column_name )* ")"
+anal_inner_atom : physical_col | literal_value | "(" anal_inner_value ")" | STR_FUNC1_OPEN anal_inner_value ")" | LENGTH_OPEN anal_inner_value ")" | temporal_prefix anal_inner_value temporal_end | CAST_OPEN anal_inner_value K_AS type_name ")" | coalesce_open anal_inner_value ( "," anal_inner_value )+ ")"
 anal_inner_value : ( "-" | "+" )? anal_inner_atom ( arg_arith_op anal_inner_atom )*
 subq_expr	: subq_and ( K_OR subq_and subq_or_t2 )?
 subq_or_t2	: ( K_OR subq_and ( K_OR subq_and )? )?
@@ -80,16 +81,25 @@ non_str_literal	: NUMERIC_LITERAL | K_TRUE | K_FALSE | K_NULL | K_CURRENT_DATE |
 literal_value	: STRING_LITERAL | non_str_literal
 
 any_name	: IDENTIFIER | QUOTED_IDENT
+qualifier_dot : any_name "."
 
-COUNT_OPEN		: /(?-u:(?:count|COUNT))\(/
-RANKING_CALL : /(?-u:(?:ROW_NUMBER|row_number|RANK|rank|DENSE_RANK|dense_rank))\([ \n]*\)/
+// Function names can also name physical columns. Finish the name lexeme before
+// matching the parenthesis so a column's following space can introduce FROM.
+CALL_LPAREN: /[ \n]?\(/
+CALL_EMPTY_PARENS: /[ \n]?\([ \n]?\)/
+count_open: /(?-u:(?:count|COUNT))/ CALL_LPAREN
+ranking_call: /(?-u:(?:ROW_NUMBER|row_number|RANK|rank|DENSE_RANK|dense_rank))/ CALL_EMPTY_PARENS
 LAG_LEAD_OPEN : /(?-u:(?:LAG|lag|LEAD|lead))\(/
 WINDOW_OFFSET : /0*(?:[0-9]{1,9}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])/
 JSON_FIELD_PATH : /'\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+'/
-K_OVER : /[ \n]+(?-u:(?:OVER|over))[ \n]*\(/
-PARTITION_HEAD : /(?-u:(?:PARTITION|partition))[ \n]+/
-ORDER_HEAD : /(?-u:(?:ORDER|order))[ \n]+/
-AGG_OPEN		: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))\(/
+K_OVER : /[ \n]{1,4}(?-u:(?:OVER|over))[ \n]?\(/
+PARTITION_HEAD : /(?-u:(?:PARTITION|partition))[ \n]/
+ORDER_HEAD : /(?-u:(?:ORDER|order))[ \n]/
+agg_open: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))/ CALL_LPAREN
+sqlite_binary_open: /(?i-u:ifnull|instr|min|max)/ CALL_LPAREN
+sqlite_iif_open: /(?i-u:iif)/ CALL_LPAREN
+sqlite_total_open: /(?i-u:total)/ CALL_LPAREN
+sqlite_group_concat_open: /(?i-u:group_concat)/ CALL_LPAREN
 NUM_FUNC1_OPEN		: /(?-u:(?:abs|ABS|sign|SIGN))\(/
 LENGTH_OPEN		: /(?-u:(?:length|LENGTH))\(/
 STR_FUNC1_OPEN		: /(?-u:(?:lower|LOWER|upper|UPPER|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM))\(/
@@ -97,59 +107,58 @@ ROUND_OPEN		: /(?-u:(?:round|ROUND))\(/
 NULLIF_OPEN		: /(?-u:(?:nullif|NULLIF))\(/
 SUBSTR_OPEN		: /(?-u:(?:substr|SUBSTR|substring|SUBSTRING))\(/
 REPLACE_OPEN		: /(?-u:(?:replace|REPLACE))\(/
-COALESCE_OPEN		: /(?-u:(?:coalesce|COALESCE))\(/
+coalesce_open: /(?-u:(?:coalesce|COALESCE))/ CALL_LPAREN
 INSERT_FUNC_OPEN	: /(?-u:(?:round|ROUND|coalesce|COALESCE|nullif|NULLIF|abs|ABS|length|LENGTH|lower|LOWER|upper|UPPER|sign|SIGN|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM|substr|SUBSTR|substring|SUBSTRING|replace|REPLACE))\(/
-CAST_OPEN		: /(?-u:(?:cast|CAST))\(/
+CAST_OPEN		: /(?-u:(?:cast|CAST))[ \n]?\(/
 EXISTS_OPEN		: /(?-u:(?:exists|EXISTS))(?: |\n)?\(/
 
-K_ALL			: /(?-u:(?:all|ALL))[ \n]+/
-K_AND			: /[ \n]+(?-u:(?:and|AND))[ \n]+/
-AS_HEAD                 : /[ \n]+(?-u:as|AS)/
+WITH_HEAD : /(?-u:WITH|with)[ \n]/
+K_ALL			: /(?-u:(?:all|ALL))[ \n]/
+K_AND			: /[ \n]{1,4}(?-u:(?:and|AND))[ \n]/
+AS_HEAD                 : /[ \n]{1,4}(?-u:as|AS)/
 K_AS                    : AS_HEAD /[ \n]/
-CTE_AS_OPEN             : AS_HEAD /[ \n]*\(/
-K_ASC			: /[ \n]+(?-u:(?:asc|ASC))/
-BETWEEN_OP		: /[ \n]+(?-u:(?:(?:not[ \n]+)?between|(?:NOT[ \n]+)?BETWEEN))[ \n]+/
-K_BY			: /(?-u:(?:by|BY))[ \n]+/
-K_CASE			: /(?-u:(?:case|CASE))[ \n]+/
+CTE_AS_OPEN             : AS_HEAD /[ \n]?\(/
+K_ASC			: /[ \n]{1,4}(?-u:(?:asc|ASC))/
+BETWEEN_OP		: /[ \n]{1,4}(?-u:(?:(?:not[ \n]{1,4})?between|(?:NOT[ \n]{1,4})?BETWEEN))[ \n]{1,4}/
+K_BY			: /(?-u:(?:by|BY))[ \n]/
+K_CASE			: /(?-u:(?:case|CASE))[ \n]/
 K_CURRENT_DATE		: /(?-u:(?:current_date|CURRENT_DATE))/
 K_CURRENT_TIME		: /(?-u:(?:current_time|CURRENT_TIME))/
 K_CURRENT_TIMESTAMP	: /(?-u:(?:current_timestamp|CURRENT_TIMESTAMP))/
 K_DELETE		: /(?-u:(?:delete|DELETE))/
-K_DESC			: /[ \n]+(?-u:(?:desc|DESC))/
-K_DISTINCT		: /(?-u:(?:distinct|DISTINCT))[ \n]+/
-K_ELSE			: /[ \n]+(?-u:(?:else|ELSE))[ \n]+/
-K_END			: /[ \n]+(?-u:(?:end|END))/
-K_ESCAPE		: /[ \n]+(?-u:(?:escape|ESCAPE))[ \n]+/
+K_DESC			: /[ \n]{1,4}(?-u:(?:desc|DESC))/
+K_DISTINCT		: /(?-u:(?:distinct|DISTINCT))[ \n]/
+K_ELSE			: /[ \n]{1,4}(?-u:(?:else|ELSE))[ \n]/
+K_END			: /[ \n]{1,4}(?-u:(?:end|END))/
+K_ESCAPE		: /[ \n]{1,4}(?-u:(?:escape|ESCAPE))[ \n]/
 K_FALSE			: /(?-u:(?:false|FALSE))/
-K_FROM			: /[ \n]+(?-u:(?:from|FROM))[ \n]+/
-K_GROUP			: /[ \n]+(?-u:(?:group|GROUP))[ \n]+/
-K_HAVING		: /[ \n]+(?-u:(?:having|HAVING))[ \n]+/
-IN_OP			: /[ \n]+(?-u:(?:(?:not[ \n]+)?in|(?:NOT[ \n]+)?IN))/
+K_FROM			: /[ \n]{1,4}(?-u:(?:from|FROM))[ \n]/
+K_GROUP			: /[ \n]{1,4}(?-u:(?:group|GROUP))[ \n]/
+K_HAVING		: /[ \n]{1,4}(?-u:(?:having|HAVING))[ \n]/
+IN_OP			: /[ \n]{1,4}(?-u:(?:(?:not[ \n]{1,4})?in|(?:NOT[ \n]{1,4})?IN))[ \n]?\(/
 K_INSERT		: /(?-u:(?:insert|INSERT))/
-K_INTO			: /[ \n]+(?-u:(?:into|INTO))[ \n]+/
-IS_PRED			: /[ \n]+(?-u:(?:is[ \t\r\n]+(?:not[ \t\r\n]+)?(?:null|true|false)|IS[ \t\r\n]+(?:NOT[ \t\r\n]+)?(?:NULL|TRUE|FALSE)))/
-JOIN_OP			: /[ \n]+(?-u:(?:(?:(?:LEFT|RIGHT)(?:[ \n]+OUTER)?[ \n]+|INNER[ \n]+)?JOIN|(?:(?:left|right)(?:[ \n]+outer)?[ \n]+|inner[ \n]+)?join))[ \n]+/
-LIKE_OP			: /[ \n]+(?-u:(?:(?:not[ \n]+)?like|(?:NOT[ \n]+)?LIKE))[ \n]+/
-K_LIMIT			: /[ \n]+(?-u:(?:limit|LIMIT))[ \n]+/
-K_NOT			: /(?-u:(?:not|NOT))[ \n]+/
+K_INTO			: /[ \n]{1,4}(?-u:(?:into|INTO))[ \n]/
+IS_PRED			: /[ \n]{1,4}(?-u:(?:is[ \t\r\n]{1,4}(?:not[ \t\r\n]{1,4})?(?:null|true|false)|IS[ \t\r\n]{1,4}(?:NOT[ \t\r\n]{1,4})?(?:NULL|TRUE|FALSE)))/
+JOIN_OP			: /[ \n]{1,4}(?-u:(?:(?:(?:LEFT|RIGHT)(?:[ \n]{1,4}OUTER)?[ \n]{1,4}|INNER[ \n]{1,4})?JOIN|(?:(?:left|right)(?:[ \n]{1,4}outer)?[ \n]{1,4}|inner[ \n]{1,4})?join))[ \n]/
+LIKE_OP			: /[ \n]{1,4}(?-u:(?:(?:not[ \n]{1,4})?like|(?:NOT[ \n]{1,4})?LIKE))[ \n]{1,4}/
+K_LIMIT			: /[ \n]{1,4}(?-u:(?:limit|LIMIT))[ \n]/
+K_NOT			: /(?-u:(?:not|NOT))[ \n]/
 K_NULL			: /(?-u:(?:null|NULL))/
-K_OFFSET		: /[ \n]+(?-u:(?:offset|OFFSET))[ \n]+/
-K_ON			: /[ \n]+(?-u:(?:on|ON))[ \n]+/
-K_OR			: /[ \n]+(?-u:(?:or|OR))[ \n]+/
-K_ORDER			: /[ \n]+(?-u:(?:order|ORDER))[ \n]+/
-K_SELECT		: /(?-u:(?:select|SELECT))[ \n]+/
-K_SET			: /[ \n]+(?-u:(?:set|SET))[ \n]+/
-K_THEN			: /[ \n]+(?-u:(?:then|THEN))[ \n]+/
+K_OFFSET		: /[ \n]{1,4}(?-u:(?:offset|OFFSET))[ \n]/
+K_ON			: /[ \n]{1,4}(?-u:(?:on|ON))[ \n]/
+K_OR			: /[ \n]{1,4}(?-u:(?:or|OR))[ \n]/
+K_ORDER			: /[ \n]{1,4}(?-u:(?:order|ORDER))[ \n]/
+K_SELECT		: /(?-u:(?:select|SELECT))[ \n]/
+K_SET			: /[ \n]{1,4}(?-u:(?:set|SET))[ \n]/
+K_THEN			: /[ \n]{1,4}(?-u:(?:then|THEN))[ \n]/
 K_TRUE			: /(?-u:(?:true|TRUE))/
-K_UPDATE		: /(?-u:(?:update|UPDATE))[ \n]+/
-K_USING			: /[ \n]+(?-u:(?:using|USING))/
-K_VALUES		: /[ \n]+(?-u:(?:values|VALUES))/
-WHEN_HEAD		: /(?-u:(?:when|WHEN))[ \n]+/
-K_WHEN			: /[ \n]+(?-u:(?:when|WHEN))[ \n]+/
-K_WHERE			: /[ \n]+(?-u:(?:where|WHERE))[ \n]+/
+K_UPDATE		: /(?-u:(?:update|UPDATE))[ \n]/
+K_USING			: /[ \n]{1,4}(?-u:(?:using|USING))[ \n]?\(/
+K_VALUES		: /[ \n]{1,4}(?-u:(?:values|VALUES))[ \n]?\(/
+WHEN_HEAD		: /(?-u:(?:when|WHEN))[ \n]/
+K_WHEN			: /[ \n]{1,4}(?-u:(?:when|WHEN))[ \n]/
+K_WHERE			: /[ \n]{1,4}(?-u:(?:where|WHERE))[ \n]/
 
-COMPOUND_OP		: /[ \n]+(?-u:(?:UNION(?:[ \n]+ALL)?|union(?:[ \n]+all)?|INTERSECT|intersect|EXCEPT|except))[ \n]+/
+COMPOUND_OP		: /[ \n]{1,4}(?-u:(?:UNION(?:[ \n]{1,4}ALL)?|union(?:[ \n]{1,4}all)?|INTERSECT|intersect|EXCEPT|except))[ \n]/
 NUMERIC_LITERAL		: /([0-9]{1,18}(\.[0-9]{0,12})?|\.[0-9]{1,12})([eE][-+]?[0-9]{1,4})?/
 STRING_LITERAL		: /'(?:[^'\r\n]|'')*'/
-
-%ignore /[ \n]+/

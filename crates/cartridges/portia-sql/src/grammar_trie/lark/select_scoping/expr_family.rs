@@ -72,8 +72,13 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
 ) {
     super::super::scalar_args::emit_aggregate_args(out, p, scalar, typing.strict_pg_operands);
     let count_inner_nt = format!("{scalar}expr");
+    let sqlite_aggregates = if typing.sqlite_functions {
+        format!(" | sqlite_binary_open ( {p}d1_agg_inner \",\" {p}agg_arg | {p}agg_arg \",\" {p}d1_agg_inner ) \")\" | sqlite_total_open K_DISTINCT? {scalar}expr \")\" | sqlite_group_concat_open ( K_DISTINCT {scalar}expr | {scalar}expr ( \",\" {scalar}expr )? ) \")\"")
+    } else {
+        String::new()
+    };
     let (agg_inner_nt, wrapper, precision) = if typing.strict_pg_operands {
-        let _ = writeln!(out, "{p}agg_measure: COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | AGG_OPEN K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}d1_agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}d1_agg_measure \")\" | ROUND_OPEN {p}d1_agg_measure ( \",\" {scalar}arg1_num )? \")\" | K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_val ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_val )* ( K_ELSE {p}agg_case_val )? K_END");
+        let _ = writeln!(out, "{p}agg_measure: count_open ( \"*\" | K_DISTINCT? {scalar}expr ) \")\" | agg_open K_DISTINCT? {scalar}non_bool_val \")\" | \"(\" {p}agg_measure \")\" | CAST_OPEN {p}d1_agg_inner K_AS PG_NON_BOOL_CAST \")\" | NUM_FUNC1_OPEN {p}d1_agg_measure \")\" | ROUND_OPEN {p}d1_agg_measure ( \",\" {scalar}arg1_num )? \")\" | K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_val ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_val )* ( K_ELSE {p}agg_case_val )? K_END");
         let _ = writeln!(out, "{p}agg_case_val: ( \"-\" | \"+\" )? {p}agg_case_atom ( ( \"+\" | \"-\" | \"*\" | \"/\" | \"%\" ) ( \"-\" | \"+\" )? {p}agg_case_atom )*\n{p}agg_case_atom: pg_non_bool_literal | {p}agg_measure | \"(\" {p}agg_case_val \")\"");
         (
             format!("{scalar}non_bool_val"),
@@ -90,23 +95,24 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
     let _ = writeln!(
         out,
         concat!(
-            "{p}agg_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
-            "            \t| AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
+            "{p}agg_call\t: count_open ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
+            "            \t| agg_open K_DISTINCT? {agg_nt} \")\"{sqlite_aggregates}\n",
             "            \t| NUM_FUNC1_OPEN {wrapper} \")\"\n",
             "            \t| ROUND_OPEN {wrapper} ( \",\" {precision} )? \")\"\n",
             "            \t| NULLIF_OPEN ( {p}d1_agg_inner \",\" {p}d1_agg_arg | literal_value \",\" {p}d1_agg_inner ) \")\"\n",
-            "            \t| COALESCE_OPEN ( {p}d1_agg_inner ( \",\" {p}d1_agg_arg )+ | literal_value \",\" {p}d1_agg_inner ( \",\" {p}d1_agg_arg )* ) \")\"\n",
+            "            \t| coalesce_open ( {p}d1_agg_inner ( \",\" {p}d1_agg_arg )+ | literal_value \",\" {p}d1_agg_inner ( \",\" {p}d1_agg_arg )* ) \")\"\n",
             "{p}agg_atom\t: {p}agg_call\n",
             "            \t| \"(\" {p}agg_inner \")\"\n",
             "            \t| CAST_OPEN {p}d1_agg_inner K_AS type_name \")\"\n",
-            "            \t| K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_arg ( K_WHEN {p}agg_having_expr K_THEN {p}agg_arg )* ( K_ELSE {p}agg_arg )? K_END\n",
+            "            \t| K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_result ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_result )* ( K_ELSE {p}agg_case_result )? K_END\n",
             "{p}agg_ord_expr\t: ( \"-\" | \"+\" )? {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )* IS_PRED?\n",
             "{p}agg_proj_expr\t: ( \"-\" | \"+\" )? {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )* ( cmp_op {p}agg_arg | IS_PRED )?\n",
             "{p}agg_inner\t: {p}agg_proj_expr\n",
             "            \t| ( \"-\" | \"+\" )? NUMERIC_LITERAL ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )*\n",
+            "{p}agg_case_result: {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED )?\n",
             "{p}agg_arg\t: ( \"-\" | \"+\" )? {p}agg_arg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg_atom )*\n",
             "{p}agg_arg_atom\t: literal_value | {p}agg_atom | {scalar}query_scalar | \"(\" {p}agg_arg \")\" | CAST_OPEN {p}d1_agg_arg K_AS type_name \")\"\n",
-            "{p}agg_having_cmp\t: K_NOT? {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED )?\n",
+            "{p}agg_having_cmp\t: K_NOT? {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED | BETWEEN_OP {p}agg_arg K_AND {p}agg_arg | IN_OP ( subquery_stmt | {p}agg_arg ( \",\" {p}agg_arg )* ) \")\" )?\n",
             "{p}agg_having_and\t: {p}agg_having_cmp ( K_AND {p}agg_having_cmp {p}agg_ha_t2 )?\n",
             "{p}agg_ha_t2\t: ( K_AND {p}agg_having_cmp ( K_AND {p}agg_having_cmp )? )?\n",
             "{p}agg_having_expr\t: {p}agg_having_and ( K_OR {p}agg_having_and ( K_OR {p}agg_having_and )? )?\n",
@@ -116,7 +122,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
         p = p,
         scalar = scalar,
         cnt_nt = count_inner_nt,
-        agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
+        sqlite_aggregates = sqlite_aggregates, agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
     );
 }
 
@@ -155,7 +161,7 @@ pub(in crate::grammar_trie::lark) fn emit_window(
     measure: &str,
     order: &str,
 ) {
-    let _ = writeln!(out, "{prefix}window: RANKING_CALL K_OVER {prefix}win_rank_order \")\" | {prefix}win_call K_OVER ( {prefix}win_rank_order | {prefix}win_part )? \")\"\n{prefix}win_rank_order: ORDER_HEAD K_BY {prefix}win_order | {prefix}win_part K_ORDER K_BY {prefix}win_order\n{prefix}win_part: PARTITION_HEAD K_BY {expr} ( \",\" {expr} )*\n{prefix}win_order: {prefix}win_key ( \",\" {prefix}win_key )*\n{prefix}win_key: {order} ( K_ASC | K_DESC )?\n{prefix}win_call: COUNT_OPEN ( \"*\" | {expr} ) \")\" | AGG_OPEN {measure} \")\" | LAG_LEAD_OPEN {expr} ( \",\" WINDOW_OFFSET ( \",\" {expr} )? )? \")\"");
+    let _ = writeln!(out, "{prefix}window: ranking_call K_OVER {prefix}win_rank_order \")\" | {prefix}win_call K_OVER ( {prefix}win_rank_order | {prefix}win_part )? \")\"\n{prefix}win_rank_order: ORDER_HEAD K_BY {prefix}win_order | {prefix}win_part K_ORDER K_BY {prefix}win_order\n{prefix}win_part: PARTITION_HEAD K_BY {expr} ( \",\" {expr} )*\n{prefix}win_order: {prefix}win_key ( \",\" {prefix}win_key )*\n{prefix}win_key: {order} ( K_ASC | K_DESC )?\n{prefix}win_call: count_open ( \"*\" | {expr} ) \")\" | agg_open {measure} \")\" | LAG_LEAD_OPEN {expr} ( \",\" WINDOW_OFFSET ( \",\" {expr} )? )? \")\"");
 }
 
 pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
@@ -168,7 +174,7 @@ pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
     emit_expr_family(out, p, typing, include_proj, allow_agg, false);
 }
 
-fn emit_expr_family(
+pub(in crate::grammar_trie::lark) fn emit_expr_family(
     out: &mut String,
     p: &str,
     typing: &ScopedColumnTyping,
@@ -179,7 +185,6 @@ fn emit_expr_family(
     super::super::scalar_args::emit_scalar_args(out, p, typing, allow_agg, include_proj);
     let has_num = typing.num_col_ref_rhs.is_some();
     let has_non_num = typing.non_num_col_ref_rhs.is_some();
-    let has_text = typing.text_col_ref_rhs.is_some();
     let has_bool = typing.bool_col_ref_rhs.is_some();
     let has_arith_col = has_num || has_non_num;
     let strict = typing.strict_pg_operands;
@@ -196,11 +201,17 @@ fn emit_expr_family(
     };
     let date_arg = if strict { "date" } else { "value" };
     let json_arg = if strict { "num" } else { "value" };
-    let date_funcs = if include_proj {
-        format!(" | temporal_prefix {p}arg1_{date_arg} \")\" | json_open {p}arg1_{json_arg} \",\" json_key \")\"")
+    let mut date_funcs = if include_proj {
+        format!(" | temporal_prefix {p}arg1_{date_arg} temporal_end | json_open {p}arg1_{json_arg} \",\" json_key \")\"")
     } else {
         String::new()
     };
+    if typing.sqlite_functions {
+        let _ = write!(date_funcs, " | sqlite_binary_open {p}arg1_value \",\" {p}arg1_value \")\" | sqlite_iif_open {p}arg1_value \",\" {p}arg1_value \",\" {p}arg1_value \")\"");
+        if allow_agg {
+            let _ = write!(date_funcs, " | sqlite_total_open K_DISTINCT? {p}sc_expr \")\" | sqlite_group_concat_open ( K_DISTINCT {p}sc_expr | {p}sc_expr ( \",\" {p}sc_expr )? ) \")\"");
+        }
+    }
     if strict {
         let columns = if has_arith_col {
             format!(" | {p}col_ref")
@@ -212,19 +223,15 @@ fn emit_expr_family(
         } else {
             String::new()
         };
-        let strings = if has_text {
-            format!(" | {p}str_func_call | LENGTH_OPEN {p}arg1_text \")\"")
-        } else {
-            String::new()
-        };
+        let strings = format!(" | {p}str_func_call | LENGTH_OPEN {p}arg1_text \")\"");
         let aggregate = if allow_agg {
-            format!(" | COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\" | AGG_OPEN K_DISTINCT? {p}sc_non_bool_val \")\"")
+            format!(" | count_open ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\" | agg_open K_DISTINCT? {p}sc_non_bool_val \")\"")
         } else {
             String::new()
         };
         let _ = writeln!(out, "{p}non_bool_val: ( \"+\" | \"-\" )? {p}non_bool_atom ( ( \"+\" | \"-\" | \"*\" | \"/\" | \"%\" | \"||\" ) {p}non_bool_atom )*");
-        let _ = writeln!(out, "{p}non_bool_atom: pg_non_bool_literal{columns}{strings}{aggregate} | \"(\" {measure} \")\" | CAST_OPEN {p}arg1_value K_AS PG_NON_BOOL_CAST \")\" | {p}non_bool_case | NUM_FUNC1_OPEN {p}arg1_num \")\" | ROUND_OPEN {p}arg1_num ( \",\" {p}arg1_num )? \")\" | NULLIF_OPEN {p}arg1_num \",\" {p}arg1_num \")\" | COALESCE_OPEN {p}arg1_num ( \",\" {p}arg1_num )+ \")\"{date_funcs}");
-        let _ = writeln!(out, "{p}temporal_val: pg_temporal_literal{dates} | \"(\" {temporal} \")\" | {p}temporal_case | CAST_OPEN {p}arg1_value K_AS PG_TEMPORAL_CAST \")\" | temporal_prefix {p}arg1_{date_arg} \")\"");
+        let _ = writeln!(out, "{p}non_bool_atom: pg_non_bool_literal{columns}{strings}{aggregate} | \"(\" {measure} \")\" | CAST_OPEN {p}arg1_value K_AS PG_NON_BOOL_CAST \")\" | {p}non_bool_case | NUM_FUNC1_OPEN {p}arg1_num \")\" | ROUND_OPEN {p}arg1_num ( \",\" {p}arg1_num )? \")\" | NULLIF_OPEN {p}arg1_num \",\" {p}arg1_num \")\" | coalesce_open {p}arg1_num ( \",\" {p}arg1_num )+ \")\"{date_funcs}");
+        let _ = writeln!(out, "{p}temporal_val: pg_temporal_literal{dates} | \"(\" {temporal} \")\" | {p}temporal_case | CAST_OPEN {p}arg1_value K_AS PG_TEMPORAL_CAST \")\" | temporal_prefix {p}arg1_{date_arg} temporal_end");
         for (case, value) in [("non_bool_case", &measure), ("temporal_case", &temporal)] {
             let _ = writeln!(out, "{p}{case}: K_CASE ( WHEN_HEAD {p}expr | {p}expr K_WHEN {p}expr ) K_THEN {value} ( K_WHEN {p}expr K_THEN {value} )* ( K_ELSE {value} )? K_END");
         }
@@ -239,11 +246,7 @@ fn emit_expr_family(
             &format!("{p}ord_expr"),
         );
     }
-    let len_branch = if has_text {
-        format!("\n                | LENGTH_OPEN {p}arg1_text \")\"")
-    } else {
-        String::new()
-    };
+    let len_branch = format!("\n                | LENGTH_OPEN {p}arg1_text \")\"");
 
     if allow_agg {
         let agg_arg_nt = if strict {
@@ -254,12 +257,12 @@ fn emit_expr_family(
         let _ = writeln!(
             out,
             concat!(
-                "{p}function_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\"\n",
-                "                | AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
+                "{p}function_call\t: count_open ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\"\n",
+                "                | agg_open K_DISTINCT? {agg_nt} \")\"\n",
                 "                | NUM_FUNC1_OPEN {numeric} \")\"{len_b}\n",
                 "                | ROUND_OPEN {numeric} ( \",\" {numeric} )? \")\"\n",
                 "                | NULLIF_OPEN {p}arg1_value \",\" {p}arg1_value \")\"\n",
-                "                | COALESCE_OPEN {p}arg1_value ( \",\" {p}arg1_value )+ \")\"{date_funcs}"
+                "                | coalesce_open {p}arg1_value ( \",\" {p}arg1_value )+ \")\"{date_funcs}"
             ),
             p = p,
             agg_nt = agg_arg_nt,
@@ -274,7 +277,7 @@ fn emit_expr_family(
                 "{p}function_call\t: NUM_FUNC1_OPEN {numeric} \")\"{len_b}\n",
                 "                | ROUND_OPEN {numeric} ( \",\" {numeric} )? \")\"\n",
                 "                | NULLIF_OPEN {p}arg1_value \",\" {p}arg1_value \")\"\n",
-                "                | COALESCE_OPEN {p}arg1_value ( \",\" {p}arg1_value )+ \")\"{date_funcs}"
+                "                | coalesce_open {p}arg1_value ( \",\" {p}arg1_value )+ \")\"{date_funcs}"
             ),
             p = p,
             date_funcs = date_funcs,
@@ -288,21 +291,22 @@ fn emit_expr_family(
     } else {
         String::new()
     };
-    let str_func_piece = if has_text {
-        format!(" | {p}str_func_call")
-    } else {
-        String::new()
-    };
+    let str_func_piece = format!(" | {p}str_func_call");
 
     // Strict subqueries use the discovered physical names. The analytical scope also
     // permits one level of correlation through aliases, always with a single scalar column.
-    let (scalar_query, exists_query) = if correlated {
+    let (scalar_query, exists_query) = if correlated && p.starts_with("anal_") {
+        (
+            "subquery_stmt | anal_inner_scalar | anal_cte_scalar",
+            "exists_subquery_stmt | anal_inner_exists",
+        )
+    } else if correlated {
         ("subquery_stmt | anal_inner_scalar", "exists_subquery_stmt | anal_inner_exists")
     } else {
         ("subquery_stmt", "exists_subquery_stmt")
     };
     let _ = writeln!(out, "{p}query_scalar : \"(\" ( {scalar_query} ) \")\"\n{p}query_atom : {p}query_scalar | EXISTS_OPEN ( {exists_query} ) \")\"");
-    let max_and = if correlated { 7 } else { 6 };
+    let max_and = if correlated { 15 } else { 6 };
     for index in 1..max_and {
         let next = index + 1;
         let _ = writeln!(out, "{p}and_t{index} : ( K_AND {p}not_expr {p}and_t{next} )?");
@@ -321,9 +325,9 @@ fn emit_expr_family(
             "{p}non_str_or : {p}non_str_and {p}or_t1\n",
             "{p}non_str_and : {p}non_str_not {p}and_t1\n",
             "{p}non_str_not : K_NOT {p}cmp_expr | {p}non_str_cmp\n",
-            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
-            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( {subquery} | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
-            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP ( {subquery} | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
+            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP ( {subquery} | {p}expr ( \",\" {p}expr )* ) \")\"\n",
             "{p}arith_op_expr : ( \"-\" | \"+\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"*\" | \"/\" | \"%\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
             "              | {p}arith_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
@@ -374,26 +378,17 @@ fn emit_expr_family(
     if let Some(ref non_num) = typing.non_num_col_ref_rhs {
         let _ = writeln!(out, "{p}non_num_col_ref : {non_num}");
     }
-    if let Some(ref text) = typing.text_col_ref_rhs {
-        let _ = writeln!(
-            out,
-            concat!(
-                "{p}text_col_ref : {text}\n",
-                "{p}str_func_call : STR_FUNC1_OPEN {p}arg1_text \")\"\n",
-                "                | SUBSTR_OPEN {p}arg1_text \",\" {p}arg1_num ( \",\" {p}arg1_num )? \")\"\n",
-                "                | REPLACE_OPEN {p}arg1_text \",\" ( STRING_LITERAL | {p}arg1_text ) \",\" ( STRING_LITERAL | {p}arg1_text ) \")\""
-            ),
-            p = p,
-            text = text,
-        );
+    if let Some(text) = &typing.text_col_ref_rhs {
+        let _ = writeln!(out, "{p}text_col_ref : {text}");
     }
+    let _ = writeln!(out, "{p}str_func_call: STR_FUNC1_OPEN {p}arg1_text \")\" | SUBSTR_OPEN {p}arg1_text \",\" {p}arg1_num ( \",\" {p}arg1_num )? \")\" | REPLACE_OPEN {p}arg1_text \",\" {p}arg1_text \",\" {p}arg1_text \")\"");
     if let Some(ref b) = typing.bool_col_ref_rhs {
         let _ = writeln!(
             out,
             concat!(
                 "{p}bool_col_ref : {b}\n",
                 "{p}bool_rhs : K_TRUE | K_FALSE | K_NULL | {p}bool_col_ref | \"(\" {p}bool_rhs \")\" | CAST_OPEN {p}arg1_value K_AS \"BOOLEAN\"i \")\"\n",
-                "{p}bool_cmp_tail : ( \"=\" | \"!=\" | \"<>\" ) {p}bool_rhs | IS_PRED | IN_OP \"(\" ( subquery_stmt | {p}bool_rhs ( \",\" {p}bool_rhs )* ) \")\"\n",
+                "{p}bool_cmp_tail : ( \"=\" | \"!=\" | \"<>\" ) {p}bool_rhs | IS_PRED | IN_OP ( subquery_stmt | {p}bool_rhs ( \",\" {p}bool_rhs )* ) \")\"\n",
                 "{p}bool_cmp_expr : {p}bool_col_ref {p}bool_cmp_tail? | ( K_TRUE | K_FALSE ) ( \"=\" | \"!=\" | \"<>\" ) {p}bool_col_ref"
             ),
             p = p,

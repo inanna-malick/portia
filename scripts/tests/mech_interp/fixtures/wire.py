@@ -1,4 +1,4 @@
-"""Archived test conversations exercising SQL framing and ownership at BPE boundaries."""
+"""Synthetic test conversations exercising SQL framing and ownership at BPE boundaries."""
 from typing import NamedTuple
 
 import duckdb
@@ -18,22 +18,20 @@ from mech_interp.sql_organs.wire_templates import (
 )
 
 
-def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='Inspect the observation.', cold=False):
+def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='Inspect the observation.'):
     style = resolve_qwen_wire_style(wire_style=wire_style)
     if style == PRE_THINK_WIRE_STYLE:
         return "<|im_start|>assistant\n<think>\n[MODE:"
-    if cold:
-        return "<|im_start|>assistant\n<think>\n\n</think>\n[MODE:"
     if not valid_warm_thought(short_thought):
         raise ValueError("PostThinkDirect router prefill requires recorded short_thought")
     body = short_thought if short_thought.endswith("\n") else short_thought + "\n"
-    return f"<|im_start|>assistant\n<think>\n{body}</think>\n[MODE:"
+    return f"{POST_THINK_TURN_OPEN_PREFILL}{body}</think>{POST_THINK_MODE_OPEN_FRAMING}"
 
 
-def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE, cold=False):
+def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE):
     style = resolve_qwen_wire_style(wire_style=wire_style)
     if style == POST_THINK_WIRE_STYLE:
-        opener = router_turn_open_prefill(style, short_thought=plan, cold=cold)
+        opener = router_turn_open_prefill(style, short_thought=plan)
         return f"{opener} {mode}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
     return f"<|im_start|>assistant\n<think>\n[MODE: {mode}]\nPlan: {plan}\n</think>\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
 
@@ -63,8 +61,8 @@ CAL_JOIN_SYNTH_SCHEMAS = (
     ("loom_beams", "shuttle_picks", "beam_no", "tension_n", "mill_tag"),
 )
 
-def sql_turn(mode, plan, sql, *, wire_style=PRE_THINK_WIRE_STYLE, cold=False):
-    return assistant_turn(mode, plan, 'sql', f'{sql};', wire_style=wire_style, cold=cold)
+def sql_turn(mode, plan, sql, *, wire_style=PRE_THINK_WIRE_STYLE):
+    return assistant_turn(mode, plan, 'sql', f'{sql};', wire_style=wire_style)
 
 
 def identifiers(names):
@@ -85,7 +83,7 @@ def _catalog_turn(table, child, pk, parent_rows, *, wire_style=PRE_THINK_WIRE_ST
     lines = [(table, f'-- {table} ({parent_rows} rows, pk: {pk})'),
              (child, f'-- {child} (1 rows, pk: seq_no, fk: {pk} -> {table}.{pk})')]
     catalog = '\n'.join(line for _, line in sorted(lines))
-    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES', wire_style=wire_style, cold=True) + tool_response(catalog)
+    return sql_turn('PROBE', 'List tables.', 'SHOW TABLES', wire_style=wire_style) + tool_response(catalog)
 
 
 def ddl_sketch(table, rows, declarations):
@@ -323,10 +321,9 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
                sample_stop=len(open_body) + sum(hi <= 1 for _, hi in edges[:-1]))
         append(close, close_ids[-1:] + encode(suffix))
 
-    cursor_start = suffix_start(TURN_OPEN_PREFILL, POST_THINK_MODE_OPEN_FRAMING)
+    cursor_start = suffix_start(TURN_OPEN_PREFILL, '\n[MODE:')
     index = char = 0
     previous_user = False
-    saw_observation = False
     while index < len(spans):
         span = spans[index]
         user_role = span.span_role in ('user_prompt', 'ancestor_room', 'tool_obs')
@@ -362,14 +359,9 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
             inner = span.text.removeprefix(POST_THINK_TURN_OPEN_PREFILL).removesuffix('</think>')
             if not span.text.startswith(POST_THINK_TURN_OPEN_PREFILL) or not span.text.endswith('</think>'):
                 raise Machine1ReplayError(f'{fixture}: invalid post-think span at {char}')
-            if saw_observation and (not valid_warm_thought(inner) or not inner.endswith('\n')):
-                raise Machine1ReplayError(f'{fixture}: warm thought must be nonempty and newline-terminated at {char}')
-            if not saw_observation and inner != '\n':
-                raise Machine1ReplayError(f'{fixture}: cold thought must be empty before a tool observation at {char}')
-            think_ids = (encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
-                         if saw_observation else encode(span.text))
-            if not saw_observation and think_ids[-3:] != [248068, 271, 248069]:
-                raise Machine1ReplayError(f'{fixture}: Qwen3.5 cold think expected [248068, 271, 248069], got {think_ids}')
+            if not valid_warm_thought(inner) or not inner.endswith('\n'):
+                raise Machine1ReplayError(f'{fixture}: invalid fixture thought at {char}')
+            think_ids = encode(POST_THINK_TURN_OPEN_PREFILL) + encode(inner[:-1]) + encode('\n</think>')
             post_cursor_ids = encode(POST_THINK_MODE_OPEN_FRAMING)
             if index + 2 == len(spans) and spans[index + 1].span_role == 'cursor' and spans[index + 1].text == POST_THINK_MODE_OPEN_FRAMING:
                 append(span, think_ids)
@@ -418,7 +410,6 @@ def _token_schedule(tokenizer, chat, *, fixture, allow_completed_turn=False, cur
         elif span.span_role in ('user_prompt', 'ancestor_room'):
             append(span, encode(span.text))
         elif span.span_role == 'tool_obs' and span.text.startswith(OBS_OPEN) and span.text.endswith(OBS_CLOSE):
-            saw_observation = True
             size = len(span.text)
             if index + 1 < len(spans):
                 next_open = POST_THINK_TURN_OPEN_PREFILL if spans[index + 1].span_role == 'think' else TURN_OPEN_PREFILL

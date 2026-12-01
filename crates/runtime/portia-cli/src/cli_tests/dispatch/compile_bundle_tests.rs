@@ -49,7 +49,8 @@ fn compile_standalone_sql_plans_from_catalog() {
             .iter()
             .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
             .unwrap();
-        assert_eq!(abstain["promote_token_id"], 238998);
+        assert_eq!(abstain["promote_token_id"], 760);
+        assert_eq!(abstain["suppress_token_ids"], serde_json::json!([4703, 8966, 12334, 14011]));
         assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
         let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();
@@ -255,6 +256,16 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
         assert_eq!(fs::read(&tokenizer).unwrap(), original);
         assert_eq!(fs::read(out).unwrap(), original);
     }
+    let decoder = dir.path().join("tokenizer_config.json");
+    assert!(run_compile(&decoder, &flags).is_err());
+    assert!(!decoder.exists());
+    fs::write(&decoder, "{}").unwrap();
+    let alias = dir.path().join("decoder-alias.json");
+    fs::hard_link(&decoder, &alias).unwrap();
+    for out in [&decoder, &alias] {
+        assert!(run_compile(out, &flags).is_err());
+        assert_eq!(fs::read(out).unwrap(), b"{}");
+    }
 }
 
 #[test]
@@ -361,7 +372,8 @@ fn tokenizer_mismatches_leave_the_prior_export_intact() {
     fs::write(&tokenizer, TOKENIZER).unwrap();
     run_compile(&out, &flags).unwrap();
     let previous = fs::read(&out).unwrap();
-    for piece in ["Abst", " Ins", " \n"] {
+    // Mutate one active step-zero ledge, text starter and sentence boundary respectively.
+    for piece in [" Abst", " Ins", " \n"] {
         let mut spec: serde_json::Value = serde_json::from_slice(TOKENIZER).unwrap();
         let vocab = spec["model"]["vocab"].as_object_mut().unwrap();
         let id = vocab.remove(piece).unwrap();

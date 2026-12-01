@@ -40,8 +40,14 @@ impl LiveSqlSessionDriver {
             );
         }
 
-        let schemas = match self.inspect_schema_metadata() {
-            Ok(s) => s,
+        if self.task.has_unverified_write(&self.write_ledger) {
+            return self.fail_obs(event_id, Mode::Write,
+                "A committed write requires verification via Mode::Read before another mutation".into(), None);
+        }
+
+        let schema_version = self.backend.sqlite_schema_version();
+        let schemas = match self.inspect_epistemic_schema_state() {
+            Ok((_, probed)) => probed,
             Err(e) => {
                 return self.fail_obs(
                     event_id,
@@ -54,7 +60,7 @@ impl LiveSqlSessionDriver {
         if schemas.is_empty() {
             let dom_err = EngineError::GrammarTrieValidationError {
                 sql: sql.to_string(),
-                detail: "Database schema has no user tables".to_string(),
+                detail: "Mode::Write requires at least one probed table schema".to_string(),
             };
             return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
         }
@@ -77,7 +83,18 @@ impl LiveSqlSessionDriver {
                 return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
             }
         };
+        if let Err(err) = self.validate_probed_relations(
+            &schemas,
+            std::iter::once(&bound_write.target).chain(&bound_write.referenced_qualified_tables),
+        ) {
+            return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
+        }
         let (target_ref, sql_write_op) = (bound_write.target, bound_write.op);
+        let target_tbl_name = self.dialect_table_name(&target_ref.table);
+        if self.write_ledger.pending_write_verifications.contains(&target_tbl_name) {
+            return self.fail_obs(event_id, Mode::Write,
+                "The write target requires verification via Mode::Read before another mutation".into(), None);
+        }
         let write_op = ObservationOperation::SqlWrite(sql_write_op);
 
         match self.write_policy {
@@ -104,6 +121,12 @@ impl LiveSqlSessionDriver {
                 match raw_reply {
                     SessionInterruptReply::ApproveWrite => {
                         self.sync_external_mutations();
+                        if let Err(err) = self.revalidate_probed_relations(
+                            schema_version,
+                            std::iter::once(&target_ref).chain(&bound_write.referenced_qualified_tables),
+                        ) {
+                            return self.fail_obs(event_id, Mode::Write, format!("GrammarTrieValidationError: {err}"), None);
+                        }
                     }
                     SessionInterruptReply::VetoWrite => {
                         self.task.record_operator_veto();
@@ -158,10 +181,6 @@ impl LiveSqlSessionDriver {
         match write_res {
             Ok(outcome) => {
                 let affected = outcome.rows_affected;
-                let target_in_active_schema = target_ref.schema.as_deref().is_none_or(|s| {
-                    dialect == SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
-                });
-                let target_tbl_name = self.dialect_table_name(&target_ref.table);
                 let has_sqlite_delta = outcome.sqlite_epoch_delta.is_some();
                 let (touched, sqlite_epoch_changed) = match outcome.sqlite_epoch_delta {
                     Some(delta) => {
@@ -206,15 +225,8 @@ impl LiveSqlSessionDriver {
                     }
                 } else if affected > 0 {
                     self.db_version += 1;
-                    if target_in_active_schema {
-                        let next_ver = self
-                            .table_versions
-                            .get(&target_tbl_name)
-                            .copied()
-                            .unwrap_or(0)
-                            + 1;
-                        self.table_versions.insert(target_tbl_name.clone(), next_ver);
-                    }
+                    let next_ver = self.table_versions.get(&target_tbl_name).copied().unwrap_or(0) + 1;
+                    self.table_versions.insert(target_tbl_name.clone(), next_ver);
                 }
                 if self.db_version != pre_db_version {
                     if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
@@ -228,21 +240,23 @@ impl LiveSqlSessionDriver {
                     self.task.observations.invalidate_after_committed_write(self.db_version);
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
-                    let mut verification_clause = BTreeSet::new();
-                    if target_in_active_schema {
-                        verification_clause.insert(target_tbl_name.clone());
+                    if let Some(read) = self.task.last_read.take() {
+                        self.task.invalidated_read_version = Some(read.db_version);
                     }
-                    verification_clause.extend(touched);
-                    verification_clause.extend(active_mutated);
+                    self.task.prior_read = portia_core::PriorReadState::Unread;
+                    self.session_last_read = None;
+                    let mut mutated_tables = BTreeSet::from([target_tbl_name.clone()]);
+                    mutated_tables.extend(touched);
+                    mutated_tables.extend(active_mutated);
                     self.write_ledger
-                        .record_committed_write(verification_clause.clone());
+                        .record_committed_write(target_tbl_name.clone());
                     let receipt = WriteCommitReceipt {
                         op: Some(sql_write_op),
                         target_table: Some(target_tbl_name),
                         db_version_before: pre_db_version,
                         db_version_after: self.db_version,
                         rows_affected: affected,
-                        mutated_tables: verification_clause,
+                        mutated_tables,
                     };
                     self.task.committed_writes.push(receipt.clone());
                     DriverObservation::ok_committed_write(event_id, self.table_versions.clone(),
@@ -261,7 +275,7 @@ impl LiveSqlSessionDriver {
                     SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",
                 };
-                let mut err_msg = match e {
+                let err_msg = match &e {
                     GuardedWriteError::OperatorVetoed => {
                         "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
                             .to_string()
@@ -269,13 +283,18 @@ impl LiveSqlSessionDriver {
                     GuardedWriteError::QueryCancelled => {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
-                    GuardedWriteError::Database(ref db_err)
-                        if matches!(
-                            db_err,
-                            sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
-                        ) =>
+                    GuardedWriteError::Database(sqlx::Error::Database(error))
+                        if error.code().as_deref() == Some("9") =>
                     {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
+                    }
+                    GuardedWriteError::Database(sqlx::Error::Database(error)) => {
+                        let disclosed = schemas.into_iter().map(|schema|
+                            (self.dialect_table_name(&schema.table_name), schema)).collect();
+                        crate::session::observation::format_constraint_rollback(
+                            error.as_ref(), dialect, &target_tbl_name,
+                            sql_write_op, &disclosed,
+                        ).unwrap_or_else(|| format!("SQL write error (rolled back): {e}"))
                     }
                     GuardedWriteError::ReadOnlyBackend => {
                         EngineError::ReadOnlySessionViolation {
@@ -289,21 +308,6 @@ impl LiveSqlSessionDriver {
                         format!("SQL write error (rolled back): {e}")
                     }
                 };
-                if err_msg.to_ascii_lowercase().contains("foreign key") {
-                    let target_key = self.dialect_table_name(&target_ref.table);
-                    if let Some(target_schema) = schemas
-                        .iter()
-                        .find(|s| self.dialect_table_name(&s.table_name) == target_key)
-                    {
-                        if let Some(hint) = crate::session::observation::format_fk_violation_hint(
-                            target_schema,
-                            Some(sql_write_op),
-                        ) {
-                            err_msg.push(' ');
-                            err_msg.push_str(&hint);
-                        }
-                    }
-                }
                 self.fail_obs(event_id, Mode::Write, err_msg, Some(write_op))
             }
         }

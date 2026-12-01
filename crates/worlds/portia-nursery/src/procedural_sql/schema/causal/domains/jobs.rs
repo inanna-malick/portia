@@ -64,10 +64,26 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
     let launches = if rows >= 150 { 100 } else { 10 };
     let clock = 1_790_000_000 + (w.seed % 90_000) as i64;
     Jobs {
-        release,
-        machine,
-        lease,
-        run,
+        release: w.physical_pack.select(release, [
+            ["rollout_manifests", "rollout_id", "rollout_title", "sampled_through_sec"],
+            ["delivery_batches", "delivery_batch_no", "batch_caption", "measured_through_sec"],
+            ["release_waves", "wave_ref", "wave_label", "observed_at_epoch"],
+        ]),
+        machine: w.physical_pack.select(machine, [
+            ["execution_workers", "worker_id"],
+            ["runner_instances", "instance_no"],
+            ["build_executors", "executor_ref"],
+        ]),
+        lease: w.physical_pack.select(lease, [
+            ["worker_reservations", "reservation_id"],
+            ["runner_assignments", "assignment_no"],
+            ["executor_claims", "claim_ref"],
+        ]),
+        run: w.physical_pack.select(run, [
+            ["build_executions", "execution_id", "queued_start_sec", "execution_end_sec"],
+            ["ci_task_log", "task_no", "invoked_at_sec", "exited_at_sec"],
+            ["pipeline_invocations", "invocation_ref", "begun_epoch", "completed_epoch"],
+        ]),
         scope: super::project(w, prefix, match w.partition {
             WorldPartition::CalibrationTrain => &["Afterglow", "Crossfade", "Daybreak", "Nightfall", "Seabird", "Sunrise"],
             WorldPartition::HeldOutEval => &["Beacon", "Compass", "Lantern", "Meridian", "Orbit", "Relay"],

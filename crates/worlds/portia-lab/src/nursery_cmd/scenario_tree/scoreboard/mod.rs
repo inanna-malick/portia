@@ -278,7 +278,7 @@ mod tests {
         run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ProceduralTreeRunConfig,
         NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
-    use crate::nursery_cmd::tests::archived_tree;
+    use crate::nursery_cmd::tests::archived_tree_with_current_write_results;
 
     #[test]
     fn summary_counts_pending_and_unexplored_rooms_in_their_own_denominators() {
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn both_arms_and_both_aftermaths_must_be_observed_and_unbroken() {
-        let tree = archived_tree("v52_clinic_cluster");
+        let tree = archived_tree_with_current_write_results("v52_clinic_cluster");
         let seed = tree.world.seed();
         let bank = NurseryScenarioBankJson {
             surface: None,
@@ -312,7 +312,7 @@ mod tests {
             partition: WorldPartition::HeldOutEval,
             channel: portia_nursery::InteractionChannel::HumanColleague,
             seed,
-            rewriter_model: None,
+            luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
             trees: vec![tree.clone()],
             canonical_intents_by_tree: BTreeMap::new(),
         };

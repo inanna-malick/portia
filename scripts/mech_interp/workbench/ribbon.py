@@ -113,8 +113,6 @@ def compute_ribbon_crossfire_and_tail_margins(
     for ob in obligations:
         rid = ob["obligation_id"]
         g_rows = [i for i in ob.get("positive_prompt_indices", []) if not target_trajs or traj_ids[i] in target_trajs]
-        if not g_rows:
-            g_rows = list(ob.get("positive_prompt_indices", []))
         eval_rows_by_rule[rid] = g_rows
         if rid.startswith(("R1", "R2", "R3")):
             pre_idx.extend(g_rows)

@@ -183,6 +183,15 @@ impl SqlxMultiDbBackend {
         self.runtime.block_on(fut)
     }
 
+    /// Namespace whose tables are returned by catalog discovery on this connection.
+    pub(crate) fn active_schema_name(&self) -> Result<String> {
+        match &self.pool {
+            LiveSqlxPool::Sqlite(_) => Ok("main".into()),
+            LiveSqlxPool::Postgres(pool) => Ok(self.block_on(sqlx::query_scalar("SELECT COALESCE(current_schema(), 'public')").fetch_one(pool))?),
+            LiveSqlxPool::MySql(pool) => Ok(self.block_on(sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')").fetch_one(pool))?),
+        }
+    }
+
     pub fn execute_raw_setup(&self, sql: &str) -> Result<()> {
         if self.is_read_only() {
             bail!("ReadOnlyBackend: execute_raw_setup refused on read-only connection");

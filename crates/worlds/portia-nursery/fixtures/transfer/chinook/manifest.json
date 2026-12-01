@@ -1,15 +1,19 @@
 {
   "base_table_rows": {
-    "Album": 19,
-    "Artist": 12,
+    "Album": 279,
+    "Artist": 144,
+    "Customer": 59,
+    "Employee": 8,
     "Genre": 25,
+    "Invoice": 206,
+    "InvoiceLine": 1114,
     "MediaType": 5,
-    "Track": 196
+    "Track": 1238
   },
   "dataset": "chinook",
   "files": {
-    "rows.sql": "a9c64d81f41b77eee84ad923d66f0c2d517f22e902a713bc342424688a3e3f15",
-    "schema.sql": "08292954d5cde4c149a6bfc9cdf761fe7d75245aee06bcc6fca9c684637a720b"
+    "rows.sql": "c681894cd79a00902a900491e61cc1526f57b345ee4a6a01f4b04fcebd487c08",
+    "schema.sql": "f730b1998945fe0d0ccd39d6c343d80b91d8ded14755dcf4caa8e8c241ece1a7"
   },
   "notices": [
     "Chinook Database\n--------------------------------------\nCopyright (c) 2008-2024 Luis Rocha\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated\ndocumentation files (the \"Software\"), to deal in the Software without restriction, including without limitation\nthe rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and\nto permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n"

@@ -12,7 +12,7 @@ use portia_core::coords::LayerMap;
 use portia_core::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
     GenerateRawTokensRequest, QwenStopReason, QwenTurnWireStyle, RelayMachine, RelayPhase,
-    UnconstrainedGrammarCartridge, POST_THINK_COLD_EMPTY_OPEN_PREFILL,
+    UnconstrainedGrammarCartridge,
     POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL,
 };
 use portia_core::{
@@ -172,7 +172,6 @@ impl WorkerTransport for PostThinkMockWorker {
         };
         let token_ids = match text.as_str() {
             POST_THINK_TURN_OPEN_PREFILL => vec![100, TOKEN_NEWLINE],
-            POST_THINK_COLD_EMPTY_OPEN_PREFILL => vec![100, 271, TOKEN_THINK_CLOSE],
             "<|im_start|>assistant\n<think>\n</think>" => vec![100, TOKEN_NEWLINE, TOKEN_THINK_CLOSE],
             "</think>" => vec![TOKEN_THINK_CLOSE],
             "\n</think>" => vec![TOKEN_NEWLINE, TOKEN_THINK_CLOSE],
@@ -285,6 +284,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     );
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
     assert_eq!(raw_req.bank, CartridgeBank::Base);
+    assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
     assert_eq!(
         raw_req.stop_token_ids,
@@ -590,23 +590,25 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         .find(|row| row.boundary == portia_runtime::CaptureBoundary::AfterSelect)
         .expect("direct projection capture on the post-think schedule");
     assert_eq!((column.position, column.target_token_id), (1, 912));
+    let raw_req = mock_fallback.last_raw_req.unwrap();
+    assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert_eq!(
-        mock_fallback.last_raw_req.unwrap().stop_token_ids,
+        raw_req.stop_token_ids,
         [QWEN3_THINK_CLOSE, QWEN3_IM_END, 151_643]
     );
 }
 
 #[test]
-fn first_relay_turn_tracks_tool_evidence_in_preserved_kv_only() {
+fn first_relay_turn_always_thinks_across_kv_policies() {
     let policy = BankResolutionPolicy::AllRequestedMounted;
-    for (reset_policy, prior_obs, warm) in [
-        (SessionResetPolicy::ResetModelAndEnvSession, false, false),
-        (SessionResetPolicy::ResetKvPreserveDbSession, true, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, false, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, true, true),
+    for (reset_policy, prior_obs) in [
+        (SessionResetPolicy::ResetModelAndEnvSession, false),
+        (SessionResetPolicy::ResetKvPreserveDbSession, true),
+        (SessionResetPolicy::PreserveWarmSessionKv, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, true),
     ] {
         let mut worker = PostThinkMockWorker::new_post_think(policy.clone(), RawMode::Unsupported);
-        if warm {
+        {
             worker.sampled_queue.push_back((
                 RelayPhase::ThinkingBody,
                 QWEN3_THINK_CLOSE,
@@ -631,7 +633,7 @@ fn first_relay_turn_tracks_tool_evidence_in_preserved_kv_only() {
                 prior_kv_has_tool_obs: prior_obs,
                 reset_policy,
                 max_turns: 1,
-                max_tokens_per_turn: if warm { 7 } else { 5 },
+                max_tokens_per_turn: 7,
                 ..Default::default()
             },
         );
@@ -639,35 +641,35 @@ fn first_relay_turn_tracks_tool_evidence_in_preserved_kv_only() {
             .poll_step(&mut common::MockDomainEnv::default(), &mut worker)
             .unwrap();
         assert!(machine.kv_has_tool_obs());
-        assert_eq!(worker.last_raw_req.is_some(), warm);
-        assert_eq!(machine.events()[0].plan, if warm { "خبار" } else { "\n" });
+        assert!(worker.last_raw_req.is_some());
+        assert_eq!(machine.events()[0].plan, "خبار");
         assert!(machine.turn_replay_spans_with_style(&policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
-        if !warm {
+        {
             let open = (
                 CartridgeBank::Base,
                 PenOwner::HarnessPen,
-                POST_THINK_COLD_EMPTY_OPEN_PREFILL.to_owned(),
+                POST_THINK_TURN_OPEN_PREFILL.to_owned(),
                 false,
             );
             assert_eq!(worker.prefills[1], open);
             assert_eq!(worker.prefills[2].2, POST_THINK_MODE_OPEN_FRAMING);
             assert_eq!(
                 machine.turn_replay_spans(&policy).unwrap()[0][0].text,
-                open.2
+                format!("{}خبار</think>", open.2)
             );
         }
     }
 }
 
 #[test]
-fn cold_framing_leaves_first_token_for_router() {
+fn cold_framing_leaves_first_token_for_thinking() {
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
         RawMode::Unsupported,
     );
     worker
         .sampled_queue
-        .push_back((RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()));
+        .push_back((RelayPhase::ThinkingBody, 808, "Think".into()));
     let mut machine = EpisodeMachine::new(
         "Inspect.",
         EpisodeConfig {
@@ -688,9 +690,9 @@ fn cold_framing_leaves_first_token_for_router() {
     assert_eq!(
         worker.consumes,
         [(
-            CartridgeBank::OrientTrunk,
-            PenOwner::RouterPen,
-            TOKEN_SPACE_PRO,
+            CartridgeBank::Base,
+            PenOwner::PayloadPen,
+            808,
             false
         )]
     );
@@ -736,7 +738,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
         &CaptureRequest::none(),
     )
     .unwrap();
-    assert_eq!(capture.spans[0].text, POST_THINK_COLD_EMPTY_OPEN_PREFILL);
+    assert_eq!(capture.spans[0].text, format!("{POST_THINK_TURN_OPEN_PREFILL}\n</think>"));
     assert_eq!(
         worker.prefills[1],
         (
@@ -993,5 +995,74 @@ proptest! {
         prop_assert!(ep_wire.starts_with(&format_user_prompt_envelope(prompt)));
         let closed_chat = format!("{ep_wire}<|im_start|>user\nnext<|im_end|>\n");
         validate_alternating_chatml_roles(&closed_chat).unwrap();
+    }
+}
+
+#[test]
+fn qwen3_straddled_mode_token_replays_under_next_bank() {
+    let family = "Qwen/Qwen3-0.6B".parse().unwrap();
+    let tokens = portia_core::bpe::QwenThinkingTokens::for_family(Some(&family));
+    for style in [QwenTurnWireStyle::PreThinkWithPlan, QwenTurnWireStyle::PostThinkDirect] {
+        for policy in [BankResolutionPolicy::AllRequestedMounted, BankResolutionPolicy::UnpatchedBaseTrunk] {
+            let mut relay = RelayMachine::for_qwen_turn(policy.clone(), style, tokens);
+            relay.flush_harness_prefill(|_| vec![100]).unwrap();
+            if style.is_post_think() {
+                relay.step_trunk_token(QWEN3_THINK_CLOSE, "</think>").unwrap();
+                relay.flush_harness_prefill(|_| vec![271, 58, 22808, 25]).unwrap();
+            }
+            relay.step_trunk_token(18666, " READ").unwrap();
+            let handoff = relay.plan_sampled_trunk_token(921, "]\n").unwrap();
+            let bank = if style.is_post_think() { CartridgeBank::ModePayload(Mode::Read) } else { CartridgeBank::ModePlan(Mode::Read) };
+            assert_eq!(handoff.requested_producer_bank, CartridgeBank::OrientTrunk);
+            assert_eq!(handoff.requested_consume_bank, bank);
+            assert_eq!(handoff.consume_bank, policy.resolve(bank));
+            let suffix = relay.flush_harness_prefill(|_| vec![50]).unwrap().unwrap();
+            assert!(!suffix.text.starts_with('\n'));
+            if style.is_pre_think() {
+                relay.step_trunk_token(42, " Check.").unwrap();
+                let end = relay.plan_sampled_trunk_token(4710, " \n\n").unwrap();
+                assert_eq!((end.span.text.as_str(), end.span.token_ids.as_slice()), (" \n", [715].as_slice()));
+                relay.flush_harness_prefill(|_| vec![99]).unwrap();
+            }
+            relay.step_trunk_token(55, "SELECT 1;").unwrap();
+            relay.step_trunk_token(88, "\n</sql>").unwrap();
+            let turn = relay.into_completed_turn(|_| vec![151645, 198]).unwrap();
+            let spans = emit_replay_spans_for_completed_turn(0, &turn, &policy).unwrap();
+            let next = &spans[1 + usize::from(style.is_post_think())];
+            assert_eq!(next.token_ids.first(), Some(&921));
+            assert_eq!(next.requested_bank, bank);
+            assert!(next.text.starts_with("]\n"));
+            assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), turn.full_wire_text);
+        }
+    }
+}
+
+#[test]
+fn on_policy_capture_uses_the_same_repaired_plan_ids_and_bytes_as_the_relay() {
+    use common::{RecordedOp, ScriptedWorker};
+    for (model, original, repaired, piece, kept) in [
+        ("Qwen/Qwen3.5-4B-Base", 4558, 695, " \n\n", " \n"),
+        ("Qwen/Qwen3.5-4B-Base", 1358, 198, "\n\n\n", "\n"),
+        ("Qwen/Qwen3-4B-Base", 4710, 715, " \n\n", " \n"),
+        ("Qwen/Qwen3-4B-Base", 1406, 198, "\n\n\n", "\n"),
+    ] {
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.provenance.resolved_model_family = Some(model.parse().unwrap());
+        worker.samples.extend([(71, " Check".to_owned(), vec![]), (original, piece.to_owned(), vec![])]);
+        let capture = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
+            Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
+            probe_payload(),
+            &CaptureRequest::none(),
+        ).unwrap();
+        let close = capture.plan_rows.last().unwrap();
+        assert!(close.is_close_boundary);
+        assert_eq!((close.sampled_token_id, close.target_token_id, close.token_piece.as_str()), (original, repaired, kept));
+        assert_eq!(capture.spans[1].token_ids.last(), Some(&repaired));
+        assert!(capture.spans[1].text.ends_with(kept));
+        assert!(worker.ops.iter().any(|op| matches!(op, RecordedOp::ConsumeToken { bank: CartridgeBank::ModePlan(Mode::Probe), token_id, .. } if *token_id == repaired)));
     }
 }

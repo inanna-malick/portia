@@ -140,6 +140,7 @@ where
     }))?;
 
     let config = EpisodeConfig {
+        model_family: worker.provenance.protocol_family(),
         prior_kv_has_tool_obs: *kv_has_tool_obs,
         max_turns,
         max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,

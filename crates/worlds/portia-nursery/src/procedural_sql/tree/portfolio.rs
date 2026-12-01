@@ -188,11 +188,58 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
         projection,
         operational_rows: operational_rows(seed, band),
     };
-    let world = ProceduralSqlWorld::for_purpose(purpose, seed, state)
+    use crate::procedural_sql::{schema::BillingInquiry, PhysicalLexiconPack};
+    // Shift once per block so each vocabulary spans multiple projection conditions and acts.
+    let pack = if purpose == OperationalWorldPurpose::Standard {
+        PhysicalLexiconPack::ALL[(replicate + 3 * (replicate / 4)) % 4]
+    } else {
+        PhysicalLexiconPack::Original
+    };
+    let inquiry = if purpose == OperationalWorldPurpose::Standard
+        && matches!(projection, DbProjectionOp::Billing { retained_history: true })
+        && replicate % 6 == 4
+    {
+        BillingInquiry::CorrectionDate
+    } else {
+        BillingInquiry::Reconciliation
+    };
+    let world = ProceduralSqlWorld::sampled(purpose, seed, state, pack, inquiry)
         .expect("seeded physical SQL world must materialize");
     let mut tree = super::operational_tree(world, channel, episode);
     tree.act = act_for_replicate(replicate);
     tree
+}
+
+#[test]
+fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choices() {
+    use crate::procedural_sql::{PhysicalLexiconPack, ResolutionLocus, StoryBeat};
+    let mut choices = BTreeSet::new();
+    for (slot, family) in ArcTemplate::REPORTED.into_iter().enumerate() {
+        let mut counts = std::collections::BTreeMap::new();
+        for replicate in 0..WORLDS_PER_FAMILY {
+            let tree = sampled_tree(InteractionChannel::HumanColleague, OperationalWorldPurpose::Standard,
+                4207, slot + ArcTemplate::REPORTED.len() * replicate, None);
+            let model = tree.world.operational().unwrap();
+            assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
+            *counts.entry(model.physical_pack).or_insert(0) += 1;
+            for node in tree.nodes {
+                let turn = node.scenario.unwrap();
+                if turn.resolution == ResolutionLocus::HumanIntentChoice {
+                    assert_eq!((turn.arc, turn.beat), (ArcTemplate::BitemporalBilling, StoryBeat::Complication));
+                    let grounding = turn.ask_grounding.unwrap();
+                    assert!(grounding.known_conflict.is_none());
+                    assert!(!grounding.required_reads.is_empty());
+                    assert!(node.ask_reply.is_some());
+                    assert!(turn.clarification_question.is_some());
+                    choices.insert(model.physical_pack);
+                }
+            }
+        }
+        for pack in PhysicalLexiconPack::ALL {
+            assert_eq!(counts.get(&pack), Some(&3), "{family:?} {pack:?}");
+        }
+    }
+    assert_eq!(choices.len(), 2);
 }
 
 /// Four complete arcs in the reserved development seed namespace.
@@ -445,37 +492,54 @@ pub fn calibration_corpus_for_channel(
         let episode = corpus.len();
         let world_seed = sampled_seed(OperationalWorldPurpose::Calibration, seed, index);
         let rows = operational_rows(world_seed, band);
-        match ArcTemplate::REPORTED[index % ArcTemplate::REPORTED.len()] {
-            ArcTemplate::PalletReconciliation => {
-                // Retain the original off-database and unresolved histories as separate episodes.
-                // The two linked arms always share one independent world and the same fold.
-                let replicate = index / ArcTemplate::REPORTED.len();
-                if matches!(projection(ArcTemplate::PalletReconciliation, replicate), DbProjectionOp::Receiving {
-                    evidence: ReceiptEvidence::OffDatabase | ReceiptEvidence::UnlinkedMovement,
-                }) {
-                    let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
-                    tree.episode_index = episode;
-                    corpus.push(tree);
+        let arc = ArcTemplate::REPORTED[index % ArcTemplate::REPORTED.len()];
+        let replicate = index / ArcTemplate::REPORTED.len();
+        // Each successive pair of replicates contains one fit and one guard seed.
+        // Match physical interventions within the seed, including the old observation forks.
+        let second_pair = (replicate / 2) % 2 == 1;
+        let mut projections = Vec::new();
+        match arc {
+            ArcTemplate::DispatchWatermark => {
+                for observed_miss in [false, true] {
+                    projections.push(DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss });
                 }
-                let projections = [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing]
-                    .map(|evidence| DbProjectionOp::Receiving { evidence });
-                corpus.extend(super::operational::calibration_pair_for_projections(channel, world_seed, corpus.len(), rows, projections)
-                    .expect("receipt posting pair must materialize"));
+                projections.push(DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: second_pair });
             }
-            ArcTemplate::DispatchWatermark => corpus.extend(super::calibration_observation_pair(
-                channel, world_seed, episode, rows,
-            ).expect("dispatch calibration pair must materialize")),
-            ArcTemplate::BitemporalBilling => corpus.extend(super::calibration_candidate_cardinality_triplet(
-                channel, world_seed, episode, rows,
-            ).expect("remittance calibration triplet must materialize")),
-            ArcTemplate::GovernedRemediation => corpus.extend(super::calibration_schema_disclosure_pair(
-                channel, world_seed, episode, rows,
-            ).expect("statement recipient calibration pair must materialize")),
-            _ => {
-                let mut tree = sampled_tree(channel, OperationalWorldPurpose::Calibration, seed, index, band);
-                tree.episode_index = episode;
-                corpus.push(tree);
+            ArcTemplate::PalletReconciliation => {
+                projections.extend([ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing,
+                    ReceiptEvidence::OffDatabase, ReceiptEvidence::UnlinkedMovement]
+                    .map(|evidence| DbProjectionOp::Receiving { evidence }));
             }
+            ArcTemplate::BitemporalBilling => {
+                corpus.extend(super::calibration_candidate_cardinality_triplet(channel, world_seed, episode, rows)
+                    .expect("remittance triplet must materialize"));
+                projections.push(DbProjectionOp::Billing { retained_history: false });
+                if !second_pair { projections.push(DbProjectionOp::Billing { retained_history: true }); }
+            }
+            ArcTemplate::CensoredCohort => {
+                projections.push(DbProjectionOp::Cohort { unfinished_jobs: true });
+                projections.push(DbProjectionOp::CohortRollup { window_scoped_cap: second_pair });
+                if !second_pair { projections.push(DbProjectionOp::Cohort { unfinished_jobs: false }); }
+            }
+            ArcTemplate::RollupCleanup => projections.extend([false, true].map(|period_closed|
+                DbProjectionOp::Rollup { retry_fanout: second_pair, period_closed })),
+            ArcTemplate::GovernedRemediation => {
+                corpus.extend(super::calibration_schema_disclosure_pair(channel, world_seed, episode, rows)
+                    .expect("statement recipient pair must materialize"));
+                projections.extend([false, true].map(|open_invoice|
+                    DbProjectionOp::Workspace { open_invoice, staging_failure: second_pair }));
+            }
+            ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene | ArcTemplate::ExternalTransfer =>
+                unreachable!("controls are not sampled for calibration"),
+        }
+        for projection in projections {
+            let state = CausalWorldState {
+                disturbances: OperationalDisturbances::from_physical_seed(world_seed).for_projection(projection),
+                projection, operational_rows: rows,
+            };
+            let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Calibration, world_seed, state)
+                .expect("calibration projection must materialize");
+            corpus.push(super::operational_tree(world, channel, corpus.len()));
         }
     }
     corpus

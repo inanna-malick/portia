@@ -400,6 +400,8 @@ pub fn replay_lineage_checking_target_steps(
         }
     }
     let mut driver = tree.world.open_session_driver(false, false, &[])?;
+    driver.set_interaction_channel(tree.channel);
+    let mut previous_access = None;
     let mut wire = String::new();
     let mut harvested_prefixes = Vec::new();
     let mut last_node_observed = Vec::new();
@@ -411,9 +413,18 @@ pub fn replay_lineage_checking_target_steps(
         }
         apply_turn_world_events(&mut driver, node)?;
         driver.set_read_only(node.is_read_only())?;
-        wire.push_str(&portia_runtime::format_user_prompt_envelope(
+        let socket = driver.session_socket();
+        if wave_idx == 0 {
+            wire.push_str(&socket.system_envelope());
+        }
+        let transition = previous_access
+            .filter(|&prior| prior != socket.access)
+            .map(|_| socket.access);
+        wire.push_str(&portia_runtime::format_task_user_prompt_envelope(
             &node.user_prompt,
+            transition,
         ));
+        previous_access = Some(socket.access);
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
         let mut prior_read = None;

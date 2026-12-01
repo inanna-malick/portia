@@ -5,7 +5,7 @@
 use super::{CompletedRelayTurn, RelayMachine};
 use super::{
     PenSpanRecord, QwenTurnWireStyle, RelayPhase, POST_MODE_FRAMING,
-    POST_THINK_COLD_EMPTY_OPEN_PREFILL, POST_THINK_MODE_OPEN_FRAMING,
+    POST_THINK_MODE_OPEN_FRAMING,
 };
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
@@ -201,9 +201,9 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
         return Err(violation(0, "empty span schedule"));
     }
 
-    let is_post_think = QwenTurnWireStyle::from_turn_open_prefill(&spans[0].text)
-        == Some(QwenTurnWireStyle::PostThinkDirect);
-    let cold_empty = spans[0].text == POST_THINK_COLD_EMPTY_OPEN_PREFILL;
+    let style = QwenTurnWireStyle::from_turn_open_prefill(&spans[0].text)
+        .ok_or_else(|| violation(0, "unknown turn opener"))?;
+    let is_post_think = style.is_post_think();
 
     let mut prev_phase: Option<RelayPhase> = None;
     let mut turn_mode: Option<Mode> = None;
@@ -220,12 +220,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
         }
 
         let legal_transition = if is_post_think && prev_phase == Some(RelayPhase::TurnOpenPrefill) {
-            span.phase
-                == if cold_empty {
-                    RelayPhase::PostThinkingPrefill
-                } else {
-                    RelayPhase::ThinkingBody
-                }
+            span.phase == RelayPhase::ThinkingBody
         } else if is_post_think {
             matches!(
                 (prev_phase, span.phase),
@@ -323,8 +318,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             }
             RelayPhase::ModeLabel => {
                 if span.pen != PenOwner::RouterPen
-                    || span.producer_bank != Some(span.consumer_bank)
-                    || !matches!(span.consumer_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
+                    || !matches!(span.producer_bank, Some(CartridgeBank::OrientTrunk | CartridgeBank::Base))
                 {
                     return Err(violation(idx, format!("invalid ModeLabel span: {span:?}")));
                 }
@@ -405,7 +399,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             format!("incomplete schedule terminating in {prev_phase:?}"),
         ));
     }
-    if is_post_think && !cold_empty {
+    if is_post_think {
         let closed_think =
             crate::bpe::exact_thinking_body(&thinking_text)
                 .map_err(|e| violation(1, e.to_string()))?
@@ -426,7 +420,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
     for (idx, span) in spans.iter().enumerate() {
         let (req_prod, req_cons) = (
             span.requested_producer_bank(resolved_mode),
-            span.requested_consumer_bank(resolved_mode),
+            span.requested_consumer_bank(resolved_mode, style),
         );
         let ok = match span.phase {
             RelayPhase::TurnOpenPrefill => {
@@ -446,7 +440,9 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                 is_post_think && req_prod.is_none() && req_cons == CartridgeBank::OrientTrunk
             }
             RelayPhase::ModeLabel => {
-                req_prod == Some(CartridgeBank::OrientTrunk) && req_cons == CartridgeBank::OrientTrunk
+                req_prod == Some(CartridgeBank::OrientTrunk)
+                    && (span.consumer_bank == req_cons || span.consumer_bank == CartridgeBank::Base)
+                    && (req_cons != CartridgeBank::OrientTrunk || Some(span.consumer_bank) == span.producer_bank)
             }
             RelayPhase::PostModePrefill => {
                 !is_post_think

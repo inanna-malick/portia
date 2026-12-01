@@ -75,6 +75,18 @@ pub struct BranchNodeCoord {
     pub branch_slot: usize,
 }
 
+/// The localized commissioning source and its pre-overlay authored task. Stored only
+/// for banks that choose among equivalent public commissioning bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCommissionSource {
+    pub prompt: String,
+    pub task_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<usize>,
+    pub available_bodies: usize,
+    pub canonical_body: usize,
+}
+
 /// Materialized node in a [`ScenarioBranchTree`], bundling [`BranchNodeCoord`], carried
 /// [`SessionEnvelope`], active [`FloorRelic`]s & [`TurnHazardCard`]s, [`NodeStateTransition`],
 /// [`PromptContract`], [`ColleagueInterruptSpec`], reference steps, and [`NodeOracleSpec`].
@@ -96,6 +108,8 @@ pub struct ScenarioBranchNode {
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_commission_source: Option<PublicCommissionSource>,
     #[serde(default, skip_serializing_if = "PromptContract::is_empty")]
     pub prompt_contract: PromptContract,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +137,20 @@ impl NodeOracleSpec {
 }
 
 impl ScenarioBranchNode {
+    pub fn restore_public_commission_source(&mut self) {
+        if let Some(source) = self.public_commission_source.take() {
+            self.user_prompt = source.prompt;
+            self.canonical_spec = source.task_spec;
+        }
+    }
+
+    pub fn authored_task_spec(&self) -> Option<&str> {
+        match &self.public_commission_source {
+            Some(source) => source.task_spec.as_deref(),
+            None => self.canonical_spec.as_deref(),
+        }
+    }
+
     /// Construct an operational node on the same tree and verification path as other SQL rooms.
     pub fn operational(
         coord: BranchNodeCoord,
@@ -138,7 +166,7 @@ impl ScenarioBranchNode {
             coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
             floor_relics: Vec::new(), turn_hazards: Vec::new(), opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()),
+            english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()), public_commission_source: None,
             user_prompt: request, prompt_contract: PromptContract::default(),
             colleague_interrupt: None, ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
             transition: NodeStateTransition { entering: entering.clone(), exiting: entering.clone() },
@@ -220,6 +248,10 @@ impl ScenarioBranchNode {
                             | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
                             world.operational().is_some_and(|w| matches!(w.state.projection, super::DbProjectionOp::Receiving { .. })
                                 && super::schema::causal::tracers::Tracer::from_world(w).receipt_a() == receipt),
+                        (Exercise::CorrectAllocatedStatement { .. }, NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::BillingRemittance { .. })),
+                        (Exercise::ReconcileHistoricalCredit, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::Billing { retained_history: false })),
                         (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
                         | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
                         | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
@@ -270,6 +302,7 @@ impl ScenarioBranchNode {
         use super::prompts::{apply_operational_node_overlay, OperationalPromptFlavor};
         use super::SqlPromptLexemeScanner;
         let mut projected = self.clone();
+        projected.restore_public_commission_source();
         let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("missing story in operational node {}", self.node_id()))?;
         projected.session.channel = channel;
         projected.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
@@ -281,7 +314,7 @@ impl ScenarioBranchNode {
         }
         if !self.is_blind_schema() {
             projected.prompt_contract.required_identifiers.clear();
-            let canonical = self.canonical_spec.as_ref().unwrap_or(&self.user_prompt);
+            let canonical = projected.canonical_spec.as_ref().unwrap_or(&projected.user_prompt);
             let physical = world.identifier_inventory().all_identifiers_lower();
             if !SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
                 canonical, &physical, &Default::default(),

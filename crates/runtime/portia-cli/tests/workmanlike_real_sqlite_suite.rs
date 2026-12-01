@@ -48,7 +48,8 @@ SCRIPTS = {
         turn(18104, "READ", 1104, "Read view cols.", 2104, 'SELECT "index", "user-id", "first name", key FROM v_order_digest', "</sql>"),
         turn(18104, "READ", 1105, "Read 0-row untyped result.", 2105, "SELECT x, y FROM loose WHERE x = 'nonexistent'", "</sql>"),
         turn(37272, "WRITE", 1106, "Update reserved order table.", 2106, 'UPDATE "order" SET "transaction" = \'settled\' WHERE "user-id" = \'usr-7\'', "</sql>"),
-        turn(27604, "RESULT", 1107, "Report gnarly schema result.", 2107, '{"rows": [], "summary": "Updated order usr-7."}', "</result>"),
+        turn(18104, "READ", 1108, "Verify the settled order.", 2108, 'SELECT "transaction" FROM "order" WHERE "index" = 7', "</sql>"),
+        turn(27604, "RESULT", 1107, "Report gnarly schema result.", 2107, '{"rows": [{"transaction": "settled"}], "summary": "Updated order usr-7."}', "</result>"),
     ],
     "RUN_EMPTY_DB": [
         turn(5140, "PROBE", 1201, "Discover empty catalog.", 2201, "SHOW TABLES;", "</sql>"),
@@ -57,7 +58,8 @@ SCRIPTS = {
     "RUN_WAL_LOCK": [
         turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
         turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'session-write')", "</sql>"),
-        turn(27604, "RESULT", 1303, "Report WAL write.", 2303, '{"rows": [], "summary": "Committed row 2."}', "</result>"),
+        turn(18104, "READ", 1304, "Verify the inserted tag.", 2304, "SELECT tag FROM wal_ledger WHERE id = 2", "</sql>"),
+        turn(27604, "RESULT", 1303, "Report WAL write.", 2303, '{"rows": [{"tag": "session-write"}], "summary": "Committed row 2."}', "</result>"),
     ],
 }
 

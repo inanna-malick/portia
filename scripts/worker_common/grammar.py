@@ -27,6 +27,7 @@ TOK_ENDOFTEXT_DEFAULT: int = 199_999
 TOK_END_MESSAGE_DEFAULT: int = 200_010
 SYNTHETIC_LLG_EOS_TOKEN: str = "\x00__llg_eos__\x00"
 DEFAULT_PINNED_BITMASK_RING_SLOTS: int = 32
+MATCHER_PARSER_LIMITS = {"step_max_items": 250_000, "max_items_in_row": 6_000, "step_lexer_fuel": 500_000}
 
 
 def _is_unconstrained_grammar_spec(gspec: Any) -> bool:
@@ -483,7 +484,7 @@ class GrammarCache:
     ll_tokenizer: Any = None
     tokenizer: Any = None
     natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT
-    _cache: OrderedDict[str, Any] = field(default_factory=OrderedDict)
+    _cache: OrderedDict[tuple[Any, str], Any] = field(default_factory=OrderedDict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     def bind_tokenizer(
@@ -516,6 +517,22 @@ class GrammarCache:
             self.ll_tokenizer = build_ll_tokenizer(tok, natural_vocab_limit=self.natural_vocab_limit)
             return self.ll_tokenizer
 
+    @staticmethod
+    def _compile_matcher(ll_tok: Any, lark: str) -> Any:
+        limits = (
+            llguidance.LLParserLimits(**MATCHER_PARSER_LIMITS)
+            if hasattr(llguidance, "LLParserLimits")
+            else None
+        )
+        proto = (
+            llguidance.LLMatcher(ll_tok, lark, log_level=0, limits=limits)
+            if limits is not None
+            else llguidance.LLMatcher(ll_tok, lark, log_level=0)
+        )
+        if proto.is_error():
+            raise ValueError(f"Invalid llguidance grammar: {proto.get_error()}")
+        return proto
+
     def acquire_matcher(
         self,
         grammar_spec: dict[str, Any] | str | None,
@@ -533,27 +550,14 @@ class GrammarCache:
             return None
         with self._lock:
             ll_tok = self._resolve_ll_tokenizer(ll_tokenizer=ll_tokenizer, tokenizer=tok_obj)
-            cache_key = f"{id(ll_tok)}:{lark}"
+            # Keep tokenizer identity alive through eviction and reuse Python's
+            # cached string hash across sibling turns.
+            cache_key = (ll_tok, lark)
             proto = self._cache.get(cache_key)
             if proto is not None:
                 self._cache.move_to_end(cache_key)
                 return proto.deep_copy()
-            limits = (
-                llguidance.LLParserLimits(
-                    step_max_items=250_000,
-                    max_items_in_row=6_000,
-                    step_lexer_fuel=500_000,
-                )
-                if hasattr(llguidance, "LLParserLimits")
-                else None
-            )
-            proto = (
-                llguidance.LLMatcher(ll_tok, lark, log_level=0, limits=limits)
-                if limits is not None
-                else llguidance.LLMatcher(ll_tok, lark, log_level=0)
-            )
-            if proto.is_error():
-                raise ValueError(f"Invalid llguidance grammar: {proto.get_error()}")
+            proto = self._compile_matcher(ll_tok, lark)
             if self.max_entries > 0:
                 self._cache[cache_key] = proto
                 while len(self._cache) > self.max_entries:

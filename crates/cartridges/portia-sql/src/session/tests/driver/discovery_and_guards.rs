@@ -174,6 +174,7 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
     assert!(abstain_json_obs.ok);
     assert_eq!(abstain_json_obs.message.as_deref(), Some(json_refusal));
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE campaigns, ledger_entries;", |_| unreachable!()).ok);
     let join_group_sql = "
         SELECT c.tier, COUNT(*) AS entry_count, SUM(l.amount) AS total_amount
         FROM campaigns c
@@ -207,6 +208,7 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(write_campaign.ok, "{:?}", write_campaign.error);
+    assert!(driver.execute_turn(Mode::Read, "SELECT status FROM campaigns WHERE campaign_id = 102;", |_| unreachable!()).ok);
     let write_ledger = driver.execute_turn(
         Mode::Write,
         "UPDATE ledger_entries SET amount = 450 WHERE entry_id = 3;",
@@ -238,6 +240,7 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
         Some(sealed)
     );
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let veto = driver.execute_turn(Mode::Write, "DELETE FROM items WHERE id = 1;", |_| {
         Ok(portia_core::SessionInterruptReply::VetoWrite)
     });
@@ -262,7 +265,7 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
 }
 
 #[test]
-fn first_read_aborted_after_commit_allows_explicit_summary_but_seals_cursor_results() {
+fn first_read_aborted_after_commit_keeps_all_result_forms_sealed() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE items(id INTEGER PRIMARY KEY);",
         portia_core::SessionWritePolicy::YoloWrites,
@@ -298,9 +301,10 @@ fn first_read_aborted_after_commit_allows_explicit_summary_but_seals_cursor_resu
         r#"{"rows":[],"summary":"Inserted one item."}"#,
         |_| unreachable!(),
     );
-    assert!(explicit.ok, "{explicit:?}");
-    assert!(explicit.error.is_none());
-    let expected = "Mode::Result is sealed: prior SELECT read aborted before materializing row 0";
+    assert!(!explicit.ok);
+    let guard = "Unverified committed write requires verification via Mode::Read before Result";
+    assert_eq!(explicit.error.as_deref(), Some(guard));
+    let expected = format!("Mode::Result is sealed: {guard}");
     assert!(!driver
         .legal_modes()
         .unwrap()
@@ -319,7 +323,7 @@ fn first_read_aborted_after_commit_allows_explicit_summary_but_seals_cursor_resu
     ] {
         let denied = driver.execute_turn(Mode::Result, cursor, |_| unreachable!());
         assert!(!denied.ok);
-        assert_eq!(denied.error.as_deref(), Some(expected));
+        assert_eq!(denied.error.as_deref(), Some(expected.as_str()));
     }
 }
 

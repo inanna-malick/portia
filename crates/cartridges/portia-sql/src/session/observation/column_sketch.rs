@@ -46,6 +46,7 @@ pub(super) fn summarize_column_sketch(
         ColumnGenerationPolicy::GeneratedExpression { stored: false } => {
             Some("generated virtual (read-only)")
         }
+        ColumnGenerationPolicy::DefaultExpr if col.default_expression.is_none() => Some("has default"),
         ColumnGenerationPolicy::None
         | ColumnGenerationPolicy::DefaultExpr
         | ColumnGenerationPolicy::GeneratedByDefaultIdentity

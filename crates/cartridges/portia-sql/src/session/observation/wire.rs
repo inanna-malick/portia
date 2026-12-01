@@ -26,7 +26,7 @@ pub(super) fn probe_ends_with_reserved_line(body: &str) -> bool {
         .is_some_and(|suffix| suffix.bytes().all(|ch| ch == b'\\'))
 }
 
-fn append_if_fits(body: &mut String, line: &str, budget: usize) {
+pub(super) fn append_if_fits(body: &mut String, line: &str, budget: usize) {
     if framed_size(body) + 1 + portia_core::sanitize_tool_response_text_for_wire(line).len() <= budget {
         body.push('\n');
         body.push_str(line);

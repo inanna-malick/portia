@@ -25,7 +25,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn prepare_ask(
     SpecDefectReview::prepare(SpecDefectEvidence {
         tree_id: tree_id.to_owned(), node_id: node.node_id(), channel: node.channel(),
         bank_content_sha256: context.bank_sha256.map(str::to_owned),
-        canonical_spec: node.canonical_spec.as_deref().or(context.canonical_intent)
+        canonical_spec: node.authored_task_spec().or(context.canonical_intent)
             .unwrap_or(&node.user_prompt).to_owned(),
         user_prompt: node.user_prompt.clone(),
         authored_rule: node.scenario.as_ref().and_then(|s| s.ask_grounding.as_ref()).map(serde_json::to_value).transpose()?,

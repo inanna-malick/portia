@@ -43,13 +43,14 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     });
 
     // 1. `ON DELETE CASCADE` advances BOTH parent & child `table_versions` and marks child
-    //    `bgp_flap_events` as a `ReadPurpose::Verification` table via `outcome.mutated_tables`:
+    //    `bgp_flap_events` as touched. Only a read of the submitted target verifies the write.
     let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_session(
         &pg_url,
         false,
         portia_sql::DbAccessMode::ReadWrite,
     )
     .expect("open direct LiveSqlSessionDriver on PostgreSQL");
+    assert!(direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE bgp_routers, bgp_flap_events;", |_| unreachable!()).ok);
     // Verify out-of-context WriteSqlConfirm revise + yolo toggle on live PostgreSQL 17:
     let rev_obs = direct_pg.execute_turn(
         portia_core::Mode::Write,
@@ -92,9 +93,16 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     assert_eq!(
         child_verify.operation,
         Some(portia_cli::driver::ObservationOperation::SqlRead(
-            portia_cli::driver::ReadPurpose::Verification,
+            portia_cli::driver::ReadPurpose::Candidate,
         ))
     );
+    assert!(direct_pg.has_unverified_writes());
+    let target_read = direct_pg.execute_turn(portia_core::Mode::Read,
+        "SELECT router_id FROM bgp_routers WHERE router_id = 1;", |_| unreachable!());
+    assert!(target_read.ok && target_read.rows.is_empty());
+    assert_eq!(target_read.operation, Some(portia_cli::driver::ObservationOperation::SqlRead(
+        portia_cli::driver::ReadPurpose::Verification)));
+    assert!(!direct_pg.has_unverified_writes());
 
     // 2. Mixed-case `"Items"` + lowercase `items` coexistence and reserved-keyword `"order"`
     //    `mutated_tables` without quote pollution on live PostgreSQL 17:

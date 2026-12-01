@@ -89,6 +89,10 @@ impl EpisodeObservation for MockObs {
 /// conversational `[MODE: ASK]` clarification, and post-write verification.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockDomainEnv {
+    #[serde(default)]
+    pub socket: Option<portia_core::SqlSessionSocket>,
+    #[serde(default)]
+    pub last_access: Option<portia_core::SessionAccessMode>,
     pub version: u64,
     pub catalog_probed: bool,
     pub row_read: bool,
@@ -105,6 +109,8 @@ pub struct MockDomainEnv {
 impl Default for MockDomainEnv {
     fn default() -> Self {
         Self {
+            socket: None,
+            last_access: None,
             version: 1,
             catalog_probed: false,
             row_read: false,
@@ -123,6 +129,16 @@ impl EpistemicDomainEnv for MockDomainEnv {
     type Observation = MockObs;
     type Error = RuntimeError;
 
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        self.socket
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        self.last_access
+    }
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        self.last_access = Some(access);
+    }
+
     fn begin_new_task(&mut self) {
         self.write_committed_in_task = false;
         self.verified_after_write = false;
@@ -132,6 +148,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
     fn reset_epistemic_session(&mut self) {
         *self = Self {
             yolo: self.yolo,
+            socket: self.socket,
             fail_result_before_verify: self.fail_result_before_verify,
             return_read_for_write: self.return_read_for_write,
             ..Self::default()

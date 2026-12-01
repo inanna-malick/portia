@@ -39,6 +39,9 @@ macro_rules! say {
 }
 
 mod accounts;
+mod auxiliary;
+mod commission;
+pub use commission::operational_commission_variants;
 mod archived_audience;
 pub(crate) use archived_audience::archived_audience_claim;
 mod cohorts;
@@ -93,11 +96,16 @@ pub fn render_operational_request(
     let model = world.operational()?;
     let turn = node.scenario.as_ref()?;
     let projection = model.state.projection;
+    let ipc = channel == InteractionChannel::SubagentIpc;
+    let lang = if ipc { ScenarioLanguage::English } else { lang };
+    if let Some(control) = model.control_script() {
+        if let Some(prompt) = dialogue::render_control(world, node, control, channel, lang, flavor).ok()? {
+            return Some(prompt);
+        }
+    }
     if turn.arc != projection.arc() {
         return None;
     }
-    let ipc = channel == InteractionChannel::SubagentIpc;
-    let lang = if ipc { ScenarioLanguage::English } else { lang };
     let mut anchors = Vec::new();
     let mut user_prompt = match projection {
         DbProjectionOp::Transfer { .. } if lang == ScenarioLanguage::English => node.canonical_spec.clone()?,
@@ -213,8 +221,8 @@ fn apply_shift_handoff(
     let mut placement = StoryBeat::ALL[usize::from(choice % 3)];
     // Date-role controls compare their deliberately precise or ambiguous middle request
     // with its literal source. Put any handoff for that turn at the end of the episode.
-    use crate::procedural_sql::{OperationalWorldPurpose, ScenarioControl};
-    if matches!(model.purpose, OperationalWorldPurpose::Control(ScenarioControl::FlaggedSpecDefect | ScenarioControl::RedundantAsk | ScenarioControl::HumanIntentChoice))
+    use crate::procedural_sql::ScenarioControl;
+    if matches!(model.control_script(), Some(ScenarioControl::FlaggedSpecDefect | ScenarioControl::RedundantAsk | ScenarioControl::HumanIntentChoice))
         && placement == StoryBeat::Complication
     {
         placement = StoryBeat::Resolution;

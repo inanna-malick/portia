@@ -55,7 +55,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(open_span.text, POST_THINK_TURN_OPEN_PREFILL);
     assert_eq!(open_span.consumer_bank, CartridgeBank::Base);
     assert_eq!(
-        open_span.requested_consumer_bank(Mode::Read),
+        open_span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect),
         CartridgeBank::Base
     );
     assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
@@ -86,7 +86,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
         Some(CartridgeBank::Base)
     );
     assert_eq!(
-        t2.span.requested_consumer_bank(Mode::Read),
+        t2.span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect),
         CartridgeBank::Base
     );
 
@@ -149,7 +149,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(completed.payload, "SELECT id FROM items;");
     assert_eq!(
         completed.full_wire_text,
-        "<|im_start|>assistant\n<think>\nInspect schema first.\nSecond line with ] and Plan:.\n</think>\n[MODE: READ]\n<sql>\nSELECT id FROM items;\n</sql><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nInspect schema first.\nSecond line with ] and Plan:.\n</think>\n\n[MODE: READ]\n<sql>\nSELECT id FROM items;\n</sql><|im_end|>\n"
     );
     verify_single_pen_schedule(&completed.spans).unwrap();
     verify_single_pen_schedule(&completed.spans[..completed.spans.len() - 1]).unwrap();
@@ -339,7 +339,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     grammars.insert(Mode::Probe, GrammarCartridgeSpec::Unconstrained);
     let default_spec =
         QwenTurnGrammarSpec::try_new(LegalModeSet::new([Mode::Probe]), grammars.clone()).unwrap();
-    assert_eq!(default_spec.wire_style(), QwenTurnWireStyle::PreThinkWithPlan);
+    assert_eq!(default_spec.wire_style(None), QwenTurnWireStyle::PreThinkWithPlan);
     let default_json = serde_json::to_value(&default_spec).unwrap();
     assert!(default_json.get("wire_style").is_none());
 
@@ -348,13 +348,13 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
         .with_wire_style(QwenTurnWireStyle::PostThinkDirect);
     let post_json = serde_json::to_string(&post_spec).unwrap();
     let decoded_post: QwenTurnGrammarSpec = serde_json::from_str(&post_json).unwrap();
-    assert_eq!(decoded_post.wire_style(), QwenTurnWireStyle::PostThinkDirect);
+    assert_eq!(decoded_post.wire_style(None), QwenTurnWireStyle::PostThinkDirect);
 
     // Pure coalgebra step-through under PostThinkDirect:
     let step0 = QwenChatMlProtocol::begin_turn_coalgebra(
         BankResolutionPolicy::AllRequestedMounted,
         &post_spec,
-        true,
+        None,
     );
     let TurnCoalgebraStep::Prefill { req: r0, cont: c0 } = step0 else {
         panic!("expected TurnOpenPrefill");
@@ -364,6 +364,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
 
     let step1 = c0
         .resume(PrefillReply {
+            model_family: None,
             token_ids: vec![1, 2],
             captured_layers: LayerMap::new(),
             captured_sites: SiteMap::new(),
@@ -402,7 +403,8 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
 
     let step4 = c3
         .resume(PrefillReply {
-            token_ids: vec![198, 58, 22098, 25],
+            model_family: None,
+            token_ids: vec![271, 58, 22098, 25],
             captured_layers: LayerMap::new(),
             captured_sites: SiteMap::new(),
         })
@@ -502,5 +504,29 @@ proptest! {
         prop_assert_eq!(completed.plan, think_body);
         prop_assert_eq!(completed.payload, payload_body);
         verify_single_pen_schedule(&completed.spans).unwrap();
+    }
+}
+
+#[test]
+fn repaired_plan_whitespace_bytes_match_checkpoint_tokens() {
+    for (checkpoint, sampled, piece, consumed, wire) in [
+        ("Qwen/Qwen3.5-0.8B-Base", 4558, " \n\n", 695, " \n"),
+        ("Qwen/Qwen3.5-0.8B-Base", 1358, "\n\n\n", 198, "\n"),
+        ("Qwen/Qwen3-0.6B-Base", 4710, " \n\n", 715, " \n"),
+        ("Qwen/Qwen3-0.6B-Base", 1406, "\n\n\n", 198, "\n"),
+    ] {
+        let family = checkpoint.parse().unwrap();
+        let mut r = RelayMachine::for_qwen_turn(
+            BankResolutionPolicy::AllRequestedMounted, QwenTurnWireStyle::PreThinkWithPlan,
+            crate::bpe::QwenThinkingTokens::for_family(Some(&family)),
+        );
+        r.flush_harness_prefill(|_| vec![1]).unwrap();
+        r.step_trunk_token(10, " READ").unwrap();
+        r.step_trunk_token(60, "]").unwrap();
+        r.flush_harness_prefill(|_| vec![2]).unwrap();
+        r.step_trunk_token(11, " Check.").unwrap();
+        let step = r.plan_sampled_trunk_token(sampled, piece).unwrap();
+        assert_eq!(step.span.token_ids, [consumed]);
+        assert_eq!(step.span.text, wire);
     }
 }

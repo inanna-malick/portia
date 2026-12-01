@@ -17,10 +17,11 @@ pub(in crate::nursery_cmd) use self::harvester::{
 };
 
 mod checkpoint;
+pub use checkpoint::open_capture_tokenizer;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
-pub(in crate::nursery_cmd) use contract_tests::signed_wire_capture::run_signed_wire_capture;
+pub(in crate::nursery_cmd) use contract_tests::signed_wire_capture::{run_signed_wire_capture, signed_attendance_tree, signed_greeting};
 pub(in crate::nursery_cmd) mod isobar_bridge;
 pub(in crate::nursery_cmd) mod harvester;
 pub(crate) mod obligations;
@@ -62,6 +63,7 @@ pub(super) struct HarvestGeometrySetup {
     pub(super) wire_style: portia_core::QwenTurnWireStyle,
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
+    tokenizer: checkpoint::CaptureTokenizer,
     pub(super) aux_layer: Option<usize>,
     pub(super) resolved_layer: usize,
     pub(super) expected_hidden_dim: usize,
@@ -136,12 +138,23 @@ pub(super) fn prepare_harvest_geometry<'a>(
     workers: impl IntoIterator<Item = &'a mut StdioQwenWorkerClient>,
     config: &OracleCaptureHarvestConfig,
 ) -> Result<HarvestGeometrySetup> {
-    let mut workers = workers.into_iter();
-    let worker = workers.next().context("oracle capture requires a worker")?;
+    let mut workers: Vec<_> = workers.into_iter().collect();
+    for worker in &mut workers {
+        if worker.provenance.effective_tokenizer_sha256.is_none() {
+            worker.handshake_runtime_metadata(&config.model_family)?;
+        }
+    }
     bind_capture_protocols(
         &config.model_family,
-        std::iter::once(&mut worker.provenance).chain(workers.map(|slot| &mut slot.provenance)),
+        workers.iter_mut().map(|worker| &mut worker.provenance),
     )?;
+    let (worker, peers) = workers.split_first_mut().context("oracle capture requires a worker")?;
+    let digest = worker.provenance.effective_tokenizer_sha256.clone()
+        .context("capture worker did not identify its effective tokenizer")?;
+    for (i, peer) in peers.iter().enumerate() {
+        ensure!(peer.provenance.effective_tokenizer_sha256.as_deref() == Some(&digest),
+            "capture worker {} effective tokenizer differs from the first worker", i + 1);
+    }
     let model_family = worker.provenance.resolved_model_family.clone()
         .or_else(|| worker.provenance.protocol_family())
         .map(|family| family.canonical_id())
@@ -165,7 +178,11 @@ pub(super) fn prepare_harvest_geometry<'a>(
     if expected_hidden_dim == 0 {
         bail!("checkpoint config returned hidden_dim == 0 at {checkpoint_dir:?}");
     }
+    let tokenizer = checkpoint::CaptureTokenizer::from_export(
+        worker.effective_tokenizer_json()?, digest, &checkpoint_dir,
+    )?;
     Ok(HarvestGeometrySetup {
+        tokenizer,
         model_family,
         wire_style,
         checkpoint_revision,
@@ -253,6 +270,8 @@ pub(super) fn run_oracle_capture_harvest_with_units(
 struct OracleCaptureBundleJson {
     #[serde(flatten)]
     compile_input: CompileCartridgeInputSpec,
+    #[serde(flatten)]
+    tokenizer: checkpoint::TokenizerBinding,
     operational_tape: harvester::tape::OperationalTape,
     oracle_decisions: Vec<evidence::OracleDecision>,
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
@@ -334,7 +353,7 @@ fn finalize_oracle_capture_harvest(
         setup.base_intermediate_size,
         config.widened_slots,
         portia_sql::recipes::ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim),
-        &setup.checkpoint_dir.join("tokenizer.json"),
+        &setup.tokenizer.harness,
     )?;
     eprintln!(
         "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
@@ -355,10 +374,10 @@ fn finalize_oracle_capture_harvest(
         decision.positive_router_row = assembled.positive_router_rows.get(&decision.router_row).copied();
     }
     harvester.evidence.tape.verify(&mut harvester.evidence.decisions,
-        &lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&setup.checkpoint_dir.join("tokenizer.json"))?,
+        &setup.tokenizer.harness,
         &harvester.row_token_ids)?;
     let support = evidence::rule_support(&harvester.evidence.decisions, units)?;
-    let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.checkpoint_dir.join("tokenizer.json"))?;
+    let mut sibling_pairs = evidence::verify_pairs(&harvester.evidence.candidates, &setup.tokenizer.harness)?;
     if config.shrink_failures && !sibling_pairs.records.is_empty() {
         let worker = harvester.worker.as_deref_mut().context("verified-pair replay requires the original worker")?;
         isobar_bridge::shrink_captured_pairs(
@@ -411,7 +430,8 @@ fn finalize_oracle_capture_harvest(
     write_f64_sidecar_views(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
-    let sidecar_file_name = checkpoints.sidecar_name()?;
+    let sidecar_digest = portia_runtime::hash_local_file_sha256(&sidecar_path)?.0;
+    let sidecar_file_name = checkpoints.sidecar_name(&sidecar_digest)?;
     let lowered_circuit_plan =
         portia_sql::recipes::elaborate_sql_scale_circuit_plan_with_wire_style(
             Some(&setup.model_family),
@@ -429,12 +449,15 @@ fn finalize_oracle_capture_harvest(
             *room_counts_by_depth.entry(unit.tree.nodes[*id].depth()).or_default() += 1;
         }
     }
+    let tokenizer = setup.tokenizer.publish(output_path)?;
     let bundle_json = OracleCaptureBundleJson {
+        tokenizer,
         room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
             capture_scope: Some(scope),
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
             activations_safetensors: Some(PathBuf::from(&sidecar_file_name)),
+            activations_safetensors_sha256: Some(sidecar_digest),
             obligations: Some(assembled.obligations),
             required_payload_modes: Mode::ALL
                 .into_iter()

@@ -32,6 +32,35 @@ def _make_slot_entry(slot_lo: int = 8, slot_hi: int = 9, d_model: int = 8) -> di
 
 
 class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
+    def test_thinking_vocabulary_from_cached_qwen_checkpoints(self) -> None:
+        import torch
+        from transformers import AutoTokenizer
+        from worker_common.checkpoint import try_resolve_cached_snapshot_dir
+        from worker_common.sampling import QwenSamplingVocabulary
+
+        models = [
+            ("Qwen/Qwen3.5-0.8B-Base", 248044, 248069, 248077, 248320),
+            ("Qwen/Qwen3.5-0.8B", 248044, 248069, 248077, 248320),
+            ("Qwen/Qwen3-0.6B-Base", 151643, 151668, 151669, 151936),
+        ]
+        for model, plain, close, width, head in models:
+            with self.subTest(model=model):
+                snapshot = try_resolve_cached_snapshot_dir(model)
+                if snapshot is None:
+                    self.skipTest(f"no cached tokenizer for {model}")
+                tok = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+                vocabulary = QwenSamplingVocabulary.from_tokenizer(tok)
+                self.assertEqual((vocabulary.plain_size, vocabulary.think_close, vocabulary.effective_size),
+                                 (plain, close, width))
+                logits = torch.zeros(head)
+                ordinary = vocabulary.mask_logits(logits)
+                thinking = vocabulary.mask_logits(logits, "ThinkingBody")
+                self.assertTrue(torch.isfinite(ordinary[:width]).all())
+                self.assertTrue(torch.isneginf(ordinary[width:]).all())
+                self.assertTrue(torch.isfinite(thinking[:plain]).all())
+                self.assertEqual(torch.isfinite(thinking[plain:]).nonzero().flatten().tolist(), [close - plain])
+                self.assertTrue(torch.isfinite(logits).all())
+
     def test_payload_mask_seals_eos_specials_padding_and_stopped_matcher(self) -> None:
         import torch
 
@@ -55,6 +84,8 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
                 engine._apply_ll_bitmask(matcher, logits)
             stopped = engine._apply_ll_bitmask(matcher, logits, legal_stop_token_ids=(25,))
             self.assertEqual(torch.isfinite(stopped).nonzero().flatten().tolist(), [25])
+            with self.assertRaisesRegex(RuntimeError, "no finite legal token"):
+                engine._apply_ll_bitmask(matcher, logits, legal_stop_token_ids=(31,))
 
     def test_payload_matcher_errors_reset_decoder_and_never_return_a_token(self) -> None:
         import torch

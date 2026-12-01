@@ -4,6 +4,10 @@
 
 mod grammar;
 mod identity;
+mod register;
+mod surfaces;
+pub(super) use surfaces::author_personas as apply_bank_personas;
+pub use surfaces::{LunaSeal, StoredPromptSurface};
 pub use identity::{BankTreeInventory, ScenarioBankIdentity};
 
 use super::luna_rewriter::{
@@ -84,6 +88,10 @@ pub struct NurseryScenarioBankJson {
     pub seed: u64,
     pub rewriter_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luna_seal: Option<LunaSeal>,
+    #[serde(skip)]
+    pub selected_prompt_surface: Option<StoredPromptSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<ScenarioPromptSurface>,
     pub trees: Vec<ScenarioBranchTree>,
     #[serde(default)]
@@ -118,6 +126,18 @@ fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode
 }
 
 impl NurseryScenarioBankJson {
+    pub fn select_prompt_surface(&mut self, surface: Option<StoredPromptSurface>) -> Result<()> {
+        if surface == Some(StoredPromptSurface::Luna) {
+            ensure!(self.luna_seal.is_some(), "bank has no verified Luna prompt surface");
+        }
+        if surface == Some(StoredPromptSurface::Canonical) && self.rewriter_model.is_some() {
+            ensure!(self.trees.iter().all(|t| self.canonical_intents_by_tree.get(&t.tree_id)
+                .is_some_and(|m| m.len() == t.nodes.len())), "bank has no complete stored canonical prompt surface");
+        }
+        self.selected_prompt_surface = surface.or(self.luna_seal.as_ref().map(|_| StoredPromptSurface::Luna));
+        Ok(())
+    }
+
     /// Resolve recorded prose and canonical semantics for precisely the rooms about to run.
     pub(crate) fn prepare_tree(
         &self,
@@ -130,11 +150,17 @@ impl NurseryScenarioBankJson {
     ) -> Result<(ScenarioBranchTree, BTreeMap<usize, String>)> {
         ensure!(rewriter.is_none() || tree.world.operational().and_then(|w| w.transfer_dataset()).is_none(),
             "external transfer requests are frozen and cannot be rewritten");
+        ensure!(self.luna_seal.is_none() && self.selected_prompt_surface.is_none() || rewriter.is_none(), "sealed surfaces require offline replay");
         let mut canonical = self
             .canonical_intents_by_tree
             .get(&tree.tree_id)
             .cloned()
             .unwrap_or_default();
+        if self.selected_prompt_surface == Some(StoredPromptSurface::Canonical) {
+            for node in &mut tree.nodes {
+                if let Some(prompt) = canonical.get(&node.node_id()) { node.user_prompt.clone_from(prompt); }
+            }
+        }
         for node in tree
             .nodes
             .iter()
@@ -291,7 +317,12 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
 
     bank.inventory()?;
     bank.verify_distinct_worlds(checked)?;
-    for tree in &bank.trees {
+    for stored_tree in &bank.trees {
+        // Validate the signed bank above, then use the same offline surface as the runner.
+        let prepared = bank.selected_prompt_surface
+            .map(|_| bank.prepare_tree(stored_tree.clone(), None, false, None, 1, None))
+            .transpose()?;
+        let tree = prepared.as_ref().map_or(stored_tree, |(tree, _)| tree);
         ensure!(
             tree.world.partition() == bank.partition,
             "tree {} partition {:?} does not match bank partition {:?}",
@@ -446,13 +477,19 @@ pub(super) fn rewrite_trees_into_bank(
     partition: WorldPartition,
     channel: InteractionChannel,
     seed: u64,
-    base_trees: Vec<ScenarioBranchTree>,
+    mut base_trees: Vec<ScenarioBranchTree>,
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     let mut trees = Vec::with_capacity(base_trees.len());
+    let operational = base_trees.iter().all(|t| t.world.operational().is_some());
+    let rewriter = rewriter.filter(|_| !operational || !channel.is_subagent());
+    if let Some(luna) = rewriter.filter(|rw| operational && rw.is_seal_luna()) {
+        return surfaces::seal_luna_bank(partition, channel, seed, base_trees, luna, luna_concurrency);
+    }
+    if rewriter.is_none() { surfaces::author_personas(&mut base_trees)?; }
     ensure!(rewriter.is_none() || !base_trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()),
-        "external transfer requests are frozen and cannot be rewritten");
+        "external transfer accepts its pinned commission or a verified Luna seal");
     let mut canonical_intents_by_tree = BTreeMap::new();
     if let Some(rw) = rewriter {
         use futures::stream::{self, StreamExt, TryStreamExt};
@@ -489,7 +526,7 @@ pub(super) fn rewrite_trees_into_bank(
         partition,
         channel,
         seed,
-        rewriter_model: rewriter.map(|rw| rw.model_label().to_string()),
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: rewriter.map(|rw| rw.model_label().to_string()),
         trees,
         canonical_intents_by_tree,
     })

@@ -84,15 +84,23 @@ fn verify_twins(
             // Re-render the same consent action and reference effects in the peer's
             // locale. This checks the actual public directive and refusal, including
             // IDs, quantities and timing, while retaining exact SQL/witness equality.
-            let mut translated = node.clone();
-            portia_nursery::procedural_sql::prompts::apply_operational_node_overlay(
-                &tree.world, &mut translated, channel, peer.language(), Default::default(),
-            ).map_err(|err| anyhow::anyhow!("mismatched twin in tree {}: {err}", tree.tree_id))?;
+            let project = |channel, language| -> Result<_> {
+                let mut projected = node.clone();
+                portia_nursery::procedural_sql::prompts::apply_operational_node_overlay(
+                    &tree.world, &mut projected, channel, language, Default::default(),
+                ).map_err(|err| anyhow::anyhow!("mismatched twin in tree {}: {err}", tree.tree_id))?;
+                Ok(projected)
+            };
+            // Date-choice controls name the canonical role in the actor's language.
+            // Authenticate both stored intents against that locale's same physical control.
+            let source = project(tree.channel, node.language())?;
+            let translated = project(channel, peer.language())?;
             ensure!(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
                     && same_twin_task(&node.task_kind, &peer.task_kind)
-                    && node.canonical_spec == peer.canonical_spec
+                    && source.authored_task_spec() == node.authored_task_spec()
+                    && translated.authored_task_spec() == peer.authored_task_spec()
                     && (tree.world.operational().is_none()
                         || (node.oracle == peer.oracle
                             && node.transition == peer.transition
@@ -116,13 +124,13 @@ fn render_bank(
     rewriter: Option<&SharedRewriteTransport>,
     concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
-    if bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
-        ensure!(rewriter.is_none() && surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
+    let transfer = bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some());
+    if transfer {
+        ensure!(surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
             "external transfer uses its frozen English commissioning surface");
         // Explicitly selecting the fixed surface must reproduce the same bank digest.
-        return Ok(bank);
     }
-    if let Some(surface) = surface {
+    if let Some(surface) = surface.filter(|_| !transfer) {
         for tree in &mut bank.trees {
             let language = surface.tree_language(tree)?;
             portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
@@ -148,6 +156,7 @@ fn render_bank(
         )?;
         bank.surface = saved_surface;
     }
+    if bank.rewriter_model.is_none() { super::bank_io::apply_bank_personas(&mut bank.trees)?; }
     Ok(bank)
 }
 
@@ -181,11 +190,9 @@ pub(crate) fn finish_eval_bank(
     }
     let bank = render_bank(
         bank,
-        if surface_twin.is_some() {
-            Some(ScenarioPromptSurface::default())
-        } else {
-            surface
-        },
+        // The requested overlay belongs to the peer when saving a surface twin.
+        // Asking for that peer must preserve the exact standalone primary bank.
+        surface.filter(|_| surface_twin.is_none()),
         rewriter,
         concurrency,
     )?;
@@ -287,7 +294,13 @@ mod tests {
         let variant = load_scenario_bank_json(&french).unwrap();
         let subagent = load_scenario_bank_json(&ipc).unwrap();
         assert_eq!(clean.trees.len(), 4);
-        assert_eq!(clean.surface.unwrap(), ScenarioPromptSurface::default());
+        let standalone = tmp.path().join("standalone.json");
+        run(&[
+            "--act", "development", "--seed", "7", "--bank-only",
+            "--save-bank-json", standalone.to_str().unwrap(),
+        ]).unwrap();
+        assert_eq!(std::fs::read(&primary).unwrap(), std::fs::read(standalone).unwrap());
+        assert_eq!(clean.surface, None);
         assert_eq!(variant.surface.unwrap().tree_language(&variant.trees[0]).unwrap(), ScenarioLanguage::French);
         assert_eq!(subagent.channel, InteractionChannel::SubagentIpc);
         let identity = clean.content_identity().unwrap();
@@ -416,10 +429,24 @@ mod tests {
             ),
             (0, 1)
         );
-        let pair = portia_nursery::procedural_sql::calibration_corpus(None, 1, 99, None);
-        assert_eq!(pair.len(), 2);
+        let arms = portia_nursery::procedural_sql::calibration_corpus(None, 1, 99, None);
+        use portia_nursery::procedural_sql::{
+            DbProjectionOp::Dispatch,
+            DispatchFrontier::{IngestLagging, ShiftComplete},
+        };
+        let projections: Vec<_> = arms.iter()
+            .map(|arm| arm.world.causal_state().unwrap().projection)
+            .collect();
+        assert_eq!(projections.len(), 3);
+        for expected in [
+            Dispatch { frontier: IngestLagging, observed_miss: true },
+            Dispatch { frontier: IngestLagging, observed_miss: false },
+            Dispatch { frontier: ShiftComplete, observed_miss: false },
+        ] {
+            assert!(projections.contains(&expected));
+        }
         let mut clustered = super::super::StructuralScores::default();
-        for arm in &pair {
+        for arm in &arms {
             assert_eq!(
                 arm.world.operational().unwrap().purpose,
                 OperationalWorldPurpose::Calibration
@@ -447,7 +474,7 @@ mod tests {
                 clustered.total.unbroken_worlds.fully_observed,
                 clustered.by_world_seed.len()
             ),
-            (pair.iter().map(|arm| arm.nodes.len()).sum(), 1, 1)
+            (arms.iter().map(|arm| arm.nodes.len()).sum(), 1, 1)
         );
     }
 
@@ -526,6 +553,16 @@ mod tests {
         }
         assert_eq!(refusals.len(), 17);
         verify_twins(&source, &translated, InteractionChannel::HumanColleague)?;
+        let index = source.iter().position(|t| t.nodes[1].scenario.as_ref().unwrap().resolution
+            == portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice).unwrap();
+        let original = &source[index];
+        let localized = &translated[index];
+        assert_ne!(original.nodes[1].authored_task_spec(), localized.nodes[1].authored_task_spec());
+        for arm in 0..2 {
+            let mut pair = [original.clone(), localized.clone()];
+            pair[arm].nodes[1].canonical_spec = Some("Only the entry date is wanted.".into());
+            assert!(verify_twins(&pair[..1], &pair[1..], InteractionChannel::HumanColleague).is_err());
+        }
         let (tree, turn, step) = refusals[0];
         translated[tree].nodes[turn].reference_steps[step].payload.push_str(" altered");
         assert!(verify_twins(&source, &translated, InteractionChannel::HumanColleague).is_err());

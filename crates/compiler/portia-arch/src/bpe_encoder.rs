@@ -132,13 +132,8 @@ impl HfPlainBpeEncoder {
 
     /// Load `<checkpoint_dir>/tokenizer.json` (or a direct `tokenizer.json` file path).
     pub fn from_file(path: &Path) -> Result<Self, PlainBpeError> {
-        let tok_path = if path.is_dir() {
-            path.join("tokenizer.json")
-        } else {
-            path.to_path_buf()
-        };
-        let bytes = std::fs::read(&tok_path).map_err(|err| PlainBpeError {
-            detail: format!("reading {}: {err}", tok_path.display()),
+        let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path).map_err(|err| PlainBpeError {
+            detail: err.to_string(),
         })?;
         Self::from_json_bytes(&bytes)
     }

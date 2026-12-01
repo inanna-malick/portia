@@ -207,6 +207,7 @@ pub(super) fn emit_typed_expr_rules(
             out.push_str("non_num_column_name\t: column_name\n");
             ScopedColumnTyping {
                 strict_pg_operands: dialect == SqlDialectKind::Postgres,
+                sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(non_num_ref.to_string()),
                 text_col_ref_rhs: Some(non_num_ref.to_string()),
@@ -237,6 +238,7 @@ pub(super) fn emit_typed_expr_rules(
             }
             ScopedColumnTyping {
                 strict_pg_operands: dialect == SqlDialectKind::Postgres,
+                sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 num_col_ref_rhs: compose_top_col_ref_rhs(
                     num_term_def.is_some(),
                     qual_rules.has_qual_num,
@@ -326,5 +328,5 @@ pub(super) fn emit_subquery_comparison(
     value: &str,
     list_item: &str,
 ) {
-    let _ = writeln!(out, "{rule}: {bool_head}{value} ( cmp_op {value} | IS_PRED | LIKE_OP {value} | BETWEEN_OP {value} K_AND {value} | IN_OP \"(\" {list_item} ( \",\" {list_item} )* \")\" )?");
+    let _ = writeln!(out, "{rule}: {bool_head}{value} ( cmp_op {value} | IS_PRED | LIKE_OP {value} | BETWEEN_OP {value} K_AND {value} | IN_OP {list_item} ( \",\" {list_item} )* \")\" )?");
 }

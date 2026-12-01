@@ -2,7 +2,8 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QwenCoalgebraEnv {
-    wire_style: portia_core::QwenTurnWireStyle,
+    socket: Option<portia_core::SqlSessionSocket>,
+    last_access: Option<portia_core::SessionAccessMode>,
     version: u64,
     catalog_probed: bool,
     row_read: bool,
@@ -17,7 +18,8 @@ struct QwenCoalgebraEnv {
 impl From<&MockDomainEnv> for QwenCoalgebraEnv {
     fn from(m: &MockDomainEnv) -> Self {
         Self {
-            wire_style: Default::default(),
+            socket: m.socket,
+            last_access: m.last_access,
             version: m.version,
             catalog_probed: m.catalog_probed,
             row_read: m.row_read,
@@ -34,6 +36,8 @@ impl From<&MockDomainEnv> for QwenCoalgebraEnv {
 impl QwenCoalgebraEnv {
     fn to_mock(&self) -> MockDomainEnv {
         MockDomainEnv {
+            socket: self.socket,
+            last_access: self.last_access,
             version: self.version,
             catalog_probed: self.catalog_probed,
             row_read: self.row_read,
@@ -47,7 +51,7 @@ impl QwenCoalgebraEnv {
         }
     }
 
-    fn prepare_for_session(mut self, reset_policy: SessionResetPolicy) -> Self {
+    fn prepare_for_session(self, reset_policy: SessionResetPolicy) -> Self {
         let mut m = self.to_mock();
         match reset_policy {
             SessionResetPolicy::ResetModelAndEnvSession => {
@@ -59,8 +63,7 @@ impl QwenCoalgebraEnv {
                 m.begin_new_task();
             }
         }
-        self = Self { wire_style: self.wire_style, ..Self::from(&m) };
-        self
+        Self::from(&m)
     }
 
     fn exec_step(
@@ -74,12 +77,24 @@ impl QwenCoalgebraEnv {
                 .clone()
                 .ok_or_else(|| -> BoxedEnvError { "unexpected Ask callback".into() })
         });
-        Ok((Self { wire_style: self.wire_style, ..Self::from(&m) }, obs))
+        Ok((Self::from(&m), obs))
     }
 }
 
 impl CoalgebraDomainEnv<QwenChatMlProtocol> for QwenCoalgebraEnv {
     type Observation = MockObs;
+
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        self.socket
+    }
+
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        self.last_access
+    }
+
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        self.last_access = Some(access);
+    }
 
     fn state_version(&self) -> u64 {
         self.version
@@ -96,7 +111,7 @@ impl CoalgebraDomainEnv<QwenChatMlProtocol> for QwenCoalgebraEnv {
         for &mode in legal_modes.as_slice() {
             payload_grammars.insert(mode, m.payload_grammar_spec(mode)?);
         }
-        Ok(QwenTurnGrammarSpec::try_new(legal_modes, payload_grammars)?.with_wire_style(self.wire_style))
+        Ok(QwenTurnGrammarSpec::try_new(legal_modes, payload_grammars)?)
     }
 
     fn classify_turn(
@@ -163,44 +178,83 @@ fn build_initial_qwen_prefill(
 
 #[test]
 fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
-    use portia_core::bpe::TOKEN_THINK_CLOSE;
-    use portia_core::relay::{POST_THINK_COLD_EMPTY_OPEN_PREFILL, POST_THINK_TURN_OPEN_PREFILL};
+    use portia_core::bpe::{QWEN3_THINK_CLOSE, TOKEN_THINK_CLOSE};
+    use portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
+    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_runtime::canonical_mode_header_tokens_with_pieces;
+
     let policy = BankResolutionPolicy::AllRequestedMounted;
     let prompt = "Inspect accounts.";
-    for (reset_policy, prior_kv_has_tool_obs, warm) in [
-        (SessionResetPolicy::ResetModelAndEnvSession, true, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, false, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, true, true),
+    let socket = SqlSessionSocket {
+        dialect: SqlDialectKind::Sqlite,
+        access: SessionAccessMode::ReadOnly,
+        caller: InteractionChannel::SubagentIpc,
+    };
+    for (model, close_id) in [
+        ("Qwen/Qwen3.5-4B", TOKEN_THINK_CLOSE),
+        ("Qwen/Qwen3-4B", QWEN3_THINK_CLOSE),
     ] {
-        let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
-        let worker = || {
-            let mut worker = ScriptedWorker::new(policy.clone());
-            worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
-            for (thinking, mode, payload) in [(warm, Mode::Probe, "SHOW TABLES;"), (true, Mode::Read, "SELECT id FROM accounts;")] {
-                if thinking {
-                    worker.samples.push_back((TOKEN_THINK_CLOSE, "</think>".into(), vec![]));
+        let family: portia_core::ModelFamily = model.parse().unwrap();
+        for (reset_policy, prior_kv_has_tool_obs, previous) in [
+            (SessionResetPolicy::ResetModelAndEnvSession, true, SessionAccessMode::ReadWrite),
+            (SessionResetPolicy::ResetKvPreserveDbSession, true, SessionAccessMode::ReadWrite),
+            (SessionResetPolicy::PreserveWarmSessionKv, false, SessionAccessMode::ReadOnly),
+            (SessionResetPolicy::PreserveWarmSessionKv, true, SessionAccessMode::ReadWrite),
+        ] {
+            let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
+            let worker = || {
+                let mut worker = ScriptedWorker::new(policy.clone());
+                worker.provenance.resolved_model_family = Some(family.clone());
+                for (mode, payload) in [(Mode::Probe, "SHOW TABLES;"), (Mode::Read, "SELECT id FROM accounts;")] {
+                    worker.samples.push_back((close_id, "</think>".into(), vec![]));
+                    for (id, piece) in canonical_mode_header_tokens_with_pieces(mode, Some(&family)) {
+                        worker.samples.push_back((id, piece.to_owned(), vec![]));
+                    }
+                    worker.samples.push_back((700, format!("{payload}\n</sql>"), vec![]));
                 }
-                worker.samples.extend([(mode.qwen35_first_token_id(), format!(" {}]", mode.as_str()), vec![]),
-                    (700, format!("{payload}\n</sql>"), vec![])]);
-            }
-            worker
-        };
-        let mut live_env = MockDomainEnv::default();
-        let mut env = QwenCoalgebraEnv::from(&live_env).prepare_for_session(reset_policy);
-        env.wire_style = portia_core::QwenTurnWireStyle::PostThinkDirect;
-        let initial = EpisodeStep::begin_with_bank_resolution(env, build_initial_qwen_prefill(prompt, reset_policy, &policy), config.clone(), policy.clone()).unwrap();
-        let (_, _, live) = drive_episode_with_worker(&mut live_env, &mut worker(), prompt, config, None, |_, _| unreachable!(), |_| {}).unwrap();
-        let openings: Vec<_> = live.iter().filter(|span| matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::TurnOpenPrefill, .. }))
-            .map(|span| span.text.as_str()).collect();
-        assert_eq!(openings, [if warm { POST_THINK_TURN_OPEN_PREFILL } else { POST_THINK_COLD_EMPTY_OPEN_PREFILL }, POST_THINK_TURN_OPEN_PREFILL]);
-        let mut tape = EpisodeReplayTape::default();
-        let (_, _, sync) = drive_episode_sync(initial.clone(), &mut worker(), |env, req| env.exec_step(req), |_, _| unreachable!(), Some(&mut tape)).unwrap();
-        let (_, _, asynchronous) = block_on_ready(drive_episode_async(initial.clone(), &mut worker(),
-            |env, req| std::future::ready(env.exec_step(req)), |_, _| async { unreachable!() }, None)).unwrap();
-        let (_, _, replay) = replay_episode_from_tape(initial, &tape).unwrap();
-        assert_eq!(sync, live);
-        assert_eq!(asynchronous, live);
-        assert_eq!(replay, live);
+                worker
+            };
+            let mut live_env = MockDomainEnv {
+                socket: Some(socket),
+                last_access: Some(previous),
+                ..MockDomainEnv::default()
+            };
+            let env = QwenCoalgebraEnv::from(&live_env).prepare_for_session(reset_policy);
+            let initial = EpisodeStep::begin_with_bank_resolution(
+                env, build_initial_qwen_prefill(prompt, reset_policy, &policy), config.clone(), policy.clone(),
+            ).unwrap();
+            let (_, _, live) = drive_episode_with_worker(
+                &mut live_env, &mut worker(), prompt, config, None, |_, _| unreachable!(), |_| {},
+            ).unwrap();
+            let openings: Vec<_> = live.iter().filter(|span| matches!(
+                span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::TurnOpenPrefill, .. }
+            )).map(|span| span.text.as_str()).collect();
+            assert_eq!(openings, [POST_THINK_TURN_OPEN_PREFILL; 2]);
+            let (before_thinking, _) = live.split_at(live.iter().position(|span| matches!(
+                span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::TurnOpenPrefill, .. }
+            )).unwrap());
+            let actual: String = before_thinking.iter().map(|span| span.text.as_str()).collect();
+            let expected = if reset_policy.resets_kv() {
+                socket.system_envelope() + "<|im_start|>user\nInspect accounts.<|im_end|>\n"
+            } else if previous == SessionAccessMode::ReadWrite {
+                "<|im_start|>user\nenv: access changed to read-only.\nInspect accounts.<|im_end|>\n".into()
+            } else {
+                "<|im_start|>user\nInspect accounts.<|im_end|>\n".into()
+            };
+            assert_eq!(actual, expected);
+            let mut tape = EpisodeReplayTape::default();
+            let (_, _, sync) = drive_episode_sync(
+                initial.clone(), &mut worker(), |env, req| env.exec_step(req), |_, _| unreachable!(), Some(&mut tape),
+            ).unwrap();
+            let (_, _, asynchronous) = block_on_ready(drive_episode_async(
+                initial.clone(), &mut worker(), |env, req| std::future::ready(env.exec_step(req)),
+                |_, _| async { unreachable!() }, None,
+            )).unwrap();
+            let (_, _, replay) = replay_episode_from_tape(initial, &tape).unwrap();
+            assert_eq!(sync, live);
+            assert_eq!(asynchronous, live);
+            assert_eq!(replay, live);
+        }
     }
 }
 
@@ -244,6 +298,7 @@ proptest! {
         };
 
         let cfg = EpisodeConfig {
+            model_family: None,
             prior_kv_has_tool_obs: false,
             max_turns: 10,
             max_tokens_per_turn: 128,
@@ -348,7 +403,8 @@ proptest! {
         let t0 = Instant::now();
         let (tape_env, tape_receipt, tape_spans) =
             replay_episode_from_tape(initial_step.clone(), &tape).expect("tape replay");
-        prop_assert!(t0.elapsed() < Duration::from_millis(2));
+        let replay_elapsed = t0.elapsed();
+        prop_assert!(replay_elapsed < Duration::from_millis(2), "Qwen replay took {:?}", replay_elapsed);
         prop_assert_eq!(&tape_env, &sync_env);
         prop_assert_eq!(&tape_receipt, &sync_receipt);
         prop_assert_eq!(&tape_spans, &sync_spans);

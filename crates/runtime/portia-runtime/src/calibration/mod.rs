@@ -110,7 +110,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let mut span0_tids = recorded_prefill_ids(open_out.token_ids)?;
 
     // 2. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk`!
-    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
+    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode, worker.provenance().protocol_family().as_ref());
     debug_assert_eq!(mode_header.last().map(|&(t, _)| t), Some(TOKEN_CLOSE_BRACKET));
     let mut router_background = Vec::with_capacity(mode_header.len());
     for (tid, piece) in mode_header {
@@ -287,7 +287,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
         &mut model_emission,
     )?;
 
-    // 3. Prefill `\n[MODE:` under `OrientTrunk` WITH `capture` -> `router_decision_layers`!
+    // 3. Prefill `\n\n[MODE:` under `OrientTrunk` WITH `capture` -> `router_decision_layers`!
     let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
     let mode_open_out = worker.prefill(
         orient_res,
@@ -301,7 +301,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let mut span1_tids = recorded_prefill_ids(mode_open_out.token_ids)?;
 
     // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
-    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
+    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode, worker.provenance().protocol_family().as_ref());
     debug_assert_eq!(
         mode_header.last().map(|&(t, _)| t),
         Some(TOKEN_CLOSE_BRACKET)
@@ -487,6 +487,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             let max_plan_tokens = max_plan_tokens.max(1);
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
+                phase: Some(RelayPhase::ThinkingBody),
                 slot_id: None,
                 prompt_token_ids: Vec::new(),
                 prefix_slot_id: Some(active_slot),

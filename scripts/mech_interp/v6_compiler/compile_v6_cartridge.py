@@ -45,6 +45,7 @@ from mech_interp.sql_organs.compile_sql_cartridge import (
     write_json,
 )
 from mech_interp.sql_organs.diagnostics_and_rails import (
+    DYNAMIC_SLOT_CAP,
     _count_grazing,
     _sync_manifest_guard_header,
     assess_rails,
@@ -75,20 +76,20 @@ from .types import OrganAblationReport, OrganSliceSpec, RelationalBridgeReceipt,
 def build_orient_ablation_slices(
     manifest: dict[str, Any], aux_layer: int, target_layer: int, core_target_entry_count: int
 ) -> list[OrganSliceSpec]:
-    """Build disjoint `OrganSliceSpec`s for `aux_layer` `OrientTrunk` dark-ribbon and habit-eyelid wires.
-
-    Only `aux_layer` (`activations.{aux_layer}`) is present in the single-token router capture sidecar;
-    multi-turn `Machine-1` (`ml1` + `target_layer` final eyelid) is audited separately via live cached replay
-    in `recapture_machine1_grazing`.
-    """
-    _ = (target_layer, core_target_entry_count)
+    """Identify the auxiliary router wires and the recurrent ToolObs scrub fitted before S3."""
     slices: list[OrganSliceSpec] = []
-    orient = (manifest.get("banks") or {}).get("OrientTrunk") or {}
-    aux_key = str(aux_layer)
-
-    for idx, ent in enumerate(orient.get(aux_key) or []):
-        lo, hi = int(ent["slot_lo"]), int(ent["slot_hi"])
-        slices.append(OrganSliceSpec(f"aux_L{aux_key}_wire_{idx:02d}", (("OrientTrunk", aux_key, lo, hi),)))
+    banks = manifest["banks"]
+    layer = str(aux_layer)
+    for idx, entry in enumerate(banks.get("OrientTrunk", {}).get(layer, [])):
+        if aux_layer == target_layer and idx < core_target_entry_count:
+            continue
+        span = ("OrientTrunk", layer, entry["slot_lo"], entry["slot_hi"])
+        slices.append(OrganSliceSpec(f"aux_L{layer}_wire_{idx:02d}", (span,)))
+    scrub = tuple(("Prefill:ToolObs", layer, entry["slot_lo"], entry["slot_hi"])
+                  for entry in banks.get("Prefill:ToolObs", {}).get(layer, [])
+                  if entry.get("guard_organ") == "toolobs_decay_scrub")
+    if scrub:
+        slices.append(OrganSliceSpec("toolobs_decay_scrub", scrub))
     return slices
 
 
@@ -389,7 +390,7 @@ def _verify_static_guard(dynamic, static, tensors, meta, guard, replay):
                 max_cross_bank_leak_l2_f32=max_leak)
 
 
-def _publish_static_candidate(path, fused, dynamic, tensors, meta, guard, replay, *, model, plan, guard_tapes):
+def _publish_static_candidate(path, fused, dynamic, tensors, meta, guard, replay, *, model, plan, guard_tapes, dynamic_path=None):
     """Publish the verified bytes only after parity and native router margins both pass."""
     path.parent.mkdir(parents=True, exist_ok=True)
     summary = {key: value for key, value in fused.items() if key != 'static_manifest'}
@@ -400,7 +401,10 @@ def _publish_static_candidate(path, fused, dynamic, tensors, meta, guard, replay
             summary['candidate_sha256'] = hashlib.file_digest(source, 'sha256').hexdigest()
             source.seek(0)
             candidate = json.load(source)
-        summary['held_out'] = _verify_static_guard(dynamic, candidate, tensors, meta, guard, replay)
+        try:
+            summary['held_out'] = _verify_static_guard(dynamic, candidate, tensors, meta, guard, replay)
+        except (ValueError, RuntimeError) as exc:
+            return dict(summary, status='failed', failures=[str(exc)])
         layer = str(plan['target_layer'])
         ranges = _fused_bank_slices(dynamic, layer, candidate['permanent_static'].get(layer, []))
         rails = dict(status='passed', failures=[])
@@ -414,7 +418,16 @@ def _publish_static_candidate(path, fused, dynamic, tensors, meta, guard, replay
         summary['held_out_router'] = rails['deployed_held_out_router']
         if rails['failures']:
             return dict(summary, status='failed', failures=rails['failures'])
-        staged.replace(path)
+        if dynamic_path is not None:
+            staged_dynamic = Path(stage) / dynamic_path.name
+            write_json(staged_dynamic, dynamic, compact=True)
+            staged_dynamic.replace(dynamic_path)
+        try:
+            staged.replace(path)
+        except OSError:
+            if dynamic_path is not None:
+                dynamic_path.unlink()
+            raise
     return dict(summary, status='passed', static_cartridge_path=str(path))
 
 
@@ -633,7 +646,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
 
     # Compile Wave-B core (`Mode::Probe Write > Read` + graduated `Abstain` ledge) + Machine-1 + Station S2 full-`SELECT` bridge
     options = dict(
-        preloaded_bundle=(meta, tensors), extra_widened_slots=4, model=model, tokenizer=tokenizer,
+        preloaded_bundle=(meta, tensors), max_target_orient_slots=DYNAMIC_SLOT_CAP - 2, model=model, tokenizer=tokenizer,
         circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
         enable_unblending_clutches=True, enable_toolobs_decay_scrub=True, probe_token_ids=probe_ids,
     )
@@ -641,16 +654,23 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         args.captures, fit_trajs=fit, guard_trajs=guard, retain_guard_inputs=True, **options
     )
     manifest = core_cv["manifest"]
-    core_tgt_count = len((manifest.get("banks") or {}).get("OrientTrunk", {}).get(str(target_layer), []))
 
     # Causal Stage A (`aux_layer` L15/L19/L23): Run Station S3 leave-one-organ-out ablation BEFORE fitting
     # downstream `Station S2` (`L18/L26`) or `Machine-1` (`L21/L29` + `L22/L30`) so downstream organs see
     # the exact final pruned upstream activations (`f_aux >=> f_S2 >=> f_M1`).
-    orient_slices = build_orient_ablation_slices(manifest, aux_layer, target_layer, core_tgt_count)
+    core_target = manifest['banks'].get('OrientTrunk', {}).get(str(target_layer), [])
+    orient_slices = build_orient_ablation_slices(manifest, aux_layer, target_layer, len(core_target))
     ablation_rep: OrganAblationReport = evaluate_and_prune_organ_slices(
-        manifest, meta, tensors, traj_ids, fit, orient_slices, model=model
+        manifest, meta, tensors, traj_ids, fit, orient_slices, model=model, replay_tapes=fit_tapes, tokenizer=tokenizer
     )
     pruned_manifest = ablation_rep.pruned_manifest
+    guard_inputs = dict(core_cv['guard_inputs'])
+    if any(spec.organ_name == 'toolobs_decay_scrub' for spec in orient_slices):
+        surviving = pruned_manifest['banks'].get('Prefill:ToolObs', {}).get(str(aux_layer), [])
+        if not any(entry.get('guard_organ') == 'toolobs_decay_scrub' for entry in surviving):
+            negatives = dict(guard_inputs['synthetic_guard_rows'])
+            negatives.pop(f'negative_rows.Prefill:ToolObs.{aux_layer}.toolobs_decay_scrub')
+            guard_inputs['synthetic_guard_rows'] = negatives
     print(
         f"[{args.tag}] S3 Ablation: cols {ablation_rep.baseline_columns} -> {ablation_rep.pruned_columns}, "
         f"min_q05 {ablation_rep.baseline_min_q05_margin:+.3f} -> {ablation_rep.pruned_min_q05_margin:+.3f}, "
@@ -673,7 +693,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     }
     # Round upstream (`aux_layer` + `S2`) banks to deployed `bf16` BEFORE Machine-1 captures `L21/L29` rows
     # so `f32 -> bf16` upstream quantization cannot shift downstream gate boundaries:
-    _sync_manifest_guard_header(pruned_manifest, {**replay_rows, **tensors}, model, probe_ids, core_cv['guard_inputs'])
+    _sync_manifest_guard_header(pruned_manifest, {**replay_rows, **tensors}, model, probe_ids, guard_inputs)
     print(
         f"[{args.tag}] S2 Relational Bridge L{ml2}->GQA L{s2_metrics['gqa_layer']} (full_select={full_from_pos0}, r={s2_metrics['rank_r']}): "
         f"margin {s2_metrics['mean_matched_vs_decoy_margin_before']:+.3f} -> {s2_metrics['mean_matched_vs_decoy_margin_after']:+.3f}",
@@ -689,7 +709,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     recv = add_machine_entries(pruned_manifest, "OrientTrunk", ml1, recv)
     eye = add_machine_entries(pruned_manifest, "OrientTrunk", target_layer, eye)
 
-    deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**replay_rows, **tensors}, model, probe_ids, core_cv['guard_inputs'])
+    deployed_guard = _sync_manifest_guard_header(pruned_manifest, {**replay_rows, **tensors}, model, probe_ids, guard_inputs)
     m1_metrics.update(
         recapture_machine1_grazing(
             model, tokenizer, pruned_manifest, int(ml1), obs, recv, eye, m1_metrics["mem_heads"],
@@ -720,9 +740,8 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         raise RuntimeError(f"v6 {args.tag} Gate-1 failed: {rails['failures']}")
 
     dyn_path = args.out_root / "cartridges_v6" / f"portia_v6_dynamic_cartridge_{cart_suffix}.json"
-    write_json(dyn_path, pruned_manifest, compact=True)
 
-    static_summary: dict[str, Any] | None = None
+    static_summary: dict[str, Any] = {"status": "skipped", "reason": "--skip-static-fusion"}
     if not args.skip_static_fusion:
         try:
             supp_layers = _supplemental_fusion_layers(pruned_manifest, tensors)
@@ -737,11 +756,17 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
             stat_path = args.out_root / "cartridges_v6" / f"portia_v6_static_cartridge_{cart_suffix}.json"
             held_out_replay = _capture_supplemental_bank_rows(model, pruned_manifest, supp_layers, guard_tapes)
             static_summary = _publish_static_candidate(stat_path, fused, pruned_manifest, tensors, meta, guard,
-                                                      held_out_replay, model=model, plan=plan, guard_tapes=guard_tapes)
+                                                      held_out_replay, model=model, plan=plan, guard_tapes=guard_tapes, dynamic_path=dyn_path)
             print(f"[{args.tag}] S4 Static Fusion: {static_summary}", flush=True)
         except Exception as exc:
-            static_summary = {"status": "skipped_or_exceeded_tol", "reason": str(exc)}
-            print(f"[{args.tag}] S4 Static Fusion note: {static_summary}", flush=True)
+            static_summary = {"status": "failed", "reason": str(exc)}
+            print(f"[{args.tag}] S4 Static Fusion failed: {static_summary}", flush=True)
+
+    if static_summary["status"] == "failed":
+        failures = static_summary.get("failures") or [static_summary["reason"]]
+        rails = dict(rails, status="failed", failures=[*rails["failures"], *failures])
+    elif args.skip_static_fusion:
+        write_json(dyn_path, pruned_manifest, compact=True)
 
     ablation_table = [
         {
@@ -777,6 +802,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
             "baseline_max_bleed_l2": round(ablation_rep.baseline_max_bleed_l2, 4),
             "pruned_max_bleed_l2": round(ablation_rep.pruned_max_bleed_l2, 4),
             "rows": ablation_table,
+            "native_router_replay_fixtures": list(ablation_rep.replay_fixtures),
         },
         "s4_static_fusion": static_summary,
         "crossfire": cf,
@@ -784,9 +810,11 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         "shadowing": shd,
         "core_cv_diagnostics": core_cv["diagnostics"],
         "starter_audit": starter_audit,
-        "dynamic_cartridge_path": str(dyn_path),
+        "dynamic_cartridge_path": str(dyn_path) if not rails["failures"] else None,
     }
     write_json(out_gate / "xray_summary.json", _report_values(summary))
+    if rails["failures"]:
+        raise RuntimeError(f"v6 {args.tag} S4 static fusion failed: {rails['failures']} (see {out_gate / 'xray_summary.json'})")
     print(f"[v6] DONE {args.tag}: dynamic={dyn_path}", flush=True)
 
 

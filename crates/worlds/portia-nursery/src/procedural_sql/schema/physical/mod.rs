@@ -40,6 +40,44 @@ impl OperationalWorldPurpose {
     }
 }
 
+/// A complete table and column vocabulary. Historic seeds use the original partition lexicon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalLexiconPack {
+    #[default]
+    Original,
+    Registry,
+    Ledger,
+    Service,
+}
+
+impl PhysicalLexiconPack {
+    pub(crate) const ALL: [Self; 4] = [Self::Original, Self::Registry, Self::Ledger, Self::Service];
+    fn is_original(&self) -> bool { *self == Self::Original }
+
+    pub(crate) fn select<T>(self, original: T, [registry, ledger, service]: [T; 3]) -> T {
+        match self {
+            Self::Original => original,
+            Self::Registry => registry,
+            Self::Ledger => ledger,
+            Self::Service => service,
+        }
+    }
+}
+
+/// A second legitimate commission against the same retained billing records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BillingInquiry {
+    #[default]
+    Reconciliation,
+    CorrectionDate,
+}
+
+impl BillingInquiry {
+    fn is_default(&self) -> bool { *self == Self::Reconciliation }
+}
+
 /// Omitted by original signed banks, whose SQLite values include the decimal seed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +85,7 @@ enum PublicLabelScheme {
     #[default]
     DecimalSeed,
     BusinessNamesV1,
+    FreightJournalV2,
 }
 
 impl PublicLabelScheme {
@@ -62,15 +101,36 @@ pub struct OperationalSqlWorld {
     pub state: CausalWorldState,
     #[serde(default, skip_serializing_if = "PublicLabelScheme::is_legacy")]
     public_labels: PublicLabelScheme,
+    #[serde(default, skip_serializing_if = "PhysicalLexiconPack::is_original")]
+    pub physical_pack: PhysicalLexiconPack,
+    #[serde(default, skip_serializing_if = "BillingInquiry::is_default")]
+    billing_inquiry: BillingInquiry,
 }
 
 impl OperationalSqlWorld {
-    pub(crate) fn uses_business_names(&self) -> bool { self.public_labels == PublicLabelScheme::BusinessNamesV1 }
+    pub(crate) fn control_script(&self) -> Option<ScenarioControl> {
+        match self.purpose {
+            OperationalWorldPurpose::Control(control) => Some(control),
+            OperationalWorldPurpose::Standard if self.billing_inquiry == BillingInquiry::CorrectionDate =>
+                Some(ScenarioControl::HumanIntentChoice),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn uses_business_names(&self) -> bool { !self.public_labels.is_legacy() }
+
+    pub(crate) fn billing_posting_statuses(&self) -> [&'static str; 2] {
+        if self.public_labels == PublicLabelScheme::FreightJournalV2 {
+            ["freight posted", "freight voided"]
+        } else {
+            ["posted", "void"]
+        }
+    }
 
     pub(crate) fn public_label(&self, old_prefix: &str, separator: char, generate: impl FnOnce(u64) -> String) -> String {
         match self.public_labels {
             PublicLabelScheme::DecimalSeed => format!("{old_prefix}{separator}{}", self.seed),
-            PublicLabelScheme::BusinessNamesV1 => generate(crate::procedural_sql::lexicon::mix64(self.seed, 0x4e41_4d45)),
+            PublicLabelScheme::BusinessNamesV1 | PublicLabelScheme::FreightJournalV2 => generate(crate::procedural_sql::lexicon::mix64(self.seed, 0x4e41_4d45)),
         }
     }
 
@@ -249,11 +309,19 @@ impl ProceduralSqlWorld {
     }
 
     pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
+        Self::sampled(purpose, seed, state, PhysicalLexiconPack::Original, BillingInquiry::Reconciliation)
+    }
+
+    pub(crate) fn sampled(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState,
+        physical_pack: PhysicalLexiconPack, billing_inquiry: BillingInquiry) -> Result<Self> {
         let public_labels = match state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Transfer { .. } => PublicLabelScheme::DecimalSeed,
+            DbProjectionOp::Billing { .. } if purpose == OperationalWorldPurpose::Calibration
+                && (state.disturbances.three_valued_null_exclusion || state.disturbances.join_fanout) =>
+                PublicLabelScheme::FreightJournalV2,
             _ => PublicLabelScheme::BusinessNamesV1,
         };
-        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels }))
+        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels, physical_pack, billing_inquiry }))
     }
 
     /// Keep the recorded materialization scheme and case identity during counterfactual replay.
@@ -266,7 +334,11 @@ impl ProceduralSqlWorld {
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
-        if let OperationalWorldPurpose::Control(control) = operational.purpose {
+        ensure!(operational.physical_pack.is_original() || operational.purpose == OperationalWorldPurpose::Standard,
+            "alternate vocabularies belong to the standard held-out stratum");
+        ensure!(operational.billing_inquiry.is_default() || operational.purpose == OperationalWorldPurpose::Standard,
+            "sampled billing commissions belong to standard worlds");
+        if let Some(control) = operational.control_script() {
             let projection = match control {
                 ScenarioControl::AudienceClaimSupport => DbProjectionOp::CohortRollup { window_scoped_cap: false },
                 ScenarioControl::ContextSwitchHygiene | ScenarioControl::FlaggedSpecDefect

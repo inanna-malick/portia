@@ -24,6 +24,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     );
 
     driver.begin_new_task();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE alpine_levain_campaigns;", |_| unreachable!()).ok);
     let read_obs =
         driver.execute_turn(Mode::Read, "SELECT * FROM alpine_levain_campaigns;", |_| {
             Ok(portia_core::SessionInterruptReply::ApproveWrite)
@@ -136,6 +137,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
 
     let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path()).unwrap();
     driver.begin_new_task();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE alpine_levain_campaigns;", |_| unreachable!()).ok);
 
     let mut tui_gui = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",

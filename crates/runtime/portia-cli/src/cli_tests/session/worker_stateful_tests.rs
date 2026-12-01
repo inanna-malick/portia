@@ -180,7 +180,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         reset_indices
     );
 
-    let first_user_prefill = logged_reqs[reset_indices[0] + 1]["text"].as_str().unwrap();
+    for &index in &reset_indices {
+        assert_eq!(logged_reqs[index + 1]["text"], driver.session_socket().system_envelope());
+    }
+    let first_user_prefill = logged_reqs[reset_indices[0] + 2]["text"].as_str().unwrap();
     assert!(!first_user_prefill.contains("[Table \"wallets\""));
     assert!(!first_user_prefill.contains("[Table `wallets`"));
     assert!(first_user_prefill.contains("Inspect wallet 101."));

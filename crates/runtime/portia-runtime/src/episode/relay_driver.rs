@@ -58,39 +58,6 @@ pub fn drive_single_relay_turn_with_style<W, G>(
     grammar: &G,
     capture: &CaptureRequest,
     cancel_requested: Option<&AtomicBool>,
-    on_event: impl FnMut(&RelayStreamEvent),
-) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
-where
-    W: WorkerTransport + ?Sized,
-    G: PayloadGrammarAutomaton + ?Sized,
-{
-    drive_single_relay_turn_with_options(
-        worker,
-        turn_index,
-        max_tokens_per_turn,
-        wire_style,
-        true,
-        grammar,
-        capture,
-        cancel_requested,
-        on_event,
-    )
-}
-
-/// Drive a single assistant turn under an explicit [`QwenTurnWireStyle`] and `enable_thinking` flag.
-/// When `wire_style == PostThinkDirect && !enable_thinking` (cold Turn 0 before any `<tool_response>`
-/// observation exists in context), emits Qwen3.5's official empty `<think>\n\n</think>` envelope
-/// (`enable_thinking=false`) in 1 prefill RPC before routing `[MODE:` under `OrientTrunk`.
-#[allow(clippy::too_many_arguments)]
-pub fn drive_single_relay_turn_with_options<W, G>(
-    worker: &mut W,
-    turn_index: usize,
-    max_tokens_per_turn: usize,
-    wire_style: QwenTurnWireStyle,
-    enable_thinking: bool,
-    grammar: &G,
-    capture: &CaptureRequest,
-    cancel_requested: Option<&AtomicBool>,
     mut on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
 where
@@ -103,7 +70,6 @@ where
         worker.bank_resolution_policy(),
         wire_style,
         thinking_tokens,
-        enable_thinking,
     );
     let mut steps = 0usize;
     let mut partial_text = String::new();
@@ -177,6 +143,7 @@ where
                 let raw_budget = max_tokens_per_turn.saturating_sub(steps);
                 let active_slot = worker.active_kv_slot_id().to_string();
                 let raw_req = GenerateRawTokensRequest {
+                    phase: Some(RelayPhase::ThinkingBody),
                     slot_id: None,
                     prompt_token_ids: Vec::new(),
                     prefix_slot_id: Some(active_slot),

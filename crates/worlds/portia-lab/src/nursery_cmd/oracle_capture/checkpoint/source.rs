@@ -15,7 +15,7 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
-fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
+pub(in crate::nursery_cmd::oracle_capture) fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     let mut names = safetensors_surgeon::discover_checkpoint_shards(path)?.shard_filenames;
     for name in [
@@ -106,6 +106,7 @@ pub(super) struct Source {
     executable: String,
     workers: BTreeSet<String>,
     checkpoint: BTreeMap<String, String>,
+    effective_tokenizer_sha256: String,
     setup: String,
     pub(super) units: Vec<String>,
     stable_producer: bool,
@@ -136,7 +137,8 @@ impl Source {
         #[cfg(not(target_os = "linux"))]
         let executable = std::env::current_exe().context("identifying capture executable")?;
         Ok(Self {
-            version: 1,
+            version: 2,
+            effective_tokenizer_sha256: setup.tokenizer.sha256.clone(),
             executable: hash_local_file_sha256(&executable)?.0,
             stable_producer,
             workers,

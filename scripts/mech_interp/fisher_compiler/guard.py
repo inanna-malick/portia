@@ -615,11 +615,11 @@ class _SolveManifest:
             v_sz = int(getattr(lang_cfg_m, "vocab_size", 0) or 16)
             if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
                 try:
-                    probe_txt = (
-                        "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n[MODE:"
-                        if _pkg._is_post_think_capture(self.meta)
-                        else "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n[MODE:"
-                    )
+                    # The synthetic forward tests hook removal. Stop at the actual opening
+                    # cursor so it never fabricates model-generated thinking for a Post run.
+                    probe_txt = "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                    if not _pkg._is_post_think_capture(self.meta):
+                        probe_txt += "[MODE:"
                     enc_p = self.tokenizer.encode(probe_txt, add_special_tokens=False)
                     if enc_p:
                         resolved_probe_ids = [int(t) % max(1, v_sz) for t in enc_p[:16]]

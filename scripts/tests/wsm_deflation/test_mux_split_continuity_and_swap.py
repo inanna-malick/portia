@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
+from worker_common.sampling import QwenSamplingVocabulary
 from qwen_worker.siblings import _count_recursive_hooks, _sample_with_generator  # noqa: E402
 from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
 
@@ -30,6 +31,12 @@ TOK_BASE, TOK_STALE_KV_TRAP, TOK_MUX_A, TOK_MUX_B = 100, 200, 30543, 40404
 
 
 class _TinyTok:
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def __len__(self) -> int:
+        return self.width
+
     eos_token_id = 151645
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -49,7 +56,7 @@ def _build_engine(
 ) -> LiveQwen35Engine:
     eng = object.__new__(LiveQwen35Engine)
     eng.torch, eng.model_family, eng.requested_model, eng.resolved_model = torch, family, family, family
-    eng.checkpoint_revision, eng.tokenizer, eng.model = None, _TinyTok(), model
+    eng.checkpoint_revision, eng.tokenizer, eng.model = None, _TinyTok(model.config.vocab_size), model
     eng.d_model, eng.device, eng.load_dtype = int(model.config.hidden_size), torch.device("cpu"), dtype
     layers = model.model.layers
     eng.base_intermediate_size = int(layers[0].mlp.gate_proj.weight.shape[0])
@@ -250,11 +257,12 @@ class TestMuxSplitContinuityAndSwap(unittest.TestCase):
     def test_greedy_device_argmax_and_inspect_bf16_compute_dtype(self) -> None:
         tracked = torch.tensor([-2.0, 4.5, 9.25, 1.0], dtype=torch.bfloat16).as_subclass(_TrackedLogitsTensor)
         gen = torch.Generator(device="cpu").manual_seed(7)
+        vocabulary = QwenSamplingVocabulary.from_tokenizer(range(len(tracked)))
         _TrackedLogitsTensor.full_vocab_host_copies = 0
         for temp in (None, 0.0, 1e-8):
-            self.assertEqual(_sample_with_generator(tracked, temperature=temp, top_p=None, min_p=None, generator=gen), 2)
+            self.assertEqual(_sample_with_generator(tracked, vocabulary=vocabulary, temperature=temp, top_p=None, min_p=None, generator=gen), 2)
         self.assertEqual(_TrackedLogitsTensor.full_vocab_host_copies, 0)
-        _ = _sample_with_generator(tracked, temperature=0.6, top_p=0.9, min_p=0.05, generator=gen)
+        _ = _sample_with_generator(tracked, vocabulary=vocabulary, temperature=0.6, top_p=0.9, min_p=0.05, generator=gen)
         self.assertGreaterEqual(_TrackedLogitsTensor.full_vocab_host_copies, 1)
 
         cfg = Qwen3Config(

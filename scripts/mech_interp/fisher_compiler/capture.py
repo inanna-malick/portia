@@ -468,6 +468,42 @@ def _recorded_episode_ids(meta, world_ids):
     return episodes
 
 
+def result_span_rules(meta, runs, episodes, world_ids, fit_worlds):
+    """Bind each Result bank span to the retained physical R4 or R10 router decision."""
+    from .router import physical_orient_fit_rows
+
+    r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
+    physical = physical_orient_fit_rows(meta, world_ids, fit_worlds)
+    eligible = {row: rule for rule in (r4, r10) for row in physical.get(rule, ())}
+    result_banks = {"ModePlan:Result", "ModePayload:Result"}
+    if "oracle_decisions" in meta:
+        # A replayed physical cursor can point to another canonical positive.
+        # Excluded decisions stay outside both signs of the result readout.
+        row_rule = {}
+        starts = [decision["router_row"] for decision in meta["oracle_decisions"]]
+        for start, end in zip(starts, starts[1:] + [len(world_ids)]):
+            if start in eligible:
+                row_rule.update(dict.fromkeys(range(start, end), eligible[start]))
+        return {lo: row_rule[lo] for bank, lo, _ in runs if bank in result_banks and lo in row_rule}
+
+    # Historic captures only identify the supervised router rows. Carry their
+    # rule through consecutive banks in that turn and stop at episode boundaries.
+    by_span = {}
+    active, episode = None, None
+    for bank, lo, _ in runs:
+        if episode != episodes[lo]:
+            active, episode = None, episodes[lo]
+        if bank == "OrientTrunk":
+            active = eligible.get(lo)
+        elif active is not None and bank in result_banks:
+            by_span[lo] = active
+            if bank == "ModePayload:Result":
+                active = None
+        elif bank != "Base":
+            active = None
+    return by_span
+
+
 def cold_capture_episodes(meta, world_ids, episode_ids):
     if "oracle_decisions" in meta:
         return {episode_ids[d["router_row"]] for d in meta["oracle_decisions"] if d["entry"] == "cold"}

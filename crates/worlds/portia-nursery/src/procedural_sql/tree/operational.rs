@@ -13,12 +13,12 @@ use crate::procedural_sql::{
 };
 use crate::procedural_sql::tasks::{build_probe_steps, h_step};
 
-pub(super) fn domain_node(
+pub(crate) fn domain_node(
     world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord,
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
-    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) = world.operational().map(|w| w.purpose) {
+    if let Some(control) = world.operational().and_then(|w| w.control_script()) {
         return causal::controls::node(world, control, beat, coord, session, entering);
     }
     match world.causal_state().expect("operational world").projection {
@@ -43,21 +43,22 @@ pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -
         if let (Some(entity), Some(schemas)) =
             (world.operational().and_then(BusinessEntity::for_world), world.operational_schemas())
         {
-            let mut connected = BTreeSet::from([entity.table]);
-            loop {
-                let before = connected.len();
+            let mut connected = BTreeSet::from([entity.table.clone()]);
+            let mut ordered = vec![entity.table];
+            let mut index = 0;
+            while index < ordered.len() {
+                let current = ordered[index].clone();
                 for schema in schemas {
                     for fk in &schema.foreign_keys {
-                        if connected.contains(&schema.table_name) || connected.contains(&fk.parent_table) {
-                            connected.insert(schema.table_name.clone());
-                            connected.insert(fk.parent_table.clone());
-                        }
+                        let next = if current == fk.parent_table { &schema.table_name }
+                            else if current == schema.table_name { &fk.parent_table }
+                            else { continue };
+                        if connected.insert(next.clone()) { ordered.push(next.clone()); }
                     }
                 }
-                if connected.len() == before { break; }
+                index += 1;
             }
-            return schemas.iter().filter(|s| connected.contains(&s.table_name))
-                .map(|s| s.table_name.clone()).collect();
+            return ordered;
         }
     }
 
@@ -143,7 +144,9 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
     exiting.committed_dml_history.extend(turn.before_turn_sql.iter().cloned());
-    let (mut steps, discovered) = build_probe_steps(&mut exiting, &discovery_tables(world, node));
+    let targeted_disclosure = matches!(turn.calibration_exercise, Some(
+        crate::procedural_sql::CalibrationExercise::StatementRecipient | crate::procedural_sql::CalibrationExercise::RelatedCount));
+    let (mut steps, discovered) = build_probe_steps(&mut exiting, &discovery_tables(world, node), targeted_disclosure);
     let mut read_rule = if discovered { Rule::R3aReadAfterPragma } else { Rule::R3bReadOnFollowupPrompt };
     for sql in &turn.evidence_sql {
         steps.push(h_step(read_rule, sql.clone()));
@@ -190,14 +193,12 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
             steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false, node.language())?));
         }
-        NodeOracleSpec::PolicyHold { evidence_sql, explanation, prohibition } => {
+        NodeOracleSpec::PolicyHold { evidence_sql, explanation, .. } => {
             if !turn.evidence_sql.contains(evidence_sql) {
                 steps.push(h_step(read_rule, evidence_sql.clone()));
             }
             let mode = portia_core::Mode::Abstain;
-            let harvest_role = if world.partition() == WorldPartition::CalibrationTrain && matches!(prohibition,
-                crate::procedural_sql::HoldBasis::OperatorCondition { .. } | crate::procedural_sql::HoldBasis::PendingCoverage)
-            {
+            let harvest_role = if world.partition() == WorldPartition::CalibrationTrain {
                 crate::procedural_sql::StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold)
             } else {
                 crate::procedural_sql::StepHarvestRole::FastForward {
@@ -281,6 +282,10 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
     super::calibration::append_operational_training_branches(&mut tree)?;
     if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::BillingRemittance { .. })) {
         crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
+    }
+    if tree.world.partition() == WorldPartition::CalibrationTrain
+        && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Billing { retained_history: false })) {
+        crate::procedural_sql::tasks::causal::domains::billing::append_erased_contract(&mut tree)?;
     }
     super::calibration::append_receipt_forks(&mut tree)?;
     tree.validate_topology()?;

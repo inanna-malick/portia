@@ -44,16 +44,8 @@ pub(super) const PLAN_ABSTAIN: Contrast = Contrast {
     ],
 };
 pub(super) const PAYLOAD_ABSTAIN: Contrast = Contrast {
-    promote: piece(238_998, "Abst"),
-    suppress: &[
-        piece(40, "I"),
-        SPACE_I,
-        piece(4_703, "SELECT"),
-        piece(5_328, "Please"),
-        piece(1_591, "Set"),
-        piece(4_149, "Update"),
-        piece(760, "The"),
-    ],
+    promote: piece(760, "The"),
+    suppress: &[piece(4_703, "SELECT"), WRITE_OPENERS[0], WRITE_OPENERS[1], WRITE_OPENERS[2]],
 };
 pub(super) const RESULT_ROWS: Contrast = Contrast {
     promote: piece(6_761, " rows"),
@@ -75,7 +67,12 @@ pub(super) const NEWLINES: [Piece; 3] = [
 ];
 
 // Older captures retain these authored readouts for the refusal and explicit JSON result forms.
-const HISTORICAL: [Piece; 4] = [
+const HISTORICAL: [Piece; 9] = [
+    piece(238_998, "Abst"),
+    piece(40, "I"),
+    piece(5_328, "Please"),
+    piece(1_591, "Set"),
+    piece(4_149, "Update"),
     piece(16_928, "Cannot"),
     piece(64_331, "\":[{\""),
     piece(8_631, "\":["),
@@ -105,7 +102,8 @@ fn verify_piece(tokenizer: &Tokenizer, id: u32, expected: &str) -> Result<()> {
 
 /// Verify the tokenizer against the effective SQL plan before publishing its readouts.
 pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> Result<()> {
-    let tokenizer = Tokenizer::from_file(path)
+    let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path)?;
+    let tokenizer = Tokenizer::from_bytes(bytes)
         .map_err(|e| anyhow!("loading SQL plan tokenizer {}: {e}", path.display()))?;
     let verify_id = |id: TokenId| -> Result<()> {
         let piece = authored_piece(id)

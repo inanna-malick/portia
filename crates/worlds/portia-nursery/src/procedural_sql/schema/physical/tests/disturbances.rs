@@ -149,12 +149,12 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
 }
 
 #[test]
-fn scheduled_audit_read_fits_both_runtime_grammar_tiers() -> Result<()> {
+fn scheduled_audit_read_fits_the_live_grammar() -> Result<()> {
     check_modified_reference_grammar(DbProjectionOp::Rollup { retry_fanout: true, period_closed: false }, &[1])
 }
 
 #[test]
-fn posted_billing_reads_fit_both_runtime_grammar_tiers() -> Result<()> {
+fn posted_billing_reads_fit_the_live_grammar() -> Result<()> {
     for retained_history in [true, false] {
         check_modified_reference_grammar(DbProjectionOp::Billing { retained_history }, &[0, 1, 2])?;
     }
@@ -186,16 +186,14 @@ fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize])
     for &node in nodes {
         replay_lineage_checking_target_steps(&tree, node, |driver, _, step| {
             if step.mode == Mode::Read {
-                let original = driver.read_grammar_tier();
-                for model in ["2b-base", "4b-base"] {
-                    driver.configure_for_model(model);
-                    let grammar = driver.payload_grammar_spec(step.mode)?;
-                    driver.set_read_grammar_tier(original);
-                    let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
-                    let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
-                    let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
-                    ensure!(verdict.is_accepted(), "{model}: {verdict:?}: {}", step.payload);
-                }
+                let grammar = driver.payload_grammar_spec(step.mode)?;
+                let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else {
+                    anyhow::bail!("missing read grammar")
+                };
+                let grammar =
+                    GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
+                let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
+                ensure!(verdict.is_accepted(), "{verdict:?}: {}", step.payload);
                 reads += 1;
             }
             Ok(())
@@ -326,5 +324,27 @@ fn archived_v4_modifier_omission_preserves_signed_materialization() -> Result<()
         assert_eq!(format!("{:x}", hash.finalize()), bank["materialized_sql_sha256_by_tree"][id].as_str().unwrap(), "{id}");
     }
     assert_eq!(seen.len(), 7);
+    Ok(())
+}
+
+
+#[test]
+fn freight_posting_statuses_are_partition_disjoint_and_replay_v1_records() -> Result<()> {
+    let mut state = state(DbProjectionOp::Billing { retained_history: false });
+    state.disturbances.three_valued_null_exclusion = true;
+    state.disturbances.join_fanout = true;
+    let train = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 77, state)?;
+    let eval = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 77, state)?;
+    let train_slugs = train.identifier_inventory().slugs_lower;
+    let eval_slugs = eval.identifier_inventory().slugs_lower;
+    assert!(train_slugs.contains("freight posted") && train_slugs.contains("freight voided"));
+    assert!(eval_slugs.contains("posted") && eval_slugs.contains("void"));
+    assert!(train_slugs.is_disjoint(&eval_slugs));
+    let mut legacy = serde_json::to_value(&train)?;
+    legacy["operational"]["public_labels"] = serde_json::json!("business_names_v1");
+    let restored: ProceduralSqlWorld = serde_json::from_value(legacy)?;
+    let restored_slugs = restored.identifier_inventory().slugs_lower;
+    assert!(restored_slugs.contains("posted") && restored_slugs.contains("void"));
+    assert!(!restored_slugs.contains("freight posted"));
     Ok(())
 }

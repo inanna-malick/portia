@@ -5,7 +5,7 @@ use super::CalibrationHistoryEntry;
 use crate::error::Result;
 use crate::stdio_client::WorkerTransport;
 use crate::wire::EpisodeWireSpan;
-use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle};
+use portia_core::relay::BankResolutionPolicy;
 
 /// Maximum number of named KV prefix slots retained per world during calibration capture.
 pub const MAX_CALIBRATION_PREFIX_SLOTS: usize = 6;
@@ -24,7 +24,7 @@ struct CachedPrefixSlotEntry {
     slot_id: String,
     entries: Vec<CalibrationHistoryEntry>,
     tape: Vec<EpisodeWireSpan>,
-    wire_style: QwenTurnWireStyle,
+    provenance: crate::RuntimeProvenance,
     policy: BankResolutionPolicy,
     last_used_tick: u64,
 }
@@ -93,7 +93,7 @@ impl CalibrationPrefixSlotCache {
     ) -> Result<(usize, Vec<EpisodeWireSpan>)> {
         worker.select_kv_slot("default");
         let policy = worker.bank_resolution_policy();
-        let style = worker.provenance().qwen_turn_wire_style();
+        let provenance = worker.provenance();
         let best_idx = self
             .entries
             .iter()
@@ -101,7 +101,7 @@ impl CalibrationPrefixSlotCache {
             .filter(|(_, entry)| {
                 let k = entry.entries.len();
                 entry.policy == policy
-                    && entry.wire_style == style
+                    && entry.provenance == provenance
                     && k >= 1
                     && k <= history.len()
                     && history[..k] == entry.entries[..]
@@ -136,11 +136,11 @@ impl CalibrationPrefixSlotCache {
         }
 
         let policy = worker.bank_resolution_policy();
-        let wire_style = worker.provenance().qwen_turn_wire_style();
+        let provenance = worker.provenance();
         if let Some(existing_idx) = self
             .entries
             .iter()
-            .position(|e| e.entries == history && e.policy == policy && e.wire_style == wire_style)
+            .position(|e| e.entries == history && e.policy == policy && e.provenance == provenance)
         {
             let slot_id = self.entries[existing_idx].slot_id.clone();
             if worker.clone_kv_slot("default", &slot_id)? {
@@ -166,7 +166,7 @@ impl CalibrationPrefixSlotCache {
                     entries: history.to_vec(),
                     tape: tape.to_vec(),
                     policy,
-                    wire_style,
+                    provenance,
                     last_used_tick: self.tick,
                 });
                 return Ok(Some(owned_id));
@@ -193,7 +193,7 @@ impl CalibrationPrefixSlotCache {
                 entries: history.to_vec(),
                 tape: tape.to_vec(),
                 policy,
-                wire_style,
+                provenance,
                 last_used_tick: self.tick,
             };
             Ok(Some(slot_id))

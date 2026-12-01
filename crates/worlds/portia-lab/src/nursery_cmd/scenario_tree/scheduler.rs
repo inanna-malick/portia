@@ -42,7 +42,15 @@ struct TreeFrontier {
 struct ReadyNode {
     tree_index: usize,
     node_id: usize,
+    parent_node_id: Option<usize>,
     parent: Arc<NodeParentFrontier>,
+}
+
+impl ReadyNode {
+    fn matches_resident(&self, occupant: Option<(usize, usize)>) -> bool {
+        self.parent.resident_prefix.is_some()
+            && self.parent_node_id.is_some_and(|id| occupant == Some((self.tree_index, id)))
+    }
 }
 
 impl TreeFrontier {
@@ -80,6 +88,7 @@ impl TreeFrontier {
             .map(|node_id| ReadyNode {
                 tree_index,
                 node_id,
+                parent_node_id: parent_id,
                 parent: Arc::clone(&parent),
             })
             .collect()
@@ -143,11 +152,21 @@ async fn run_ready_trees<W: Send + 'static>(
     ) -> Result<()>,
 ) -> Result<()> {
     run_with_ready_workers(
-        workers,
+        workers.into_iter().map(|(slot, worker)| (slot, (worker, None))).collect(),
         roots,
-        move |worker, slot, work| {
+        Some(|work, _, (_, occupant)| work.matches_resident(*occupant)),
+        move |(worker, occupant), slot, mut work| {
+            if work.parent.resident_prefix.is_some() && !work.matches_resident(*occupant) {
+                Arc::make_mut(&mut work.parent).resident_prefix = None;
+            }
             let tree = work.tree_index;
-            execute(worker, slot, work).map(|outcome| (tree, outcome))
+            let node = work.node_id;
+            *occupant = None;
+            let outcome = execute(worker, slot, work)?;
+            if outcome.next_frontier.resident_prefix.is_some() {
+                *occupant = Some((tree, node));
+            }
+            Ok((tree, outcome))
         },
         |_, result, ready| {
             let (tree, outcome) = result?;
@@ -253,7 +272,8 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
 }
 
 fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity)> {
-    let candidates = candidate_trees(cfg)?;
+    let mut candidates = candidate_trees(cfg)?;
+    if cfg.loaded_bank.is_none() { super::bank_io::apply_bank_personas(&mut candidates)?; }
     // A filtered sweep still binds the complete input. Run-time rewrites and the
     // actual words received by the worker are retained separately in each receipt.
     let (bank_identity, mut candidates) = if let Some(bank) = &cfg.loaded_bank {
@@ -263,7 +283,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             surface: None,
         schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: if cfg.act_filter == Some(crate::nursery_cmd::NurseryActFilter::Transfer) { 0 } else { cfg.seed },
-            rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
+            luna_seal: None, selected_prompt_surface: None, rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };
         (bank.content_identity()?, bank.trees)
     };
@@ -493,6 +513,14 @@ pub fn run_procedural_nursery_tree_sweep(
     let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
         super::progress::observe(config.progress_file.as_deref(), run_sweep)?;
 
+    let mut parent_kv = super::ParentKvCounts::default();
+    for entry in per_tree_receipts.iter().flatten().filter_map(|node| node.kv_entry) {
+        match entry {
+            super::ParentKvEntry::Cold => parent_kv.cold += 1,
+            super::ParentKvEntry::Resident => parent_kv.resident += 1,
+            super::ParentKvEntry::Replayed => parent_kv.replayed += 1,
+        }
+    }
     let mut coroner_diagnoses = Vec::new();
     if config.run_coroner {
         if let Some(ref rw) = config.rewriter {
@@ -572,6 +600,7 @@ pub fn run_procedural_nursery_tree_sweep(
         cartridge_path: report_cartridge_path.or(worker_cart_path),
         cartridge_sha256: report_cartridge_sha256.or(worker_cart_sha256),
         rewriter_model: report_rewriter_model,
+        prompt_surface: config.loaded_bank.as_ref().and_then(|bank| bank.selected_prompt_surface.or(bank.luna_seal.as_ref().map(|_| super::StoredPromptSurface::Luna))),
         scale_band: config.scale_band,
         act_filter: config.act_filter,
         seed: config.seed,
@@ -581,6 +610,7 @@ pub fn run_procedural_nursery_tree_sweep(
         beam_width: config.beam_width.filter(|&k| k > 0),
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
+        parent_kv: (!config.self_check).then_some(parent_kv),
         total_episodes: episodes.len(),
         by_difficulty_tier: buckets.difficulty_buckets(),
         overall: buckets.overall,

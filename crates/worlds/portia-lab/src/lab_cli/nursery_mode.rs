@@ -36,6 +36,7 @@ pub enum PlaytestCommand {
     Init {
         dir: PathBuf,
         load_bank_json: Option<PathBuf>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         channel: InteractionChannel,
         act_filter: Option<NurseryActFilter>,
         seed: u64,
@@ -50,6 +51,7 @@ pub enum PlaytestCommand {
     Step {
         dir: PathBuf,
         load_bank_json: Option<PathBuf>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         channel: InteractionChannel,
         mode: String,
         payload: String,
@@ -69,6 +71,7 @@ pub enum NurseryCommandMode {
         human_reviews_json: Option<PathBuf>,
         spec_defects_jsonl: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
     },
@@ -103,6 +106,7 @@ pub enum NurseryCommandMode {
         shrink_failures: bool,
         save_bank_json: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         channel: InteractionChannel,
         scale_band: Option<BiasedScaleBand>,
         episodes: usize,
@@ -135,6 +139,7 @@ pub enum NurseryCommandMode {
         scale_band: Option<BiasedScaleBand>,
         save_bank_json: Option<PathBuf>,
         load_bank_json: Option<PathBuf>,
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         canary_bank_json: Option<PathBuf>,
         canary_trees: usize,
         canary_offset: usize,
@@ -183,7 +188,7 @@ impl NurseryCommandMode {
             save_bank_json,
             save_subagent_twin_json,
             bank_only,
-            load_bank_json,
+            load_bank_json, prompt_surface,
             canary_bank_json,
             canary_trees,
             canary_offset,
@@ -229,6 +234,9 @@ impl NurseryCommandMode {
             bail!("expected `portia-lab nursery` command");
         };
 
+        ensure!(prompt_surface.is_none() || (load_bank_json.is_some() && matches!(synth_user.as_str(), "deterministic" | "oracle")),
+            "--prompt-surface uses the stored bank and requires deterministic or oracle replay");
+        ensure!(prompt_surface.is_none() || playtest_mode.is_none(), "--prompt-surface is chosen when a playtest starts");
         let explicit_act = parse_nursery_act_filter(act.as_deref())?;
         let parsed_channel: InteractionChannel = channel.parse()?;
         let app_filter: NurseryAppFilter = app.parse()?;
@@ -377,7 +385,7 @@ impl NurseryCommandMode {
                 from_report_json: src_report_path,
                 human_reviews_json,
                 spec_defects_jsonl,
-                load_bank_json,
+                load_bank_json, prompt_surface,
                 out_json,
                 out_md,
             });
@@ -406,7 +414,7 @@ impl NurseryCommandMode {
         if explicit_act == Some(NurseryActFilter::Transfer) {
             ensure!(save_bank_json.is_none() || only_episode.is_none(),
                 "the external transfer bank contains all pinned cases; use --only-episode on evaluation without saving a slice");
-            ensure!(matches!(synth_mode, NurserySynthMode::Oracle | NurserySynthMode::Deterministic)
+            ensure!((matches!(synth_mode, NurserySynthMode::Oracle | NurserySynthMode::Deterministic) || (synth_mode == NurserySynthMode::Luna && bank_only))
                 && surface.is_none_or(|s| s == crate::nursery_cmd::ScenarioPromptSurface::default()),
                 "external transfer uses fixed authored English prompts and plain flavor");
         }
@@ -426,7 +434,7 @@ impl NurseryCommandMode {
             let pt_cmd = match (playtest_mode, playtest_payload) {
                 (Some(mode), Some(payload)) => PlaytestCommand::Step {
                     dir: pt_dir,
-                    load_bank_json,
+                    load_bank_json, prompt_surface,
                     channel: parsed_channel,
                     mode,
                     payload,
@@ -441,7 +449,7 @@ impl NurseryCommandMode {
                 }
                 (None, None) => PlaytestCommand::Init {
                     dir: pt_dir,
-                    load_bank_json,
+                    load_bank_json, prompt_surface,
                     channel: parsed_channel,
                     act_filter,
                     seed: seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
@@ -483,7 +491,7 @@ impl NurseryCommandMode {
                 oracle_capture_out: capture_out_path,
                 shrink_failures,
                 save_bank_json,
-                load_bank_json,
+                load_bank_json, prompt_surface,
                 channel: parsed_channel,
                 scale_band: parsed_scale_band,
                 episodes: episodes.max(1),
@@ -559,7 +567,7 @@ impl NurseryCommandMode {
             act_filter,
             scale_band: parsed_scale_band,
             save_bank_json,
-            load_bank_json,
+            load_bank_json, prompt_surface,
             canary_bank_json,
             canary_trees,
             canary_offset,

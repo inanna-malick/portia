@@ -166,9 +166,8 @@ fn synthetic_turn(
 ) -> Result<CalibrationHistoryEntry> {
     validate_calibration_history(history)?;
     validate_calibration_payload(mode, payload)?;
-    let has_obs = history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::ToolObs(_)));
     Ok(CalibrationHistoryEntry::AssistantTurn {
-        mode, plan: wire_style.synthetic_plan(plan_line, has_obs).into_owned(), payload: payload.to_owned(),
+        mode, plan: wire_style.synthetic_plan(plan_line).into_owned(), payload: payload.to_owned(),
     })
 }
 
@@ -272,7 +271,11 @@ pub(super) fn fast_forward_node_on_driver(
     }
     portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
     driver.set_read_only(node.is_read_only())?;
-    history.push(CalibrationHistoryEntry::UserPrompt(node.user_prompt.clone()));
+    driver.set_interaction_channel(node.session.channel);
+    history.push(CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: node.user_prompt.clone(),
+        socket: driver.session_socket(),
+    });
 
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
@@ -544,8 +547,7 @@ pub(super) fn teacher_has_evidence(
             use portia_nursery::procedural_sql::{evaluate_node_submission, NodeSubmission, TraceSteps};
             if !matches!((rule, &target.oracle), (EpistemicRuleTag::R7aAbstainFkRestrict, NodeOracleSpec::DiagnosticAbstain {
                 trap: AbstainTrapKind::FkRestrictChildExists, .. }) | (EpistemicRuleTag::R7dAbstainPolicyHold,
-                NodeOracleSpec::PolicyHold { prohibition: portia_nursery::procedural_sql::HoldBasis::PendingCoverage
-                    | portia_nursery::procedural_sql::HoldBasis::OperatorCondition { .. }, .. })) {
+                NodeOracleSpec::PolicyHold { .. })) {
                 return Ok(false);
             }
             let mut turns = earlier.to_vec();
@@ -614,7 +616,11 @@ fn harvest_trajectory(
     portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, target)?;
     driver.set_read_only(target.is_read_only())?;
     let room_start = history.len();
-    history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
+    driver.set_interaction_channel(target.session.channel);
+    history.push(CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: target.user_prompt.clone(),
+        socket: driver.session_socket(),
+    });
     validate_calibration_history(&history)?;
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant, room_start / 2)?;
@@ -651,6 +657,9 @@ fn harvest_trajectory(
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
                         trajectory: &trajectory, reference_step: step_index, warranted,
+                        r6_resolution: if warranted && *rule == EpistemicRuleTag::R6AskAmbiguousCandidates {
+                            target.scenario.as_ref().map(|turn| turn.resolution)
+                        } else { None },
                         observations: &tool_receipts, bindings: bindings.as_ref(),
                     }))
                     .with_context(|| {

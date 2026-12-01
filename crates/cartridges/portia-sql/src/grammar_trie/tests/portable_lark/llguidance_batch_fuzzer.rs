@@ -96,7 +96,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                 "SELECT id FROM bogus_table;\n</sql>".to_string(),
                 format!("SELECT id FROM `{tbl_a}`;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id == 1;\n</sql>"),
-                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id = ?1;\n</sql>"),
                 "VALUES (1);\n</sql>".to_string(),
                 format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
@@ -111,6 +110,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             }
             (
                 vec![
+                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                     format!(
                         "SELECT id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\" FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND \"view\" IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
                     ),
@@ -129,7 +129,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                 format!("UPDATE \"{tbl_a}\" SET \"{extra_kw}\" = X'ABCD' WHERE id = 1;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; SELECT id FROM {tbl_b};\n</sql>"),
-                format!("WITH c AS (SELECT id FROM {tbl_b}) DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
             ];
             if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!(
@@ -145,6 +144,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                     format!(
                         "INSERT INTO \"{tbl_a}\" (id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\") VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
                     ),
+                    format!("WITH c AS (SELECT id FROM {tbl_b}) DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                     format!("DELETE FROM {tbl_b} WHERE id = 2 AND FALSE = FALSE;\n</sql>"),
                 ],
                 inv,
@@ -215,21 +215,29 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
     else {
         panic!("expected wide Read LarkGrammar");
     };
+    let folded_sql = "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;";
+    let absent_sql = "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_3;";
+    validate_completed_sql_against_schemas_for_dialect(SqlDialectKind::Sqlite, folded_sql, &wide_schemas)
+        .unwrap();
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        SqlDialectKind::Sqlite, absent_sql, &wide_schemas,
+    ).is_err());
     verify_lark_suite(
         "wide_50x15_read",
         wide_read_lark,
         vec![
+            format!("{folded_sql}\n</sql>"),
+            "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
             "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
             "SELECT domain_table_49.record_id FROM domain_table_49;\n</sql>".into(),
         ],
         vec![
-            "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             "SELECT order FROM domain_table_49;\n</sql>".into(),
             "SELECT `order` FROM domain_table_49;\n</sql>".into(),
             "SELECT a.missing_col FROM domain_table_49 a;\n</sql>".into(),
             "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
-            "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;\n</sql>".into(),
+            format!("{absent_sql}\n</sql>"),
         ],
     );
     verified_suites += 1;

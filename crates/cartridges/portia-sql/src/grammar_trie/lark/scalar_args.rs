@@ -12,7 +12,11 @@ pub(super) fn emit_scalar_args(
     allow_dialect_calls: bool,
 ) {
     let strict = typing.strict_pg_operands;
-    let text = typing.text_col_ref_rhs.is_some();
+    let text_leaf = if typing.text_col_ref_rhs.is_some() {
+        format!("STRING_LITERAL | {scope}text_col_ref")
+    } else {
+        "STRING_LITERAL".to_owned()
+    };
     for depth in 0..=1 {
         let arg = format!("{scope}arg{depth}_");
         let mut measures = vec![if strict {
@@ -27,7 +31,7 @@ pub(super) fn emit_scalar_args(
         if allow_aggregate {
             let scalar = format!("{scope}sc_arg{depth}_");
             let operand = if strict { "num" } else { "value" };
-            measures.push(format!("COUNT_OPEN ( \"*\" | K_DISTINCT? {scalar}value ) \")\" | AGG_OPEN K_DISTINCT? {scalar}{operand} \")\""));
+            measures.push(format!("count_open ( \"*\" | K_DISTINCT? {scalar}value ) \")\" | agg_open K_DISTINCT? {scalar}{operand} \")\""));
         }
         let mut dates = String::from("pg_temporal_literal");
         if typing.non_num_col_ref_rhs.is_some() {
@@ -41,19 +45,18 @@ pub(super) fn emit_scalar_args(
                 "type_name"
             };
             let generic = if strict { "num" } else { "value" };
-            let _ = writeln!(out, "{arg}num_call: NUM_FUNC1_OPEN {inner}num \")\" | ROUND_OPEN {inner}num ( \",\" {inner}num )? \")\" | CAST_OPEN {inner}value K_AS {cast} \")\" | COALESCE_OPEN {inner}{generic} ( \",\" {inner}{generic} )+ \")\" | NULLIF_OPEN {inner}{generic} \",\" {inner}{generic} \")\"");
+            let _ = writeln!(out, "{arg}num_call: NUM_FUNC1_OPEN {inner}num \")\" | ROUND_OPEN {inner}num ( \",\" {inner}num )? \")\" | CAST_OPEN {inner}value K_AS {cast} \")\" | coalesce_open {inner}{generic} ( \",\" {inner}{generic} )+ \")\" | NULLIF_OPEN {inner}{generic} \",\" {inner}{generic} \")\"");
             measures.push(format!("{arg}num_call"));
-            if text {
-                let _ = writeln!(out, "{arg}text_call: STR_FUNC1_OPEN {scope}text_col_ref \")\" | SUBSTR_OPEN {scope}text_col_ref \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {scope}text_col_ref \",\" ( STRING_LITERAL | {scope}text_col_ref ) \",\" ( STRING_LITERAL | {scope}text_col_ref ) \")\"");
-                measures.push(format!(
-                    "{arg}text_call | LENGTH_OPEN {scope}text_col_ref \")\""
-                ));
-                let _ = writeln!(out, "{arg}text: {scope}text_col_ref | {arg}text_call");
+            let _ = writeln!(out, "{arg}text_leaf: {text_leaf}\n{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | SUBSTR_OPEN {arg}text_leaf \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {arg}text_leaf \",\" {arg}text_leaf \",\" {arg}text_leaf \")\"");
+            measures.push(format!("{arg}text_call | LENGTH_OPEN {arg}text_leaf \")\""));
+            let _ = writeln!(out, "{arg}text: {arg}text_leaf | {arg}text_call | CAST_OPEN {inner}value K_AS text_cast_type \")\" | coalesce_open {arg}text_leaf ( \",\" {arg}text_leaf )+ \")\"");
+            if typing.sqlite_functions {
+                measures.push(format!("sqlite_binary_open {inner}value \",\" {inner}value \")\" | sqlite_iif_open {inner}value \",\" {inner}value \",\" {inner}value \")\""));
             }
             if allow_dialect_calls {
                 let date_input = if strict { "date" } else { "value" };
-                let _ = write!(dates, " | temporal_prefix {inner}{date_input} \")\"");
-                measures.push(format!("temporal_prefix {inner}{date_input} \")\" | json_open {inner}{generic} \",\" json_key \")\""));
+                let _ = write!(dates, " | temporal_prefix {inner}{date_input} temporal_end");
+                measures.push(format!("temporal_prefix {inner}{date_input} temporal_end | json_open {inner}{generic} \",\" json_key \")\""));
             }
             dates.push_str(&format!(
                 " | CAST_OPEN {inner}value K_AS PG_TEMPORAL_CAST \")\""
@@ -71,18 +74,18 @@ pub(super) fn emit_scalar_args(
         if typing.bool_col_ref_rhs.is_some() {
             values.push(format!("{scope}bool_col_ref"));
             let calls = if depth == 1 {
-                format!(" | CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {scope}arg0_bool ( \",\" {scope}arg0_bool )+ \")\"")
+                format!(" | CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {scope}arg0_bool ( \",\" {scope}arg0_bool )+ \")\"")
             } else {
                 String::new()
             };
             let _ = writeln!(out, "{arg}bool: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {scope}bool_col_ref ( ( \"=\" | \"!=\" | \"<>\" ) {arg}bool | IS_PRED )? | \"(\" {arg}bool \")\"{calls} )");
         }
         if strict && depth == 1 {
-            values.push(format!("CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {scope}arg0_value ( \",\" {scope}arg0_value )+ \")\" | NULLIF_OPEN {scope}arg0_value \",\" {scope}arg0_value \")\""));
+            values.push(format!("CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {scope}arg0_value ( \",\" {scope}arg0_value )+ \")\" | NULLIF_OPEN {scope}arg0_value \",\" {scope}arg0_value \")\""));
         }
         let nonliteral = values[1..].join(" | ");
         let _ = writeln!(out, "{arg}value: {arg}and ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP \"(\" ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
         if scope == "sc_" {
             let _ = writeln!(out, "{arg}projection: K_NOT? ( \"-\" | \"+\" )? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
             super::select_scoping::emit_window(
@@ -104,7 +107,7 @@ pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, s
         let arg = format!("{scope}d{depth}_agg_");
         let operand = format!("{scalar}arg{depth}_");
         let measure = if strict { "num" } else { "value" };
-        let mut core = format!("COUNT_OPEN ( \"*\" | K_DISTINCT? {operand}value ) \")\" | AGG_OPEN K_DISTINCT? {operand}{measure} \")\"");
+        let mut core = format!("count_open ( \"*\" | K_DISTINCT? {operand}value ) \")\" | agg_open K_DISTINCT? {operand}{measure} \")\"");
         if depth == 1 {
             let inner = format!("{scope}d0_agg_");
             let cast = if strict {
@@ -112,7 +115,7 @@ pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, s
             } else {
                 "type_name"
             };
-            let _ = write!(core, " | NUM_FUNC1_OPEN {inner}measure \")\" | ROUND_OPEN {inner}measure ( \",\" {scalar}arg0_num )? \")\" | CAST_OPEN {inner}inner K_AS {cast} \")\" | NULLIF_OPEN {inner}inner \",\" {inner}arg \")\" | COALESCE_OPEN {inner}inner ( \",\" {inner}arg )+ \")\"");
+            let _ = write!(core, " | NUM_FUNC1_OPEN {inner}measure \")\" | ROUND_OPEN {inner}measure ( \",\" {scalar}arg0_num )? \")\" | CAST_OPEN {inner}inner K_AS {cast} \")\" | NULLIF_OPEN {inner}inner \",\" {inner}arg \")\" | coalesce_open {inner}inner ( \",\" {inner}arg )+ \")\"");
         }
         let _ = writeln!(out, "{arg}core: {core} | \"(\" {arg}measure \")\" | K_CASE WHEN_HEAD {arg}predicate K_THEN {arg}number ( K_WHEN {arg}predicate K_THEN {arg}number )* ( K_ELSE {arg}number )? K_END");
         let _ = writeln!(out, "{arg}predicate: {arg}and ( K_OR {arg}and ){{0,2}}\n{arg}and: {arg}cmp ( K_AND {arg}cmp ){{0,3}}\n{arg}cmp: K_NOT? {arg}arg ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");

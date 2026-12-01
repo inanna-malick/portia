@@ -1,7 +1,9 @@
 //! Evidence relations observed by the operator. A single query can reveal several facts.
 //! A fixed projection must work on the recorded database and every independent mutant.
 mod filtered;
+mod grouped;
 mod join;
+pub(in crate::procedural_sql::oracle::grading) use join::key_substitutions;
 mod keyed;
 mod population;
 mod projection;
@@ -322,11 +324,23 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     if observed_query(db, turn, reads, &reference, None)? {
         return Ok(true);
     }
+    for (index, &(sql, page)) in reads.iter().enumerate().skip(1) {
+        if page.rows_truncated { continue; }
+        for lifted in key_substitutions(db, &reads[..index], sql)? {
+            if observed_query(db, turn, &[(lifted.as_str(), page)], &reference, None)? { return Ok(true); }
+        }
+    }
     let Some(syntax) = parse(&reference) else {
         return Ok(false);
     };
+    if let Some(broader) = projection::before_displayed_filter(&syntax) {
+        if observed_query(db, turn, reads, &broader.to_string(), None)? {
+            return Ok(true);
+        }
+    }
     let Some([total, count, population]) = mean_components(&syntax) else {
-        return Ok(empty_from_count(db, turn, reads, &syntax)?
+        return Ok(grouped::observed(db, turn, reads, &syntax)?
+            || empty_from_count(db, turn, reads, &syntax)?
             || join::observed(db, turn, reads, &syntax)?);
     };
     let totals = aggregate_receipts(reads, &["SUM", "TOTAL"]);
@@ -374,6 +388,7 @@ fn observed_query(
     let Some(required) = bind(reference) else {
         return Ok(false);
     };
+    let disclosed = filtered::disclosed_null_columns(db, turn, reads, &required)?;
     let width = select(&syntax).map_or(0, |s| s.projection.len());
     let mut requirements = Vec::new();
     for index in 0..width {
@@ -410,6 +425,7 @@ fn observed_query(
                         (c.is_none() && bound.referenced_tables.contains(t))
                             || bound.column_refs.contains(&(t.clone(), c.clone()))
                             || bound.column_refs.contains(&(t.clone(), None))
+                            || c.as_ref().is_some_and(|name| disclosed.contains(&(t.as_str().to_ascii_lowercase(), name.to_ascii_lowercase())))
                     })
             })
             .collect();

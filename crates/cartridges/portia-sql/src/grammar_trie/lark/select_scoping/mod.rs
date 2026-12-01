@@ -24,7 +24,9 @@ use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
 pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
-pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family, emit_window};
+pub(super) use expr_family::{
+    emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window,
+};
 
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
@@ -37,6 +39,7 @@ const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ScopedColumnTyping {
     pub strict_pg_operands: bool,
+    pub sqlite_functions: bool,
     pub num_col_ref_rhs: Option<String>,
     pub non_num_col_ref_rhs: Option<String>,
     pub text_col_ref_rhs: Option<String>,
@@ -61,6 +64,7 @@ impl ScopedColumnTyping {
         }
         Self {
             strict_pg_operands: self.strict_pg_operands,
+            sqlite_functions: self.sqlite_functions,
             num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
             non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
             text_col_ref_rhs: append_rhs(self.text_col_ref_rhs.as_deref(), extra_text),
@@ -97,9 +101,9 @@ pub(super) enum AllSchemasUsing {
 
 pub(super) fn format_using_clause(terms: &[String]) -> String {
     match terms {
-        [only] => format!("K_USING \"(\" {only} \")\""),
+        [only] => format!("K_USING {only} \")\""),
         [t0, t1, ..] => {
-            format!("K_USING \"(\" ( {t0} \",\" {t1} | {t1} \",\" {t0} ) \")\"")
+            format!("K_USING ( {t0} \",\" {t1} | {t1} \",\" {t0} ) \")\"")
         }
         [] => unreachable!("non-empty USING terms"),
     }
@@ -117,7 +121,7 @@ fn discover_all_schemas_using_clause(
         && dedup_schemas.len() >= 2
     {
         return Some(AllSchemasUsing::EmptySchemaFallback(
-            "K_USING \"(\" column_name \")\"".to_string(),
+            "K_USING column_name \")\"".to_string(),
         ));
     }
     if any_self_fk || rel_specs.len() < 2 || rel_specs.iter().any(|r| r.untyped_any) {
@@ -411,6 +415,8 @@ pub(super) fn emit_select_scoping_rules(
             typed_shared,
         );
     }
+    let allow_correlation =
+        analytical && has_catalog_columns && epoch_scope.required_unread_tables.is_none();
     mealy_heads::emit_subquery(
         out,
         "",
@@ -423,6 +429,7 @@ pub(super) fn emit_select_scoping_rules(
             "agg_having_expr",
         ],
         ["sc_ordering_term", "agg_ordering_term", "ordering_term"],
+        allow_correlation,
     );
     for depth in 0..=1 {
         let prefix = format!("d{depth}_");
@@ -450,18 +457,29 @@ pub(super) fn emit_select_scoping_rules(
                 &format!("{prefix}agg_order"),
                 &format!("{prefix}any_order"),
             ],
+            false,
         );
     }
 
     if !emit_full_select_scoping || rel_specs.is_empty() {
         if emit_full_select_scoping {
             mealy_heads::emit_fallback_select_rules(out);
+        } else if analytical {
+            mealy_heads::emit_fallback_select_rules(out);
+            analytical::emit_analytical_select(
+                out,
+                &rel_specs,
+                dedup_schemas,
+                dialect,
+                has_catalog_columns,
+                false,
+            );
         }
         return qual_rules;
     }
 
     let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns, rel_specs.len() >= 2);
         " | analytical_select"
     } else {
         ""

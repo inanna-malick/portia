@@ -128,6 +128,128 @@ fn fermentation_schema() -> Vec<TableSchema> {
 }
 
 #[test]
+fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
+    use crate::grammar_trie::compile_epistemic_span_grammar;
+    use lark_bpe_proptest::TraceVerdict;
+
+    let Some((_, tokenizer)) = cached_qwen35_tokenizer() else {
+        return;
+    };
+    let schemas = [
+        TableSchema::new(
+            "records",
+            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT"), col_nn("Total", "REAL")],
+        ),
+        TableSchema::new("links", vec![col_pk("id", "INTEGER")]),
+    ];
+    let names = vec!["records".to_owned(), "links".to_owned()];
+    let cart = super::cart_probed(&names, &schemas);
+    let space = tokenizer.tokenize_str(" ");
+    assert_eq!(space, [220]);
+    for (mode, prefixes, completions) in [
+        (
+            Mode::Read,
+            vec![
+                ("", 4),
+                ("SELECT id FROM records WHERE id IN", 1),
+                ("SELECT TOTAL", 12),
+                ("SELECT COUNT", 12),
+                ("SELECT CAST", 12),
+                ("SELECT records.id FROM records JOIN links USING", 1),
+                ("SELECT id FROM", 12),
+                ("SELECT id FROM records WHERE (", 12),
+                ("SELECT id,", 12),
+            ],
+            vec![
+                "SELECT id FROM records WHERE id IN (1);",
+                "SELECT Total FROM records;",
+                "SELECT TOTAL(Total),COUNT(*) FROM records;",
+                "SELECT TOTAL (Total),COUNT (*) FROM records;",
+                "SELECT CAST (Total AS REAL) FROM records;",
+                "SELECT records.id FROM records JOIN links USING (id);",
+                "SELECT id FROM records WHERE label = 'two        words';",
+            ],
+        ),
+        (
+            Mode::Write,
+            vec![("INSERT INTO links (id) VALUES", 1)],
+            vec!["INSERT INTO links (id) VALUES (1),(2);"],
+        ),
+    ] {
+        let grammar = compile_epistemic_span_grammar(&cart, mode).unwrap();
+        let verifier = GrammarVerifier::new(
+            tokenizer.clone(),
+            GrammarUnderTest::Lark(extract_lark(grammar)),
+        )
+        .unwrap();
+        for (prefix, max_spaces) in prefixes {
+            let mut tokens = tokenizer.tokenize_str(prefix);
+            let prefix_len = tokens.len();
+            tokens.extend(std::iter::repeat_n(space[0], max_spaces + 1));
+            let verdict = verifier.verify_token_sequence(&tokens).unwrap();
+            assert!(
+                matches!(verdict, TraceVerdict::MaskRejectedAtStep { step_index, token_id: 220, .. }
+                if (prefix_len..=prefix_len + max_spaces).contains(&step_index)),
+                "{prefix}: {verdict:?}"
+            );
+        }
+        if mode == Mode::Read {
+            for sql in ["SELECT TOTAL  (Total) FROM records;", "SELECT COUNT  (*) FROM records;"] {
+                let span = format!("{sql}\n</sql>");
+                assert!(!verifier.verify_string_greedy(&span).unwrap().is_accepted(), "{sql}");
+            }
+        }
+        for sql in completions {
+            let span = format!("{sql}\n</sql>");
+            assert!(
+                verifier
+                    .verify_str_with_item_ceiling(&span, 35_000)
+                    .unwrap()
+                    .is_accepted(),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_cte_output_columns_bind_and_continue_after_a_correlated_aggregate() {
+    let schemas = [
+        TableSchema::new(
+            "facts",
+            vec![col_nn("units", "INTEGER"), col_nn("class_id", "INTEGER")],
+        ),
+        TableSchema::new(
+            "classes",
+            vec![col_nn("class_id", "INTEGER"), col_nn("label", "TEXT")],
+        ),
+        TableSchema::new(
+            "tariffs",
+            vec![
+                col_nn("class_id", "INTEGER"),
+                col_nn("unit_price", "INTEGER"),
+                col_nn("day", "INTEGER"),
+            ],
+        ),
+    ];
+    let prefix = "WITH alternatives(tier,credit) AS (SELECT classes.label,SUM(facts.units*(SELECT tariffs.unit_price FROM tariffs WHERE tariffs.class_id=classes.class_id AND tariffs.day<=10 ORDER BY tariffs.day DESC LIMIT 1)) FROM facts JOIN classes ON classes.class_id IN (SELECT class_id FROM tariffs WHERE day<=facts.units) GROUP BY classes.class_id,classes.label ORDER BY classes.label)";
+    let grammar = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read);
+    let verifier = build_sql_verifier(grammar);
+    for tail in [
+        "SELECT tier,credit FROM alternatives ORDER BY credit;",
+        "SELECT MIN(credit),MAX(credit) FROM alternatives;",
+        "SELECT credit FROM alternatives WHERE tier='Express';",
+    ] {
+        let sql = format!("{prefix} {tail}");
+        assert!(
+            verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
+            "{sql}"
+        );
+        crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+    }
+}
+
+#[test]
 fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let schemas = [
@@ -148,12 +270,14 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
     ));
     for (sql, expected) in [
         ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", true),
+        ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction WHERE pid = p.id);", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
         ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
         ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
         ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", true),
         ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH parent(number) AS (SELECT id FROM junction) SELECT * FROM parent;", true),
         ("WITH PaReNt AS (SELECT id FROM junction) SELECT * FROM parent;", false),
         ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", true),
         ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", true),
@@ -169,14 +293,14 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("SELECT p.id FROM parent p JOIN junction j USING (typo);", false),
         ("SELECT p.id FROM parent p WHERE EXISTS (SELECT j.typo FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j WHERE j.typo = p.id);", false),
-        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", true),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT * FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT junction.* FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT id, pid FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.id, j.pid FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE (p.id) IN (SELECT (j.id), j.pid FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE p.id + 0 IN (SELECT (j.*) FROM junction j);", false),
-        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", true),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT * FROM junction j);", false),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap();
@@ -205,7 +329,7 @@ fn analytical_inner_columns_require_catalog_metadata() {
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
     if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
         eprintln!("Qwen headroom tokenizer: {}", path.display());
-        check_wide_projections(tokenizer, &[(16, 12, false), (20, 15, false), (16, 12, true)]);
+        check_wide_projections(tokenizer, &[(16, 12, false), (20, 15, false), (16, 12, true), (50, 15, true)]);
     } else {
         assert!(
             !std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER")
@@ -476,14 +600,14 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "INSERT INTO t (c1, c2) VALUES (1, 'ok');".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
             "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
+            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
             "INSERT INTO t2 VALUES (10, 'alpha');".into(),
             "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;".into(),
         ];
         let mut must_reject: Vec<String> = vec![
-            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
-            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t (c1, c2) VALUES (1);".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2);".into(),

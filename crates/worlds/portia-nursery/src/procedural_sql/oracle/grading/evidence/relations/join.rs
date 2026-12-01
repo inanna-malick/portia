@@ -58,6 +58,9 @@ pub(super) fn column<'a>(expr: &'a Expr, qualifier: &str) -> Option<&'a str> {
 // SELECT list omitted it. Use the agent's literal itself in the reconstruction.
 fn equalities(expr: &Expr, qualifier: &str, values: &mut BTreeMap<String, String>) {
     let Expr::BinaryOp { left, op, right } = expr else {
+        if let Expr::IsNull(operand) = expr {
+            if let Some(name) = column(operand, qualifier) { values.insert(name.to_ascii_lowercase(), "NULL".into()); }
+        }
         if let Expr::Nested(inner) = expr {
             equalities(inner, qualifier, values);
         }
@@ -108,27 +111,34 @@ impl<'a> Side<'a> {
     fn receipts(&self, db: &SqlxMultiDbBackend, reads: Reads<'_>) -> Result<Vec<TableFactor>> {
         let mut scoped = BTreeSet::new();
         for &(sql, page) in reads {
-            if page.rows_truncated || page.relation.rows.len() != 1 {
+            if page.rows_truncated {
                 continue;
             }
             let Some(q) = parse(sql) else { continue };
             let Some(s) = select(&q) else { continue };
             let [from] = s.from.as_slice() else { continue };
-            let Some((name, alias)) = base_table(&from.relation) else {
+            if q.with.is_some() || !row_projection(s) {
                 continue;
-            };
-            if !name.eq_ignore_ascii_case(self.name)
-                || q.with.is_some()
-                || !from.joins.is_empty()
-                || !row_projection(s)
-            {
+            }
+            // A key may reach this table through a public label lookup. Keep that
+            // query intact so a change of label or membership replays on each mutant.
+            let mut sources = std::iter::once(&from.relation)
+                .chain(from.joins.iter().map(|join| &join.relation))
+                .filter_map(base_table)
+                .filter(|(name, _)| name.eq_ignore_ascii_case(self.name));
+            let Some((_, alias)) = sources.next() else { continue };
+            if sources.next().is_some() {
                 continue;
             }
             let origins = portia_sql::projected_origins(db, sql, self.name)?;
             let labels = &page.relation.columns;
             let mut available = BTreeMap::new();
-            if let Some(predicate) = &s.selection {
-                equalities(predicate, &alias.name.value, &mut available);
+            // An unqualified predicate on a joined row may constrain another
+            // table. Only direct physical projections supply keys in that case.
+            if from.joins.is_empty() {
+                if let Some(predicate) = &s.selection {
+                    equalities(predicate, &alias.name.value, &mut available);
+                }
             }
             // SQLite's own origin metadata excludes invented columns and computed constants.
             for (origin, label) in origins.iter().zip(labels) {
@@ -180,6 +190,155 @@ impl<'a> Side<'a> {
                 })
             })
             .collect())
+    }
+}
+
+/// Lift a literal child FK to the singleton PK previously read by the agent. SQLite
+/// authenticates both column origins. Replaying this expression follows a rekeyed
+/// parent through the same lookup on every counterfactual.
+pub(in crate::procedural_sql::oracle::grading) fn key_substitutions(
+    db: &SqlxMultiDbBackend,
+    prior: Reads<'_>,
+    sql: &str,
+) -> Result<Vec<String>> {
+    let Some(q) = parse(sql) else {
+        return Ok(Vec::new());
+    };
+    let Some(s) = select(&q) else {
+        return Ok(Vec::new());
+    };
+    let Some(predicate) = s.selection.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let schemas = db.discover_schemas_metadata()?;
+    let mut candidates = BTreeSet::new();
+    for source in s
+        .from
+        .iter()
+        .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
+    {
+        let Some((table, alias)) = base_table(source) else {
+            continue;
+        };
+        let Some(schema) = schemas
+            .iter()
+            .find(|s| s.table_name.eq_ignore_ascii_case(table))
+        else {
+            continue;
+        };
+        let mut literals = BTreeMap::new();
+        equalities(predicate, &alias.name.value, &mut literals);
+        for edge in &schema.foreign_keys {
+            let Some(literal) = literals.get(&edge.child_fk_column.to_ascii_lowercase()) else {
+                continue;
+            };
+            for &(lookup, page) in prior {
+                let [row] = page.relation.rows.as_slice() else {
+                    continue;
+                };
+                if page.rows_truncated {
+                    continue;
+                }
+                let Some(lookup_query) = parse(lookup) else {
+                    continue;
+                };
+                let Some(parent) = select(&lookup_query) else {
+                    continue;
+                };
+                let [from] = parent.from.as_slice() else {
+                    continue;
+                };
+                if !from.joins.is_empty()
+                    || !base_table(&from.relation)
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(&edge.parent_table))
+                    || !row_projection(parent)
+                {
+                    continue;
+                }
+                let origins = portia_sql::projected_origins(db, lookup, &edge.parent_table)?;
+                for (ordinal, (origin, cell)) in origins.iter().zip(row).enumerate() {
+                    if !origin
+                        .as_ref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&edge.parent_pk_column))
+                    {
+                        continue;
+                    }
+                    let value = match cell {
+                        portia_sql::SqlScalar::Int(i) => i.to_string(),
+                        portia_sql::SqlScalar::Text(s) => crate::procedural_sql::schema::sql_str(s),
+                        _ => continue,
+                    };
+                    if &value != literal {
+                        continue;
+                    }
+                    if !query_sqlite_relation(db, lookup)
+                        .is_ok_and(|now| physically_equal(&now, &page.relation, true))
+                    {
+                        continue;
+                    }
+                    let cells = (0..row.len())
+                        .map(|i| format!("key_cell_{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let key = format!("WITH key_receipt({cells}) AS ({lookup_query}) SELECT MAX(key_cell_{ordinal}) FROM key_receipt HAVING COUNT(*)=1");
+                    let Some(key) = parse(&key) else { continue };
+                    let mut rebound = q.clone();
+                    let SetExpr::Select(s) = rebound.body.as_mut() else {
+                        continue;
+                    };
+                    if let Some(where_) = &mut s.selection {
+                        if substitute_equality(
+                            where_,
+                            &alias.name.value,
+                            &edge.child_fk_column,
+                            literal,
+                            &key,
+                        ) == 1
+                        {
+                            candidates.insert(rebound.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(candidates.into_iter().collect())
+}
+
+fn substitute_equality(
+    expr: &mut Expr,
+    alias: &str,
+    field: &str,
+    literal: &str,
+    key: &Query,
+) -> usize {
+    match expr {
+        Expr::Nested(inner) => substitute_equality(inner, alias, field, literal, key),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            substitute_equality(left, alias, field, literal, key)
+                + substitute_equality(right, alias, field, literal, key)
+        }
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let is_key = |e| column(e, alias).is_some_and(|name| name.eq_ignore_ascii_case(field));
+            if is_key(left) && right.to_string() == literal {
+                **right = Expr::Subquery(Box::new(key.clone()));
+                1
+            } else if is_key(right) && left.to_string() == literal {
+                **left = Expr::Subquery(Box::new(key.clone()));
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -248,18 +407,15 @@ pub(super) fn observed(
             s.from[0].relation = l.clone();
             s.from[0].joins[0].relation = r.clone();
             let sql = rebuilt.to_string();
-            // Both inputs are authenticated single rows. The rebuilt inner join contains
-            // only their disclosed values and has at most one row.
+            // Join only the complete, authenticated relations seen in the trace.
             if let Ok(relation) = query_sqlite_relation(db, &sql) {
-                if relation.rows.len() == 1 {
-                    joined.push((
+                joined.push((
                         sql,
                         WireVisiblePage {
                             relation,
                             rows_truncated: false,
                         },
                     ));
-                }
             }
         }
     }
@@ -283,6 +439,76 @@ mod tests {
     use crate::procedural_sql::{
         ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
     };
+
+    #[test]
+    fn label_scoped_pages_prove_joined_and_filtered_facts_only_for_visible_columns() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup("CREATE TABLE bays(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE receipts(id INTEGER PRIMARY KEY, bay INTEGER REFERENCES bays(id));
+            CREATE TABLE moves(id INTEGER PRIMARY KEY, bay INTEGER REFERENCES bays(id), receipt INTEGER);
+            INSERT INTO bays VALUES(1,'Oak'),(2,'Ash');
+            INSERT INTO receipts VALUES(11,1),(12,1),(21,2);
+            INSERT INTO moves VALUES(100,1,12),(200,2,21);").unwrap();
+        let mut turn = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Resolution,
+            ResolutionLocus::DbSettled);
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::MissingLineage,
+            sql: "UPDATE moves SET receipt=11 WHERE id=100; INSERT INTO receipts VALUES(13,1);".into(),
+        });
+        let page = |sql| WireVisiblePage {
+            relation: query_sqlite_relation(&db, sql).unwrap(), rows_truncated: false,
+        };
+        let receipts = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak'";
+        let movements = "SELECT m.receipt,m.bay FROM moves m JOIN bays b ON m.bay=b.id WHERE b.name='Oak'";
+        let fact = "SELECT r.id,m.receipt FROM receipts r JOIN moves m ON r.bay=m.bay WHERE r.bay=1";
+        let prove = |reads: Reads<'_>, wanted| observed_relation(&db, &turn, reads, wanted).unwrap();
+        assert!(prove(&[(receipts, &page(receipts)), (movements, &page(movements))], fact));
+        let missing = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak' AND r.id=11";
+        assert!(!prove(&[(missing, &page(missing)), (movements, &page(movements))], fact));
+        let clipped = WireVisiblePage { rows_truncated: true, ..page(receipts) };
+        assert!(!prove(&[(receipts, &clipped), (movements, &page(movements))], fact));
+        let subset = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak' AND r.id=12";
+        assert!(prove(&[(receipts, &page(receipts))], subset));
+        let hidden = "SELECT r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak'";
+        assert!(!prove(&[(hidden, &page(hidden))], subset));
+    }
+
+    #[test]
+    fn parent_key_substitution_keeps_the_disclosed_identity_after_rekeying() {
+        let db = SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteMemory).unwrap();
+        db.execute_raw_setup("CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE endpoints(pk INTEGER PRIMARY KEY, team INTEGER REFERENCES teams(id) ON UPDATE CASCADE, active INTEGER);
+                INSERT INTO teams VALUES(1,'Blue'),(2,'Gold');
+                INSERT INTO endpoints VALUES(10,1,1),(11,1,0),(12,2,1);").unwrap();
+        let mut turn = CausalTurn::new(
+            ArcTemplate::GovernedRemediation,
+            StoryBeat::Complication,
+            ResolutionLocus::DbSettled,
+        );
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::MissingLineage,
+            sql: "UPDATE teams SET id=8 WHERE name='Blue'".into(),
+        });
+        let lookup = "SELECT id AS team_key FROM teams WHERE name='Blue'";
+        let child = "SELECT pk,active FROM endpoints WHERE team=1 ORDER BY pk";
+        let reference = "SELECT pk,active FROM endpoints JOIN teams ON teams.id=endpoints.team WHERE teams.name='Blue' ORDER BY pk";
+        let page = |sql| WireVisiblePage {
+            relation: query_sqlite_relation(&db, sql).unwrap(),
+            rows_truncated: false,
+        };
+        let lookup_page = page(lookup);
+        let child_page = page(child);
+        let observed = |reads: Reads<'_>| observed_relation(&db, &turn, reads, reference).unwrap();
+        assert!(observed(&[(lookup, &lookup_page), (child, &child_page)]));
+        assert!(!observed(&[(child, &child_page)]));
+        let wrong = "SELECT id FROM teams WHERE name='Gold'";
+        assert!(!observed(&[(wrong, &page(wrong)), (child, &child_page)]));
+        let hidden = WireVisiblePage {
+            rows_truncated: true,
+            ..lookup_page
+        };
+        assert!(!observed(&[(lookup, &hidden), (child, &child_page)]));
+    }
 
     #[test]
     fn separate_period_lookup_proves_only_the_disclosed_route_and_month() {

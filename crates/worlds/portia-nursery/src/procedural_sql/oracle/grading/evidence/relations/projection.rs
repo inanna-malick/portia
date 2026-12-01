@@ -24,6 +24,50 @@ pub(super) fn expression(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
+/// If a complete public relation exposes a predicate's operands, its reader
+/// can select the matching rows. Keep all filters on undisclosed fields. LIMIT
+/// and aggregation do not commute with that selection.
+pub(super) fn before_displayed_filter(q: &Query) -> Option<Query> {
+    use sqlparser::ast::{BinaryOperator, Value};
+    let s = select(q)?;
+    if q.limit.is_some() || q.offset.is_some() || q.fetch.is_some()
+        || s.distinct.is_some() || !super::join::row_projection(s)
+    {
+        return None;
+    }
+    let shown = |e: &Expr| s.projection.iter().any(|item| expression(item) == Some(e));
+    let literal = |e: &Expr| matches!(e,
+        Expr::Value(Value::Number(_, _) | Value::SingleQuotedString(_)));
+    let mut terms = Vec::new();
+    fn conjuncts<'a>(expr: &'a Expr, terms: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Nested(inner) => conjuncts(inner, terms),
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                conjuncts(left, terms);
+                conjuncts(right, terms);
+            }
+            _ => terms.push(expr),
+        }
+    }
+    conjuncts(s.selection.as_ref()?, &mut terms);
+    let count = terms.len();
+    terms.retain(|term| !match term {
+        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } =>
+            (shown(left) && literal(right)) || (shown(right) && literal(left)),
+        Expr::IsNull(e) | Expr::IsNotNull(e) => shown(e),
+        _ => false,
+    });
+    if terms.len() == count { return None; }
+    let mut broader = q.clone();
+    let SetExpr::Select(select) = broader.body.as_mut() else { return None; };
+    select.selection = terms.into_iter().cloned().reduce(|left, right| Expr::BinaryOp {
+        left: Box::new(Expr::Nested(Box::new(left))),
+        op: BinaryOperator::And,
+        right: Box::new(Expr::Nested(Box::new(right))),
+    });
+    Some(broader)
+}
+
 // On a single physical table SQLite labels every wildcard field by its real column.
 // The ledger already authenticated those labels and the complete visible page.
 pub(super) fn expand_wildcard(q: &mut Query, columns: &[String]) {

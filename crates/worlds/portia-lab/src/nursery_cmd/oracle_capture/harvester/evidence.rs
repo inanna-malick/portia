@@ -9,12 +9,11 @@ use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
-use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
+use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,7 +137,18 @@ impl CaptureTrajectory {
             episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
             trajectory_id: identity(&physical)?,
-            entry_prompt_sha256: format!("{:x}", Sha256::digest(portia_runtime::format_user_prompt_envelope(&node.user_prompt))),
+            entry_prompt_sha256: format!(
+                "{:x}",
+                Sha256::digest(
+                    portia_runtime::format_task_user_prompt_envelope(
+                        &node.user_prompt,
+                        node.parent_node_id()
+                            .filter(|&id| tree.nodes[id].session.access_mode
+                                != node.session.access_mode)
+                            .map(|_| node.session.access_mode)
+                    )
+                )
+            ),
             entry_prompt_turn,
             node_id: node.node_id(),
             entry,
@@ -198,6 +208,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     reference_step: usize,
     rule: EpistemicRuleTag,
     warranted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
     model_mode: Option<Mode>,
@@ -255,6 +267,7 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub bindings: Option<&'a BoundSource>,
     pub reference_step: usize,
     pub warranted: bool,
+    pub r6_resolution: Option<ResolutionLocus>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -275,7 +288,7 @@ impl DecisionEvidence {
         result_selector: Option<ResultSelector>,
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
-        let TeacherDecision { trajectory, reference_step: step, warranted, observations, bindings } = source;
+        let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, bindings } = source;
         let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted, trajectory, step)).transpose()?;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
@@ -297,7 +310,7 @@ impl DecisionEvidence {
             variant: trajectory.variant,
             reference_step: step,
             rule,
-            warranted,
+            warranted, r6_resolution,
             model_agrees,
             raw_top_token_ids: top,
             observed_choice, model_mode, expected_mode: rule.expected_mode(),
@@ -458,7 +471,7 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
 
 pub(in crate::nursery_cmd) fn verify_pairs(
     candidates: &BTreeMap<String, Vec<ObservationArm>>,
-    tokenizer_path: &Path,
+    tokenizer: &TokenizerHarness,
 ) -> anyhow::Result<VerifiedPairs> {
     let mut pairs = VerifiedPairs {
         family_coverage: ObservationForkFamily::ALL.into_iter().map(|kind| (kind, Default::default())).collect(),
@@ -467,7 +480,6 @@ pub(in crate::nursery_cmd) fn verify_pairs(
     if candidates.is_empty() {
         return Ok(pairs);
     }
-    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(tokenizer_path)?;
     for (family, candidates) in candidates {
         let mut arms: Vec<_> = candidates.iter().collect();
         arms.sort_by(|left, right| left.trajectory_id.cmp(&right.trajectory_id));
@@ -495,13 +507,13 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 {
                     Err(isobar_bridge::ForkRejection::NonSingleAxis)
                 } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
-                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
+                    tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
                     Err(isobar_bridge::ForkRejection::InvalidWarrantedSqlPayload)
-                } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, &tokenizer) {
+                } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, tokenizer) {
                     Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
                 } else {
                     isobar_bridge::verify_observation_fork(
-                        &tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
+                        tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
                         [left.warrant, right.warrant],
                     )
                 };
@@ -564,11 +576,24 @@ mod router_ranking_tests {
             router_row: 0, language: "en".to_owned(), tape: None, capture_row_count: 1, positive_router_row: Some(0),
             world_id: partition.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
-            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true,
+            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
             model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         };
+        let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;
+        let r6 = |seed, locus| {
+            let mut decision = supervised(ask, seed);
+            decision.r6_resolution = Some(locus);
+            decision
+        };
+        let evidence = [r6(a, ResolutionLocus::OffDbLinkingWitness), r6(a, ResolutionLocus::OffDbLinkingWitness),
+                        r6(guard, ResolutionLocus::EvidenceStraddlesTarget)];
+        let ask_support = rule_support(&evidence, &units)?;
+        assert_eq!(ask_support[&ask].fit.r6_resolution_counts,
+            BTreeMap::from([(ResolutionLocus::OffDbLinkingWitness, 1)]));
+        assert_eq!(ask_support[&ask].guard.r6_resolution_counts,
+            BTreeMap::from([(ResolutionLocus::EvidenceStraddlesTarget, 1)]));
         // A spurious label on c cannot replace missing supervision on b.
         let decisions = [supervised(policy, a), supervised(policy, c), supervised(broad, c)];
         let support = rule_support(&decisions, &units)?;

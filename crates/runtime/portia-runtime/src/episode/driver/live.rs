@@ -20,7 +20,11 @@ where
             EpisodeStep::Prefill { req, cont } => {
                 let is_task_open = cont.turn_cont.is_none()
                     && cont.ledger.spans.is_empty()
-                    && matches!(cont.span_kind, EpisodeSpanKind::UserPromptSegment { .. });
+                    && matches!(
+                        cont.span_kind,
+                        EpisodeSpanKind::EnvironmentSocket { .. }
+                            | EpisodeSpanKind::UserPromptSegment { .. }
+                    );
                 let reply = execute_worker_prefill(
                     worker,
                     &req,
@@ -29,7 +33,15 @@ where
                     &cont.ledger.config.capture,
                 )?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::Prefill(reply.clone()));
+                    let effect = if cont.env_state.sql_session_socket().is_some() {
+                        RecordedEffectReply::SqlPrefill {
+                            demand: req.clone(),
+                            reply: reply.clone(),
+                        }
+                    } else {
+                        RecordedEffectReply::Prefill(reply.clone())
+                    };
+                    t.0.push(effect);
                 }
                 cur = cont.resume(reply)?;
             }
@@ -189,7 +201,11 @@ where
             EpisodeStep::Prefill { req, cont } => {
                 let is_task_open = cont.turn_cont.is_none()
                     && cont.ledger.spans.is_empty()
-                    && matches!(cont.span_kind, EpisodeSpanKind::UserPromptSegment { .. });
+                    && matches!(
+                        cont.span_kind,
+                        EpisodeSpanKind::EnvironmentSocket { .. }
+                            | EpisodeSpanKind::UserPromptSegment { .. }
+                    );
                 let reply = execute_worker_prefill(
                     worker,
                     &req,
@@ -198,7 +214,15 @@ where
                     &cont.ledger.config.capture,
                 )?;
                 if let Some(t) = tape.as_deref_mut() {
-                    t.0.push(RecordedEffectReply::Prefill(reply.clone()));
+                    let effect = if cont.env_state.sql_session_socket().is_some() {
+                        RecordedEffectReply::SqlPrefill {
+                            demand: req.clone(),
+                            reply: reply.clone(),
+                        }
+                    } else {
+                        RecordedEffectReply::Prefill(reply.clone())
+                    };
+                    t.0.push(effect);
                 }
                 cur = cont.resume(reply)?;
             }

@@ -100,6 +100,7 @@ impl ManagedSqlSession {
         self.ledger.next_turn_index = base_ui_turn_index + 1;
 
         let config = EpisodeConfig {
+            model_family: self.worker.provenance.protocol_family(),
             prior_kv_has_tool_obs: self.ledger.spans.iter().any(|span| {
                 matches!(
                     span.kind,

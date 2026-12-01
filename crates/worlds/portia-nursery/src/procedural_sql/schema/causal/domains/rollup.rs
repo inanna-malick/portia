@@ -94,14 +94,34 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
     let (a, b) = if w.seed & 1 == 0 { (a, b) } else { (b, a) };
     Rollup {
         report,
-        group: report.group_columns(),
-        source,
-        item: report.item_columns(),
-        attempt,
-        period: match w.partition {
+        group: w.physical_pack.select(report.group_columns(), [
+            ["callback_channels", "channel_id", "channel_title"],
+            ["notification_streams", "stream_no", "stream_caption"],
+            ["outbound_routes", "outbound_route_ref", "outbound_route_label"],
+        ]),
+        source: w.physical_pack.select(source, [
+            ["callback_producers", "producer_id", "producer_class"],
+            ["publishing_accounts", "publisher_no", "publisher_category"],
+            ["outbound_callers", "caller_ref", "caller_kind"],
+        ]),
+        item: w.physical_pack.select(report.item_columns(), [
+            ["callback_transmissions", "transmission_id", "arrival_time", "transit_duration_min", "disposition_code", "recalled_date", "test_exclusion"],
+            ["notification_dispatches", "dispatch_no", "completed_utc", "elapsed_min", "exception_state", "retracted_date", "omit_synthetic"],
+            ["outbound_calls", "call_ref", "arrival_utc", "latency_min", "call_disposition", "annulled_on", "omit_probe"],
+        ]),
+        attempt: w.physical_pack.select(attempt, [
+            ["transmission_receipts", "receipt_sequence", "receipt_state"],
+            ["notification_retries", "retry_no", "attempt_status"],
+            ["outbound_delivery_log", "delivery_try_ref", "outcome_code"],
+        ]),
+        period: w.physical_pack.select(match w.partition {
             WorldPartition::CalibrationTrain => ["lane_reporting_periods","lane_month","starts_at_utc","ends_at_utc","closed_day"],
             WorldPartition::HeldOutEval => ["route_statement_windows","statement_month_key","from_utc","until_utc","locked_on"],
-        },
+        }, [
+            ["channel_reporting_cycles", "cycle_month", "cycle_start_utc", "cycle_end_utc", "sealed_date"],
+            ["stream_accounting_periods", "accounting_month", "period_open_utc", "period_limit_utc", "finalized_day"],
+            ["outbound_reporting_windows", "report_month", "cutoff_start_utc", "cutoff_end_utc", "frozen_date"],
+        ]),
         slow: w.public_label(a, '-', |key| format!("{a} {}", super::place(w.partition, key))),
         peer: w.public_label(b, '-', |key| format!("{b} {}", super::place(w.partition, key.rotate_left(23)))),
         production,

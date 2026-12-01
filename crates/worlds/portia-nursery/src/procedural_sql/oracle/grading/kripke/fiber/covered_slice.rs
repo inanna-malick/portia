@@ -11,7 +11,7 @@ use anyhow::Result;
 use portia_sql::{SqlScalar, SqlxMultiDbBackend, TypedRelation};
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Query, SelectItem, SetExpr, Statement, TableFactor, Value,
+    Query, SelectItem, SetExpr, Statement, TableFactor, Value, VisitMut, VisitorMut,
 };
 use sqlparser::{dialect::SQLiteDialect, parser::Parser};
 use std::ops::ControlFlow;
@@ -109,6 +109,53 @@ fn event_clock(reference: &Query, table: &str, field: &str) -> Option<(String, S
     multiple.is_continue().then_some(clock).flatten()
 }
 
+/// Replace the reference EXISTS by a count over exactly the same event population.
+pub(super) fn count_reference(sql: &str) -> Option<String> {
+    let mut q = parsed(sql)?;
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return None;
+    };
+    let [item] = &mut s.projection[..] else {
+        return None;
+    };
+    let expr = match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+        _ => return None,
+    };
+    let Expr::Exists {
+        subquery,
+        negated: false,
+    } = expr
+    else {
+        return None;
+    };
+    let SetExpr::Select(events) = subquery.body.as_mut() else {
+        return None;
+    };
+    let count = parsed("SELECT COUNT(*)")?;
+    let SetExpr::Select(count) = *count.body else {
+        return None;
+    };
+    events.projection = count.projection;
+    *expr = Expr::Subquery(subquery.clone());
+    Some(q.to_string())
+}
+
+/// A predecessor cutoff is equivalent only on the integral event clock.
+fn frontier_operand(op: &BinaryOperator, right: &Expr, cutoff: i64) -> bool {
+    let Expr::Value(Value::Number(n, _)) = right else {
+        return false;
+    };
+    let Ok(n) = n.parse::<i64>() else {
+        return false;
+    };
+    match op {
+        BinaryOperator::Lt => n == cutoff,
+        BinaryOperator::LtEq => Some(n) == cutoff.checked_sub(1),
+        _ => false,
+    }
+}
+
 // Only a strict upper bound applied conjunctively to the real event clock is a
 // frontier operand. Another occurrence of the same integer keeps its literal meaning.
 fn replace_bound(expr: &mut Expr, clock: &Expr, cutoff: i64, subquery: &Query) -> usize {
@@ -122,13 +169,10 @@ fn replace_bound(expr: &mut Expr, clock: &Expr, cutoff: i64, subquery: &Query) -
             replace_bound(left, clock, cutoff, subquery)
                 + replace_bound(right, clock, cutoff, subquery)
         }
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Lt,
-            right,
-        } if left.as_ref() == clock
-            && matches!(right.as_ref(), Expr::Value(Value::Number(n, _)) if n.parse::<i64>() == Ok(cutoff)) =>
+        Expr::BinaryOp { left, op, right }
+            if left.as_ref() == clock && frontier_operand(op, right, cutoff) =>
         {
+            *op = BinaryOperator::Lt;
             **right = Expr::Subquery(Box::new(subquery.clone()));
             1
         }
@@ -144,47 +188,76 @@ fn bind_clock(
     cutoff: i64,
     operand: &Query,
 ) -> Option<String> {
-    let SetExpr::Select(s) = cursor.body.as_ref() else {
-        return None;
-    };
-    let selection = s.selection.as_ref()?;
-    let mut fields = Vec::new();
-    let _ = visit_expressions(selection, |part| {
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Lt,
-            right,
-        } = part
-        {
-            if matches!(right.as_ref(), Expr::Value(Value::Number(n, _)) if n.parse::<i64>() == Ok(cutoff))
-                && matches!(
-                    left.as_ref(),
-                    Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-                )
-                && !fields.contains(left)
-            {
-                fields.push(left.clone());
+    struct Bind<'a> {
+        db: &'a SqlxMultiDbBackend,
+        table: &'a str,
+        column: &'a str,
+        cutoff: i64,
+        operand: &'a Query,
+        replaced: usize,
+        with: &'a Option<sqlparser::ast::With>,
+    }
+    impl VisitorMut for Bind<'_> {
+        type Break = ();
+        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            let SetExpr::Select(s) = q.body.as_ref() else {
+                return ControlFlow::Continue(());
+            };
+            let Some(predicate) = s.selection.as_ref() else {
+                return ControlFlow::Continue(());
+            };
+            let mut fields = Vec::new();
+            let _ = visit_expressions(predicate, |part| {
+                if let Expr::BinaryOp { left, op, right } = part {
+                    if frontier_operand(op, right, self.cutoff)
+                        && matches!(
+                            left.as_ref(),
+                            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                        )
+                        && !fields.contains(left)
+                    {
+                        fields.push(left.clone());
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            for field in fields {
+                let mut projected = q.clone();
+                if projected.with.is_none() {
+                    projected.with.clone_from(self.with);
+                }
+                let SetExpr::Select(s) = projected.body.as_mut() else {
+                    continue;
+                };
+                s.projection = vec![SelectItem::UnnamedExpr(*field.clone())];
+                let origin =
+                    portia_sql::projected_origins(self.db, &projected.to_string(), self.table);
+                if matches!(origin.as_deref(), Ok([Some(c)]) if c.eq_ignore_ascii_case(self.column))
+                {
+                    let SetExpr::Select(s) = q.body.as_mut() else {
+                        continue;
+                    };
+                    if let Some(predicate) = &mut s.selection {
+                        self.replaced +=
+                            replace_bound(predicate, &field, self.cutoff, self.operand);
+                    }
+                }
             }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    let mut rebound = cursor.clone();
-    let SetExpr::Select(s) = rebound.body.as_mut() else {
-        return None;
-    };
-    let mut replaced = 0;
-    for field in fields {
-        let mut projection = cursor.clone();
-        let SetExpr::Select(projected) = projection.body.as_mut() else {
-            return None;
-        };
-        projected.projection = vec![SelectItem::UnnamedExpr(*field.clone())];
-        let origins = portia_sql::projected_origins(db, &projection.to_string(), table).ok()?;
-        if matches!(origins.as_slice(), [Some(c)] if c.eq_ignore_ascii_case(column)) {
-            replaced += replace_bound(s.selection.as_mut()?, &field, cutoff, operand);
+            ControlFlow::Continue(())
         }
     }
-    (replaced == 1).then(|| rebound.to_string())
+    let mut rebound = cursor.clone();
+    let mut bind = Bind {
+        db,
+        table,
+        column,
+        cutoff,
+        operand,
+        replaced: 0,
+        with: &cursor.with,
+    };
+    let _ = rebound.visit(&mut bind);
+    (bind.replaced == 1).then(|| rebound.to_string())
 }
 
 pub(super) fn rebound_sql(
@@ -301,6 +374,12 @@ mod tests {
             rebound_sql(&db, &turn, &ledger, declared, final_sql).unwrap()
         };
         let positive = rebind(read, cursor, reference, Some(1)).unwrap();
+        for nested in [
+            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.valid<=99 AND e.recorded<=100)",
+            "WITH found AS (SELECT * FROM events WHERE valid<100 AND recorded<=100) SELECT COUNT(*) FROM found",
+        ] {
+            assert!(rebind(read, nested, reference, Some(1)).is_some(), "{nested}");
+        }
         for wrong in [
             read.replace("shift=7", "shift=8"),
             read.replace("feed='carrier'", "feed='test'"),

@@ -40,3 +40,34 @@ pub(super) fn archived_tree(name: &str) -> portia_nursery::ScenarioBranchTree {
     tree.validate_topology().expect("valid archived scenario");
     tree
 }
+
+/// v5.2 commit summaries could select the empty form after an UPDATE read returned rows.
+/// Native lineage tests use the actual SQLite verification cursor and keep the archived prose.
+pub(super) fn archived_tree_with_current_write_results(name: &str) -> portia_nursery::ScenarioBranchTree {
+    let mut tree = archived_tree(name);
+    for node in &mut tree.nodes {
+        if !matches!(node.oracle, portia_nursery::procedural_sql::NodeOracleSpec::CommitWrite { .. }) {
+            continue;
+        }
+        let [.., read, result] = node.reference_steps.as_mut_slice() else {
+            continue;
+        };
+        if (read.mode, result.mode) != (Mode::Read, Mode::Result) {
+            continue;
+        }
+        let portia_sql::ResultWireCommit::ReturnEmpty { summary } =
+            portia_sql::ResultPayload::parse_wire_commit(&result.payload).unwrap()
+        else {
+            continue;
+        };
+        let db = tree.world.open_session_driver_with_policy(
+            portia_core::SessionWritePolicy::ReadOnly, node.transition.exiting.committed_dml_history(),
+        ).unwrap();
+        let verified = db.backend().query_readonly(&read.payload, Default::default(), None).unwrap();
+        assert!(verified.limit_hit.is_none());
+        if !verified.rows.is_empty() {
+            result.payload = format!("RETURN rows\nSummary: {summary}");
+        }
+    }
+    tree
+}

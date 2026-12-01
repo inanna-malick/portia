@@ -739,6 +739,14 @@ class ReqRuntimeMetadata(StrictBase):
         return {"op": "runtime_metadata"}
 
 
+class ReqEffectiveTokenizerChunk(StrictBase):
+    op: Literal["effective_tokenizer_chunk"]
+    offset: StrictInt = Field(ge=0)
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
 class ReqResetSession(StrictBase):
     op: Literal["reset_session"]
     kv_slot: StrictStr | None = None
@@ -1045,6 +1053,7 @@ class ReqGenerateDeflatedSiblings(StrictBase):
 
 class ReqGenerateRawTokens(StrictBase):
     op: Literal["generate_raw_tokens"]
+    phase: Literal["ThinkingBody"] | None = None
     kv_slot: StrictStr | None = None
     slot_id: StrictStr | None = None
     prompt_token_ids: list[StrictInt] = Field(default_factory=list)
@@ -1068,6 +1077,8 @@ class ReqGenerateRawTokens(StrictBase):
             "stop_token_ids": [int(t) for t in self.stop_token_ids],
             "bank": _parse_and_reemit_bank(self.bank),
         }
+        if self.phase is not None:
+            out["phase"] = self.phase
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.slot_id is not None:
@@ -1350,6 +1361,7 @@ WorkerRequestAdapter = TypeAdapter(
     Annotated[
         Union[
             ReqRuntimeMetadata,
+            ReqEffectiveTokenizerChunk,
             ReqResetSession,
             ReqBeginTask,
             ReqPrefill,
@@ -1454,6 +1466,7 @@ class RuntimeProvenanceModel(StrictBase):
     cartridge_mounted: StrictBool = False
     actual_model_loaded: StrictBool = False
     checkpoint_revision: StrictStr | None = None
+    effective_tokenizer_sha256: StrictStr | None = None
     resolved_model_path: StrictStr | None = None
     device: StrictStr | None = None
     dtype: StrictStr | None = None
@@ -1479,6 +1492,8 @@ class RuntimeProvenanceModel(StrictBase):
             "device": self.device,
             "dtype": self.dtype,
         }
+        if self.effective_tokenizer_sha256 is not None:
+            out["effective_tokenizer_sha256"] = blob_store.validate_sha256_hex(self.effective_tokenizer_sha256)
         if self.compatibility_key is not None:
             out["compatibility_key"] = self.compatibility_key.to_wire()
         if self.measured_hello is not None:
@@ -1757,6 +1772,15 @@ class ExoDeflatedSiblingsReplyModel(StrictBase):
         if self.baseline_k_div_cursors:
             out["baseline_k_div_cursors"] = [c.to_wire() for c in self.baseline_k_div_cursors]
         return out
+
+
+class RespEffectiveTokenizerChunk(StrictBase):
+    status: Literal["effective_tokenizer_chunk"]
+    total_bytes: StrictInt = Field(gt=0)
+    hex: StrictStr
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump()
 
 
 class RespRuntimeMetadata(StrictBase):
@@ -2302,6 +2326,7 @@ WorkerResponseAdapter = TypeAdapter(
     Annotated[
         Union[
             RespRuntimeMetadata,
+            RespEffectiveTokenizerChunk,
             RespPrefilled,
             RespSampledToken,
             RespConsumedToken,
@@ -3085,9 +3110,11 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 }),
             }
         });
-    let gen_raw = proptest::collection::vec(0u32..151_936, 1..=5).prop_map(|prompt_token_ids| {
+    let gen_raw = (proptest::collection::vec(0u32..151_936, 1..=5), prop::option::of(Just(RelayPhase::ThinkingBody)))
+        .prop_map(|(prompt_token_ids, phase)| {
         WorkerRequest::GenerateRawTokens {
             request: GenerateRawTokensRequest {
+                phase,
                 slot_id: None,
                 prompt_token_ids,
                 prefix_slot_id: None,
@@ -3270,6 +3297,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
 
     prop_oneof![
         Just(WorkerRequest::RuntimeMetadata),
+        (0usize..12_000_000).prop_map(|offset| WorkerRequest::EffectiveTokenizerChunk { offset }),
         Just(WorkerRequest::ResetSession),
         Just(WorkerRequest::ResetTaskState),
         prefill,
@@ -3383,6 +3411,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
         (
             any::<bool>(),
             prop::option::of("[0-9a-f]{40}"),
+            prop::option::of(arb_sha256_hex()),
             prop::option::of("[a-zA-Z0-9._/-]{4,24}"),
             prop::option::of(Just("cpu".to_string())),
             prop::option::of(Just("torch.bfloat16".to_string())),
@@ -3404,6 +3433,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                 (
                     actual_model_loaded,
                     checkpoint_revision,
+                    effective_tokenizer_sha256,
                     resolved_model_path,
                     device,
                     dtype,
@@ -3420,6 +3450,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
                 cartridge_mounted,
                 actual_model_loaded,
                 checkpoint_revision,
+                effective_tokenizer_sha256,
                 resolved_model_path,
                 device,
                 dtype,
@@ -3769,6 +3800,9 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
 
     prop_oneof![
         runtime_meta,
+        proptest::collection::vec(any::<u8>(), 1..120).prop_map(|bytes| WorkerResponse::EffectiveTokenizerChunk {
+            total_bytes: bytes.len(), hex: hex::encode(bytes),
+        }),
         prefilled,
         sampled,
         consumed,

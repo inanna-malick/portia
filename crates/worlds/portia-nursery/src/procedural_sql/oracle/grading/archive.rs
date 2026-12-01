@@ -539,7 +539,29 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
         }
         (actual, expected)
     } else { (actual, expected) };
-    actual == expected || actual.strip_prefix(expected).is_some_and(|tail| tail.starts_with('\n'))
+    // Both pages have already been parsed and compared to the shadow read. Old
+    // drivers rendered an uncapped header underline and pluralized a singleton.
+    // Authenticate the retained prefix, including the original truncation count.
+    let mut seen = actual.lines();
+    let mut canonical = expected.lines().enumerate().peekable();
+    while let Some((index, line)) = canonical.next() {
+        let Some(recorded) = seen.next() else { return false; };
+        if recorded == line {
+            continue;
+        }
+        // The psql parser already validated the separator and its field count on both
+        // pages. Its drawn width is presentation data and cannot attest to any cell.
+        if index == 1 && line.starts_with('-') && recorded.starts_with('-') {
+            continue;
+        }
+        if canonical.peek().is_none() && matches!((recorded, line),
+            ("(1 rows)", "(1 row)") | ("(showing 1 rows, truncated)", "(showing 1 row, truncated)"))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn disclose_catalog_names(entries: Vec<portia_sql::session::WitnessedCatalogEntry<'_>>, out: &mut BTreeSet<String>) {
@@ -711,6 +733,37 @@ mod tests {
         let page = SessionEpistemicLedger::decode_verified_turn_read(driver.backend(), &turn, &[]).unwrap().unwrap().page;
         assert_eq!(page.relation.rows, vec![vec![SqlScalar::Int(1)]]);
         assert!(page.rows_truncated);
+    }
+
+    #[test]
+    fn archived_repeat_read_authenticates_rows_and_counts_across_psql_renderers() {
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE events(n INTEGER); INSERT INTO events VALUES(7);"
+        ).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let label = "a_very_long_projected_column_name_from_the_historical_driver";
+        let sql = format!("SELECT n AS {label} FROM events;");
+        let read = |driver: &mut portia_sql::LiveSqlSessionDriver| {
+            let observation = driver.execute_turn(Mode::Read, &sql, |_| unreachable!());
+            format_observation_wire_chunk(&observation).unwrap()
+        };
+        let first = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), &read(&mut driver));
+        let current = read(&mut driver).into_string();
+        let old = current.replace(&"-".repeat(34), &"-".repeat(label.len() + 2))
+            .replace("(1 row)", "(1 rows)");
+        assert_ne!(current, old);
+        let db = driver.backend();
+        let prior = [SessionEpistemicLedger::decode_verified_turn_read(db, &first, &[]).unwrap().unwrap()];
+        for (wire, expected) in [
+            (current, true), (old.clone(), true),
+            (old.replace(" 7 ", " 8 "), false),
+            (old.replace("(1 rows)", "(2 rows)"), false),
+            (old.replace("unchanged read (1 rows", "unchanged read (2 rows"), false),
+        ] {
+            let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), &wire);
+            assert_eq!(SessionEpistemicLedger::decode_verified_turn_read(db, &turn, &prior)
+                .is_ok_and(|page| page.is_some()), expected, "{wire}");
+        }
     }
 
     #[test]

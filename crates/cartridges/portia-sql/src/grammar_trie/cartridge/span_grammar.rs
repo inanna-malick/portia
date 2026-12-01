@@ -5,7 +5,7 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
-    compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas_with_tier,
+    compile_schema_ident_lark_rule_and_terminal, assemble_specialized_portable_lark,
     ReadGrammarTier,
 };
 
@@ -43,15 +43,6 @@ pub fn compile_epistemic_span_grammar(
     cart: &EpistemicSqlGrammarCartridge<'_>,
     mode: Mode,
 ) -> Result<GrammarCartridgeSpec> {
-    compile_epistemic_span_grammar_with_tier(cart, mode, ReadGrammarTier::StrictContextFree)
-}
-
-/// Compile the `llguidance` [`GrammarCartridgeSpec`] for `cart` under `mode` and `read_tier`.
-pub fn compile_epistemic_span_grammar_with_tier(
-    cart: &EpistemicSqlGrammarCartridge<'_>,
-    mode: Mode,
-    read_tier: ReadGrammarTier,
-) -> Result<GrammarCartridgeSpec> {
     match mode {
         Mode::Probe => {
             if !cart.probe_available() {
@@ -80,8 +71,8 @@ pub fn compile_epistemic_span_grammar_with_tier(
                         let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
                         let max_extra = crate::bound_sql::MAX_DESCRIBE_TABLES - 1;
                         (
-                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]+/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
-                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]*(DESCRIBE|describe)[ \\t\\r\\n]+/\nprobe_tbl: {table_rhs}{def_suffix}"),
+                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{{1,4}}/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
+                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]{{0,4}}(DESCRIBE|describe)[ \\t\\r\\n]{{1,4}}/\nprobe_tbl: {table_rhs}{def_suffix}"),
                         )
                     }
                 };
@@ -140,7 +131,7 @@ pub fn compile_epistemic_span_grammar_with_tier(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
+                let unread = if cart.pending_write_targets.is_empty() && !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
                     || cart.phase.epoch_relations_saturated)
                 {
                     let set = cart.unread_probed_tables_after_epoch_reads();
@@ -152,18 +143,15 @@ pub fn compile_epistemic_span_grammar_with_tier(
             } else {
                 (&[][..], None)
             };
-            Ok(specialize_portable_lark_for_schemas_with_tier(
+            Ok(assemble_specialized_portable_lark(
                 cart.probed_schemas(),
                 start_rule,
                 mode,
                 cart.dialect,
                 epoch_reads,
                 required_unread.as_ref(),
-                if mode == Mode::Read {
-                    read_tier
-                } else {
-                    ReadGrammarTier::StrictContextFree
-                },
+                cart.pending_write_targets,
+                ReadGrammarTier::AnalyticalWithCteAndAliases,
             ))
         }
         Mode::Ask => {

@@ -13,6 +13,7 @@ fn warm_synth_user_call_inherits_tool_observation_from_previous_call() {
     let mut user = OpenAiChatSynthUserEnv::new(transport, "mock");
     let script = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(script.path(), r#"import json, sys
+plans = iter(['Inspect the catalog.', 'Check inventory.'])
 samples = iter([(5140, ' PROBE]'), (901, 'SHOW TABLES;\n</sql>'),
                 (5140, ' PROBE]'), (902, 'DESCRIBE "inventory";\n</sql>')])
 for line in sys.stdin:
@@ -26,7 +27,7 @@ for line in sys.stdin:
     elif op == 'consume_token':
         reply = dict(status='consumed_token', token_ids=[req['token_id']])
     elif op == 'generate_raw_tokens':
-        reply = dict(status='generated_raw_tokens', emitted_token_ids=[9011], text='Check inventory.',
+        reply = dict(status='generated_raw_tokens', emitted_token_ids=[9011], text=next(plans),
                      stop_reason='other_stop_token', raw_stop_token_id=248069)
     else:
         reply = dict(status='unknown_op', op=op)
@@ -35,7 +36,7 @@ for line in sys.stdin:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 {:?}", script.path())).unwrap();
     worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
     let mut kv_has_tool_obs = false;
-    for (reset, plan) in [(true, "\n"), (false, "Check inventory.")] {
+    for (reset, plan) in [(true, "Inspect the catalog."), (false, "Check inventory.")] {
         let receipt = run_synth_user_epistemic_episode(
             &mut env, &mut user, &mut worker, &coord, 1, reset, &mut kv_has_tool_obs,
         ).unwrap();

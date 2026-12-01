@@ -114,7 +114,7 @@ proptest! {
         let step = InklingExoIsaProtocol::begin_turn_coalgebra(
             BankResolutionPolicy::AllRequestedMounted,
             &spec,
-            false,
+            None,
         );
         let TurnCoalgebraStep::GenerateSpan { cont, .. } = step else {
             panic!("InklingExoIsaProtocol must open with GenerateSpan");
@@ -409,7 +409,7 @@ proptest! {
         let policy = BankResolutionPolicy::AllRequestedMounted;
 
         // Drive pure TurnCoalgebraStep<QwenChatMlProtocol> and count grammar mounts per phase.
-        let mut step = QwenChatMlProtocol::begin_turn_coalgebra(policy.clone(), &spec, false);
+        let mut step = QwenChatMlProtocol::begin_turn_coalgebra(policy.clone(), &spec, None);
         let mut grammar_mounts_by_phase: BTreeMap<String, usize> = BTreeMap::new();
         let mut sample_queue = Vec::new();
         sample_queue.push((mode.qwen35_first_token_id(), format!(" {}", mode.as_str())));
@@ -431,6 +431,7 @@ proptest! {
                 TurnCoalgebraStep::Prefill { req, cont } => {
                     let tids: Vec<u32> = req.chunk.as_str().bytes().take(4).map(u32::from).collect();
                     step = cont.resume(PrefillReply {
+                        model_family: None,
                         token_ids: tids,
                         captured_layers: BTreeMap::new(),
                         captured_sites: BTreeMap::new(),

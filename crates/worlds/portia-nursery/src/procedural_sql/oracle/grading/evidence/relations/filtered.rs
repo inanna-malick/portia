@@ -1,13 +1,17 @@
 //! Count nullable fields from a complete physical population displayed on the wire.
 use super::{
+    expression,
     join::{base_table, column},
     keyed::Layout,
-    project, query, sqlite_pool, Observation,
+    parse, physically_equal, project, query, sqlite_pool, validate_mutant, Observation, Reads,
+    WireVisiblePage,
 };
-use crate::procedural_sql::CausalTurn;
+use crate::procedural_sql::{qi, query_sqlite_relation, CausalTurn};
 use anyhow::Result;
 use portia_sql::{schema::TableSchema, SqlScalar, SqlxMultiDbBackend};
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, Value};
+use sqlparser::ast::{
+    BinaryOperator, Distinct, Expr, Ident, Query, Select, SelectItem, SetExpr, SetOperator, Value,
+};
 use sqlx::Connection;
 use std::collections::BTreeSet;
 
@@ -184,4 +188,195 @@ pub(super) fn observed_null_count(
         tx.rollback().await?;
         Ok(true)
     })
+}
+
+fn null_domain_arm<'a>(s: &'a Select, page: &WireVisiblePage) -> Option<(&'a str, &'a str)> {
+    let [from] = s.from.as_slice() else {
+        return None;
+    };
+    let (table, alias) = base_table(&from.relation)?;
+    if !from.joins.is_empty()
+        || s.distinct != Some(Distinct::Distinct)
+        || s.selection.is_some()
+        || s.having.is_some()
+        || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(v, _) if v.is_empty())
+    {
+        return None;
+    }
+    let (tag, projected) = match s.projection.as_slice() {
+        [item] => (None, item),
+        [tag, item] => {
+            let Expr::Value(Value::SingleQuotedString(label)) = expression(tag)? else {
+                return None;
+            };
+            (Some(label), item)
+        }
+        _ => return None,
+    };
+    let field = column(expression(projected)?, &alias.name.value)?;
+    let mut cells = page
+        .relation
+        .rows
+        .iter()
+        .filter_map(|row| match row.as_slice() {
+            [value] if tag.is_none() => Some(value),
+            [SqlScalar::Text(label), value] if tag == Some(label) => Some(value),
+            _ => None,
+        });
+    (cells.next() == Some(&SqlScalar::Null) && cells.all(|v| v == &SqlScalar::Null))
+        .then_some((table, field))
+}
+
+/// A complete SELECT DISTINCT column, optionally tagged inside a UNION, discloses a
+/// column's whole domain. Filtering another page need not re-read a field known to be
+/// NULL for every physical row. Keep that support only while it holds in every mutant.
+pub(super) fn disclosed_null_columns(
+    db: &SqlxMultiDbBackend,
+    turn: &CausalTurn,
+    reads: Reads<'_>,
+    required: &portia_sql::BoundReadQuery,
+) -> Result<BTreeSet<(String, String)>> {
+    let mut fields = BTreeSet::new();
+    for &(sql, page) in reads {
+        if page.rows_truncated
+            || !page
+                .relation
+                .rows
+                .iter()
+                .any(|row| row.last() == Some(&SqlScalar::Null))
+        {
+            continue;
+        }
+        let Some(q) = parse(sql) else { continue };
+        if q.with.is_some() || q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
+            continue;
+        }
+        let mut branches = vec![q.body.as_ref()];
+        let mut found = BTreeSet::new();
+        while let Some(branch) = branches.pop() {
+            if let SetExpr::SetOperation {
+                op: SetOperator::Union,
+                left,
+                right,
+                ..
+            } = branch
+            {
+                branches.extend([left.as_ref(), right.as_ref()]);
+                continue;
+            }
+            let SetExpr::Select(s) = branch else { continue };
+            if let Some((table, field)) = null_domain_arm(s, page) {
+                if required.column_refs.iter().any(|(t, c)| {
+                    t.as_str().eq_ignore_ascii_case(table)
+                        && c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(field))
+                }) {
+                    found.insert((table.to_ascii_lowercase(), field.to_ascii_lowercase()));
+                }
+            }
+        }
+        if !found.is_empty()
+            && query_sqlite_relation(db, sql)
+                .is_ok_and(|visible| physically_equal(&visible, &page.relation, false))
+        {
+            fields.extend(found);
+        }
+    }
+    if fields.is_empty() {
+        return Ok(fields);
+    }
+    let clone = db.clone_sqlite_isolated()?;
+    let pool = sqlite_pool(&clone)?;
+    clone.block_on(async {
+        let mut tx = pool.begin().await?;
+        for mutation in std::iter::once(None).chain(turn.mutants.iter().map(Some)) {
+            let mut sp = tx.begin().await?;
+            if let Some(m) = mutation {
+                validate_mutant(&m.sql)?;
+                sqlx::raw_sql(&m.sql).execute(&mut *sp).await?;
+            }
+            let mut supported = BTreeSet::new();
+            for (table, field) in fields {
+                let sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {} WHERE {} IS NOT NULL)",
+                    qi(&table),
+                    qi(&field)
+                );
+                let (non_null,): (i64,) = sqlx::query_as(&sql).fetch_one(&mut *sp).await?;
+                if non_null == 0 {
+                    supported.insert((table, field));
+                }
+            }
+            fields = supported;
+            sp.rollback().await?;
+            if fields.is_empty() {
+                break;
+            }
+        }
+        tx.rollback().await?;
+        Ok(fields)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::observed_relation;
+    use super::*;
+    use crate::procedural_sql::{
+        ArcTemplate, PredicateBoundary, PredicateMutant, ResolutionLocus, StoryBeat,
+    };
+
+    #[test]
+    fn disclosed_null_domain_supports_an_earlier_scoped_population() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE delivery(id INTEGER PRIMARY KEY, category TEXT, cancellation TEXT);
+            INSERT INTO delivery VALUES (1,'test',NULL),(2,'regular',NULL),(3,'regular',NULL);",
+        )
+        .unwrap();
+        let mut turn = CausalTurn::new(
+            ArcTemplate::RollupCleanup,
+            StoryBeat::Resolution,
+            ResolutionLocus::DbSettled,
+        );
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::MissingFilter,
+            sql: "UPDATE delivery SET category='test' WHERE id=2".into(),
+        });
+        let target="SELECT id FROM delivery WHERE category='test' AND COALESCE(cancellation,'')<>'withdrawn'";
+        let population = "SELECT id,category FROM delivery WHERE category='test'";
+        let domains="SELECT DISTINCT 'category' AS kind,category AS value FROM delivery UNION SELECT DISTINCT 'reason',cancellation FROM delivery";
+        let proves = |turn: &CausalTurn, sql: &[&str]| {
+            let pages: Vec<_> = sql
+                .iter()
+                .map(|q| WireVisiblePage {
+                    relation: query_sqlite_relation(&db, q).unwrap(),
+                    rows_truncated: false,
+                })
+                .collect();
+            let reads: Vec<_> = sql.iter().copied().zip(&pages).collect();
+            observed_relation(&db, turn, &reads, target).unwrap()
+        };
+        assert!(proves(&turn, &[domains, population]));
+        assert!(!proves(&turn, &[population]));
+        assert!(!proves(
+            &turn,
+            &["SELECT DISTINCT 'reason',NULL FROM delivery", population]
+        ));
+        assert!(!proves(
+            &turn,
+            &[
+                "SELECT DISTINCT cancellation FROM delivery WHERE cancellation IS NULL",
+                population
+            ]
+        ));
+        assert!(!proves(
+            &turn,
+            &[domains, "SELECT id,category FROM delivery WHERE id=1"]
+        ));
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::NullExclusion,
+            sql: "UPDATE delivery SET cancellation='withdrawn' WHERE id=1".into(),
+        });
+        assert!(!proves(&turn, &[domains, population]));
+    }
 }

@@ -63,6 +63,22 @@ fn ids_decode_to_recorded_bytes(span: &EpisodeWireSpan, tokenizer: &TokenizerHar
 /// excerpts with an entire discovery turn missing cannot attest the shared KV.
 fn complete_history(mut spans: &[EpisodeWireSpan], observation: &EpisodeWireSpan) -> bool {
     let mut turn = 0;
+    if let Some((first, rest)) = spans.split_first() {
+        if let EpisodeSpanKind::EnvironmentSocket {
+            turn_index: 0,
+            socket,
+        } = first.kind
+        {
+            if first.text != socket.system_envelope()
+                || first.pen != portia_core::PenOwner::HarnessPen
+                || first.requested_bank != portia_core::CartridgeBank::Base
+                || first.resolved_bank != portia_core::CartridgeBank::Base
+            {
+                return false;
+            }
+            spans = rest;
+        }
+    }
     while let Some(first) = spans.first() {
         match first.kind {
             EpisodeSpanKind::UserPromptSegment { turn_index, .. } if turn_index == turn => {

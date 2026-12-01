@@ -15,7 +15,7 @@ pub use authorizer::{
     collect_read_tables_via_sqlite_authorizer, list_sqlite_user_tables,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
-pub use order::reference_order_ranks;
+pub use order::{reference_order_rank_sql, reference_order_ranks};
 pub use portia_sql_types::SqlScalar;
 pub use query_ast::{
     insert_has_destructive_conflict_clause, parse_normalized_probe_command_typed_for_dialect,

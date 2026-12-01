@@ -148,42 +148,24 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert_eq!(driver.task_writes_committed(), 0);
     assert_eq!(driver.session_writes_committed(), 2);
     assert!(driver.has_unverified_writes());
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
-
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
     let turn0_modes = driver.legal_modes().unwrap();
-    assert!(
-        !turn0_modes.as_slice().contains(&Mode::Write),
-        "Turn 0 of Prompt 2 must seal Mode::Write while orders remains unverified: {turn0_modes:?}"
-    );
-    assert!(
-        !turn0_modes.as_slice().contains(&Mode::Result),
-        "Turn 0 of Prompt 2 must seal Mode::Result while orders remains unverified: {turn0_modes:?}"
-    );
+    assert!(turn0_modes.as_slice().contains(&Mode::Write));
+    assert!(!turn0_modes.as_slice().contains(&Mode::Result));
     assert!(turn0_modes.as_slice().contains(&Mode::Read));
+    assert!(!driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| unreachable!()).ok);
 
-    // Reading an UNRELATED table (`customers`) must NOT discharge `orders` and must keep
-    // `Mode::Write` and non-empty `Mode::Result` sealed!
-    let unrelated_read = driver.execute_turn(
-        Mode::Read,
-        "SELECT customer_id, name FROM customers;",
-        |_| unreachable!(),
-    );
-    assert!(unrelated_read.ok);
-    assert_eq!(
-        unrelated_read.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
-    );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    let non_empty_res = driver.execute_turn(
-        Mode::Result,
-        r#"{"rows":[{"customer_id":10}],"summary":"Unverified orders still pending."}"#,
-        |_| unreachable!(),
-    );
-    assert!(
-        !non_empty_res.ok,
-        "non-empty Mode::Result must stay sealed while orders is unverified"
-    );
+    let unrelated_read = driver.execute_turn(Mode::Read, "SELECT customer_id, name FROM customers;", |_| unreachable!());
+    assert_eq!(unrelated_read.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
+    assert!(driver.has_unverified_writes());
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Customer 10.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Write, "UPDATE customers SET name='Adele' WHERE customer_id=10;", |_| unreachable!()).write_committed());
+    assert!(!driver.execute_turn(Mode::Result, "RETURN empty\nSummary: Updated.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT name FROM customers WHERE customer_id=10;", |_| unreachable!()).ok);
+    assert!(driver.has_unverified_writes());
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.execute_turn(Mode::Result, "RETURN empty\nSummary: Updated.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Updated.", |_| unreachable!()).ok);
 
     // 3. `/reset` (`clear_session_candidate_rows`) clears probed tables while PRESERVING `SessionDbWriteLedger`:
     driver.clear_session_candidate_rows();
@@ -227,6 +209,23 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     driver.reset_epistemic_session();
     assert!(!driver.has_unverified_writes());
     assert_eq!(driver.session_writes_committed(), 0);
+}
+
+fn external_ddl_reopens_server_discovery(admin: &SqlxMultiDbBackend, target: DbTarget) {
+    admin.execute_raw_setup("CREATE TABLE drift_test(id INTEGER PRIMARY KEY)").unwrap();
+    admin.execute_raw_setup("INSERT INTO drift_test VALUES(1)").unwrap();
+    let mut driver = LiveSqlSessionDriver::open_target_with_policy(target, SessionWritePolicy::YoloWrites).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE drift_test;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT id FROM drift_test;", |_| unreachable!()).ok);
+    admin.execute_raw_setup("ALTER TABLE drift_test ADD COLUMN sealed_amount INTEGER DEFAULT 17").unwrap();
+    let write = "UPDATE drift_test SET sealed_amount = 23 WHERE id = 1;";
+    assert!(!driver.execute_turn(Mode::Read, "SELECT * FROM drift_test;", |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Write, write, |_| unreachable!()).ok);
+    let probe = driver.execute_turn(Mode::Probe, "DESCRIBE drift_test;", |_| unreachable!());
+    assert!(probe.probe_wire_sql().unwrap().contains("sealed_amount"));
+    assert!(driver.execute_turn(Mode::Write, write, |_| unreachable!()).write_committed());
+    assert_eq!(driver.execute_turn(Mode::Read, "SELECT sealed_amount FROM drift_test;", |_| unreachable!()).rows,
+        vec![vec![serde_json::json!(23)]]);
 }
 
 #[test]
@@ -285,6 +284,7 @@ fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server(
         }
     };
 
+    external_ddl_reopens_server_discovery(&admin, DbTarget::MySqlUrl(root_url));
     for ddl in [
         "CREATE TABLE orders (id INT PRIMARY KEY, note VARCHAR(64) NOT NULL) ENGINE=InnoDB",
         "CREATE TABLE audit_log (order_id INT NOT NULL) ENGINE=InnoDB",
@@ -378,6 +378,7 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
         }
     };
 
+    external_ddl_reopens_server_discovery(&pg, DbTarget::PostgresUrl(pg_url));
     pg.execute_raw_setup(
         "CREATE TABLE count_probe (id INT) WITH (autovacuum_enabled = false);
          CREATE TABLE orders (order_id INT PRIMARY KEY, item TEXT NOT NULL);

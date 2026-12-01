@@ -46,6 +46,13 @@ use std::any::Any;
 pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
     type Observation: EpisodeObservation<P>;
 
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        None
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        None
+    }
+    fn record_disclosed_access(&mut self, _access: portia_core::SessionAccessMode) {}
     fn state_version(&self) -> u64;
 
     fn write_confirm_state(&self) -> WriteConfirmState {
@@ -87,6 +94,16 @@ pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
 
 impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
     type Observation = T::Observation;
+
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        CoalgebraDomainEnv::sql_session_socket(self)
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        CoalgebraDomainEnv::last_disclosed_access(self)
+    }
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        CoalgebraDomainEnv::record_disclosed_access(self, access);
+    }
 
     fn state_version(&self) -> u64 {
         CoalgebraDomainEnv::state_version(self)
@@ -207,6 +224,7 @@ pub struct EpisodePrefillCont<P: WireProtocol, Obs, EnvState> {
     pub ledger: EpisodeLedger<P, Obs>,
     pub pending_req: PrefillDemand,
     pub span_kind: EpisodeSpanKind,
+    pub(super) pending_task_segments: std::collections::VecDeque<(PrefillDemand, EpisodeSpanKind)>,
     /// `Some` when prefilling inside an active `TurnCoalgebraStep<P>`; `None` on task-open or `<tool_response>` prefill.
     pub turn_cont: Option<TurnPrefillCont<P>>,
 }
@@ -404,6 +422,55 @@ impl<
         let span_kind = EpisodeSpanKind::UserPromptSegment {
             turn_index: ledger.config.base_ui_turn_index,
             segment,
+            access_change: None,
+        };
+        let (initial_prefill, span_kind, pending_task_segments) = if let Some(socket) =
+            env_state.sql_session_socket()
+        {
+            let body = initial_prefill
+                .chunk
+                .as_str()
+                .strip_prefix("<|im_start|>user\n")
+                .and_then(|body| body.strip_suffix("<|im_end|>\n"))
+                .ok_or_else(|| {
+                    RuntimeError::invalid_transition("SQL task-open requires a framed user prompt")
+                })?;
+            if !initial_prefill.token_batches.is_empty() {
+                return Err(RuntimeError::invalid_transition(
+                    "SQL task-open requires a text prompt",
+                ));
+            }
+            let disposition = ledger.config.reset_policy.initial_kv_disposition();
+            let mut parts: std::collections::VecDeque<_> =
+                crate::wire::partition_task_prompt_prefill_spans(
+                    body,
+                    disposition,
+                    &ledger.bank_resolution,
+                    Some(socket),
+                    env_state.last_disclosed_access(),
+                )
+                .into_iter()
+                .map(|part| {
+                    let kind = part.kind(ledger.config.base_ui_turn_index);
+                    (
+                        PrefillDemand {
+                            requested_bank: part.requested_bank,
+                            resolved_bank: part.resolved_bank,
+                            pen: PenOwner::HarnessPen,
+                            chunk: part.chunk,
+                            token_batches: Vec::new(),
+                            kv_disposition: part.kv_disposition,
+                        },
+                        kind,
+                    )
+                })
+                .collect();
+            let (first, kind) = parts
+                .pop_front()
+                .ok_or_else(|| RuntimeError::invalid_transition("empty SQL task-open prefill"))?;
+            (first, kind, parts)
+        } else {
+            (initial_prefill, span_kind, Default::default())
         };
         Ok(Self::Prefill {
             req: initial_prefill.clone(),
@@ -412,6 +479,7 @@ impl<
                 ledger,
                 pending_req: initial_prefill,
                 span_kind,
+                pending_task_segments,
                 turn_cont: None,
             },
         })

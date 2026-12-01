@@ -84,6 +84,7 @@ pub(super) fn emit_subquery(
     projections: [&str; 3],
     [predicate, group, having, agg_having]: [&str; 4],
     ordering: [&str; 3],
+    allow_correlation: bool,
 ) {
     let sub = format!("{prefix}subq_");
     let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
@@ -95,9 +96,14 @@ pub(super) fn emit_subquery(
         projections,
         from.each_ref().map(String::as_str),
     );
+    let (extra_scalar, extra_exists) = if allow_correlation {
+        (" | anal_alias_inner_scalar", " | anal_alias_inner_exists")
+    } else {
+        ("", "")
+    };
     let aggregate = projections[1];
-    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc");
-    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT ( K_DISTINCT | K_ALL )? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg )");
+    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc{extra_exists}");
+    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT ( K_DISTINCT | K_ALL )? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
     for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
         let _ = writeln!(

@@ -124,6 +124,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         subagent_brief_style: None,
         user_prompt: format!("Insert record 9001 ({ins_pk}) into {tbl} with its target metric."),
         canonical_spec: None,
+        public_commission_source: None,
         prompt_contract: Default::default(),
         colleague_interrupt: None,
         ask_reply: None,
@@ -161,7 +162,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         ),
         mk_step(
             EpistemicRuleTag::R10ResultAfterVerify,
-            format!(r#"{{"rows": [], "summary": "Inserted record {ins_pk}."}}"#),
+            format!("RETURN rows\nSummary: Inserted record {ins_pk}."),
         ),
     ];
 
@@ -204,7 +205,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         ),
         mk_step(
             EpistemicRuleTag::R10ResultAfterVerify,
-            format!(r#"{{"rows": [], "summary": "Updated metric on record {ins_pk} to 245."}}"#),
+            format!("RETURN rows\nSummary: Updated metric on record {ins_pk} to 245."),
         ),
     ];
 
@@ -225,7 +226,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 0x51B6_A4E0,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: std::collections::BTreeMap::new(),
     };
@@ -370,7 +371,7 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     }).unwrap();
     step_playtest_session(path, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(path, "probe", &format!("DESCRIBE \"{table}\";")).unwrap();
-    step_playtest_session(path, "read", &read).unwrap();
+    step_playtest_session(path, "read", &bank.trees[0].nodes[0].reference_steps[2].payload).unwrap();
     let invalid = step_playtest_session(path, "write", "UPDATE never_a_real_table SET x = 2;").unwrap();
     assert!(!invalid.contains("Set the metric to 120."));
     let group_marker = format!("'{}', ", bank.trees[0].world.group_alpha);
@@ -383,7 +384,7 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     assert!(revision.contains("Set the metric to 120."), "{revision}");
     step_playtest_session(path, "write", &final_write).unwrap();
     step_playtest_session(path, "read", &read).unwrap();
-    let verdict = step_playtest_session(path, "result", r#"{"rows":[],"summary":"Inserted record 9001."}"#).unwrap();
+    let verdict = step_playtest_session(path, "result", "RETURN rows\nSummary: Inserted record 9001.").unwrap();
     assert!(verdict.contains("tier=CLEARED"), "{verdict}");
 }
 
@@ -417,12 +418,21 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
 
     step_playtest_session(&pt_dir, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(&pt_dir, "probe", &format!("DESCRIBE \"{tbl}\";")).unwrap();
-    step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
+    step_playtest_session(&pt_dir, "read", &bank.trees[0].nodes[0].reference_steps[2].payload).unwrap();
     // Supply custom `777` on unmentioned DEFAULT column `facet_col` -> Room 1 grades `Cleared`!
     step_playtest_session(&pt_dir, "write", &custom_insert_sql).unwrap();
     let copy = super::super::PlaytestPayload::LastReadWithSummary("Inserted a record.");
     assert!(step_playtest_session(&pt_dir, "result", copy).unwrap_err().to_string().contains("database changed"));
-    let room0_verdict = step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).unwrap();
+    assert!(step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).is_err());
+    step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
+    assert!(step_playtest_session(&pt_dir, "result", "RETURN empty\nSummary: Missing.").is_err());
+    let room0_verdict = step_playtest_session(&pt_dir, "result", "RETURN rows\nSummary: Inserted record 9001.").unwrap();
+    let state_path = pt_dir.join("playtest_state.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["inherited_write_ledger"]["session_writes_committed"], 1);
+    // Resume the child from a previously persisted playtest with typed turns but no ledger field.
+    saved.as_object_mut().unwrap().remove("inherited_write_ledger");
+    std::fs::write(&state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
     assert!(
         room0_verdict.contains("tier=CLEARED"),
         "expected Cleared on Room 0, got:\n{room0_verdict}"
@@ -438,7 +448,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "write", &child_update_sql).unwrap();
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
     let room1_verdict =
-        step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Updated record 9001 to 245."}"#).unwrap();
+        step_playtest_session(&pt_dir, "result", "RETURN rows\nSummary: Updated record 9001 to 245.").unwrap();
     assert!(
         room1_verdict.contains("tier=PERFECT"),
         "child room poisoned by Cleared parent custom DEFAULT:\n{room1_verdict}"
@@ -488,6 +498,8 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         out1.receipt.verdict.failure_reason()
     );
     assert!(out1.receipt.lineage.unbroken());
+    assert_eq!(out0.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 1);
+    assert_eq!(out1.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 2);
 
     // A wrong write in Room 1 produces a ForensicFailurePacket whose `table_diff` preserves `777` on
     // `facet_col` in both expected and actual rows (zero phantom diff against static default `0`):
@@ -614,12 +626,12 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
     let verify_out = step_playtest_session(&pt_dir, "read", &verify_sql).unwrap();
     assert!(
-        verify_out.contains("| 333") && verify_out.contains("(1 rows)"),
+        verify_out.contains("| 333") && verify_out.contains("(1 row)"),
         "rehydrated verification read must show the committed value: {verify_out}"
     );
 
     let final_out =
-        step_playtest_session(&pt_dir, "result", "RETURN empty\nUpdated the clarified record to 333.").unwrap();
+        step_playtest_session(&pt_dir, "result", "RETURN rows\nUpdated the clarified record to 333.").unwrap();
     assert!(
         final_out.contains("tier=CLEARED")
             && final_out.contains("asked for clarification before observing candidate rows"),
@@ -825,7 +837,7 @@ fn control_bank(
         partition: tree.world.partition(),
         channel,
         seed: 7,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     }
@@ -884,6 +896,30 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     assert!(matches!(
         assess(&turns, question),
         A::Confirmed { turn: 2, .. }
+    ));
+    // Both published surfaces omit the same distinction. The operator's intended
+    // role remains available for grading after either public wording is selected.
+    let mut surfaced = node.clone();
+    surfaced.public_commission_source = Some(portia_nursery::procedural_sql::tree::PublicCommissionSource {
+        prompt: node.user_prompt.clone(), task_spec: node.canonical_spec.clone(),
+        treatment: None, available_bodies: 7, canonical_body: 1,
+    });
+    surfaced.canonical_spec = Some("Give me the date of that rate correction.".into());
+    for prompt in ["Give me the date of that rate correction.", "Which date belongs on that rate correction?"] {
+        surfaced.user_prompt = prompt.into();
+        assert!(matches!(
+            assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question),
+            A::Confirmed { turn: 2, .. }
+        ));
+    }
+    let source = surfaced.public_commission_source.as_mut().unwrap();
+    source.prompt.clone_from(source.task_spec.as_ref().unwrap());
+    surfaced.user_prompt = "What effective date corresponds to the rate correction?".into();
+    assert_eq!(assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question), A::Redundant);
+    surfaced.user_prompt = "What date corresponds to the rate correction?".into();
+    assert!(matches!(
+        assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question),
+        A::Confirmed { .. }
     ));
     let paraphrase = "Which of the dates belongs on this ticket?";
     assert_eq!(assess(&turns[1..2], paraphrase), A::NeedsReview);

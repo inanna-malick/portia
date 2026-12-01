@@ -330,6 +330,7 @@ pub(super) fn bind_insert_ast(
         column_refs: bound.column_refs,
         scope_probe: WriteScopeProbe::InsertNoPrecheck,
         referenced_tables: bound.referenced_tables,
+        referenced_qualified_tables: bound.referenced_qualified_tables,
     })
 }
 
@@ -474,6 +475,7 @@ pub(super) fn bind_update_ast(
         op: SqlWriteOp::Update,
         scope_probe,
         referenced_tables: bound.referenced_tables,
+        referenced_qualified_tables: bound.referenced_qualified_tables,
     })
 }
 
@@ -572,6 +574,7 @@ pub(super) fn bind_delete_ast(
         op: SqlWriteOp::Delete,
         scope_probe,
         referenced_tables: bound.referenced_tables,
+        referenced_qualified_tables: bound.referenced_qualified_tables,
     })
 }
 

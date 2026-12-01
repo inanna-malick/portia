@@ -350,7 +350,6 @@ pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind)
         concat!(
             "IDENTIFIER\t\t: /(?-u:[a-zA-Z_][a-zA-Z0-9_]*)/ & ~/{kw_excl}/ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*)/\n",
             "QUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/\n",
-            "QUALIFIER_DOT: (/(?-u:[a-zA-Z_][a-zA-Z0-9_]*\\.)/ & ~/{kw_excl}\\./ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*\\.)/) | /\"(?:[^\"\\r\\n]|\"\")+\"\\./",
         ),
         kw_excl = kw_excl,
         glue = IDENT_UPPER_KW_GLUE,
@@ -361,8 +360,9 @@ pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind)
 /// (`None` iff `idents` yields zero non-empty identifiers):
 /// - Every identifier (including reserved keywords and special-character names) is accepted in
 ///   ANSI `"..."` (`""` escaped) inside `terminal_name` (**zero** MySQL backticks emitted).
-/// - On `Sqlite | Postgres`, simple lowercase ASCII identifiers absent from
-///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are also accepted unquoted via `(?i:...)`.
+/// - SQLite folds ASCII letters in physical names, including inside quoted identifiers.
+/// - On PostgreSQL, simple lowercase ASCII identifiers absent from
+///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are also accepted unquoted in lowercase or uppercase.
 /// - On `MySql` (`lower_case_table_names = 0`), simple ASCII identifiers absent from
 ///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are accepted unquoted in **exact** schema case `(?:...)`.
 pub(super) fn compile_schema_ident_terminal<'a, I>(
@@ -402,12 +402,12 @@ fn schema_ident_terminal<'a>(
         double_quoted_branches.push(dq_escaped);
 
         let allow_unquoted = match dialect {
-            SqlDialectKind::Sqlite | SqlDialectKind::Postgres => {
+            SqlDialectKind::Postgres => {
                 is_simple_ascii_sql_ident(ident)
                     && !ident.bytes().any(|b| b.is_ascii_uppercase())
                     && !is_portable_sql_reserved_keyword(ident)
             }
-            SqlDialectKind::MySql => {
+            SqlDialectKind::Sqlite | SqlDialectKind::MySql => {
                 is_simple_ascii_sql_ident(ident) && !is_portable_sql_reserved_keyword(ident)
             }
         };
@@ -423,7 +423,10 @@ fn schema_ident_terminal<'a>(
     let mut top_groups = Vec::with_capacity(2);
     if !unquoted_branches.is_empty() {
         match dialect {
-            SqlDialectKind::Sqlite | SqlDialectKind::Postgres => {
+            SqlDialectKind::Sqlite => {
+                top_groups.push(format!("(?i-u:{})", unquoted_branches.join("|")));
+            }
+            SqlDialectKind::Postgres => {
                 // Accept canonical lowercase or canonical ALL-CAPS without permitting mixed-case
                 // SpongeBob tokenizations (`DEsCriBe BoloMeter_Peak_TiCkeTS`).
                 let mut canonical_cases = Vec::with_capacity(unquoted_branches.len() * 2);
@@ -442,7 +445,9 @@ fn schema_ident_terminal<'a>(
         }
     }
     if !double_quoted_branches.is_empty() {
-        top_groups.push(format!("\\\"(?:{})\\\"", double_quoted_branches.join("|")));
+        let alternatives = double_quoted_branches.join("|");
+        let flags = if dialect == SqlDialectKind::Sqlite { "i-u" } else { "-u" };
+        top_groups.push(format!("\\\"(?{flags}:{alternatives})\\\""));
     }
     top_groups.extend(escaped_branches);
 
@@ -481,7 +486,7 @@ fn specialize_portable_lark_for_schemas(
         dialect,
         executed_epoch_reads,
         required_unread_tables,
-        super::ReadGrammarTier::StrictContextFree,
+        super::ReadGrammarTier::AnalyticalWithCteAndAliases,
     )
 }
 
@@ -497,7 +502,7 @@ pub fn specialize_portable_lark_for_schemas_with_tier(
     tier: super::ReadGrammarTier,
 ) -> portia_core::GrammarCartridgeSpec {
     super::dml_builder::assemble_specialized_portable_lark(
-        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, tier,
+        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, &[], tier,
     )
 }
 

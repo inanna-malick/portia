@@ -1,5 +1,8 @@
 //! Validated checkpoint discovery and single-tensor `f64` reader (`BF16` / `F16` / `F32`).
 
+mod tokenizer;
+pub use tokenizer::read_checkpoint_tokenizer;
+
 use crate::{mmap, SurgeonError};
 use half::{bf16, f16};
 use safetensors::{

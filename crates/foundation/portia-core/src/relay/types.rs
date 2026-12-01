@@ -71,7 +71,7 @@ pub enum RelayPhase {
     /// `PayloadPen` decoding `<think>...</think>` (`QwenTurnWireStyle::PostThinkDirect` under `Base`)
     /// or `<|content_thinking|>...` (`InklingExoIsaProtocol` under `ExoRole` / `OrientTrunk`).
     ThinkingBody,
-    /// `HarnessPen` prefilling `\n[MODE:` after `</think>` (`PostThinkDirect` under `OrientTrunk`)
+    /// `HarnessPen` prefilling `\n\n[MODE:` after `</think>` (`PostThinkDirect` under `OrientTrunk`)
     /// or closing `<|end_message|>` after retained thinking (`InklingExoIsaProtocol`).
     PostThinkingPrefill,
     /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (`PreThinkWithPlan`),
@@ -129,7 +129,7 @@ impl PenSpanRecord {
 
     /// Canonical requested consumer bank for this span's phase and `turn_mode` before manifest resolution.
     #[must_use]
-    pub fn requested_consumer_bank(&self, turn_mode: Mode) -> CartridgeBank {
+    pub fn requested_consumer_bank(&self, turn_mode: Mode, style: super::QwenTurnWireStyle) -> CartridgeBank {
         match self.phase {
             RelayPhase::TurnOpenPrefill => {
                 if super::QwenTurnWireStyle::from_turn_open_prefill(&self.text)
@@ -140,7 +140,8 @@ impl PenSpanRecord {
                     CartridgeBank::OrientTrunk
                 }
             }
-            RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::PostThinkingPrefill => CartridgeBank::OrientTrunk,
+            RelayPhase::ModeLabel => style.mode_label_consumer(turn_mode, &self.text),
             RelayPhase::ThinkingBody => match self.consumer_bank {
                 CartridgeBank::Base => CartridgeBank::Base,
                 _ => CartridgeBank::ModePlan(turn_mode),

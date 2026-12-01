@@ -101,6 +101,8 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
+    caller: portia_core::InteractionChannel,
+    last_disclosed_access: Option<portia_core::SessionAccessMode>,
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
@@ -114,12 +116,12 @@ pub struct LiveSqlSessionDriver {
     pub(super) catalog_discovered: bool,
     pub(super) catalog_page_blocked_by_budget: bool,
     pub(super) surfaced_table_names: BTreeSet<TableName>,
-    pub(super) probed_table_names: BTreeSet<TableName>,
+    /// The last complete DESCRIBE (or explicit schema preload) for each disclosed relation.
+    pub(super) disclosed_schemas: BTreeMap<TableName, crate::schema::TableSchema>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
     pub(super) write_policy: SessionWritePolicy,
     pub(super) configured_writable_policy: Option<SessionWritePolicy>,
-    pub(super) read_grammar_tier: crate::ReadGrammarTier,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -132,6 +134,28 @@ fn db_access_for_policy(policy: SessionWritePolicy) -> DbAccessMode {
 }
 
 impl LiveSqlSessionDriver {
+    pub fn set_interaction_channel(&mut self, caller: portia_core::InteractionChannel) {
+        self.caller = caller;
+    }
+
+    pub fn set_previous_task_access(&mut self, access: Option<portia_core::SessionAccessMode>) {
+        self.last_disclosed_access = access;
+    }
+
+    #[must_use]
+    pub fn session_socket(&self) -> portia_core::SqlSessionSocket {
+        use portia_core::SessionAccessMode::{ReadOnly, ReadWrite};
+        portia_core::SqlSessionSocket {
+            dialect: self.dialect(),
+            access: if self.backend.is_read_only() {
+                ReadOnly
+            } else {
+                ReadWrite
+            },
+            caller: self.caller,
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_policy(path, SessionWritePolicy::ConfirmWrites)
     }
@@ -272,6 +296,8 @@ impl LiveSqlSessionDriver {
         };
         Ok(Self {
             backend,
+            caller: Default::default(),
+            last_disclosed_access: None,
             oneshot_interrupt: Arc::new(AtomicBool::new(false)),
             db_version: 0,
             last_sqlite_data_version,
@@ -284,36 +310,14 @@ impl LiveSqlSessionDriver {
             catalog_discovered: false,
             catalog_page_blocked_by_budget: false,
             surfaced_table_names: BTreeSet::new(),
-            probed_table_names: BTreeSet::new(),
+            disclosed_schemas: BTreeMap::new(),
             session_last_read: None,
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
             write_policy: policy,
             configured_writable_policy,
-            read_grammar_tier: crate::ReadGrammarTier::StrictContextFree,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
-    }
-
-    #[must_use]
-    pub const fn read_grammar_tier(&self) -> crate::ReadGrammarTier {
-        self.read_grammar_tier
-    }
-
-    pub fn set_read_grammar_tier(&mut self, tier: crate::ReadGrammarTier) {
-        self.read_grammar_tier = tier;
-    }
-
-    #[must_use]
-    pub fn with_read_grammar_tier(mut self, tier: crate::ReadGrammarTier) -> Self {
-        self.read_grammar_tier = tier;
-        self
-    }
-
-    /// Select the scale-appropriate [`crate::ReadGrammarTier`] (`AnalyticalWithCteAndAliases` on
-    /// `4B`+ trunks across SQLite, PostgreSQL, and MySQL; `StrictContextFree` on `0.6B–2B`).
-    pub fn configure_for_model(&mut self, model_id: &str) {
-        self.read_grammar_tier = crate::ReadGrammarTier::for_model_label(model_id);
     }
 
     /// Apply a validated [`SessionWritePolicy`] (`ReadOnly | ConfirmWrites | YoloWrites`),
@@ -375,6 +379,18 @@ impl LiveSqlSessionDriver {
     #[must_use]
     pub const fn write_ledger(&self) -> &SessionDbWriteLedger {
         &self.write_ledger
+    }
+
+    /// Restore the session obligations paired with this newly opened database snapshot.
+    pub fn restore_write_ledger(&mut self, mut ledger: SessionDbWriteLedger) -> Result<()> {
+        anyhow::ensure!(self.write_ledger == SessionDbWriteLedger::default(),
+            "cannot overwrite a live write ledger");
+        // Persisted SQL identifiers retain their raw spelling. Restore catalog comparison semantics.
+        for target in &mut ledger.pending_write_verifications {
+            *target = self.dialect_table_name(target.as_str());
+        }
+        self.write_ledger = ledger;
+        Ok(())
     }
 
     #[must_use]
@@ -503,6 +519,16 @@ impl LiveSqlSessionDriver {
 }
 
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        Some(self.session_socket())
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        self.last_disclosed_access
+    }
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        self.set_previous_task_access(Some(access));
+    }
+
     type Observation = DriverObservation;
     type Error = anyhow::Error;
 

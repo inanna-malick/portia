@@ -96,6 +96,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             SessionMutability::ReadWrite
                                         },
                                         executed_epoch_reads: &[],
+                                        pending_write_targets: &[],
                                         rejected_epoch_writes: &[],
                                     };
                                     visited += 1;
@@ -150,7 +151,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     let expected_result = if write_confirm.is_vetoed() {
                                         committed_on_probed && !unverified_committed_write
                                     } else {
-                                        pending_write == PendingWriteObligation::None
+                                        !unverified_committed_write && pending_write == PendingWriteObligation::None
                                             && (empty_cat
                                                 || (has_probed
                                                     && task_phase == DiscoveryPhase::DataObserved))
@@ -183,10 +184,8 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                                 .unwrap();
                                         let (exp_min, exp_max) = if unverified_committed_write || prior_read != portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty) {
                                             (0, Some(0))
-                                        } else if !has_committed_write {
-                                            (1, None)
                                         } else {
-                                            (0, None)
+                                            (1, None)
                                         };
                                         assert_eq!(
                                             grammar,
@@ -496,13 +495,19 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
             .is_accepted(),
         "post-commit Verification SELECT * must be unblocked after db_version advances"
     );
-    assert!(driver
-        .execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!())
-        .ok);
+    let verification = driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!());
+    assert!(verification.ok && verification.rows.len() == 2);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    assert_eq!(
-        driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(0, None)
+    let GrammarCartridgeSpec::LarkGrammar(result_lark) =
+        driver.payload_grammar_spec(Mode::Result).unwrap()
+    else {
+        panic!("expected Result LarkGrammar");
+    };
+    verify_lark_suite(
+        "nonempty post-commit verification cursor",
+        result_lark,
+        vec!["RETURN rows\nSummary: Verified the items.\n</result>".into()],
+        vec!["RETURN empty\nSummary: Verified the items.\n</result>".into()],
     );
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
 

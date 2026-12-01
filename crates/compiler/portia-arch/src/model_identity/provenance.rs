@@ -113,6 +113,9 @@ pub struct RuntimeProvenance {
     pub cartridge_mounted: bool,
     pub actual_model_loaded: bool,
     pub checkpoint_revision: Option<String>,
+    /// SHA-256 of the loaded HF backend tokenizer's exact serialized UTF-8 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_tokenizer_sha256: Option<String>,
     pub resolved_model_path: Option<String>,
     pub device: Option<String>,
     pub dtype: Option<String>,

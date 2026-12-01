@@ -2,10 +2,10 @@ use super::{Tracer, Turn};
 use crate::procedural_sql::{
     AlgebraicBoundLaw, ArcTemplate, AskGrounding, BoundWitness, CausalTurn, NodeOracleSpec,
     PreWriteTables, PredicateBoundary, ReadObligation, ReceiptEvidence, ResolutionLocus,
-    SharpBoundSpec, StoryBeat, ThresholdComparison,
+    SharpBoundSpec, StoryBeat, ThresholdComparison, WorldPartition,
 };
 
-pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Turn {
+pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence, partition: WorldPartition) -> Turn {
     let bin = t.site;
     let order = t.tag;
     let a = t.receipt_a();
@@ -49,6 +49,13 @@ pub(super) fn turn(t: &Tracer, beat: StoryBeat, evidence: ReceiptEvidence) -> Tu
             causal.bound=Some(if unresolved {SharpBoundSpec::ClosedInterval {lo:0.into(),hi:1.into(),law}}
                 else {SharpBoundSpec::Point {value:i64::from(target_posted).into(),law}});
             causal.evidence_sql=vec![t.sql(&receipt),t.sql(&ledger)];
+            if partition == WorldPartition::CalibrationTrain {
+                // Resolve the observed movement through its physical receipt FK. Both 12-unit
+                // candidates and the posting stay on the wire when the link itself is absent.
+                causal.evidence_sql.push(t.sql(&format!(
+                    "SELECT $receipts.$receipt,$receipts.$units FROM $movements JOIN $receipts ON $movements.$receipt=$receipts.$receipt WHERE $movements.$movement={m};"
+                )));
+            }
             let decision_sql = if unresolved {
                 causal.clarification_question=Some(format!("I found both receipts, {a} and {b}, and no receipt link on movement {m}. Can the scanner acknowledgment identify which receipt produced that movement?"));
                 causal.ask_grounding = Some(receipt_link_question(t));
