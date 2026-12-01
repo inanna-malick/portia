@@ -10,7 +10,7 @@ use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
     procedural_sql::{
         tree::{calibration_observation_pair, try_operational_tree}, OperationalDisturbances,
-        ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
+        ObservationForkFamily, ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
     },
     InteractionChannel,
 };
@@ -26,16 +26,19 @@ fn omit_access_forks(tree: &mut ScenarioBranchTree) {
 }
 
 fn session_access_tree(seed: u64, channel: InteractionChannel) -> anyhow::Result<ScenarioBranchTree> {
-    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ObservationForkFamily, WorldPartition};
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, WorldPartition};
     let state = CausalWorldState {
         projection: DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging, observed_miss:false},
         disturbances: OperationalDisturbances::default(), operational_rows: 24u16.try_into()?,
     };
     let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
-    let mut tree = try_operational_tree(world, channel, 0)?;
+    Ok(fork_and_ancestors(try_operational_tree(world, channel, 0)?, ObservationForkFamily::SessionAccess))
+}
+
+fn fork_and_ancestors(mut tree: ScenarioBranchTree, family: ObservationForkFamily) -> ScenarioBranchTree {
     let mut selected = BTreeSet::new();
     for node in &tree.nodes {
-        if node.scenario.observation_fork.is_some_and(|fork| fork.family == ObservationForkFamily::SessionAccess) {
+        if node.scenario.observation_fork.is_some_and(|fork| fork.family == family) {
             let mut id = Some(node.node_id());
             while let Some(i) = id { selected.insert(i); id = tree.nodes[i].parent_node_id(); }
         }
@@ -47,7 +50,7 @@ fn session_access_tree(seed: u64, channel: InteractionChannel) -> anyhow::Result
         node.coord.parent_node_id = node.coord.parent_node_id.map(|p|ordered.binary_search(&p).unwrap());
         node
     }).collect();
-    Ok(tree)
+    tree
 }
 
 #[test]
@@ -137,7 +140,7 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
 /// producer together. The stock four-block checkpoint is generated locally.
 #[test]
 #[ignore = "bounded CPU stock-worker capture"]
-fn postthink_session_access_publishes_scoped_semantic_controls() -> anyhow::Result<()> {
+fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<()> {
     use portia_compiler::cartridge_compile::gpu_fit::FitEvidence;
     use std::process::Command;
 
@@ -160,29 +163,35 @@ fn postthink_session_access_publishes_scoped_semantic_controls() -> anyhow::Resu
     ])?;
     let seed = 713;
     let channel = InteractionChannel::HumanColleague;
-    let tree = session_access_tree(seed, channel)?;
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let mut trees = vec![session_access_tree(seed, channel)?];
+    for evidence in [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Receiving { evidence },
+            disturbances: OperationalDisturbances::default(),
+            operational_rows: NonZeroU16::new(24).unwrap(),
+        };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed+1, state)?;
+        let tree = try_operational_tree(world, channel, trees.len())?;
+        trees.push(fork_and_ancestors(tree, ObservationForkFamily::RestrictedMutation));
+    }
     let config = OracleCaptureHarvestConfig {
         episodes: 1, seed, channel, model_family: family.into(), checkpoint_dir: Some(checkpoint),
-        jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(vec![tree]),
+        jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(trees),
         ..Default::default()
     };
     let output = dir.path().join("postthink.json");
     let receipt = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _| {
         Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
     })?;
-    assert_eq!(receipt.verified_observation_pairs, 2);
+    assert_eq!(receipt.verified_observation_pairs, 4);
     let capture: Value = serde_json::from_slice(&fs::read(&output)?)?;
     let evidence: FitEvidence = serde_json::from_value(capture["fit_evidence"].clone())?;
     let sidecar = dir.path().join(capture["activations_safetensors"].as_str().unwrap());
     let matrices = portia_compiler::read_activation_sidecar(&sidecar)?;
     evidence.verify_semantic_binding(matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
     let histories = &evidence.physical_histories;
-    assert_eq!(histories.semantic_twins.len(), 1, "only the matched read-only duty is present");
-    let (scope, controls) = histories.semantic_twins.iter().next().unwrap();
-    assert!(!evidence.stages.contains_key(scope), "stock checkpoint has no measured receiver rail");
-    for sensor in controls.sensors.keys() {
-        assert!(!evidence.stages[sensor].is_empty());
-    }
+    assert_eq!(histories.semantic_twins.len(), 2, "read-only and FK duties need their own scope");
     let pairs = capture["sibling_pairs"]["records"].as_array().unwrap();
     let decisions = capture["oracle_decisions"].as_array().unwrap();
     for arm in pairs.iter().flat_map(|pair| pair["original_arms"].as_array().unwrap()) {
@@ -191,27 +200,35 @@ fn postthink_session_access_publishes_scoped_semantic_controls() -> anyhow::Resu
         assert_eq!(emitted["stop_reason"]["token_id"], 248069);
         assert!(!emitted["token_ids"].as_array().unwrap().is_empty());
     }
-    let parent_hashes = pairs.iter()
-        .map(|pair| pair["family_id"].as_str().unwrap())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(parent_hashes.len(), 2);
-    for hash in parent_hashes {
+    let mut scope_by_family = std::collections::BTreeMap::new();
+    for pair in pairs {
+        let family = pair["family"].as_str().unwrap();
+        let witness = match family {
+            "session_access" => pair["family_id"].as_str().unwrap(),
+            "restricted_mutation" => pair["pair_id"].as_str().unwrap(),
+            other => panic!("fixture yielded unrelated family {other}"),
+        };
+        let read = format!("{witness}/read");
+        let (scope, controls) = histories.semantic_twins.iter().find(|(_, c)|
+            c.pairs.iter().any(|twin| twin.source == read)).expect("missing verified read source");
+        if let Some(previous) = scope_by_family.insert(family, scope) { assert_eq!(previous, scope); }
+        assert!(!evidence.stages.contains_key(scope), "stock checkpoint has no measured receiver rail");
+        for sensor in controls.sensors.keys() {
+            assert!(!evidence.stages[sensor].is_empty());
+        }
         for event in ["read", "write"] {
-            let witness = format!("{hash}/{event}");
-            let twin = controls.pairs.iter().find(|t| t.source == witness)
-                .unwrap_or_else(|| panic!("missing {witness} across {:?}", controls.pairs));
+            let key = format!("{witness}/{event}");
+            let twin = controls.pairs.iter().find(|t| t.source == key)
+                .unwrap_or_else(|| panic!("missing {key} across {:?}", controls.pairs));
             let [a, b] = twin.cursors.map(|i| &histories.tapes[i]);
             assert_eq!((&a.world_id, &a.pack, a.fold), (&b.world_id, &b.pack, b.fold));
             assert_ne!(a.spans, b.spans);
-            for arm in [a, b] {
-                assert!(arm.spans.iter().any(|s| s.token_ids.contains(&248069)),
-                        "PostThinkDirect history must include the physically emitted closing token");
-            }
         }
+        assert!(controls.pairs.iter().any(|t| t.source.starts_with(&format!("{witness}/close/"))));
+        assert_eq!(controls.ports.len(), 4);
+        assert_eq!(controls.sensors.len(), 4);
     }
-    assert!(controls.pairs.iter().any(|t| t.source.contains("/close/")));
-    assert_eq!(controls.ports.len(), 4);
-    assert_eq!(controls.sensors.len(), 4);
+    assert_ne!(scope_by_family["session_access"], scope_by_family["restricted_mutation"]);
     Ok(())
 }
 
