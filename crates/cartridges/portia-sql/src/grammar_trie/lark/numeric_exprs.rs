@@ -181,7 +181,11 @@ fn compose_top_col_ref_rhs(
     has_qual: bool,
     qual_nt: &str,
     bare_nt: &str,
+    scoped_read: bool,
 ) -> Option<String> {
+    if scoped_read {
+        return has_unquoted_term.then(|| bare_nt.to_owned());
+    }
     match (has_unquoted_term, has_qual) {
         (true, true) => Some(format!("{qual_nt} | {bare_nt}")),
         (true, false) => Some(format!("( table_name \".\" )? {bare_nt}")),
@@ -196,10 +200,13 @@ pub(super) fn emit_typed_expr_rules(
     partition: &SelectExprColumnPartition,
     qual_rules: &QualifiedColumnRules,
     dialect: SqlDialectKind,
+    scoped_read: bool,
 ) {
     let top_typing = match partition {
         SelectExprColumnPartition::AllUntyped => {
-            let non_num_ref = if qual_rules.has_qual_any {
+            let non_num_ref = if scoped_read {
+                "non_num_column_name"
+            } else if qual_rules.has_qual_any {
                 "qual_any_col | non_num_column_name"
             } else {
                 "( table_name \".\" )? non_num_column_name"
@@ -207,6 +214,7 @@ pub(super) fn emit_typed_expr_rules(
             out.push_str("non_num_column_name\t: column_name\n");
             ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(non_num_ref.to_string()),
                 text_col_ref_rhs: Some(non_num_ref.to_string()),
@@ -237,29 +245,34 @@ pub(super) fn emit_typed_expr_rules(
             }
             ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: compose_top_col_ref_rhs(
                     num_term_def.is_some(),
                     qual_rules.has_qual_num,
                     "qual_num_col",
                     "num_column_name",
+                    scoped_read,
                 ),
                 non_num_col_ref_rhs: compose_top_col_ref_rhs(
                     non_num_term_def.is_some(),
                     qual_rules.has_qual_non_num,
                     "qual_non_num_col",
                     "non_num_column_name",
+                    scoped_read,
                 ),
                 text_col_ref_rhs: compose_top_col_ref_rhs(
                     text_term_def.is_some(),
                     qual_rules.has_qual_text,
                     "qual_text_col",
                     "text_column_name",
+                    scoped_read,
                 ),
                 bool_col_ref_rhs: compose_top_col_ref_rhs(
                     bool_term_def.is_some(),
                     qual_rules.has_qual_bool,
                     "qual_bool_col",
                     "bool_column_name",
+                    scoped_read,
                 ),
             }
         }

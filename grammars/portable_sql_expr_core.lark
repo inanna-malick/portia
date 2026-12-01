@@ -17,8 +17,8 @@ sc_ordering_term : sc_ord_expr SORT_DIR?
 col_alias_opt	: OUTPUT_ALIAS?
 OUTPUT_ALIAS    : AS_HEAD /[ \n]{1,4}/ ( IDENTIFIER | QUOTED_IDENT )
 
-result_column	: "*" | table_name "." "*" | (proj_expr | sc_window) col_alias_opt
-sc_result_column : "*" | table_name "." "*" | sc_select_value col_alias_opt
+result_column	: catalog_wildcard | (proj_expr | sc_window) col_alias_opt
+sc_result_column : catalog_wildcard | sc_select_value col_alias_opt
 
 subq_limit_opt	: ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
 
@@ -89,7 +89,6 @@ non_str_literal	: NUMERIC_LITERAL | K_TRUE | K_FALSE | K_NULL | K_CURRENT_DATE |
 literal_value	: STRING_LITERAL | non_str_literal
 
 any_name	: IDENTIFIER | QUOTED_IDENT
-qualifier_dot : any_name "."
 
 // Function names can also name physical columns. Finish the name lexeme before
 // matching the parenthesis so a column's following space can introduce FROM.

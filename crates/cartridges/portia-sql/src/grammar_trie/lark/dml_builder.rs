@@ -615,6 +615,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             let any_col = format!("{qualifier} any_name");
             ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
                 text_col_ref_rhs: Some(any_col),
@@ -635,6 +636,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             }
             ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: spec
                     .expr_cols
                     .num_term
@@ -961,6 +963,13 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
 
     out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
     let _ = writeln!(out, "column_name\t: {column_rhs}");
+    let scoped_read = mode == Mode::Read && dedup.len() <= super::select_scoping::MAX_SCOPED_QUALIFIER_RELATIONS;
+    if scoped_read {
+        terminal_defs.push(super::keywords_and_idents::open_qualifier_terminal(&dedup, dialect));
+        out.push_str("qualifier_dot: OPEN_QUALIFIER_IDENT \".\"\ncatalog_wildcard: \"*\"\n");
+    } else {
+        out.push_str("qualifier_dot: any_name \".\"\ncatalog_wildcard: \"*\" | table_name \".\" \"*\"\n");
+    }
 
     if has_catalog_columns && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases {
         // ORDER/GROUP BY may refer to an output alias. Catalog spellings must go
@@ -986,6 +995,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         },
         tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
         has_catalog_columns,
+        scoped_read,
     );
     emit_typed_expr_rules(
         &mut out,
@@ -993,6 +1003,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         &partition,
         &qual_rules,
         dialect,
+        scoped_read,
     );
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
     let text_cast = if dialect == SqlDialectKind::MySql {

@@ -8,6 +8,7 @@ mod epoch_anti_replay;
 mod expr_family;
 mod mealy_heads;
 mod multi_join;
+mod nested;
 mod single_table;
 mod using_pairs;
 
@@ -28,6 +29,8 @@ pub(super) use expr_family::{
     emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window,
 };
 
+/// Speculate physical FROM membership only while the catalog fits six bits.
+pub(super) const MAX_SCOPED_QUALIFIER_RELATIONS: usize = 6;
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
 const MAX_USING_PAIRS: usize = 36;
@@ -39,13 +42,31 @@ const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ScopedColumnTyping {
     pub dialect: SqlDialectKind,
+    /// Physical relation names available for correlation in a nested SELECT.
+    pub physical_scope: Option<PhysicalScope>,
     pub num_col_ref_rhs: Option<String>,
     pub non_num_col_ref_rhs: Option<String>,
     pub text_col_ref_rhs: Option<String>,
     pub bool_col_ref_rhs: Option<String>,
 }
 
+/// A concrete pre-FROM scope must keep its own native symbol identity.
+/// After physical FROM resolution, the parser may inherit the selected frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhysicalScope {
+    Visible(u8),
+    JoinedFrame,
+}
+
 impl ScopedColumnTyping {
+    pub(super) fn nested_query(&self, ordinary: &str, kind: &str) -> String {
+        match self.physical_scope {
+            Some(PhysicalScope::Visible(mask)) => format!("( {ordinary} | nested_{kind}_{mask} )"),
+            Some(PhysicalScope::JoinedFrame) => format!("( {ordinary} | pne_nested_{kind} )"),
+            None => ordinary.to_owned(),
+        }
+    }
+
     pub(super) fn with_extra_terms(
         &self,
         extra_num: &[&str],
@@ -63,6 +84,7 @@ impl ScopedColumnTyping {
         }
         Self {
             dialect: self.dialect,
+            physical_scope: self.physical_scope,
             num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
             non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
             text_col_ref_rhs: append_rhs(self.text_col_ref_rhs.as_deref(), extra_text),
@@ -368,6 +390,7 @@ pub(super) fn emit_select_scoping_rules(
     epoch_scope: EpochReadScope<'_>,
     analytical: bool,
     has_catalog_columns: bool,
+    scoped_read: bool,
 ) -> QualifiedColumnRules {
     let (rel_specs, qual_rules) = epoch_anti_replay::compile_read_relation_specs(
         out,
@@ -379,6 +402,9 @@ pub(super) fn emit_select_scoping_rules(
     );
 
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
+    if scoped_read {
+        nested::emit(out, &rel_specs, dialect, dedup_schemas);
+    }
     let all_schemas_using = discover_all_schemas_using_clause(
         terminal_defs,
         dedup_schemas,
@@ -428,12 +454,13 @@ pub(super) fn emit_select_scoping_rules(
         ],
         ["sc_ordering_term", "agg_ordering_term", "ordering_term"],
         allow_correlation,
+        scoped_read,
     );
     for depth in 0..=1 {
         let prefix = format!("d{depth}_");
         let scalar = format!("sc_arg{depth}_");
         let aggregate = format!("{prefix}agg_");
-        let _ = writeln!(out, "{prefix}sc_col: \"*\" | table_name \".\" \"*\" | ( {scalar}projection | {scalar}window ) col_alias_opt\n{prefix}agg_col: {aggregate}inner col_alias_opt\n{prefix}any_col: {prefix}sc_col | {prefix}agg_col");
+        let _ = writeln!(out, "{prefix}sc_col: catalog_wildcard | ( {scalar}projection | {scalar}window ) col_alias_opt\n{prefix}agg_col: {aggregate}inner col_alias_opt\n{prefix}any_col: {prefix}sc_col | {prefix}agg_col");
         let _ = writeln!(out, "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}agg_order: {aggregate}measure SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?");
         mealy_heads::emit_subquery(
             out,
@@ -456,6 +483,7 @@ pub(super) fn emit_select_scoping_rules(
                 &format!("{prefix}any_order"),
             ],
             false,
+            scoped_read,
         );
     }
 
@@ -473,13 +501,14 @@ pub(super) fn emit_select_scoping_rules(
                 has_catalog_columns,
                 None,
                 false,
+                scoped_read,
             );
         }
         return qual_rules;
     }
 
     let mut seen_columns = BTreeSet::new();
-    let share_projection = rel_specs.len() > MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
+    let share_projection = !scoped_read && rel_specs.len() > MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS
         && rel_specs.iter().all(|rel| {
             !rel.untyped_any
                 && !rel.has_self_fk
@@ -490,7 +519,7 @@ pub(super) fn emit_select_scoping_rules(
     let unique_columns = multi_join::unique_join_columns(&rel_specs);
     let analytical_root = analytical && epoch_scope.required_unread_tables.is_none();
     let extra = if analytical_root {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join, scoped_read);
         " | analytical_root_select"
     } else {
         ""
@@ -509,7 +538,7 @@ pub(super) fn emit_select_scoping_rules(
     let _ = writeln!(out, "compound_tail\t: compound_operator select_core limit_tail?{suffix}");
     if rel_specs.len() == 1 && !any_self_fk {
         out.push_str("select_core\t: select_single_core\n");
-        single_table::emit_single_rel_core_and_ordered(out, rel_specs[0].unscoped_wildcard_seen);
+        single_table::emit_single_table_select_rules(out, &rel_specs, dialect, false, scoped_read);
         return qual_rules;
     }
 
@@ -522,7 +551,7 @@ pub(super) fn emit_select_scoping_rules(
             ""
         }
     );
-    single_table::emit_single_table_select_rules(out, &rel_specs, dialect, share_projection);
+    single_table::emit_single_table_select_rules(out, &rel_specs, dialect, share_projection, scoped_read);
     multi_join::emit_homonym_qualified_join_rules(
         out,
         terminal_defs,
@@ -536,6 +565,7 @@ pub(super) fn emit_select_scoping_rules(
         &unique_columns,
         separate_join,
         analytical && epoch_scope.required_unread_tables.is_none(),
+        scoped_read,
     );
     qual_rules
 }

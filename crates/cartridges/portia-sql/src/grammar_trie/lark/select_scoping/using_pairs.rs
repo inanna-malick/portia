@@ -267,7 +267,7 @@ fn emit_lazy_using_scope(
     emit_from_tails_ord_and_core(
         out,
         up,
-        clause_nt,
+        Some(clause_nt),
         &format!("{up_sc}expr"),
         &format!("{up_sc}proj_expr"),
         &format!("{up}having_expr"),
