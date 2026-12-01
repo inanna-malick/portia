@@ -434,6 +434,8 @@ mod tests {
     #[ignore = "requires a local Qwen checkpoint tokenizer"]
     fn fully_disclosed_six_relation_billing_accepts_the_archived_nested_read() -> Result<()> {
         use portia_core::{Mode, SessionWritePolicy};
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
 
         let path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
             .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
@@ -459,17 +461,33 @@ mod tests {
         // Historical turn 4 saw the entire billing catalog, including three independent USING keys.
         // The current published root discloses three relations before its own reference Read.
         let archived = r#"SELECT DISTINCT date(usage_day) AS service_day FROM (SELECT i.* FROM usage_invoices i JOIN hosting_subscribers a ON a.subscriber_key=i.subscriber_key WHERE lower(a.tenant_name)=lower('Limebrook Compute') AND strftime('%w',i.usage_day)='6' AND strftime('%m-%d',i.usage_day)='10-31' AND EXISTS (SELECT 1 FROM "usage_invoice_postings" x WHERE x.invoice_key=i.invoice_key AND (x."posting_exception_reason" IS NULL OR lower(trim(x."posting_exception_reason"))<>'void'))) ORDER BY service_day;"#;
+        let cold = Instant::now();
         let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(Mode::Read)?
         else {
             bail!("expected fully disclosed billing Read");
         };
+        let cold_us = cold.elapsed().as_micros();
+        let warm = Instant::now();
+        let GrammarCartridgeSpec::LarkGrammar(cached) = driver.payload_grammar_spec(Mode::Read)?
+        else {
+            bail!("expected warm fully disclosed billing Read");
+        };
+        let warm_us = warm.elapsed().as_micros();
+        ensure!(std::sync::Arc::ptr_eq(&source, &cached), "warm Read should reuse the mounted source");
+        let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let bytes = source.len();
+        if let Some(dir) = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR") {
+            std::fs::write(std::path::Path::new(&dir).join(format!("{sha}.lark")), source.as_bytes())?;
+        }
         let (_, closing) =
             portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
         let mut verifiers = ReferenceSqlGrammar {
             tokenizer,
             checked: BTreeMap::new(),
         };
+        let construction = Instant::now();
         let (verifier, _) = verifiers.verifier_for(source)?;
+        let construction_us = construction.elapsed().as_micros();
         let cte = concat!(
             "WITH totals AS (SELECT MAX(CASE WHEN usage_invoices.meter_blocks > 0 ",
             "THEN usage_invoices.meter_blocks ELSE usage_invoices.invoiced_cents END) AS amount ",
@@ -486,6 +504,11 @@ mod tests {
                 &format!("{sql}{closing}"),
                 lark_bpe_proptest::worker_parser_limits().step_max_items,
             )?;
+            eprintln!("fully_disclosed_billing {}", serde_json::json!({
+                "case": case, "tree": tree.tree_id, "grammar_sha256": sha, "source_bytes": bytes,
+                "specialization_us": cold_us as u64, "warm_lookup_us": warm_us as u64,
+                "verifier_construction_us": construction_us as u64, "trace": trace
+            }));
             ensure!(
                 trace.is_accepted(),
                 "fully disclosed billing {case}: {trace:?}"
