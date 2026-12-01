@@ -372,8 +372,21 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     with torch.inference_mode():
+        # The CLI integration fixture shares this stock source; Rust still owns
+        # producer installation, sidecar binding and final checkpoint export.
+        import importlib.util
+
+        shpath = Path(__file__).with_name("shutter.py")
+        shspec = importlib.util.spec_from_file_location("shutter_fixture", shpath)
+        sh = importlib.util.module_from_spec(shspec)
+        shspec.loader.exec_module(sh)
         actions = {
             "prepare_pin": prepare_pin,
+            "prepare_intrinsic": sh.prepare,
+            "capture_intrinsic": lambda root: sh.capture(
+                root, root / "producer", "base"
+            ),
+            "fit_intrinsic": sh.fit_check,
             "prepare_rail": lambda root: prepare_pin(root, True),
             "prepare_rail_exact": lambda root: prepare_pin(
                 root, True, linear_null=True
@@ -383,7 +396,7 @@ if __name__ == "__main__":
             ),
             "capture_rail": capture_rail,
             "capture_shutter": capture_shutter,
-            "prepare_shutter": lambda root: prepare_pin(root, True, shutter=True),
+            "capture_overlay": sh.capture_overlay,
             "verify_pin": verify_pin,
             "propose": propose,
             "prepare_rail_spectral": lambda root: prepare_pin(

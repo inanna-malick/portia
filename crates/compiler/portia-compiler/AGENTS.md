@@ -92,3 +92,5 @@ A dynamic fit targeting an installed recurrent register pins its stock replay re
 
 The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered full-output-vocabulary logit row at each registered probe (up to 256 effective IDs per prefix); the hidden-state rail check covers every effective input ID at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
 
+
+`export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
