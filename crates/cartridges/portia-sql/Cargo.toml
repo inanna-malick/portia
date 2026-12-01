@@ -37,9 +37,10 @@ percent-encoding = "2.3"
 sqlparser.workspace = true
 proptest.workspace = true
 recursion.workspace = true
-regex = "1"
+memchr = "2"
 
 [build-dependencies]
+memchr = "2"
 llguidance = { workspace = true }
 serde_json.workspace = true
 

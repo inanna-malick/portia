@@ -66,7 +66,7 @@ pub(super) fn emit_scalar_args(
             out,
             "{arg}date: {dates} | \"(\" {arg}date \")\" | {arg}date_case"
         );
-        let _ = writeln!(out, "{arg}num: ( \"-\" | \"+\" )? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
+        let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
         let mut values = measures;
         values.push(format!(
             "EXISTS_OPEN d{depth}_exists_subquery_stmt \")\" | \"(\" d{depth}_subquery_stmt \")\""
@@ -85,9 +85,9 @@ pub(super) fn emit_scalar_args(
         }
         let nonliteral = values[1..].join(" | ");
         let _ = writeln!(out, "{arg}value: {arg}and ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
         if scope == "sc_" {
-            let _ = writeln!(out, "{arg}projection: K_NOT? ( \"-\" | \"+\" )? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
+            let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
             super::select_scoping::emit_window(
                 out,
                 &arg,
@@ -119,6 +119,6 @@ pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, s
         }
         let _ = writeln!(out, "{arg}core: {core} | \"(\" {arg}measure \")\" | K_CASE WHEN_HEAD {arg}predicate K_THEN {arg}number ( K_WHEN {arg}predicate K_THEN {arg}number )* ( K_ELSE {arg}number )? K_END");
         let _ = writeln!(out, "{arg}predicate: {arg}and ( K_OR {arg}and ){{0,2}}\n{arg}and: {arg}cmp ( K_AND {arg}cmp ){{0,3}}\n{arg}cmp: K_NOT? {arg}arg ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");
-        let _ = writeln!(out, "{arg}measure: ( \"-\" | \"+\" )? ( NUMERIC_LITERAL arg_arith_op )? {arg}core ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {arg}core | pg_non_bool_literal | \"(\" {arg}number \")\"\n{arg}number: {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}inner: {arg}measure ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?\n{arg}arg: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {arg}core | \"(\" {arg}arg \")\"");
+        let _ = writeln!(out, "{arg}measure: ADD_OP? ( NUMERIC_LITERAL arg_arith_op )? {arg}core ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {arg}core | pg_non_bool_literal | \"(\" {arg}number \")\"\n{arg}number: {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}inner: {arg}measure ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?\n{arg}arg: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {arg}core | \"(\" {arg}arg \")\"");
     }
 }

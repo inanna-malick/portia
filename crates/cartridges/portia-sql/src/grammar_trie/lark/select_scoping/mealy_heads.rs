@@ -53,7 +53,7 @@ fn emit_capped_projection(
 ) {
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1 )"
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1 )"
     );
     for k in 1..cap {
         let next = k + 1;
@@ -102,8 +102,8 @@ pub(super) fn emit_subquery(
         ("", "")
     };
     let aggregate = projections[1];
-    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT ( K_DISTINCT | K_ALL )? \"1\" {sub}from_sc{extra_exists}");
-    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT ( K_DISTINCT | K_ALL )? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}");
+    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}");
+    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
     for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
         let _ = writeln!(
@@ -132,7 +132,7 @@ pub(super) fn emit_wildcard_gated_mealy_select(
     let _ = writeln!(out, "{sc_any}\t: {wild_atom} | {non_wild_sc_col}");
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {non_wild_sc_col} {p}ms_1 | {wild_atom} {p}mw_1 | {agg_col} {p}ma_1 )"
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {non_wild_sc_col} {p}ms_1 | {wild_atom} {p}mw_1 | {agg_col} {p}ma_1 )"
     );
     for k in 1..MAX_SELECT_PROJECTION_COLS {
         let next = k + 1;
@@ -285,7 +285,7 @@ pub(super) fn emit_integrated_join_mealy_select(
     }
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {} )",
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {} )",
         head_branches.join(" | ")
     );
 

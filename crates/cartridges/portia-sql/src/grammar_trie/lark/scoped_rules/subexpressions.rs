@@ -2,10 +2,8 @@
 //! alternatives consume exactly one lexeme; parser groups preserve each
 //! terminal boundary and forward the caller’s llguidance scope parameter.
 use super::declaration;
-use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
-use std::sync::LazyLock;
 
 /// Each arm consumes exactly one lexeme and has the same continuation.
 fn lexical_choice<'a>(
@@ -78,70 +76,173 @@ pub(super) fn share_lexical_choices(grammar: &str) -> String {
     out
 }
 
-// The lowerer has already interned all literals. Match only sequences and
-// alternatives of whole generated rule references, or a quantified reference.
-// Parenthesized masks/parameter predicates and user-defined literals stay opaque.
-static GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    let rule = r"[a-z][A-Za-z0-9_]*(?:::_)?";
-    let operand = format!("{rule}[?*+]?");
-    Regex::new(&format!(
-        r"\(\s*{operand}(?:\s+(?:\|\s*)?{operand})+\s*\)[?*+]?|\b{rule}[?*+]"
-    ))
-    .expect("static generated-rule EBNF expression")
-});
-
-fn parser_body(line: &str) -> Option<(&str, &str)> {
-    if !line.as_bytes().first().is_some_and(u8::is_ascii_lowercase) || line.contains(['"', '/']) {
-        return None;
-    }
-    line.split_once(": ")
+// At this stage all literal and regex atoms have been interned. A candidate
+// group contains only generated nonterminals and EBNF operators. Predicates
+// and other parameter expressions are left untouched.
+#[derive(Debug)]
+struct Group {
+    span: std::ops::Range<usize>,
+    // Preorder index immediately after this subtree.
+    next: usize,
+    symbol: Option<usize>,
 }
 
-pub(super) fn share_repeated_groups(mut grammar: String) -> String {
-    let mut next_id = 0;
-    // Factoring inside out exposes containing groups. The pass bound limits
-    // assembler work; any unshared groups have their original exact meaning.
-    for _ in 0..5 {
-        let mut counts = HashMap::new();
-        for (_, body) in grammar.lines().filter_map(parser_body) {
-            for part in GROUP.find_iter(body) {
-                *counts.entry(part.as_str()).or_insert(0usize) += 1;
+#[derive(Default)]
+struct Symbol {
+    count: usize,
+    name: String,
+}
+
+#[derive(Default)]
+struct Groups<'a> {
+    nodes: Vec<Group>,
+    keys: HashMap<&'a str, usize>,
+    symbols: Vec<Symbol>,
+}
+
+impl<'a> Groups<'a> {
+    fn start(&mut self, offset: usize) -> usize {
+        let i = self.nodes.len();
+        self.nodes.push(Group {
+            span: offset..offset,
+            next: i + 1,
+            symbol: None,
+        });
+        i
+    }
+
+    fn finish(&mut self, i: usize, end: usize, source: &'a str) {
+        let next = self.nodes.len();
+        let node = &mut self.nodes[i];
+        node.span.end = end;
+        node.next = next;
+        let text = &source[node.span.clone()];
+        let symbol = *self.keys.entry(text).or_insert_with(|| {
+            let id = self.symbols.len();
+            self.symbols.push(Symbol::default());
+            id
+        });
+        self.symbols[symbol].count += 1;
+        node.symbol = Some(symbol);
+    }
+
+    fn scan(&mut self, source: &'a str) {
+        let mut offset = 0;
+        let mut stack = Vec::new();
+        for line in source.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            if !line.as_bytes()[0].is_ascii_lowercase() || line.contains(['"', '/']) {
+                continue;
+            }
+            let Some((_, body)) = line.split_once(": ") else {
+                continue;
+            };
+            // Parameter calculations and guards are llguidance expressions, outside EBNF.
+            let body = body.split_once(" %if ").map_or(body, |(rhs, _)| rhs);
+            if body.contains("::")
+                && body
+                    .split("::")
+                    .skip(1)
+                    .any(|suffix| !suffix.starts_with('_'))
+            {
+                continue;
+            }
+            let base = start + (body.as_ptr() as usize - line.as_ptr() as usize);
+            let bytes = body.as_bytes();
+            let mut i = 0;
+            stack.clear();
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => {
+                        stack.push(self.start(base + i));
+                        i += 1;
+                    }
+                    b')' => {
+                        i += 1;
+                        if bytes
+                            .get(i)
+                            .is_some_and(|b| matches!(b, b'?' | b'*' | b'+'))
+                        {
+                            i += 1;
+                        }
+                        if let Some(node) = stack.pop() {
+                            self.finish(node, base + i, source);
+                        }
+                    }
+                    b'?' | b'*' | b'+' => {
+                        let mut pos = i;
+                        while pos > 0
+                            && (bytes[pos - 1].is_ascii_alphanumeric()
+                                || matches!(bytes[pos - 1], b'_' | b':'))
+                        {
+                            pos -= 1;
+                        }
+                        if pos < i && bytes[pos].is_ascii_lowercase() {
+                            let node = self.start(base + pos);
+                            self.finish(node, base + i + 1, source);
+                        }
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
             }
         }
-        let mut names = HashMap::new();
-        let mut definitions = String::new();
-        let mut out = String::with_capacity(grammar.len());
-        for line in grammar.lines() {
-            if let Some((name, body)) = parser_body(line) {
-                let _ = write!(out, "{name}: ");
-                let mut cursor = 0;
-                for part in GROUP.find_iter(body) {
-                    let text = part.as_str();
-                    if counts[text] < 2 {
-                        continue;
-                    }
-                    let rule = names.entry(text).or_insert_with(|| {
-                        let arg = if text.contains("::_") { "::_" } else { "" };
-                        let rule = format!("expr_group_{next_id}{arg}");
-                        next_id += 1;
-                        let _ = writeln!(definitions, "{rule}: {text}");
-                        rule
-                    });
-                    out.push_str(&body[cursor..part.start()]);
-                    out.push_str(rule);
-                    cursor = part.end();
-                }
-                out.push_str(&body[cursor..]);
-            } else {
-                out.push_str(line);
+        for (id, symbol) in self.symbols.iter_mut().enumerate() {
+            if symbol.count > 1 {
+                symbol.name = format!("expr_group_{id}");
             }
+        }
+    }
+
+    fn emit(
+        &self,
+        source: &str,
+        bytes: std::ops::Range<usize>,
+        nodes: std::ops::Range<usize>,
+        out: &mut String,
+    ) {
+        let mut i = nodes.start;
+        let mut cursor = bytes.start;
+        while i < nodes.end {
+            let node = &self.nodes[i];
+            if let Some(id) = node.symbol {
+                let symbol = &self.symbols[id];
+                if symbol.count > 1 {
+                    out.push_str(&source[cursor..node.span.start]);
+                    out.push_str(&symbol.name);
+                    if source[node.span.clone()].contains("::_") {
+                        out.push_str("::_");
+                    }
+                    cursor = node.span.end;
+                    i = node.next;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out.push_str(&source[cursor..bytes.end]);
+    }
+}
+
+pub(super) fn share_repeated_groups(grammar: String) -> String {
+    let mut groups = Groups::default();
+    groups.scan(&grammar);
+    let mut out = String::with_capacity(grammar.len());
+    groups.emit(&grammar, 0..grammar.len(), 0..groups.nodes.len(), &mut out);
+    let mut defined = vec![false; groups.symbols.len()];
+    for (i, node) in groups.nodes.iter().enumerate() {
+        let Some(id) = node.symbol else { continue };
+        if !defined[id] && groups.symbols[id].count > 1 {
+            defined[id] = true;
+            out.push_str(&groups.symbols[id].name);
+            if grammar[node.span.clone()].contains("::_") {
+                out.push_str("::_");
+            }
+            out.push_str(": ");
+            groups.emit(&grammar, node.span.clone(), i + 1..node.next, &mut out);
             out.push('\n');
         }
-        if definitions.is_empty() {
-            break;
-        }
-        out.push_str(&definitions);
-        grammar = out;
     }
-    grammar
+    out
 }

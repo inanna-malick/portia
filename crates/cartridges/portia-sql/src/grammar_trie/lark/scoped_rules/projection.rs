@@ -141,6 +141,16 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
     for line in grammar.lines() {
         if let Some((name, params, body)) = declaration(line) {
             let current = ladders.stages.get(name).copied();
+            // Only projection-state productions and their direct callers use
+            // the position field. Copy all other typed expression families at once.
+            if current.is_none()
+                && !["_ms_", "_ma_", "_mm_"]
+                    .iter()
+                    .any(|stage| body.contains(stage))
+            {
+                let _ = writeln!(out, "{name}{params}: {body}");
+                continue;
+            }
             let Some(rhs) = ladders.body(body, current) else {
                 return grammar;
             };
