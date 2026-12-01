@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import threading
@@ -57,12 +58,12 @@ def load_deflation_safetensors_cached(
     spec_sha16: str | None = None,
     expected_sha256: str | None = None,
     cache_key_override: str | None = None,
+    measured_sibling_archive: bool = False,
     d_model: int | None = None,
 ) -> CachedDeflationBasis:
     """Load `"basis"` (`[k, D]`), optional `"rank_valid_mask"`, `"mu_bg"`, `"sigma_inv"`,
     `"sigma_inv_sqrt"`, `"sigma_sqrt"`, and `"retained_mask"` from `.safetensors`."""
-    from safetensors import safe_open
-    from safetensors.torch import load_file
+    from safetensors.torch import load
 
     exp_sha64 = str(expected_sha256).strip().lower() if expected_sha256 and str(expected_sha256).strip() else None
     sha_key = (
@@ -70,7 +71,9 @@ def load_deflation_safetensors_cached(
         if cache_key_override is not None and str(cache_key_override).strip()
         else (exp_sha64 or (str(spec_sha16).strip() if spec_sha16 is not None else ""))
     )
-    if sha_key and sha_key in _DEFLATION_SAFETENSORS_LRU:
+    if measured_sibling_archive and (exp_sha64 is None or spec_sha16 or cache_key_override):
+        raise ValueError("a measured sibling archive requires its full file SHA-256")
+    if sha_key and sha_key in _DEFLATION_SAFETENSORS_LRU and not measured_sibling_archive:
         entry = _DEFLATION_SAFETENSORS_LRU[sha_key]
         _DEFLATION_SAFETENSORS_LRU.move_to_end(sha_key)
         if exp_sha64 is not None and entry.file_sha256 and entry.file_sha256 != exp_sha64:
@@ -105,9 +108,26 @@ def load_deflation_safetensors_cached(
                 )
             return entry
 
-    with safe_open(str(st_path), framework="pt", device="cpu") as sf:
-        meta_dict = dict(sf.metadata() or {})
-    tensors = load_file(str(st_path), device="cpu")
+    # Decode the same immutable bytes whose digest was checked, including their metadata.
+    tensors = load(raw_bytes)
+    header_end = 8 + int.from_bytes(raw_bytes[:8], "little")
+    meta_dict = dict(json.loads(raw_bytes[8:header_end]).get("__metadata__", {}))
+    if measured_sibling_archive:
+        if set(tensors) != {"basis", "rank_valid_mask", "retained_mask"}:
+            raise ValueError("measured sibling archive requires basis, rank_valid_mask and retained_mask")
+        rows = tensors["basis"]
+        if rows.dtype != torch.float64 or rows.ndim != 2 or min(rows.shape) < 1:
+            raise ValueError("measured sibling basis must contain unrounded F64 rows")
+        rank = tensors["rank_valid_mask"]
+        keep = tensors["retained_mask"]
+        for mask, size in ((rank, rows.shape[0]), (keep, rows.shape[1])):
+            if mask.dtype != torch.uint8 or mask.shape != (size,) or (mask > 1).any():
+                raise ValueError("invalid measured sibling rank or retained mask")
+        valid = rows[rank.bool()]
+        if (rows[~rank.bool()] != 0).any() or (valid[:, ~keep.bool()] != 0).any():
+            raise ValueError("measured sibling rank mask or retained mask disagrees with basis rows")
+        if not torch.allclose(valid @ valid.T, torch.eye(len(valid), dtype=torch.float64), atol=1e-8, rtol=0):
+            raise ValueError("measured sibling basis contains an invalid active rank")
 
     def _pick_tensor(base_name: str) -> torch.Tensor | None:
         if spec_sha16:
