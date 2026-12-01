@@ -200,6 +200,24 @@ pub struct RelationalCursors {
     pub background: usize,
 }
 
+/// A two-arm semantic measurement on one registered world and fold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticTwin {
+    pub source: String,
+    pub cursors: [usize; 2],
+}
+
+/// Per-slot control arms and independently registered diode supervision. Native
+/// port rows use the slot's ternary event. Each sensor has its own binary target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticControlHistories {
+    pub pairs: Vec<SemanticTwin>,
+    pub ports: BTreeMap<String, BTreeSet<usize>>,
+    pub sensors: BTreeMap<String, Vec<[usize; 2]>>,
+}
+
 /// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,6 +228,8 @@ pub struct PhysicalFitHistories {
     pub native_cursors: BTreeMap<String, Vec<usize>>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub relational: BTreeMap<String, Vec<RelationalCursors>>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub semantic_twins: BTreeMap<String, SemanticControlHistories>,
     /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
@@ -228,7 +248,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
