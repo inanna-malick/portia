@@ -365,7 +365,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         ],
     )];
     let GrammarCartridgeSpec::LarkGrammar(dispatch_read_lark) =
-        compile_portable_lark_grammar_for_schemas(&dispatch_schemas, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&dispatch_schemas, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected Read LarkGrammar for dispatch_queue_entries");
     };
@@ -425,7 +425,7 @@ fn shared_pk_join_using_and_consistent_case_keywords_prevent_bpe_alias_hijacks()
         }]),
     ];
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-        compile_portable_lark_grammar_for_schemas(&org_schemas, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&org_schemas, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected Read LarkGrammar for organizations + org_memberships");
     };

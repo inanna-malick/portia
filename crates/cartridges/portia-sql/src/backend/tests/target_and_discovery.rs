@@ -350,7 +350,7 @@ fn guarded_backend_rejects_an_updatable_view_before_any_trigger_runs() {
 fn sqlite_view_computed_columns_infer_types_out_of_order_and_preserve_numeric_lark_partition() {
     use portia_core::{GrammarCartridgeSpec, Mode};
     use crate::schema::RelationKind;
-    use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;
+    use crate::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;
 
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
@@ -458,7 +458,7 @@ fn sqlite_view_computed_columns_infer_types_out_of_order_and_preserve_numeric_la
     // Verify `numeric_exprs.rs` places `seats` (a homonym shared with `workspaces.seats`) and
     // `total_overage` in `SCHEMA_NUM_COLUMN_IDENT` rather than `SCHEMA_NON_NUM_COLUMN_IDENT`!
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-        compile_portable_lark_grammar_for_schemas(&all_schemas, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&all_schemas, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected LarkGrammar");
     };

@@ -54,9 +54,10 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
 
     let read_suite = GrammarAuditSuite {
         name: "select_scoping_and_word_boundaries_read".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &schemas,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             unresolved_alias.into(),
@@ -258,9 +259,10 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     ];
     let write_suite = GrammarAuditSuite {
         name: "dml_scalar_and_required_text_pk_write".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &write_schemas,
             Mode::Write,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "UPDATE t1 SET t1_only_num = t1.t1_only_num + 1 WHERE t1.id = 1;".into(),
@@ -318,9 +320,10 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
 
     let sqlite_read_suite = GrammarAuditSuite {
         name: "room3_three_table_using_agg_and_bounds_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &three_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // 2-of-3 table USING on shared column `acct_id` (both with and without projecting `acct_id`):
@@ -489,9 +492,10 @@ fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqu
 
     let read_suite = GrammarAuditSuite {
         name: "using_all_four_dead_ends_6tbl_read".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &six_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // (a) & (b): Unqualified `USING (left_id)` in `WHERE`, `HAVING`, `ORDER BY`, and scalar/agg functions with `>= 5` tables probed:
@@ -557,9 +561,10 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         composite_without_rowid,
         pure_junction,
     ];
-    let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas(
+    let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
         &schemas,
         Mode::Write,
+        crate::SqlDialectKind::Sqlite,
     ));
     assert!(
         !write_lark.contains("{0,15}") && !write_lark.contains("{1,16}"),
@@ -695,9 +700,10 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
     ];
     let four_suite = GrammarAuditSuite {
         name: "four_table_using_left_composite_collision".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &four_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // Non-colliding 3-table 2-USING chain (`t0` lacks `c_key`, `t3` lacks `a_key`):
@@ -733,9 +739,10 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         .collect();
     let eight_suite = GrammarAuditSuite {
         name: "eight_tables_all_shared_using".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &eight_shared,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "SELECT org_id, val_6, val_7 FROM tbl_6 JOIN tbl_7 USING (org_id) WHERE org_id = 42;".into(),

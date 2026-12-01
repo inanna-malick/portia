@@ -7,7 +7,7 @@ use lark_bpe_proptest::{
 };
 use portia_core::{GrammarCartridgeSpec, Mode};
 use portia_sql::schema::TableSchema;
-use portia_sql::grammar_trie::compile_portable_lark_grammar_for_schemas;
+use portia_sql::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::SqlxMultiDbBackend;
 use proptest::prelude::*;
@@ -22,7 +22,7 @@ fn hex_schema_lark_grammar() -> String {
     .unwrap();
     let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
     let tables: Vec<TableSchema> = graph.tables.values().cloned().collect();
-    match compile_portable_lark_grammar_for_schemas(&tables, Mode::Read) {
+    match compile_portable_lark_grammar_for_schemas_for_dialect(&tables, Mode::Read, portia_sql::SqlDialectKind::Sqlite) {
         GrammarCartridgeSpec::LarkGrammar(g) => g,
         other => panic!("expected LarkGrammar, got {other:?}"),
     }

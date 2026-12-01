@@ -15,7 +15,6 @@ use proptest::prelude::*;
 
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::{
-    compile_portable_lark_grammar_for_schemas,
     compile_portable_lark_grammar_for_schemas_for_dialect,
 };
 
@@ -233,7 +232,7 @@ fn explicit_cte_output_columns_bind_and_continue_after_a_correlated_aggregate() 
         ),
     ];
     let prefix = "WITH alternatives(tier,credit) AS (SELECT classes.label,SUM(facts.units*(SELECT tariffs.unit_price FROM tariffs WHERE tariffs.class_id=classes.class_id AND tariffs.day<=10 ORDER BY tariffs.day DESC LIMIT 1)) FROM facts JOIN classes ON classes.class_id IN (SELECT class_id FROM tariffs WHERE day<=facts.units) GROUP BY classes.class_id,classes.label ORDER BY classes.label)";
-    let grammar = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read);
+    let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, crate::SqlDialectKind::Sqlite);
     let verifier = build_sql_verifier(grammar);
     for tail in [
         "SELECT tier,credit FROM alternatives ORDER BY credit;",
@@ -515,7 +514,7 @@ fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
             ("INSERT INTO t VALUES (1, 'x', ABS(CAST(ROUND(1) AS INTEGER)), 0, 'z');", false),
         ]),
     ] {
-        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas(&schemas, mode));
+        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, mode, crate::SqlDialectKind::Sqlite));
         for (sql, accepted) in expressions {
             let verdict = verifier.verify_string_greedy(sql).unwrap();
             assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
@@ -709,9 +708,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
 
     let read_suite = GrammarAuditSuite {
         name: "homonym_read_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &homonym_schemas,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "SELECT * FROM t1 WHERE id = 42 AND v = 7;".into(),
@@ -730,9 +730,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
 
     let write_suite = GrammarAuditSuite {
         name: "homonym_write_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &homonym_schemas,
             Mode::Write,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "UPDATE t1 SET v = 99 WHERE id = 1;".into(),
@@ -755,9 +756,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
     let wide_cols: Vec<ColumnSchema> = (0..10)
         .map(|k| col_nn(&format!("c{k}"), "INTEGER"))
         .collect();
-    let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
+    let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas_for_dialect(
         &[TableSchema::new("wide", wide_cols)],
         Mode::Write,
+        crate::SqlDialectKind::Sqlite,
     ));
     assert!(wide
         .verify_string_greedy(
@@ -787,7 +789,7 @@ proptest! {
             TableSchema::new("t1", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
             TableSchema::new("t2", vec![col_pk("id", "INTEGER"), col_nn("v", "TEXT")]),
         ];
-        let lark = extract_lark(compile_portable_lark_grammar_for_schemas(&schemas, Mode::Write));
+        let lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Write, crate::SqlDialectKind::Sqlite));
         let valid_sql = "INSERT INTO t2 (id, v) VALUES (7, 'ok');";
         let harness = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap();
         let part_strat = arb_token_partition_for_bytes(harness.clone(), valid_sql.as_bytes().to_vec());
