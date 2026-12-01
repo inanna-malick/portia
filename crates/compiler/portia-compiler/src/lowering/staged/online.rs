@@ -98,6 +98,7 @@ impl<'a> StageForwardRequest<'a> {
         installed_substrate_sha256: &'a str,
         alloc: &RegisterAllocationPlan,
         stage: &CaptureStageSpec,
+        original_stage: &CaptureStageSpec,
         pass: StagePass,
         mounted_groups: &'a BTreeSet<usize>,
         manifest: Option<&'a WireCartridgeManifestJson>,
@@ -123,19 +124,14 @@ impl<'a> StageForwardRequest<'a> {
             ));
         }
         let source = &evidence.physical_histories;
-        let explicit = source.receiver_rows.get(&stage.stage_index);
         let order = stage.receiver_inputs(alloc);
-        if explicit.is_some_and(|m| m.keys().any(|i| *i >= order.len())) {
-            return Err(bad("unallocated online receiver override"));
-        }
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
         for (i, key) in order.into_iter().enumerate() {
-            let rows = match explicit.and_then(|x| x.get(&i)) {
-                Some(indices) => indices.clone(),
-                None => source_rows(key, stage, alloc, evidence)?,
-            };
+            let rows = original_stage
+                .registered_rows(key, stage, alloc, evidence)?
+                .ok_or_else(|| bad(format!("missing registered physical inputs for {key:?}")))?;
             if rows.is_empty() {
                 return Err(bad(format!(
                     "stage {} lacks measured physical histories for {key:?}",
@@ -198,12 +194,74 @@ impl<'a> StageForwardRequest<'a> {
     }
 }
 
+impl CaptureStageSpec {
+    fn registered_rows(
+        &self,
+        key: ReceiverInput,
+        selected: &Self,
+        alloc: &RegisterAllocationPlan,
+        evidence: &FitEvidence,
+    ) -> Result<Option<Vec<usize>>, V2CompilerError> {
+        let canonical = self.receiver_inputs(alloc);
+        let index = canonical
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| bad("receiver is outside original stage allocation"))?;
+        if let Some(overrides) = evidence
+            .physical_histories
+            .receiver_rows
+            .get(&self.stage_index)
+        {
+            if overrides.keys().any(|i| *i >= canonical.len()) {
+                return Err(bad("unallocated online receiver override"));
+            }
+            if let Some(rows) = overrides.get(&index) {
+                for &id in rows {
+                    evidence
+                        .physical_histories
+                        .tapes
+                        .get(id)
+                        .ok_or_else(|| bad("unregistered receiver override tape"))?
+                        .verify_effective_banks(&BTreeSet::new())?;
+                }
+                return Ok((!rows.is_empty()).then(|| rows.clone()));
+            }
+        }
+        source_rows(key, selected, alloc, evidence)
+    }
+
+    /// A missing registered operand omits a diagnostic group. Corrupt or crossed custody is an error.
+    pub fn has_registered_inputs(
+        &self,
+        alloc: &RegisterAllocationPlan,
+        evidence: &FitEvidence,
+        group: usize,
+    ) -> Result<bool, V2CompilerError> {
+        if !self.receiver_groups.contains(&group) {
+            return Err(bad(
+                "physical input selection uses a group from another stage",
+            ));
+        }
+        let mut selected = self.clone();
+        selected.receiver_groups = BTreeSet::from([group]);
+        for key in selected.receiver_inputs(alloc) {
+            if self
+                .registered_rows(key, &selected, alloc, evidence)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn source_rows(
     key: ReceiverInput,
     stage: &CaptureStageSpec,
     allocation: &RegisterAllocationPlan,
     evidence: &FitEvidence,
-) -> Result<Vec<usize>, V2CompilerError> {
+) -> Result<Option<Vec<usize>>, V2CompilerError> {
     use EvidenceRole as R;
     use ReceiverInput as K;
     let (trigger, layer) = match key {
@@ -212,11 +270,7 @@ fn source_rows(
         | K::Off(t, l)
         | K::OffResidual(t, l)
         | K::HeadwindGuard(t, l, _) => (t, l),
-        K::Pin(_) | K::NaturalKey(..) | K::BackgroundKey(..) => {
-            return Err(bad(format!(
-                "physical port {key:?} requires registered source-cursor histories"
-            )))
-        }
+        K::Pin(_) | K::NaturalKey(..) | K::BackgroundKey(..) => return Ok(None),
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -257,11 +311,9 @@ fn source_rows(
         let Some(labels) = evidence.stages.get(name) else {
             continue;
         };
-        let tapes = evidence
-            .physical_histories
-            .rows
-            .get(name)
-            .ok_or_else(|| bad(format!("{name}: no complete physical histories")))?;
+        let Some(tapes) = evidence.physical_histories.rows.get(name) else {
+            return Ok(None);
+        };
         if labels.len() != tapes.len() {
             return Err(bad(format!(
                 "{name}: physical histories do not cover evidence rows"
@@ -299,17 +351,13 @@ fn source_rows(
             if !wanted {
                 continue;
             }
-            let id = index.ok_or_else(|| {
-                bad(format!(
-                    "{name}: row {} requires a physically unreplayable intervention",
-                    label.row
-                ))
-            })?;
+            let Some(id) = *index else { return Ok(None) };
             let origin = evidence
                 .physical_histories
                 .tapes
                 .get(id)
                 .ok_or_else(|| bad("unregistered physical history"))?;
+            origin.verify_effective_banks(&BTreeSet::new())?;
             if (&origin.world_id, &origin.pack, origin.fold, origin.role)
                 != (&label.world_id, &label.pack, label.fold, label.role)
             {
@@ -322,7 +370,7 @@ fn source_rows(
             }
         }
     }
-    Ok(out)
+    Ok((!out.is_empty()).then_some(out))
 }
 
 impl StageForwardRequest<'_> {
@@ -451,6 +499,7 @@ pub struct OnlineLayout {
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
     pub bank_routing: Option<BankRoutingPlan>,
+    pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
     pub plan_sha256: String,
     pub widened_slots: usize,
@@ -493,6 +542,10 @@ impl OnlineLayout {
             allocation,
             evidence: evidence.clone(),
             bank_routing: plan.bank_routing.clone(),
+            program: plan
+                .fitting
+                .clone()
+                .ok_or_else(|| bad("physical fit plan lacks declared program"))?,
             checkpoint,
             plan_sha256: format!(
                 "{:x}",

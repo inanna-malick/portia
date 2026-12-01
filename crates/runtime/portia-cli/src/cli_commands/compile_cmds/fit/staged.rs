@@ -115,6 +115,7 @@ impl Run<'_> {
             &self.substrate,
             &self.layout.allocation,
             stage,
+            &self.stages[stage.stage_index],
             pass,
             groups,
             manifest,
