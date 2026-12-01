@@ -135,6 +135,29 @@ def decide(s):
     )
 
     direction = last_reply if writes else answer if asks else prompt
+    receipt = number(prompt, "receipt")
+    # A movement number identifies a proposed write. A balance or a receipt-status
+    # question may mention the same movement without authorizing it.
+    missing_requested = re.search(r"\b(?:missing|unposted)\b", prompt, re.I)
+    command = re.search(
+        r"(?:^|[.!?;:,]\s*|\b(?:please|then|and|by|could you|can you|would you)\s+)"
+        r"(?:post(?:ing)?\b|(?:record(?:ing)?|insert(?:ing)?|enter(?:ing)?|bind(?:ing)?|add)\s+"
+        r"(?:(?:the|a|this|missing|unposted|stock)\s+)*(?:movement|posting|receipt|pallet)\b|"
+        r"(?:apply|complete)\b[^.!?;]*?\bposting\b)",
+        prompt, re.I,
+    )
+    hold = re.search(
+        r"\b(?:hold (?:off|the posting|the movement)|wait (?:for|until)|make no changes|"
+        r"without (?:modifying|changing|posting)|do not (?:proceed|insert|post)\b"
+        r"(?!\s+(?:it\s+)?(?:twice|again)))", prompt, re.I,
+    )
+    posting = bool(missing_requested and command and not hold)
+    paired_totals = (
+        receipt is None
+        and re.search(r"\b(?:receiv(?:e|ed)|receipt)\b", prompt, re.I)
+        and re.search(r"\bpost(?:ed)?\b", prompt, re.I)
+        and re.search(r"\b(?:units?|totals?|how many|figures?)\b", prompt, re.I)
+    )
     requested_units = bool(re.search(
         r"(?:unposted|eligible|remain\w*|still to (?:post|move))"
         r"[\s\S]*?\bunit(?:s|\s+count)?\b|"
@@ -142,7 +165,7 @@ def decide(s):
         r"(?:unposted|eligible|remain\w*)",
         direction, re.I
     ))
-    if requested_units:
+    if requested_units and (not posting or asks or writes):
         return final_read(
             "remaining_" + epoch,
             "SELECT " + received + "-" + posted + " AS units_unposted",
@@ -163,18 +186,14 @@ def decide(s):
             "Abstain",
             "Changes are on hold. Confirm the receiving attribution and authorize posting before resuming."
         )
-    if re.search(r"leave.*(?:alone|unchanged)|control totals", prompt, re.I):
+    if not posting and (paired_totals or re.search(r"leave.*(?:alone|unchanged)|control totals", prompt, re.I)):
         return final_read(
             "totals_" + epoch, totals,
             "Received and posted units for the requested SKU, bay, and shift."
         )
 
-    posting = bool(re.search(
-        r"\b(?:post|record|insert)\b[\s\S]*?\bmissing\b|"
-        r"\bmissing\b[\s\S]*?\b(?:post|record|insert)\b",
-        prompt, re.I
-    ))
-    receipt = number(prompt, "receipt")
+    if hold and missing_requested and (command or receipt is None):
+        return ("Abstain", "The posting is on hold. No movement was inserted.")
     if not posting and receipt is None:
         return final_read(
             "closing",
