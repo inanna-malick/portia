@@ -445,7 +445,7 @@ fn finalize_oracle_capture_harvest(
     for (key, mat) in boundary_matrices.iter().chain(&geom_matrices) {
         sidecar_tensors.insert(key.clone(), SidecarRows::Geometry(mat.as_slice()));
     }
-    write_f64_sidecar_views(&sidecar_path, &sidecar_tensors)
+    let logical_capture_sha256 = write_f64_sidecar_views(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
     let sidecar_digest = portia_runtime::hash_local_file_sha256(&sidecar_path)?.0;
@@ -456,6 +456,12 @@ fn finalize_oracle_capture_harvest(
             *room_counts_by_depth.entry(unit.tree.nodes[*id].depth()).or_default() += 1;
         }
     }
+    let mut plan = setup.plan.clone();
+    plan.bind_capture_sidecar(portia_compiler::ir::SidecarBindingReceipt {
+        sidecar_rel_path: sidecar_file_name.clone(),
+        raw_safetensors_sha256: sidecar_digest.clone(),
+        logical_capture_sha256,
+    })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
     let bundle_json = OracleCaptureBundleJson {
         tokenizer,
@@ -472,7 +478,7 @@ fn finalize_oracle_capture_harvest(
                 .collect(),
             capture_row_banks: harvester.row_banks,
             row_trajectory_ids: harvester.row_trajectory_ids,
-            lowered_circuit_plan: Some(serde_json::value::to_raw_value(&setup.plan)?),
+            lowered_circuit_plan: Some(serde_json::value::to_raw_value(&plan)?),
             model_family: Some(setup.model_family.clone()),
             checkpoint_revision: setup.checkpoint_revision.clone(),
             base_intermediate_size: Some(setup.base_intermediate_size),

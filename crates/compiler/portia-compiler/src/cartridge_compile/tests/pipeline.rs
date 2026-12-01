@@ -8,15 +8,13 @@ use portia_core::{CartridgeBank, LayerIndex, Mode};
 use std::collections::BTreeMap;
 
 #[test]
-fn compile_cartridge_rejects_zero_stages_and_unvalidated_domain_plans() {
+fn generic_compile_requires_a_validator_for_every_embedded_domain_plan() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("capture.json");
     let output = dir.path().join("cartridge.json");
-    for (count, expected) in [
-        (0, "causal_stage_count must be positive"),
-        (1, "requires an explicit domain plan validator"),
-    ] {
-        let capture = serde_json::json!({"lowered_circuit_plan": {"causal_stage_count": count}});
+    for plan in [serde_json::json!({"causal_stage_count": 0}),
+                 serde_json::json!({"schema_version": "portia-circuit-plan-v2", "domain_spec":{"domain":"sql"}})] {
+        let capture = serde_json::json!({"lowered_circuit_plan": plan});
         std::fs::write(&input, serde_json::to_vec(&capture).unwrap()).unwrap();
         let err = compile_cartridge(
             &input,
@@ -25,7 +23,7 @@ fn compile_cartridge_rejects_zero_stages_and_unvalidated_domain_plans() {
             &output,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert!(format!("{err:#}").contains("requires an explicit domain plan validator"), "{err:#}");
         assert!(!output.exists());
     }
 }

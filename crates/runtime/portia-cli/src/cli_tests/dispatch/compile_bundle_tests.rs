@@ -63,9 +63,9 @@ fn compile_standalone_sql_plans_from_catalog() {
         run_compile(&out, &["--emit-circuit-plan", "--model", model]).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
-        assert_eq!(json["d_model"], dim);
-        assert_eq!(json["target_layer"], layer);
-        let abstain = json["shared_induction_ledges"]
+        assert_eq!(json["domain_spec"]["d_model"], dim);
+        assert_eq!(json["domain_spec"]["target_layer"], layer);
+        let abstain = json["domain_spec"]["shared_induction_ledges"]
             .as_array()
             .unwrap()
             .iter()
@@ -75,7 +75,7 @@ fn compile_standalone_sql_plans_from_catalog() {
         let vocab = &vocab["model"]["vocab"];
         assert_eq!(abstain["promote_token_id"], vocab["The"]);
         assert_eq!(abstain["suppress_token_ids"], serde_json::json!([vocab["SELECT"],vocab["UPDATE"],vocab["INSERT"],vocab["DELETE"]]));
-        assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
+        assert!(json["domain_spec"]["payload_diodes"]["result_array_open_diode"].is_object());
         let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(plan).unwrap(), json);
@@ -327,7 +327,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
     let mut previous = String::new();
     existing.read_to_string(&mut previous).unwrap();
     assert_eq!(previous, "previous");
-    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None).unwrap();
+    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None, portia_sql::recipes::CaptureRecipeSelection::Recorded).unwrap();
     assert_eq!(
         fs::read(out).unwrap(),
         serde_json::to_vec_pretty(&plan).unwrap()
@@ -343,44 +343,38 @@ fn capture_export_preserves_the_recorded_router_selection() {
     run_compile(&out, &["--emit-circuit-plan", "--model", "2b-base"]).unwrap();
     let mut recorded: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
+    // Worker precision is independent of BF16 checkpoint storage. Replayed CPU captures ran FP32.
+    recorded["topology"]["compatibility"]["compute_dtype"] = "float32".into();
     let selection = "exit_speaker_boost_rules";
-    let defaults = recorded["orient_router"][selection].clone();
-    for rules in [
-        None,
-        Some(serde_json::json!([])),
-        Some(serde_json::json!(["R0_chitchat_ask"])),
-    ] {
-        let router = recorded["orient_router"].as_object_mut().unwrap();
-        router.remove(selection);
-        if let Some(value) = &rules {
-            router.insert(selection.into(), value.clone());
-        }
-        let wrapped = serde_json::json!({
-            "schema_version": "portia-circuit-plan-v2",
-            "placement": {"placement_kind": "dynamic_runtime_span"},
-            "domain_spec": {"domain": "sql", "legacy_sql_plan": recorded},
-        });
-        for wire_plan in [&recorded, &wrapped] {
-            let metadata = serde_json::json!({"lowered_circuit_plan": wire_plan});
-            fs::write(&capture, metadata.to_string()).unwrap();
-            run_compile(
-                &out,
-                &[
-                    "--input-json",
-                    capture.to_str().unwrap(),
-                    "--emit-circuit-plan",
-                ],
-            )
-            .unwrap();
-            let emitted: serde_json::Value =
-                serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
-            assert_eq!(
-                emitted["orient_router"][selection],
-                *rules.as_ref().unwrap_or(&defaults)
-            );
-            assert_eq!(emitted["d_model"], 2048);
-        }
+    let defaults = recorded["domain_spec"]["orient_router"][selection].clone();
+    for selection in [serde_json::json!([]), serde_json::json!(["R0_chitchat_ask"])] {
+        recorded["domain_spec"]["orient_router"]["exit_speaker_boost_rules"] = selection;
+        fs::write(&capture, serde_json::json!({"lowered_circuit_plan": recorded}).to_string()).unwrap();
+        run_compile(&out, &["--input-json", capture.to_str().unwrap(), "--emit-circuit-plan"]).unwrap();
+        let emitted: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(emitted, recorded);
     }
+    let flags = ["--input-json", capture.to_str().unwrap(), "--emit-circuit-plan", "--refresh-sql-recipe"];
+    assert!(run_compile(&out, &flags).is_err(), "recipe refresh requires a measured site");
+    let layer = recorded["domain_spec"]["target_layer"].as_u64().unwrap();
+    let mut measured = serde_json::json!({"lowered_circuit_plan":recorded, "model_family":"Qwen/Qwen3.5-2B-Base"});
+    measured["activations"][layer.to_string()] = serde_json::json!([vec![0.0; 2048]]);
+    if let Some(aux) = recorded["domain_spec"]["aux_layer"].as_u64() {
+        fs::write(&capture, measured.to_string()).unwrap();
+        assert!(run_compile(&out, &flags).is_err(), "every requested auxiliary site needs measured rows");
+        measured["activations"][aux.to_string()] = serde_json::json!([vec![0.0; 2048], vec![0.0;2048]]);
+        fs::write(&capture, measured.to_string()).unwrap();
+        assert!(run_compile(&out, &flags).is_err(), "mismatched target/aux physical row counts");
+        measured["activations"][aux.to_string()] = serde_json::json!([vec![0.0; 2048]]);
+    }
+    fs::write(&capture, measured.to_string()).unwrap();
+    run_compile(&out, &flags).unwrap();
+    let fresh: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(fresh["domain_spec"]["orient_router"][selection], defaults);
+    assert_eq!(fresh["topology"], recorded["topology"]);
+    recorded["domain_spec"]["orient_router"].as_object_mut().unwrap().remove(selection);
+    fs::write(&capture, serde_json::json!({"lowered_circuit_plan": recorded}).to_string()).unwrap();
+    assert!(run_compile(&out, &["--input-json", capture.to_str().unwrap(), "--emit-circuit-plan"]).is_err());
 }
 
 #[test]
@@ -464,8 +458,8 @@ fn compile_cartridge_preserves_original_plan_capture_sha256() {
     let checkpoint = SqlRecipeSnapshot::open(dir.path(), Some("Qwen/Qwen3.5-0.8B-Base")).unwrap();
     let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, 16, None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
     let mut wire = serde_json::to_value(plan).unwrap();
-    wire["aux_layer"] = serde_json::Value::Null;
-    wire["width_scale"] = serde_json::json!(1);
+    wire["domain_spec"]["aux_layer"] = serde_json::Value::Null;
+    wire["domain_spec"]["width_scale"] = serde_json::json!(1);
     capture["lowered_circuit_plan"] = wire;
     let bytes = serde_json::to_vec(&capture).unwrap();
     let expected =

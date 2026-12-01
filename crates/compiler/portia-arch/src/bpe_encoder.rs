@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
+mod capture;
+pub use capture::TokenizerBinding;
+
 #[derive(Debug, thiserror::Error)]
 #[error("{detail}")]
 pub struct PlainBpeError {

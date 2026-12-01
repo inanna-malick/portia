@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, recorded_turns
 from unittest.mock import patch
 
 from safetensors.torch import save_file
@@ -265,7 +267,6 @@ def _build_postthink_9b_capture_bundle(
         named_u[str(tid_k)] = unit(ax_k).tolist()
 
     plan: dict = {
-        "schema_version": "portia-sql-circuit-plan-v1",
         "scale_tier": "large9_b_plus",
         "d_model": d_model,
         "width_scale": 2.0,
@@ -354,7 +355,7 @@ def _build_postthink_9b_capture_bundle(
             "target_post_attention_layernorm_weight": [0.10] * d_model,
             "named_token_unembeddings": named_u,
         },
-        "lowered_circuit_plan": plan,
+        "lowered_circuit_plan": as_sql_plan(plan, family="Qwen/Qwen3.5-9B"),
     }
     return meta, tensors
 
@@ -620,14 +621,14 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
     def test_exit_speaker_policy_reaches_orient_solver_from_stamped_and_custom_plans(self):
         from mech_interp import fisher_compiler as fisher
 
-        for source, boosts in (("embedded_v1", None), ("embedded_v2", [0, 1]),
-                               ("explicit_v2", None), ("explicit_v1", [])):
+        for source, boosts in (("embedded", None), ("embedded", [0, 1]), ("explicit", None), ("explicit", [])):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 meta, tensors = _build_postthink_9b_capture_bundle()
                 save_file(tensors, root / "acts.safetensors")
                 meta["activations_safetensors"] = "acts.safetensors"
-                plan = meta["lowered_circuit_plan"]
+                envelope = meta["lowered_circuit_plan"]
+                plan = envelope["domain_spec"]
                 plan["ribbon_bridge"]["wires"] = []  # One direct solver call per obligation.
                 ids = [ob["obligation_id"] for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"]
                 sharp = {1, 2}
@@ -636,13 +637,9 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 plan_path = None
                 if boosts is not None:
                     router["exit_speaker_boost_rules"] = [ids[i] for i in boosts]
-                wire = ({"schema_version": "portia-circuit-plan-v2",
-                         "domain_spec": {"domain": "sql", "legacy_sql_plan": plan}}
-                        if source.endswith("_v2") else plan)
-                meta["lowered_circuit_plan"] = wire
-                if source.startswith("explicit_"):
+                if source == "explicit":
                     plan_path = root / "plan.json"
-                    plan_path.write_text(json.dumps(wire))
+                    plan_path.write_text(json.dumps(envelope))
                     del meta["lowered_circuit_plan"]
                 cap_path = root / "capture.json"
                 cap_path.write_text(json.dumps(meta))
@@ -676,7 +673,6 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 st_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
                 meta["activations_safetensors"] = st_path.name
                 meta["sidecar_bytes_sha256"] = st_sha
-                meta["lowered_circuit_plan"]["activations_safetensors_sha256"] = st_sha
                 cap_path.write_text(json.dumps(meta), encoding="utf-8")
 
                 compiled = compile_fisher_cartridge_from_captures(
@@ -712,7 +708,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 self.assertGreater(split_diag["R4_result_readonly_answer"]["guard_pos"]["gate_min"], 1.5)
 
                 # measure_interior_silence must pass with < 0.02 interior activation and zero missing-diode gaps
-                fork_spec = meta["lowered_circuit_plan"]["payload_diodes"]["result_array_open_diode"] | {
+                fork_spec = meta["lowered_circuit_plan"]["domain_spec"]["payload_diodes"]["result_array_open_diode"] | {
                     "return_prefix_token_ids": [1]
                 }
                 self.assertEqual({entry['cursor_offset'] for entry in banks['ModePayload:Result']['30']},

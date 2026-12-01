@@ -40,3 +40,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo check --no-default-features -p portia-cli"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli --no-default-features --lib"
 ```
+
+`compile --emit-circuit-plan --input-json` preserves the captured SQL recipe, measured topology and sidecar receipts. Add `--refresh-sql-recipe` to lower the current recipe for the same checkpoint, framing and measured layers.

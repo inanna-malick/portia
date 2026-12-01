@@ -30,12 +30,11 @@ fn dark_ribbon_wire_rejects_unknown_rule_and_twin() {
 }
 
 #[test]
-fn router_boost_rules_round_trip_legacy_empty_and_custom_plans() {
+fn router_boost_rules_require_a_declared_selection() {
     let router = shared_orient_router_plan();
     let mut wire = serde_json::to_value(&router).unwrap();
     wire.as_object_mut().unwrap().remove("exit_speaker_boost_rules");
-    let restored: ModeWideRouterPlan = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(restored, router);
+    assert!(serde_json::from_value::<ModeWideRouterPlan>(wire.clone()).is_err());
     for explicit in [serde_json::json!([]), serde_json::json!([Rule::R1ProbeCatalogInitial])] {
         wire["exit_speaker_boost_rules"] = explicit;
         let restored: ModeWideRouterPlan = serde_json::from_value(wire.clone()).unwrap();
@@ -178,9 +177,9 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         assert_eq!(decoded, p_2b);
         assert_eq!(decoded.orient_router.min_guard_margin, 1.5);
         let mut legacy = serde_json::to_value(&decoded).unwrap();
-        legacy["orient_router"].as_object_mut().unwrap().remove("min_guard_margin");
-        assert_eq!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy.clone()).unwrap(), decoded);
-        legacy["orient_router"]["min_guard_margin"] = 0.into();
+        legacy["domain_spec"]["orient_router"].as_object_mut().unwrap().remove("min_guard_margin");
+        assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy.clone()).is_err());
+        legacy["domain_spec"]["orient_router"]["min_guard_margin"] = 0.into();
         assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy).is_err());
         let cap_plan = decoded.circuit.capture_plan().unwrap();
         assert_eq!(cap_plan.stages.len(), 2);
@@ -220,7 +219,7 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
         raw.get("circuit").is_none(),
         "dense `unit_axis` Circuit tree must be omitted from JSON wire"
     );
-    let disp_obj = raw["gqa_habit_unblend"]["rules_by_disposition"]
+    let disp_obj = raw["domain_spec"]["gqa_habit_unblend"]["rules_by_disposition"]
         .as_object()
         .expect("rules_by_disposition object");
     assert!(disp_obj.contains_key("close_habit_heads"));
@@ -340,11 +339,11 @@ fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge()
     }
 
     let mut direct = serde_json::to_value(&p_4b_post).unwrap();
-    assert_eq!(direct["turn_framing"], serde_json::json!({"kind": "post_think_direct"}));
-    direct["turn_framing"]["sentence_period_diode"] = serde_json::json!({});
+    assert_eq!(direct["domain_spec"]["turn_framing"], serde_json::json!({"kind": "post_think_direct"}));
+    direct["domain_spec"]["turn_framing"]["sentence_period_diode"] = serde_json::json!({});
     assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(direct).is_err());
     let mut unmeasured = serde_json::to_value(&p_4b_post).unwrap();
-    unmeasured["payload_diodes"].as_object_mut().unwrap().remove("write_openers");
+    unmeasured["domain_spec"]["payload_diodes"].as_object_mut().unwrap().remove("write_openers");
     let err = serde_json::from_value::<LoweredSqlCircuitPlan>(unmeasured).unwrap_err();
     assert!(err.to_string().contains("Recompile this plan"));
     let tmp = tempfile::tempdir().expect("tempdir");

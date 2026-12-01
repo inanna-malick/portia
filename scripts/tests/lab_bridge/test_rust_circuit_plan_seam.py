@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 import tempfile
 import unittest
 
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, recorded_turns
+
 import numpy as np
 import torch
 
@@ -120,27 +122,61 @@ def _synthetic_capture_bundle(
     }
 
 
+def record_result_turns(capture, vocab, presences):
+    worlds = capture["row_trajectory_ids"]
+    tokens = [0] * len(worlds)
+    turns = sorted((ob["obligation_id"], ob["expected_mode"], index) for ob in capture["obligations"]
+                   for index in ob["positive_prompt_indices"])
+    selectors = {}
+    rows, empty = [], []
+    for _, _, router in turns:
+        payload = capture["capture_row_banks"].index("ModePayload:Result", router)
+        branch = presences[worlds[router]]
+        token = vocab[" rows" if branch == "non_empty" else " empty"]
+        tokens[payload:payload + 2] = [vocab["RETURN"], token]
+        selectors[router] = (payload + 1, branch, [vocab["RETURN"]], token)
+        (rows if branch == "non_empty" else empty).append(payload + 1)
+    capture.update(oracle_decisions=recorded_turns(turns, worlds, selectors), capture_row_token_ids=tokens,
+                   nonempty_result_fork_rows=rows, empty_result_fork_rows=empty)
+
+
 class TestRustCircuitPlanSeam(unittest.TestCase):
-    def test_recorded_router_policy_is_upgraded_by_rust_without_mutating_capture(self):
+    def test_selected_plan_must_match_recorded_topology(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "capture.json"
-            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
-            path.write_text(json.dumps(bundle))
-            original = resolve_lowered_circuit_plan(path, bundle)
-            policy = original["orient_router"].pop("exit_speaker_boost_rules")
-            wrapped = {"schema_version": "portia-circuit-plan-v2",
-                       "placement": {"placement_kind": "dynamic_runtime_span"},
-                       "domain_spec": {"domain": "sql", "legacy_sql_plan": original}}
-            bundle["lowered_circuit_plan"] = wrapped
-            path.write_text(json.dumps(bundle))
-            explicit = root / "explicit.json"
-            explicit.write_text(json.dumps(wrapped))
-            for source in (None, explicit):
-                updated = resolve_lowered_circuit_plan(path, bundle, source)
-                self.assertEqual(updated["domain_spec"]["legacy_sql_plan"]["orient_router"]["exit_speaker_boost_rules"],
-                                 policy)
-                self.assertNotIn("exit_speaker_boost_rules", original["orient_router"])
+            directory = Path(tmp)
+            capture = directory / "capture.json"
+            bundle = _synthetic_capture_bundle(directory, 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            capture.write_text(json.dumps(bundle))
+            envelope = resolve_lowered_circuit_plan(capture, bundle)
+            bundle["lowered_circuit_plan"] = envelope
+            capture.write_text(json.dumps(bundle))
+            explicit = directory / "explicit.json"
+            explicit.write_text(json.dumps(envelope))
+            self.assertEqual(resolve_lowered_circuit_plan(capture, bundle, explicit), envelope)
+            topology = envelope["topology"]
+            conflicting = dict(topology["compatibility"], tokenizer_sha256="3" * 64)
+            explicit.write_text(json.dumps(dict(envelope, topology=dict(topology, compatibility=conflicting))))
+            with self.assertRaisesRegex(ValueError, "topology differs"):
+                compile_fisher_cartridge_from_captures(capture, circuit_plan_path=explicit)
+
+    def test_refresh_reelaborates_recipe_at_recorded_topology(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            capture = directory / "capture.json"
+            bundle = _synthetic_capture_bundle(directory, 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            capture.write_text(json.dumps(bundle))
+            recorded = resolve_lowered_circuit_plan(capture, bundle)
+            router = recorded["domain_spec"]["orient_router"]
+            expected = router["exit_speaker_boost_rules"]
+            self.assertTrue(expected)
+            router["exit_speaker_boost_rules"] = []
+            bundle["lowered_circuit_plan"] = recorded
+            capture.write_text(json.dumps(bundle))
+            self.assertEqual(resolve_lowered_circuit_plan(capture, bundle), recorded)
+            fresh = resolve_lowered_circuit_plan(capture, bundle, prefer_fresh_rust_plan=True)
+            self.assertEqual(fresh["domain_spec"]["orient_router"]["exit_speaker_boost_rules"], expected)
+            self.assertEqual(fresh["topology"], recorded["topology"])
+            self.assertEqual(json.loads(capture.read_bytes()), bundle)
 
     def test_router_decision_starts_episode_without_splitting_preceding_world(self):
         meta = {"obligations": [{"obligation_id": "R1_probe_catalog_initial",
@@ -165,7 +201,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         )
 
         meta_ln = {
-            "lowered_circuit_plan": {"target_layer": 22},
+            "lowered_circuit_plan": as_sql_plan({"target_layer": 22}),
             "compiler_weight_geometry": {
                 "norm_weight": [0.05] * 8,
                 "target_post_attention_layernorm_weight": [0.25] * 8,
@@ -255,7 +291,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
             path.write_text(json.dumps(bundle))
             plan = resolve_lowered_circuit_plan(path, bundle)
-            plan["turn_framing"]["step_zero_induction_ledges"] = [{
+            plan["domain_spec"]["turn_framing"]["step_zero_induction_ledges"] = [{
                 "name": "plan_read_fit_control",
                 "bank_name": "ModePlan:Read",
                 "preceding_bank_name": "OrientTrunk",
@@ -403,9 +439,9 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             p2b.write_text(json.dumps(_synthetic_capture_bundle(p2b.parent, 64, "Qwen/Qwen3.5-2B-Base", 6144)))
             p4b.write_text(json.dumps(_synthetic_capture_bundle(p4b.parent, 96, "Qwen/Qwen3.5-4B-Base", 9216, aux_layer=23, target_layer=30)))
 
-            plan_08 = resolve_lowered_circuit_plan(p08, json.loads(p08.read_text()))
-            plan_2b = resolve_lowered_circuit_plan(p2b, json.loads(p2b.read_text()))
-            plan_4b = resolve_lowered_circuit_plan(p4b, json.loads(p4b.read_text()))
+            plan_08 = resolve_lowered_circuit_plan(p08, json.loads(p08.read_text()))["domain_spec"]
+            plan_2b = resolve_lowered_circuit_plan(p2b, json.loads(p2b.read_text()))["domain_spec"]
+            plan_4b = resolve_lowered_circuit_plan(p4b, json.loads(p4b.read_text()))["domain_spec"]
             self.assertEqual(plan_08["scale_tier"], "sub1_b")
             self.assertEqual(plan_2b["scale_tier"], "mid2_b")
             self.assertEqual(plan_4b["scale_tier"], "mid4_b")
@@ -528,21 +564,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 },
                 "obligations": [
                     {
-                        "obligation_id": "R1_probe_catalog_initial",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Probe",
-                        "layer": 22,
-                        "slot_lo": 3584,
-                        "slot_hi": 3586,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [13, 26],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
                         "obligation_id": "R4_result_readonly_answer",
                         "bank_name": "OrientTrunk",
                         "expected_mode": "Result",
@@ -574,6 +595,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     },
                 ],
             }
+            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty"])
             path.write_text(json.dumps(bundle))
             res = compile_fisher_cartridge_from_captures(path, include_mode_plan=True)
             res_ent = res["manifest"]["banks"]["ModePayload:Result"]["22"][0]
@@ -692,21 +714,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 "compiler_weight_geometry": {"norm_weight": [0.05] * d, "named_token_unembeddings": named},
                 "obligations": [
                     {
-                        "obligation_id": "R1_probe_catalog_initial",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Probe",
-                        "layer": 22,
-                        "slot_lo": 3584,
-                        "slot_hi": 3586,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [13, 26, 39, 52],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
                         "obligation_id": "R4_result_readonly_answer",
                         "bank_name": "OrientTrunk",
                         "expected_mode": "Result",
@@ -738,6 +745,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     },
                 ],
             }
+            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty", "empty", "non_empty"])
             cpath = root / "r10_outlier.json"
             cpath.write_text(json.dumps(bundle))
             res = compile_fisher_cartridge_from_captures(cpath, include_mode_plan=True)

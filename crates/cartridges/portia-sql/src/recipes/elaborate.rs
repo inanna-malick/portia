@@ -128,8 +128,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         &payload_diodes,
     )?;
 
-    let plan = LoweredSqlCircuitPlan {
-        schema_version: SQL_CIRCUIT_PLAN_SCHEMA_VERSION.to_string(),
+    let recipe = SqlRecipe {
         turn_framing,
         scale_tier,
         harvest_targets: scale_tier.harvest_targets(),
@@ -148,12 +147,10 @@ pub fn elaborate_sql_scale_circuit_plan(
         shared_induction_ledges,
         payload_diodes,
     };
+    let plan = LoweredSqlCircuitPlan::new(recipe, topology.clone())?;
     starter_tokens::check_starter_texts(&plan, tokenizer)
         .map_err(|err| invalid(format!("{err:#}")))?;
-    let mut bound = portia_compiler::ir::LoweredCircuitPlan::from(plan);
-    bound.topology = Some(topology.clone());
-    bound.validate_topology_and_placement()?;
-    LoweredSqlCircuitPlan::try_from(bound)
+    Ok(plan)
 }
 
 pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {

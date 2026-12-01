@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 from ._json import Field, read_json
 
@@ -23,10 +22,6 @@ WIRE_BANK_KEYS = frozenset({
 def _is_wire_layer_key(key: object) -> bool:
     return (isinstance(key, str) and 1 <= len(key) <= 4 and key.isascii() and key.isdecimal()
             and (key == "0" or not key.startswith("0")) and int(key) < 1024)
-
-
-def domain_tag(value: object) -> str:
-    return str(value or "").strip().lower()
 
 
 def capture_sidecar_path(capture: Path, data: object) -> Path:
@@ -63,36 +58,63 @@ def verify_calibration_worlds(data: object) -> None:
         receipts.fail("world receipts must cover exactly the captured row folds")
 
 
-def _digest_sources(plan: Field) -> Iterator[Field]:
-    yield plan
-    legacy = plan.get("legacy_sql_plan", None)
-    for key in ("domain_spec", "domain"):
-        domain = plan.get(key, None)
-        if isinstance(domain.value, dict) and domain_tag(domain.get("domain", None).value) == "sql":
-            nested = domain.get("legacy_sql_plan", None)
-            if nested.value is not None:
-                yield nested
-    if legacy.value is not None:
-        yield legacy
+def sql_recipe(data: object) -> dict:
+    """Project the canonical lowered-plan envelope to its checkpoint-bound SQL body."""
+    root = Field(data)
+    root.get("schema_version").one_of(("portia-circuit-plan-v2",))
+    fields = {"schema_version", "placement", "topology", "domain_spec", "sidecar_bindings", "capture_stages", "circuit"}
+    unknown = root.obj().keys() - fields
+    if unknown:
+        root.fail(f"unknown plan fields {sorted(unknown)}")
+    if root.get("circuit", None).value is not None:
+        root.get("circuit").fail("SQL has one recipe-derived circuit")
+    root.get("placement").get("placement_kind").one_of(("dynamic_runtime_span",))
+    topology = root.get("topology")
+    key = topology.get("compatibility")
+    key.get("canonical_model_family").text()
+    for field in (key.get("checkpoint_config_sha256"), key.get("tokenizer_sha256")):
+        if len(field.text()) != 64 or any(c not in "0123456789abcdef" for c in field.text()):
+            field.fail("expected a canonical SHA-256 digest")
+    key.get("compute_dtype").one_of(("bfloat16", "float16", "float32"))
+    topology.get("tie_word_embeddings").boolean()
+    topology.get("passthrough_rotary_dim").uint()
+    topology.get("query_layout").one_of(("interleaved_output_gate","plain"))
+    topology.get("rmsnorm_convention").one_of(("one_plus_offset","direct_weight"))
+    for layer in topology.get("layer_attention_kinds").items():
+        layer.one_of(("full_gqa", "gated_delta_net"))
+    domain = root.get("domain_spec")
+    domain.get("domain").one_of(("sql",))
+    for obsolete in ("legacy_sql_plan", "schema_version", "circuit", "activations_safetensors_sha256", "sidecar_bytes_sha256", "sidecar_bindings"):
+        if obsolete in domain.obj():
+            domain.get(obsolete).fail("expected the canonical SQL recipe body")
+    for receipt in root.get("sidecar_bindings", []).items():
+        if not receipt.get("sidecar_rel_path").text().strip():
+            receipt.fail("expected a nonempty sidecar path")
+        for name in ("raw_safetensors_sha256", "logical_capture_sha256"):
+            field = receipt.get(name)
+            digest = field.text()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                field.fail("expected a canonical SHA-256 digest")
+    return domain.obj()
 
 
 def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
                             base_dir: Path = Path(".")) -> str | None:
     """Reconcile witnesses for one activation file. Receipt paths are relative to the capture."""
     root = Field(data)
-    nodes = list(_digest_sources(root))
+    nodes = [root]
     plan = root.get("lowered_circuit_plan", None)
     if plan.value is not None:
-        nodes.extend(_digest_sources(plan))
+        nodes.append(plan)
     target = opened_sidecar
     if target is None and (name := root.get("activations_safetensors", None).optional_text()):
         target = base_dir / name
     if target is not None:
         target = target.resolve()
-    fields = []
+    fields = {'raw': [], 'logical': []}
     inferred_target = None
     for node in nodes:
-        fields.extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
+        fields['raw'].extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
         bindings = node.get("sidecar_bindings", [])
         matched = False
         for receipt in bindings.items():
@@ -110,24 +132,26 @@ def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
             raw = receipt.get("raw_safetensors_sha256")
             if not raw.text().strip():
                 raw.fail("missing raw sidecar SHA-256")
-            fields.append(raw)
+            fields['raw'].append(raw)
+            fields['logical'].append(receipt.get('logical_capture_sha256', None))
             matched = True
         if bindings.value and not matched:
             bindings.fail(f"no receipt matches activation sidecar {target}")
-    previous = None
-    witness_path = None
-    for field in fields:
-        if field.value is None:
-            continue
-        digest = field.text().strip().lower()
-        if not digest:
-            continue
-        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            field.fail("expected a 64-digit hexadecimal raw sidecar SHA-256")
-        if previous is not None and previous != digest:
-            field.fail(f"raw sidecar SHA-256 conflicts with {witness_path}")
-        previous, witness_path = digest, field.path
-    return previous
+    resolved = {}
+    for kind, witnesses in fields.items():
+        witness_path = None
+        for field in witnesses:
+            if field.value is None:
+                continue
+            digest = field.text().strip().lower()
+            if not digest:
+                continue
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                field.fail(f"expected a 64-digit hexadecimal {kind} sidecar SHA-256")
+            if kind in resolved and resolved[kind] != digest:
+                field.fail(f"{kind} sidecar SHA-256 conflicts with {witness_path}")
+            resolved[kind], witness_path = digest, field.path
+    return resolved.get('raw')
 
 
 @dataclass(frozen=True)
@@ -311,9 +335,8 @@ class LoweredCircuitPlan:
 
     @classmethod
     def from_dict(cls, data: object) -> LoweredCircuitPlan:
-        root = Field(data)
-        root.get("schema_version").one_of(("portia-sql-circuit-plan-v1",))
-        framing = turn_framing(data)
+        root = Field(sql_recipe(data), "$.domain_spec")
+        framing = turn_framing(root.obj())
         recipe = (PreThinkWithPlan._read(root.get("turn_framing"))
                   if framing["kind"] == "pre_think_with_plan" else PostThinkDirect())
         aux = root.get("aux_layer", None)

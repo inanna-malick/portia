@@ -143,7 +143,11 @@ pub(crate) fn check_starter_texts(
 /// Check that recorded readouts still agree with the lexical obligations of the checkpoint.
 pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> Result<()> {
     let tokenizer = load_sql_tokenizer(path)?;
-    let tokens = SqlRecipeTokens::resolve(&tokenizer)?;
+    verify_sql_plan_readouts(plan, &tokenizer)
+}
+
+pub(super) fn verify_sql_plan_readouts(plan: &LoweredSqlCircuitPlan, tokenizer: &Tokenizer) -> Result<()> {
+    let tokens = SqlRecipeTokens::resolve(tokenizer)?;
     let verify_contrast =
         |name: &str, promote, suppress: &[TokenId], expected: &Contrast| -> Result<()> {
             ensure!(
@@ -222,5 +226,5 @@ pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> R
             "SQL write openers disagree with checkpoint vocabulary"
         );
     }
-    check_starter_texts(plan, &tokenizer)
+    check_starter_texts(plan, tokenizer)
 }

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.fisher_compiler.capture import verify_sql_plan_selection
 from mech_interp.fisher_compiler.router import project_auxiliary_rows
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
@@ -71,11 +72,13 @@ def freeze_plan(source, capture, meta, path):
         binary = resolve_portia_cli_binary()
         with tempfile.TemporaryDirectory() as tmp:
             emitted = Path(tmp) / 'plan.json'
-            subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--input-json', str(capture),
+            subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--refresh-sql-recipe', '--input-json', str(capture),
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
             raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
-        for key in ('schema_version', 'scale_tier', 'd_model', 'target_layer', 'aux_layer'):
+        verify_sql_plan_selection(raw, embedded, meta.get("_opened_sidecar_bytes_sha256"),
+                                  opened_sidecar=Path(opened) if opened else None, base_dir=Path(capture).parent)
+        for key in ('scale_tier', 'd_model', 'target_layer', 'aux_layer'):
             expected, actual = original.get(key), fresh.get(key)
             if (key != 'aux_layer' and expected is None) or type(actual) is not type(expected) or actual != expected:
                 raise ValueError(f'fresh Rust plan {key} differs from harvest: {actual!r} vs {expected!r}')
@@ -88,10 +91,9 @@ def freeze_plan(source, capture, meta, path):
         if not digest:
             raise ValueError('fresh Rust plan requires a verified capture sidecar SHA-256')
         fresh_digest = (fresh.get('activations_safetensors_sha256') or '').strip()
-        if fresh_digest and fresh_digest != digest:
+        if not fresh_digest or fresh_digest != digest:
             raise ValueError('fresh Rust plan sidecar SHA-256 differs from capture')
-        raw = dict(raw, activations_safetensors_sha256=digest)
-        selected = _unwrap_sql_circuit_plan(raw, **sidecar)
+        selected = fresh
     elif source != 'embedded':
         raise ValueError(f'unknown plan source: {source}')
     path.parent.mkdir(parents=True, exist_ok=True)

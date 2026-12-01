@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
 from unittest.mock import patch
 
 from safetensors.torch import save_file
@@ -64,10 +66,10 @@ class TestV6Publication(unittest.TestCase):
                 save_file({'activations.0': torch.zeros(6, 2),
                            'activations.1': torch.tensor([[1., 0.]] * 3 + [[0., 0.]] * 3)}, sidecar)
                 digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-                plan = dict(schema_version='portia-sql-circuit-plan-v1', aux_layer=0, target_layer=1, d_model=2,
-                            ribbon_bridge={}, orient_router={'min_guard_margin': 1.5},
-                            activations_safetensors_sha256=digest)
-                meta = dict(model_family=model_id, checkpoint_revision='fixture', lowered_circuit_plan=plan,
+                plan = dict(aux_layer=0, target_layer=1, d_model=2,
+                            turn_framing={'kind': 'post_think_direct'}, ribbon_bridge={}, orient_router={'min_guard_margin': 1.5})
+                meta = dict(model_family=model_id, checkpoint_revision='fixture', lowered_circuit_plan=as_sql_plan(plan, family=model_id),
+                            sidecar_bytes_sha256=digest,
                             activations_safetensors=sidecar.name, row_trajectory_ids=[0, 1, 3, 0, 1, 3],
                             capture_row_banks=['OrientTrunk'] * 3 + ['Base'] * 3, operational_tape={'schema_version': 2},
                             oracle_decisions=[t.decision for t in tapes], sibling_pairs={'records': []},

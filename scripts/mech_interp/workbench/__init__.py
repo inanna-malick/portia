@@ -59,7 +59,7 @@ from mech_interp import (
 )
 from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
 from mech_interp.fisher_compiler import OracleFitPolicy
-from mech_interp.fisher_compiler.capture import require_compilable_capture
+from mech_interp.fisher_compiler.capture import require_compilable_capture, resolve_lowered_circuit_plan
 from mech_interp.model_hooks import (
     _get_layers,
     _get_norm_multiplier,
@@ -110,8 +110,8 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     plan_path_opt = args.circuit_plan or None
     capture_bundle = (meta, tensors)
     if plan_path_opt:
-        from portia_schemas._json import read_json_object
-        meta = dict(meta, lowered_circuit_plan=read_json_object(plan_path_opt))
+        selected = resolve_lowered_circuit_plan(Path(args.captures), meta, plan_path_opt)
+        meta = dict(meta, lowered_circuit_plan=selected)
 
     # 1. Cross-validated comparison: Conic vs Single-Cone Fisher vs v3 (Sub-Cone + Paired-Stems + L15->L22 Coaxial)
     conic_dict = json.loads(Path(args.conic_cartridge).read_text(encoding="utf-8"))

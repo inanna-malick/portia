@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
-from copy import deepcopy
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import (
-    SQL_MODES, capture_sidecar_path, domain_tag,
+    SQL_MODES, capture_sidecar_path, sql_recipe,
     localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
     verify_calibration_worlds,
 )
@@ -31,97 +30,24 @@ EPISODE_START_RULES = frozenset({
 })
 
 
-SUPPORTED_CIRCUIT_PLAN_SCHEMAS = frozenset({
-    "portia-sql-circuit-plan-v1",
-    "portia-circuit-plan-v2",
-})
-
-V2_CATEGORY_PLAN_VALUE_ERROR = (
-    "portia-circuit-plan-v2 category plans compile via "
-    "`portia-cli compile <plan_v2.json> --out-json <cart.json>`; "
-    "fisher_compiler.py targets SQL v1 ribbon plans"
-)
-
-
-def _reject_explicit_non_sql_v2_domain(plan: Dict[str, Any]) -> None:
-    """Raise `ValueError` immediately when a `portia-circuit-plan-v2` plan declares a non-SQL domain."""
-    if not isinstance(plan, dict) or plan.get("schema_version") != "portia-circuit-plan-v2":
-        return
-    for key in ("domain_spec", "domain"):
-        dom = plan.get(key)
-        if isinstance(dom, dict):
-            dom_tag = domain_tag(dom.get("domain"))
-            if dom_tag and dom_tag != "sql":
-                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-            if dom_tag == "sql" and not isinstance(dom.get("legacy_sql_plan"), dict) and "ribbon_bridge" not in plan:
-                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-        elif isinstance(dom, str) and domain_tag(dom) not in ("", "sql"):
-            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-
-
-def _unwrap_sql_circuit_plan(plan: Dict[str, Any], *, opened_sidecar: Path | None = None,
-                             base_dir: Path = Path(".")) -> Dict[str, Any]:
-    """
-    Unwrap `portia-circuit-plan-v2` SQL plans (`domain.legacy_sql_plan` / `domain_spec.legacy_sql_plan`
-    when `domain == 'sql'`) into the v1 SQL ribbon dictionary, and fail closed with an actionable
-    `ValueError` on `portia-circuit-plan-v2` category plans lacking `legacy_sql_plan` / `ribbon_bridge`.
-    """
-    if not isinstance(plan, dict):
-        raise ValueError(f"Expected lowered circuit plan dict, got {type(plan).__name__}")
-    schema_ver = plan.get("schema_version")
-    if schema_ver is not None and schema_ver not in _pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
-        raise ValueError(
-            f"Unsupported circuit plan schema_version={schema_ver!r}; "
-            f"supported={sorted(_pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS)}"
-        )
-    _pkg._reject_explicit_non_sql_v2_domain(plan)
+def _unwrap_sql_circuit_plan(plan: dict, *, opened_sidecar: Path | None = None,
+                             base_dir: Path = Path(".")) -> dict:
+    recipe = sql_recipe(plan)
     digest = resolved_sidecar_sha256(plan, opened_sidecar=opened_sidecar, base_dir=base_dir)
-    if digest is not None:
-        plan = dict(plan, activations_safetensors_sha256=digest)
-    if schema_ver != "portia-circuit-plan-v2":
-        if "ribbon_bridge" not in plan:
-            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-        return plan
-
-    legacy_sql: Optional[Dict[str, Any]] = None
-    for key in ("domain_spec", "domain"):
-        dom = plan.get(key)
-        if isinstance(dom, dict):
-            if domain_tag(dom.get("domain")) != "sql":
-                raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-            cand = dom.get("legacy_sql_plan")
-            if isinstance(cand, dict):
-                legacy_sql = dict(cand)
-                break
-            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-    if legacy_sql is None and isinstance(plan.get("legacy_sql_plan"), dict):
-        if domain_tag(plan.get("domain") or "sql") != "sql":
-            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-        legacy_sql = dict(plan["legacy_sql_plan"])
-
-    if legacy_sql is not None:
-        if digest is not None:
-            legacy_sql["activations_safetensors_sha256"] = digest
-        if "ribbon_bridge" not in legacy_sql:
-            raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
-        return legacy_sql
-
-    if "ribbon_bridge" in plan and "orient_router" in plan:
-        return plan
-    raise ValueError(_pkg.V2_CATEGORY_PLAN_VALUE_ERROR)
+    return recipe if digest is None else dict(recipe, activations_safetensors_sha256=digest)
 
 
-def _try_peek_sql_circuit_plan(plan: Any) -> Dict[str, Any]:
-    if not isinstance(plan, dict):
-        return {}
-    for key in ("domain_spec", "domain"):
-        dom = plan.get(key)
-        if isinstance(dom, dict) and domain_tag(dom.get("domain")) == "sql":
-            if isinstance(dom.get("legacy_sql_plan"), dict):
-                return dom["legacy_sql_plan"]
-    if isinstance(plan.get("legacy_sql_plan"), dict):
-        return plan["legacy_sql_plan"]
-    return plan
+def _try_peek_sql_circuit_plan(plan: object) -> dict:
+    return {} if plan is None else sql_recipe(plan)
+
+
+def verify_sql_plan_selection(selected, recorded, opened_sha, *, opened_sidecar, base_dir):
+    if recorded is not None and selected["topology"] != recorded["topology"]:
+        raise ValueError("selected SQL plan checkpoint topology differs from the captured plan")
+    witnesses = {"lowered_circuit_plan": selected, "sidecar_bindings": (recorded or {}).get("sidecar_bindings", [])}
+    expected = resolved_sidecar_sha256(witnesses, opened_sidecar=opened_sidecar, base_dir=base_dir)
+    if opened_sha is not None and expected is not None and expected != opened_sha:
+        raise ValueError("selected SQL plan sidecar SHA-256 differs from the opened capture")
 
 
 def resolve_lowered_circuit_plan(
@@ -130,55 +56,40 @@ def resolve_lowered_circuit_plan(
     circuit_plan_path: Optional[str | Path] = None,
     *,
     prefer_fresh_rust_plan: bool = False,
-) -> Dict[str, Any]:
-    """
-    Load the authoritative Rust lowered circuit plan (`portia-sql-circuit-plan-v1` or `portia-circuit-plan-v2`) from:
-      1. explicit `circuit_plan_path` JSON,
-      2. fresh `portia-cli compile --emit-circuit-plan` when `prefer_fresh_rust_plan=True` (so cached
-         sidecars pick up newly compiled `crates/cartridges/portia-sql/src/recipes/` edits immediately),
-      3. `meta["lowered_circuit_plan"]` embedded at harvest time by Rust, or
-      4. `portia-cli compile --emit-circuit-plan` fallback.
-    Zero fallback DSL definitions live in Python.
-    """
-    explicit = circuit_plan_path is not None
-    recorded = read_json_object(circuit_plan_path) if explicit else meta.get("lowered_circuit_plan")
+) -> dict:
+    """Honor an explicit or recorded SQL plan. Obtain a requested fresh plan from Rust."""
+    recorded = meta.get("lowered_circuit_plan")
+    if recorded is not None:
+        sql_recipe(recorded)
+    if circuit_plan_path is not None:
+        plan = read_json_object(circuit_plan_path)
+        sql_recipe(plan)
+        verify_sql_plan_selection(plan, recorded, meta.get("_opened_sidecar_bytes_sha256"),
+                                  opened_sidecar=capture_sidecar_path(capture_json_path, meta),
+                                  base_dir=capture_json_path.parent)
+        return plan
+    if recorded is not None and not prefer_fresh_rust_plan:
+        return recorded
     cli_bin = _pkg.try_resolve_portia_cli_binary()
-    router = None
-    if explicit or (isinstance(recorded, dict) and recorded.get("schema_version") in SUPPORTED_CIRCUIT_PLAN_SCHEMAS):
-        _reject_explicit_non_sql_v2_domain(recorded)
-        if explicit or not prefer_fresh_rust_plan or cli_bin is None:
-            router = _try_peek_sql_circuit_plan(recorded).get("orient_router")
-            if not isinstance(router, dict) or "exit_speaker_boost_rules" in router:
-                return recorded
-
     if cli_bin is None:
-        reason = ("recorded orient_router is missing exit_speaker_boost_rules" if router is not None
-                  else "capture does not embed a supported lowered_circuit_plan")
-        raise RuntimeError(f"{capture_json_path}: {reason}. Run portia-cli compile --emit-circuit-plan "
-                           "--input-json <capture> --out-json <plan> and supply circuit_plan_path.")
-
+        if prefer_fresh_rust_plan:
+            raise RuntimeError(f"{capture_json_path}: fresh SQL recipe requires a portia-cli emitter")
+        raise RuntimeError(f"{capture_json_path}: missing lowered plan; supply circuit_plan_path or portia-cli")
     with _pkg.tempfile.TemporaryDirectory() as tmp:
         plan_out = Path(tmp) / "plan.json"
-        rust_input = capture_json_path
-        if explicit:
-            rust_input = Path(tmp) / "capture.json"
-            rust_input.write_text(json.dumps({"model_family": meta.get("model_family"),
-                                              "lowered_circuit_plan": recorded}), encoding="utf-8")
         tokenizer = capture_json_path.parent / "tokenizer.json"
         flags = ["--tokenizer", str(tokenizer)] if tokenizer.is_file() else []
+        if prefer_fresh_rust_plan and recorded is not None:
+            flags.append("--refresh-sql-recipe")
         _pkg.subprocess.run([str(cli_bin), "compile", "--emit-circuit-plan", "--input-json",
-                             str(rust_input), "--out-json", str(plan_out), *flags], check=True,
+                             str(capture_json_path), "--out-json", str(plan_out), *flags], check=True,
                             stdout=_pkg.subprocess.DEVNULL)
         emitted = read_json_object(plan_out)
-    _reject_explicit_non_sql_v2_domain(emitted)
-    if router is None:
-        return emitted
-    # Keep sidecar bindings and explicit selections intact when upgrading a recorded envelope.
-    upgraded = deepcopy(recorded)
-    _try_peek_sql_circuit_plan(upgraded)["orient_router"]["exit_speaker_boost_rules"] = (
-        _try_peek_sql_circuit_plan(emitted)["orient_router"]["exit_speaker_boost_rules"]
-    )
-    return upgraded
+    sql_recipe(emitted)
+    verify_sql_plan_selection(emitted, recorded, meta.get("_opened_sidecar_bytes_sha256"),
+                              opened_sidecar=capture_sidecar_path(capture_json_path, meta),
+                              base_dir=capture_json_path.parent)
+    return emitted
 
 
 _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")

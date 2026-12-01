@@ -4197,6 +4197,7 @@ dependencies = [
  "futures",
  "half",
  "lark-bpe-proptest",
+ "portia-arch",
  "portia-compiler",
  "portia-core",
  "portia-exo",

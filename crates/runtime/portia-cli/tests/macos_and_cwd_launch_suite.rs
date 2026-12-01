@@ -201,7 +201,7 @@ fn compile_resolves_symlinks_before_parent_components_and_rejects_outer_whitespa
     );
     let plan = std::fs::read(cwd.join("plan")).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&plan).unwrap()["d_model"],
+        serde_json::from_slice::<Value>(&plan).unwrap()["domain_spec"]["d_model"],
         2048
     );
     std::os::unix::fs::symlink("snap ", cwd.join("link-to-space")).unwrap();
