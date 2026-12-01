@@ -193,6 +193,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode) -
     };
     if args.emit_fit_request {
         let prepared = prepare(input, mode.into(), dir, category.as_ref())?;
+        prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
         return write_json(out, &prepared.request);
     }
     let saved;
@@ -225,6 +226,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode) -
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
             let prepared = prepare(input, mode.into(), &saved, category.as_ref())?;
+            prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             write_json(&req, &prepared.request)?;
             let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
             let mut worker = Command::new(python);

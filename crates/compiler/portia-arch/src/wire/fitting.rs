@@ -56,6 +56,9 @@ pub struct CompilationReceipt {
     pub executable_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interference: Option<crate::wire::stage_replay::StageInterferenceReport>,
+    /// Rust-recomputed physical response of derived numerical operations, keyed by authored rule.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub measurements: BTreeMap<String,BTreeMap<String,f64>>,
     pub required_packs: BTreeSet<String>,
     pub packs: BTreeMap<String, WorldFolds>,
     pub stages: BTreeMap<String, FitDisposition>,
@@ -115,6 +118,9 @@ impl CompilationReceipt {
                     "numerical artifacts must match the actual compilation disposition",
                 ))
             }
+        }
+        if self.measurements.iter().any(|(k,m)|!matches!(self.stages.get(k),Some(FitDisposition::Fitted{..}))||m.is_empty()||m.values().any(|v|!v.is_finite())){
+            return Err(invalid("physical measurement belongs to an absent stage or is nonfinite"));
         }
         if let Some(proof) = &self.interference {
             proof

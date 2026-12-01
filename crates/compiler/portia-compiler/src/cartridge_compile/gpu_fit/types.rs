@@ -14,6 +14,8 @@ pub enum FitKernel {
     FisherDiode {
         slots: usize,
         angle_rad: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_column: Option<usize>,
     },
     LaminarTransport {
         dst_layer: LayerIndex,
@@ -23,6 +25,8 @@ pub enum FitKernel {
     },
     NopeRelationalBridge {
         rank: usize,
+        gqa_layer: LayerIndex,
+        copy_heads: Vec<usize>,
     },
     SemanticDarkControl {
         ridge: f64,
@@ -51,6 +55,9 @@ impl FitKernel {
             Self::LaminarTransport { .. } => &["probe_ids", "probe_offsets", "forbidden"],
             Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids"],
             Self::NopeRelationalBridge { .. } => &[
+                "ddl_residuals",
+                "query_residuals",
+                "decoy_residuals",
                 "ddl_positive",
                 "query_positive",
                 "decoys",
@@ -82,6 +89,42 @@ pub struct PlannedKernel {
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Named native receivers for an analytical fit spanning multiple physical leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receivers: Vec<FitReceiver>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operand", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FitReceiver {
+    Transport {
+        leaf: String,
+        column: usize,
+        at_destination: bool,
+    },
+    Key {
+        leaf: String,
+        channel: usize,
+    },
+    Query {
+        leaf: String,
+        channel: usize,
+    },
+}
+impl FitReceiver {
+    pub fn leaf(&self) -> &str {
+        match self {
+            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+                leaf
+            }
+        }
+    }
+    pub(super) fn leaf_mut(&mut self) -> &mut String {
+        match self {
+            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+                leaf
+            }
+        }
+    }
 }
 
 /// Domain authoring metadata belongs to the serialized lowered circuit.
@@ -125,6 +168,9 @@ pub struct FitEvidence {
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Native token IDs, offsets, frames and other typed numerical operands bound by the capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operands: Option<TensorFile>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FitStage {
@@ -136,7 +182,8 @@ pub struct FitStage {
     pub outputs: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TensorFile {
     pub path: PathBuf,
     pub sha256: String,
@@ -159,10 +206,14 @@ pub struct FitRequest {
     pub compilation_mode: CompilationMode,
     pub plan_sha256: String,
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_substrate_sha256: Option<String>,
     pub checkpoint: FitCheckpoint,
     pub capture: CaptureFile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supplemental: Option<TensorFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operands: Option<TensorFile>,
     pub stages: Vec<FitStage>,
 }
 
@@ -181,9 +232,11 @@ pub struct PreparedFit {
     pub packs: BTreeMap<String, WorldFolds>,
     pub outcomes: BTreeMap<String, FitDisposition>,
     pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
+    pub measured_kernels: Vec<PlannedKernel>,
     pub circuit: crate::ir::Circuit,
     pub allocation: crate::ir::regalloc::RegisterAllocationPlan,
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
+    pub source_path: PathBuf,
     pub source_directory: PathBuf,
     pub installed_substrate_sha256: Option<String>,
     pub base_intermediate_size: usize,

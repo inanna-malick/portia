@@ -159,6 +159,7 @@ pub fn compile_grammar(
         numerical: None,
         executable_sha256: manifest.physical_executable_sha256()?,
         interference: None,
+        measurements:Default::default(),
         required_packs: Default::default(),
         packs: Default::default(),
         stages: BTreeMap::from([(

@@ -28,6 +28,10 @@ class TransportBasisReceipt:
     singular_gains: tuple[float, ...]
     max_forb_leak: float
     identity_cos_by_carrier: tuple[float, ...]
+    probe_basis: torch.Tensor
+    plus_means: torch.Tensor
+    minus_means: torch.Tensor
+    source_norms: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,9 @@ class RelationalMatchPair:
     x_ddl_pos: torch.Tensor
     x_qry_pos: torch.Tensor
     x_ddl_decoys: torch.Tensor
+    ddl_residual: torch.Tensor | None = None
+    query_residual: torch.Tensor | None = None
+    decoy_residuals: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

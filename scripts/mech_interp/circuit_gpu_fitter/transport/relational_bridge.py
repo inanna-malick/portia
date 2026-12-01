@@ -245,6 +245,7 @@ def fit_relational_bridge(
     v_forb_basis: torch.Tensor | None = None,
     rank_r: int = 6,
     guard_pairs: Sequence[RelationalMatchPair] = (),
+    requested_heads: tuple[int, ...] | None = None,
 ) -> RelationalBridgeReceipt:
     """Compile a rank-`r` input-dependent `NoPE[rot_d:hd]` `Q <-> K` bridge at `upstream_layer = gqa_layer - 1`."""
     layers = _get_layers(model)
@@ -330,6 +331,10 @@ def fit_relational_bridge(
         reverse=True,
     )
     copy_heads = tuple(int(-nh) for _, nh in head_scores[: min(3, num_q_h)])
+    if requested_heads is not None:
+        if not requested_heads or len(set(requested_heads)) != len(requested_heads) or any(not 0 <= h < num_q_h for h in requested_heads):
+            raise ValueError("invalid Rust-allocated GQA copy heads")
+        copy_heads = requested_heads
     wv_scaled = wv * gamma_in.unsqueeze(0)
     gate_scaled = (wq.reshape(num_q_h, 2 * hd, d)[:, hd:].reshape(-1, d) * gamma_in
                    if has_interleaved_gate else wq[:0])
@@ -441,14 +446,20 @@ def fit_relational_bridge(
     def _dh(Xf: torch.Tensor, wg_d: torch.Tensor, W_u: torch.Tensor, U_d: torch.Tensor) -> torch.Tensor:
         return torch.zeros((0, d), dtype=torch.float32) if int(Xf.shape[0]) == 0 else (F.silu(Xf @ wg_d.float()).unsqueeze(1) * (Xf @ W_u.float().T)) @ U_d.float().T
 
-    def _margin(ak: float, aq: float, keys=X_ddl_pos, queries=X_qry_pos, decoys=decoys_l) -> float:
-        rq = queries.float() + (_dh(queries.float(), wg_qry, W_up_q0 * aq, U_qry) if aq > 0.0 else 0.0)
-        rk = keys.float() + (_dh(keys.float(), wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0)
+    def residuals(pairs):
+        return (torch.stack([p.x_ddl_pos if p.ddl_residual is None else p.ddl_residual for p in pairs]),
+                torch.stack([p.x_qry_pos if p.query_residual is None else p.query_residual for p in pairs]),
+                [p.x_ddl_decoys if p.decoy_residuals is None else p.decoy_residuals for p in pairs])
+
+    def _margin(ak: float, aq: float, keys=X_ddl_pos, queries=X_qry_pos, decoys=decoys_l, raw=None) -> float:
+        rk0,rq0,rd0 = residuals(edge_pairs) if raw is None else raw
+        rq = rq0.float() + (_dh(queries.float(), wg_qry, W_up_q0 * aq, U_qry) if aq > 0.0 else 0.0)
+        rk = rk0.float() + (_dh(keys.float(), wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0)
         qn_all, kp_all = _nope(rq, True), _nope(rk, False)
         tot = 0.0
         for i, dec_m in enumerate(decoys):
             xd_f = dec_m.float()
-            kd_all = _nope(xd_f + (_dh(xd_f, wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0), False)
+            kd_all = _nope(rd0[i].float() + (_dh(xd_f, wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0), False)
             p_dot = sum(float((qn_all[i, h] * kp_all[i, h // grp]).sum().item()) for h in copy_heads)
             d_dots = sum((kd_all[:, h // grp, :] * qn_all[i, h].unsqueeze(0)).sum(dim=-1) for h in copy_heads)
             tot += (p_dot - float(d_dots.mean().item())) / float(len(copy_heads))
@@ -499,7 +510,7 @@ def fit_relational_bridge(
         guard_inputs = (torch.stack([p.x_ddl_pos for p in guard_pairs]),
                         torch.stack([p.x_qry_pos for p in guard_pairs]),
                         [p.x_ddl_decoys for p in guard_pairs])
-        guard_margins = (_margin(0., 0., *guard_inputs), _margin(*best_amps, *guard_inputs))
+        guard_margins = (_margin(0., 0., *guard_inputs, raw=residuals(guard_pairs)), _margin(*best_amps, *guard_inputs, raw=residuals(guard_pairs)))
 
     return RelationalBridgeReceipt(
         upstream_layer=int(upstream_layer),
