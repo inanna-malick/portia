@@ -383,6 +383,7 @@ if __name__ == "__main__":
         actions = {
             "prepare_pin": prepare_pin,
             "prepare_intrinsic": sh.prepare,
+            "verify_confounded": sh.verify_confounded,
             "capture_intrinsic": lambda root: sh.capture(
                 root, root / "producer", "base"
             ),
