@@ -125,8 +125,15 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
     }
     let mut lexemes: Vec<_> = lexemes.into_iter().collect();
     lexemes.sort_unstable_by_key(|(_, id)| *id);
+    let sql_layout = grammar.lines().any(|line| line.starts_with("CALL_LPAREN:"));
     for (word, id) in lexemes {
-        let _ = writeln!(out, "scope_token_{id}: {word}");
+        // Layout belongs to the upcoming lexeme. A function's punctuation owns
+        // its single optional space, even when the name can also be a column.
+        if sql_layout && !matches!(word, "CALL_LPAREN" | "CALL_EMPTY_PARENS") {
+            let _ = writeln!(out, "scope_token_{id}: LAYOUT_TOKEN_{id}\nLAYOUT_TOKEN_{id}: /[ \\n]{{0,4}}/ {word}");
+        } else {
+            let _ = writeln!(out, "scope_token_{id}: {word}");
+        }
     }
     let lexical = subexpressions::share_lexical_choices(&out);
     projection::share(subexpressions::share_repeated_groups(lexical), 0)

@@ -217,16 +217,16 @@ fn emit_lazy_using_scope(
             .collect::<Vec<_>>()
             .join(" | ");
         let u_agg = if non_bool.is_empty() {
-            format!("COUNT_OPEN K_DISTINCT? ( {u_any} ) \")\"")
+            format!("count_open K_DISTINCT? ( {u_any} ) \")\"")
         } else {
             format!(
-                "COUNT_OPEN K_DISTINCT? ( {u_any} ) \")\" | AGG_OPEN K_DISTINCT? ( {} ) \")\"",
+                "count_open K_DISTINCT? ( {u_any} ) \")\" | agg_open K_DISTINCT? ( {} ) \")\"",
                 non_bool.join(" | ")
             )
         };
         let mut sc_core_parts = vec![
             format!("{up}u_atom"),
-            format!("COALESCE_OPEN {up}u_atom ( \",\" {up}sc_arg )+ \")\""),
+            format!("coalesce_open {up}u_atom ( \",\" {up}sc_arg )+ \")\""),
             format!("NULLIF_OPEN {up}u_atom \",\" {up}sc_arg \")\""),
             format!("CAST_OPEN {up}u_atom K_AS type_name \")\""),
         ];
@@ -256,7 +256,7 @@ fn emit_lazy_using_scope(
                 "{up}only_sc_core\t: {sc_core}\n",
                 "{up}only_agg_core\t: {u_agg}\n",
                 "{up}only_col\t: {up}only_sc_core col_alias_opt\n",
-                "{up}only_agg\t: ( {up}only_agg_core | NUM_FUNC1_OPEN {up}only_agg_core \")\" | ROUND_OPEN {up}only_agg_core ( \",\" jn_d1_agg_arg )? \")\" | COALESCE_OPEN {up}only_agg_core ( \",\" jn_d1_agg_arg )+ \")\" | CAST_OPEN {up}only_agg_core K_AS type_name \")\" ) col_alias_opt"
+                "{up}only_agg\t: ( {up}only_agg_core | NUM_FUNC1_OPEN {up}only_agg_core \")\" | ROUND_OPEN {up}only_agg_core ( \",\" jn_d1_agg_arg )? \")\" | coalesce_open {up}only_agg_core ( \",\" jn_d1_agg_arg )+ \")\" | CAST_OPEN {up}only_agg_core K_AS type_name \")\" ) col_alias_opt"
             ),
             up = up,
             u_any = u_any,

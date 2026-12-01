@@ -709,7 +709,7 @@ fn emit_per_table_write_dml_rules(
                 if let Some((ref bool_term_name, ref bool_term_def)) = part.bool_term {
                     let _ = writeln!(
                         out,
-                        "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}arg1_value K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}arg1_bool ( \",\" {wp}arg1_bool )+ \")\" )"
+                        "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}arg1_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {wp}arg1_bool ( \",\" {wp}arg1_bool )+ \")\" )"
                     );
                     assign_branches.push(format!("{bool_term_name} \"=\" {wp}bool_assign_expr"));
                     terminal_defs.push(bool_term_def.clone());
@@ -987,13 +987,13 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     let _ = writeln!(out, "text_cast_type: \"{text_cast}\"i");
     out.push_str(match dialect {
         SqlDialectKind::Sqlite => concat!(
-            "temporal_prefix: /(?i-u:date|datetime)[ \\n]?\\(/ | /(?i-u:strftime)[ \\n]?\\(/ STRING_LITERAL \",\"\n",
-            "json_open: /(?i-u:json_extract)[ \\n]?\\(/\njson_key: JSON_FIELD_PATH\n",
+            "temporal_prefix: /(?i-u:date|datetime)/ CALL_LPAREN | /(?i-u:strftime)/ CALL_LPAREN STRING_LITERAL \",\"\n",
+            "json_open: /(?i-u:json_extract)/ CALL_LPAREN\njson_key: JSON_FIELD_PATH\n",
         ),
-        SqlDialectKind::MySql => "temporal_prefix: /(?i-u:date)[ \\n]?\\(/\njson_open: /(?i-u:json_extract)[ \\n]?\\(/\njson_key: JSON_FIELD_PATH\n",
+        SqlDialectKind::MySql => "temporal_prefix: /(?i-u:date)/ CALL_LPAREN\njson_open: /(?i-u:json_extract)/ CALL_LPAREN\njson_key: JSON_FIELD_PATH\n",
         SqlDialectKind::Postgres => concat!(
-            "temporal_prefix: /(?i-u:date)[ \\n]?\\(/ | /(?i-u:date_trunc)[ \\n]?\\(/ /'(?i-u:year|quarter|month|week|day|hour|minute|second)'/ \",\" | /(?i-u:extract)[ \\n]?\\(/ /(?i-u:year|month|day|hour|minute|second)/ K_FROM\n",
-            "json_open: /(?i-u:json_extract_path_text)[ \\n]?\\(/\njson_key: STRING_LITERAL\n",
+            "temporal_prefix: /(?i-u:date)/ CALL_LPAREN | /(?i-u:date_trunc)/ CALL_LPAREN /'(?i-u:year|quarter|month|week|day|hour|minute|second)'/ \",\" | /(?i-u:extract)/ CALL_LPAREN /(?i-u:year|month|day|hour|minute|second)/ K_FROM\n",
+            "json_open: /(?i-u:json_extract_path_text)/ CALL_LPAREN\njson_key: STRING_LITERAL\n",
         ),
     });
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);

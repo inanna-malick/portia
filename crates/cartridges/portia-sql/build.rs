@@ -18,7 +18,7 @@ expr: column_name
 ord_expr: column_name
 sc_ord_expr: column_name
 proj_expr: column_name
-sc_window: RANKING_CALL
+sc_window: ranking_call
 sc_select_value: column_name
 subquery_stmt: select_stmt
 subq_from_sc: K_FROM table_name
