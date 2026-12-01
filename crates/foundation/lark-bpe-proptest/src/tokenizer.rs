@@ -271,6 +271,23 @@ impl TokenizerHarness {
     }
 }
 
+/// A complete dense WordLevel checkpoint for testing real tokenizer row identities at
+/// arbitrary offsets. Named pieces can be marked ordinary or special independently.
+pub fn synthetic_checkpoint_vocab(size: u32, bindings: &[(u32, &str, bool)]) -> Value {
+    let named: std::collections::BTreeMap<_, _> =
+        bindings.iter().map(|&(id, name, _)| (id, name)).collect();
+    let vocab: serde_json::Map<_, _> = (0..size).map(|id| {
+        (named.get(&id).map_or_else(|| format!("row{id}"), |s| (*s).into()), id.into())
+    }).collect();
+    let added: Vec<_> = bindings.iter().map(|&(id, content, special)| serde_json::json!({
+        "id": id, "content": content, "special": special, "normalized": !special,
+        "single_word": false, "lstrip": false, "rstrip": false
+    })).collect();
+    serde_json::json!({"version":"1.0", "added_tokens":added, "model":{
+        "type":"WordLevel","vocab":vocab,"unk_token":"row0"
+    }})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,21 +652,4 @@ mod tests {
             }
         }
     }
-}
-
-/// A complete dense WordLevel checkpoint for testing real tokenizer row identities at
-/// arbitrary offsets. Named pieces can be marked ordinary or special independently.
-pub fn synthetic_checkpoint_vocab(size: u32, bindings: &[(u32, &str, bool)]) -> Value {
-    let named: std::collections::BTreeMap<_, _> =
-        bindings.iter().map(|&(id, name, _)| (id, name)).collect();
-    let vocab: serde_json::Map<_, _> = (0..size).map(|id| {
-        (named.get(&id).map_or_else(|| format!("row{id}"), |s| (*s).into()), id.into())
-    }).collect();
-    let added: Vec<_> = bindings.iter().map(|&(id, content, special)| serde_json::json!({
-        "id": id, "content": content, "special": special, "normalized": !special,
-        "single_word": false, "lstrip": false, "rstrip": false
-    })).collect();
-    serde_json::json!({"version":"1.0", "added_tokens":added, "model":{
-        "type":"WordLevel","vocab":vocab,"unk_token":"row0"
-    }})
 }
