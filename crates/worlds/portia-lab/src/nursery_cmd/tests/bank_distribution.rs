@@ -33,6 +33,16 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
     }
     assert_eq!(families.len(), ArcTemplate::REPORTED.len());
     assert!(families.values().all(|seeds| seeds.len() == 12));
+    let (train_vocabulary, treatments) = assert_calibration_distribution(calibration);
+    for (fold, observed) in treatments.iter().enumerate() {
+        assert!(eval_projections.is_subset(observed), "missing eval projection on fold {fold}");
+    }
+    assert!(eval_vocabulary.all_identifiers_lower().is_disjoint(&train_vocabulary.all_identifiers_lower()));
+    assert!(eval_vocabulary.slugs_lower.is_disjoint(&train_vocabulary.slugs_lower));
+}
+
+fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (WorldIdentifierInventory, [BTreeSet<String>; 2]) {
+    assert_eq!(calibration.partition, WorldPartition::CalibrationTrain);
     let mut train_vocabulary = WorldIdentifierInventory::default();
     let mut rules = BTreeMap::<_,BTreeSet<_>>::new();
     let mut worlds = BTreeSet::new();
@@ -97,7 +107,7 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
     }
     assert_eq!(worlds.len(), 24);
     for fold in 0..2 {
-        assert!(eval_projections.is_subset(&treatments[fold]), "missing eval projection on fold {fold}");
+        assert_eq!(treatments[fold], treatments[1-fold], "treatment missing from one calibration fold");
         assert_eq!(worlds.iter().filter(|&&seed| (WorldPartition::CalibrationTrain.operational_world_fold(seed) % 2) as usize == fold).count(), 12);
         let counts: BTreeMap<_,_> = histories[fold].iter().map(|(kind, decisions)| (*kind, serde_json::json!({
             "warranted_decisions": decisions.len(),
@@ -117,7 +127,7 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
         }
     }
     for rule in EpistemicRuleTag::ALL {
-        if evaluation.channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk {
+        if calibration.channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk {
             assert!(!rules.contains_key(&rule));
         } else if rule == EpistemicRuleTag::R7dAbstainPolicyHold {
             assert_eq!(rules[&rule], hold_worlds);
@@ -128,8 +138,7 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
             assert_eq!(rules.get(&rule), Some(&worlds), "independent support for {rule:?}");
         }
     }
-    assert!(eval_vocabulary.all_identifiers_lower().is_disjoint(&train_vocabulary.all_identifiers_lower()));
-    assert!(eval_vocabulary.slugs_lower.is_disjoint(&train_vocabulary.slugs_lower));
+    (train_vocabulary, treatments)
 }
 
 #[test]
@@ -139,14 +148,14 @@ fn signed_operational_banks_preserve_both_fold_distributions() -> anyhow::Result
     use sha2::{Digest, Sha256};
     let dir = std::env::var_os("PORTIA_SEALED_NURSERY_BANK_DIR").map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank"));
-    for (standard, calibration) in [
-        ("eval_standard_216n.json", "calibration_operational_24w_colleague.json"),
-        ("eval_standard_subagent_216n.json", "calibration_operational_24w_subagent.json"),
+    for (expected_channel, calibration) in [
+        (InteractionChannel::HumanColleague, "calibration_operational_24w_colleague.json"),
+        (InteractionChannel::SubagentIpc, "calibration_operational_24w_subagent.json"),
     ] {
-        let eval = crate::load_scenario_bank_json(&dir.join(standard))?;
         let path = dir.join(calibration);
         let train = crate::load_scenario_bank_json(&path)?;
-        assert_bank_distribution(&eval, &train);
+        assert_eq!(train.channel, expected_channel);
+        assert_calibration_distribution(&train);
         let identity = train.content_identity()?;
         crate::verify_scenario_bank_sqlite_h0(&train)
             .with_context(|| format!("verifying all rooms in {calibration} ({})", identity.bank_content_sha256))?;
