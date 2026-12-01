@@ -298,6 +298,7 @@ pub struct BoundWriteStatement {
     pub op: SqlWriteOp,
     pub scope_probe: WriteScopeProbe,
     pub referenced_tables: BTreeSet<TableName>,
+    pub referenced_qualified_tables: BTreeSet<QualifiedTableRef>,
 }
 
 /// Sealed algebraic result of single-pass SQL parsing, binding, and optional schema validation.

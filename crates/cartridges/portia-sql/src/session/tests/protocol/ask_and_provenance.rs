@@ -94,6 +94,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
     assert_eq!(meta.len(), 2);
     assert_eq!(meta[0].row_count, crate::TableRowCount::Unknown);
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE accounts, audit_flags;", |_| unreachable!()).ok);
     let union_subquery_sql = "
         SELECT id, holder FROM accounts WHERE EXISTS (SELECT 1 FROM audit_flags WHERE audit_flags.account_id = accounts.id)
         UNION
@@ -143,6 +144,7 @@ fn approved_write_commits_and_counts_trigger_side_effects() {
     )
     .unwrap();
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE wallets;", |_| unreachable!()).ok);
     let read_obs = driver.execute_turn(Mode::Read, "SELECT * FROM wallets WHERE id = 1", |_| {
         unreachable!()
     });
@@ -186,6 +188,7 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
     )
     .unwrap();
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE a, b;", |_| unreachable!()).ok);
     driver.begin_new_task();
     let r1 = driver.execute_turn(Mode::Read, "SELECT * FROM a WHERE id = 1", |_| unreachable!());
     assert_eq!(

@@ -160,6 +160,7 @@ proptest! {
                 SessionMutability::ReadWrite
             },
             executed_epoch_reads: &[],
+            pending_write_targets: &[],
             rejected_epoch_writes: &[],
         };
         let probed_view: &[TableSchema] = cart.probed_schemas();
@@ -190,13 +191,13 @@ proptest! {
             prop_assert!(!modes.contains(&Mode::Write));
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && pending_write == PendingWriteObligation::None);
+            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && !unverified_committed_write && pending_write == PendingWriteObligation::None);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
             let exp_res = if vetoed {
                 committed_on_probed && !unverified_committed_write
             } else {
-                pending_write == PendingWriteObligation::None
+                !unverified_committed_write && pending_write == PendingWriteObligation::None
                     && task_phase == DiscoveryPhase::DataObserved
             };
             let exp_write = !read_only
@@ -432,6 +433,7 @@ proptest! {
             },
             mutability: SessionMutability::ReadWrite,
             executed_epoch_reads: &["SELECT order_id, amount FROM orders;".to_string()],
+            pending_write_targets: &[],
             rejected_epoch_writes: &rejected_vec,
         };
         let modes = cart.legal_modes();

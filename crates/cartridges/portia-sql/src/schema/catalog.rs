@@ -260,6 +260,9 @@ pub struct ColumnSchema {
     pub primary_key_ordinal: Option<usize>,
     #[serde(default)]
     pub generation: ColumnGenerationPolicy,
+    /// Catalog SQL for a DEFAULT expression, when available from the source database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_expression: Option<String>,
 }
 
 impl ColumnSchema {
@@ -276,6 +279,7 @@ impl ColumnSchema {
             col_type: col_type.into(),
             constraint,
             generation: ColumnGenerationPolicy::None,
+            default_expression: None,
         }
     }
 
@@ -293,6 +297,7 @@ impl ColumnSchema {
             col_type: col_type.into(),
             constraint,
             generation: ColumnGenerationPolicy::None,
+            default_expression: None,
         }
     }
 
@@ -306,6 +311,12 @@ impl ColumnSchema {
     #[must_use]
     pub const fn with_generation(mut self, generation: ColumnGenerationPolicy) -> Self {
         self.generation = generation;
+        self
+    }
+
+    #[must_use]
+    pub fn with_default_expression(mut self, expression: Option<String>) -> Self {
+        self.default_expression = expression;
         self
     }
 

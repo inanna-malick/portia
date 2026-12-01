@@ -18,9 +18,10 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2);",
     ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
     let prior = driver.execute_read("prior".into(), "SELECT id FROM items WHERE id = 1;");
     assert!(prior.ok, "{prior:?}");
-    driver.write_ledger.record_committed_write(BTreeSet::from([driver.dialect_table_name("items")]));
+    driver.write_ledger.record_committed_write(driver.dialect_table_name("items"));
     let task = driver.task.clone();
     let ledger = driver.write_ledger.clone();
     let cursor = driver.session_last_read.clone();
@@ -86,29 +87,13 @@ impl LiveSqlSessionDriver {
             return Err("Mode::Read is sealed by operator veto".into());
         }
         let dialect = self.backend.dialect();
-        let schemas = self.inspect_schema_metadata().map_err(|error| format!("SchemaDiscoveryError: {error}"))?;
-
-        let probed_only: Vec<_>;
-        let bind_schemas: &[crate::schema::TableSchema] =
-            if self.read_grammar_tier == crate::ReadGrammarTier::AnalyticalWithCteAndAliases {
-                probed_only = schemas
-                    .iter()
-                    .filter(|s| {
-                        self.probed_table_names
-                            .contains(&self.dialect_table_name(&s.table_name))
-                    })
-                    .cloned()
-                    .collect();
-                if probed_only.is_empty() {
-                    return Err("Mode::Read requires at least one probed table schema before analytical queries".into());
-                }
-                &probed_only
-            } else {
-                &schemas
-            };
-
-        match bind_sql_for_dialect(sql, dialect, Some(bind_schemas)) {
-            Ok(BoundSqlStatement::Read(_)) => Ok(()),
+        let (_, probed) = self.inspect_epistemic_schema_state().map_err(|error| format!("SchemaDiscoveryError: {error}"))?;
+        if probed.is_empty() {
+            return Err("Mode::Read requires at least one probed table schema".into());
+        }
+        match bind_sql_for_dialect(sql, dialect, Some(&probed)) {
+            Ok(BoundSqlStatement::Read(read)) => self.validate_probed_relations(&read.referenced_qualified_tables)
+                .map_err(|err| format!("GrammarTrieValidationError: {err}")),
             Ok(BoundSqlStatement::Probe(_)) => Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),
             Err(SqlBindError::Probe(probe_err)) => Err(format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})")),
             Ok(BoundSqlStatement::Write(_)) => Err("InvalidReadSQL: DML requires Mode::Write".into()),
@@ -160,15 +145,15 @@ impl LiveSqlSessionDriver {
             .iter()
             .map(|table| self.dialect_table_name(table.as_str()))
             .collect();
-        let read_purpose = if self.is_read_only() {
-            ReadPurpose::ReadOnly
-        } else if self
+        let read_purpose = if self
             .write_ledger
             .pending_write_verifications
             .iter()
-            .any(|clause| !clause.is_disjoint(&phys_keys))
+            .any(|target| phys_keys.contains(target))
         {
             ReadPurpose::Verification
+        } else if self.is_read_only() {
+            ReadPurpose::ReadOnly
         } else {
             ReadPurpose::Candidate
         };
@@ -257,8 +242,9 @@ impl LiveSqlSessionDriver {
         .with_message(exec_limit_msg);
         let repeat = repeated.then(|| {
             let unread_probed_tables: Vec<String> = self
-                .probed_table_names
-                .difference(&self.task.read_tables)
+                .disclosed_schemas
+                .keys()
+                .filter(|table| !self.task.read_tables.contains(*table))
                 .map(ToString::to_string)
                 .collect();
             Box::new(RepeatedRead {

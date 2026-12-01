@@ -64,7 +64,7 @@ pub fn format_psql_row_line(cells: &[serde_json::Value]) -> String {
 
 pub(super) fn psql_header(columns: &[String]) -> String {
     let headers: Vec<_> = columns.iter().map(|col| format_psql_header_ident(col)).collect();
-    let separator = headers.iter().map(|col| "-".repeat(col.len() + 2)).collect::<Vec<_>>().join("+");
+    let separator = headers.iter().map(|col| "-".repeat(col.len().min(32) + 2)).collect::<Vec<_>>().join("+");
     format!(" {} \n{separator}", headers.join(" | "))
 }
 
@@ -72,10 +72,24 @@ pub(super) fn psql_footer(kept: usize, total: usize, truncated: bool) -> String 
     if kept < total {
         format!("(showing {kept} of {total} rows, truncated)")
     } else if truncated {
-        format!("(showing {kept} rows, truncated)")
+        let unit = if kept == 1 { "row" } else { "rows" };
+        format!("(showing {kept} {unit}, truncated)")
+    } else if kept == 1 {
+        "(1 row)".to_owned()
     } else {
         format!("({kept} rows)")
     }
+}
+
+#[test]
+fn psql_wire_preserves_long_header_and_historical_singular_footers() {
+    let long = "expression".repeat(12);
+    let rendered = psql_header(&[long.clone(), "x".into()]);
+    assert_eq!(rendered, format!(" {long} | x \n{}+---", "-".repeat(34)));
+    assert_eq!(psql_footer(1, 1, false), "(1 row)");
+    assert_eq!(parse_psql_footer("(1 row)"), Some((1, false)));
+    assert_eq!(parse_psql_footer("(1 rows)"), Some((1, false)));
+    assert_eq!(parse_psql_footer(&psql_footer(1, 1, true)), Some((1, true)));
 }
 
 /// Format a `Mode::Read` observation body in `R2_psql_regress_out` pipe-table style.

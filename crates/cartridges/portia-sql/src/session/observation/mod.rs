@@ -17,6 +17,7 @@ pub use psql_wire::{
     format_psql_cell, format_psql_read_body, format_psql_row_line, parse_sql_tool_response_wire,
     ParsedSqlToolResponse,
 };
+pub(crate) use sketch_ddl::format_constraint_rollback;
 pub use sketch_ddl::{
     legacy_catalog_entries, render_show_tables_catalog_sql_paged, witnessed_catalog_entries, witnessed_catalog_page, WitnessedCatalogEntry, MAX_SHOW_TABLES_OFFSET, MAX_SHOW_TABLES_PAGE_ROWS,
     format_ddl_ident, format_fk_violation_hint, render_describe_table_ddl_sketch,

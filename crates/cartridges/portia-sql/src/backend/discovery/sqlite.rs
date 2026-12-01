@@ -25,7 +25,7 @@ struct RawPragmaColumn {
     name: String,
     ctype: String,
     notnull: bool,
-    has_default: bool,
+    default_expression: Option<String>,
     pk_idx: i64,
     hidden: i64,
 }
@@ -75,11 +75,7 @@ async fn query_pragma_table_info_raw(
         let col_name: String = r.try_get(1)?;
         let ctype: String = r.try_get(2).unwrap_or_default();
         let notnull = r.try_get::<i64, _>(3).unwrap_or(0) != 0;
-        let has_default = r
-            .try_get::<Option<String>, _>(4)
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.trim().is_empty());
+        let default_expression: Option<String> = r.try_get(4)?;
         let pk_idx = r.try_get::<i64, _>(5).unwrap_or(0);
         if pk_idx > 0 {
             pk_cols.push((pk_idx, col_name.clone()));
@@ -89,7 +85,7 @@ async fn query_pragma_table_info_raw(
             name: col_name,
             ctype,
             notnull,
-            has_default,
+            default_expression,
             pk_idx,
             hidden,
         });
@@ -113,7 +109,7 @@ fn materialize_base_columns(
                 is_pk,
                 &col.ctype,
                 col.hidden,
-                col.has_default,
+                col.default_expression.is_some(),
             );
             ColumnSchema::with_cid(
                 col.cid,
@@ -123,6 +119,7 @@ fn materialize_base_columns(
             )
             .with_primary_key_ordinal(is_pk.then_some(col.pk_idx as usize))
             .with_generation(generation)
+            .with_default_expression(col.default_expression)
         })
         .collect()
 }
@@ -155,11 +152,12 @@ fn materialize_view_columns(
                 col_type,
                 ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
             )
-            .with_generation(if col.has_default {
+            .with_generation(if col.default_expression.is_some() {
                 crate::schema::ColumnGenerationPolicy::DefaultExpr
             } else {
                 crate::schema::ColumnGenerationPolicy::None
             })
+            .with_default_expression(col.default_expression)
         })
         .collect()
 }

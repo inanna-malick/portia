@@ -497,7 +497,7 @@ pub fn specialize_portable_lark_for_schemas_with_tier(
     tier: super::ReadGrammarTier,
 ) -> portia_core::GrammarCartridgeSpec {
     super::dml_builder::assemble_specialized_portable_lark(
-        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, tier,
+        schemas, start_rule, mode, dialect, executed_epoch_reads, required_unread_tables, &[], tier,
     )
 }
 

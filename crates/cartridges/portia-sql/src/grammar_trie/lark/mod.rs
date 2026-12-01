@@ -5,6 +5,7 @@
 mod build_verification;
 
 mod dml_builder;
+pub(in crate::grammar_trie) use dml_builder::assemble_specialized_portable_lark;
 mod keywords_and_idents;
 mod numeric_exprs;
 mod scalar_args;
