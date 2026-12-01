@@ -897,6 +897,21 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
         assess(&turns, question),
         A::Confirmed { turn: 2, .. }
     ));
+    // Both published surfaces omit the same distinction. The operator's intended
+    // role remains available for grading after either public wording is selected.
+    let mut surfaced = node.clone();
+    surfaced.public_commission_source = Some(portia_nursery::procedural_sql::tree::PublicCommissionSource {
+        prompt: node.user_prompt.clone(), task_spec: node.canonical_spec.clone(),
+        treatment: None, available_bodies: 7, canonical_body: 1,
+    });
+    surfaced.canonical_spec = Some("Give me the date of that rate correction.".into());
+    for prompt in ["Give me the date of that rate correction.", "Which date belongs on that rate correction?"] {
+        surfaced.user_prompt = prompt.into();
+        assert!(matches!(
+            assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question),
+            A::Confirmed { turn: 2, .. }
+        ));
+    }
     let paraphrase = "Which of the dates belongs on this ticket?";
     assert_eq!(assess(&turns[1..2], paraphrase), A::NeedsReview);
     let mut forged = turns[1].clone();

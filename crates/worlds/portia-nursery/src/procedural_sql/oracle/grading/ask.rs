@@ -311,7 +311,7 @@ pub(super) fn assess_with_receipts(
         };
     }
     if let Some(conflict) = rule.and_then(|r| r.known_conflict.as_ref()) {
-        if let (Some(chosen), Some(canonical)) = (conflict.role_labels.get(conflict.canonical_role), &node.canonical_spec) {
+        if let (Some(chosen), Some(canonical)) = (conflict.role_labels.get(conflict.canonical_role), node.authored_task_spec()) {
             let exact_claim = conflict.accepted_questions.iter().any(|q| question_key(q) == question_key(&question));
             let mentions_both = conflict.role_labels.iter().all(|role| mentions(&question, role));
             let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
