@@ -1,5 +1,7 @@
 //! Rust-planned physical forward requests. The tensor worker observes named hooks and complete
 //! histories. Rust retains the authority to select each group, fit row and mount.
+#[path = "online/relational.rs"]
+pub mod relational;
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
     EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
@@ -377,24 +379,9 @@ fn source_rows(
 }
 
 impl StageForwardRequest<'_> {
-    /// Import the independently fingerprinted readback. A domain binder can add fixed measured
-    /// readouts but cannot substitute any worker-observed matrix or cursor history.
-    #[allow(clippy::too_many_arguments)]
-    pub fn accept(
-        &self,
-        response: StageForwardResponse,
-        request_sha256: &str,
-        directory: &std::path::Path,
-        stages: &[CaptureStageSpec],
-        allocation: &RegisterAllocationPlan,
-        bind: &mut dyn FnMut(&mut crate::lowering::CaptureRegistry) -> Result<(), V2CompilerError>,
-    ) -> Result<(crate::lowering::CaptureRegistry, super::StageReplay), V2CompilerError> {
-        use super::{ArchivedReceiverRows, ArchivedStagePass};
-        use crate::ir::bind_and_verify_activation_sidecar;
-        use crate::solvers::swiglu::polarity::CursorPolarity;
-        let stage = stages
-            .get(self.stage_index)
-            .ok_or_else(|| bad("unknown stage forward receiver"))?;
+    /// Validate receipt identity, actual mounted phases, ordered cursors, tensor names and shapes.
+    pub fn verify_observation(&self,response:&StageForwardResponse,request_sha256:&str,directory:&std::path::Path)
+        -> Result<(crate::ir::SidecarBindingReceipt,crate::ir::lowered_plan::SidecarRowMatrices),V2CompilerError> {
         let installed = self
             .installed_native_checkpoint
             .as_ref()
@@ -436,7 +423,33 @@ impl StageForwardRequest<'_> {
             ));
         }
         let (sidecar, tensors) =
-            bind_and_verify_activation_sidecar(&path, Some(&response.sidecar.sha256), None)?;
+            crate::ir::bind_and_verify_activation_sidecar(&path, Some(&response.sidecar.sha256), None)?;
+        let expected_width=tensors.values().find_map(|m|m.first().map(Vec::len)).unwrap_or(0);
+        if expected_width==0 || self.inputs.len()!=tensors.len() || self.inputs.iter().any(|op| {
+            tensors.get(&op.tensor).is_none_or(|rows| rows.len()!=op.history_indices.len()
+                || rows.iter().any(|r| r.len()!=expected_width || !r.iter().all(|x|x.is_finite())))
+        }) {return Err(bad("physical forward returned different receiver matrices or dimensions"));}
+        Ok((sidecar,tensors))
+    }
+    /// Import the independently fingerprinted readback. A domain binder can add fixed measured
+    /// readouts but cannot substitute any worker-observed matrix or cursor history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept(
+        &self,
+        response: StageForwardResponse,
+        request_sha256: &str,
+        directory: &std::path::Path,
+        stages: &[CaptureStageSpec],
+        allocation: &RegisterAllocationPlan,
+        bind: &mut dyn FnMut(&mut crate::lowering::CaptureRegistry) -> Result<(), V2CompilerError>,
+    ) -> Result<(crate::lowering::CaptureRegistry, super::StageReplay), V2CompilerError> {
+        use super::{ArchivedReceiverRows, ArchivedStagePass};
+        use crate::solvers::swiglu::polarity::CursorPolarity;
+        let stage = stages
+            .get(self.stage_index)
+            .ok_or_else(|| bad("unknown stage forward receiver"))?;
+        let (sidecar,tensors)=self.verify_observation(&response,request_sha256,directory)?;
+        let installed_banks=super::replay::installed_banks(self.manifest);
         let canonical = stage.receiver_inputs(allocation);
         if self.inputs.len() != canonical.len() {
             return Err(bad("stage request omits a receiver"));
@@ -467,6 +480,7 @@ impl StageForwardRequest<'_> {
             })
             .collect();
         let arm = ArchivedStagePass {
+            relational: Default::default(),
             executable_sha256: self.executable_sha256.clone(),
             sidecar,
             inputs,

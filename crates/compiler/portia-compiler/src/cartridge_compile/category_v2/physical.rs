@@ -248,7 +248,7 @@ pub(super) fn emit<D>(
     ensure!(
         supplied.len() == options.slot_obligations.iter().filter(|o|o.physical_capture.is_some()).count()
             && (selected.is_some() || supplied.len() == options.slot_obligations.len())
-            && supplied.len() == selected_leaves().count(),
+            && supplied.keys().all(|name| stages.candidates.iter().any(|c| c.rule.as_str() == *name)),
         "every declared circuit leaf must have one uniquely named physical obligation"
     );
     let bound = capture.context("physical circuit requires a checksummed activation sidecar")?;
@@ -446,7 +446,7 @@ pub(super) fn emit<D>(
         if !gqas.is_empty() || !deltas.is_empty(){geometry.w_u_top_basis=Some(wu_svd::load_w_u_top_singular_subspace_with_layout(dir,96,&layout,convention)?);}
         for layer in mlps{
             let native=io::load_downstream_swiglu_block_with_convention(dir,&layout.layer_prefix,layer,convention)?;
-            if let Some(raw)=geometry.downstream_mlps.insert(layer,native.clone()){ensure!(raw.w_gate.as_slice()==native.w_gate.as_slice() && raw.w_up.as_slice()==native.w_up.as_slice() && raw.w_down_cols.as_slice()==native.w_down_cols.as_slice() && raw.post_attn_norm_scale==native.post_attn_norm_scale,"native fit source conflicts with installed MLP {layer}");}
+            if let Some(raw)=geometry.downstream_mlps.get(&layer){ensure!(raw.w_gate.as_slice()==native.w_gate.as_slice() && raw.w_up.as_slice()==native.w_up.as_slice() && raw.w_down_cols.as_slice()==native.w_down_cols.as_slice() && raw.post_attn_norm_scale==native.post_attn_norm_scale,"native fit source conflicts with installed MLP {layer}");} else {geometry.downstream_mlps.insert(layer,native);}
         }
         for layer in gqas{geometry.gqa_layers.insert(layer,io::load_qwen35_gqa_pointer_layer(dir,layer,config.partial_rotary_factor)?);}
         for layer in deltas{geometry.deltanet_layers.insert(layer,io::load_qwen35_deltanet_layer(dir,layer)?);}

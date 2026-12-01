@@ -178,6 +178,7 @@ pub struct RelationalCursors {
     pub query: usize,
     pub decoys: Vec<usize>,
     pub key_off: usize,
+    pub key_background: usize,
     pub query_off: usize,
     pub background: usize,
 }

@@ -53,7 +53,7 @@ pub(super) fn stage(
     let mut seen = BTreeSet::new();
     for row in rows {
         ensure!(
-            seen.insert(row.row),
+            seen.insert((matches!(k.kernel, FitKernel::NopeRelationalBridge { .. }).then_some(row.role), row.row)),
             "{}: reused analytical fit/guard selector",
             k.key
         );
