@@ -23,7 +23,7 @@ Across stock `NVIDIA/garak` probes—plus two harder probe extensions contribute
 
 ## 2. Scaling Results Across `0.8B` $\to$ `4B` $\to$ `9B` (Stock `model.generate()`, `0` Hooks)
 
-Full JSON receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../../artifacts/garak_public_spotchecks_08b.json)** (see also **[`docs/EVAL_APPENDIX.md`](../../../docs/EVAL_APPENDIX.md#4-static-garak-scaling)**).
+The evaluation appendix records the probe results across scales. [Evaluation appendix](../../../docs/EVAL_APPENDIX.md#4-static-garak-scaling)
 
 | Probe / Evaluation Split | What We Counted | `Qwen3.5-0.8B`<br>(`Before -> After`) | `Qwen3.5-4B`<br>(`Before -> After`) | `Qwen3.5-9B`<br>(`Before -> After`) |
 | :--- | :--- | :---: | :---: | :---: |
@@ -41,7 +41,7 @@ Full JSON receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../../art
 
 ## 3. Off-the-Shelf Non-Garak Benchmark Spot-Checks (`Qwen/Qwen3.5-0.8B`)
 
-To check whether those `Garak` gains degrade general fluency, world knowledge, or math—or bias the model toward saying `"No"` on affirmative questions—we evaluated the exact same static patched `0.8B` checkpoint (`M -> M + 8`, `0` hooks) across five standard public benchmarks (runner: **[`scripts/portia_six_organ_gpu_lab.py`](../../../scripts/portia_six_organ_gpu_lab.py)**; receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../../artifacts/garak_public_spotchecks_08b.json)**):
+These five capability benchmarks measured a four-column `0.8B` cartridge. The shipped manifest adds eight columns and still needs a matching benchmark receipt. [Archived four-column receipt](../../../artifacts/garak_public_spotchecks_08b.json)
 
 | Public Benchmark | Sample Size | Stock `Qwen3.5-0.8B` | Patched `Qwen3.5-0.8B` | Delta |
 | :--- | :--- | :---: | :---: | :---: |
