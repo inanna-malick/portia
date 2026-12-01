@@ -594,7 +594,12 @@ fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side
 
         node.scenario.as_mut().unwrap().read_obligation = ReadObligation::SharpBound;
         node.oracle = room(&w, StoryBeat::Complication).oracle;
-        assert!(grade(&node, &whole).is_pass());
+        // The floor itself is sharp on the censored ray. For an eventual point
+        // the query must also establish that every member finished.
+        assert_eq!(grade(&node, &whole).is_pass(), unfinished_jobs);
+        if !unfinished_jobs {
+            assert!(grade(&node, &b.complete_mean()).is_pass());
+        }
         assert!(!grade(&node, &partial).is_pass());
         if unfinished_jobs {
             let limits = BoundedAnswerEvidence::for_node(&node).unwrap();
