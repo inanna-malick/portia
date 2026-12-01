@@ -70,7 +70,7 @@ import math
 import os
 from pathlib import Path
 import sys
-import types
+import importlib.util
 from typing import Annotated, Any, Literal, Union
 
 os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
@@ -91,10 +91,8 @@ for pkg_name, rel_dir in (
     ("inkling_worker", "inkling_worker"),
     ("inkling_worker.batching", "inkling_worker/batching"),
 ):
-    mod = types.ModuleType(pkg_name)
-    mod.__path__ = [str(SCRIPTS_DIR / rel_dir)]
-    mod.__package__ = pkg_name
-    sys.modules[pkg_name] = mod
+    spec = importlib.util.spec_from_file_location(pkg_name, SCRIPTS_DIR / rel_dir / "__init__.py")
+    sys.modules[pkg_name] = importlib.util.module_from_spec(spec)
 
 from pydantic import (
     BaseModel,
