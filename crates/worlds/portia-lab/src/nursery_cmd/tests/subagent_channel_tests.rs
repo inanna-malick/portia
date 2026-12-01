@@ -12,7 +12,11 @@ use super::*;
 use crate::{execute_lab_command, LabCli};
 use clap::Parser;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
+};
+use portia_nursery::procedural_sql::{
+    BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard, SubagentBriefStyle,
+    WorldPartition,
 };
 use portia_sql_types::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
@@ -515,7 +519,6 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
 
     let capture_json_path = temp_dir.path().join("subagent_captures.json");
-    let compiled_cartridge_path = temp_dir.path().join("subagent_cartridge.json");
 
     let cfg = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
@@ -581,12 +584,23 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
         assert!((lo..hi).all(|slot| (32..32 + 2 * EpistemicRuleTag::ALL.len() as u64).contains(&slot) && slots.insert(slot)));
     }
     assert_eq!(slots.len(), 2 * (EpistemicRuleTag::ALL.len() - 1));
-    let err = compile_cartridge_with_plan_validator(&capture_json_path,
-        CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
-        &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
-    ).expect_err("two independent IPC worlds are diagnostic even with all IPC rules");
-    assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
-    assert!(!compiled_cartridge_path.exists());
+    let err = CompileCartridgeInputSpec::read_with_plan_validator(
+        &capture_json_path,
+        portia_sql::recipes::validate_sql_plan,
+    )
+    .and_then(|capture| {
+        realize_native_leaves(
+            capture,
+            &capture_json_path,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+        )
+    })
+    .expect_err("two independent IPC worlds are diagnostic even with all IPC rules");
+    assert!(
+        err.to_string().contains("targeted diagnostic capture"),
+        "{err}"
+    );
 }
 
 #[test]

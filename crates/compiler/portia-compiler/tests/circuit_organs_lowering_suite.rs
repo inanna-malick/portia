@@ -1330,6 +1330,21 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
         assert_eq!(paired.off[0].residual, basis_vec(d, 1, 7.5));
         assert_ne!(paired.off[0].pre_mlp, paired.off[0].residual);
+        // A sparse diagnostic may retain a single independent resident in its original group and slot.
+        let selected = BTreeSet::from([id["resident"]]);
+        let resident = schedule.stages.iter().position(|s|s.receiver_groups==selected).unwrap();
+        let selected_manifest = portia_compiler::lowering::project_stage_manifest(&out.manifest,&alloc,&selected).unwrap().unwrap();
+        let mut sparse=reopened.clone();
+        sparse.retained_groups=Some(selected.clone());
+        sparse.stages=vec![reopened.stages[resident].clone()];
+        let read_subset=|a:&StageEvidenceArchive|a.measure(&circuit,&alloc,&selected_manifest,tmp.path(),
+            &archive.plan_sha256,&archive.checkpoint_config_sha256);
+        let proof=read_subset(&sparse).unwrap();
+        assert_eq!(proof.allocated_groups, alloc.coalesced_groups.len());
+        assert_eq!(proof.omitted_groups.len()+1, proof.allocated_groups);
+        verify_stage_interference(&circuit,&alloc,&selected_manifest,&evidence[resident..=resident],&proof).unwrap();
+        sparse.retained_groups=Some(BTreeSet::from([id["resident"],id["orient_exit"]]));
+        assert!(read_subset(&sparse).unwrap_err().to_string().contains("predecessor"));
         let mut forged_stock = reopened.clone();
         let span = forged_stock.histories.iter_mut().flat_map(|row| &mut row.spans)
             .find(|s| s.bank == CartridgeBank::Base && s.requested_bank == orient)

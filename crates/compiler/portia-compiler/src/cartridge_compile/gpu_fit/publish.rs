@@ -114,6 +114,15 @@ pub(super) fn mount_entry(
 }
 
 impl PreparedFit {
+    pub fn bind_native_origin(&mut self, origin:crate::wire::fitting::NativeOrigin)->Result<()> {
+        let source=self.native_source.as_ref().context("overlay did not declare the native fit source")?;
+        ensure!(source.capture.sha256==origin.compilation.capture_sha256 && source.source_substrate_sha256==origin.source_substrate_sha256
+            && self.installed_substrate_sha256.as_ref()==Some(&origin.installed_substrate_sha256),
+            "native origin does not match the source and installed substrate of this independently measured overlay");
+        self.native_origin=Some(Box::new(origin));
+        Ok(())
+    }
+
     /// A publication or exported request cannot replace any artifact consumed to produce it.
     pub fn check_output(
         &self,
@@ -121,10 +130,12 @@ impl PreparedFit {
         installed: Option<&Path>,
         other: &[&Path],
     ) -> Result<()> {
-        if !output.exists() {
-            return Ok(());
-        }
-        let target = output.canonicalize()?;
+        let target = if output.try_exists()? {
+            output.canonicalize()?
+        } else {
+            output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+                .canonicalize()?.join(output.file_name().context("fit output needs a filename")?)
+        };
         if let Some(directory) = installed {
             ensure!(
                 !target.starts_with(directory.canonicalize()?),
@@ -132,6 +143,13 @@ impl PreparedFit {
             );
         }
         let mut protected = vec![self.source_path.clone(), self.request.capture.path.clone()];
+        if let Some(original) = &self.native_source {
+            let dir=self.source_path.parent().context("source capture needs a parent directory")?;
+            ensure!(!target.starts_with(dir.join(&original.checkpoint).canonicalize()?), "output overwrites the native source checkpoint");
+            protected.push(dir.join(&original.capture.path));
+            protected.extend(original.placement_evidence.iter().map(|f|dir.join(&f.path)));
+            if let Some(files)=&original.numerical { protected.extend([dir.join(&files.request.path),dir.join(&files.response.path)]); }
+        }
         protected.extend(other.iter().map(|p| p.to_path_buf()));
         for file in [&self.request.supplemental, &self.request.operands, &self.request.recurrent_shutter_request]
             .into_iter()
@@ -457,7 +475,9 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
                 .map_err(anyhow::Error::msg)?;
         }
     }
+    ensure!(prepared.native_origin.is_some()==prepared.native_source.is_some(),"missing verified original native compilation for this marked overlay");
     manifest.compilation = Some(CompilationReceipt {
+        native_origin: prepared.native_origin,
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),

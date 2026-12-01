@@ -10,7 +10,7 @@ use crate::nursery_cmd::{
     OracleCaptureHarvestConfig, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
 use portia_runtime::StdioQwenWorkerClient;
@@ -140,8 +140,6 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     fs::create_dir(&fresh).unwrap();
     let out_j1 = resumed.join("captures.json");
     let out_j3 = fresh.join("captures.json");
-    let cart_j1 = temp_dir.path().join("cartridge_j1.json");
-    let cart_j3 = temp_dir.path().join("cartridge_j3.json");
 
     let cfg_j1 = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
@@ -215,11 +213,23 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
         "ModePayload(Read) must preserve pure W_0 column induction at AfterSelect without domain-column / DISTINCT injection"
     );
 
-    for (input, output) in [(&out_j1, &cart_j1), (&out_j3, &cart_j3)] {
-        let err = compile_cartridge_with_plan_validator(input, CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly, output, portia_sql::recipes::validate_sql_plan)
-            .expect_err("the same three independent worlds are diagnostic at either job count");
-        assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
-        assert!(!output.exists());
+    for input in [&out_j1, &out_j3] {
+        let err = CompileCartridgeInputSpec::read_with_plan_validator(
+            input,
+            portia_sql::recipes::validate_sql_plan,
+        )
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                input,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect_err("the same three independent worlds are diagnostic at either job count");
+        assert!(
+            err.to_string().contains("targeted diagnostic capture"),
+            "{err}"
+        );
     }
 }
