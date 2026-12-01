@@ -25,7 +25,7 @@
 //!      when `data/test.jsonl` specifies `hard` / `drift`.
 
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
-use portia_compiler::cartridge_compile::compile_category_v2_bundle;
+use portia_compiler::cartridge_compile::{category_v2::realize_native_category, TargetReadoutPolicy};
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_compiler::wire::{
     WireCartridgeManifestJson, WireSlotEntryJson, WireVocabChannelPatchJson,
@@ -598,7 +598,8 @@ for line in sys.stdin:
         pairwise = []
         pre_rows = []
         if MODE != "kdiv1_lexical_missing_pre" and k >= 2:
-            for b_i in range(1, k):
+            from itertools import combinations
+            for a_i, b_i in combinations(range(k), 2):
                 if MODE == "kdiv0_prompt_end_only":
                     k_div = 0
                     csource = {"source": "prompt_end_at_zero"}
@@ -644,7 +645,7 @@ for line in sys.stdin:
                     cur_layers_b = {str(lid): {"pre_mlp": pb}}
 
                 pairwise.append({
-                    "lane_a": 0,
+                    "lane_a": a_i,
                     "lane_b": b_i,
                     "k_div": k_div,
                     "verdict": "diverged",

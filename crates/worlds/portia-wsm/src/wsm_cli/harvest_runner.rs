@@ -152,6 +152,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         .map(String::from)
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| model.to_owned());
+    let installed = portia_arch::wire::deployment::InstalledSubstrate::read(ckpt_dir)?;
     let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
     let hosts = supervision::HarvestHosts::new(world_source, topo.layer_attention_kinds.len(), inspect_layer, motor_turns)?;
     let norm_vec = load_required_harvest_norm_weight(ckpt_dir)?;
@@ -285,6 +286,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
     let mut fit_evidence = supervision::fit_evidence(&groups);
+    fit_evidence.installed_substrate_sha256 = Some(installed.sha256);
     let paired_means = supervision::paired_post_means(&groups, &sibling_pairs, inspect_layer)?;
     for (&mode, measured) in &paired_means {
         let key = mode.obligation();

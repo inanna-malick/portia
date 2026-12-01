@@ -212,13 +212,8 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         "post_divergence_*_mean must remain preserved on SiblingPairObservation for covariance"
     );
 
-    // 4. Cross-subdirectory `compile_category_v2_bundle(&spec_path, false, ...)` from the parent
-    //    process CWD (`!= work_mixed`, and `sub_a != sub_b`) with `allow_synthetic_fixture_targets = false`
-    //    must resolve `activations_safetensors` cleanly without prepending `sub_a/` onto `sub_b/sc.safetensors`!
-    let compiled_mixed = work_mixed.join("sub_c/compiled_cartridge.json");
-    let bundle_mixed = compile_category_v2_bundle(&spec_path, false, &compiled_mixed)
-        .expect("compile_category_v2_bundle must resolve cross-subdir sidecar cleanly");
-    assert!(compiled_mixed.is_file());
+    // Reopen the cross-directory archive with the installed checkpoint and realize it in memory.
+    let bundle_mixed = realize_native_category(&spec_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap();
     assert_eq!(
         bundle_mixed.manifest.checkpoint_compatibility.as_ref(),
         Some(&expected_compat)
@@ -256,7 +251,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     ids.insert("other-root/incorrect-cursor".into(), row);
     let bad_spec = spec_path.with_file_name("wrong_scoped_id.json");
     fs::write(&bad_spec, serde_json::to_vec(&tampered).unwrap()).unwrap();
-    let err = compile_category_v2_bundle(&bad_spec, false, &compiled_mixed).unwrap_err();
+    let err = realize_native_category(&bad_spec, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap_err();
     assert!(format!("{err:#}").contains("invalid scoped sibling IDs"));
     let mut switched = parsed_spec.clone();
     switched.options.sibling_pairs.iter_mut().find(|s| s.pair_id == pair_index[0].pair_id).unwrap()
@@ -329,9 +324,8 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         spec_k0.options.slot_obligations[0].target_readout_vector, fallback_e0,
         "k_div==0 harvest must derive readout from counterfactual twin prompt_end contrast, never e_0 fallback"
     );
-    let compiled_k0 = work_k0.join("sub_c/compiled_k0.json");
-    compile_category_v2_bundle(&spec_k0_path, false, &compiled_k0)
-        .expect("compile_category_v2_bundle must succeed on k_div==0 twin prompt_end harvest");
+    let realized = realize_native_category(&spec_k0_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap();
+    assert!(realized.widened_slots > 0);
 
     // `[witness 3]` Corrupt sidecar bytes and tampered `sidecar_sha256` MUST fail closed (never `.ok()`).
     for bad_mode in ["corrupt_sidecar_bytes", "tampered_sidecar_sha"] {

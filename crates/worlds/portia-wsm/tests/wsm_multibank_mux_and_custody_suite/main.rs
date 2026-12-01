@@ -13,7 +13,7 @@
 //!    equal-route twin exclusion from target-vs-lookalike asymmetry tables, and `LengthCapCensored`
 //!    exclusion from binary `2x2` survivor tables alongside explicit `censored_count`,
 //!    `stock_free_censored`, `valid_onset_censored`, and `neutral_cue_censored`.
-//! 4. `wsm harvest` -> `portia-cli compile` (`compile_category_v2_bundle`) round-trip: same-world
+//! 4. `wsm harvest` -> `portia-cli compile` round-trip: same-world
 //!    `K = 4` `QwenDeflatedSiblingsRequest` continuations on `CalibrationFit` worlds (`Discourse`
 //!    & `Reduction`), `0`-pass root retention in metadata, `k_div` `PreMlpNormalized` sidecar
 //!    binding (`SidecarBindingReceipt`), and live `WireCartridgeManifestJson` bundle compilation.
@@ -25,7 +25,7 @@
 //!    generation via `--cartridge` + `--register-mux-json`.
 
 use portia_compiler::cartridge_compile::{
-    compile_category_v2_bundle, is_category_v2_compile_input,
+    category_v2::realize_native_category, is_category_v2_compile_input, TargetReadoutPolicy,
 };
 use portia_compiler::ir::bind_and_verify_activation_sidecar;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
