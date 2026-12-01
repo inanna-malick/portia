@@ -245,8 +245,15 @@ pub(super) fn measure_stage(
         stages,
         allocation,
     )?;
-    let retained = stages.iter().flat_map(|s|s.receiver_groups.iter().copied()).collect::<BTreeSet<_>>();
-    let groups=original.deployed_groups(stage, allocation).intersection(&retained).copied().collect();
+    let retained = stages
+        .iter()
+        .flat_map(|s| s.receiver_groups.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let groups = original
+        .deployed_groups(stage, allocation)
+        .intersection(&retained)
+        .copied()
+        .collect();
     let mut deployed;
     let (physical, replay) = match (groups == stage.predecessor_groups, obs.deployed) {
         (true, None) => (source, &original),
