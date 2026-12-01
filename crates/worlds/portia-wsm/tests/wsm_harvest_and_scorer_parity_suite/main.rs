@@ -152,7 +152,7 @@ fn encode_bf16_f32_slice(values: &[f32]) -> Vec<u8> {
 
 /// Write a tiny synthetic `Qwen3` snapshot directory with configurable `config.json` and `model.norm.weight`
 /// presence so missing-config and missing-norm fail-closed paths can be isolated independently.
-fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
+fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
     fs::create_dir_all(dir).expect("create harvest synthetic checkpoint dir");
 
     if include_config {
@@ -246,6 +246,10 @@ fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool
     )
     .expect("write tokenizer_config.json");
 
+}
+
+fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
+    write_harvest_qwen3_metadata(dir, include_config);
     let embed: Vec<f64> = (0..HARVEST_VOCAB * HARVEST_D)
         .map(|i| (((i * 11 + 3) % 23) as f64 - 11.0) * 0.0625)
         .collect();
