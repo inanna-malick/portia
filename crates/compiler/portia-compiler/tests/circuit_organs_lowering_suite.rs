@@ -1293,6 +1293,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         let plan_sha = "a".repeat(64);
         let checkpoint_sha = "b".repeat(64);
         let archive = StageEvidenceArchive {
+            retained_groups: None,
             plan_sha256: plan_sha.clone(),
             checkpoint_config_sha256: checkpoint_sha.clone(),
             allocation_sha256: alloc.physical_sha256().unwrap(),
