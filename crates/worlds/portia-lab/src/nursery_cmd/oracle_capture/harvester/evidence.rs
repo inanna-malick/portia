@@ -113,8 +113,14 @@ impl CaptureTrajectory {
                 );
                 let access = if nominated.family == ObservationForkFamily::SessionAccess {
                     let parent = node.parent_node_id().context("permission fork requires a warm parent")?;
+                    let parent_node = tree.nodes.get(parent).context("missing permission fork parent")?;
+                    let mut session = parent_node.session.clone();
+                    session.access_mode = node.session.access_mode;
+                    anyhow::ensure!(node.session == session && node.transition.entering == parent_node.transition.exiting
+                        && node.scenario.before_turn_sql.is_empty(),
+                        "permission fork must retain its parent's physical database and session");
                     Some(isobar_bridge::SessionAccessArm {
-                        parent, prior: tree.nodes[parent].session.access_mode, current: node.session.access_mode,
+                        parent, prior: parent_node.session.access_mode, current: node.session.access_mode,
                         turn: entry_prompt_turn, prompt: node.user_prompt.clone(),
                     })
                 } else { None };
