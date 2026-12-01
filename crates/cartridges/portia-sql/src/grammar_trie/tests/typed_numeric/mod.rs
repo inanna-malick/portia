@@ -205,7 +205,7 @@ fn analytical_inner_columns_require_catalog_metadata() {
 fn wide_schema_projection_aliases_continue_under_qwen_masks() {
     if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
         eprintln!("Qwen headroom tokenizer: {}", path.display());
-        check_wide_projections(tokenizer, &[(16, 12, false), (20, 15, false), (16, 12, true)]);
+        check_wide_projections(tokenizer, &[(16, 12, false), (20, 15, false), (16, 12, true), (50, 15, true)]);
     } else {
         assert!(
             !std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER")
