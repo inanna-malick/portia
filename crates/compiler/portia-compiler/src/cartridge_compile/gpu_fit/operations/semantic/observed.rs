@@ -114,30 +114,19 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         checkpoint_sha,
     )?;
     let mut matrices = SidecarRowMatrices::new();
-    let width = if let Some(rail) = evidence.receiver_rails.get(leaf) {
+    if let Some(rail) = evidence.receiver_rails.get(leaf) {
         ensure!(
             crate::export_safetensors::receiver_rail_capture_layer(source_dir, rail)?
                 == clipboard.layer,
-            "semantic rail was measured at a different receiver"
+            "semantic carrier rail was measured at a different receiver"
         );
         rail.frame.validate(rail.frame.rail.len())?;
-        let frame = std::iter::once(&rail.frame.rail)
-            .chain(&rail.frame.wires)
-            .map(|row| row.iter().copied().map(f64::from).collect::<Vec<_>>())
-            .collect();
-        matrices.insert(k.inputs["frame"].clone(), frame);
-        rail.frame.rail.len()
     } else {
         ensure!(
             clipboard.layer.get() == 0 && clipboard.rail_init == RailInitPolicy::DirectNative,
-            "measured transported clipboard requires the installed rail frame"
+            "transported clipboard requires an authenticated carrier at its receiver"
         );
-        capture
-            .get(&k.inputs["frame"])
-            .and_then(|rows| rows.first())
-            .map(Vec::len)
-            .context("direct native clipboard lacks a capture-bound frame")?
-    };
+    }
     let mut captures = BTreeMap::<usize, (&[f64], BTreeSet<PinCapturePort>)>::new();
     let mut residual = None;
     for (key, rows) in &staged.native {
@@ -263,6 +252,28 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         Array::read(tensor.tensor(&k.inputs["twin_ids"])?)?.integers()? == expected_ids,
         "semantic tensor ordinal groups different physical arms"
     );
+    let width = x.first().context("semantic receiver has no physical twin inputs")?.len();
+    let name = &k.inputs["frame"];
+    if let Some(registered) = &control.reader_frame {
+        ensure!(registered == name, "slot-local reader frame differs from its registered operand");
+        let frame = capture.get(registered).context("slot-local reader frame is absent from the authenticated capture")?;
+        ensure!(!frame.is_empty() && frame.iter().all(|row| row.len() == width),
+            "captured reader frame does not fit its measured recurrent input");
+    } else if capture.contains_key(name) {
+        anyhow::bail!("slot-local reader frame {name} lacks its semantic registration");
+    } else {
+        // All right-singular directions of fit inputs suffice for the paired ridge problem.
+        // The guard rows and external carrier direction never select the reader's subspace.
+        let fit_rows = x.iter().zip(&matched_histories)
+            .filter(|(_, i)| archive.histories[**i].fold == EvidenceFold::Fit)
+            .map(|(row, _)| row.clone())
+            .collect::<Vec<_>>();
+        let inputs = crate::numerics::StateMatrix::from_rows("semantic reader fit inputs", &fit_rows)?;
+        let subspace = crate::numerics::OrthonormalSubspace::from_row_space_svd(
+            "semantic reader fit inputs", &inputs, f64::EPSILON, width)?;
+        ensure!(subspace.rank() > 0, "zero-rank semantic reader at its physical receiver");
+        matrices.insert(name.clone(), (0..subspace.rank()).map(|i| subspace.basis_col(i).to_vec()).collect());
+    }
     let r = readout(
         residual.context("missing signed residual-after-attention measurement")?,
         &archive.histories,

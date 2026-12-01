@@ -118,6 +118,6 @@ Staged native group restoration in `cartridge_compile/category_v2/physical/stage
 
 `lowering/staged/traversal.rs` owns the causal stage schedule for both in-process and operator compilation. It admits Rapid receiver groups, projects fitted groups at their original slots, and compares isolated inputs to the deployed co-active replay. Native and file drivers provide capture, persistence and coefficient solving. `lowering/staged/online/relational.rs` schedules both endpoints of a numerical relation on their common measured precursor.
 
-`gpu_fit/operations/semantic/observed.rs` projects registered sibling arms through their archived mounted native input, residual readout and installed dark frame. Source ordinals stay attached to their physical world, fold and exact phase history.
+`gpu_fit/operations/semantic/observed.rs` projects registered sibling arms through their archived mounted native input and residual readout. Each slot names its own captured semantic reader frame or derives the reader span from its fit-fold inputs. Transported receivers separately authenticate the installed rail at the physical destination. Source ordinals stay attached to their physical world, fold and exact phase history.
 
 `export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
