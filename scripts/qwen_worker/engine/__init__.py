@@ -180,6 +180,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             base_intermediate_size_override=self.base_intermediate_size,
             extended_intermediate_size_override=self.extended_intermediate_size,
             mounted_banks_sha256=self._mounted_banks_sha256,
+            verified_release=release,
             capabilities=_QWEN_CAPABILITIES,
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
@@ -231,6 +232,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             base_intermediate_size_override=getattr(self, "base_intermediate_size", None),
             extended_intermediate_size_override=getattr(self, "extended_intermediate_size", None),
             mounted_banks_sha256=getattr(self, "_mounted_banks_sha256", None),
+            verified_release=getattr(self, "_verified_release", None),
             capabilities=_QWEN_CAPABILITIES,
             allow_mismatch=bool((prov or {}).get("model_mismatch_override", True)),
         )
@@ -245,6 +247,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         cartridge_path: str | Path | None = None,
         *,
         expected_sha256: str | None = None,
+        expected_recurrent_shutter_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Hot-reload or unmount SwiGLU cartridge banks in-place (`0` model reload, `os.getpid()` unchanged)."""
         if getattr(self, "_worker_poisoned", False):
@@ -270,6 +273,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         raw_bundle: dict[str, Any] | None = None
 
         release = None
+        if expected_recurrent_shutter_sha256 is not None and cartridge_path is None:
+            raise ValueError("A recurrent shutter expectation requires its bank release")
         if cartridge_path is not None:
             cpath = resolve_cartridge_file(Path(cartridge_path))
             raw_bytes = cpath.read_bytes()
@@ -311,6 +316,10 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                     allow_mismatch=allow_mismatch,
                 )
             release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha, allow_mismatch=allow_mismatch, compute_dtype=self.load_dtype)
+            if expected_recurrent_shutter_sha256 is not None and (
+                release is None or expected_recurrent_shutter_sha256 != release.recurrent_shutter_sha256
+            ):
+                raise ValueError("Loaded shutter differs from the requested recurrent release")
             new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, release)
             if max_hi > self.extended_intermediate_size:
                 added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
@@ -395,6 +404,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 base_intermediate_size_override=self.base_intermediate_size,
                 extended_intermediate_size_override=self.extended_intermediate_size,
                 mounted_banks_sha256=self._mounted_banks_sha256,
+                verified_release=release,
                 capabilities=_QWEN_CAPABILITIES,
                 allow_mismatch=allow_mismatch,
             )
@@ -406,6 +416,10 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 prov["measured_hello"]["mounted_banks_sha256"] = self._mounted_banks_sha256
             else:
                 prov["measured_hello"].pop("mounted_banks_sha256", None)
+            if release is not None and release.recurrent_shutter_sha256 is not None:
+                prov["measured_hello"]["recurrent_shutter_sha256"] = release.recurrent_shutter_sha256
+            else:
+                prov["measured_hello"].pop("recurrent_shutter_sha256", None)
             prov["measured_hello"]["capabilities"] = sorted(_QWEN_CAPABILITIES)
         self.runtime_provenance = prov
 
@@ -415,6 +429,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "cartridge_mounted": mounted,
             "cartridge_sha256": manifest_sha,
             "mounted_banks_sha256": self._mounted_banks_sha256,
+            "recurrent_shutter_sha256": release.recurrent_shutter_sha256 if release else None,
             "available_banks": available_banks,
             "has_permanent_static": has_perm,
         }

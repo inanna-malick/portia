@@ -249,6 +249,24 @@ nix-shell --run "./target/release/portia-lab nursery \
   --out-json /tmp/early_eval.json"
 ```
 
+### Compile a captured circuit
+
+Set `CAPTURE` to the harvest JSON, keep its signed tensor sidecars at their recorded paths, and set `CHECKPOINT` to the installed local checkpoint for that capture. Use a fresh output path for each manifest. For a staged program, the online compiler invokes the numerical fitter and runs the physical forward passes in dependency order.
+
+```sh
+nix-shell --run './target/release/portia-cli compile --input-json "$CAPTURE" --installed-checkpoint "$CHECKPOINT" --compilation-mode wind-tunnel-rapid --fit-device cuda --out-json "$RAPID_MANIFEST"'
+nix-shell --run './target/release/portia-cli compile --input-json "$RELEASE_CAPTURE" --installed-checkpoint "$CHECKPOINT" --compilation-mode release-sealed --fit-device cuda --out-json "$RELEASE_MANIFEST"'
+```
+
+Use Rapid for a small capture with measured positive and contrast rows. Its manifest identifies fitted and omitted obligations. Sealed compilation checks each required obligation, its independent fit and guard worlds, and the recipe's pack coverage. A phased overlay is bound to the installed substrate and its bank routing. At a staged cursor, the fitter records both the phase requested by the wire and the bank that executed its tokens.
+
+The following CPU fixtures build their own weights. They exercise the publication interface independently of model quality.
+
+```sh
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 CARGO_BUILD_JOBS=2 cargo test -p portia-cli --test fit_publication --test semantic_publication --test transport_publication --test relational_publication'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts/tests/circuit_gpu_fitter -p test_rail_frame.py'
+```
+
 ### Timing the SQL grammar
 
 Measure the grammars mounted on the signed operational and external transfer banks, including the Chinook and Sakila scopes. Record the bank hashes and the provenance of the deduplicated grammar files. Use both local checkpoint tokenizers (Base and Post). Each grammar must compile successfully, with every cold wall-time sample at or below 350 ms and every warm sample below 5 ms.

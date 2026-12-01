@@ -1,6 +1,4 @@
-#[path = "../../../../tests/support/native_fixture.rs"]
-mod native_fixture;
-use native_fixture::realize_fixture;
+use crate::native_fixture::realize_fixture;
 use crate::cartridge_compile as native_api;
 use super::*;
 use crate::cartridge_compile::category_v2::{CategoryV2CompileInputSpec, PlanInput};

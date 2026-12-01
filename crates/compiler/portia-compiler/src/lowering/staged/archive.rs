@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
+type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
@@ -203,7 +205,7 @@ impl ArchivedStagePass {
         allocation: &RegisterAllocationPlan,
         tapes: &[CaptureHistory],
         mut tensors: BTreeMap<String, Vec<Vec<f64>>>,
-        online: Option<&mut dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError>>,
+        online: Option<&mut CalibrationBinder<'_>>,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let order = stage.receiver_inputs(allocation);
         if order.len() != self.inputs.len() {

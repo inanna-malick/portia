@@ -143,6 +143,9 @@ pub struct DynamicBankRelease {
     pub bank_payloads_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrent_shutters: Option<recurrent::VerifiedShutterReplay>,
+    /// Original native compilation, installed projection and physical guard cohort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_origin_sha256: Option<String>,
     pub replay_sha256: String,
 }
 impl DynamicBankRelease {
@@ -164,28 +167,60 @@ impl DynamicBankRelease {
     }
 
     fn replay_digest(&self) -> Result<String, V2CompilerError> {
-        let overlay = hash_record(b"portia.dynamic_release.v1", &(
-            self.routing.protocol, self.widened_slots, self.mode, self.compute_dtype,
-            &self.routing.steered_banks, &self.routing.declared_base_passthrough_banks,
-            &self.installed_substrate.sha256, &self.bank_payloads_sha256))?;
-        match self.recurrent_shutter_sha256()? {
-            Some(sha) => hash_record(b"portia.dynamic_release.recurrent.v1", &(overlay, sha)),
-            None => Ok(overlay),
+        let overlay = hash_record(
+            b"portia.dynamic_release.v1",
+            &(
+                self.routing.protocol,
+                self.widened_slots,
+                self.mode,
+                self.compute_dtype,
+                &self.routing.steered_banks,
+                &self.routing.declared_base_passthrough_banks,
+                &self.installed_substrate.sha256,
+                &self.bank_payloads_sha256,
+            ),
+        )?;
+        match (self.recurrent_shutter_sha256()?, &self.native_origin_sha256) {
+            (Some(proof), Some(origin)) if portia_core::provenance::is_valid_sha256_hex(origin) => {
+                hash_record(
+                    b"portia.dynamic_release.recurrent.v2",
+                    &(overlay, proof, origin),
+                )
+            }
+            (None, None) => Ok(overlay),
+            _ => Err(invalid(
+                "a recurrent release requires its original native compilation and shutter proof",
+            )),
         }
     }
 
-    pub fn recurrent_shutter_sha256(&self) -> Result<Option<String>,V2CompilerError> {
-        self.recurrent_shutters.as_ref().map(|proof| hash_record(b"portia.recurrent.shutter.replay.v1",proof)).transpose()
+    pub fn recurrent_shutter_sha256(&self) -> Result<Option<String>, V2CompilerError> {
+        self.recurrent_shutters
+            .as_ref()
+            .map(|proof| hash_record(b"portia.recurrent.shutter.replay.v1", proof))
+            .transpose()
     }
 
     /// Verify the worker-reported content commitment before admitting a remote mount.
     pub fn verify_commitment(&self) -> Result<(), V2CompilerError> {
         self.routing.validate()?;
         self.installed_substrate.validate()?;
-        match (&self.installed_substrate.recurrent_host,&self.recurrent_shutters) {
-            (Some(host), Some(proof)) => proof.validate(host,&self.routing,&self.installed_substrate.sha256,&self.bank_payloads_sha256)?,
-            (None,None) => (),
-            _ => return Err(invalid("resident recurrent host and verified shutter replay must be present together")),
+        match (
+            &self.installed_substrate.recurrent_host,
+            &self.recurrent_shutters,
+        ) {
+            (Some(host), Some(proof)) => proof.validate(
+                host,
+                &self.routing,
+                &self.installed_substrate.sha256,
+                &self.bank_payloads_sha256,
+            )?,
+            (None, None) => (),
+            _ => {
+                return Err(invalid(
+                    "resident recurrent host and verified shutter replay must be present together",
+                ))
+            }
         }
         if !portia_core::provenance::is_valid_sha256_hex(&self.bank_payloads_sha256)
             || self.replay_digest()? != self.replay_sha256
@@ -214,6 +249,23 @@ impl DynamicBankRelease {
             .compilation
             .as_ref()
             .ok_or_else(|| invalid("a dynamic bank release requires its compilation receipt"))?;
+        match (
+            &self.installed_substrate.recurrent_host,
+            &receipt.native_origin,
+        ) {
+            (Some(host), Some(origin)) => {
+                origin.validate_for_overlay(&self.installed_substrate.sha256, host, receipt)?;
+                if self.native_origin_sha256.as_ref() != Some(&origin.physical_sha256()?) {
+                    return Err(invalid("native origin differs from the release commitment"));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(invalid(
+                    "an installed recurrent host requires its original native compilation",
+                ))
+            }
+        }
         let grammar_only = receipt.stages.len() == 1
             && matches!(
                 receipt.stages.values().next(),
@@ -270,28 +322,67 @@ impl DynamicBankRelease {
 }
 
 /// Hash one physical dynamic-bank driver including its phase, layer and exact emitted slot matrix.
-pub fn shutter_driver_sha256(bank: CartridgeBank, layer: portia_core::LayerIndex, entry: &super::WireSlotEntryJson) -> Result<String,V2CompilerError> {
+pub fn shutter_driver_sha256(
+    bank: CartridgeBank,
+    layer: portia_core::LayerIndex,
+    entry: &super::WireSlotEntryJson,
+) -> Result<String, V2CompilerError> {
     hash_record(b"portia.recurrent.shutter.driver.v1", &(bank, layer, entry))
 }
 
-fn verify_shutter_drivers<K: ManifestCoordKey>(cart: &WireCartridgeManifest<K>, proof: &recurrent::VerifiedShutterReplay) -> Result<(),V2CompilerError> {
-    let entries = |bank,layer| cart.banks.get(&portia_core::WireBankKey(bank)).into_iter()
-        .flat_map(move |layers| layers.iter().filter(move |(k,_)| k.as_layer_index()==Some(layer)).flat_map(|(_,values)|values));
+fn verify_shutter_drivers<K: ManifestCoordKey>(
+    cart: &WireCartridgeManifest<K>,
+    proof: &recurrent::VerifiedShutterReplay,
+) -> Result<(), V2CompilerError> {
+    let entries = |bank, layer| {
+        cart.banks
+            .get(&portia_core::WireBankKey(bank))
+            .into_iter()
+            .flat_map(move |layers| {
+                layers
+                    .iter()
+                    .filter(move |(k, _)| k.as_layer_index() == Some(layer))
+                    .flat_map(|(_, values)| values)
+            })
+    };
     for phase in &proof.probes {
         if let Some(driver) = &phase.driver {
-            let mut matches = entries(phase.bank, driver.layer).filter(|e|e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi);
-            let entry = matches.next().ok_or_else(|| invalid("missing shutter bank driver"))?;
-            if matches.next().is_some() || entry.slot_lo != driver.slot_lo || entry.slot_hi != driver.slot_hi
-                || shutter_driver_sha256(phase.bank,driver.layer,entry)? != driver.coefficients_sha256 {
-                return Err(invalid("shutter driver differs from the actual phase bank coefficients"));
+            let mut matches = entries(phase.bank, driver.layer)
+                .filter(|e| e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi);
+            let entry = matches
+                .next()
+                .ok_or_else(|| invalid("missing shutter bank driver"))?;
+            if matches.next().is_some()
+                || entry.slot_lo != driver.slot_lo
+                || entry.slot_hi != driver.slot_hi
+                || shutter_driver_sha256(phase.bank, driver.layer, entry)?
+                    != driver.coefficients_sha256
+            {
+                return Err(invalid(
+                    "shutter driver differs from the actual phase bank coefficients",
+                ));
             }
             for peer in &proof.probes {
-                if peer.bank == phase.bank && peer.slot != phase.slot && peer.driver.as_ref().is_some_and(|d| d.layer == driver.layer && d.slot_lo < driver.slot_hi && driver.slot_lo < d.slot_hi) {
-                    return Err(invalid("independent shutter slots claim overlapping drivers"));
+                if peer.bank == phase.bank
+                    && peer.slot != phase.slot
+                    && peer.driver.as_ref().is_some_and(|d| {
+                        d.layer == driver.layer
+                            && d.slot_lo < driver.slot_hi
+                            && driver.slot_lo < d.slot_hi
+                    })
+                {
+                    return Err(invalid(
+                        "independent shutter slots claim overlapping drivers",
+                    ));
                 }
-                if peer.slot == phase.slot && peer.driver.is_none()
-                    && entries(peer.bank,driver.layer).any(|e|e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi) {
-                    return Err(invalid("off phase carries an active recurrent shutter slot"));
+                if peer.slot == phase.slot
+                    && peer.driver.is_none()
+                    && entries(peer.bank, driver.layer)
+                        .any(|e| e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi)
+                {
+                    return Err(invalid(
+                        "off phase carries an active recurrent shutter slot",
+                    ));
                 }
             }
         }
@@ -303,6 +394,12 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
     pub fn verify_dynamic_bank_release(&self) -> Result<(), V2CompilerError> {
         if let Some(release) = &self.bank_release {
             release.validate(self)?;
+        } else if self
+            .compilation
+            .as_ref()
+            .is_some_and(|receipt| receipt.native_origin.is_some())
+        {
+            return Err(invalid("native origin requires an exhaustive bank release for its installed recurrent host"));
         }
         Ok(())
     }
@@ -319,20 +416,27 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
 
     /// Authenticate all reachable phases and the actual coefficients controlling a resident register.
     pub fn bind_dynamic_bank_release_with_shutters(
-        &mut self, routing: &BankRoutingPlan, installed_substrate: InstalledSubstrate,
+        &mut self,
+        routing: &BankRoutingPlan,
+        installed_substrate: InstalledSubstrate,
         proof: Option<recurrent::VerifiedShutterReplay>,
     ) -> Result<(), V2CompilerError> {
+        let receipt = self
+            .compilation
+            .as_ref()
+            .ok_or_else(|| invalid("bind compilation receipt before bank routing"))?;
         let mut release = DynamicBankRelease {
             routing: routing.clone(),
             compute_dtype: self
                 .checkpoint_compatibility
                 .as_ref()
                 .map_or(portia_core::ComputeDtype::Bfloat16, |k| k.compute_dtype()),
-            mode: self
-                .compilation
+            mode: receipt.mode,
+            native_origin_sha256: receipt
+                .native_origin
                 .as_ref()
-                .ok_or_else(|| invalid("bind compilation receipt before bank routing"))?
-                .mode,
+                .map(|origin| origin.physical_sha256())
+                .transpose()?,
             installed_substrate,
             widened_slots: self.widened_slots,
             bank_payloads_sha256: self.physical_executable_sha256()?,

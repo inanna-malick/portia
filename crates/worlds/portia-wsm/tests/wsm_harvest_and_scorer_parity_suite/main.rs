@@ -241,10 +241,12 @@ fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
     .expect("write tokenizer.json");
     fs::write(
         dir.join("tokenizer_config.json"),
-        br#"{"tokenizer_class":"Qwen2Tokenizer"}"#,
+        serde_json::to_vec(&serde_json::json!({
+            "tokenizer_class": "Qwen2Tokenizer",
+            "chat_template": "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        })).expect("serialize checkpoint chat template"),
     )
     .expect("write tokenizer_config.json");
-
 }
 
 fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
@@ -539,7 +541,7 @@ for line in sys.stdin:
                 "query_layout": "plain",
                 "tie_word_embeddings": True,
                 "hidden_size": geometry.get("hidden_size", 1024),
-                "intermediate_size": geometry.get("intermediate_size", 3072),
+                "intermediate_size": int(os.environ.get("MOCK_HELLO_MLP_WIDTH", geometry.get("intermediate_size", 3072))),
                 "num_hidden_layers": geometry.get("num_hidden_layers", 28),
                 "num_attention_heads": geometry.get("num_attention_heads", 16),
                 "num_key_value_heads": geometry.get("num_key_value_heads", 8),
@@ -665,10 +667,12 @@ for line in sys.stdin:
             # `k_div == 1` would otherwise fabricate distinct `pos_rows`/`neg_rows` and exit 0!
             pe_lanes = [PRE_POS if li == 0 else PRE_NEG for li in range(max(1, k))] if MODE in ("kdiv1_missing_pre_divergence", "kdiv1_lexical_missing_pre") else [pe for _ in range(max(1, k))]
             f64_mats = {f"prompt_end.{lid}": pe_lanes}
-            f64_mats[f"prompt_end_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
+            f64_mats[f"prompt_end_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"prompt_end.{lid}"]]
+            f64_mats[f"prompt_end_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
             if pre_rows:
                 f64_mats[f"pre_divergence.{lid}"] = pre_rows
-                f64_mats[f"pre_divergence_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
+                f64_mats[f"pre_divergence_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"pre_divergence.{lid}"]]
+                f64_mats[f"pre_divergence_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
             sc_sha = write_safetensors(sc_out, f64_mats=f64_mats)
 
         resp = {

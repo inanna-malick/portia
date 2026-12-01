@@ -113,6 +113,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         return engine.reload_cartridge(
             req.get("cartridge_path"),
             expected_sha256=req.get("expected_sha256"),
+            expected_recurrent_shutter_sha256=req.get("expected_recurrent_shutter_sha256"),
         )
     if op == "generate_deflated_siblings":
         return generate_deflated_siblings_qwen(engine, req)

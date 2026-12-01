@@ -1,3 +1,6 @@
+use crate::wire as wire_api;
+#[path = "../../../tests/support/recurrent_origin.rs"]
+mod recurrent_origin;
 use super::*;
 use crate::wire::fitting::{CompilationMode, CompilationReceipt, FitDisposition, WorldFolds};
 use crate::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
@@ -85,6 +88,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         )
     };
     cart.compilation = Some(CompilationReceipt {
+        native_origin: None,
         mode,
         plan_sha256: sha.clone(),
         capture_sha256: sha.clone(),
@@ -95,7 +99,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         }),
         interference: None,
         executable_sha256: cart.physical_executable_sha256().unwrap(),
-        measurements:Default::default(),
+        measurements: Default::default(),
         required_packs: BTreeSet::new(),
         packs,
         stages: BTreeMap::from([("phase".to_owned(), stage)]),
@@ -239,50 +243,148 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     let host = RecurrentHost {
         pin_executable_sha256: "c".repeat(64),
         slots: vec![RecurrentHostSlot {
-            slot, layer: LayerIndex::new(1), key_head: 1, value_head: 1, address: 0,
+            slot,
+            layer: LayerIndex::new(1),
+            key_head: 1,
+            value_head: 1,
+            address: 0,
             phase_roles: BTreeMap::from([(ThinkingStance, ShutterRole::WriteRead)]),
         }],
     };
     let config = dir.path().join("config.json");
-    let mut checked: serde_json::Value=serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    checked["portia_recurrent_host"]=serde_json::to_value(&host).unwrap();
-    fs::write(config,serde_json::to_vec(&checked).unwrap()).unwrap();
-    let installed=InstalledSubstrate::read(dir.path()).unwrap();
-    assert_eq!(installed.recurrent_host.as_ref(),Some(&host));
-    assert_ne!(installed.sha256,old.installed_substrate.sha256);
-    assert!(cart.bind_dynamic_bank_release(&old.routing,installed.clone()).is_err());
-    let layer=LayerIndex::new(0);
-    let entry=&cart.banks[&ThinkingStance.into()][&layer][0];
-    let driver=ShutterDriver { role:ShutterRole::WriteRead,layer,slot_lo:entry.slot_lo,slot_hi:entry.slot_hi,
-        coefficients_sha256:shutter_driver_sha256(ThinkingStance, layer,entry).unwrap() };
-    let zero=ShutterMetric::try_from(0.).unwrap();
-    let gain=ShutterMetric::try_from(1.).unwrap();
-    let proof=VerifiedShutterReplay {
-        installed_substrate_sha256:installed.sha256.clone(), pin_executable_sha256:host.pin_executable_sha256.clone(),
-        bank_payloads_sha256:cart.physical_executable_sha256().unwrap(),request_sha256:"d".repeat(64),
-        raw_rows_sha256:"e".repeat(64), runner_sha256:"f".repeat(64),
-        probes:old.routing.protocol.reachable_banks().into_iter().map(|bank|ShutterPhaseProof {
-            slot,bank,driver:(bank==ThinkingStance).then(||driver.clone()),write_gain:if bank==ThinkingStance{gain}else{zero},
-            read_gain:if bank==ThinkingStance{gain}else{zero},off_write_max_abs:zero,off_read_max_abs:zero,
-            sibling_max_abs:zero,disarmed_logits_max_abs:zero,
-        }).collect(),
+    let mut checked: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    checked["portia_recurrent_host"] = serde_json::to_value(&host).unwrap();
+    fs::write(config, serde_json::to_vec(&checked).unwrap()).unwrap();
+    let installed = InstalledSubstrate::read(dir.path()).unwrap();
+    assert_eq!(installed.recurrent_host.as_ref(), Some(&host));
+    assert_ne!(installed.sha256, old.installed_substrate.sha256);
+    assert!(cart
+        .bind_dynamic_bank_release(&old.routing, installed.clone())
+        .is_err());
+    let original = recurrent_origin::origin(
+        cart.compilation.as_ref().unwrap(),
+        &installed,
+        &old.installed_substrate.sha256,
+    );
+    cart.compilation.as_mut().unwrap().native_origin = Some(Box::new(original));
+    let layer = LayerIndex::new(0);
+    let entry = &cart.banks[&ThinkingStance.into()][&layer][0];
+    let driver = ShutterDriver {
+        role: ShutterRole::WriteRead,
+        layer,
+        slot_lo: entry.slot_lo,
+        slot_hi: entry.slot_hi,
+        coefficients_sha256: shutter_driver_sha256(ThinkingStance, layer, entry).unwrap(),
     };
-    for mutation in ["missing_phase","wrong_source","wrong_rows","leaky_off"] {
-        let mut changed=proof.clone();
+    let zero = ShutterMetric::try_from(0.).unwrap();
+    let gain = ShutterMetric::try_from(1.).unwrap();
+    let proof = VerifiedShutterReplay {
+        installed_substrate_sha256: installed.sha256.clone(),
+        pin_executable_sha256: host.pin_executable_sha256.clone(),
+        bank_payloads_sha256: cart.physical_executable_sha256().unwrap(),
+        request_sha256: "d".repeat(64),
+        raw_rows_sha256: "e".repeat(64),
+        runner_sha256: "f".repeat(64),
+        probes: old
+            .routing
+            .protocol
+            .reachable_banks()
+            .into_iter()
+            .map(|bank| ShutterPhaseProof {
+                slot,
+                bank,
+                driver: (bank == ThinkingStance).then(|| driver.clone()),
+                write_gain: if bank == ThinkingStance { gain } else { zero },
+                read_gain: if bank == ThinkingStance { gain } else { zero },
+                off_write_max_abs: zero,
+                off_read_max_abs: zero,
+                sibling_max_abs: zero,
+                disarmed_logits_max_abs: zero,
+            })
+            .collect(),
+    };
+    for mutation in ["missing_phase", "wrong_source", "wrong_rows", "leaky_off"] {
+        let mut changed = proof.clone();
         match mutation {
-            "missing_phase"=>{changed.probes.pop();},
-            "wrong_source"=>{changed.installed_substrate_sha256="a".repeat(64);},
-            "wrong_rows"=>{changed.probes.iter_mut().find_map(|p|p.driver.as_mut()).unwrap().coefficients_sha256="f".repeat(64);},
-            _=>{changed.probes.iter_mut().find(|p|p.bank==CartridgeBank::Base).unwrap().off_write_max_abs=gain;},
+            "missing_phase" => {
+                changed.probes.pop();
+            }
+            "wrong_source" => {
+                changed.installed_substrate_sha256 = "a".repeat(64);
+            }
+            "wrong_rows" => {
+                changed
+                    .probes
+                    .iter_mut()
+                    .find_map(|p| p.driver.as_mut())
+                    .unwrap()
+                    .coefficients_sha256 = "f".repeat(64);
+            }
+            _ => {
+                changed
+                    .probes
+                    .iter_mut()
+                    .find(|p| p.bank == CartridgeBank::Base)
+                    .unwrap()
+                    .off_write_max_abs = gain;
+            }
         }
-        assert!(cart.bind_dynamic_bank_release_with_shutters(&old.routing,installed.clone(),Some(changed)).is_err(),"{mutation}");
+        assert!(
+            cart.bind_dynamic_bank_release_with_shutters(
+                &old.routing,
+                installed.clone(),
+                Some(changed)
+            )
+            .is_err(),
+            "{mutation}"
+        );
         assert!(cart.bank_release.is_none());
     }
-    cart.bind_dynamic_bank_release_with_shutters(&old.routing, installed, Some(proof)).unwrap();
+    cart.bind_dynamic_bank_release_with_shutters(&old.routing, installed, Some(proof))
+        .unwrap();
     let ready = cart.bank_release.as_ref().unwrap();
     assert!(ready.recurrent_shutter_sha256().unwrap().is_some());
-    assert_ne!(ready.replay_sha256,old.replay_sha256);
-    assert_eq!(WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap(),cart);
-    cart.bank_release.as_mut().unwrap().recurrent_shutters=None;
+    assert_ne!(ready.replay_sha256, old.replay_sha256);
+    assert_eq!(
+        WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap(),
+        cart
+    );
+    let mut changed_source = cart.clone();
+    changed_source
+        .compilation
+        .as_mut()
+        .unwrap()
+        .native_origin
+        .as_mut()
+        .unwrap()
+        .source_manifest_sha256 = "e".repeat(64);
+    assert!(changed_source.verify_dynamic_bank_release().is_err());
+    let previous = changed_source.bank_release.take().unwrap();
+    changed_source
+        .bind_dynamic_bank_release_with_shutters(
+            &previous.routing,
+            previous.installed_substrate.clone(),
+            previous.recurrent_shutters.clone(),
+        )
+        .unwrap();
+    let replacement = changed_source.bank_release.as_ref().unwrap();
+    assert_eq!(
+        replacement.recurrent_shutter_sha256().unwrap(),
+        ready.recurrent_shutter_sha256().unwrap()
+    );
+    assert_ne!(replacement.replay_sha256, ready.replay_sha256);
+    let mut unratified = cart.clone();
+    unratified.bank_release = None;
+    assert!(unratified.verify_dynamic_bank_release().is_err());
+    let mut dropped_origin = cart.clone();
+    dropped_origin.compilation.as_mut().unwrap().native_origin = None;
+    dropped_origin
+        .bank_release
+        .as_mut()
+        .unwrap()
+        .native_origin_sha256 = None;
+    assert!(dropped_origin.verify_dynamic_bank_release().is_err());
+    cart.bank_release.as_mut().unwrap().recurrent_shutters = None;
     assert!(cart.verify_dynamic_bank_release().is_err());
 }

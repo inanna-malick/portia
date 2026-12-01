@@ -29,6 +29,21 @@ impl From<FitMode> for CompilationMode {
     }
 }
 
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+pub enum FitDevice {
+    Cpu,
+    Cuda,
+}
+
+impl FitDevice {
+    const fn worker_name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+        }
+    }
+}
+
 #[derive(Debug, Default, clap::Args)]
 pub struct FitArgs {
     /// Fit inhabited stages on targeted captures, or enforce release evidence coverage.
@@ -46,8 +61,8 @@ pub struct FitArgs {
     #[arg(long)]
     pub installed_checkpoint: Option<PathBuf>,
     /// Device for the synchronous numerical fit.
-    #[arg(long,value_parser=["cpu","cuda"])]
-    pub fit_device: Option<String>,
+    #[arg(long, value_enum)]
+    pub fit_device: Option<FitDevice>,
 }
 
 fn prepare_for_stage(
@@ -286,8 +301,8 @@ fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {
             if let Some(p) = &args.installed_checkpoint {
                 worker.arg("--checkpoint").arg(p);
             }
-            if let Some(device) = &args.fit_device {
-                worker.arg("--device").arg(device);
+            if let Some(device) = args.fit_device {
+                worker.arg("--device").arg(device.worker_name());
             }
             let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
             let mut path = vec![scripts];

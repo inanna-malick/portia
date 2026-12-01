@@ -642,6 +642,7 @@ def _sample_sql_eval_report() -> dict[str, Any]:
     ep = {
         "episode_index": 0,
         "tree_id": "eval_early_game_sql_000",
+        "wire_style": "pre_think_with_plan",
         "nodes": [
             {
                 "node_id": 0,

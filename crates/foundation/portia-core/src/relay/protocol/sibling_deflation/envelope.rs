@@ -205,6 +205,8 @@ pub struct ReloadCartridgeRequest {
     pub cartridge_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_recurrent_shutter_sha256: Option<String>,
 }
 
 /// Reply payload for `"op": "reload_cartridge"` (`"status": "reloaded_cartridge"`).
@@ -216,6 +218,8 @@ pub struct ReloadCartridgeReply {
     pub cartridge_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_banks_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_sha256: Option<String>,
     #[serde(default)]
     pub available_banks: Vec<String>,
     #[serde(default)]

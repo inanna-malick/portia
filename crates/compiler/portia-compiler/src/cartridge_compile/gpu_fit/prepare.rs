@@ -1,4 +1,5 @@
 //! Derive row selectors, numerical targets and physical addresses from a single resolved circuit.
+mod availability;
 use super::*;
 use crate::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TensorPipeCaptureResponse,

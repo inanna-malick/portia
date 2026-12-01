@@ -344,6 +344,7 @@ fn measured_worker_hello_and_geometry_enums_validate() {
         head_dim: 128,
         vocab_size: 151_936,
         resident_pin_sha256: None,
+        recurrent_shutter_sha256: None,
         mounted_banks_sha256: None,
         eos_token_ids: vec![QWEN3_IM_END, QWEN3_EOS_ENDOFTEXT],
         capabilities: BTreeSet::from(["generate_raw_tokens".into()]),
