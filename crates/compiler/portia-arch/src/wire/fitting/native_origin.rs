@@ -1,7 +1,9 @@
 //! A fitted native program carried forward into an independently recaptured bank overlay.
-use super::{CompilationMode, CompilationReceipt, FitDisposition};
+use super::{CompilationMode, CompilationReceipt};
 use crate::{
-    error::V2CompilerError, ir_id::ClipboardSlotId, wire::deployment::recurrent::RecurrentHost,
+    error::V2CompilerError,
+    ir_id::ClipboardSlotId,
+    wire::deployment::recurrent::{NativeSourceCommitment, RecurrentHost},
 };
 use portia_core::provenance::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -58,15 +60,25 @@ impl NativeOrigin {
         {
             return Err(invalid("native fit, substrate transition, source/overlay separation or compilation mode is unverified"));
         }
-        native.validate()?;
-        let ids = host.slots.iter().map(|s| s.slot).collect::<BTreeSet<_>>();
-        if ids != self.slot_stages.keys().copied().collect()
-            || self.slot_stages.values().collect::<BTreeSet<_>>().len() != ids.len()
-            || !self
-                .slot_stages
-                .values()
-                .all(|s| matches!(native.stages.get(s), Some(FitDisposition::Fitted { .. })))
-        {
+        let upstream = NativeSourceCommitment::published(
+            self.source_substrate_sha256.clone(),
+            self.source_manifest_sha256.clone(),
+            native,
+            &self.slot_stages,
+        )?;
+        if upstream != host.native_source {
+            return Err(invalid(
+                "original fitting receipt or source differs from the installed native commitment",
+            ));
+        }
+        let active = host.slots.iter().map(|s| s.slot).collect::<BTreeSet<_>>();
+        let physical = active
+            .iter()
+            .copied()
+            .chain(host.protected_siblings.iter().map(|s| s.id))
+            .collect::<BTreeSet<_>>();
+        let fitted = self.slot_stages.keys().copied().collect::<BTreeSet<_>>();
+        if !active.is_subset(&fitted) || !fitted.is_subset(&physical) {
             return Err(invalid(
                 "installed register census differs from the native compilation's fitted duties",
             ));
