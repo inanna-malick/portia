@@ -103,7 +103,7 @@ class NurseryTests(unittest.TestCase):
         self.assertEqual(failure.turns, tuple(RecordedTurn(mode, "inspect", text) for _, mode, text in actions))
 
     def test_bank_reference_turns(self):
-        path = ROOT / "artifacts/nursery_bank/eval_three_act_220n.json"
+        path = ROOT / "artifacts/nursery_bank/eval_development_12n.json"
         node = json.loads(path.read_text())["trees"][0]["nodes"][0]
         turns = RecordedTurn.from_reference_steps(node)
         self.assertEqual(turns[0], RecordedTurn("probe", "", "SHOW TABLES;"))

@@ -68,10 +68,9 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
         relay.active_span_cartridge(&cartridge),
         SpanCartridge::new(
             CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
-                format!(" {}]", Mode::ALL[0].as_str()),
-                Mode::ALL[1..].iter().map(|m| format!(" {}]", m.as_str())),
-            )),
+            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::try_new(
+                Mode::ALL.iter().flat_map(|m| [format!(" {}]", m.as_str()), format!(" {}]\n", m.as_str())]).collect(),
+            ).unwrap()),
         )
     );
     relay.step_trunk_token(10, " WRITE]").unwrap();

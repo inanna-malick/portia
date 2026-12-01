@@ -295,12 +295,12 @@ class TestBranchTreeXray(unittest.TestCase):
             folder = Path(td)
             db, ev = folder / "db.sqlite", folder / "eval.json"
             ev.write_text(json.dumps(report))
-            archived = folder / "eval_three_act_220n.json"
+            archived = folder / "unsigned.json"
             archived.write_text(json.dumps(bank))
             (folder / "eval_standard_216n.json").write_text(json.dumps(dict(bank, bank_content_sha256="new")))
             for round_tag, options in [("auto", {"default_bank_dir": folder}), ("explicit", {"bank_json_path": archived})]:
                 index_eval_report_into_db(db, round_tag=round_tag, scale_tag="2b", eval_json_path=ev, **options)
-            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 6}])
+            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 3}])
             report["channel"] = "subagent_ipc"
             ev.write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, "channel differs"):

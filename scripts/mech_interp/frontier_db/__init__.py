@@ -176,14 +176,6 @@ def index_eval_report_into_db(
                 ):
                     bank = cand_bank
                     break
-        elif (bank_dir / "eval_three_act_220n.json").is_file():
-            default_bank = json.loads((bank_dir / "eval_three_act_220n.json").read_text(encoding="utf-8"))
-            tree_ids = {t["tree_id"] for t in default_bank["trees"]}
-            if (
-                report.get("channel", "human_colleague") == default_bank.get("channel", "human_colleague")
-                and all(e["tree_id"] in tree_ids for e in report["episodes"])
-            ):
-                bank = default_bank
 
     if bank_json_path:
         bank = json.loads(Path(bank_json_path).read_text(encoding="utf-8"))
