@@ -11,7 +11,7 @@ use portia_core::{MountPolicy, WireBankKey};
 use safetensors::SafeTensors;
 use std::{collections::BTreeMap, path::Path};
 
-pub(super) fn install(
+pub(in crate::cartridge_compile::gpu_fit) fn install(
     prepared: &PreparedFit,
     k: &PlannedKernel,
     s: &FitStage,
@@ -107,11 +107,11 @@ fn apply(entries: &[&WireSlotEntryJson], x: &[f64], res: &[f64]) -> Result<Vec<f
     Ok(h)
 }
 
-fn comounted<'a>(
-    manifest: &'a WireCartridgeManifestJson,
+fn comounted(
+    manifest: &WireCartridgeManifestJson,
     policy: MountPolicy,
     layer: portia_core::LayerIndex,
-) -> Vec<&'a WireSlotEntryJson> {
+) -> Vec<&WireSlotEntryJson> {
     let mut entries: Vec<_> = manifest
         .permanent_static
         .get(&layer)
@@ -131,7 +131,7 @@ fn comounted<'a>(
     entries
 }
 
-pub(super) fn verify(
+pub(in crate::cartridge_compile::gpu_fit) fn verify(
     prepared: &PreparedFit,
     k: &PlannedKernel,
     s: &FitStage,
@@ -271,8 +271,12 @@ pub(super) fn verify(
             );
             continue;
         }
-        let mut margins = [0., 0.];
+        let observations=&prepared.operation_rows[&k.key];
+        let mut worlds=BTreeMap::<&str,([f64;2],usize)>::new();
         for &i in positive {
+            let row=observations.iter().find(|r|r.row==i).context("relational edge lacks physical-world provenance")?;
+            let (margins,count)=worlds.entry(row.world_id.as_str()).or_default();
+            *count+=1;
             ensure!(i < key_states.len(), "physical pair selector out of range");
             for (patched, sum) in margins.iter_mut().enumerate() {
                 let rk = if patched == 0 {
@@ -300,9 +304,27 @@ pub(super) fn verify(
                         wrong += dot_f64(&q, &project(&block, &rd, head, false)?);
                     }
                     *sum += (matched - wrong / ((hi - lo) as f64))
-                        / (copy_heads.len() * positive.len()) as f64;
+                        / copy_heads.len() as f64;
                 }
             }
+        }
+        let mut margins=[0.0;2];
+        let mut gains = Vec::with_capacity(worlds.len());
+        for (sum, count) in worlds.values() {
+            let before=sum[0]/(*count as f64);
+            let after=sum[1]/(*count as f64);
+            margins[0]+=before/worlds.len() as f64;
+            margins[1]+=after/worlds.len() as f64;
+            gains.push(after-before);
+        }
+        let min_gain=gains.iter().copied().reduce(f64::min).context("no physical pair")?;
+        report.insert(format!("{name}_worlds"),worlds.len() as f64);
+        report.insert(format!("{name}_min_world_gain"),min_gain);
+        if name=="guard" {
+            // The first order statistic is a one-sided prediction bound for a new exchangeable world.
+            // Its finite-sample coverage is n/(n+1), even when a world has many recorded edges.
+            report.insert("guard_order_statistic_nominal_coverage".into(),worlds.len() as f64/(worlds.len()+1) as f64);
+            ensure!(prepared.request.compilation_mode==CompilationMode::WindTunnelRapid || min_gain>0.0, "held-out physical world(s) lost signed relational margin");
         }
         ensure!(
             margins[1] > margins[0],

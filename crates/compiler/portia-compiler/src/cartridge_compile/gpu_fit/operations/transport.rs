@@ -125,7 +125,7 @@ impl Stencil<'_, '_> {
         for (c, b) in self.basis.iter().enumerate() {
             let gain = spectrum[c];
             ensure!(
-                gain > 1e-8 && (gain - gains.values[c]).abs() <= 1e-5 * gain.max(1.),
+                gain > 1e-8 && gains.values[c] > 0. && (gain - gains.values[c]).abs() <= 1e-5 * gain,
                 "S1 gain disagrees with signed physical perturbations"
             );
             let weights = cols.iter().map(|q| dot(q, b)).collect::<Vec<_>>();
@@ -168,7 +168,7 @@ impl Stencil<'_, '_> {
     }
 }
 
-pub(super) fn verify(
+pub(in crate::cartridge_compile::gpu_fit) fn verify(
     op: &PlannedKernel,
     stage: &FitStage,
     inputs: &BTreeMap<String, Array>,

@@ -943,7 +943,7 @@ fn abstain_ledge_uses_checkpoint_payload_starters() -> anyhow::Result<()> {
         let plan = elaborate_sql_scale_circuit_plan(
             &snapshot.tokenizer,
             &snapshot.topology,
-            snapshot.config.d_model,
+            (&snapshot.config).into(),
             None,
             snapshot.config.resolve_router_layer(None)?,
             None,

@@ -201,3 +201,42 @@ pub struct RailCaptureRequest {
     pub probe_count:usize,
     pub amplitude:f32,
 }
+
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum CoactiveFrameOperand {
+    Reader {tensor:String,index:usize,norm_tensor:String},
+    Writer {tensor:String,index:usize},
+}
+
+/// Caller declares the finite circuit and the allowed projection/gain bounds.
+/// Matrix dimensions and all checkpoint filenames are resolved by Rust.
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailFramePlan {
+    pub baseline_checkpoint:std::path::PathBuf,
+    pub rank:usize,
+    pub consumer_layers:Vec<usize>,
+    pub coactive_operands:Vec<CoactiveFrameOperand>,
+    pub max_word_projection:f32,
+    pub max_reader_norm:f32,
+    pub amplitude:f32,
+    pub probe_count:usize,
+}
+#[derive(Clone,Debug,Serialize)]
+pub struct RailFrameRequest{
+    pub schema_version:&'static str,
+    pub baseline:super::deployment::InstalledSubstrate,
+    pub rank:usize,
+    pub hidden_size:usize,
+    pub physical_vocab:usize,
+    pub word_tensor:String,
+    pub final_norm_tensor:String,
+    pub consumer_norm_tensors:Vec<String>,
+    pub coactive_operands:Vec<CoactiveFrameOperand>,
+    pub max_word_projection:f32,
+    pub max_reader_norm:f32,
+    pub amplitude:f32,
+    pub probe_count:usize,
+}

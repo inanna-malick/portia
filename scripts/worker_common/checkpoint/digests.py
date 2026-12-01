@@ -131,8 +131,8 @@ def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None
     return cfg_hasher.hexdigest()
 
 
-def compute_installed_substrate_sha256(snapshot_dir: Path | str) -> str:
-    """Full streaming, byte-identical identity for Rust InstalledSubstrate::read."""
+def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
+    """Full streamed inventory and record digest for Rust InstalledSubstrate::read."""
     root = Path(snapshot_dir)
     config_path = root / "config.json"
     cfg_bytes = config_path.read_bytes()
@@ -168,8 +168,24 @@ def compute_installed_substrate_sha256(snapshot_dir: Path | str) -> str:
             files[name] = _pkg.hashlib.file_digest(source, "sha256").hexdigest()
     if files["config.json"] != _pkg.hashlib.sha256(cfg_bytes).hexdigest():
         raise ValueError("checkpoint config changed during substrate inspection")
-    record = _pkg.json.dumps([width, files], separators=(",", ":"), ensure_ascii=False).encode()
-    return _pkg.hashlib.sha256(b"portia.installed_substrate.v1\0" + record).hexdigest()
+    domain = b"portia.installed_substrate.v2\0"
+    parts = [width, files, compute_framed_tokenizer_sha256(root)]
+    if "portia_recurrent_host" in cfg:
+        marker = cfg["portia_recurrent_host"]
+        pin = marker.get("pin_executable_sha256") if isinstance(marker, dict) else None
+        if not isinstance(pin, str) or len(pin) != 64 or any(ch not in "0123456789abcdef" for ch in pin):
+            raise ValueError("recurrent host requires a lowercase pin_executable_sha256")
+        parts.append(pin)
+        domain = b"portia.installed_substrate.recurrent.v1\0"
+    record = _pkg.json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()
+    result = {"base_intermediate_size": width, "files": files, "worker_tokenizer_sha256": parts[2], "sha256": _pkg.hashlib.sha256(domain + record).hexdigest()}
+    if len(parts) == 4:
+        result["recurrent_host"] = {"pin_executable_sha256": parts[3]}
+    return result
+
+
+def compute_installed_substrate_sha256(snapshot_dir: Path | str) -> str:
+    return compute_installed_substrate(snapshot_dir)["sha256"]
 
 
 def _hash_file_bounded(path: Path, max_bytes: int = 4 * 1024 * 1024) -> str:

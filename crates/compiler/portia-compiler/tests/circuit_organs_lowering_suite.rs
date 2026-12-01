@@ -1312,6 +1312,15 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
             *report
         );
         let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
+        let root_group = *schedule.stages[0].receiver_groups.first().unwrap();
+        let mut prefix = reopened.clone();
+        prefix.stages.truncate(1);
+        prefix.predecessor_fit_rows(&circuit, &alloc, root_group, tmp.path(), &plan_sha, &checkpoint_sha).unwrap();
+        assert!(read_fit(&prefix).is_err());
+        assert!(prefix.measure(&circuit,&alloc,&out.manifest,tmp.path(),&plan_sha,&checkpoint_sha).is_err());
+        let subset=portia_compiler::lowering::project_stage_manifest(&out.manifest,&alloc,&std::collections::BTreeSet::from([id["reader"]])).unwrap().unwrap();
+        let captured=&report.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap().predecessor_executable_sha256;
+        assert_eq!(captured.as_deref(),Some(subset.physical_executable_sha256().unwrap().as_str()));
         let paired = read_fit(&reopened).unwrap();
         assert_eq!((paired.on[0].world_id.as_str(), paired.on[0].pack.as_str()), ("world-0", "synthetic"));
         assert_ne!(paired.on[0].history_index, paired.off[0].history_index);

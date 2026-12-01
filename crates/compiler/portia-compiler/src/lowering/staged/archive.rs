@@ -42,6 +42,9 @@ pub struct ArchivedStagePass {
     pub sidecar: SidecarBindingReceipt,
     /// In CaptureStageSpec::receiver_inputs order, as emitted in the physical fit request.
     pub inputs: Vec<ArchivedReceiverRows>,
+    /// Per-leaf scalar parameters and installed homogeneous-rail evidence. Vector ports are sidecar rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margin_calibration: BTreeMap<usize, serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +130,10 @@ impl ArchivedStagePass {
                 },
             });
         }
+        let calibration = super::calibration::Calibration::read(stage, allocation, registry)?;
+        for (name, row) in &calibration.rows {
+            views.insert(name.clone(), SidecarRows::Single(row));
+        }
         let temporary =
             tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
         let logical = write_f64_sidecar_views(temporary.path(), &views)?;
@@ -155,6 +162,7 @@ impl ArchivedStagePass {
                 logical_capture_sha256: logical,
             },
             inputs,
+            margin_calibration: calibration.margins,
         })
     }
 
@@ -179,13 +187,24 @@ impl ArchivedStagePass {
         if !file.starts_with(dir) {
             return Err(invalid("stage capture sidecar outside archive directory"));
         }
-        let (_, mut tensors) = bind_and_verify_activation_sidecar(
+        let (_, tensors) = bind_and_verify_activation_sidecar(
             &file,
             Some(&self.sidecar.raw_safetensors_sha256),
             Some(&self.sidecar.logical_capture_sha256),
         )?;
+        self.registry_from_tensors(stage, allocation, tapes, tensors, None)
+    }
+
+    pub(super) fn registry_from_tensors(
+        &self,
+        stage: &CaptureStageSpec,
+        allocation: &RegisterAllocationPlan,
+        tapes: &[CaptureHistory],
+        mut tensors: BTreeMap<String, Vec<Vec<f64>>>,
+        online: Option<&mut dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError>>,
+    ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let order = stage.receiver_inputs(allocation);
-        if order.len() != self.inputs.len() || tensors.len() != order.len() {
+        if order.len() != self.inputs.len() {
             return Err(invalid(
                 "stage sidecar does not exactly cover receiver matrices",
             ));
@@ -226,6 +245,11 @@ impl ArchivedStagePass {
             match (key, &entry.headwind) {
                 (ReceiverInput::HeadwindGuard(t, l, HeadwindGuard::Failed), Some(source)) => {
                     headwind.insert((t, l), source.clone());
+                }
+                (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
+                    if online.is_some() =>
+                {
+                    ()
                 }
                 (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
                 | (_, Some(_)) => {
@@ -308,6 +332,70 @@ impl ArchivedStagePass {
                 )?,
             );
         }
+        if let Some(bind) = online {
+            if !tensors.is_empty() {
+                return Err(invalid("unrequested tensors from physical stage worker"));
+            }
+            bind(&mut data)?;
+            use crate::solvers::mlp::headwind::HeadwindWorldRow as W;
+            for &id in &stage.receiver_groups {
+                let group = &allocation.coalesced_groups[id];
+                let leaf = &allocation.allocated_wires[group.member_wire_indices[0]];
+                let crate::ir::Organ::DampHeadwind {
+                    passed_twin,
+                    wrong_minus_right,
+                    ..
+                } = leaf.wire.organ()
+                else {
+                    continue;
+                };
+                let t = group.trigger;
+                let l = portia_core::LayerIndex::new(group.host_mlp_layer);
+                let cap = data.resolve(t, l)?;
+                let axis = data.target_direction(
+                    &leaf.label,
+                    l,
+                    wrong_minus_right,
+                    cap.on_cursor_pre_mlp.hidden_dim(),
+                )?;
+                let labels = |key, matrix: &StateMatrix| -> Result<Vec<W>, V2CompilerError> {
+                    let h = histories
+                        .iter()
+                        .find(|h| h.input == key)
+                        .ok_or_else(|| invalid("missing live headwind history"))?;
+                    Ok(h.rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| W::measure(r.world_id.clone(), matrix.row(i)))
+                        .collect())
+                };
+                let guard = |r| ReceiverInput::HeadwindGuard(t, l, r);
+                let failed = pop(guard(HeadwindGuard::Failed))?;
+                let passed = pop(guard(HeadwindGuard::Passed))?;
+                let background = pop(guard(HeadwindGuard::Background))?;
+                let source = HeadwindEvidence {
+                    wrong_minus_right_sha256: W::digest(axis),
+                    fit_failed: labels(ReceiverInput::On(t, l), &cap.on_cursor_pre_mlp)?,
+                    fit_passed: labels(
+                        ReceiverInput::On((*passed_twin).into(), l),
+                        &data.resolve((*passed_twin).into(), l)?.on_cursor_pre_mlp,
+                    )?,
+                    fit_background: labels(ReceiverInput::Off(t, l), &cap.off_cursor_pre_mlp)?,
+                    guard_failed: labels(guard(HeadwindGuard::Failed), &failed)?,
+                    guard_passed: labels(guard(HeadwindGuard::Passed), &passed)?,
+                    guard_background: labels(guard(HeadwindGuard::Background), &background)?,
+                };
+                data.bind_headwind(t, l, source.bind_rows(failed, passed, background)?);
+            }
+        } else {
+            super::calibration::Calibration::restore(
+                stage,
+                allocation,
+                &mut data,
+                tensors,
+                self.margin_calibration.clone(),
+            )?;
+        }
         Ok((
             data,
             StageReplay {
@@ -342,6 +430,8 @@ pub struct StagedFitRows {
     pub on: Vec<StagedFitRow>,
     pub off: Vec<StagedFitRow>,
     pub native: BTreeMap<ReceiverInput, Vec<StagedNativeRow>>,
+    pub measured_targets: BTreeMap<String, Vec<f64>>,
+    pub margin: Option<crate::solvers::mlp::margin::MarginAssistCapture>,
 }
 
 impl StageEvidenceArchive {
@@ -402,9 +492,16 @@ impl StageEvidenceArchive {
             ));
         }
         let plan = circuit.capture_plan()?;
-        if plan.requires_binding || self.stages.len() != plan.stages.len() {
+        if plan.requires_binding
+            || self.stages.len() > plan.stages.len()
+            || self
+                .stages
+                .iter()
+                .zip(&plan.stages)
+                .any(|(actual, planned)| actual.receiver_groups != planned.receiver_groups)
+        {
             return Err(invalid(
-                "fit source does not cover the resolved capture plan",
+                "fit source is not an ordered prefix of the resolved capture plan",
             ));
         }
         let stage = plan
@@ -412,7 +509,10 @@ impl StageEvidenceArchive {
             .iter()
             .find(|s| s.receiver_groups.contains(&group_id))
             .ok_or_else(|| invalid("unknown fit receiver group"))?;
-        let archive = &self.stages[stage.stage_index];
+        let archive = self
+            .stages
+            .get(stage.stage_index)
+            .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
         if archive.receiver_groups != stage.receiver_groups {
             return Err(invalid("fit source belongs to alternate receivers"));
         }
@@ -499,6 +599,21 @@ impl StageEvidenceArchive {
         }
         Ok(StagedFitRows {
             native,
+            measured_targets: group
+                .member_wire_indices
+                .iter()
+                .filter_map(|&i| {
+                    let label = &allocation.allocated_wires[i].label;
+                    registry
+                        .measured_directions
+                        .get(&(label.clone(), layer))
+                        .map(|v| (label.clone(), v.clone()))
+                })
+                .collect(),
+            margin: registry
+                .margin_assists
+                .get(&(group.trigger, layer))
+                .cloned(),
             on: pair(
                 ReceiverInput::On(trigger, layer),
                 ReceiverInput::Residual(trigger, layer),

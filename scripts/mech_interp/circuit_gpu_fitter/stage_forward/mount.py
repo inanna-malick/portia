@@ -1,0 +1,183 @@
+"""Verify live SwiGLU rows for Rust-allocated stage projections during forced token replay."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
+import struct
+
+import torch
+
+from mech_interp.model_hooks import CartridgeBankMounter, _get_layers
+from worker_common.banks import (
+    canonical_manifest_bank,
+    copy_qwen_mlp_slot_entries,
+    validate_mlp_bundle_tensors,
+)
+
+
+def _triplet(mlp, slots):
+    return mlp.gate_proj.weight[slots], mlp.up_proj.weight[slots], mlp.down_proj.weight[:, slots]
+
+
+def _checked_values(live, expected, name, *, flat=False, reconstruct=False):
+    # The Rust wire uses f32. Comparing the bit patterns also detects signed-zero changes.
+    actual = live.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    if flat:
+        actual = actual.flatten()
+    target = torch.as_tensor(expected, dtype=torch.float32)
+    if not torch.isfinite(actual).all() or not torch.equal(actual.view(torch.int32), target.view(torch.int32)):
+        raise ValueError(f"{name}: live projection differs from declared f32 coefficients")
+    return actual.tolist() if reconstruct else None
+
+
+def _check_base_digest(mlp, replacement):
+    slots = replacement["slot_indices"]
+    d = mlp.gate_proj.weight.shape[1]
+    digest = hashlib.sha256(b"portia-native-base-triplet-v1\0")
+    digest.update(struct.pack("<QQQ", replacement["layer_index"], d, len(slots)))
+    for index in slots:
+        digest.update(struct.pack("<Q", index))
+        for row in _triplet(mlp, index):
+            # Match compute_native_base_triplet_sha256, including canonicalizing negative zero.
+            row = row.detach().cpu()
+            bits = torch.where(row == 0, 0., row).to(torch.bfloat16)
+            if not torch.isfinite(bits).all():
+                raise ValueError("nonfinite native source row")
+            digest.update(bits.contiguous().view(torch.uint16).numpy().astype("<u2", copy=False).tobytes())
+    if digest.hexdigest() != replacement["expected_base_triplet_sha256"]:
+        raise ValueError("native source triplet digest differs from installed checkpoint")
+
+
+class _StageProjection:
+    def __init__(self, model, manifest, *, exported):
+        self.layers = _get_layers(model)
+        self.base = manifest["base_intermediate_size"]
+        self.width = manifest["widened_slots"]
+        self.static = manifest.get("permanent_static", {})
+        self.banks = manifest.get("banks", {})
+        self.native = manifest.get("native_slot_replacements", [])
+        self.readback = deepcopy(manifest)
+        if manifest.get("vocab_patches") or manifest.get("softcapped_swiglu"):
+            raise ValueError("stage replay cannot attest vocabulary edits or softcapped SwiGLU")
+        if manifest.get("pin_intents") and not exported:
+            raise ValueError("PIN stage requires a Rust-verified exported checkpoint")
+        if type(self.base) is not int or self.base <= 0 or type(self.width) is not int or not 0 <= self.width <= 128:
+            raise ValueError("invalid stage SwiGLU geometry")
+        d = self.layers[0].mlp.gate_proj.weight.shape[1]
+        self.check_shape(self.base + self.width if exported else self.base)
+        for name in self.banks:
+            canonical_manifest_bank(name)
+        if self.static or any(self.banks.values()):
+            # The worker validator owns the MLP tensor dimensions and bank ownership. The
+            # native edit and export provenance are checked independently on live weights.
+            validate_mlp_bundle_tensors(
+                {"base_intermediate_size": self.base, "widened_slots": self.width,
+                 "permanent_static": self.static, "banks": self.banks},
+                d_model=d, base_m=self.base, num_layers=len(self.layers),
+            )
+        for layer_map in (self.static, *self.banks.values()):
+            for entries in layer_map.values():
+                for entry in entries:
+                    if (entry.get("router_weights") is not None or entry.get("router_biases") is not None
+                            or entry.get("post_conv_calibrated") or entry.get("pass_scale", [1., 1., 1.]) != [1., 1., 1.]):
+                        raise ValueError("stage requires a plain SwiGLU row")
+        seen = set()
+        for rep in self.native:
+            layer, slots = rep["layer_index"], rep["slot_indices"]
+            if type(layer) is not int or not 0 <= layer < len(self.layers) or not slots:
+                raise ValueError("invalid native stage layer or empty slot selection")
+            for slot in slots:
+                if type(slot) is not int or not 0 <= slot < self.base or (layer, slot) in seen:
+                    raise ValueError("invalid or duplicate native stage slot")
+                seen.add((layer, slot))
+            if not exported:
+                _check_base_digest(self.layers[layer].mlp, rep)
+        self.active = "Base"
+
+    def check_shape(self, width):
+        d = self.layers[0].mlp.gate_proj.weight.shape[1]
+        for block in self.layers:
+            mlp = block.mlp
+            if (mlp.gate_proj.weight.shape != (width, d) or mlp.up_proj.weight.shape != (width, d)
+                    or mlp.down_proj.weight.shape != (d, width)):
+                raise ValueError("live MLP projection dimensions disagree with stage geometry")
+
+    def inspect(self, bank, *, reconstruct=False):
+        self.check_shape(self.base + self.width)
+        for index, rep in enumerate(self.native):
+            rows = _triplet(self.layers[rep["layer_index"]].mlp, rep["slot_indices"])
+            for key, live in zip(("gate_rows", "up_rows", "down_cols"), rows, strict=True):
+                values = _checked_values(live, rep[key], key, flat=True, reconstruct=reconstruct)
+                if reconstruct:
+                    self.readback["native_slot_replacements"][index][key] = values
+        active = self.banks.get(bank, {})
+        for layer, block in enumerate(self.layers):
+            coordinate = str(layer)
+            occupied = []
+            for entries, dest in (
+                (self.static, self.readback.get("permanent_static", {})),
+                (active, self.readback.get("banks", {}).get(bank, {})),
+            ):
+                for i, ent in enumerate(entries.get(coordinate, ())):
+                    lo, hi = ent["slot_lo"], ent["slot_hi"]
+                    occupied.append((lo, hi))
+                    for key, live in zip(("w_gate", "w_up", "w_down"), _triplet(block.mlp, slice(lo, hi)), strict=True):
+                        values = _checked_values(live, ent[key], f"{bank} L{layer}/{lo}:{hi}/{key}", reconstruct=reconstruct)
+                        if reconstruct:
+                            dest[coordinate][i][key] = values
+            cursor = self.base
+            for lo, hi in sorted(occupied) + [(self.base + self.width, self.base + self.width)]:
+                if cursor < lo and any(tensor.count_nonzero().item() for tensor in _triplet(block.mlp, slice(cursor, lo))):
+                    raise ValueError(f"{bank} L{layer}: unallocated widened row is nonzero")
+                cursor = hi
+
+    def overlay_export(self, bank):
+        # Only bank-owned rows are mutable on the Rust-certified static export.
+        for layer, entries in self.banks.get(self.active, {}).items():
+            for ent in entries:
+                for tensor in _triplet(self.layers[int(layer)].mlp, slice(ent["slot_lo"], ent["slot_hi"])):
+                    tensor.zero_()
+        # Record the new set before copying so a partial mount is also cleared on exit.
+        self.active = bank
+        for layer, entries in self.banks.get(bank, {}).items():
+            copy_qwen_mlp_slot_entries(self.layers[int(layer)].mlp, entries, torch_mod=torch)
+
+    @contextmanager
+    def replay(self, switch):
+        def activate(bank):
+            canonical_manifest_bank(bank)
+            switch(bank)
+            self.inspect(bank)
+            return bank
+
+        for bank in ("Base", *self.banks):
+            switch(bank)
+            self.inspect(bank, reconstruct=True)
+        activate("Base")
+        yield activate, self.readback
+
+
+@contextmanager
+def checked_stage_mount(model, manifest):
+    """Mount from stock, preflight every bank, and restore the original projections on exit."""
+    if manifest is None:
+        yield canonical_manifest_bank, None
+        return
+    with torch.no_grad():
+        projection = _StageProjection(model, manifest, exported=False)
+        with CartridgeBankMounter(model, manifest) as mounter, projection.replay(mounter.mount) as checked:
+            yield checked
+
+
+@contextmanager
+def checked_exported_stage_mount(model, manifest):
+    """Overlay banks on the Rust-authenticated static export, preserving its native and PIN edits."""
+    with torch.no_grad():
+        projection = _StageProjection(model, manifest, exported=True)
+        projection.inspect("Base")
+        try:
+            with projection.replay(projection.overlay_export) as checked:
+                yield checked
+        finally:
+            projection.overlay_export("Base")
+            projection.inspect("Base")

@@ -26,8 +26,8 @@ use half::bf16;
 use portia_core::{LayerIndex, MountPolicy};
 use std::{collections::BTreeSet, path::Path};
 
-fn selected_obligations(
-    plan: &LoweredCircuitPlan,
+fn selected_obligations<D>(
+    plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
@@ -142,9 +142,10 @@ fn allocated_stance_entry(
     )?)
 }
 
-pub(in super::super) fn realize_allocated_stances(
+pub(in super::super) fn realize_allocated_stances<D>(
     input: &Path,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
+    domain:&CircuitDomainSpec,
     options: &CategoryCompileOptions,
     capture: &mut BoundCapture,
     prepared: &PreparedFit,
@@ -159,7 +160,7 @@ pub(in super::super) fn realize_allocated_stances(
     ensure!(widened_slots == prepared.widened_slots && options.widened_slots.is_none_or(|w| w == widened_slots)
         && options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none()
         && options.vocab_patches.is_empty(), "mixed stance requires its allocated width and cannot realize standalone controls or vocabulary edits");
-    let (stratum, dom_exact_zero) = match &plan.domain_spec {
+    let (stratum, dom_exact_zero) = match domain {
         CircuitDomainSpec::CategoryDiscourse {
             stratum_filter,
             require_exact_bf16_zero,

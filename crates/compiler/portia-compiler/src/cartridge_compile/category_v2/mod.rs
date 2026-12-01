@@ -11,7 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub mod topic_fence;
-pub use physical::{realize_native_groups, CategoryCircuitEvidence};
+pub use physical::{realize_native_groups,realize_bound_native_groups, CategoryCircuitEvidence};
 mod scoped;
 mod slot_fit;
 mod spec;
@@ -397,7 +397,7 @@ fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, 
     Ok(scaffold_guard_outcomes)
 }
 
-fn verify_installed_category(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan, dir: &Path) -> Result<usize> {
+fn verify_installed_category<D>(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan<D>, dir: &Path) -> Result<usize> {
     let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
     let topology = plan.topology.as_ref().context("missing native checkpoint topology")?;
     let expected = &topology.compatibility;

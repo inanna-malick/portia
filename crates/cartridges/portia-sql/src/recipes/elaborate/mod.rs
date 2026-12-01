@@ -7,6 +7,8 @@ use portia_core::PrefillSegmentKind;
 use std::num::NonZeroU64;
 
 mod stance;
+mod fit;
+pub(super) use fit::sql_fit_program;
 pub use stance::SqlStanceRecipe;
 
 fn fold_parallel(mut parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
@@ -19,12 +21,18 @@ fn fold_parallel(mut parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
     Ok(parts.into_iter().fold(first, |acc, next| acc & next))
 }
 
+/// Head and residual dimensions read from the same physical checkpoint as the tokenizer.
+#[derive(Clone,Copy,Debug)]
+pub struct SqlRecipeHardware { pub d_model:usize, pub query_heads:Option<usize>, pub key_value_heads:Option<usize> }
+impl From<&portia_arch::qwen_config::QwenCheckpointConfig> for SqlRecipeHardware {
+    fn from(config:&portia_arch::qwen_config::QwenCheckpointConfig)->Self {Self{d_model:config.d_model,query_heads:config.num_attention_heads,key_value_heads:config.num_key_value_heads}}
+}
 /// Elaborate and statically verify (`circuit.capture_plan()`) the composed
 /// `SharedEpistemicCore + ScaleTierOverlay` [`Circuit`] and its [`LoweredSqlCircuitPlan`].
 pub fn elaborate_sql_scale_circuit_plan(
     tokenizer: &tokenizers::Tokenizer,
     topology: &portia_compiler::ir::PlanTopologyWitness,
-    d_model: usize,
+    hardware: SqlRecipeHardware,
     aux_layer: Option<usize>,
     target_layer: usize,
     custom_overlay: Option<ScaleTierOverlay>,
@@ -34,6 +42,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         context: "elaborate_sql_scale_circuit_plan",
         reason,
     };
+    let d_model=hardware.d_model;
     let kinds = &topology.layer_attention_kinds;
     if d_model == 0
         || target_layer >= kinds.len()
@@ -66,12 +75,17 @@ pub fn elaborate_sql_scale_circuit_plan(
     let width_scale = ((d_model.max(1024) as f64) / 1024.0).sqrt();
 
     let ribbon_bridge = shared_ribbon_bridge_plan();
-    let gqa_habit_unblend = gated_gqa.then(|| shared_gqa_habit_unblend_plan(scale_tier));
+    let heads=if gated_gqa {
+        let (Some(q),Some(kv))=(hardware.query_heads,hardware.key_value_heads) else {return Err(invalid("GQA routing needs measured query and KV head counts".into()))};
+        if kv==0 || q==0 || !q.is_multiple_of(kv){return Err(invalid("inconsistent measured GQA and KV heads".into()));}
+        Some(q)
+    }else{None};
+    let gqa_habit_unblend=heads.map(|q|{let mut plan=shared_gqa_habit_unblend_plan(scale_tier);plan.max_habit_heads=plan.max_habit_heads.min(q);plan});
     let deltanet_observation = relay_layers
         .next_deltanet
         .map(|_| shared_deltanet_observation_plan());
     let relational_epistemic_bridge =
-        gated_gqa.then(|| shared_relational_epistemic_bridge_plan(scale_tier));
+        heads.map(shared_relational_epistemic_bridge_plan);
     let mut orient_router = shared_orient_router_plan();
     orient_router.margin_assists = overlay.margin_assists;
     if let Some(s)=&stance {
@@ -165,16 +179,14 @@ pub fn shared_deltanet_observation_plan() -> DeltaNetObservationPlan {
 }
 
 pub fn shared_relational_epistemic_bridge_plan(
-    scale_tier: ModelScaleTier,
+    query_heads: usize,
 ) -> RelationalEpistemicBridgePlan {
-    let rank_r = match scale_tier {
-        ModelScaleTier::Sub1B => 3,
-        ModelScaleTier::Mid2B | ModelScaleTier::Mid4B | ModelScaleTier::Large9BPlus => 4,
-    };
+    // Each signed key/read direction consumes one two-slot native pair.
+    let rank_r=1;
     RelationalEpistemicBridgePlan {
         enabled: true,
         rank_r,
-        copy_head_count: 3,
+        copy_head_count: query_heads,
         full_select_span_from_pos0: true,
         suppress_think_verification_weight: 0.5,
     }
@@ -369,6 +381,19 @@ pub(super) fn build_sql_scale_circuit(
     if let Some(st)=stance{
         if let Some(thinking)=st.thinking()?{top_branches.push(thinking);}
         if let Some(memory)=st.memory(){top_branches.push(memory);}
+    }
+    if stance.is_some() {
+        if let Some(bridge)=relational_epistemic_bridge.filter(|b|b.enabled) {
+            let gqa=relay_layers.gqa()?;
+            let source=gqa.get().checked_sub(1).ok_or_else(||V2CompilerError::WireIntegrity("relational S2 requires a preceding MLP".into()))?;
+            let bus=EpistemicBus::deterministic_bus(NonZeroU64::new(2).unwrap(),GqaWindow::new(LayerIndex::new(source),gqa)?,NonEmptyHeads::try_new(0..bridge.copy_head_count)?);
+            // DDL identifiers acquire keys in the tool message. SELECT identifiers
+            // read that same syntactic-role channel under the payload bank.
+            top_branches.push(bus.stamp(EpistemicAxis::SyntacticRole,mint_det_locus(),theta_ribbon).named("schema_identifier_key")
+                .mounted_on(HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)));
+            top_branches.push(bus.read(EpistemicAxis::SyntacticRole,mint_det_locus(),theta_ribbon).named("select_identifier_query")
+                .mounted_on(HostSpan::mode_payload(Mode::Read)));
+        }
     }
     if !toolobs_leaves.is_empty() {
         top_branches.push(

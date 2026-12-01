@@ -223,7 +223,12 @@ impl StageReplay {
                     &registry.resolve(t, layer)?.on_cursor_pre_mlp,
                     &registry.resolve(pass, layer)?.on_cursor_pre_mlp,
                     &registry.resolve(t, layer)?.off_cursor_pre_mlp,
-                    wrong_minus_right,
+                    registry.target_direction(
+                        &alloc.allocated_wires[group.member_wire_indices[0]].label,
+                        layer,
+                        wrong_minus_right,
+                        source.failed.hidden_dim(),
+                    )?,
                 )?;
                 let e = &source.provenance;
                 for (k, worlds) in [
@@ -277,6 +282,8 @@ impl StageReplay {
                             None => return Err(err("receiver row has no signed polarity")),
                         };
                         role == origin.role
+                            || matches!(t,TriggerHandle::Locus(locus) if stage.benign_contrasts.contains(&(locus,l)))
+                                && origin.role == EvidenceRole::Negative
                     }
                     ReceiverInput::Off(..) => origin.role != EvidenceRole::Positive,
                     ReceiverInput::HeadwindGuard(t, l, kind) => {
@@ -415,7 +422,7 @@ pub(super) fn compare(
     (physical, deployed): (&CaptureRegistry, &StageReplay),
     bound: f64,
     groups: BTreeSet<usize>,
-    allocation_sha256: &str,
+    (alloc, allocation_sha256): (&RegisterAllocationPlan, &str),
 ) -> Result<StageInterferenceReceipt, V2CompilerError> {
     if reference.histories != deployed.histories {
         return Err(err(
@@ -430,7 +437,16 @@ pub(super) fn compare(
             return Err(err("receiver polarity changed between counterfactuals"));
         }
     }
+    let parameters = super::calibration::Calibration::read(stage, alloc, isolated)?;
+    if parameters != super::calibration::Calibration::read(stage, alloc, physical)? {
+        return Err(err(
+            "physical fit direction, margin readouts or rail changed between interventions",
+        ));
+    }
     let mut hashes = [Sha256::new(), Sha256::new()];
+    for hash in &mut hashes {
+        serde_json::to_writer(hash, &parameters).map_err(|e| err(e.to_string()))?;
+    }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
 
