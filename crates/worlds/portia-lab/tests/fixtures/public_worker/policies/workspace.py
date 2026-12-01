@@ -62,7 +62,7 @@ def decide(s):
 
     sources = [t.get("observation", "") for t in reversed(turns) if t.get("mode") == "Ask"]
     sources += [prompt] + [h.get("prompt", "") for h in reversed(s.get("history", []))]
-    context = "\n".join(sources)
+    context = " | ".join(" ".join(source.splitlines()) for source in sources)
     identity_sql = ("SELECT ${tenant_label} FROM ${tenants} WHERE "
                     "instr(lower(" + q(context) + "),lower(${tenant_label}))>0 "
                     "ORDER BY length(${tenant_label}) DESC, ${tenant_label}")

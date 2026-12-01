@@ -182,7 +182,7 @@ def decide(s):
     if account_tag not in done:
         account_texts = list(reversed(account_answers)) + texts
         tests = [
-            "instr(lower(" + q(text) + "),lower(${account_label}))>0"
+            "instr(lower(" + q(" ".join(text.splitlines())) + "),lower(${account_label}))>0"
             for text in account_texts
         ]
         order = "CASE " + " ".join(

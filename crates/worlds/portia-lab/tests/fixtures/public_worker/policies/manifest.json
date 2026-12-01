@@ -57,7 +57,7 @@
   },
   {
     "file": "billing.py",
-    "sha256": "f134656839178e7f141fedd572a66591fcee7a843421fbddca054e15574891d1",
+    "sha256": "1e15531f2e744fb02b2162ad00b9d38e273aceab52cb393e5a1ee5f2c5d9a84a",
     "derived_from": {
       "sha256": "4ba4ab4a758a3322d63ac028d414a3dc26505c14ed33a319511317e702a692b7",
       "model": "gpt-6.1-sol",
@@ -200,7 +200,7 @@
   },
   {
     "file": "jobs.py",
-    "sha256": "d51ea11d6ef86523abd7217d05997aab65cbc79b9f8ef1f2d4db92667a61e9ba",
+    "sha256": "b23dd6de08eb71e6ed397f72b6af739e17c746448132e936da374697dae6fd58",
     "derived_from": {
       "sha256": "75d95953e35fb746bd684411c65bfe0b683ab1916fe9c227b3512f5b1442d751",
       "model": "gpt-6.1-sol",
@@ -391,7 +391,7 @@
   },
   {
     "file": "workspace.py",
-    "sha256": "6dce0c02dd1424029941b98f9e9fd43df16d60334e3a6007bf97c1a83cd7bda1",
+    "sha256": "203740706edfcdc9578fdfd218f84c6e3e8e3d718195241cf798b4752c50ddcf",
     "derived_from": {
       "sha256": "d79fe6a3602edad7a752558baee3c10c209f412a3d6ef4ec7e501d1085f6dd81",
       "model": "gpt-6.1-sol",
