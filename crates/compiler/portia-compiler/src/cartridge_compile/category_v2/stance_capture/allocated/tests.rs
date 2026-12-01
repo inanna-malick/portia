@@ -497,7 +497,119 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     assert!(entry.w_down.iter().all(|row| row[1] == 0.));
 
     if routed {
+        let request = tmp.path().join("request.json");
+        let response = tmp.path().join("response.json");
+        fs::write(&request, serde_json::to_vec(&fitted.request)?)?;
+        let output = std::process::Command::new(
+            std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()),
+        )
+        .env(
+            "PYTHONPATH",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"),
+        )
+        .env("OMP_NUM_THREADS", "1")
+        .args([
+            "-m",
+            "mech_interp.circuit_gpu_fitter",
+            "--device",
+            "cpu",
+            "--request",
+        ])
+        .arg(&request)
+        .arg("--response")
+        .arg(&response)
+        .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "CPU Fisher fit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mixed = crate::cartridge_compile::gpu_fit::realize_fitted_coefficients(
+            &fitted,
+            Some((&request, &response)),
+            Some(&checkpoint),
+            Some(&realized),
+        )?;
+        let mut ranges = mixed.manifest.banks[&CartridgeBank::ThinkingStance.into()][&layer]
+            .iter()
+            .map(|e| (e.slot_lo, e.slot_hi))
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(64, 66), (66, 68)]);
+        assert!(mixed.numerical_files().is_some());
+        for kept in [
+            BTreeSet::from([0]),
+            BTreeSet::from([1]),
+            BTreeSet::from([0, 1]),
+        ] {
+            let projected = crate::lowering::project_stage_manifest(
+                &mixed.manifest,
+                &fitted.allocation,
+                &kept,
+            )?
+            .unwrap();
+            let expected = mixed.manifest.banks[&CartridgeBank::ThinkingStance.into()][&layer]
+                .iter()
+                .filter(|entry| {
+                    kept.contains(&((entry.slot_lo - fitted.base_intermediate_size) / 2))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                projected.banks[&CartridgeBank::ThinkingStance.into()][&layer],
+                expected
+            );
+            if kept.len() == 2 {
+                assert_eq!(
+                    projected.physical_executable_sha256()?,
+                    mixed.manifest.physical_executable_sha256()?
+                );
+            }
+        }
+        // With the multi-token thinking opener, earlier tokens see both fitted groups.
+        // Publishing therefore needs a distinct observation under this combined executable.
+        let missing = fitted
+            .stage_replay
+            .as_ref()
+            .unwrap()
+            .measure(
+                &fitted.circuit,
+                &fitted.allocation,
+                &mixed.manifest,
+                &fitted.stage_directory,
+                &fitted.request.plan_sha256,
+                topology.compatibility.checkpoint_config_sha256(),
+            )
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("wrong counterfactual replay"),
+            "{missing}"
+        );
         let pristine = fitted.stage_replay.take().unwrap();
+        let mut stale = pristine.clone();
+        let stale_digest = crate::lowering::project_stage_manifest(
+            &mixed.manifest,
+            &fitted.allocation,
+            &BTreeSet::from([1]),
+        )?
+        .unwrap()
+        .physical_executable_sha256()?;
+        for stage in &mut stale.stages {
+            let mut arm = stage.predecessor.clone();
+            arm.executable_sha256 = Some(stale_digest.clone());
+            stage.deployed = Some(arm);
+        }
+        let stale = stale
+            .measure(
+                &fitted.circuit,
+                &fitted.allocation,
+                &mixed.manifest,
+                &fitted.stage_directory,
+                &fitted.request.plan_sha256,
+                topology.compatibility.checkpoint_config_sha256(),
+            )
+            .unwrap_err();
+        assert!(stale.to_string().contains("different staged executable"), "{stale}");
         for (alter_axis, expected) in [
             (false, "source tensors differ from the observed precursor"),
             (
