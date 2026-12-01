@@ -97,6 +97,7 @@ impl WorkerTransport for ScriptedSqlWorker {
         phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> portia_runtime::Result<SampledTokenOutcome> {
         let Some((token_id, token_piece)) = self.samples.pop_front() else {
             return Err(portia_runtime::WorkerFatalError::ProtocolMismatch(format!(

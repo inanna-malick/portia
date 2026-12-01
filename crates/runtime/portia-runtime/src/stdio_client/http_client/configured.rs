@@ -319,16 +319,17 @@ impl WorkerTransport for ConfiguredWorkerClient {
         phase: RelayPhase,
         allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<GrammarCartridgeSpec>,
+        sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         match self {
             Self::Stdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
+                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
             }
             Self::SharedStdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
+                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
             }
             Self::Http(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
+                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec, sampling)
             }
         }
     }

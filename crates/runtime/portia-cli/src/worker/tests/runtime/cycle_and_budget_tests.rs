@@ -49,7 +49,7 @@ with open(sys.argv[1], 'w') as log:
         ))
         .unwrap();
         let outcome = worker.generate_turn_streaming_with_grammar(
-            budget,
+            portia_runtime::TurnDecodePolicy::with_equal_limits(budget),
             &portia_core::LegalModeSet::all(),
             |_| {},
         );

@@ -391,8 +391,10 @@ impl WorkerTransport for HttpInklingWorkerClient {
         phase: RelayPhase,
         allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<GrammarCartridgeSpec>,
+        sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         let req = WorkerRequest::SampleToken {
+            thinking_sampling: sampling,
             bank,
             pen,
             phase,

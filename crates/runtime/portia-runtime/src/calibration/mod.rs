@@ -486,10 +486,16 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             span0_tids.extend(prefill(worker, "</think>")?);
             Ok(acc)
         }
-        CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
+        CalibrationPlanMode::OnPolicy { decode_policy } => {
             span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
             let emission_start = span0_tids.len();
-            let max_plan_tokens = max_plan_tokens.max(1);
+            let max_plan_tokens = decode_policy.max_thinking_tokens;
+            if max_plan_tokens == 0 {
+                return Err(crate::SessionRunError::TokenBudgetExceeded {
+                    tokens_generated: 0, token_budget: 0, phase_at_exhaustion: "ThinkingBody".into(),
+                    partial_text: POST_THINK_TURN_OPEN_PREFILL.to_owned(),
+                }.into());
+            }
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
                 phase: Some(RelayPhase::ThinkingBody),
@@ -498,9 +504,9 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 prefix_slot_id: Some(active_slot),
                 append_token_ids: Vec::new(),
                 max_new_tokens: max_plan_tokens,
-                temperature: 0.0,
-                top_p: 1.0,
-                min_p: 0.0,
+                temperature: decode_policy.thinking_sampling.temperature(),
+                top_p: decode_policy.thinking_sampling.top_p(),
+                min_p: decode_policy.thinking_sampling.min_p(),
                 seed: None,
                 stop_token_ids: thinking_tokens.stop_ids(),
                 bank: thinking_bank,
@@ -549,6 +555,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         let sampled = worker.sample_token(
                             thinking_bank, PenOwner::PayloadPen, RelayPhase::ThinkingBody, None,
                             (step == 0).then_some(GrammarCartridgeSpec::Unconstrained),
+                            Some(decode_policy.thinking_sampling),
                         )?;
                         if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
                             let candidate = format!("{text}{}", sampled.token_piece);

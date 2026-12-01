@@ -450,6 +450,7 @@ impl WorkerTransport for SurgicalMockWorker {
         _ph: RelayPhase,
         _a: Option<Vec<u32>>,
         _g: Option<portia_core::GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> RuntimeResult<SampledTokenOutcome> {
         panic!("unused")
     }

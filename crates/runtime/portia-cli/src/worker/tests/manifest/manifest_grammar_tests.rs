@@ -116,7 +116,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     .unwrap();
 
     let direct_turn = worker
-        .generate_turn_streaming_with_grammar(16, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(16), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     assert_eq!(direct_turn.mode, Mode::Result);
 

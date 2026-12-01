@@ -178,7 +178,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         rejected_epoch_writes: &[],
     };
     let completed = worker
-        .generate_turn_streaming_with_grammar(32, &grammar, |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &grammar, |_| {})
         .unwrap();
     assert_eq!(completed.mode, Mode::Read);
     assert_eq!(
