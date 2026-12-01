@@ -124,93 +124,14 @@ pub(crate) fn prebuild_bus_codebooks(
     Ok(out)
 }
 
-fn build_partial_stage_manifest<'a>(
-    artifact: impl Fn(usize) -> Option<&'a CompiledGroupArtifact>,
-    groups: &BTreeSet<usize>,
-    symbols: &crate::ir::IrDocument,
-    geom: &ModelGeometryTables,
-) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
-    if groups.is_empty() {
-        return Ok(None);
-    }
-    let arts = groups
-        .iter()
-        .map(|id| {
-            artifact(*id).ok_or_else(|| {
-                V2CompilerError::WireIntegrity(format!("group {id} has not been compiled"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut gram = BTreeMap::new();
-    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
-    let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
-    for art in &arts {
-        for (mode, g) in &art.mode_grammar_entries {
-            if gram.insert(*mode, g.clone()).is_some_and(|prev| prev != *g) {
-                return Err(V2CompilerError::WireIntegrity(format!(
-                    "conflicting grammar for {mode:?} in staged mount"
-                )));
-            }
-        }
-        let Some(ref entry) = art.entry else {
-            continue;
-        };
-        let lk = LayerIndex::new(art.host_mlp_layer);
-        match art.mount_policy {
-            MountPolicy::PermanentStatic => {
-                permanent_static.entry(lk).or_default().push(entry.clone());
-            }
-            MountPolicy::DynamicBank(bank) => {
-                banks
-                    .entry(WireBankKey(bank))
-                    .or_default()
-                    .entry(lk)
-                    .or_default()
-                    .push(entry.clone());
-            }
-        }
-    }
-    Ok(Some(WireCartridgeManifestJson {
-        header: Some(WireCartridgeHeader {
-            model_family: geom.model_id.clone(),
-            checkpoint_revision: None,
-            capture_sha256: None,
-        }),
-        model_id: Some(geom.model_id.clone()),
-        checkpoint_compatibility: None,
-        provenance_record: None,
-        compilation: None,
-        placement_study: None,
-        placement_profile: None,
-        base_intermediate_size: geom.base_intermediate_size,
-        widened_slots: geom.widened_slot_capacity,
-        native_slot_replacements: arts
-            .iter()
-            .filter_map(|a| a.native_replacement.clone())
-            .collect(),
-        pin_intents: arts.iter().filter_map(|a| a.pin_intent.clone())
-            .map(|pin| symbols.published_clipboard(pin)).collect::<Result<_, _>>()?,
-        banks,
-        permanent_static,
-        vocab_patches: Vec::new(),
-        softcapped_swiglu: None,
-        mode_grammars: gram,
-        bank_release: None,
-        bisimulation_receipt: None,
-    }))
-}
-
 pub(super) fn verify_compiled_placement(
     receipt: &crate::ir::PlacementProfileReceipt,
     plan: &RegisterAllocationPlan,
-    artifacts: &BTreeMap<usize, CompiledGroupArtifact>,
-    geom: &ModelGeometryTables,
+    manifest: &WireCartridgeManifestJson,
 ) -> Result<(), V2CompilerError> {
     crate::ir::placement::verify_selected_allocation(receipt, plan)?;
-    let symbols = crate::ir::IrDocument::from_allocation(plan);
     for g in &plan.coalesced_groups {
-        let partial =
-            build_partial_stage_manifest(|id| artifacts.get(&id), &g.predecessor_groups, &symbols, geom)?;
+        let partial = project_stage_manifest(manifest, plan, &g.predecessor_groups)?;
         let sha = partial
             .as_ref()
             .map(|p| p.physical_executable_sha256())

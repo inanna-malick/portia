@@ -33,10 +33,9 @@ use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCo
 use crate::lowering::staged::{prebuild_bus_codebooks, PrebuiltBusMap};
 use crate::wire::{
     DEFAULT_SWIGLU_LEAK_CEILING, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
-    WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
+    WireCartridgeHeader, WireCartridgeManifestJson,
 };
-use crate::wire::layer::LayerMap;
-use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
+use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use rayon::prelude::*;
 use std::collections::{BTreeMap,BTreeSet};
 use portia_arch::ir_id::EpistemicBusId;
@@ -81,6 +80,53 @@ pub(crate) fn verify_group_triggers_linked(
     Ok(())
 }
 
+/// Encode a fitted batch in global allocation order, including its document's published pin IDs.
+pub(super) fn native_group_manifest<'a>(
+    artifacts: impl IntoIterator<Item = &'a CompiledGroupArtifact>,
+    symbols: &crate::ir::IrDocument,
+    geom: &ModelGeometryTables,
+) -> Result<WireCartridgeManifestJson, V2CompilerError> {
+    let mut manifest = WireCartridgeManifestJson {
+        header: Some(WireCartridgeHeader {
+            model_family: geom.model_id.clone(),
+            checkpoint_revision: None,
+            capture_sha256: None,
+        }),
+        model_id: Some(geom.model_id.clone()),
+        base_intermediate_size: geom.base_intermediate_size,
+        widened_slots: geom.widened_slot_capacity,
+        ..Default::default()
+    };
+    for art in artifacts {
+        for (mode, grammar) in &art.mode_grammar_entries {
+            if manifest
+                .mode_grammars
+                .insert(*mode, grammar.clone())
+                .is_some_and(|old| old != *grammar)
+            {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "compile_circuit(mode_grammars)",
+                    reason: format!("conflicting grammar bindings for mode `{}`", mode.as_str()),
+                });
+            }
+        }
+        if let Some(native) = &art.native_replacement {
+            manifest.native_slot_replacements.push(native.clone());
+        }
+        if let Some(pin) = &art.pin_intent {
+            manifest.pin_intents.push(symbols.published_clipboard(pin.clone())?);
+        }
+        if let Some(entry) = &art.entry {
+            let layers = match art.mount_policy {
+                MountPolicy::PermanentStatic => &mut manifest.permanent_static,
+                MountPolicy::DynamicBank(bank) => manifest.banks.entry(WireBankKey(bank)).or_default(),
+            };
+            layers.entry(LayerIndex::new(art.host_mlp_layer)).or_default().push(entry.clone());
+        }
+    }
+    Ok(manifest)
+}
+
 pub(crate) fn assemble_compiled_circuit<'a>(
     mut plan: RegisterAllocationPlan,
     artifacts: BTreeMap<usize, CompiledGroupArtifact>,
@@ -89,6 +135,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     geom: &ModelGeometryTables,
     leak_ceiling: f64,
     placement_profile: Option<crate::ir::PlacementProfileReceipt>,
+    realized_manifest: Option<WireCartridgeManifestJson>,
 ) -> Result<CompiledCircuit, V2CompilerError> {
     if !leak_ceiling.is_finite() || leak_ceiling <= 0.0 {
         return Err(V2CompilerError::InvalidConfig {
@@ -96,12 +143,21 @@ pub(crate) fn assemble_compiled_circuit<'a>(
             reason: format!("leak_ceiling must be finite and > 0, got {leak_ceiling}"),
         });
     }
-    if let Some(receipt)=&placement_profile {
-        staged::verify_compiled_placement(receipt,&plan,&artifacts,geom)?;
+    let symbols = crate::ir::IrDocument::from_allocation(&plan);
+    let mut manifest = if let Some(candidate) = realized_manifest {
+        if candidate.base_intermediate_size != geom.base_intermediate_size
+            || candidate.widened_slots != geom.widened_slot_capacity
+            || candidate.model_id.as_deref() != Some(geom.model_id.as_str())
+        {
+            return Err(V2CompilerError::WireIntegrity("staged executable differs from native model geometry".into()));
+        }
+        candidate
+    } else {
+        native_group_manifest(artifacts.values(), &symbols, geom)?
+    };
+    if let Some(receipt) = &placement_profile {
+        staged::verify_compiled_placement(receipt, &plan, &manifest)?;
     }
-    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
-    let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
-    let mut mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec> = BTreeMap::new();
     let mut concolic_lenses = BTreeMap::new();
     let mut resolved_target_dirs = BTreeMap::new();
     let mut deltanet_controls = Vec::new();
@@ -119,11 +175,8 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     let mut min_pos_cos = f64::INFINITY;
     let mut any_active_entry = false;
 
-    let symbols = crate::ir::IrDocument::from_allocation(&plan);
     let mut headwind_audits = Vec::new();
     let mut margin_assists = Vec::new();
-    let mut native_slot_replacements = Vec::new();
-    let mut pin_intents = Vec::new();
     for (gid, art) in artifacts {
         if let (Some(_), Some(entry)) = (&art.headwind_audit, &art.entry) {
             let group = &mut plan.coalesced_groups[gid];
@@ -135,24 +188,8 @@ pub(crate) fn assemble_compiled_circuit<'a>(
             }
         }
         headwind_audits.extend(art.headwind_audit);
-        native_slot_replacements.extend(art.native_replacement);
-        for (mode_key, grammar) in art.mode_grammar_entries {
-            if let Some(prev) = mode_grammars.get(&mode_key) {
-                if prev != &grammar {
-                    return Err(V2CompilerError::InvalidConfig {
-                        context: "compile_circuit(mode_grammars)",
-                        reason: format!(
-                            "conflicting grammar bindings for mode `{}`",
-                            mode_key.as_str()
-                        ),
-                    });
-                }
-            }
-            mode_grammars.insert(mode_key, grammar);
-        }
-        if let Some(pin) = art.pin_intent {
+        if art.pin_intent.is_some() {
             // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
-            pin_intents.push(symbols.published_clipboard(pin)?);
             continue;
         }
         total_leaves_verified += art.member_labels.len();
@@ -171,18 +208,6 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         if let Some(audit) = art.margin_assist {
             max_neg_leak_l2 = max_neg_leak_l2.max(art.max_neg_leak_l2);
             margin_assists.push(audit);
-            let layer = LayerIndex::new(art.host_mlp_layer);
-            match art.mount_policy {
-                MountPolicy::PermanentStatic => {
-                    permanent_static.entry(layer).or_default().push(entry)
-                }
-                MountPolicy::DynamicBank(bank) => banks
-                    .entry(WireBankKey(bank))
-                    .or_default()
-                    .entry(layer)
-                    .or_default()
-                    .push(entry),
-            }
             continue;
         }
         any_active_entry = true;
@@ -234,19 +259,6 @@ pub(crate) fn assemble_compiled_circuit<'a>(
             concolic_lenses.insert(art.group_name, lens);
         }
 
-        match art.mount_policy {
-            MountPolicy::PermanentStatic => {
-                permanent_static.entry(layer_key).or_default().push(entry);
-            }
-            MountPolicy::DynamicBank(bank) => {
-                banks
-                    .entry(WireBankKey(bank))
-                    .or_default()
-                    .entry(layer_key)
-                    .or_default()
-                    .push(entry);
-            }
-        }
     }
 
     let mut epistemic_bridges = Vec::with_capacity(bus_meta.len());
@@ -301,30 +313,8 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         reflex_clamps: reflex_clamps.clone(),
     };
 
-    let mut manifest = WireCartridgeManifestJson {
-        header: Some(WireCartridgeHeader {
-            model_family: geom.model_id.clone(),
-            checkpoint_revision: None,
-            capture_sha256: None,
-        }),
-        model_id: Some(geom.model_id.clone()),
-        checkpoint_compatibility: None,
-        provenance_record: None,
-        compilation: None,
-        placement_study: None,
-        placement_profile,
-        base_intermediate_size: geom.base_intermediate_size,
-        widened_slots: geom.widened_slot_capacity,
-        native_slot_replacements,
-        pin_intents,
-        banks,
-        permanent_static,
-        vocab_patches: Vec::new(),
-        softcapped_swiglu: None,
-        bank_release: None,
-        mode_grammars,
-        bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
-    };
+    manifest.placement_profile = placement_profile;
+    manifest.bisimulation_receipt = (total_leaves_verified != 0).then_some(receipt);
     manifest.seal_physical_executable()?;
     if any_active_entry {
         manifest.verify_compiled_circuit_integrity()?;
@@ -389,7 +379,7 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts.into_iter().enumerate().collect(), bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt)
+    assemble_compiled_circuit(plan, artifacts.into_iter().enumerate().collect(), bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt, None)
 }
 
 /// Evaluate named native physical groups against the full circuit's allocation.
@@ -439,7 +429,7 @@ pub fn realize_native_stage_groups(
         compiled.extend(group_ids.iter().copied().zip(artifacts));
     }
     assemble_compiled_circuit(plan.clone(),compiled,bus_meta,|id,t,l|sources[&id].resolve(t,l),
-        geom,DEFAULT_SWIGLU_LEAK_CEILING,None)
+        geom,DEFAULT_SWIGLU_LEAK_CEILING,None,None)
 
 }
 

@@ -119,14 +119,16 @@ pub(super) fn realize<D>(
         let Some(first) = selected.first() else {
             continue;
         };
-        let (mut registry, _, _) = archive.predecessor_registry(
+        let (observed, _, _) = archive.stage_observation(
             &prepared.circuit,
             &prepared.allocation,
             *first,
+            crate::lowering::StagePass::Predecessors,
             &prepared.stage_directory,
             &prepared.request.plan_sha256,
             topology.compatibility.checkpoint_config_sha256(),
         )?;
+        let mut registry = observed.registry;
         for &id in &selected {
             let group = &prepared.allocation.coalesced_groups[id];
             let layer = LayerIndex::new(group.host_mlp_layer);

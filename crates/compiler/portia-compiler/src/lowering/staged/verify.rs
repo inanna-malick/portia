@@ -147,7 +147,7 @@ pub fn project_stage_manifest(
             dest.entry(layer).or_default().push(entry.clone());
         }
         for &i in &g.member_wire_indices {
-            if let Some(b) = &allocation.allocated_wires[i].span.mode_grammar {
+            if let Some(b) = allocation.allocated_wires[i].span.mode_grammar.as_ref().filter(|b| b.grammar.is_constrained()) {
                 if manifest.mode_grammars.get(&b.mode) != Some(&b.grammar) {
                     return Err(invalid("capture grammar disagrees with resolved plan"));
                 }
