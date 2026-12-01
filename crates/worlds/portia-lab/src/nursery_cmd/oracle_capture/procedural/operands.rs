@@ -146,6 +146,18 @@ pub(super) fn record_native_origins(
         };
         let measured: super::super::harvester::tape::NativeCursorSet =
             decisions.tape.native_cursors(decision, &duties, close)?;
+        if let (Some(continuation),Some(close),EvidenceFold::Fit)=(measured.censored_continuation,close,fold) {
+            use portia_compiler::cartridge_compile::gpu_fit::{PostThinkPolarity,PostThinkReadout};
+            let index=intern(EvidenceRole::Positive,continuation)?;
+            for leaf in &duties {
+                let polarity=match leaf.duty.as_ref(){
+                    Some(SqlMeasurementDuty::RunawayThought)=>PostThinkPolarity::ContinuationOverClose,
+                    Some(SqlMeasurementDuty::CompletedThought|SqlMeasurementDuty::EmitThoughtClose{..})=>PostThinkPolarity::CloseOverContinuation,
+                    _=>continue,
+                };
+                evidence.post_think_readouts.entry(leaf.scoped.clone()).or_insert_with(||PostThinkReadout{close,polarity,continuation_histories:Default::default()}).continuation_histories.insert(index);
+            }
+        }
         for e in measured.events {
             let mut labels = duties
                 .iter()

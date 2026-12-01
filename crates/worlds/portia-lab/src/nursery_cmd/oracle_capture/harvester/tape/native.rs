@@ -28,6 +28,7 @@ pub(in crate::nursery_cmd::oracle_capture) struct JoinedCursors {
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct NativeCursorSet {
     pub events: Vec<CursorEvent>,
+    pub censored_continuation:Option<Prefix>,
     pub pairs: Vec<JoinedCursors>,
 }
 
@@ -86,6 +87,9 @@ impl OperationalTape {
                         let included = e.token_ids.last() == Some(&token.get());
                         let closed = included || reason.token_id() == Some(token.get());
                         if closed || reason.is_censored() && hi > lo {
+                            if !closed {
+                                out.censored_continuation=Some(self.turn_prefix(turn,0,hi)?);
+                            }
                             let count = if included || !closed { hi - 1 } else { hi };
                             let prefix = self.turn_prefix(turn, 0, count)?;
                             event(
@@ -99,7 +103,10 @@ impl OperationalTape {
                                 prefix.clone(),
                             );
                             event(D::EmitThoughtClose { token }, Pos, prefix);
-                            if count > lo + 1 {
+                            if closed && count > lo + 1 {
+                                event(D::EmitThoughtClose{token},Neg,self.turn_prefix(turn,0,lo+1)?);
+                            }
+                            if count > lo + 2 {
                                 let interior = self.turn_prefix(turn, 0, lo + (count - lo) / 2)?;
                                 for d in [
                                     D::RunawayThought,

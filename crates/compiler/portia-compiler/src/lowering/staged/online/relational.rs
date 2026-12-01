@@ -105,6 +105,49 @@ impl RelationalProbe {
                     && !e.decoys.contains(&e.key),
                 "relational declaration has no matched unique decoys"
             );
+            let query = source
+                .tapes
+                .get(e.query)
+                .context("missing registered physical query")?;
+            let tokens = |h: &CaptureHistory| {
+                h.spans
+                    .iter()
+                    .flat_map(|s| s.token_ids.iter().map(move |id| (s.requested_bank, *id)))
+                    .collect::<Vec<_>>()
+            };
+            let full = tokens(query);
+            for i in [
+                e.key,
+                e.key_off,
+                e.query_off,
+                e.background,
+                e.key_background,
+            ]
+            .into_iter()
+            .chain(e.decoys.iter().copied())
+            {
+                let h = source
+                    .tapes
+                    .get(i)
+                    .context("missing relational control cursor")?;
+                let prefix = tokens(h);
+                ensure!(prefix.len()<full.len() && full.starts_with(&prefix),"{}: relational controls are outside the registered matching query's token/bank ancestry",op.key);
+            }
+            let key_control = source
+                .tapes
+                .get(e.key_background)
+                .context("no key-side background")?;
+            ensure!(
+                key_control.role == EvidenceRole::Background
+                    && key_control.fold == anchor.fold
+                    && key_control.world_id == anchor.world_id
+                    && key_control.pack == anchor.pack
+                    && key_control
+                        .spans
+                        .last()
+                        .is_some_and(|s| s.requested_bank == key_bank),
+                "invalid key-side relational background"
+            );
             let mut add = |role: EvidenceRole,
                            bank: Option<CartridgeBank>,
                            index: usize,
@@ -213,6 +256,81 @@ impl RelationalProbe {
         }))
     }
 
+    /// Verify that static CSR partitions and every fold/role selector name exactly the registered pairs.
+    pub fn check_registration(
+        &self,
+        op: &PlannedKernel,
+        evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
+        source_dir: &Path,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let edges = evidence
+            .physical_histories
+            .relational
+            .get(&op.key)
+            .context("missing typed edge registration")?;
+        let mut expected = vec![0i64];
+        let mut labels_by_role = BTreeMap::new();
+        for (i, e) in edges.iter().enumerate() {
+            let n = expected
+                .last()
+                .copied()
+                .unwrap()
+                .checked_add(i64::try_from(e.decoys.len())?)
+                .context("too many joined control rows")?;
+            expected.push(n);
+            for (role, index) in [
+                (EvidenceRole::Positive, e.key),
+                (EvidenceRole::Negative, e.key_off),
+                (EvidenceRole::Background, e.key_background),
+            ] {
+                labels_by_role.insert(
+                    (role, i),
+                    labels(role, i, &evidence.physical_histories.tapes[index]),
+                );
+            }
+        }
+        let declared = evidence
+            .stages
+            .get(&op.key)
+            .context("missing registered relational fold selectors")?;
+        ensure!(
+            declared.len() == labels_by_role.len()
+                && declared
+                    .iter()
+                    .all(|v| labels_by_role.remove(&(v.role, v.row)).as_ref() == Some(v)),
+            "{}: relational supervision crosses its row, role or physical world",
+            op.key
+        );
+        let file = evidence
+            .operands
+            .as_ref()
+            .context("registered relational operands have no CSR binding")?;
+        let raw = std::fs::read(source_dir.join(&file.path))?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&raw)) == file.sha256,
+            "registered relational offsets archive changed"
+        );
+        let name = op
+            .inputs
+            .get("decoy_offsets")
+            .context("no relational offsets port")?;
+        let archive = safetensors::SafeTensors::deserialize(&raw)?;
+        let offsets = archive.tensor(name)?;
+        ensure!(
+            offsets.dtype() == safetensors::Dtype::I64
+                && offsets.shape() == [expected.len()]
+                && offsets
+                    .data()
+                    .chunks_exact(8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                    .eq(expected),
+            "{}: CSR offsets joined a decoy to another registered identifier",
+            op.key
+        );
+        Ok(())
+    }
+
     pub fn select(&self, request: &mut StageForwardRequest<'_>) -> Result<()> {
         ensure!(
             &self.predecessors == request.mounted_groups,
@@ -289,6 +407,79 @@ impl RelationalProbe {
         ensure!(
             path.starts_with(dir.canonicalize()?),
             "relational archive escaped capture directory"
+        );
+        let request_dir = path
+            .parent()
+            .context("relational observation has no request directory")?;
+        let open = |name: &str| -> Result<Vec<u8>> {
+            let p = request_dir.join(name).canonicalize()?;
+            ensure!(
+                p.starts_with(request_dir),
+                "relational observation file escaped capture directory"
+            );
+            Ok(std::fs::read(p)?)
+        };
+        let request_bytes = open("request.json")?;
+        use sha2::{Digest, Sha256};
+        ensure!(
+            format!("{:x}", Sha256::digest(&request_bytes)) == receipt.request_sha256,
+            "physical joint request digest changed"
+        );
+        #[derive(Deserialize)]
+        struct Issued {
+            schema_version: String,
+            plan_sha256: String,
+            checkpoint_config_sha256: String,
+            allocation_sha256: String,
+            installed_substrate_sha256: String,
+            stage_index: usize,
+            pass: super::StagePass,
+            mounted_groups: BTreeSet<usize>,
+            executable_sha256: Option<String>,
+            manifest: Option<crate::wire::WireCartridgeManifestJson>,
+            installed_native_checkpoint: Option<super::InstalledNativeStage>,
+            inputs: Vec<ForwardOperand>,
+            histories: Vec<CaptureHistory>,
+        }
+        let req: Issued = serde_json::from_slice(&request_bytes)?;
+        let rsp: super::StageForwardResponse = serde_json::from_slice(&open("response.json")?)?;
+        ensure!(
+            req.schema_version == "portia-stage-forward-v1"
+                && req.plan_sha256 == archive.plan_sha256
+                && req.allocation_sha256 == archive.allocation_sha256
+                && req.checkpoint_config_sha256 == archive.checkpoint_config_sha256
+                && req.pass == super::StagePass::Predecessors
+                && req.histories == self.histories
+                && req.inputs == self.inputs
+                && req.executable_sha256 == receipt.executable_sha256
+                && req.mounted_groups == self.predecessors
+                && req.installed_substrate_sha256 == source_sha
+                && req
+                    .manifest
+                    .as_ref()
+                    .map(|m| m.physical_executable_sha256())
+                    .transpose()?
+                    == receipt.executable_sha256
+                && request_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with(&format!("joint-{}-", req.stage_index))),
+            "joined capture selection changed at replay"
+        );
+        let installed = req
+            .installed_native_checkpoint
+            .as_ref()
+            .map_or(source_sha, |n| n.installed_substrate_sha256.as_str());
+        ensure!(
+            rsp.schema_version == "portia-stage-forward-result-v1"
+                && rsp.request_sha256 == receipt.request_sha256
+                && rsp.histories == receipt.histories
+                && rsp.installed_substrate_sha256 == installed
+                && rsp.executable_sha256 == receipt.executable_sha256
+                && rsp.sidecar.sha256 == binding.raw_safetensors_sha256
+                && rsp.sidecar.path.as_path()
+                    == Path::new(path.file_name().context("no joined tensor name")?),
+            "joint observed response or physical tensor archive was substituted"
         );
         let (_, tensors) = crate::ir::bind_and_verify_activation_sidecar(
             &path,
