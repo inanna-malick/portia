@@ -1119,7 +1119,9 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
     let _guard = DockerWorkerGuard(cname.clone());
 
     let mount_arg = format!("{}:/fixture:ro", temp.path().display());
-    let gpu_nv_lib_dir = (Path::new("/dev/nvidia0").exists()
+    let cuda_visible = std::env::var_os("CUDA_VISIBLE_DEVICES").is_none_or(|v| !v.is_empty());
+    let gpu_nv_lib_dir = (cuda_visible
+        && Path::new("/dev/nvidia0").exists()
         && Path::new("/run/opengl-driver/lib/libcuda.so.1").exists())
     .then(|| {
         std::fs::canonicalize("/run/opengl-driver/lib/libcuda.so.1")
