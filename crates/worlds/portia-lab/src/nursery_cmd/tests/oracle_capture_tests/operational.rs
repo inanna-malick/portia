@@ -60,6 +60,13 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
         node.coord.parent_node_id = node.coord.parent_node_id.map(|p|ordered.binary_search(&p).unwrap());
         node
     }).collect();
+    {
+        use crate::nursery_cmd::oracle_capture::{harvester::evidence::CaptureTrajectory, CalibrationTrajectoryVariant};
+        let node = tree.nodes.last().unwrap();
+        let mut forged = node.clone();
+        forged.scenario.before_turn_sql.push("CREATE TABLE unrelated(id INTEGER);".to_owned());
+        assert!(CaptureTrajectory::new(&tree,&forged,CalibrationTrajectoryVariant::CanonicalPrimary,1).is_err());
+    }
     let config = OracleCaptureHarvestConfig {
         episodes:1,seed,channel,checkpoint_dir:Some(checkpoint),jobs:1,target_layer:Some(22),max_plan_tokens:16,
         load_bank_trees:Some(vec![tree]), ..Default::default()
