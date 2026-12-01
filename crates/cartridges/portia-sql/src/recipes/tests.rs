@@ -389,7 +389,7 @@ fn emit_r3b_circuit_plans_from_capture_jsons() {
 #[test]
 fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligations() {
     use portia_core::{RecurrentLoopTopology,VisitStepIndex};
-    let mut overlay=ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B);
+    let mut overlay=ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B,&SqlRecipeTokens::resolve(&test_tokenizer()).unwrap());
     let plan=MarginAssistPlan{
         band:portia_compiler::ir::StageBand::new(RecurrentLoopTopology::feed_forward(23),VisitStepIndex::new(16),VisitStepIndex::new(21)).unwrap(),
         turns:3,angle_rad:SQL_ORIENT_MICROTURN_RAD};
