@@ -1,6 +1,9 @@
 //! Compile the clipped native-margin deficit into two ordinary SwiGLU neurons.
 //! A capture supplies the checkpoint's affine unit and one-token commitment readouts.
+pub(crate) mod actuation;
 pub(crate) mod observed;
+#[cfg(test)]
+mod turn_tests;
 use crate::error::V2CompilerError;
 use crate::lowering::RuleCaptureData;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec};
@@ -11,8 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarginFitScale {
-    pub reference_floor:f64,
-    pub mean_pivot_radius:f64,
+    pub reference_floor: f64,
+    pub mean_pivot_radius: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,10 +23,10 @@ pub struct MarginAssistCapture {
     pub native_margin_readout: Vec<f64>,
     /// Producer identity and measured consumer prefixes for a homogeneous threshold.
     /// The normal binder verifies the installed producer and gain-compensated reader.
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homogeneous_rail: Option<Box<portia_arch::wire::RailConsumerWitness>>,
     /// Rail floor and actuator radius measured using the independent fit fold.
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_scale: Option<MarginFitScale>,
     pub unit_bias_readout: Vec<f64>,
     pub commitment_readout: Vec<f64>,
@@ -32,10 +35,34 @@ pub struct MarginAssistCapture {
 }
 
 impl MarginAssistCapture {
+    pub(crate) fn strength(
+        &self,
+        residuals: &crate::numerics::StateMatrix,
+        angle: f64,
+    ) -> Result<f64, V2CompilerError> {
+        let radius = self.fit_scale.as_ref().map_or_else(
+            || {
+                (0..residuals.nrows())
+                    .map(|i| l2_norm(residuals.row(i)))
+                    .sum::<f64>()
+                    / residuals.nrows() as f64
+            },
+            |scale| scale.mean_pivot_radius,
+        );
+        if !radius.is_finite() || radius <= 0. {
+            return Err(V2CompilerError::WireIntegrity(
+                "invalid margin fit-reference residual radius".into(),
+            ));
+        }
+        Ok(radius * angle.tan())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile(
         &self,
         cap: &RuleCaptureData,
         released: &crate::numerics::StateMatrix,
+        native_logits: Option<&[f64]>,
         direction: &[f64],
         angle: f64,
         base: usize,
@@ -72,18 +99,18 @@ impl MarginAssistCapture {
         // reference r and commitment is near 1/r. Thus the relative error
         // of two hinges is bounded by 2 * 0.279 / (k*r). Use only the
         // positive fit-fold floor; the independent guard is evaluated below.
-        let floor=self.fit_scale.as_ref().map_or(1.,|scale|scale.reference_floor);
-        if !floor.is_finite() || floor<=0. || (self.fit_scale.is_some() && self.homogeneous_rail.is_none()) {
+        let floor = self
+            .fit_scale
+            .as_ref()
+            .map_or(1., |scale| scale.reference_floor);
+        if !floor.is_finite()
+            || floor <= 0.
+            || (self.fit_scale.is_some() && self.homogeneous_rail.is_none())
+        {
             return Err(invalid("invalid fit-fold homogeneous rail floor"));
         }
         let steepness = 64. / floor;
-        let radius = self.fit_scale.as_ref().map_or_else(|| {
-            (0..cap.pos_residuals.nrows()).map(|i|l2_norm(cap.pos_residuals.row(i))).sum::<f64>()/cap.pos_residuals.nrows() as f64
-        },|scale|scale.mean_pivot_radius);
-        if !radius.is_finite() || radius <= 0. {
-            return Err(invalid("invalid pivot residual radius"));
-        }
-        let strength = radius * angle.tan();
+        let strength = self.strength(&cap.pos_residuals, angle)?;
         let make_slot = |offset: usize, threshold: f64, sign: f64| {
             let gate = self
                 .unit_bias_readout
@@ -118,11 +145,13 @@ impl MarginAssistCapture {
         let audit = self.audit(
             entry.slot_lo,
             &cap.on_cursor_pre_mlp.quantize_bf16(),
+            &cap.pos_residuals,
             released,
+            native_logits,
             &axis,
             angle,
             strength,
-            |row| entry.eval_delta_h(row),
+            |row| actuation::deployed_delta([&entry], row),
         )?;
         let release_l2 = strength * audit.max_relative_release;
         Ok((entry, audit, release_l2))
@@ -133,7 +162,9 @@ impl MarginAssistCapture {
         &self,
         slot_lo: usize,
         pivot: &crate::numerics::StateMatrix,
+        residuals: &crate::numerics::StateMatrix,
         released: &crate::numerics::StateMatrix,
+        native_logits: Option<&[f64]>,
         axis: &[f64],
         angle: f64,
         strength: f64,
@@ -144,7 +175,11 @@ impl MarginAssistCapture {
             reason: msg.into(),
         };
         let d = pivot.hidden_dim();
-        if released.nrows() == 0
+        if residuals.nrows() != pivot.nrows()
+            || residuals.hidden_dim() != d
+            || native_logits
+                .is_some_and(|v| v.len() != pivot.nrows() || v.iter().any(|x| !x.is_finite()))
+            || released.nrows() == 0
             || released.hidden_dim() != d
             || !strength.is_finite()
             || strength <= 0.
@@ -173,37 +208,72 @@ impl MarginAssistCapture {
             Ok(result)
         };
         let mut clear = 0;
+        let mut saturated = 0;
+        let mut min_degrees = f64::INFINITY;
+        let mut max_degrees = 0.0_f64;
+        let mut max_unsaturated_turn = 0.0_f64;
+        let mut max_unsaturated_overshoot = 0.0_f64;
         let mut max_error = 0.0_f64;
         let mut max_release = 0.0_f64;
 
         for i in 0..pivot.nrows() {
             let row = pivot.row(i);
-            let reference=dot_f64(&self.unit_bias_readout,row);
-            let commitment=dot_f64(&self.commitment_readout,row);
-            let native=dot_f64(&self.native_margin_readout,row);
-            if !reference.is_finite() || !commitment.is_finite() || !native.is_finite() || reference <= 0.0 {
-                return Err(invalid("missing positive reference at the measured pre-MLP pivot"));
+            let reference = dot_f64(&self.unit_bias_readout, row);
+            let commitment = dot_f64(&self.commitment_readout, row);
+            let native = dot_f64(&self.native_margin_readout, row);
+            if !reference.is_finite()
+                || !commitment.is_finite()
+                || !native.is_finite()
+                || reference <= 0.0
+            {
+                return Err(invalid(
+                    "missing positive reference at the measured pre-MLP pivot",
+                ));
             }
-            let (deficit, amplitude) = if self.homogeneous_rail.is_some() {
-                // The two SiLU hinges compare m against tau*r and (tau-s)*r.
-                // Both margin and rail use the same RMS denominator. The deployed
-                // saturation is proportional to r*commitment, which the BF16
-                // audit requires to remain within the declared small-turn band.
-                let gain=reference*commitment;
-                if !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&(angle.tan()*gain).atan()) {
-                    return Err(invalid("homogeneous saturation leaves the calibrated 3–5 degree band"));
+            let (readout, amplitude) = if self.homogeneous_rail.is_some() {
+                let gain = reference * commitment;
+                if !(3.0_f64.to_radians()..=5.0_f64.to_radians())
+                    .contains(&(angle.tan() * gain).atan())
+                {
+                    return Err(invalid("homogeneous reference and commitment exceed their calibrated gain"));
                 }
-                (((self.target_margin-native/reference)/self.saturation_deficit).clamp(0.,1.), gain)
+                (native / reference, gain)
             } else {
-                if (reference-1.).abs()>0.01 || (commitment-1.).abs()>0.01 {
-                    return Err(invalid("calibrated readout omits the commitment or affine unit"));
+                if (reference - 1.).abs() > 0.01 || (commitment - 1.).abs() > 0.01 {
+                    return Err(invalid(
+                        "calibrated readout omits the commitment or affine unit",
+                    ));
                 }
-                (((self.target_margin-native)/self.saturation_deficit).clamp(0.,1.),1.)
+                (native, 1.)
             };
-            if deficit == 0. {
-                clear += 1;
-            }
+            let margin = native_logits.map_or(readout, |logits| logits[i]);
+            let deficit = ((self.target_margin - margin) / self.saturation_deficit).clamp(0., 1.);
             let delta = deployed(row)?;
+            let turn = actuation::turn_degrees(residuals.row(i), &delta)?;
+            if deficit == 1. {
+                if !(3.0..=5.0).contains(&turn) {
+                    return Err(V2CompilerError::WireIntegrity(format!(
+                        "saturated margin pivot {i} rotated its BF16 residual by {turn:.6} degrees outside [3, 5]"
+                    )));
+                }
+                saturated += 1;
+                min_degrees = min_degrees.min(turn);
+                max_degrees = max_degrees.max(turn);
+            } else {
+                let expected = (angle.tan() * deficit).atan().to_degrees();
+                // A clear pivot already has a 2% full-scale leakage allowance.
+                // Require a fractional turn to stay under its own scaled 5° bound.
+                let limit = if deficit == 0. { 0.02 } else { deficit };
+                let ceiling = (5.0_f64.to_radians().tan() * limit).atan().to_degrees();
+                if turn > ceiling {
+                    return Err(V2CompilerError::WireIntegrity(format!(
+                        "unsaturated margin pivot {i} overshot its {ceiling:.6} degree bound with {turn:.6}"
+                    )));
+                }
+                clear += usize::from(deficit == 0.);
+                max_unsaturated_turn = max_unsaturated_turn.max(turn);
+                max_unsaturated_overshoot = max_unsaturated_overshoot.max(turn - expected);
+            }
             let error: Vec<_> = delta
                 .iter()
                 .zip(axis)
@@ -224,10 +294,14 @@ impl MarginAssistCapture {
         for i in 0..released.nrows() {
             let row = released.row(i);
             let reference = if self.homogeneous_rail.is_some() {
-                let rail=dot_f64(&self.unit_bias_readout,row);
-                if !rail.is_finite() || rail<=0. {return Err(invalid("unobserved homogeneous rail at a release control"));}
+                let rail = dot_f64(&self.unit_bias_readout, row);
+                if !rail.is_finite() || rail <= 0. {
+                    return Err(invalid("unobserved homogeneous rail at a release control"));
+                }
                 rail
-            } else {1.};
+            } else {
+                1.
+            };
             // The physical saturation is reference * commitment on both pivot and release.
             let commitment = reference * dot_f64(&self.commitment_readout, row);
             if !commitment.is_finite() || commitment.abs() > 0.01 {
@@ -247,7 +321,16 @@ impl MarginAssistCapture {
             bank: None,
             layer: 0,
             slot_lo,
-            microturn_degrees: angle.to_degrees(),
+            requested_microturn_degrees: angle.to_degrees(),
+            saturated_turns: std::num::NonZeroUsize::new(saturated).map(|pivots| {
+                portia_arch::wire::SaturatedMarginTurns {
+                    pivots,
+                    min_degrees,
+                    max_degrees,
+                }
+            }),
+            max_unsaturated_turn_degrees: max_unsaturated_turn,
+            max_unsaturated_overshoot_degrees: max_unsaturated_overshoot,
             clear_pivots: clear,
             deficient_pivots: pivot.nrows() - clear,
             released_rows: released.nrows(),
@@ -362,10 +445,10 @@ mod tests {
         let cap=RuleCaptureData::standard_positive(on.clone(),residual,off.clone(),Default::default());
         let axis=[0.,0.,0.,1.];
         let angle=4.0_f64.to_radians();
-        let (entry,audit,_)=envelope.compile(&cap,&off,&axis,angle,8,0).unwrap();
+        let (entry,audit,_)=envelope.compile(&cap,&off,None,&axis,angle,8,0).unwrap();
         assert_eq!((audit.deficient_pivots,audit.clear_pivots),(2,1));
         assert!((entry.eval_delta_h(on.row(0)).unwrap()[3]-entry.eval_delta_h(on.row(1)).unwrap()[3]).abs()<1e-3);
-        assert!(envelope.audit(8,&on,&rows("missing rail",&[[0.,0.,0.,0.]]),&axis,angle,angle.tan(),|x|entry.eval_delta_h(x)).is_err());
+        assert!(envelope.audit(8,&on,&cap.pos_residuals,&rows("missing rail",&[[0.,0.,0.,0.]]),None,&axis,angle,angle.tan(),|x|entry.eval_delta_h(x)).is_err());
     }
 
 }
