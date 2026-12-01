@@ -10,7 +10,7 @@ from tokenizers import Tokenizer, models
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 
-def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=False):
+def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=False, spectral=False):
     torch.manual_seed(8721)
     config = Qwen3_5TextConfig(
         vocab_size=96,
@@ -73,6 +73,11 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
                 ):
                     module.weight[:, :2].mul_(1e-5)
 
+        if spectral:
+            # Rotate a low-amplitude, anisotropic two-dimensional word band.
+            a,b=embed[:,0].clone(),embed[:,1].clone()*.25
+            embed[:,0].copy_(.6*a-.8*b)
+            embed[:,1].copy_(.8*a+.6*b)
         if linear_null:
             # Equal nonzero tied-word columns admit an exact opposite-direction
             # linear null; the nonlinear full-vocabulary guard remains mandatory.
@@ -86,7 +91,8 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
             "wires": [],
             "claim": "exact_linear_null" if linear_null else "checked_low_leakage",
         }
-        (root / "frame.json").write_text(json.dumps(frame))
+        if not spectral:
+            (root / "frame.json").write_text(json.dumps(frame))
     else:
         embed.add_(0.025 * torch.randn(1, 32))
     model.model.layers[layer].linear_attn.norm.weight.copy_(
@@ -277,6 +283,14 @@ def verify_pin(root):
     )
 
 
+def propose(root):
+    import os
+    import subprocess
+    scripts=Path(__file__).resolve().parents[4]/"scripts"
+    subprocess.run([sys.executable,"-m","mech_interp.circuit_gpu_fitter","--request",str(root/"spectral_request.json"),
+        "--response",str(root/"proposal.json"),"--checkpoint",str(root/"base"),"--device","cpu"],
+        env={**os.environ,"PYTHONPATH":str(scripts),"OMP_NUM_THREADS":"1"},check=True)
+
 def capture_rail(root):
     import os
     import subprocess
@@ -333,4 +347,6 @@ if __name__ == "__main__":
             ),
             "capture_rail": capture_rail,
             "verify_pin": verify_pin,
+            "propose": propose,
+            "prepare_rail_spectral":lambda root:prepare_pin(root,True,spectral=True),
         }[sys.argv[1]](Path(sys.argv[2]))
