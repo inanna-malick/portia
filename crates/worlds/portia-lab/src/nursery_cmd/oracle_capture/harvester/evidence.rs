@@ -245,6 +245,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     fk_child_present: Option<bool>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(super) completed_choice:Option<portia_runtime::CalibrationModeChoice>,
     model_mode: Option<Mode>,
     pub(super) expected_mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +278,7 @@ impl OracleDecision {
     }
     pub(super) fn observed_primary_mode(&self) -> Option<Mode> {
         (self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary)
-            .then(|| self.observed_choice.mode()).flatten()
+            .then(||self.completed_choice.as_ref().map(|c|c.mode)).flatten()
     }
 
     pub(super) fn cold_probe_at_entry(&self) -> bool {
@@ -313,7 +315,8 @@ impl OracleDecision {
 
     pub(in crate::nursery_cmd::oracle_capture) fn stance_candidate(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
         let cursor = self.stance_cursor(habit)?;
-        (cursor.world % 2 == 1 || self.model_agrees == Some(false)).then_some(cursor)
+        let measured=if self.post_think.is_some(){self.observed_primary_mode().map(|m|m==self.expected_mode)}else{self.model_agrees};
+        (measured.is_some() && (cursor.world % 2 == 1 || measured == Some(false))).then_some(cursor)
     }
 
     pub(in crate::nursery_cmd::oracle_capture) fn stance_trial(
@@ -331,7 +334,8 @@ impl OracleDecision {
         if !evidence.epistemic_reading().habits.contains(&habit) {
             return None;
         }
-        let grade = match self.model_agrees {
+        let measured=if self.post_think.is_some(){self.observed_primary_mode().map(|m|m==self.expected_mode)}else{self.model_agrees};
+        let grade = match measured {
             Some(true) => BoundaryGrade::Pass(evidence),
             Some(false) => BoundaryGrade::Fail(evidence),
             None => BoundaryGrade::Inapplicable,
@@ -503,6 +507,7 @@ impl DecisionEvidence {
             raw_top_token_ids: top,
             observed_choice, model_mode, expected_mode: rule.expected_mode::<Mode>(),
             generated_plan_line: std::mem::take(&mut capture.generated_plan_line),
+            completed_choice:capture.completed_choice.take(),
             thinking_entry_layers: std::mem::take(&mut capture.thinking_entry_layers),
             post_think: capture.post_think.take(),
         });
@@ -811,7 +816,7 @@ mod router_ranking_tests {
             world_id: portia_nursery::procedural_sql::WorldPartition::CalibrationTrain.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
-            fk_child_present: None, raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
+            fk_child_present: None, raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking, completed_choice:None,
             epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), thinking_entry_layers: Default::default(), post_think: None,
         }
@@ -834,11 +839,12 @@ mod router_ranking_tests {
                 span(user.clone(),"Prefill:User",&[3]),span(thought(1),"ThinkingStance",&other),span(user,"Prefill:User",&[8])],
             "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0},{"span":2,"parent":1},{"span":4,"parent":null}],
             "driver_replies":{}}))?;
-        let decision=|cold:bool,hist,observed|->anyhow::Result<OracleDecision>{
+        let decision=|cold:bool,hist,observed:ObservedRouterChoice|->anyhow::Result<OracleDecision>{
             let rule=if cold{EpistemicRuleTag::R1ProbeCatalogInitial}else{EpistemicRuleTag::R3bReadOnFollowupPrompt};
             let mut d=supervised_decision(rule,713);
             d.entry=if cold{CaptureEntry::Cold}else{CaptureEntry::Warm};
-            d.observed_choice=observed;
+            d.observed_choice=ObservedRouterChoice::OtherToken(TokenId::new(100));
+            d.completed_choice=observed.mode().map(|mode|portia_runtime::CalibrationModeChoice{mode,legal:portia_core::LegalModeSet::all(),token_ids:vec![50]});
             d.epistemic=Some(portia_sql::SqlDecisionEvidence{rule,visibility:if cold{Visibility::Uninspected}else{Visibility::EvidenceObserved},outlier:None}.epistemic_reading());
             let i=if cold{1}else{3};
             d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}}))?);

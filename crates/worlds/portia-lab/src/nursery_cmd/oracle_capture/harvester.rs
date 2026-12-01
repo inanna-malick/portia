@@ -431,7 +431,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             bail!("effective tokenizer has no single forced plan delimiter");
         };
         let header = super::checkpoint::encode_span(&self.tokenizer, &format!(" {}]", oracle_mode.as_str()))?;
-        let turn_tokens = portia_runtime::CalibrationTurnTokens::new(oracle_mode, header, *newline_id)?;
+        let mut turn_tokens = portia_runtime::CalibrationTurnTokens::new(oracle_mode, header, *newline_id)?;
+        if let Some(teacher)=source.filter(|_|self.wire_style.is_post_think()) {
+            turn_tokens=turn_tokens.observe_post_mode(teacher.legal_modes.clone());
+        }
         let (_, close) = portia_core::relay::format_assistant_turn_payload_framing_with_style(
             "", oracle_mode, "", self.wire_style,
         );

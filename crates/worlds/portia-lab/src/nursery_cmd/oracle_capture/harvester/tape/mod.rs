@@ -423,6 +423,7 @@ impl OperationalTape {
                 t.mode_label_grammar.as_ref().context("decision lacks its pre-action ModeLabel grammar")?
                     .verify(d.expected_mode, &t.history_sha256, prefix,
                         self.spans.get(t.router.span).context("missing router span")?, t.router.token, tokenizer)?;
+                if let Some(choice)=&d.completed_choice{t.mode_label_grammar.as_ref().context("missing observed choice grammar")?.verify_observed(choice,tokenizer)?;}
                 t.check_capture_rows(
                     &self.spans,
                     &row_tokens[d.router_row..d.router_row + d.capture_row_count],

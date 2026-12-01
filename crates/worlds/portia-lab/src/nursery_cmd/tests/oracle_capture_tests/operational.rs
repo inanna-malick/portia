@@ -194,6 +194,9 @@ fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<
     assert_eq!(histories.semantic_twins.len(), 2, "read-only and FK duties need their own scope");
     let pairs = capture["sibling_pairs"]["records"].as_array().unwrap();
     let decisions = capture["oracle_decisions"].as_array().unwrap();
+    assert!(decisions.iter().any(|d| d["completed_choice"]["token_ids"].as_array().is_some_and(|a| !a.is_empty())
+        && d["completed_choice"]["legal"].as_array().is_some_and(|modes|modes.len()>1 && modes.contains(&d["completed_choice"]["mode"]))),
+        "no complete constrained mode on a fork of a real pre-action KV cursor");
     for arm in pairs.iter().flat_map(|pair| pair["original_arms"].as_array().unwrap()) {
         let decision = decisions.iter().find(|d| d["router_row"] == arm["router_row"]).unwrap();
         let emitted = &decision["post_think"]["model_emission"];

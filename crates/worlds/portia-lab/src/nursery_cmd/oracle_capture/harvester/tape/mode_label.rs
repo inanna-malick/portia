@@ -124,6 +124,16 @@ impl ModeLabelGrammar {
         })
     }
 
+    pub(super) fn verify_observed(&self, choice:&portia_runtime::CalibrationModeChoice, tokenizer:&TokenizerHarness)->Result<()> {
+        ensure!(choice.legal.0.len()>=2 && choice.legal.0.iter().copied().map(WireModeLabel).eq(self.allowed_modes.iter().copied())
+            && choice.legal.0.contains(&choice.mode) && !choice.token_ids.is_empty(),
+            "completed routing label was not sampled under its actual competing modes");
+        let text=tokenizer.tok_env().tok_trie().decode(&choice.token_ids);
+        let label=format!(" {}]",choice.mode.as_str());
+        ensure!(text==label.as_bytes() || text==format!("{label}\n").as_bytes(),"sampled routing BPE does not complete the recorded mode");
+        Ok(())
+    }
+
     pub(super) fn verify<'a>(
         &self,
         expected_mode: Mode,
