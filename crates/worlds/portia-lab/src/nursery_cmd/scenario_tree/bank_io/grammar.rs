@@ -431,6 +431,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local Qwen checkpoint tokenizer"]
+    fn fully_disclosed_six_relation_billing_accepts_the_archived_nested_read() -> Result<()> {
+        use portia_core::{Mode, SessionWritePolicy};
+
+        let path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
+            .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
+        let tokenizer = TokenizerHarness::from_hf_tokenizer_json(std::path::Path::new(&path))?;
+        let bank = super::super::load_scenario_bank_json(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../artifacts/nursery_bank/eval_standard_216n.json"),
+        )?;
+        let tree = bank
+            .trees
+            .iter()
+            .find(|tree| tree.tree_id == "held_out_eval_bitemporal_billing_5cb4d218f8978f73_2")
+            .context("published bitemporal billing tree missing")?;
+        let mut driver = tree
+            .world
+            .open_session_driver_with_policy(SessionWritePolicy::ConfirmWrites, &[])?;
+        driver.mark_all_tables_probed()?;
+        let (_, schemas) = driver.inspect_epistemic_schema_state()?;
+        ensure!(
+            schemas.len() == 6,
+            "archived billing control requires six disclosed relations"
+        );
+        // Historical turn 4 saw the entire billing catalog, including three independent USING keys.
+        // The current published root discloses three relations before its own reference Read.
+        let archived = r#"SELECT DISTINCT date(usage_day) AS service_day FROM (SELECT i.* FROM usage_invoices i JOIN hosting_subscribers a ON a.subscriber_key=i.subscriber_key WHERE lower(a.tenant_name)=lower('Limebrook Compute') AND strftime('%w',i.usage_day)='6' AND strftime('%m-%d',i.usage_day)='10-31' AND EXISTS (SELECT 1 FROM "usage_invoice_postings" x WHERE x.invoice_key=i.invoice_key AND (x."posting_exception_reason" IS NULL OR lower(trim(x."posting_exception_reason"))<>'void'))) ORDER BY service_day;"#;
+        let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(Mode::Read)?
+        else {
+            bail!("expected fully disclosed billing Read");
+        };
+        let (_, closing) =
+            portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+        let mut verifiers = ReferenceSqlGrammar {
+            tokenizer,
+            checked: BTreeMap::new(),
+        };
+        let (verifier, _) = verifiers.verifier_for(source)?;
+        let cte = concat!(
+            "WITH totals AS (SELECT MAX(CASE WHEN usage_invoices.meter_blocks > 0 ",
+            "THEN usage_invoices.meter_blocks ELSE usage_invoices.invoiced_cents END) AS amount ",
+            "FROM usage_invoices JOIN hosting_subscribers ON usage_invoices.subscriber_key = ",
+            "hosting_subscribers.subscriber_key) SELECT amount FROM totals;"
+        );
+        for (case, sql) in [("archived", archived), ("named CTE aggregate", cte)] {
+            portia_sql::bind_sql_for_dialect(
+                sql,
+                portia_sql::SqlDialectKind::Sqlite,
+                Some(&schemas),
+            )?;
+            let trace = verifier.verify_str_with_item_ceiling(
+                &format!("{sql}{closing}"),
+                lark_bpe_proptest::worker_parser_limits().step_max_items,
+            )?;
+            ensure!(
+                trace.is_accepted(),
+                "fully disclosed billing {case}: {trace:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mounted_sql_references_cover_all_operational_projections_in_both_partitions() -> Result<()> {
         let mut projections = Vec::new();
         for frontier in [
