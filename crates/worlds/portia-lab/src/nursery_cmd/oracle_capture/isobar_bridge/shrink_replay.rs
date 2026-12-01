@@ -322,7 +322,7 @@ impl ReplayWorker<'_> {
         let mut record = |layer, pre: &portia_compiler::CaptureRows, residual: &portia_compiler::CaptureRows| -> Result<()> {
             ensure!(row < pre.len() && row < residual.len(), "missing measured boundary cursor at layer {layer}, row {row}");
             layers.insert(portia_core::LayerIndex(layer), portia_core::CapturedLayerState {
-                pre_mlp: pre.row(row).to_vec(), residual: Some(residual.row(row).to_vec()),
+                pre_mlp: pre.row(row)?.to_vec(), residual: Some(residual.row(row)?.to_vec()),
             });
             Ok(())
         };
