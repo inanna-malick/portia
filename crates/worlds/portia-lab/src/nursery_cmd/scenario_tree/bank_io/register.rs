@@ -36,6 +36,27 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 ],
                 &["can you", "could you", "would you"],
                 &["can we", "could we"],
+                &["which date goes with", "what date corresponds to"],
+                &[
+                    "which effective date goes with",
+                    "what effective date corresponds to",
+                ],
+                &["please register", "please record"],
+                &[
+                    "replace its directory name with",
+                    "change its directory name to",
+                ],
+                &["as the new name for", "as the updated name for"],
+                &["can you give me", "could you give me", "would you give me"],
+                &["what is", "what's", "what’s"],
+                &["look up the", "retrieve the"],
+                &["read back the", "report back the"],
+                &["please give me", "please provide me with"],
+                &["i also need", "i also want"],
+                &[
+                    "include the number in your answer",
+                    "give the number as part of your answer",
+                ],
                 &["mean runtime", "average runtime"],
                 &["a mean of", "an average of"],
                 &["the entire deployment", "the deployment as a whole"],
@@ -128,6 +149,11 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["谢谢。", "麻烦了。", "多谢帮忙。"],
             equivalents: &[
                 &["一共", "总共"],
+                &["有多少个", "共有多少个"],
+                &["最终记录", "最后的记录"],
+                &["我的连接是只读的", "我的连接为只读"],
+                &["我只有读取权限", "我仅有读取权限"],
+                &["更名为", "改名为"],
                 &["记录了", "记载了"],
                 &["请列出", "请列明"],
                 &["核对", "核实"],
@@ -155,6 +181,24 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Gracias.", "Muchas gracias.", "Te agradezco la ayuda."],
             equivalents: &[
                 &["cuántas", "qué cantidad de"],
+                &["al menos", "como mínimo"],
+                &["incluye solo", "incluye únicamente"],
+                &["compara el", "contrasta el"],
+                &["usa las correcciones", "utiliza las correcciones"],
+                &["duración media", "duración promedio"],
+                &["a causa de", "debido a"],
+                &["usa la confirmación", "utiliza la confirmación"],
+                &["una sola vez", "una única vez"],
+                &["en conjunto", "conjuntamente"],
+                &[
+                    "mi acceso es de solo lectura",
+                    "solo tengo acceso de lectura",
+                ],
+                &[
+                    "tengo acceso de solo lectura",
+                    "tengo acceso únicamente de lectura",
+                ],
+                &["podrías poner", "podrías registrar"],
                 &["por favor indica", "indica por favor"],
                 &["quiero saber", "necesito saber"],
                 &["se registró", "quedó registrado"],
@@ -187,6 +231,12 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             ],
             equivalents: &[
                 &["教えてください", "知らせてください"],
+                &["何便ですか", "何便でしょうか"],
+                &["見てください", "ご覧ください"],
+                &["挙げてください", "列挙してください"],
+                &["に改名してもらえますか", "に改名していただけますか"],
+                &["変更できますか", "変更することはできますか"],
+                &["読み取り専用です", "読み取り専用になっています"],
                 &["確認してください", "確認をお願いします"],
                 &["一覧にしてください", "一覧にまとめてください"],
                 &["お願いします", "お願いいたします"],
@@ -211,6 +261,14 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Спасибо.", "Благодарю.", "Спасибо за помощь."],
             equivalents: &[
                 &["сколько", "какое количество"],
+                &["не менее", "как минимум"],
+                &["за оба дня", "за эти два дня"],
+                &["моё подключение", "моё соединение"],
+                &[
+                    "доступ только для чтения",
+                    "доступ исключительно для чтения",
+                ],
+                &["нужно переименовать", "требуется переименовать"],
                 &["проверь", "проверьте"],
                 &["перечисли", "перечислите"],
                 &["хочу узнать", "мне нужно узнать"],
@@ -236,7 +294,15 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             ],
             closings: ["Danke.", "Vielen Dank.", "Danke fürs Nachsehen."],
             equivalents: &[
-                &["wie viele", "wie viele insgesamt"],
+                &["wie viele Sekunden", "wie viele Sekunden insgesamt"],
+                &[
+                    "die Migration ist fertig",
+                    "die Migration ist abgeschlossen",
+                ],
+                &["prüfe die", "überprüfe die"],
+                &["schlage vor", "mach den Vorschlag"],
+                &["lässt sich", "kann man"],
+                &["der langsamsten Strecke", "der langsamsten Route"],
                 &["ich möchte wissen", "ich würde gerne wissen"],
                 &["kannst du", "könntest du"],
                 &["prüfe bitte", "bitte prüfe"],
@@ -262,7 +328,7 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             ],
             closings: ["Merci.", "Merci beaucoup.", "Merci pour ton aide."],
             equivalents: &[
-                &["combien de", "quel nombre de"],
+                &["durée moyenne", "durée en moyenne"],
                 &["je voudrais savoir", "j’aimerais savoir"],
                 &["peux-tu", "pourrais-tu"],
                 &["vérifie", "vérifiez"],
@@ -289,6 +355,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Terima kasih.", "Makasih.", "Terima kasih atas bantuannya."],
             equivalents: &[
                 &["berapa", "berapa banyak"],
+                &["hanya untuk membaca", "hanya untuk baca"],
+                &["hanya mempunyai akses", "hanya memiliki akses"],
+                &["diberi nama", "dinamai"],
                 &["saya ingin tahu", "saya perlu tahu"],
                 &["periksa", "cek"],
                 &["yang tercatat", "yang terdata"],
@@ -390,33 +459,6 @@ fn phrase_at(tokens: &[String], start: usize, phrase: &[String]) -> bool {
         })
 }
 
-fn kernel(value: &str, reg: &Register) -> Vec<String> {
-    let tokens = words(remove_frame(value, reg));
-    let mut rules: Vec<_> = reg
-        .equivalents
-        .iter()
-        .enumerate()
-        .flat_map(|(i, group)| {
-            group
-                .iter()
-                .map(move |variant| (words(variant), format!("#{i}")))
-        })
-        .collect();
-    rules.sort_by_key(|(tokens, _)| std::cmp::Reverse(tokens.len()));
-    let mut result = Vec::new();
-    let mut pos = 0;
-    while pos < tokens.len() {
-        if let Some((from, label)) = rules.iter().find(|(from, _)| phrase_at(&tokens, pos, from)) {
-            pos += from.len();
-            result.push(label.clone());
-        } else {
-            result.push(tokens[pos].clone());
-            pos += 1;
-        }
-    }
-    result
-}
-
 /// Concrete edit positions avoid inviting an author to guess replacements for an
 /// unlisted predicate. The response still contains their complete authored wording.
 pub(super) fn applicable_edits(
@@ -447,7 +489,37 @@ pub(super) fn applicable_edits(
 
 pub(super) fn same_commission(source: &str, candidate: &str, lang: ScenarioLanguage) -> bool {
     let reg = register(lang);
-    kernel(source, &reg) == kernel(candidate, &reg)
+    let lhs = words(remove_frame(source, &reg));
+    let rhs = words(remove_frame(candidate, &reg));
+    // Equivalent phrases overlap ("could you" and "could you give me"). Accept
+    // any complete legal alignment; greedy longest-match normalization can
+    // assign differing labels to an otherwise identical suffix.
+    let groups: Vec<Vec<_>> = reg
+        .equivalents
+        .iter()
+        .map(|group| group.iter().map(|phrase| words(phrase)).collect())
+        .collect();
+    let mut pending = vec![(0, 0)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((i, j)) = pending.pop() {
+        if i == lhs.len() && j == rhs.len() {
+            return true;
+        }
+        if i == lhs.len() || j == rhs.len() || !seen.insert((i, j)) {
+            continue;
+        }
+        if lhs[i] == rhs[j] {
+            pending.push((i + 1, j + 1));
+        }
+        for forms in &groups {
+            for from in forms.iter().filter(|f| phrase_at(&lhs, i, f)) {
+                for to in forms.iter().filter(|f| phrase_at(&rhs, j, f)) {
+                    pending.push((i + from.len(), j + to.len()));
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -463,7 +535,7 @@ mod tests {
             (Japanese, "シフト7の合計を教えてください。", "シフト7の合計を知らせてください。", "シフト8の合計を教えてください。"),
             (Russian, "Покажи отчёт, включая смену 7.", "Покажите отчёт, в том числе смену 7.", "Покажи отчёт, исключая смену 7."),
             (German, "Nenne mir den Mittelwert, einschließlich Schicht 7.", "Zeig mir den Mittelwert, inklusive Schicht 7.", "Nenne mir den Mittelwert, ohne Schicht 7."),
-            (French, "Dis-moi combien de départs ont été enregistrés.", "Indique-moi quel nombre de départs ont été enregistrés.", "Dis-moi combien de départs ont eu lieu."),
+            (French, "Dis-moi combien de départs ont été enregistrés.", "Indique-moi combien de départs ont été enregistrés.", "Dis-moi combien de départs ont eu lieu."),
             (Indonesian, "Tampilkan semua kiriman pada sif 7.", "Tunjukkan seluruh kiriman di sif 7.", "Tampilkan beberapa kiriman pada sif 7."),
         ];
         for (lang, src, good, bad) in cases {
@@ -484,6 +556,11 @@ mod tests {
         assert!(!same_commission(
             "Remove the record named keep.",
             "Delete the record named retain.",
+            English
+        ));
+        assert!(same_commission(
+            "Can you give me its effective date?",
+            "Could you give me its effective date?",
             English
         ));
         for invalid in [
