@@ -286,7 +286,7 @@ impl RelationalProbe {
             ] {
                 labels_by_role.insert(
                     (role, i),
-                    labels(role, i, &evidence.physical_histories.tapes[index]),
+                    EvidenceRow::from_history(i, &evidence.physical_histories.tapes[index]),
                 );
             }
         }
@@ -504,14 +504,4 @@ fn only_bank(banks: &BTreeSet<CartridgeBank>) -> Result<CartridgeBank> {
         "relational channels must name one physical bank per side"
     );
     Ok(*banks.first().unwrap())
-}
-
-pub fn labels(role: EvidenceRole, row: usize, history: &CaptureHistory) -> EvidenceRow {
-    EvidenceRow {
-        world_id: history.world_id.clone(),
-        pack: history.pack.clone(),
-        fold: history.fold,
-        role,
-        row,
-    }
 }

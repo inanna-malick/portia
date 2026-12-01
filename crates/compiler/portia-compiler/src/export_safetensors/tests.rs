@@ -1032,6 +1032,13 @@ fn verify_transport_case(prepare: &str) {
     // The downstream MLP applies its own norm after attention. The Delta input
     // reader is not interchangeable with its gain-compensated margin projection.
     let consumer=portia_core::LayerIndex::new(1);
+    assert_eq!(receiver_rail_capture_layer(dir,&original).unwrap(),consumer);
+    let mut moved_prefix=original.clone();
+    moved_prefix.consumer_prefixes.reverse();
+    assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
+    let mut swapped_source=original.clone();
+    swapped_source.source_files.clear();
+    assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
     let checkpoint=dir.join("producer");
     if prepare == "prepare_rail" {
         // Named HF templates enter the worker tokenizer hash independently of the

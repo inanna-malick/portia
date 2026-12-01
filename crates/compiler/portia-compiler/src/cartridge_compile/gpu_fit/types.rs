@@ -167,6 +167,11 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+impl EvidenceRow {
+    pub fn from_history(row:usize,h:&crate::lowering::CaptureHistory)->Self{
+        Self{row,role:h.role,fold:h.fold,world_id:h.world_id.clone(),pack:h.pack.clone()}
+    }
+}
 /// Actual last sampled token of a censored own-thought, kept with its complete consumed history.
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]

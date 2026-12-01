@@ -3,6 +3,7 @@
 
 mod outlier;
 pub(super) mod operands;
+pub(super) mod rails;
 pub(super) mod stance;
 
 use super::harvester::{

@@ -111,3 +111,5 @@ The staged forward planner in `lowering/staged/online/relational.rs` binds both 
 For staged Rapid publication, `gpu_fit/publish/routing.rs` joins the original allocated bank groups and scoped numerical stage keys to the independently replayed omission ledger. Only whole omitted steered banks receive a diagnostic Base route.
 
 A registered homogeneous margin uses the same physical forward for its final vocabulary contrast and selected pre-MLP pivot. `lowering/staged/online/margin.rs` binds the raw scalars to their source histories. `solvers/mlp/margin/observed.rs` fits the local margin and commitment using fit worlds, then checks the signed logits, installed rail and release cursors on both folds. Counterfactual passes retain the fitted readouts.
+
+Staged native group restoration in `cartridge_compile/category_v2/physical/staged.rs` reopens the predecessor capture for each selected group, reloads the installed native blocks, and retains the original allocated slots.
