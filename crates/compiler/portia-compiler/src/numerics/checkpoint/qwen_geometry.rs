@@ -83,6 +83,55 @@ impl ExtractedCompilerWeightGeometry {
     }
 }
 
+pub(crate) fn mode_readout_starters(checkpoint_dir: &Path, vocab_rows: usize) -> Result<BTreeMap<Mode, u32>, V2CompilerError> {
+    // Tensor-only geometry can still be extracted for non-lexical circuits.
+    // A mode-named row always comes from the actual checkpoint encoding.
+    let mut mode_starters = BTreeMap::new();
+    let tokenizer_path = checkpoint_dir.join("tokenizer.json");
+    if tokenizer_path.try_exists().map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? {
+        let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&tokenizer_path)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        for mode in Mode::ALL {
+            let ids = tokenizer.encode_checkpoint_wire(&format!(" {}]", mode.as_str()))
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            let Some(&id) = ids.first() else { continue };
+            if id as usize >= vocab_rows {
+                return Err(V2CompilerError::WireIntegrity(format!("{mode:?} starter {id} exceeds the output head")));
+            }
+            mode_starters.insert(mode, id);
+        }
+    }
+    Ok(mode_starters)
+}
+
+/// Read natural mode starters and selected token rows from the actual bound output head.
+pub(crate) fn named_readout_rows(
+    checkpoint_dir: &Path,
+    layout: &ResolvedCheckpointLayout,
+    mode_starters: &BTreeMap<Mode, u32>,
+    vocab_rows: usize,
+    token_ids: &[u32],
+) -> Result<BTreeMap<String, Vec<f64>>, V2CompilerError> {
+    let tid_rows_usize: Vec<usize> = mode_starters.values().chain(token_ids).copied()
+        .map(|id| id as usize).filter(|&id| id < vocab_rows).collect();
+    let loaded_wu_rows = load_exact_selective_bf16_rows(
+        checkpoint_dir,
+        &layout.output_head_tensor_key,
+        &tid_rows_usize,
+    )?;
+    let mut named_token_unembeddings = BTreeMap::new();
+    for (tid, row) in &loaded_wu_rows {
+        named_token_unembeddings.insert(tid.to_string(), row.clone());
+    }
+    for (mode, &tid) in mode_starters {
+        if let Some(row) = loaded_wu_rows.get(&(tid as usize)) {
+            named_token_unembeddings.insert(mode.as_str().to_owned(), row.clone());
+        }
+    }
+
+    Ok(named_token_unembeddings)
+}
+
 /// Extract complete Qwen3.5 compiler weight geometry directly from `.safetensors` + `config.json`.
 pub fn extract_compiler_weight_geometry_from_checkpoint(
     checkpoint_dir: &Path,
@@ -180,48 +229,14 @@ pub fn extract_compiler_weight_geometry_with_options(
         .map(|k| w_u_top_basis.basis_col(k).to_vec())
         .collect();
 
-    let mut valid_req_tids: Vec<u32> = Vec::new();
-    // Tensor-only geometry can still be extracted for non-lexical circuits.
-    // A mode-named row always comes from the actual checkpoint encoding.
-    let mut mode_starters = BTreeMap::new();
-    let tokenizer_path = checkpoint_dir.join("tokenizer.json");
-    if tokenizer_path.try_exists().map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? {
-        let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&tokenizer_path)
-            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        for mode in Mode::ALL {
-            let ids = tokenizer.encode_checkpoint_wire(&format!(" {}]", mode.as_str()))
-                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-            let Some(&id) = ids.first() else { continue };
-            if id as usize >= vocab_rows {
-                return Err(V2CompilerError::WireIntegrity(format!("{mode:?} starter {id} exceeds the output head")));
-            }
-            mode_starters.insert(mode, id);
+    let mode_starters = mode_readout_starters(checkpoint_dir, vocab_rows)?;
+    let mut valid_req_tids = Vec::new();
+    for &id in mode_starters.values().chain(opts.named_token_ids) {
+        if (id as usize) < vocab_rows && !valid_req_tids.contains(&id) {
+            valid_req_tids.push(id);
         }
     }
-    for tid in mode_starters.values().copied()
-        .chain(opts.named_token_ids.iter().copied())
-    {
-        if (tid as usize) < vocab_rows && !valid_req_tids.contains(&tid) {
-            valid_req_tids.push(tid);
-        }
-    }
-    let tid_rows_usize: Vec<usize> = valid_req_tids.iter().map(|&t| t as usize).collect();
-    let loaded_wu_rows = load_exact_selective_bf16_rows(
-        checkpoint_dir,
-        &layout.output_head_tensor_key,
-        &tid_rows_usize,
-    )?;
-    let mut named_token_unembeddings = BTreeMap::new();
-    for &tid in &valid_req_tids {
-        if let Some(row) = loaded_wu_rows.get(&(tid as usize)) {
-            named_token_unembeddings.insert(tid.to_string(), row.clone());
-        }
-    }
-    for (mode, tid) in mode_starters {
-        if let Some(row) = loaded_wu_rows.get(&(tid as usize)) {
-            named_token_unembeddings.insert(mode.as_str().to_owned(), row.clone());
-        }
-    }
+    let named_token_unembeddings = named_readout_rows(checkpoint_dir, &layout, &mode_starters, vocab_rows, opts.named_token_ids)?;
 
     let valid_prot: Vec<usize> = opts
         .protected_token_ids

@@ -234,6 +234,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
+    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none()) {
+        source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?
     } else {BTreeMap::new()};
     let mut receivers = BTreeMap::new();
     let measured_kernels = program
@@ -620,7 +622,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         } = wire.wire.organ()
         {
             let radians = angle.radians();
-            let target = target_dir
+            let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
+            let measured = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
+            let target = measured.unwrap_or(target_dir)
                 .iter()
                 .map(|v| v * radians.signum())
                 .collect::<Vec<_>>();
@@ -683,7 +688,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 gate_neg_target: -6.,
                 expected_mode: None,
             };
-            if let Some(original) = source.obligations.iter().find(|ob| ob.obligation_id == key) {
+            if let Some(original) = original {
                 ensure!(
                     original.layer == layer && original.mount == mount && original.organ.is_none(),
                     "{key}: native obligations disagree with resolved organ"
