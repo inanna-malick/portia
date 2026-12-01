@@ -84,7 +84,7 @@ pub use nursery_cmd::{
     ProceduralTreeSweepReport, RubricGradeOutcome, ScenarioEpisodeTreeReceipt, ScenarioNodeReceipt,
     SharedRewriteTransport, ValidatedCalibrationPayload, DEFAULT_CODEX_LUNA_MODEL,
     DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED,
-    DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4, ScenarioBankIdentity, BankTreeInventory,
+    DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES, NURSERY_SCENARIO_BANK_SCHEMA_V4, ScenarioBankIdentity, BankTreeInventory,
 };
 pub use portia_core::EpistemicRuleTag;
 

@@ -26,8 +26,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Historical bank format without a published content digest.
-pub const NURSERY_SCENARIO_BANK_SCHEMA_V3: &str = "portia-nursery-bank-v3";
 /// Current published bank format, including the bound partition and coordinate inventory.
 pub const NURSERY_SCENARIO_BANK_SCHEMA_V4: &str = "portia-nursery-bank-v4";
 
@@ -301,7 +299,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
     bank: &NurseryScenarioBankJson, checked: &mut BTreeSet<Vec<u8>>,
 ) -> Result<()> {
     ensure!(
-        matches!(bank.schema_version.as_str(), NURSERY_SCENARIO_BANK_SCHEMA_V3 | NURSERY_SCENARIO_BANK_SCHEMA_V4),
+        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V4,
         "unsupported NurseryScenarioBankJson schema_version {:?}",
         bank.schema_version
     );
@@ -464,7 +462,7 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
     let header: BankHeader<'_> = serde_json::from_str(&raw)
         .with_context(|| format!("invalid scenario bank header in {path:?}"))?;
     ensure!(
-        matches!(header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3 | NURSERY_SCENARIO_BANK_SCHEMA_V4),
+        header.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V4,
         "unsupported scenario bank version {:?} in {path:?}; regenerate the bank using {}",
         header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V4,
     );

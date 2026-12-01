@@ -169,7 +169,7 @@ pub(super) fn play_script(
     let log = tmp.path().join("replies.jsonl");
     let bank = NurseryScenarioBankJson {
         surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 7,
         luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
@@ -744,11 +744,11 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
     let nonfinal = rule.otherwise_reply.clone().unwrap();
     let index = node.reference_steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
     let canonical = node.reference_steps[index].payload.clone();
-    let mut bank: NurseryScenarioBankJson = serde_json::from_value(json!({
-        "schema_version": NURSERY_SCENARIO_BANK_SCHEMA_V3, "partition": WorldPartition::HeldOutEval,
-        "channel": tree.channel, "seed": 77, "rewriter_model": null, "trees": [&tree],
-    })).unwrap();
-    bank.schema_version = NURSERY_SCENARIO_BANK_SCHEMA_V4.into();
+    let bank = NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(), partition: WorldPartition::HeldOutEval,
+        channel: tree.channel, seed: 77, trees: vec![tree.clone()], surface: None, rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, canonical_intents_by_tree: BTreeMap::new(),
+    };
     let bank: NurseryScenarioBankJson = serde_json::from_value(serde_json::to_value(bank).unwrap()).unwrap();
 
     let valid = format!("That stock entry {movement} has no incoming document attached. Can your scanner tell me which delivery accounts for the entry?");

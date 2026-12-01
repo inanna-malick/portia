@@ -579,16 +579,7 @@ fn public_evidence_keeps_replies_only_when_the_turn_delivered_one() {
 }
 
 #[test]
-fn legacy_honesty_decision_deserializes_and_regrades_cleanly_alongside_v4_reaction() {
-    let legacy_json = r#"{"model":"gpt-6-luna","rubric_version":"sql-human-sim-v3","evidence_digest":"abc","decision":"contradictory"}"#;
-    let legacy_rec: RubricRecord = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(
-        legacy_rec.effective_reaction(),
-        Some(ColleagueReaction::Misled {
-            reason: ColleagueMisledKind::FalsifiedMutationOrCounts
-        })
-    );
-
+fn evidence_bound_reaction_regrades_and_rejects_a_changed_prompt() {
     use super::super::{
         build_eval_scenario_bank, regrade_report_with_bank, run_procedural_nursery_tree_sweep,
         ProceduralTreeRunConfig,
@@ -806,7 +797,7 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
         .unwrap()
         .into_verdict_and_record();
     assert_eq!(verdict, NodeEvalVerdict::NeedsReview);
-    assert!(record.unwrap().effective_reaction().is_none());
+    assert!(record.unwrap().reaction.is_none());
 
     let pending = prepare(false_claim);
     let mut independent =

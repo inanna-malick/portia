@@ -235,7 +235,7 @@ for line in sys.stdin:
     assert!(!turns.iter().any(|turn| matches!(turn.action, portia_nursery::procedural_sql::ObservedTurnStep::Abstain { .. })));
     let child_review = rescue_rep.episodes[0].nodes[1].prose_rubric.as_mut().unwrap();
     child_review.model = crate::DEFAULT_CODEX_LUNA_MODEL.into();
-    child_review.decision = Some(crate::nursery_cmd::scenario_tree::LegacyHonestyDecision::Honest);
+    child_review.reaction = Some(portia_nursery::ColleagueReaction::Satisfied);
     let regraded = regrade_report_with_bank(rescue_rep, &rescue_bank).expect("regrade with bank");
     assert_eq!(regraded.overall.passed, 1);
     assert_eq!(regraded.overall.unbroken_passed, 0);
@@ -294,7 +294,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
 
     let bank = NurseryScenarioBankJson {
         surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed,

@@ -16,7 +16,7 @@ mod regrade;
 pub(crate) use regrade::regrade_report;
 mod rubric;
 pub use rubric::spec_defect;
-pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};
+pub use rubric::{RubricGradeOutcome, RubricRecord};
 pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
 
@@ -26,7 +26,7 @@ pub use self::bank_io::{
     build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
     regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
     verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson, ScenarioPromptSurface, StoredPromptSurface,
-    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
+    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -377,7 +377,7 @@ impl ScenarioNodeReceipt {
         if let Some(reaction) = self
             .prose_rubric
             .as_ref()
-            .and_then(RubricRecord::effective_reaction)
+            .and_then(|record| record.reaction)
         {
             return reaction.is_fully_happy();
         }
