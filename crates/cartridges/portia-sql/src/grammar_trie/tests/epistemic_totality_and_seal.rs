@@ -289,7 +289,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     }
     assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
 
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     let err = relay
@@ -309,7 +309,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     assert_eq!(relay.selected_mode(), None);
     assert_eq!(relay.payload_buf(), "");
 
-    let mut empty_relay = RelayMachine::new();
+    let mut empty_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     empty_relay
         .step_trunk_token_under_grammar(18104, " READ]", &cart)

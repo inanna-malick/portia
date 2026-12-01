@@ -90,9 +90,9 @@ impl EpisodeObservation for MockObs {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockDomainEnv {
     #[serde(default)]
-    pub socket: Option<portia_core::SqlSessionSocket>,
+    pub socket: Option<portia_sql_types::SqlSessionSocket>,
     #[serde(default)]
-    pub last_access: Option<portia_core::SessionAccessMode>,
+    pub last_access: Option<portia_sql_types::SessionAccessMode>,
     pub version: u64,
     pub catalog_probed: bool,
     pub row_read: bool,
@@ -129,13 +129,13 @@ impl EpistemicDomainEnv for MockDomainEnv {
     type Observation = MockObs;
     type Error = RuntimeError;
 
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_access
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.last_access = Some(access);
     }
 

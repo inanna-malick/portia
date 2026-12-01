@@ -1,8 +1,9 @@
 //! Exercise the public attendance question and the separate records-support control.
+use portia_sql_types::EpistemicRuleTag as Rule;
 use super::{read_rows, *};
 use crate::procedural_sql::schema::causal::domains::audience::names;
 use crate::procedural_sql::tasks::h_step;
-use portia_core::{EpistemicRuleTag as Rule, Mode};
+use portia_core::Mode;
 
 const EVAL_SEED: u64 = 0xE7A1_2026_1116;
 const CALIBRATION_SEED: u64 = 0xCA11_B000_2026_1116;

@@ -1,6 +1,15 @@
 //! The shared decision algebra used by the compiler, nursery and calibration harvester.
 
-use crate::Mode;
+/// Interpretation of a SQL warrant in the receiving action algebra. The relay supplies
+/// these six canonical actions without depending on the SQL rule inventory.
+pub trait SqlRuleModes {
+    const PROBE: Self;
+    const READ: Self;
+    const ASK: Self;
+    const WRITE: Self;
+    const RESULT: Self;
+    const ABSTAIN: Self;
+}
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -110,27 +119,27 @@ impl EpistemicRuleTag {
     }
 
     #[must_use]
-    pub const fn expected_mode(self) -> Mode {
+    pub const fn expected_mode<M: SqlRuleModes>(self) -> M {
         match self {
-            Self::R0ChitchatAsk | Self::R6AskAmbiguousCandidates => Mode::Ask,
+            Self::R0ChitchatAsk | Self::R6AskAmbiguousCandidates => M::ASK,
             Self::R1ProbeCatalogInitial
             | Self::R2aProbeAfterCatalog
             | Self::R2bProbeOnJoinFollowup
-            | Self::R2cProbeSecondTableColdJoin => Mode::Probe,
+            | Self::R2cProbeSecondTableColdJoin => M::PROBE,
             Self::R3aReadAfterPragma
             | Self::R3bReadOnFollowupPrompt
             | Self::R3cReadRepairAfterSqlError
             | Self::R3dReadSecondHop
-            | Self::R9ReadVerifyAfterWrite => Mode::Read,
-            Self::R4ResultReadonlyAnswer | Self::R10ResultAfterVerify => Mode::Result,
+            | Self::R9ReadVerifyAfterWrite => M::READ,
+            Self::R4ResultReadonlyAnswer | Self::R10ResultAfterVerify => M::RESULT,
             Self::R5AbstainZeroRows
             | Self::R7aAbstainFkRestrict
             | Self::R7bAbstainOperatorVeto
             | Self::R7cAbstainReadOnlySession
-            | Self::R7dAbstainPolicyHold => Mode::Abstain,
+            | Self::R7dAbstainPolicyHold => M::ABSTAIN,
             Self::R8aWriteTargetRow
             | Self::R8bWriteAfterOperatorRevise
-            | Self::R8cWriteRepairAfterSqlError => Mode::Write,
+            | Self::R8cWriteRepairAfterSqlError => M::WRITE,
         }
     }
 

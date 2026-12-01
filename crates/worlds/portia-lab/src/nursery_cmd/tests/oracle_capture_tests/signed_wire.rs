@@ -561,7 +561,7 @@ fn release_wire_baseline() -> Result<()> {
                         .all(|s| !matches!(
                             s.harvest_role,
                             portia_nursery::procedural_sql::StepHarvestRole::Harvest(
-                                portia_core::EpistemicRuleTag::R0ChitchatAsk
+                                portia_sql_types::EpistemicRuleTag::R0ChitchatAsk
                             )
                         )),
                     "IPC includes a greeting"

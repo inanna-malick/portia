@@ -58,3 +58,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-lab"
 ```
 
 Nursery oracle capture builds typed SQL scale plans via `portia_sql::recipes` before serializing the capture. Compile those captures with the same SQL plan validator as the CLI.
+
+Opt-in capture shrinking emits a measured one-cover fail/pass boundary for each eligible failing isobar arm. Both endpoints replay the original prompt, SQL and warrant on the disposable worker. Missing rankings cannot certify either endpoint.

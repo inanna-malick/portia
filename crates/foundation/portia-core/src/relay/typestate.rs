@@ -49,7 +49,7 @@ impl Default for TurnAtOpenPrefill {
 #[cfg(test)]
 impl TurnAtOpenPrefill {
     pub fn new() -> Self {
-        Self { machine: RelayMachine::new() }
+        Self { machine: RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote) }
     }
 
     /// `HarnessPen` (`H = 0`) prefills `<|im_start|>assistant\n<think>\n[MODE:` under `OrientTrunk`.
@@ -196,7 +196,7 @@ fn decode_mode_from_label_spans(
 ///    - `PostThinkDirect`: `TurnOpenPrefill (Base) -> ThinkingBody+ (Base) -> PostThinkingPrefill (OrientTrunk) -> ModeLabel+ (OrientTrunk) -> PostPlanPrefill (ModePayload) -> PayloadBody+ -> TurnComplete?`
 /// 2. Consistent `Mode` across the entire turn (`ModeLabel`, `PostModePrefill`/`PlanBody`, `PostPlanPrefill`/`PayloadBody`).
 /// 3. Requested and resolved bank invariants at every phase, rejecting hybrid/malformed mixtures.
-pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
+pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: fn(&str) -> bool) -> Result<(), CoreProtocolError> {
     if spans.is_empty() {
         return Err(violation(0, "empty span schedule"));
     }
@@ -410,7 +410,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
     }
     let resolved_mode = turn_mode
         .ok_or_else(|| violation(spans.len() - 1, "schedule completed without a resolved Mode"))?;
-    if !super::has_completed_close_tag_outside_literals(&payload_text, resolved_mode) {
+    if !super::has_completed_close_tag_outside_literals(&payload_text, resolved_mode, inside_data_literal) {
         return Err(violation(
             spans.len() - 1,
             "PayloadBody missing closing route tag",
@@ -420,7 +420,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
     for (idx, span) in spans.iter().enumerate() {
         let (req_prod, req_cons) = (
             span.requested_producer_bank(resolved_mode),
-            span.requested_consumer_bank(resolved_mode, style),
+            span.requested_consumer_bank(resolved_mode, style, inside_data_literal),
         );
         let ok = match span.phase {
             RelayPhase::TurnOpenPrefill => {

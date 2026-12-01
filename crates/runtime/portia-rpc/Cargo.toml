@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+portia-sql-types.workspace = true
 portia-core.workspace = true
 portia-arch.workspace = true
 portia-runtime.workspace = true

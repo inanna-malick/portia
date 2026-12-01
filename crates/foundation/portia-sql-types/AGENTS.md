@@ -6,3 +6,7 @@ This is the shared tabular result wire contract, not a database driver. Keep it 
 - `scalar.rs` and `relation.rs`: canonical SQL scalars, blob display, and typed projection comparison.
 - `prose.rs`: terminal prose validation shared with the relay; `tests.rs` checks grammar/parser agreement.
 - Keep table catalog and foreign-key definitions in `portia-sql/src/schema/`.
+
+- `src/session.rs` owns SQL dialect, access, interaction channel and physical session socket.
+- `src/rule.rs` owns the signed SQL rule inventory and its action interpretation. `portia-core::Mode` implements `SqlRuleModes`.
+- The optional `sql-parser` feature exposes `lexer` for dialect parsing, literal-aware relay delimiters and SELECT calibration byte offsets. Solver-free consumers can use session and result types independently.
