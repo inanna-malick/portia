@@ -47,6 +47,8 @@ pub struct OracleCaptureHarvestConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stance_probe: Option<PathBuf>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    pub precommitment_files:Option<PathBuf>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     pub receiver_rails: Option<PathBuf>,
     pub model_family: String,
     #[serde(default)]
@@ -81,6 +83,7 @@ impl Default for OracleCaptureHarvestConfig {
     fn default() -> Self {
         Self {
             stance_probe: None,
+            precommitment_files:None,
             receiver_rails: None,
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,

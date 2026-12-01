@@ -46,6 +46,7 @@ fn stance_at(layer: LayerIndex) -> CategorySlotObligationSpec {
         obligation_id: "stance".into(),
         layer_idx: layer.get(),
         contrastive_stance: Some(StanceCaptureInput::CalibrationFiles(StanceFiles {
+            fragment_sha256:Default::default(),
             math: "math.json".into(),
             sql: "sql.json".into(),
             coding_guard: None,

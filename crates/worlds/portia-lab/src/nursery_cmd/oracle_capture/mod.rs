@@ -419,11 +419,18 @@ fn finalize_oracle_capture_harvest(
     let scope = capture_scope(&harvester, setup, config, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
-    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &setup.plan, &sibling_pairs)?;
+    let rejected=if setup.wire_style.is_post_think(){checkpoints.cold_entry_failures(units,&setup.tokenizer.harness)?}else{Vec::new()};
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &setup.plan, &sibling_pairs, rejected)?;
     if let Some(path)=&config.receiver_rails {
         procedural::rails::attach(path,&setup.checkpoint_dir,&setup.plan,&mut fit_evidence,output_path)?;
     }
     procedural::operands::bind(&setup.plan, &mut fit_evidence, &geom_matrices, output_path)?;
+    let mut slot_obligations=Vec::new();
+    if let Some(registration)=&config.precommitment_files {
+        portia_compiler::cartridge_compile::category_v2::stance_capture::precommitment::attach(
+            registration,&setup.plan.circuit,setup.checkpoint_revision.as_deref().context("missing checkpoint identity for thought-entry whitening")?,
+            &mut fit_evidence,&mut slot_obligations)?;
+    }
     let semantic_digest = fit_evidence.semantic_binding()?.map(|sha|vec![sha]);
     let sidecar_path = checkpoints.pending_sidecar();
     let mut sidecar_tensors: BTreeMap<String, SidecarRows<'_>> = BTreeMap::from([
@@ -493,6 +500,7 @@ fn finalize_oracle_capture_harvest(
         room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
             fit_evidence,
+            slot_obligations,
             capture_scope: Some(scope),
             placement_measurements: None,
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },

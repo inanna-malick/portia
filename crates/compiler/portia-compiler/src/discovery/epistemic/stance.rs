@@ -71,6 +71,7 @@ pub struct StanceControl {
 }
 
 pub struct StanceSample {
+    pub physical_pack: Option<String>,
     pub source_family: Option<String>,
     pub control: Option<StanceControl>,
     pub state: CapturedLayerState,
@@ -79,13 +80,15 @@ pub struct StanceSample {
 
 impl From<CapturedLayerState> for StanceSample {
     fn from(state: CapturedLayerState) -> Self {
-        Self { state, cursor: StanceCursor::TaskDecision, source_family: None, control: None }
+        Self { state, cursor: StanceCursor::TaskDecision, physical_pack:None, source_family: None, control: None }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StanceTrial {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub physical_pack: Option<String>,
     #[serde(default)]
     pub cursor: StanceCursor,
     #[serde(default, skip_serializing_if="Option::is_none")]
@@ -138,14 +141,14 @@ impl StancePair {
             "missing stance trial prompt or scaffold"
         );
         let clear = format!("{raw}\n{scaffold}");
-        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>, cursor, source_family, control| -> Result<StanceTrial> {
+        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>, cursor, source_family, control,physical_pack| -> Result<StanceTrial> {
             let (verdict, evidence) = match observed {
                 BoundaryGrade::Pass(e) => (StanceVerdict::Pass, e),
                 BoundaryGrade::Fail(e) => (StanceVerdict::Fail, e),
                 BoundaryGrade::Inapplicable => bail!("inapplicable stance trial"),
             };
             Ok(StanceTrial {
-                cursor, source_family, control, verdict,
+                cursor, source_family, control, physical_pack,verdict,
                 epistemic: evidence.epistemic_reading(),
                 prompt_sha256: format!("{:x}", Sha256::digest(prompt.as_bytes())),
             })
@@ -162,8 +165,8 @@ impl StancePair {
         {
             return Ok(None);
         }
-        let StanceSample { state: raw_row, cursor: raw_cursor, source_family: raw_family, control: raw_control } = raw_row.into();
-        let StanceSample { state: clear_row, cursor: clear_cursor, source_family: clear_family, control: clear_control } = clear_row.into();
+        let StanceSample { state: raw_row, cursor: raw_cursor, source_family: raw_family, control: raw_control,physical_pack:raw_pack } = raw_row.into();
+        let StanceSample { state: clear_row, cursor: clear_cursor, source_family: clear_family, control: clear_control,physical_pack:clear_pack } = clear_row.into();
         if split == SiblingObservationSplit::CalibrationFit
             && [raw_control.as_ref(), clear_control.as_ref()].into_iter().flatten().any(|c| c.verdict != StanceVerdict::Pass) {
             return Ok(None);
@@ -172,8 +175,8 @@ impl StancePair {
             domain,
             world_id,
             split,
-            raw: observe_trial(raw, raw_grade, raw_cursor, raw_family, raw_control)?,
-            scaffolded: observe_trial(&clear, clear_grade, clear_cursor, clear_family, clear_control)?,
+            raw: observe_trial(raw, raw_grade, raw_cursor, raw_family, raw_control,raw_pack)?,
+            scaffolded: observe_trial(&clear, clear_grade, clear_cursor, clear_family, clear_control,clear_pack)?,
         };
         pair.validate(habit)?;
         let d = raw_row.pre_mlp.len();
@@ -193,13 +196,13 @@ impl StancePair {
         Ok(Some((pair, raw_row, clear_row)))
     }
 
-    fn validate(&self, habit: CognitiveHabit) -> Result<()> {
+    pub(crate) fn validate(&self, habit: CognitiveHabit) -> Result<()> {
         self.raw.cursor.validate()?;
         self.scaffolded.cursor.validate()?;
         match (&self.raw.cursor, &self.scaffolded.cursor) {
             (StanceCursor::TaskDecision, StanceCursor::TaskDecision) => {}
             (StanceCursor::ThinkingEntry { spans: a }, StanceCursor::ThinkingEntry { spans: b }) =>
-                ensure!(a != b && a.last() == b.last(), "SHW arms must use distinct observed histories at the same native thinking opener"),
+                ensure!(self.raw.physical_pack.as_ref().is_some_and(|s|!s.is_empty()) && self.raw.physical_pack == self.scaffolded.physical_pack && a != b && a.last() == b.last(), "SHW arms must use distinct observed histories at the same native thinking opener"),
             _ => bail!("SHW raw and scaffolded arms use different physical cursor kinds"),
         }
         if self.domain == StanceDomain::Math && matches!(self.raw.cursor, StanceCursor::ThinkingEntry { .. }) {

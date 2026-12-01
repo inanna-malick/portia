@@ -108,3 +108,72 @@ impl Checkpoints {
         Ok(())
     }
 }
+
+
+/// Import only genuine cold censored attempts from this exact run when a resumed
+/// harvest has also acquired healthy observations. The unavailable router row
+/// and the final unconsumed scalar token never enter the prediction prefix.
+impl Checkpoints {
+    pub(in crate::nursery_cmd::oracle_capture) fn cold_entry_failures(
+        &self, units:&[ProceduralHarvestWorkUnit], tokenizer:&lark_bpe_proptest::TokenizerHarness,
+    ) -> Result<Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>> {
+        use portia_compiler::lowering::CaptureBankSpan;
+        use portia_core::CartridgeBank;
+        use portia_runtime::EpisodeSpanKind;
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            schema:String, source_sha256:String, source:Box<RawValue>,worker_sha256:String,
+            unit_index:usize,unit_sha256:String,world:serde_json::Value,fold:EvidenceFold,
+            cursor:RejectedThinkingSite, observation:RejectedThinkingObservation,
+        }
+        let dir=self.output.with_added_extension("parts").join("rejected");
+        if !dir.exists(){return Ok(Vec::new());}
+        let mut rows=Vec::new();
+        let mut paths=std::fs::read_dir(dir)?.map(|p|p.map(|p|p.path())).collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        let opening=tokenizer.tokenize_str(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL);
+        for path in paths.into_iter().filter(|p|p.extension().is_some_and(|ext|ext=="json")) {
+            let bytes=std::fs::read(&path)?;
+            ensure!(path.file_stem().and_then(|p|p.to_str()) == Some(format!("{:x}",Sha256::digest(&bytes)).as_str()),
+                "rejected thinking changed after the worker receipt was published");
+            let record:Stored=serde_json::from_slice(&bytes)?;
+            if record.source_sha256 != self.identity {continue;}
+            ensure!(record.schema=="portia.calibration.rejected_thinking.v1"
+                && format!("{:x}",Sha256::digest(record.source.get().as_bytes())) == self.identity
+                && self.worker_slots.values().any(|s|s==&record.worker_sha256)
+                && self.units.get(record.unit_index)==Some(&record.unit_sha256),"unbound rejected thinking worker/source");
+            let unit=units.get(record.unit_index).context("rejected tree outside the current harvest")?;
+            ensure!(serde_json::to_value(&unit.fold)?==record.world && record.fold==unit.fold.fold(),
+                "rejected thought has foreign pack/world/fold");
+            if record.cursor.cold_catalog_root(&unit.tree)?.is_none(){ continue; }
+            let obs=record.observation;
+            if !obs.emission.stop_reason.is_some_and(|r|r.is_censored()) {continue;}
+            let [lo,hi]=obs.emission.span_tokens.context("censored thought lacks measured cursor range")?;
+            ensure!(obs.turn_index==0 && obs.requested_bank==CartridgeBank::ThinkingStance && obs.resolved_bank==CartridgeBank::Base
+                && obs.thinking_token_ids.get(..lo)==Some(&opening) && hi==obs.thinking_token_ids.len()
+                && obs.thinking_token_ids.get(lo..hi)==Some(&obs.emission.token_ids) && hi>lo,
+                "rejected cold prefix does not end at a genuine budget-censored thought");
+            let mut spans:Vec<CaptureBankSpan>=Vec::new();
+            let mut saw_prompt=false;
+            for s in obs.history_spans {
+                match s.kind {
+                    EpisodeSpanKind::EnvironmentSocket{turn_index:0,..}=>(),
+                    EpisodeSpanKind::UserPromptSegment{turn_index:0,..}=>saw_prompt=true,
+                    _=>anyhow::bail!("rejected cold root has inherited assistant or tool history"),
+                }
+                ensure!(s.resolved_bank==CartridgeBank::Base && !s.token_ids.is_empty()
+                    && tokenizer.tok_env().tok_trie().decode(&s.token_ids)==s.text.as_bytes(),
+                    "rejected cold root differs from its observed stock BPE history");
+                if let Some(end)=spans.last_mut().filter(|x|x.requested_bank==s.requested_bank) {
+                    end.token_ids.extend(s.token_ids);
+                } else {
+                    spans.push(CaptureBankSpan{bank:s.resolved_bank,requested_bank:s.requested_bank,token_ids:s.token_ids});
+                }
+            }
+            ensure!(saw_prompt,"rejected cold attempt lacks an actual user task");
+            spans.push(CaptureBankSpan{bank:obs.resolved_bank,requested_bank:obs.requested_bank,token_ids:opening.clone()});
+            rows.push((unit.fold.world_id,spans));
+        }
+        Ok(rows)
+    }
+}

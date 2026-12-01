@@ -160,6 +160,37 @@ pub fn bind_stage_calibration(
             }
         }
         let Some(ob) = declared.get(leaf.label.as_str()) else {
+            if let Organ::DampHeadwind { passed_twin, .. } = leaf.wire.organ() {
+                if let Some(pairs) = evidence.physical_histories.entry_headwinds.get(&leaf.label) {
+                    let h = &evidence.physical_histories;
+                    let ids = h.rows.get(&leaf.label).context("entry headwind lacks source histories")?;
+                    let labels = evidence.stages.get(&leaf.label).context("entry headwind lacks native labels")?;
+                    let mut known = BTreeSet::new();
+                    let mut pair_ids = BTreeSet::new();
+                    for pair in pairs {
+                        let [bad,good]=pair.cursors;
+                        let failed=h.tapes.get(bad).context("entry headwind failed cursor missing")?;
+                        let passed=h.tapes.get(good).context("entry headwind passed cursor missing")?;
+                        use crate::cartridge_compile::gpu_fit::EvidenceRole::{Positive,Negative};
+                        ensure!(failed.role==Positive && passed.role==Negative && failed.world_id == passed.world_id && failed.fold==passed.fold
+                            && failed.pack==passed.pack && failed.spans!=passed.spans && known.insert(&failed.world_id) && !pair.source.is_empty()
+                            && [failed,passed].iter().all(|r| r.intervention.is_none() && r.spans.last().is_some_and(|s|s.requested_bank==portia_core::CartridgeBank::ThinkingStance)),
+                            "invalid matched early-thought headwind source");
+                        pair_ids.extend([bad,good]);
+                    }
+                    ensure!(ids.len()==labels.len() && ids.iter().zip(labels).filter(|(_,l)|l.role!=crate::cartridge_compile::gpu_fit::EvidenceRole::Background)
+                            .map(|(i,_)|i.context("unobserved thought cursor")).collect::<Result<BTreeSet<_>>>()? == pair_ids,
+                        "native headwind pairs differ from the captured fit/guard rows");
+                    if !state.measured_directions.contains_key(&(leaf.label.clone(),layer)) {
+                        let failed=registry.resolve(leaf.wire.trigger(),layer)?.pos_residuals.mean_row();
+                        let passed=registry.resolve((*passed_twin).into(),layer)?.pos_residuals.mean_row();
+                        ensure!(failed.len()==passed.len(),"entry headwind residual widths differ");
+                        let axis:Vec<_>=failed.iter().zip(&passed).map(|(f,p)|f-p).collect();
+                        let unit=crate::numerics::normalize_unit_vec(&axis).context("matched early thought has no failed-minus-passed direction")?;
+                        state.bind_target_direction(&leaf.label,layer,unit)?;
+                    }
+                }
+            }
             if matches!(leaf.wire.organ(), Organ::MarginAssist { .. }) {
                 let rail = evidence.receiver_rails.get(&leaf.label).context("missing rail for the scoped pre-MLP receiver")?;
                 let source_dir=input.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
