@@ -112,6 +112,9 @@ pub enum WsmSubcommand {
     },
     /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
     Harvest {
+        /// Independent InternalDev roots to capture solely for guard evaluation.
+        #[arg(long, default_value_t = 0)]
+        guard_roots: usize,
         /// Consecutive four-degree motor turns (2..=4). Quantitative worlds default to two.
         #[arg(long, value_parser = clap::value_parser!(u8).range(2..=4))]
         motor_turns: Option<u8>,
@@ -477,6 +480,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             Ok(())
         }
         WsmSubcommand::Harvest {
+            guard_roots,
             motor_turns,
             stance_probe,
             model,
@@ -497,6 +501,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             let parsed_world_source = parse_wsm_world_source(&world_source)?;
             let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
             let metadata = run_wsm_harvest(WsmHarvestConfig {
+                guard_roots,
                 motor_turns,
                 stance_probe: stance_probe.as_deref(),
                 model: &model,

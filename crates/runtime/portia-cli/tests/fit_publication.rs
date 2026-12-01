@@ -198,3 +198,16 @@ fn rapid_keeps_only_inhabited_compiled_stages() -> anyhow::Result<()> {
     .success());
     Ok(())
 }
+
+#[test]
+fn missing_semantic_duty_rejects_release_even_with_twelve_worlds_per_fold() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let capture = capture(dir.path(), 12, false)?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture)?)?;
+    doc["lowered_circuit_plan_v2"]["fitting"]["required_stages"] = json!(["verified_outliers"]);
+    std::fs::write(&capture, serde_json::to_vec(&doc)?)?;
+    let result = compile(&capture, &dir.path().join("request.json"), "release-sealed", &["--emit-fit-request"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("required release stage"), "{}", String::from_utf8_lossy(&result.stderr));
+    Ok(())
+}

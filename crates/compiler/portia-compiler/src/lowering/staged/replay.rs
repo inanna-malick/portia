@@ -60,15 +60,6 @@ pub struct CaptureHistory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureHistory {
-    pub world_id: String,
-    pub pack: String,
-    pub fold: EvidenceFold,
-    pub role: EvidenceRole,
-    pub spans: Vec<CaptureBankSpan>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputHistories {
     pub input: ReceiverInput,
     /// One physical token/bank history per matrix row, in capture order.

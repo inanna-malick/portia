@@ -85,3 +85,7 @@ The same installed-rail verifier checks entire checkpoint custody and reads the 
 Native category realization returns typed coefficients, diagnostics and control documents in memory. Mixed builds use the global physical group IDs and allocated slots. Verified publication in `cartridge_compile/gpu_fit/publish/native.rs` stages every diagnostic control before exposing the positive manifest.
 
 `lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
+
+Category gate inputs can select obligation-scoped positive/negative sidecar matrices and a checked subset of sibling IDs. Missing halves, duplicate IDs and mismatched layers fail before solving.
+- `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Its Fisher inputs carry per-world row mass and a centered covariance from matched fit-only sibling suffixes when available. Python returns keyed tensors and measurements. Rust owns the executable.
+`export_safetensors/pin_intent.rs` lowers checked lexical events into grouped DeltaNet heads and verifies source/staged checkpoint vocabulary and norm operands. Its stock oracle is `pin_intent_stock_hf_export_latches_independently_until_discharge_or_close`.
