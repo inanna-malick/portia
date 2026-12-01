@@ -1,6 +1,8 @@
 //! Cross-table homonym-qualified `JOIN` column scoping (`JOIN_UNIQ_*`, closed `self_a`/`self_b`
 //! self-FK joins, `UNREAD_JOIN_TBL_IDENT` repeat-read exhaustion joins, and multi-join dispatch).
 
+mod physical;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -52,10 +54,12 @@ pub(super) fn emit_homonym_qualified_join_rules(
     unique_columns: &BTreeSet<&str>,
     separate_join: bool,
     analytical_aliases: bool,
+    scoped_read: bool,
 ) {
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
 
+    let bounded = scoped_read && (2..=super::MAX_SCOPED_QUALIFIER_RELATIONS).contains(&rel_specs.len());
     let allow_unqualified_unique = !unique_columns.is_empty();
 
     let cross_sets = partition_columns_by_homonym(
@@ -129,7 +133,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     let mut self_text_parts = Vec::new();
     let mut self_bool_parts = Vec::new();
     let mut self_any_parts = Vec::new();
-    for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
+    for rspec in rel_specs.iter().filter(|r| !bounded && r.has_self_fk) {
         if let Some(ref nt) = rspec.num_term_name {
             self_num_parts.push(format!("{self_prefix} {nt}"));
         }
@@ -168,7 +172,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     let mut join_typing = match partition {
         SelectExprColumnPartition::AllUntyped => {
             let mut parts = Vec::new();
-            if multi_table_available && qual_rules.has_qual_any {
+            if multi_table_available && !bounded && qual_rules.has_qual_any {
                 parts.push("qual_any_col".to_string());
             }
             parts.extend(self_any_parts);
@@ -178,18 +182,19 @@ pub(super) fn emit_homonym_qualified_join_rules(
             {
                 parts.push("non_num_column_name".to_string());
             }
-            let joined = parts.join(" | ");
+            let joined = (!parts.is_empty()).then(|| parts.join(" | "));
             ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: None,
-                non_num_col_ref_rhs: Some(joined.clone()),
-                text_col_ref_rhs: Some(joined),
+                non_num_col_ref_rhs: joined.clone(),
+                text_col_ref_rhs: joined,
                 bool_col_ref_rhs: None,
             }
         }
         SelectExprColumnPartition::Typed { .. } => {
             let mut num_parts = Vec::new();
-            if multi_table_available && qual_rules.has_qual_num {
+            if multi_table_available && !bounded && qual_rules.has_qual_num {
                 num_parts.push("qual_num_col".to_string());
             }
             num_parts.extend(self_num_parts);
@@ -198,7 +203,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
 
             let mut non_num_parts = Vec::new();
-            if multi_table_available && qual_rules.has_qual_non_num {
+            if multi_table_available && !bounded && qual_rules.has_qual_non_num {
                 non_num_parts.push("qual_non_num_col".to_string());
             }
             non_num_parts.extend(self_non_num_parts);
@@ -207,7 +212,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
 
             let mut text_parts = Vec::new();
-            if multi_table_available && qual_rules.has_qual_text {
+            if multi_table_available && !bounded && qual_rules.has_qual_text {
                 text_parts.push("qual_text_col".to_string());
             }
             text_parts.extend(self_text_parts);
@@ -216,7 +221,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             }
 
             let mut bool_parts = Vec::new();
-            if multi_table_available && qual_rules.has_qual_bool {
+            if multi_table_available && !bounded && qual_rules.has_qual_bool {
                 bool_parts.push("qual_bool_col".to_string());
             }
             bool_parts.extend(self_bool_parts);
@@ -224,10 +229,11 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 bool_parts.push(u_b.to_string());
             }
 
-            if num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
+            if !bounded && num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
                 let any_rhs = format!("{self_prefix} any_name");
                 ScopedColumnTyping {
                     dialect,
+                    physical_scope: None,
                     num_col_ref_rhs: None,
                     non_num_col_ref_rhs: Some(any_rhs.clone()),
                     text_col_ref_rhs: Some(any_rhs),
@@ -236,6 +242,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             } else {
                 ScopedColumnTyping {
                     dialect,
+                    physical_scope: None,
                     num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
                     non_num_col_ref_rhs: (!non_num_parts.is_empty())
                         .then(|| non_num_parts.join(" | ")),
@@ -247,7 +254,26 @@ pub(super) fn emit_homonym_qualified_join_rules(
     };
 
     let open_aliases = analytical_aliases && !unique_columns.is_empty();
-    if open_aliases {
+    if bounded && open_aliases {
+        // Arbitrary alias spellings go to the existing binder. The physical
+        // table names have a separate native path tied to the FROM frame.
+        let typed = !matches!(partition, SelectExprColumnPartition::AllUntyped);
+        for (rule, exists, column) in [
+            (&mut join_typing.num_col_ref_rhs, qual_rules.has_qual_num, "num_column_name"),
+            (&mut join_typing.non_num_col_ref_rhs, qual_rules.has_qual_non_num || !typed, "non_num_column_name"),
+            (&mut join_typing.text_col_ref_rhs, qual_rules.has_qual_text || !typed, "text_column_name"),
+            (&mut join_typing.bool_col_ref_rhs, qual_rules.has_qual_bool, "bool_column_name"),
+        ] {
+            if exists {
+                let column = if typed { column } else { "column_name" };
+                let alternative = format!("qualifier_dot {column}");
+                *rule = Some(match rule.take() {
+                    Some(previous) => format!("{previous} | {alternative}"),
+                    None => alternative,
+                });
+            }
+        }
+    } else if open_aliases {
         // Physical table names already have table-specific column rules. An
         // arbitrary correlation name is resolved by the final scope binder.
         out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT \".\"\n");
@@ -400,13 +426,16 @@ pub(super) fn emit_homonym_qualified_join_rules(
     }
 
     let mut wildcard_qual = match (multi_table_available, any_self_fk) {
-        (true, true) => format!("( table_name | {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
-        (true, false) => "table_name \".\" \"*\"".to_string(),
-        (false, true) => format!("( {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
-        (false, false) => "table_name \".\" \"*\"".to_string(),
+        (true, true) if !bounded => format!("( table_name | {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
+        (true, false) if !bounded => "table_name \".\" \"*\"".to_string(),
+        (_, true) if !bounded => format!("( {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
+        (true, _) => "\"*\"".to_owned(),
+        (false, _) => "table_name \".\" \"*\"".to_string(),
     };
 
-    if open_aliases {
+    if bounded && open_aliases {
+        wildcard_qual.push_str(r#" | qualifier_dot "*""#);
+    } else if open_aliases {
         wildcard_qual.push_str(r#" | jn_alias_prefix "*""#);
     }
     let jn_constraint_rhs = match all_schemas_using {
@@ -434,7 +463,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     emit_from_tails_ord_and_core(
         out,
         "jn_",
-        "join_multi_clause",
+        Some("join_multi_clause"),
         "jn_sc_expr",
         "jn_sc_proj_expr",
         "jn_having_expr",
@@ -446,6 +475,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
     );
     if !separate_join {
         return;
+    }
+    if bounded {
+        let sources = physical::Sources::build(rel_specs, discovered_pairs, all_schemas_using, dialect);
+        sources.emit_reads(out, terminal_defs, dedup_schemas, rel_specs, dialect, analytical_aliases);
     }
     let using_groups = emit_shared_using_pair_rules(
         out,
@@ -475,8 +508,16 @@ pub(super) fn emit_homonym_qualified_join_rules(
             let suffix = if ending == "ord" { " anal_compound_suffix?" } else { "" };
             format!("( {physical} | aj_from_{kind}{suffix} )")
         };
+        let existing = if bounded {
+            let plain = if ending == "ord" { "pn_ordered" } else { "pn_core" };
+            let other = format!("{name}_unqualified");
+            let _ = writeln!(out, "{name}: {plain} | {other}");
+            other
+        } else {
+            name.to_owned()
+        };
         emit_integrated_join_mealy_select(
-            out, name, prefix, tag,
+            out, &existing, prefix, tag,
             &source("sc"), &source("agg"), &source("grp"),
             &using_groups.head_prefixes, &using_groups.from_prefixes,
         );

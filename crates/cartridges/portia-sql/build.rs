@@ -9,6 +9,8 @@ const SCHEMA_STUBS: &str = r#"
 select_stmt: K_SELECT result_column K_FROM table_name
 table_name: "t"
 column_name: "c"
+qualifier_dot: any_name "."
+catalog_wildcard: "*" | table_name "." "*"
 IDENTIFIER: "name"
 QUOTED_IDENT: "\"name\""
 CAST_TYPE: "INTEGER" | "BOOLEAN"

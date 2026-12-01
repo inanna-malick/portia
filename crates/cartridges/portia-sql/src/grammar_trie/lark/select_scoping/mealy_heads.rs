@@ -77,6 +77,7 @@ fn emit_capped_projection(
     let _ = writeln!(out, "{prefix}mm_{cap}\t: {from_grp_nt}");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_subquery(
     out: &mut String,
     prefix: &str,
@@ -85,6 +86,7 @@ pub(super) fn emit_subquery(
     [predicate, group, having, agg_having]: [&str; 4],
     ordering: [&str; 3],
     allow_correlation: bool,
+    scoped_physical: bool,
 ) {
     let sub = format!("{prefix}subq_");
     let from = ["sc", "agg", "grp"].map(|kind| format!("{sub}from_{kind}"));
@@ -102,8 +104,9 @@ pub(super) fn emit_subquery(
         ("", "")
     };
     let aggregate = projections[1];
-    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}");
-    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}");
+    let (physical_scalar, physical_exists) = if scoped_physical { (" | nested_scalar_0", " | nested_exists_0") } else { ("", "") };
+    let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}{physical_exists}");
+    let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}{physical_scalar}");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
     for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
         let _ = writeln!(
@@ -166,7 +169,7 @@ pub(super) fn emit_wildcard_gated_mealy_select(
 pub(super) fn emit_from_tails_ord_and_core(
     out: &mut String,
     p: &str,
-    from_target_rhs: &str,
+    from_target_rhs: Option<&str>,
     where_expr_nt: &str,
     grp_term_nt: &str,
     having_nt: &str,
@@ -176,6 +179,7 @@ pub(super) fn emit_from_tails_ord_and_core(
     any_ord_nt: &str,
     emit_wild_req_where: bool,
 ) {
+    let source = from_target_rhs.map(|target| format!("K_FROM {target} ")).unwrap_or_default();
     emit_bounded_comma_tail(out, &format!("{p}gt"), grp_term_nt, 5);
     emit_bounded_comma_tail(out, &format!("{p}osc"), sc_ord_nt, 4);
     emit_bounded_comma_tail(out, &format!("{p}oag"), agg_ord_nt, 4);
@@ -189,15 +193,15 @@ pub(super) fn emit_from_tails_ord_and_core(
             "{p}end_agg\t: ( K_ORDER K_BY {oag} {p}oag_1 )? limit_tail? | compound_tail\n",
             "{p}order_or_limit\t: ( K_ORDER K_BY {oan} {p}oan_1 )? limit_tail?\n",
             "{p}end_any\t: {p}order_or_limit | compound_tail\n",
-            "{p}f_sc_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | {p}end_sc )\n",
-            "{p}f_agg_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | ( K_HAVING {ahav} )? {p}end_agg )\n",
-            "{p}f_grp_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause {p}end_any\n",
-            "{p}f_sc_core\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause?\n",
-            "{p}f_agg_core\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause | ( K_HAVING {ahav} )? )\n",
-            "{p}f_grp_core\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause"
+            "{p}f_sc_ord\t: {source}( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | {p}end_sc )\n",
+            "{p}f_agg_ord\t: {source}( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | ( K_HAVING {ahav} )? {p}end_agg )\n",
+            "{p}f_grp_ord\t: {source}( K_WHERE {whr} )? {p}grp_clause {p}end_any\n",
+            "{p}f_sc_core\t: {source}( K_WHERE {whr} )? {p}grp_clause?\n",
+            "{p}f_agg_core\t: {source}( K_WHERE {whr} )? ( {p}grp_clause | ( K_HAVING {ahav} )? )\n",
+            "{p}f_grp_core\t: {source}( K_WHERE {whr} )? {p}grp_clause"
         ),
         p = p,
-        tgt = from_target_rhs,
+        source = source,
         whr = where_expr_nt,
         grp = grp_term_nt,
         hav = having_nt,
@@ -210,11 +214,11 @@ pub(super) fn emit_from_tails_ord_and_core(
         let _ = writeln!(
             out,
             concat!(
-                "{p}f_wsc_ord\t: K_FROM {tgt} ( K_WHERE {whr} ( {p}grp_clause {p}end_any | {p}end_sc ) | {p}grp_clause {p}end_any )\n",
-                "{p}f_wsc_core\t: K_FROM {tgt} ( K_WHERE {whr} {p}grp_clause? | {p}grp_clause )"
+                "{p}f_wsc_ord\t: {source}( K_WHERE {whr} ( {p}grp_clause {p}end_any | {p}end_sc ) | {p}grp_clause {p}end_any )\n",
+                "{p}f_wsc_core\t: {source}( K_WHERE {whr} {p}grp_clause? | {p}grp_clause )"
             ),
             p = p,
-            tgt = from_target_rhs,
+            source = source,
             whr = where_expr_nt,
         );
     }
@@ -230,7 +234,7 @@ pub(super) fn emit_fallback_select_rules(out: &mut String) {
     emit_from_tails_ord_and_core(
         out,
         "fb_",
-        "join_clause",
+        Some("join_clause"),
         "sc_expr",
         "sc_proj_expr",
         "having_expr",

@@ -46,6 +46,7 @@ impl CompiledReadRelationSpec {
             let rhs = format!("{qual_prefix} any_name");
             return ScopedColumnTyping {
                 dialect,
+                physical_scope: None,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(rhs.clone()),
                 text_col_ref_rhs: Some(rhs),
@@ -54,6 +55,7 @@ impl CompiledReadRelationSpec {
         }
         ScopedColumnTyping {
             dialect,
+            physical_scope: None,
             num_col_ref_rhs: self
                 .num_term_name
                 .as_ref()

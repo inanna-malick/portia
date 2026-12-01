@@ -468,8 +468,8 @@ pub(super) fn declare_subcones(
         let name = mode.obligation();
         let direction = group.readout(mode, d)?;
         let angle = ChordalAngleRad::try_new(MOTOR_ANGLE)?;
-        let group_id = std::num::NonZeroU64::new(1 + leaves.len() as u64).unwrap();
-        let locus = Locus::deterministic_wire(group_id);
+        let group_id = portia_arch::ir_id::ConsecutiveGroupId::new_local();
+        let locus = Locus::new();
         let count = hosts.sequence.map_or(1, |(_, n)| n);
         let mut turns = Vec::with_capacity(usize::from(count));
         for offset in 0..count {
