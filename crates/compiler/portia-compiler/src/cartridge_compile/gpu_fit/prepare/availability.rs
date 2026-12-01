@@ -70,6 +70,9 @@ impl FitEvidence {
                     } else {
                         local
                     };
+                    if matches!(wire.wire.organ(), crate::ir::Organ::PhaseCarrier{..}) && !self.phase_carriers.contains_key(name) {
+                        unavailable.entry(id).or_insert(FitOmission::MissingMeasurements);
+                    }
                     let labels = self.stages.get(name).map(Vec::as_slice).unwrap_or_default();
                     let tapes = self.physical_histories.rows.get(name);
                     if let Some(tapes) = tapes {

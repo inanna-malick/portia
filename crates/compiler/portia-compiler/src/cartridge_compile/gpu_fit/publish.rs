@@ -162,6 +162,11 @@ impl PreparedFit {
                 protected.push(self.stage_directory.join(&arm.sidecar.sidecar_rel_path));
             }
         }
+        for carrier in self.phase_carriers.values() {
+            let preview=self.source_directory.join(&carrier.measurement.preview_checkpoint);
+            ensure!(!target.starts_with(preview.canonicalize()?), "output overwrites the physical phase preview");
+            protected.push(self.source_directory.join(&carrier.measurement.rail.capture_file));
+        }
         for path in protected {
             ensure!(
                 target != path.canonicalize()?,
@@ -223,8 +228,10 @@ pub fn realize_fitted_coefficients(
     manifest.base_intermediate_size=prepared.base_intermediate_size;
     manifest.widened_slots=prepared.widened_slots;
     manifest.placement_profile=prepared.placement_profile.clone();
+    super::operations::phase::install(prepared,installed,&mut manifest)?;
     let Some((request_file,response_file))=files else {
-        ensure!(request.stages.is_empty() && native.is_some(),"missing numerical fit artifacts");
+        ensure!(request.stages.is_empty() && (native.is_some() || !prepared.phase_carriers.is_empty()),"missing numerical fit artifacts");
+        manifest.seal_physical_executable()?;
         return Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None,source_files:Vec::new()});
     };
     ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
@@ -497,6 +504,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
             "dynamic fitted leaves require an exhaustive authenticated bank policy"
         ),
     }
+    super::operations::phase::check_release(&prepared.allocation,&prepared.phase_carriers,&manifest)?;
     manifest.verify_compiled_circuit_integrity()?;
     super::operations::semantic::publish_sidecars(&manifest, &prepared.source_directory,output)?;
     if let Some(native)=native {native.publish_verified(output,&manifest)?;} else {write_json(output,&manifest)?;}

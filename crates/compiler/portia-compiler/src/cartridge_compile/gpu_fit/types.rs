@@ -333,6 +333,7 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) phase_carriers: BTreeMap<String,super::operations::phase::Carrier>,
     pub(super) native_source:Option<NativeFitSource>,
     pub(super) native_origin:Option<Box<crate::wire::fitting::NativeOrigin>>,
     pub request: FitRequest,
@@ -358,5 +359,6 @@ pub struct PreparedFit {
     pub placement_profile: Option<PlacementProfileReceipt>,
     pub allocated: BTreeMap<String, (MountTarget, usize, usize)>,
     pub routing: Option<portia_arch::wire::deployment::BankRoutingPlan>,
+    pub(super) wire_stage_keys: Vec<String>,
     pub capture: crate::cartridge_compile::TensorPipeCaptureResponse,
 }

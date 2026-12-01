@@ -1,5 +1,6 @@
 //! Numerical operations with outputs consumed by several *existing* circuit receivers.
 pub(super) mod semantic;
+pub(super) mod phase;
 pub(super) mod guard;
 pub(super) mod relational;
 pub(super) mod transport;
