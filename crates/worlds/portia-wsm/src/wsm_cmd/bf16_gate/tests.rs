@@ -242,6 +242,26 @@ fn write_uniform_2d_tied_qwen3_checkpoint(dir: &Path, norm_val: f64) {
 }
 
 #[test]
+fn background_role_probes_follow_the_checkpoint_across_vocabularies() {
+    for (width, start) in [
+        (248_320, Some(248_045)),
+        (200_064, Some(200_019)),
+        (131_072, None),
+    ] {
+        let dynamic = default_live_bf16_background_prefixes(16, width, start);
+        let physical = static_silent_background_prefixes(width, start);
+        if let Some(id) = start {
+            assert_eq!((dynamic[0][0], dynamic[1][4], physical[0][0]), (id, id, id));
+        }
+        assert!(!dynamic
+            .iter()
+            .chain(&physical)
+            .flatten()
+            .any(|&id| id == 151_644));
+    }
+}
+
+#[test]
 fn bf16_physical_gate_passes_silent_antipodal_diode_and_flags_leaky_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let stock = tmp.path().join("stock");
@@ -548,7 +568,7 @@ for line in sys.stdin:
             .is_err()
     );
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+    let prefixes = default_live_bf16_background_prefixes(16, 151_936, Some(151_644));
     assert_eq!(prefixes.len(), 16);
 
     let ok_rep =
@@ -677,7 +697,7 @@ for line in sys.stdin:
     let cart_path = tmp.path().join("cart.json");
     fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
 
-    let prefixes = default_live_bf16_background_prefixes(16, 64);
+    let prefixes = default_live_bf16_background_prefixes(16, 64, None);
     let thresholds = Bf16SilenceGateThresholds::default();
     let spawn = |mode: &str| {
         StdioQwenWorkerClient::spawn_shell(&format!(
@@ -937,7 +957,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let prefixes = default_live_bf16_background_prefixes(16, 64);
+    let prefixes = default_live_bf16_background_prefixes(16, 64, None);
     let thresholds = Bf16SilenceGateThresholds::default();
 
     let mut w_exact = StdioQwenWorkerClient::spawn_shell(&format!(

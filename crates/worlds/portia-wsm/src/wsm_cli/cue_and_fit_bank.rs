@@ -608,6 +608,12 @@ for line in sys.stdin:
         .unwrap();
         let mut exec = LiveQwenEpochExecutor::from_worker(
             "Qwen/Qwen3-0.6B",
+            portia_worlds_extra::category::ChatMlStopTokens {
+                endoftext: vec![151_643],
+                im_start: vec![151_644],
+                im_end: vec![151_645],
+                ..Default::default()
+            },
             "Qwen/Qwen3-0.6B".into(),
             CategoryPartition::InternalDev,
             None,

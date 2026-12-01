@@ -47,6 +47,7 @@ for line in sys.stdin:
             "provenance": {
                 "requested_model": "Qwen/Qwen3-0.6B-Base",
                 "resolved_model_family": "Qwen/Qwen3-0.6B-Base",
+                "resolved_model_path": str(pathlib.Path(__file__).parent / "stock"),
                 "cartridge_mounted": False,
                 "actual_model_loaded": True,
                 "device": "cpu",
@@ -72,6 +73,7 @@ for line in sys.stdin:
     elif op == "inspect_bf16_forward":
         inspect_call_count += 1
         tids = req.get("token_ids", [1, 2, 3, 4])
+        assert all(0 <= token < 32 for token in tids), tids
         lids = req.get("inspect_layers", [0])
         rec = req.get("record_sidecar_out")
 
@@ -135,6 +137,7 @@ for line in sys.stdin:
 fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars() {
     let tmp = tempfile::tempdir().expect("create bf16-gate tempdir");
     let mock_py = tmp.path().join("mock_bf16_worker.py");
+    write_harvest_qwen3_metadata(&tmp.path().join("stock"), true);
     write_mock_bf16_gate_worker_py(&mock_py);
 
     let silent_cart = WireCartridgeManifestJson {
@@ -161,7 +164,7 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
     )
     .expect("write silent_cart.json");
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+    let prefixes = default_live_bf16_background_prefixes(16, HARVEST_VOCAB as u32, None);
     let thresholds = Bf16SilenceGateThresholds::default();
     let spawn_mode = |mode: &str| -> StdioQwenWorkerClient {
         StdioQwenWorkerClient::spawn_shell(&format!(

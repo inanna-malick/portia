@@ -152,7 +152,7 @@ fn encode_bf16_f32_slice(values: &[f32]) -> Vec<u8> {
 
 /// Write a tiny synthetic `Qwen3` snapshot directory with configurable `config.json` and `model.norm.weight`
 /// presence so missing-config and missing-norm fail-closed paths can be isolated independently.
-fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
+fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
     fs::create_dir_all(dir).expect("create harvest synthetic checkpoint dir");
 
     if include_config {
@@ -246,6 +246,10 @@ fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool
     )
     .expect("write tokenizer_config.json");
 
+}
+
+fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
+    write_harvest_qwen3_metadata(dir, include_config);
     let embed: Vec<f64> = (0..HARVEST_VOCAB * HARVEST_D)
         .map(|i| (((i * 11 + 3) % 23) as f64 - 11.0) * 0.0625)
         .collect();
@@ -521,9 +525,13 @@ for line in sys.stdin:
         }
         if HELLO_DTYPE:
             cfg_p = pathlib.Path(CKPT_DIR) / "config.json"
-            tok_p = pathlib.Path(CKPT_DIR) / "tokenizer.json"
             cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else ("1" * 64)
-            tok_sha = hashlib.sha256(tok_p.read_bytes()).hexdigest() if tok_p.is_file() else ("2" * 64)
+            tok_digest = hashlib.sha256()
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                tok_p = pathlib.Path(CKPT_DIR) / name
+                if tok_p.is_file():
+                    tok_digest.update(name.encode() + bytes([0]) + tok_p.read_bytes() + bytes([0]))
+            tok_sha = tok_digest.hexdigest()
             prov["measured_hello"] = {
                 "canonical_model_family": "Qwen/Qwen3-0.6B-Base",
                 "config_sha256": cfg_sha,
@@ -569,6 +577,7 @@ for line in sys.stdin:
     elif op == "generate_deflated_siblings":
         gen_call_idx += 1
         qt = req["qwen_turn"]
+        assert qt["stop_token_ids"] == [2], qt["stop_token_ids"]
         k = int(req["k_siblings"])
         lid = int(req["intervention_site"]["layer"])
         ptoks = qt.get("prompt_token_ids", [])
@@ -586,8 +595,8 @@ for line in sys.stdin:
                 "is_unperturbed_reference": False,
                 "emitted_token_ids": emitted,
                 "text": txt,
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": "other_stop_token",
+                "raw_stop_token_id": 2,
                 "stem_token_count": len(emitted),
             })
 

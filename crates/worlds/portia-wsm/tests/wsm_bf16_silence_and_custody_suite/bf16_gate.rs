@@ -41,6 +41,7 @@ for line in sys.stdin:
             "provenance": {
                 "requested_model": "Qwen/Qwen3-0.6B-Base",
                 "resolved_model_family": "Qwen/Qwen3-0.6B-Base",
+                "resolved_model_path": str(pathlib.Path(__file__).parent / "stock"),
                 "cartridge_mounted": False,
                 "actual_model_loaded": True,
                 "device": "cuda:0",
@@ -65,6 +66,7 @@ for line in sys.stdin:
         }
     elif op == "inspect_bf16_forward":
         tids = req.get("token_ids", [1, 2, 3, 4])
+        assert all(0 <= token < 32 for token in tids), tids
         lids = req.get("inspect_layers", [0])
         rec = req.get("record_sidecar_out")
         res = req.get("restore_sidecar_path")
@@ -118,6 +120,7 @@ for line in sys.stdin:
 fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     let tmp = tempfile::tempdir().expect("create bf16-gate tempdir");
     let mock_py = tmp.path().join("mock_bf16_worker.py");
+    write_synthetic_qwen3_checkpoint_metadata(&tmp.path().join("stock"));
     write_mock_bf16_gate_worker_py(&mock_py);
 
     let silent_cart = WireCartridgeManifestJson {
@@ -144,7 +147,7 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     )
     .expect("write silent_cart.json");
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+    let prefixes = default_live_bf16_background_prefixes(16, SYNTH_VOCAB as u32, None);
     let thresholds = Bf16SilenceGateThresholds::default();
 
     let spawn_mode = |mode: &str| -> StdioQwenWorkerClient {
@@ -215,6 +218,10 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     assert!(
         !cli_emu_reject.status.success(),
         "CLI wsm bf16-gate must exit non-zero on emulated bf16 without --allow-fp16-dev"
+    );
+    assert!(
+        cli_emu_reject_json.is_file(), "missing BF16 report: {}",
+        String::from_utf8_lossy(&cli_emu_reject.stderr)
     );
     let cli_emu_rej_val: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(&cli_emu_reject_json).expect("read cli_emu_reject.json"),

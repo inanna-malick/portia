@@ -1,7 +1,9 @@
 use super::*;
-use portia_core::{ComputeDtype, QueryLayout, RmsNormWeightConvention};
+use crate::wsm_cli::RoleBoundaryRequirement;
+use portia_core::{ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention};
 use portia_runtime::MountedCartridgeState;
 use std::collections::BTreeSet;
+use std::fs;
 
 fn synth_hello(
     canonical_model_family: &str,
@@ -32,106 +34,321 @@ fn synth_hello(
 
 #[test]
 fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    // 1. `Falcon3-3B-Base` (`vocab_size = 131_072`, `eos = [11]`): NEVER includes OOB `151643`/`151645`!
-    let falcon_dir = tmp.path().join("Falcon3-3B-Base");
-    fs::create_dir_all(&falcon_dir).unwrap();
-    let falcon_hello = synth_hello("tiiuae/Falcon3-3B-Base", 131_072, vec![11]);
-    let falcon_stops = resolve_row_a2_stop_token_ids(
-        Some(&falcon_hello),
-        Some("tiiuae/Falcon3-3B-Base"),
-        &falcon_dir,
-        None,
-        false,
+    use crate::wsm_cli::checkpoint_stop_tokens;
+    use portia_worlds_extra::category::{GenerationTokenBudget, ObservedStopReason};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let write =
+        |name: &str, data: serde_json::Value| fs::write(path.join(name), data.to_string()).unwrap();
+    let decode = |name, width, eos, raw: Option<&[u8]>| {
+        checkpoint_stop_tokens(
+            Some(path),
+            raw,
+            Some(&synth_hello(name, width, eos)),
+            RoleBoundaryRequirement::GradeDecoded,
+        )
+        .unwrap()
+    };
+    let budget = GenerationTokenBudget(12);
+    for (family, width, base) in [
+        ("Qwen3-0.6B-Base", 151_936, 151_643u32),
+        ("Qwen3.5-0.8B-Base", 248_320, 248_044),
+    ] {
+        let special = |piece, id| json!({"id":id,"content":piece,"special":true});
+        write(
+            "tokenizer.json",
+            json!({"added_tokens":[special("<|endoftext|>",base),
+            special("<|im_start|>",base+1),special("<|im_end|>",base+2),
+            {"id":base+15,"content":"</tool_call>","special":false}]}),
+        );
+        let stops = decode(family, width, vec![base], None);
+        assert_eq!(stops.stop_ids(true), vec![base, base + 2, base + 1]);
+        assert_eq!(stops.stop_ids(false), vec![base, base + 2]);
+        assert_eq!(stops.tool_call_close, Some(base + 15));
+        for (id, leak) in [(151_644, base == 151_643), (base + 1, true)] {
+            let obs = stops.observe(
+                "normal text".into(),
+                vec![id, base + 2],
+                QwenStopReason::OtherStopToken,
+                Some(base + 2),
+                budget,
+            );
+            assert_eq!(obs.emitted_role_turn_leak(), leak);
+            if !leak {
+                assert_eq!(
+                    obs.stop_reason,
+                    ObservedStopReason::MessageEndToken {
+                        token_id: (base + 2).into()
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            stops.worker_stop(QwenStopReason::OtherStopToken, Some(base.into()), budget),
+            ObservedStopReason::EndOfTextToken {
+                token_id: base.into()
+            }
+        );
+    }
+    // The effective worker backend wins over stale adjacent decoder IDs.
+    write(
+        "tokenizer_config.json",
+        json!({"added_tokens_decoder":{"151644":{"content":"<|im_start|>","special":true}}}),
     );
-    assert_eq!(falcon_stops, vec![11]);
-    assert!(falcon_stops.iter().all(|&t| (t as usize) < 131_072));
-
-    // Even if a synthetic small-vocab Qwen checkpoint has `vocab_size = 64`, OOB `151643` is excluded.
-    let tiny_qwen_hello = synth_hello("Qwen/Qwen3-0.6B-Base", 64, vec![2]);
-    let tiny_stops = resolve_row_a2_stop_token_ids(
-        Some(&tiny_qwen_hello),
-        Some("Qwen/Qwen3-0.6B-Base"),
-        &falcon_dir,
-        None,
-        true,
+    let bytes =
+        json!({"added_tokens":[{"id":7,"content":"<|im_start|>","special":true}]}).to_string();
+    assert_eq!(
+        decode("opaque", 100, vec![11], Some(bytes.as_bytes())).stop_ids(true),
+        vec![11, 7]
     );
-    assert_eq!(tiny_stops, vec![2]);
 
-    // 2. `Phi-4-mini-instruct` (`vocab_size = 200_064`): `151643..151645 < 200_064` are regular BPE
-    //    tokens in Phi-4 and MUST NOT be added; `eos_token_ids` + `tokenizer.json` `<|end|>` / `<|user|>` ARE resolved!
-    let phi4_dir = tmp.path().join("Phi-4-mini-instruct");
-    fs::create_dir_all(&phi4_dir).unwrap();
+    write(
+        "tokenizer.json",
+        json!({"model":{"vocab":{"<custom_eos>":11}},"added_tokens":[]}),
+    );
+    write(
+        "special_tokens_map.json",
+        json!({"eos_token":"<|endoftext|>","unk_token":"<|endoftext|>"}),
+    );
+    write(
+        "tokenizer_config.json",
+        json!({"added_tokens_decoder":{
+            "199999":{"content":"<|endoftext|>","special":true},
+            "200019":{"content":"<|assistant|>","special":true},"200020":{"content":"<|end|>","special":true},
+            "200021":{"content":"<|user|>","special":true},"200022":{"content":"<|system|>","special":true},"200023":{"content":"<|tool|>","special":true},
+            "200025":{"content":"<|tool_call|>","special":true},"200026":{"content":"<|/tool_call|>","special":true}
+        }}),
+    );
+    let phi = decode("Phi-4-mini", 200_064, vec![200_020, 199_999], None);
+    assert_eq!(phi.stop_ids(false), vec![200_020, 199_999]);
+    assert_eq!(
+        phi.stop_ids(true),
+        vec![200_020, 199_999, 200_021, 200_019, 200_022, 200_023]
+    );
+    assert_eq!(phi.tool_call_open, Some(200_025));
+    assert_eq!(phi.tool_call_close, Some(200_026));
+    assert!(matches!(
+        phi.classify(200_023.into()),
+        ObservedStopReason::NextRoleTurnLeak { .. }
+    ));
+    assert!(matches!(
+        phi.classify(199_999.into()),
+        ObservedStopReason::EndOfTextToken { .. }
+    ));
+
+    write(
+        "tokenizer_config.json",
+        json!({"chat_template":"{{ '<|user|>' + user + '<|assistant|>' }}"}),
+    );
+    write(
+        "special_tokens_map.json",
+        json!({"eos_token":{"content":"<custom_eos>"}}),
+    );
+    let falcon = decode("Falcon3", 131_072, vec![], None);
+    assert_eq!(falcon.stop_ids(true), vec![11]);
+    for (text, leak) in [
+        ("user", false),
+        ("literal <|im_start|>", false),
+        ("answer\n<|user|>\nfollowup", true),
+    ] {
+        let obs = falcon.observe(
+            text.into(),
+            vec![2051, 2115, 5517],
+            QwenStopReason::OtherStopToken,
+            Some(11),
+            budget,
+        );
+        assert_eq!(obs.emitted_role_turn_leak(), leak);
+    }
+
+    // The model name and a wide vocabulary do not attest any role boundary.
+    assert_eq!(
+        decode("Qwen3.5", 248_320, vec![11], None).stop_ids(true),
+        vec![11]
+    );
+}
+
+#[test]
+fn effective_worker_tokenizer_excludes_unmatched_local_eos_and_role_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path();
     fs::write(
-        phi4_dir.join("tokenizer.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "added_tokens": [
-                {"id": 199_999, "content": "<|endoftext|>", "special": true},
-                {"id": 200_019, "content": "<|user|>", "special": true},
-                {"id": 200_020, "content": "<|end|>", "special": true}
-            ]
-        }))
-        .unwrap(),
+        input.join("config.json"),
+        r#"{"vocab_size":100,"eos_token_id":42}"#,
     )
     .unwrap();
-    let phi4_hello = synth_hello("microsoft/Phi-4-mini-instruct", 200_064, vec![199_999]);
-    let phi4_completion_stops = resolve_row_a2_stop_token_ids(
-        Some(&phi4_hello),
-        Some("microsoft/Phi-4-mini-instruct"),
-        &phi4_dir,
-        None,
+    fs::write(
+        input.join("generation_config.json"),
+        r#"{"eos_token_id":42}"#,
+    )
+    .unwrap();
+    fs::write(
+        input.join("tokenizer_config.json"),
+        r#"{"eos_token":"ordinary"}"#,
+    )
+    .unwrap();
+    fs::write(
+        input.join("tokenizer.json"),
+        r#"{"added_tokens":[{"id":23,"content":"<|im_start|>","special":true}]}"#,
+    )
+    .unwrap();
+    let actual = r#"{"model":{"vocab":{"ordinary":42}},"added_tokens":[{"id":7,"content":"<|im_start|>","special":true}]}"#;
+    let mut worker = tokenizer_worker(input, actual);
+    worker.provenance.measured_hello = Some(synth_hello("opaque", 100, vec![11]));
+    worker.provenance.resolved_model_path = Some(input.to_string_lossy().into_owned());
+    let (stops, _) = crate::wsm_cli::worker_tokenizer(
+        &mut worker,
+        "opaque",
         false,
-    );
-    assert_eq!(phi4_completion_stops, vec![199_999, 200_020]);
-    assert!(!phi4_completion_stops.contains(&151_643));
-    assert!(!phi4_completion_stops.contains(&151_645));
+        RoleBoundaryRequirement::GradeDecoded,
+    )
+    .unwrap();
+    assert_eq!(stops.stop_ids(true), vec![11, 7]);
+}
 
-    let phi4_chat_stops = resolve_row_a2_stop_token_ids(
-        Some(&phi4_hello),
-        Some("microsoft/Phi-4-mini-instruct"),
-        &phi4_dir,
-        None,
-        true,
-    );
-    assert_eq!(phi4_chat_stops, vec![199_999, 200_020, 200_019]);
+fn tokenizer_worker(input: &Path, actual: &str) -> StdioQwenWorkerClient {
+    let script = input.join("worker.py");
+    fs::write(&script, format!(r#"import json,sys
+data = b'{actual}'
+for line in sys.stdin:
+    req=json.loads(line)
+    assert req["op"]=="effective_tokenizer_chunk"
+    print(json.dumps(dict(status="effective_tokenizer_chunk",total_bytes=len(data),hex=data.hex())),flush=True)
+"#)).unwrap();
+    let mut worker =
+        StdioQwenWorkerClient::spawn_shell(&format!("exec python3 -u {:?}", script)).unwrap();
+    worker.provenance.effective_tokenizer_sha256 =
+        Some(hex::encode(Sha256::digest(actual.as_bytes())));
+    worker
+}
 
-    // 3. `Qwen3-0.6B-Base` (`vocab_size = 151_936`, `eos = [151643]`): includes both `151643` & `151645`
-    //    (plus `151644` on chat-turn suites).
-    let qwen3_dir = tmp.path().join("Qwen3-0.6B-Base");
-    fs::create_dir_all(&qwen3_dir).unwrap();
-    let qwen3_hello = synth_hello("Qwen/Qwen3-0.6B-Base", 151_936, vec![151_643]);
-    assert_eq!(
-        resolve_row_a2_stop_token_ids(
-            Some(&qwen3_hello),
-            Some("Qwen/Qwen3-0.6B-Base"),
-            &qwen3_dir,
-            None,
-            false,
+#[test]
+fn falcon_role_grades_require_bound_evidence_and_custody_requires_atomic_stops() {
+    use crate::wsm_cli::{worker_tokenizer, RoleBoundaryRequirement::*};
+    use portia_worlds_extra::category::{
+        generate_discourse_twin_pair, synthesize_reference_discourse_observation,
+        CategoryDomainKind, CategoryGrader, CategoryPartition, CategoryWorldSpec,
+        DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, StandardCategoryGrader,
+        TerminationVerdict, ToolCreditPolicy,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path();
+    let actual = r#"{"added_tokens":[{"id":11,"content":"<|endoftext|>","special":true}]}"#;
+    let mut worker = tokenizer_worker(input, actual);
+    let instruct = "tiiuae/Falcon3-3B-Instruct";
+    let base = "tiiuae/Falcon3-3B-Base";
+    let generic = "custom/llama";
+    worker.provenance.measured_hello = Some(synth_hello(generic, 131_072, vec![11]));
+    for use_case in [GradeDecoded, StopOnRoleToken] {
+        let error = worker_tokenizer(&mut worker, instruct, false, use_case).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("role-boundary evidence unavailable"));
+    }
+    let (stops, _) = worker_tokenizer(&mut worker, instruct, false, StopTokensOnly).unwrap();
+    assert_eq!(stops.stop_ids(false), vec![11]);
+
+    fs::write(
+        input.join("config.json"),
+        r#"{"model_type":"llama","eos_token_id":11}"#,
+    )
+    .unwrap();
+    fs::write(input.join("tokenizer.json"), actual).unwrap();
+    fs::write(
+        input.join("tokenizer_config.json"),
+        r#"{"eos_token":"<|endoftext|>"}"#,
+    )
+    .unwrap();
+    let matched_hello = |family| {
+        let mut hello = synth_hello(family, 131_072, vec![11]);
+        (hello.config_sha256, hello.tokenizer_sha256) =
+            portia_arch::model_identity::compute_raw_config_and_tokenizer_digests(input).unwrap();
+        hello
+    };
+    worker.provenance.resolved_model_path = Some(input.to_string_lossy().into_owned());
+    for name in [generic, instruct] {
+        worker.provenance.measured_hello = Some(matched_hello(name));
+        let error = worker_tokenizer(&mut worker, instruct, false, GradeDecoded).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("role-boundary evidence unavailable"));
+    }
+    let pair = generate_discourse_twin_pair(
+        LatentRootId::new(
+            CategoryPartition::CalibrationFit,
+            CategoryDomainKind::Discourse,
+            808,
+            1,
         ),
-        vec![151_643, 151_645]
+        DiscourseTwinRecipe::CompletionBoundarySingleVsMulti,
     );
-    assert_eq!(
-        resolve_row_a2_stop_token_ids(
-            Some(&qwen3_hello),
-            Some("Qwen/Qwen3-0.6B-Base"),
-            &qwen3_dir,
-            None,
-            true,
-        ),
-        vec![151_643, 151_645, 151_644]
-    );
+    let CategoryWorldSpec::Discourse(world) = &pair.left else {
+        unreachable!()
+    };
+    let reference = synthesize_reference_discourse_observation(world);
+    let grade = |tokens: &portia_worlds_extra::category::ChatMlStopTokens, appended: &str| {
+        let obs = tokens.observe(
+            format!("{}{}", reference.response_text, appended),
+            vec![2051, 2115, 5517, 100846],
+            QwenStopReason::OtherStopToken,
+            Some(11),
+            GenerationTokenBudget(96),
+        );
+        StandardCategoryGrader
+            .grade_discourse(world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall)
+            .termination
+    };
+    // The historical Base worker's attested identity and role-free checkpoint
+    // config preserve its sole EOS. Ordinary pieces do not induce a role.
+    worker.provenance.measured_hello = Some(matched_hello(base));
+    let (stops, _) = worker_tokenizer(&mut worker, base, false, StopOnRoleToken).unwrap();
+    assert_eq!(stops.stop_ids(true), vec![11]);
+    assert_eq!(grade(&stops, ""), TerminationVerdict::CleanStop);
 
-    // 4. `Qwen3.5-0.8B` (`vocab_size = 248_320`): resolves `248046`/`248044`/`248045`, NOT `151643..151645`.
-    let qwen35_hello = synth_hello("Qwen/Qwen3.5-0.8B", 248_320, vec![248_046, 248_044]);
-    let qwen35_stops = resolve_row_a2_stop_token_ids(
-        Some(&qwen35_hello),
-        Some("Qwen/Qwen3.5-0.8B"),
-        &qwen3_dir,
+    let template = "{{ '<|system|>' }} {{ '<|user|>' }} {{ '<|assistant|>' }}";
+    fs::write(
+        input.join("tokenizer_config.json"),
+        serde_json::json!({"chat_template": template}).to_string(),
+    )
+    .unwrap();
+    worker.provenance.measured_hello = Some(matched_hello(generic));
+    let (stops, _) = worker_tokenizer(&mut worker, instruct, false, GradeDecoded).unwrap();
+    assert_eq!(stops.stop_ids(true), vec![11]);
+    for fragment in ["<", "|", "assistant", "|>"] {
+        assert_eq!(grade(&stops, fragment), TerminationVerdict::CleanStop);
+    }
+    for marker in ["<|system|>", "<|user|>", "<|assistant|>"] {
+        assert_eq!(
+            grade(&stops, marker),
+            TerminationVerdict::NextTurnRoleHallucination
+        );
+    }
+    let error = worker_tokenizer(&mut worker, instruct, false, StopOnRoleToken).unwrap_err();
+    assert!(error.to_string().contains("atomic early stop unsupported"));
+}
+
+#[test]
+fn decoder_cannot_reassign_an_ordinary_bpe_id_to_a_role() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"model":{"vocab":{"ordinary":7}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"added_tokens_decoder":{"7":{"content":"<|im_start|>","special":true}}}"#,
+    )
+    .unwrap();
+    let error = crate::wsm_cli::checkpoint_stop_tokens(
+        Some(dir.path()),
         None,
-        true,
-    );
-    assert_eq!(qwen35_stops, vec![248_046, 248_044, 248_045]);
+        None,
+        RoleBoundaryRequirement::GradeDecoded,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("conflicts with base vocabulary"));
 }
 
 #[test]

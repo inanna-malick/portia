@@ -19,6 +19,7 @@ impl HarvestCapture<'_> {
             equation_trigger_cursor,
             local_bpe,
             sidecar_dir,
+            stop_tokens,
         } = *self;
         let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
         let grader = StandardCategoryGrader;
@@ -168,11 +169,7 @@ impl HarvestCapture<'_> {
                     top_p: 0.95,
                     min_p: 0.0,
                     seed: seed.wrapping_add(root_idx as u64),
-                    stop_token_ids: vec![
-                        QWEN3_IM_END_TOKEN_ID,
-                        QWEN3_ENDOFTEXT_TOKEN_ID,
-                        QWEN3_IM_START_TOKEN_ID,
-                    ],
+                    stop_token_ids: stop_tokens.stop_ids(true),
                     bank: CartridgeBank::Base,
                     kv_slot: None,
                     capture_layers: vec![inspect_layer],
@@ -252,16 +249,13 @@ impl HarvestCapture<'_> {
             for lane in &reply.qwen_siblings {
                 let cot_body = lane.text.split("####").next().unwrap_or(&lane.text);
                 lane_has_eq.push(cot_body.contains('='));
-                let obs = ModelObservation {
-                    response_text: lane.text.clone(),
-                    emitted_token_ids: lane.emitted_token_ids.clone(),
-                    stop_reason: ObservedStopReason::from_qwen_worker_stop(
-                        lane.stop_reason,
-                        lane.raw_stop_token_id.map(portia_core::TokenId::new),
-                        GenerationTokenBudget(max_new_tokens),
-                    ),
-                    observed_tool_calls: 0,
-                };
+                let obs = stop_tokens.observe(
+                    lane.text.clone(),
+                    lane.emitted_token_ids.clone(),
+                    lane.stop_reason,
+                    lane.raw_stop_token_id,
+                    GenerationTokenBudget(max_new_tokens),
+                );
                 let v =
                     grader.grade_world(&world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
                 if lane.stop_reason.is_censored()

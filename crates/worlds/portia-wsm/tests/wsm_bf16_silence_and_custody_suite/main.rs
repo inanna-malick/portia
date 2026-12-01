@@ -96,9 +96,7 @@ fn encode_bf16_f64_slice(values: &[f64]) -> Vec<u8> {
     out
 }
 
-/// Write a standalone synthetic `Qwen3` checkpoint directory with configurable `model.norm.weight`
-/// (`NON_UNIT_NORM_WEIGHTS` when `non_unit_norm == true`, `1.0` when `false`).
-fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
+fn write_synthetic_qwen3_checkpoint_metadata(dir: &Path) {
     fs::create_dir_all(dir).expect("create synthetic checkpoint dir");
 
     let cfg = serde_json::json!({
@@ -192,6 +190,12 @@ fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
     )
     .expect("write tokenizer_config.json");
 
+}
+
+/// Write a standalone synthetic `Qwen3` checkpoint directory with configurable `model.norm.weight`
+/// (`NON_UNIT_NORM_WEIGHTS` when `non_unit_norm == true`, `1.0` when `false`).
+fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
+    write_synthetic_qwen3_checkpoint_metadata(dir);
     let norm_vals: Vec<f64> = if non_unit_norm {
         NON_UNIT_NORM_WEIGHTS.to_vec()
     } else {
@@ -552,6 +556,7 @@ for line in sys.stdin:
     elif op == "generate_deflated_siblings":
         gen_call_idx += 1
         qt = req["qwen_turn"]
+        assert qt["stop_token_ids"] == [2], qt["stop_token_ids"]
         k = int(req["k_siblings"])
         lid = int(req["intervention_site"]["layer"])
         ptoks = qt.get("prompt_token_ids", [])
@@ -578,8 +583,8 @@ for line in sys.stdin:
                 "is_unperturbed_reference": False,
                 "emitted_token_ids": emitted,
                 "text": txt,
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": "other_stop_token",
+                "raw_stop_token_id": 2,
                 "stem_token_count": len(emitted),
             })
 
@@ -628,8 +633,8 @@ for line in sys.stdin:
                         "lane_index": 0,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_a,
-                        "stop_reason": "im_end_151645",
-                        "raw_stop_token_id": 151645,
+                        "stop_reason": "other_stop_token",
+                        "raw_stop_token_id": 2,
                         "mean_feature_by_layer": {str(lid): post_pos_sentinel},
                         "sidecar_row_range": [row_a_post_idx, row_a_post_idx + 1],
                     },
@@ -637,8 +642,8 @@ for line in sys.stdin:
                         "lane_index": b_i,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_b,
-                        "stop_reason": "im_end_151645",
-                        "raw_stop_token_id": 151645,
+                        "stop_reason": "other_stop_token",
+                        "raw_stop_token_id": 2,
                         "mean_feature_by_layer": {str(lid): post_neg_sentinel},
                         "sidecar_row_range": [row_b_post_idx, row_b_post_idx + 1],
                     },
