@@ -560,6 +560,16 @@ for line in sys.stdin:
         assert_eq!(prepared.packs.len(), 1);
         assert_eq!(prepared.packs["relevant_distractor"].fit.len(), 1);
         assert_eq!(prepared.packs["relevant_distractor"].guard.len(), 1);
+        let mut erased = evidence.clone();
+        erased.physical_histories.rows.remove("stochastic_rescue");
+        let lost = portia_compiler::cartridge_compile::gpu_fit::FitSource {
+            evidence: &erased, scoped_gates: capture.validate_scoped_siblings(&capture_path).unwrap(),
+            ..source
+        };
+        let error = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+            &lost, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, dir.path())
+            .err().expect("erased replay classification must fail");
+        assert!(format!("{error:#}").contains("missing replay classification"));
         let mut mislabeled = evidence.clone();
         for row in mislabeled.stages.get_mut("stochastic_rescue").unwrap() {
             row.world_id = format!("other/{}", row.world_id);

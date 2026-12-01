@@ -447,14 +447,15 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
+            let physical_sibling = scoped && source.scoped_gates.observed_sibling(&key, r)?;
+            ensure!(!physical_sibling || registered.is_some(), "{key}: missing replay classification for a measured sibling");
             if registered == Some(None) {
                 ensure!(mode == CompilationMode::WindTunnelRapid,
                     "release stage {key} lacks the physical intervention history for {} row {}", r.world_id, r.row);
                 // A deflated lane still has measured static operands. Replaying its
                 // tokens through stock weights cannot reconstruct its intervention.
                 if active_groups.is_some() || source.evidence.stage_replay.is_some()
-                    || !group.predecessor_groups.is_empty() || !scoped
-                    || !source.scoped_gates.observed_sibling(&key, r)? {
+                    || !group.predecessor_groups.is_empty() || !physical_sibling {
                     continue;
                 }
             }
