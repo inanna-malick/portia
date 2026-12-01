@@ -282,17 +282,17 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
         "8,192 per-turn budget must pass through without 3,072 clamping"
     );
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
-    assert_eq!(raw_req.bank, CartridgeBank::Base);
+    assert_eq!(raw_req.bank, CartridgeBank::ThinkingStance);
     assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
     assert_eq!(
         raw_req.stop_token_ids,
         [TOKEN_THINK_CLOSE, TOKEN_IM_END, 248_044]
     );
-    // Closing </think> token must be consumed under Base before \n[MODE: is prefilled!
+    // Closing </think> token must be consumed under ThinkingStance before \n[MODE: is prefilled!
     assert_eq!(
         fast_worker.consumes[0],
-        (CartridgeBank::Base, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
+        (CartridgeBank::ThinkingStance, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
     );
     assert_eq!(fast_turn.spans.len(), fast_wire_spans.len());
     verify_single_pen_schedule(&fast_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
@@ -348,7 +348,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted).unwrap();
     let replay_concat: String = replay.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_concat, fast_turn.full_wire_text);
-    assert_eq!(replay[0].requested_bank, CartridgeBank::Base);
+    assert_eq!(replay[0].requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(replay[1].requested_bank, CartridgeBank::OrientTrunk);
     assert_eq!(
         replay[2].requested_bank,
@@ -471,14 +471,14 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     assert!(worker
         .prefills
         .iter()
-        .any(|(b, _, t, traced)| *b == CartridgeBank::Base
+        .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance
             && t == POST_THINK_TURN_OPEN_PREFILL
             && !*traced));
     assert!(!worker.prefills.iter().any(|(_, _, t, _)| t.contains("Plan:")));
     assert!(worker
         .consumes
         .iter()
-        .any(|(b, _, tid, traced)| *b == CartridgeBank::Base
+        .any(|(b, _, tid, traced)| *b == CartridgeBank::ThinkingStance
             && *tid == TOKEN_THINK_CLOSE
             && !*traced));
 
@@ -532,7 +532,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     assert!(worker
         .prefills
         .iter()
-        .any(|(b, _, t, traced)| *b == CartridgeBank::Base && t == "\n</think>" && !*traced));
+        .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance && t == "\n</think>" && !*traced));
 
     let expected_prefix_t1 = format!("{}{}", cap0.full_turn_wire, obs0.as_str());
     assert!(cap1.full_turn_wire.starts_with(&expected_prefix_t1));
@@ -641,7 +641,7 @@ fn first_relay_turn_always_thinks_across_kv_policies() {
         assert!(machine.turn_replay_spans_with_style(&policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
         {
             let open = (
-                CartridgeBank::Base,
+                CartridgeBank::ThinkingStance,
                 PenOwner::HarnessPen,
                 POST_THINK_TURN_OPEN_PREFILL.to_owned(),
                 false,
@@ -685,7 +685,7 @@ fn cold_framing_leaves_first_token_for_thinking() {
     assert_eq!(
         worker.consumes,
         [(
-            CartridgeBank::Base,
+            CartridgeBank::ThinkingStance,
             PenOwner::PayloadPen,
             808,
             false
@@ -737,7 +737,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
     assert_eq!(
         worker.prefills[1],
         (
-            CartridgeBank::Base,
+            CartridgeBank::ThinkingStance,
             PenOwner::HarnessPen,
             capture.spans[0].text.clone(),
             false
@@ -800,15 +800,16 @@ fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
 #[test]
 fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
     for (ids, suffix, budget, stop) in [
-        (vec![151_668, 101], "", 16, TOKEN_IM_END), (vec![151_668, 101], "\n", 16, TOKEN_IM_END), (vec![151_668, 101], "\n[MODE:", 16, TOKEN_IM_END),
-        (vec![151_668, 101], "x", 16, TOKEN_IM_END), (vec![151_668, 101], "</think>", 16, TOKEN_IM_END), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16, TOKEN_IM_END),
-        (vec![151_668, 101], "", 16, 301), (vec![], "", 16, TOKEN_IM_END), (vec![151_668, 101], "", 2, TOKEN_IM_END),
+        (vec![151_668, 101], "", 16, None),
+        (vec![151_668, 101], "", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "\n", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "\n[MODE:", 16, Some(TOKEN_IM_END)),
+        (vec![151_668, 101], "x", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "</think>", 16, Some(TOKEN_IM_END)), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16, Some(TOKEN_IM_END)),
+        (vec![151_668, 101], "", 16, Some(301)), (vec![], "", 16, Some(TOKEN_IM_END)), (vec![151_668, 101], "", 2, Some(TOKEN_IM_END)),
     ] {
-        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3 && stop == TOKEN_IM_END;
+        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3 && stop.is_none();
         let reply = GenerateRawTokensReply {
             emitted_token_ids: ids,
             text: format!("خبار</think>{suffix}"),
-            stop_reason: GenerationStopReason::StopToken { token_id: stop },
+            stop_reason: stop.map_or(GenerationStopReason::StopDelimiter, |token_id| GenerationStopReason::StopToken { token_id }),
             seq_len_after: 10,
             final_mux_state: None,
             tensor_vm_any_active: None,
@@ -849,11 +850,8 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy).unwrap();
             let mut target = common::ScriptedWorker::new(worker.policy.clone());
             portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
-            assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::Base, batches, .. }
+            assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::ThinkingStance, batches, .. }
                 if batches == &[vec![100, TOKEN_NEWLINE, 151_668, 101]]));
-            let err = drive_single_relay_turn(&mut worker, 0, 3, &UnconstrainedGrammarCartridge,
-                &CaptureRequest::none(), None, |_| {}).unwrap_err();
-            assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded { tokens_generated: 3, .. })));
             assert!(worker.consumes.iter().all(|entry| entry.2 != TOKEN_IM_END));
         } else {
             for err in [result.unwrap_err(), live.unwrap_err()] {
@@ -1014,7 +1012,7 @@ fn qwen3_straddled_mode_token_replays_under_next_bank() {
             if style.is_pre_think() {
                 relay.step_trunk_token(42, " Check.").unwrap();
                 let end = relay.plan_sampled_trunk_token(4710, " \n\n").unwrap();
-                assert_eq!((end.span.text.as_str(), end.span.token_ids.as_slice()), (" \n", [715].as_slice()));
+                assert_eq!((end.span.text.as_str(), end.span.token_ids.as_slice()), (" \n\n", [4710].as_slice()));
                 relay.flush_harness_prefill(|_| vec![99]).unwrap();
             }
             relay.step_trunk_token(55, "SELECT 1;").unwrap();
@@ -1031,13 +1029,13 @@ fn qwen3_straddled_mode_token_replays_under_next_bank() {
 }
 
 #[test]
-fn on_policy_capture_uses_the_same_repaired_plan_ids_and_bytes_as_the_relay() {
+fn on_policy_capture_preserves_checkpoint_plan_token_ids_and_bytes() {
     use common::{RecordedOp, ScriptedWorker};
-    for (model, original, repaired, piece, kept) in [
-        ("Qwen/Qwen3.5-4B-Base", 4558, 695, " \n\n", " \n"),
-        ("Qwen/Qwen3.5-4B-Base", 1358, 198, "\n\n\n", "\n"),
-        ("Qwen/Qwen3-4B-Base", 4710, 715, " \n\n", " \n"),
-        ("Qwen/Qwen3-4B-Base", 1406, 198, "\n\n\n", "\n"),
+    for (model, original, piece) in [
+        ("Qwen/Qwen3.5-4B-Base", 4558, " \n\n"),
+        ("Qwen/Qwen3.5-4B-Base", 1358, "\n\n\n"),
+        ("Qwen/Qwen3-4B-Base", 4710, " \n\n"),
+        ("Qwen/Qwen3-4B-Base", 1406, "\n\n\n"),
     ] {
         let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
         worker.provenance.resolved_model_family = Some(model.parse().unwrap());
@@ -1053,9 +1051,9 @@ fn on_policy_capture_uses_the_same_repaired_plan_ids_and_bytes_as_the_relay() {
         ).unwrap();
         let close = capture.plan_rows.last().unwrap();
         assert!(close.is_close_boundary);
-        assert_eq!((close.sampled_token_id, close.target_token_id, close.token_piece.as_str()), (original, repaired, kept));
-        assert_eq!(capture.spans[1].token_ids.last(), Some(&repaired));
-        assert!(capture.spans[1].text.ends_with(kept));
-        assert!(worker.ops.iter().any(|op| matches!(op, RecordedOp::ConsumeToken { bank: CartridgeBank::ModePlan(Mode::Probe), token_id, .. } if *token_id == repaired)));
+        assert_eq!((close.sampled_token_id, close.target_token_id, close.token_piece.as_str()), (original, original, piece));
+        assert_eq!(capture.spans[1].token_ids.last(), Some(&original));
+        assert!(capture.spans[1].text.ends_with(piece));
+        assert!(worker.ops.iter().any(|op| matches!(op, RecordedOp::ConsumeToken { bank: CartridgeBank::ModePlan(Mode::Probe), token_id, .. } if *token_id == original)));
     }
 }

@@ -139,7 +139,7 @@ where
                 && capture.is_empty()
                 && !raw_thinking_unsupported
             {
-                let base_bank = relay.resolve_bank(CartridgeBank::Base);
+                let thinking_bank = relay.resolve_bank(CartridgeBank::ThinkingStance);
                 let raw_budget = max_tokens_per_turn.saturating_sub(steps);
                 let active_slot = worker.active_kv_slot_id().to_string();
                 let raw_req = GenerateRawTokensRequest {
@@ -154,7 +154,7 @@ where
                     min_p: 0.0,
                     seed: None,
                     stop_token_ids: thinking_tokens.stop_ids(),
-                    bank: base_bank,
+                    bank: thinking_bank,
                     register_mux: None,
                     tensor_vm_bundle_dir: None,
                 };
@@ -189,7 +189,7 @@ where
                         )?;
                         let captures = if let Some(id) = close_id {
                             let out = worker.consume_token(
-                                base_bank,
+                                thinking_bank,
                                 PenOwner::PayloadPen,
                                 id,
                                 capture,
@@ -200,7 +200,7 @@ where
                         };
                         steps += total;
                         partial_text.push_str(&span.text);
-                        requested_banks.push(CartridgeBank::Base);
+                        requested_banks.push(CartridgeBank::ThinkingStance);
                         step_captures.push(captures);
                         on_event(&RelayStreamEvent::TrunkTokenStepped {
                             phase_after: relay.phase(),

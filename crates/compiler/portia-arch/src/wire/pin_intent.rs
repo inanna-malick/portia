@@ -1,16 +1,15 @@
-//! Token-bound residual controls and late readout vectors for the Qwen3.5 obligation clipboard.
+//! Token-bound lexical controls and late readout vectors for the Qwen3.5 obligation clipboard.
 
 use crate::error::V2CompilerError;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The checkpoint must supply a unit pulse at this residual coordinate on each named
-/// effective tokenizer row and a literal zero on every other row.
+/// Effective checkpoint spellings for one logical clipboard event. The exporter
+/// derives and verifies the physical control direction from its consumer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentPort {
-    pub wire: usize,
     pub tokens: BTreeMap<String, u32>,
 }
 
@@ -47,33 +46,17 @@ impl PinIntentSpec {
         if !(2..=4).contains(&self.slots.len()) {
             return Err(invalid("expected 2 to 4 obligation slots"));
         }
-        let mut writes = BTreeSet::from([self.span_close.wire]);
-        let mut reads = BTreeMap::new();
-        for p in self.ports() {
-            if p.wire >= hidden_size
-                || p.tokens.is_empty()
-                || p.tokens.keys().any(String::is_empty)
-                || p.tokens.values().collect::<BTreeSet<_>>().len() != p.tokens.len()
+        for port in self.ports() {
+            if port.tokens.is_empty()
+                || port.tokens.keys().any(String::is_empty)
+                || port.tokens.values().collect::<BTreeSet<_>>().len() != port.tokens.len()
             {
                 return Err(invalid(
-                    "each residual port needs distinct checkpoint token rows and spellings",
+                    "each event requires distinct checkpoint rows and spellings",
                 ));
             }
         }
         for s in &self.slots {
-            if !writes.insert(s.latch.wire) || !writes.insert(s.discharge.wire) {
-                return Err(invalid(
-                    "latch, discharge and span-close channels must be distinct",
-                ));
-            }
-            if reads
-                .insert(s.read.wire, &s.read.tokens)
-                .is_some_and(|old| old != &s.read.tokens)
-            {
-                return Err(invalid(
-                    "shared read channels must declare the same checkpoint token rows",
-                ));
-            }
             let mut events = BTreeSet::new();
             if [&self.span_close, &s.latch, &s.discharge, &s.read]
                 .into_iter()
@@ -93,9 +76,6 @@ impl PinIntentSpec {
                 ));
             }
         }
-        if reads.keys().any(|w| writes.contains(w)) {
-            return Err(invalid("read and write channels must be disjoint"));
-        }
         Ok(())
     }
 }
@@ -106,7 +86,6 @@ mod tests {
 
     fn port(wire: usize) -> PinIntentPort {
         PinIntentPort {
-            wire,
             tokens: BTreeMap::from([(format!("token_{wire}"), wire as u32)]),
         }
     }
@@ -130,7 +109,7 @@ mod tests {
             assert_eq!(p.validate(12).is_ok(), (2..=4).contains(&count));
             if count == 2 {
                 assert!(p.validate(11).is_err());
-                p.slots[1].read = p.slots[0].discharge.clone();
+                p.slots[1].read = p.slots[1].discharge.clone();
                 assert!(p.validate(12).is_err());
                 p.slots[1].read = port(11);
                 p.slots[1].latch.tokens.clear();

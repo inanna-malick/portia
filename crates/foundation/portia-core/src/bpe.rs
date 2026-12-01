@@ -200,6 +200,14 @@ impl QwenThinkingTokens {
                 Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into())),
             _ => self.checked_emitted_body(text, ids),
         };
+        let result = result.and_then(|body| {
+            if body.is_some() && stop.token_id().is_some() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "raw thinking returned both an emitted close and a separate stop token".into(),
+                ));
+            }
+            Ok(body)
+        });
         result.map_err(|err| CoreProtocolError::BoundaryViolation(format!(
             "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"
         )))
@@ -413,6 +421,24 @@ pub fn is_valid_mode_label_prefix(partial: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_emission_cannot_close_thinking_twice() {
+        let tokens = QwenThinkingTokens::QWEN35;
+        for token_id in tokens.stop_ids() {
+            assert!(tokens.checked_raw_body(
+                "hi</think>", &[12, 13], crate::GenerationStopReason::StopToken { token_id }
+            ).is_err());
+        }
+        assert_eq!(
+            tokens.checked_raw_body("hi</think>", &[12, 13], crate::GenerationStopReason::LengthCapCensored).unwrap(),
+            Some("hi")
+        );
+        assert_eq!(
+            tokens.checked_raw_body("hi", &[12], crate::GenerationStopReason::StopToken { token_id: tokens.think_close }).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn checkpoint_seal_rejects_reserved_holes_and_rows_past_the_backend() {

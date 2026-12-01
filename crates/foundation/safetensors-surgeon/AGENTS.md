@@ -7,7 +7,7 @@
 ## Public Surface (`src/lib.rs`, `src/inkling/mod.rs`)
 
 - **Declarative Patch Plans & Streaming Tensor Edits:**
-  - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
+  - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `ShareUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
   - `TensorEdit` supports dense or projected updates (including low-rank factors), sparse row/column/vector/expert replacements, native row/column replacement with single-pass widening, raw matrix replacement, and zero/deterministic widening. `tensor/validation.rs` checks shapes and dtypes before `tensor/stream.rs` applies bounded writes; `tensor.rs` owns shared scalar conversion.
 - **Qwen3.5 hybrid widening** uses `Qwen35HybridWidenPlan::into_patch_plan(checkpoint_dir)` in `src/plan/hybrid/`. `Qwen35GeometryWitness::read` binds the dense model family, grouped heads, widths, positive RMSNorm epsilon and layer schedule to the source configuration. An `Axis0SpliceBand` describes the original rows before each insertion. `SpliceAxis0Bands` copies any final suffix, preserving the projection and depthwise convolution bands for unchanged heads. `append_attention_to` composes attention edits with native damping and static MLP plans. GQA appends complete per-head query/gate blocks. Per-layer SwiGLU payloads share a uniform physical width so stock Hugging Face can reload the result.
 - **2D SwiGLU MLP Widening & Native Slot Replacement (`MlpWidenPlan`, `NativeMlpSlotReplacePlan`):**
@@ -43,7 +43,7 @@
 - `src/mmap.rs` — Bounded `8 MiB` windowed `memmap2` reader (`100 MiB` header cap; every `unsafe` mapping block documents its immutable-file precondition).
 - `src/tensor.rs` — Two-phase tensor validation (`tensor::validate` computes exact 1D/2D/3D output shapes, byte lengths, `F8_E4M3` `0x7f`/`0xff` NaN checks, and float rounding finiteness) and `64 KiB`-chunked streaming payload writer (`tensor::write`).
 - `src/checkpoint.rs` — `weight_map` vs. on-disk shard ownership verification, header repacking & alignment (`100 MiB` header cap), `config.json` `intermediate_size` and `num_local_experts` / `n_routed_experts` patching, and absent-vs-empty output directory orchestration.
-- `src/output.rs` — `1 MiB` `BufWriter` shard streaming with live SHA-256 hashing, `CrossesDevices` (`EXDEV`) hardlink-to-copy fallback, and staged temp-dir atomic rename/rollback publishing.
+- `src/output.rs` — `1 MiB` `BufWriter` shard streaming with live SHA-256 hashing, `CrossesDevices` (`EXDEV`) digest-verified cross-filesystem blob references, and staged temp-dir atomic rename/rollback publishing.
 - `tests/` — `tests/checkpoints.rs` (single/sharded/VLM layouts, rollback, auxiliaries), `tests/operations.rs` (`256`-case 2D `proptest` algebra), `tests/inkling.rs` (`MXFP8` `1x32` roundtrip, 1D/2D/3D streaming `proptest`, sharded `TmlRaw` `NVFP4 + MXFP8` & `HfConditionalGen` forward-oracle suite, and zero-resize tokenizer suite), and `tests/memory.rs` (Linux `64 MiB` peak-RSS subprocess gate including `201,024 x 2,304` `BF16` `ReplaceRows2D` streaming).
 
 ---
@@ -63,3 +63,5 @@
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p safetensors-surgeon --all-targets -- -D warnings"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon"
 ```
+
+`tests/hf_dark_pin.py` exercises the compiler-installed native clipboard against stock tied BF16 Qwen3.5, including disarmed vocabulary logits, two independent register readouts, and 1,000-token hold drift.

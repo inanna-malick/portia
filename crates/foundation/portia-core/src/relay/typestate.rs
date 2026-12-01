@@ -284,7 +284,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
         match span.phase {
             RelayPhase::TurnOpenPrefill => {
                 let valid_bank = if is_post_think {
-                    span.consumer_bank == CartridgeBank::Base
+                    matches!(span.consumer_bank, CartridgeBank::ThinkingStance | CartridgeBank::Base)
                 } else {
                     matches!(span.consumer_bank, CartridgeBank::OrientTrunk | CartridgeBank::Base)
                 };
@@ -297,8 +297,8 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
                     return Err(violation(idx, "ThinkingBody after exact </think> close"));
                 }
                 if span.pen != PenOwner::PayloadPen
-                    || span.producer_bank != Some(CartridgeBank::Base)
-                    || span.consumer_bank != CartridgeBank::Base
+                    || !matches!(span.consumer_bank, CartridgeBank::ThinkingStance | CartridgeBank::Base)
+                    || span.producer_bank != Some(span.consumer_bank)
                 {
                     return Err(violation(idx, format!("invalid ThinkingBody span: {span:?}")));
                 }
@@ -425,7 +425,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
         let ok = match span.phase {
             RelayPhase::TurnOpenPrefill => {
                 let expected_cons = if is_post_think {
-                    CartridgeBank::Base
+                    CartridgeBank::ThinkingStance
                 } else {
                     CartridgeBank::OrientTrunk
                 };
@@ -433,8 +433,8 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
             }
             RelayPhase::ThinkingBody => {
                 is_post_think
-                    && req_prod == Some(CartridgeBank::Base)
-                    && req_cons == CartridgeBank::Base
+                    && req_prod == Some(CartridgeBank::ThinkingStance)
+                    && req_cons == CartridgeBank::ThinkingStance
             }
             RelayPhase::PostThinkingPrefill => {
                 is_post_think && req_prod.is_none() && req_cons == CartridgeBank::OrientTrunk

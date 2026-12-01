@@ -118,10 +118,7 @@ impl PenSpanRecord {
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => None,
             RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
-            RelayPhase::ThinkingBody => match self.producer_bank {
-                Some(CartridgeBank::Base) => Some(CartridgeBank::Base),
-                _ => Some(CartridgeBank::ModePlan(turn_mode)),
-            },
+            RelayPhase::ThinkingBody => Some(CartridgeBank::ThinkingStance),
             RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
             RelayPhase::PayloadBody => Some(CartridgeBank::ModePayload(turn_mode)),
         }
@@ -135,17 +132,14 @@ impl PenSpanRecord {
                 if super::QwenTurnWireStyle::from_turn_open_prefill(&self.text)
                     == Some(super::QwenTurnWireStyle::PostThinkDirect)
                 {
-                    CartridgeBank::Base
+                    CartridgeBank::ThinkingStance
                 } else {
                     CartridgeBank::OrientTrunk
                 }
             }
             RelayPhase::PostThinkingPrefill => CartridgeBank::OrientTrunk,
             RelayPhase::ModeLabel => style.mode_label_consumer(turn_mode, &self.text),
-            RelayPhase::ThinkingBody => match self.consumer_bank {
-                CartridgeBank::Base => CartridgeBank::Base,
-                _ => CartridgeBank::ModePlan(turn_mode),
-            },
+            RelayPhase::ThinkingBody => CartridgeBank::ThinkingStance,
             RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 CartridgeBank::ModePlan(turn_mode)
             }
