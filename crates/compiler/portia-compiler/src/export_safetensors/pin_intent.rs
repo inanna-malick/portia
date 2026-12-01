@@ -1,4 +1,6 @@
 #[cfg(test)]
+pub(super) mod shutter_test;
+#[cfg(test)]
 pub(super) mod tests;
 mod transport;
 use super::receipt::ClipboardSlotPlacement;
@@ -21,7 +23,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-pub use transport::{prepare_rail_frame,prepare_rail_capture,verify_installed_rail_producer};
+pub use transport::{prepare_rail_capture, prepare_rail_frame, verify_installed_rail_producer};
 
 fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
     let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
@@ -52,12 +54,22 @@ pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpe
         for suffix in ["input_layernorm.weight", "linear_attn.norm.weight"] {
             operands.insert(format!("layers.{}.{suffix}", spec.layer.get()));
         }
-        if matches!(spec.rail_init, RailInitPolicy::CapturedToken0SwiGlu(_))
-            || matches!(&spec.rail_init, RailInitPolicy::FittedSemantic(f) if f.rail.is_some())
-        {
-            for writer in ["gate_proj", "up_proj", "down_proj"] {
-                operands.insert(format!("layers.0.mlp.{writer}.weight"));
-            }
+        let witness = match &spec.rail_init {
+            RailInitPolicy::CapturedToken0SwiGlu(w) => Some(w.as_ref()),
+            RailInitPolicy::FittedSemantic(f) => f.rail.as_ref(),
+            RailInitPolicy::DirectNative | RailInitPolicy::Token0SwiGlu => None,
+        };
+        if let Some(w) = witness {
+            // The permitted zero tail in an upstream MLP changes tensor shape.
+            // Verify the installed producer rows in their actual positions.
+            transport::check_producer_rows(
+                staged,
+                &w.frame,
+                w.producer_slot_lo,
+                w.probe_count,
+                w.amplitude,
+                &Qwen35GeometryWitness::read(staged)?,
+            )?;
         }
     }
     for name in operands {
@@ -78,35 +90,74 @@ pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpe
 /// Record phase-restricted native heads in the actual checkpoint config before
 /// the staged substrate hash is taken. Regular bank overlays never own these
 /// Q/K/V or output weights.
-pub(super) fn install_recurrent_marker(staged:&Path,specs:&[PinIntentSpec],placements:&[ClipboardSlotPlacement],executable:&str)->Result<()> {
+pub(super) fn install_recurrent_marker(
+    staged: &Path,
+    specs: &[PinIntentSpec],
+    placements: &[ClipboardSlotPlacement],
+    executable: &str,
+) -> Result<()> {
     use portia_arch::wire::deployment::recurrent::{RecurrentHost, RecurrentHostSlot};
-    let mut slots=Vec::new();
+    if placements.is_empty() {
+        return Ok(());
+    }
+    let mut slots = Vec::new();
     for spec in specs {
-        let RailInitPolicy::FittedSemantic(fit)=&spec.rail_init else {continue};
-        for (&id,slot) in &fit.slots {
-            if slot.phase_roles.is_empty(){continue;}
-            let pos=placements.iter().find(|p|p.id==id).context("switched slot lacks a physical location")?;
-            slots.push(RecurrentHostSlot{slot:id,layer:pos.layer,key_head:pos.key_head,value_head:pos.value_head,address:pos.address,phase_roles:slot.phase_roles.clone()});
+        let RailInitPolicy::FittedSemantic(fit) = &spec.rail_init else {
+            continue;
+        };
+        for (&id, slot) in &fit.slots {
+            if slot.phase_roles.is_empty() {
+                continue;
+            }
+            let pos = placements
+                .iter()
+                .find(|p| p.id == id)
+                .context("switched slot lacks a physical location")?;
+            slots.push(RecurrentHostSlot {
+                slot: id,
+                layer: pos.layer,
+                key_head: pos.key_head,
+                value_head: pos.value_head,
+                address: pos.address,
+                phase_roles: slot.phase_roles.clone(),
+            });
         }
     }
-    if slots.is_empty(){return Ok(());}
-    let file=staged.join("config.json");
-    let mut config:serde_json::Value=serde_json::from_reader(File::open(&file)?)?;
-    let parent=config.as_object_mut().context("invalid native checkpoint config")?;
-    if let Some(prior)=parent.get("portia_recurrent_host"){
-        let old:RecurrentHost=serde_json::from_value(prior.clone())?;
+    let mut protected_siblings: Vec<_> = placements
+        .iter()
+        .filter(|p| !slots.iter().any(|s| s.slot == p.id))
+        .cloned()
+        .collect();
+    let file = staged.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_reader(File::open(&file)?)?;
+    let parent = config
+        .as_object_mut()
+        .context("invalid native checkpoint config")?;
+    if let Some(prior) = parent.get("portia_recurrent_host") {
+        let old: RecurrentHost = serde_json::from_value(prior.clone())?;
         old.validate()?;
         slots.extend(old.slots);
+        protected_siblings.extend(old.protected_siblings);
+    } else if slots.is_empty() {
+        return Ok(());
     }
-    slots.sort_by_key(|s|s.slot);
-    let marker=RecurrentHost{pin_executable_sha256:executable.into(),slots};
+    slots.sort_by_key(|s| s.slot);
+    protected_siblings.sort_by_key(|p| p.id);
+    let marker = RecurrentHost {
+        pin_executable_sha256: executable.into(),
+        slots,
+        protected_siblings,
+    };
     marker.validate()?;
-    parent.insert("portia_recurrent_host".into(),serde_json::to_value(marker)?);
-    let bytes=serde_json::to_vec_pretty(&config)?;
+    parent.insert(
+        "portia_recurrent_host".into(),
+        serde_json::to_value(marker)?,
+    );
+    let bytes = serde_json::to_vec_pretty(&config)?;
     // Private staging may share unmodified files. Replace the inode, never
     // truncate a hardlink to the input checkpoint.
     use std::io::Write;
-    let mut tmp=tempfile::NamedTempFile::new_in(staged)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(staged)?;
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(file)?;
@@ -116,18 +167,38 @@ pub(super) fn install_recurrent_marker(staged:&Path,specs:&[PinIntentSpec],place
 /// A same-layer MLP executes after the register reads its input. Widening
 /// earlier MLPs with zero tails preserves the incoming mathematical map;
 /// numerical transport still passes the stock BF16 guard.
-fn compatible_edits(plan:&CheckpointPatchPlan,receiver:usize)->bool{
-    use safetensors_surgeon::{RowFill,ColFill,TensorEdit};
-    plan.edits().iter().all(|(name,edit)|{
-        let Some((_,suffix))=name.split_once("layers.") else{return false;};
-        let Some((index,op))=suffix.split_once('.') else{return false;};
-        let Ok(layer)=index.parse::<usize>() else{return false;};
-        if layer>receiver || (layer==receiver && op.starts_with("mlp.")) {return true;}
-        if !op.starts_with("mlp."){return false;}
-        match edit{
-            TensorEdit::AppendRows2D{fill:RowFill::Zeros{..}} | TensorEdit::AppendCols2D{fill:ColFill::Zeros{..}}=>true,
-            TensorEdit::AppendRows2D{fill:RowFill::Values{data,..}} | TensorEdit::AppendCols2D{fill:ColFill::Values{data,..}} =>data.iter().all(|v|*v==0.),
-            _=>false,
+fn compatible_edits(plan: &CheckpointPatchPlan, receiver: usize) -> bool {
+    use safetensors_surgeon::{ColFill, RowFill, TensorEdit};
+    plan.edits().iter().all(|(name, edit)| {
+        let Some((_, suffix)) = name.split_once("layers.") else {
+            return false;
+        };
+        let Some((index, op)) = suffix.split_once('.') else {
+            return false;
+        };
+        let Ok(layer) = index.parse::<usize>() else {
+            return false;
+        };
+        if layer > receiver || (layer == receiver && op.starts_with("mlp.")) {
+            return true;
+        }
+        if !op.starts_with("mlp.") {
+            return false;
+        }
+        match edit {
+            TensorEdit::AppendRows2D {
+                fill: RowFill::Zeros { .. },
+            }
+            | TensorEdit::AppendCols2D {
+                fill: ColFill::Zeros { .. },
+            } => true,
+            TensorEdit::AppendRows2D {
+                fill: RowFill::Values { data, .. },
+            }
+            | TensorEdit::AppendCols2D {
+                fill: ColFill::Values { data, .. },
+            } => data.iter().all(|v| *v == 0.),
+            _ => false,
         }
     })
 }
@@ -189,7 +260,7 @@ pub(super) fn lower(
                     "semantic native source differs from fitted checkpoint"
                 );
                 ensure!(
-                    compatible_edits(&plan,layer) && specs.iter().all(|s| s.layer.get() >= layer),
+                    compatible_edits(&plan, layer) && specs.iter().all(|s| s.layer.get() >= layer),
                     "semantic receiver predates a concurrent upstream edit"
                 );
                 if let Some(w) = &f.rail {
@@ -211,7 +282,7 @@ pub(super) fn lower(
                 // that write back to the residual. Mount/compose those first and
                 // collect this receiver against that actual precursor.
                 ensure!(
-                    compatible_edits(&plan,layer) && specs.iter().all(|s| s.layer.get() >= layer),
+                    compatible_edits(&plan, layer) && specs.iter().all(|s| s.layer.get() >= layer),
                     "physical consumer capture predates a concurrent upstream edit"
                 );
                 transport::receiver(
