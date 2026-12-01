@@ -274,6 +274,11 @@ impl DynamicBankRelease {
         if self.headwind_audits_sha256 != cart.headwind_audits_sha256()? {
             return Err(invalid("bank release differs from its measured headwind audits"));
         }
+        if cart.bisimulation_receipt.as_ref().is_some_and(|observed| {
+            !observed.headwind_audits.is_empty() && !observed.compute_acceptance().headwind_ok
+        }) {
+            return Err(invalid("bank release carries a failed headwind control"));
+        }
         cart.verify_headwind_targets()?;
         cart.verify_physical_executable()?;
         let archive_protocol = cart

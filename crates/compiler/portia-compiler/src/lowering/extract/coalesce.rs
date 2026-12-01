@@ -265,8 +265,7 @@ pub(crate) fn compile_coalesced_group(
             let brake_slot = portia_core::PhysicalSlotIndex::new(absolute);
             let fit = fit_damping(
                 native,
-                &cap.on_cursor_pre_mlp,
-                &passed.on_cursor_pre_mlp,
+                [&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp],
                 &cap.off_cursor_pre_mlp,
                 wrong_minus_right,
                 usize::from(*max_channels),
