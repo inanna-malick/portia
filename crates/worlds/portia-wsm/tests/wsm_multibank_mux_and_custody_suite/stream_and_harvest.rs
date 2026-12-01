@@ -666,7 +666,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
         "expected >= 1 divergent PASS vs FAIL same-world sibling pair"
     );
     for p in pairs {
-        assert!(matches!(p["split"].as_str(), Some("calibration_fit" | "internal_dev")));
+        assert!(matches!(p["split"].as_str(), Some("calibration_fit" | "dev_guard")));
         assert!(p.get("k_div").and_then(serde_json::Value::as_u64).is_some());
     }
 
